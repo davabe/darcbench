@@ -1,0 +1,21 @@
+[package]
+name = "darcbench-rescore"
+description = "Offline validation and rescoring worker for the DARCBench control plane."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+clap.workspace = true
+darcbench-protocol.workspace = true
+darcbench-report.workspace = true
+darcbench-scoring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

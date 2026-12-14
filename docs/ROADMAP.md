@@ -1096,17 +1096,29 @@ a WordPress run verifies the installation before recording anything.
 
 ---
 
-## Phase 5 — Control plane
+## Phase 5 — Control plane · In progress
 
 | Deliverable | Complexity | Estimate |
 |---|---|---|
 | Accounts, organisations, teams, RBAC | L | 3 ew |
 | Agent registration and enrolment | M | 2 ew |
 | Resumable bundle upload, object storage | M | 2 ew |
-| Server-side validation and rescoring jobs | M | 2 ew |
+| Validation and rescoring jobs (offline worker delivered, service integration open) | M | 2 ew |
 | Historical views and comparisons | L | 3 ew |
 | Remote run initiation (agent-pull, never server-push) | M | 2 ew |
 | OpenAPI document, API keys, rate limits, audit log | M | 2 ew |
+
+**Delivered locally.** The [batch worker](../apps/control-plane/README.md)
+verifies the six signed August bundles against `dbs/0.1.0-dev` and can rescore
+them under `dbs/0.2.0-dev` without changing the originals. Of 240 metrics,
+213 have repetitions from which the worker can rebuild a summary. The other
+27 carry only a summary. All six runs remain `Partial`. Neither model is
+calibrated.
+
+**Next integration step.** Bind jobs to tenant-owned immutable objects.
+Persist derived cards by tenant, bundle digest and target model so a queue
+retry cannot replace the source evidence or duplicate a derived card.
+Account and agent enrolment, uploads and the PostgreSQL queue are still open.
 
 **Exit criteria:** a bundle uploaded from an agent is independently rescored
 server-side; remote runs work without any inbound connection to the agent.

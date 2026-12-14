@@ -8,7 +8,19 @@ schema and scoring model. See [docs/RELEASE-STRATEGY.md](docs/RELEASE-STRATEGY.m
 
 ## [Unreleased]
 
+### Fixed
+
+- Validator `dbv/0.2.0` keeps uncalibrated totals out of `Validated`.
+  Offline verification now has an explicit `SelfReported` ceiling, including
+  for future calibrated models. Existing signatures and score formulas are
+  unchanged. Strict checks expose the signature outcome directly.
+
 ### Added
+
+- [Offline batch rescoring](apps/control-plane/README.md) verifies each
+  original model, checks summaries against retained repetitions, and writes
+  both score cards to NDJSON. The command reports each rejection and continues
+  with subsequent files. This is the first part of Phase 5.
 
 **The dashboard has tests, and CI runs them**
 - 68 Vitest tests under `apps/web/src/*.test.ts(x)`, on jsdom, against the same

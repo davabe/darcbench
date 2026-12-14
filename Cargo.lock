@@ -583,6 +583,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "darcbench-rescore"
+version = "0.2.0"
+dependencies = [
+ "clap",
+ "darcbench-protocol",
+ "darcbench-report",
+ "darcbench-scoring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "darcbench-scoring"
 version = "0.2.0"
 dependencies = [

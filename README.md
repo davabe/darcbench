@@ -23,7 +23,8 @@ to end, honest about what it is not.**
 |---|---|
 | ✅ Working | Agent, embedded dashboard, live event streaming, cancellation, eleven modules (`cpu.mixed`, `memory.bandwidth`, `storage.mixed`, `network.transfer`, `web.static`, `php.runtime`, `node.runtime`, `database.oltp`, `database.cache`, `wordpress.site`, `deployment.container`), every profile, scoring pipeline, signed result bundles, HTML/JSON/NDJSON reports, tamper detection, external load-generator mode, reverse-proxy integration |
 | ⚠️ Not calibrated | The scoring model `dbs/0.2.0-dev` has **not** been calibrated against reference hardware. Raw measurements are real; scores are development output |
-| ⏳ Not built yet | The control plane (Phase 5) and everything that depends on it: verification tiers above `Local`, public results, leaderboards |
+| Phase 5 in progress | [Offline validation and rescoring](apps/control-plane/README.md) for signed bundles |
+| ⏳ Not built yet | Hosted control plane, uploads, server verification tiers, public results and leaderboards |
 
 Every score this build produces is flagged `uncalibrated`. A `standard` run on a
 healthy machine completes with every required category measured; it still
@@ -166,7 +167,7 @@ authentication, on any interface.**
 ### Verify a result
 
 ```bash
-./target/release/darcbench verify ~/.local/state/darcbench/runs/run_*/bundle.json
+./target/release/darcbench verify corpus/2026-08/run_50437d01997f7a2810a44842f0376235.json
 ```
 
 ```
@@ -175,7 +176,16 @@ authentication, on any interface.**
   verdict          Partial
 ```
 
-Change one number in that file and both lines turn red.
+Changing a score breaks both checks. A successful offline check can earn at
+most `SelfReported`. A server can only award `Validated` to a calibrated
+standard total.
+
+To check a whole corpus and keep both the original and derived cards, use
+the [batch worker](apps/control-plane/README.md).
+
+```bash
+cargo run --locked --release -p darcbench-rescore -- corpus/2026-08/*.json
+```
 
 ---
 
@@ -243,7 +253,7 @@ crates/
   darcbench-agent/      CLI, dashboard server, orchestration, preflight
 apps/
   web/                  React + TypeScript dashboard, compiled into the binary
-  control-plane/        Phase 5, not started
+  control-plane/        Phase 5 offline validation and rescoring worker
 benchmarks/             machine-readable module manifests
 docs/                   methodology, architecture, threat model, ADRs
 scripts/ tests/         validation and end-to-end checks
