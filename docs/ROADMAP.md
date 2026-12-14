@@ -1123,11 +1123,12 @@ A local create-only object store keeps the signed evidence outside the index.
 The authenticated API includes history, side-by-side comparisons, key rotation,
 rate limits, audit events and an interactive HTML export. The same view works
 offline on the field corpus. The [OpenAPI contract](../apps/control-plane/openapi.yaml)
-covers the private endpoints.
+covers the private endpoints. Storage quotas reserve the full declared size
+per team and agents can cancel incomplete uploads.
 
 **Remaining for Phase 5.** The current transport is a private Unix socket.
 Network deployment, S3-compatible storage, account recovery, multi-team
-sessions, quotas and retention still need work. Remote initiation remains
+sessions and retention still need work. Remote initiation remains
 open. It must use agent polling with explicit local consent and the same
 preflight as a local run. Calibration and anti-replay still gate any public
 ranking.

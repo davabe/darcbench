@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: DARCBench private history
-  version: 0.1.0
+  version: 0.2.0
   description: |
     HTTP over a local Unix socket. Supply exactly one Authorization header.
     All grants belong to one team. There are no cookies, query credentials,
@@ -16,6 +16,23 @@ paths:
       summary: Read the human caller's team and role
       responses:
         '200': {description: Caller id, content: {application/json: {schema: {$ref: '#/components/schemas/Caller'}}}}
+        default: {$ref: '#/components/responses/Error'}
+  /storage:
+    get:
+      summary: Show logical team storage for human members
+      responses:
+        '200':
+          description: Signed objects and unexpired full-length reservations in bytes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [limit_bytes, committed_bytes, reserved_bytes, available_bytes]
+                properties:
+                  limit_bytes: {type: integer, format: int64, minimum: 1}
+                  committed_bytes: {type: integer, format: int64, minimum: 0}
+                  reserved_bytes: {type: integer, format: int64, minimum: 0}
+                  available_bytes: {type: integer, format: int64, minimum: 0}
         default: {$ref: '#/components/responses/Error'}
   /rotate:
     post:
@@ -103,6 +120,19 @@ paths:
       responses:
         '200': {$ref: '#/components/responses/Offset'}
         default: {$ref: '#/components/responses/Error'}
+    delete:
+      summary: Cancel only this agent's unfinished transfer
+      responses:
+        '200':
+          description: False for an absent or completed upload
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cancelled]
+                properties:
+                  cancelled: {type: boolean}
+        default: {$ref: '#/components/responses/Error'}
     put:
       summary: Append at the expected offset, then queue the completed signed bundle
       parameters:
@@ -117,6 +147,7 @@ paths:
         '200': {$ref: '#/components/responses/Offset'}
         '409': {description: "Stale offset, changed length or conflicting run identity"}
         '422': {description: Invalid bundle or signing identity}
+        '507': {description: Full declared length would exceed the team storage quota}
         default: {$ref: '#/components/responses/Error'}
   /runs:
     get:

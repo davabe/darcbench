@@ -3,7 +3,7 @@
 This preview is for trusted local operators with a dedicated PostgreSQL
 database and a private directory on one machine. HTTP runs over a Unix
 socket. The service has no TCP listener. Do not expose it via a public proxy.
-The [API contract](openapi.yaml) describes 14 paths.
+The [API contract](openapi.yaml) describes 15 paths.
 
 ## Try it without a production database
 
@@ -88,6 +88,29 @@ warnings and context. The service cannot identify sensitive prose. Uploading
 is always an explicit action for one file. Standalone runs remain offline
 except for the documented network benchmark.
 
+### Storage and interrupted transfers
+
+Each team gets a separate 1 GiB logical limit by default. Configure the same
+limit on all instances sharing a database with `serve --team-quota-mib N`
+(1 to 1048576 MiB). The first accepted chunk reserves the full declared size.
+A new upload that cannot fit returns HTTP 507. An existing reservation
+survives restarts and a lower limit. Only new reservations are blocked.
+Completion moves the same bytes into committed use, including evidence
+later rejected by a scoring job. Additional scoring models cost no extra
+evidence bytes. This accounting excludes database overhead, orphan files,
+backups and temporary copies. Monitor physical disk space separately.
+
+Human members can check capacity. The uploading agent can cancel an
+unfinished transfer with the original signed file. Cancellation is idempotent
+and leaves completed runs untouched. Inactive reservations expire after
+24 hours, even if the worker has not swept the staged data yet.
+
+```bash
+owner_request http://localhost/v1/storage
+jq -er .token "$DARC_STATE/agent.json" |
+    darcbench connect cancel --socket "$SOCK" /absolute/path/to/bundle.json
+```
+
 Repeat the upload command after interruption. The transfer id hashes the
 exact compact JSON bytes, while the run digest hashes the canonical bundle.
 The server checks both identities and the signature. Completion means queued.
@@ -132,5 +155,5 @@ The local object store publishes owner-readable files by hard link before
 the database commit. A failed commit can leave an orphan. A retry checks
 existing bytes before reuse. Back up both the database and the object root.
 The preview has no object deletion, automatic retention policy for completed
-runs, storage quota, remote TLS transport, S3 backend or remote run execution.
+runs, remote TLS transport, S3 backend or remote run execution.
 Restrict access to trusted users and monitor disk use.

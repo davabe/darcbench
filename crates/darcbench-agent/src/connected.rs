@@ -31,6 +31,12 @@ pub(crate) enum Action {
         socket: PathBuf,
         path: PathBuf,
     },
+    /// Release this agent's incomplete upload for one signed file. Keeps completed runs.
+    Cancel {
+        #[arg(long)]
+        socket: PathBuf,
+        path: PathBuf,
+    },
 }
 
 fn token() -> Result<String> {
@@ -62,6 +68,10 @@ async fn request(socket: &Path, token: &str, req: Request<Full<Bytes>>) -> Resul
             .send_request(Request::from_parts(parts, body))
             .await?;
         ensure!(
+            response.status() != hyper::StatusCode::INSUFFICIENT_STORAGE,
+            "team storage quota exceeded (HTTP 507). Cancel unfinished uploads or contact the operator"
+        );
+        ensure!(
             response.status().is_success(),
             "private service returned HTTP {}",
             response.status().as_u16()
@@ -85,6 +95,7 @@ pub(crate) async fn run(action: Action, home: &Path) -> Result<Value> {
     ensure!(key_path.is_file(), "use connect identity before enrolment");
     let key = AgentKey::load_or_create(&key_path)?;
     let token = token()?;
+    let cancel = matches!(action, Action::Cancel { .. });
     match action {
         Action::Identity => unreachable!(),
         Action::Enrol { socket } => {
@@ -98,7 +109,7 @@ pub(crate) async fn run(action: Action, home: &Path) -> Result<Value> {
                 .body(Full::new(Bytes::from(serde_json::to_vec(&proof)?)))?;
             request(&socket, &token, req).await
         }
-        Action::Upload { socket, path } => {
+        Action::Upload { socket, path } | Action::Cancel { socket, path } => {
             let mut data = Vec::new();
             let file = std::fs::File::open(path)?;
             ensure!(file.metadata()?.is_file(), "expected a regular bundle file");
@@ -118,13 +129,13 @@ pub(crate) async fn run(action: Action, home: &Path) -> Result<Value> {
             );
             // Never transmit arbitrary input bytes. Re-serialisation drops
             // unknown fields and reapplies the inventory's redaction policy.
-            upload(
-                &socket,
-                &token,
-                serde_json::to_vec(&bundle)?.into(),
-                bundle.run.run_id.as_str(),
-            )
-            .await
+            let data = serde_json::to_vec(&bundle)?;
+            if cancel {
+                let req = Request::delete(format!("/v1/uploads/{}", transfer_id(&data)))
+                    .body(Full::new(Bytes::new()))?;
+                return request(&socket, &token, req).await;
+            }
+            upload(&socket, &token, data.into(), bundle.run.run_id.as_str()).await
         }
     }
 }

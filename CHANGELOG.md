@@ -24,6 +24,9 @@ schema and scoring model. See [docs/RELEASE-STRATEGY.md](docs/RELEASE-STRATEGY.m
 
 ### Added
 
+- Private teams now have configurable upload quotas, a storage summary and
+  `connect cancel` for releasing the agent's unfinished transfers.
+
 - The [private history preview](apps/control-plane/PRIVATE.md) supports team
   grants, one-time agent enrolment, explicit uploads, local object storage,
   PostgreSQL jobs, comparisons and an audited API over a Unix socket.

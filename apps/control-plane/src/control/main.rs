@@ -49,6 +49,9 @@ enum Action {
         socket: PathBuf,
         #[arg(long)]
         objects: PathBuf,
+        /// Logical capacity per team, including in-flight bundle reservations.
+        #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(i64).range(1..=1048576))]
+        team_quota_mib: i64,
     },
     /// Process queued jobs until idle, or keep polling.
     Work {
@@ -63,6 +66,7 @@ struct Service {
     db: Config,
     objects: PathBuf,
     permits: Semaphore,
+    quota_bytes: i64,
 }
 
 async fn connect(config: &Config) -> Result<Client, tokio_postgres::Error> {
@@ -148,7 +152,11 @@ async fn main() -> anyhow::Result<()> {
             let result = provision(&mut client, &org, &team, &owner).await?;
             println!("{result}");
         }
-        Action::Serve { socket, objects } => {
+        Action::Serve {
+            socket,
+            objects,
+            team_quota_mib,
+        } => {
             private_dir(socket.parent().context("missing socket directory")?)?;
             private_dir(&objects)?;
             let listener = tokio::net::UnixListener::bind(&socket)?;
@@ -156,6 +164,7 @@ async fn main() -> anyhow::Result<()> {
                 db,
                 objects,
                 permits: Semaphore::new(8),
+                quota_bytes: team_quota_mib * 1024 * 1024,
             });
             drop(client);
             let router = axum::Router::new()

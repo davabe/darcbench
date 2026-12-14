@@ -110,7 +110,12 @@ async fn dispatch(app: &Service, request: Request) -> Reply {
     if rate.get::<_, i32>(0) > 120 {
         return Err(BUSY);
     }
-    let tx = client.transaction().await?;
+    // Admission checks must see reservations committed while waiting on the team lock.
+    let tx = client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+        .start()
+        .await?;
     let actor = access::authenticate(&tx, &hash).await?;
     scope(&tx, actor.team).await?;
     let result = match (method, route) {
@@ -119,12 +124,16 @@ async fn dispatch(app: &Service, request: Request) -> Reply {
         }
         ("GET" | "PUT", ["uploads", id]) if actor.kind == "agent" && valid_hash(id) => {
             let chunk = (method == "PUT").then_some((&parts.headers, bytes));
-            evidence::receive(&tx, &actor, &app.objects, id, chunk).await?
+            evidence::receive(&tx, &actor, app, id, chunk).await?
+        }
+        ("DELETE", ["uploads", id]) if actor.kind == "agent" && valid_hash(id) => {
+            evidence::cancel(&tx, &actor, id).await?
         }
         ("POST", ["rotate"]) if actor.human() || actor.kind == "agent" => {
             access::rotate(&tx, &actor).await?
         }
         _ if !actor.human() => return Err(DENIED),
+        ("GET", ["storage"]) => evidence::storage(&tx, actor.team, app.quota_bytes).await?,
         ("GET", ["me"]) => json!({"id":actor.id,"team":actor.team,"role":actor.kind}),
         ("POST", ["members"]) if actor.kind == "owner" => {
             access::grant(&tx, &actor, &bytes, false).await?

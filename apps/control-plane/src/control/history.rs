@@ -108,7 +108,7 @@ pub(super) async fn process_round(client: &mut Client, root: &Path) -> anyhow::R
         let tx = client.transaction().await?;
         scope(&tx, team).await?;
         tx.execute(
-            "DELETE FROM uploads WHERE team=$1 AND touched<now()-interval '1 day'",
+            "DELETE FROM uploads WHERE team=$1 AND touched<=statement_timestamp()-interval '24 hours'",
             &[&team],
         )
         .await?;

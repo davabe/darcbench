@@ -3,7 +3,7 @@
 use super::{
     access::{secret, Actor},
     api::{Error, Reply, BAD, BUSY, CONFLICT, INVALID},
-    audit,
+    audit, Service,
 };
 use axum::{body::Bytes, http::HeaderMap};
 use darcbench_report::{
@@ -27,10 +27,46 @@ fn number(headers: &HeaderMap, key: &str) -> Result<usize, Error> {
         .ok_or(BAD)
 }
 
+// Reservations cover the whole declared object from the first accepted byte.
+// A single statement sees either the staged upload or its committed run.
+async fn usage(tx: &Transaction<'_>, team: i64) -> Result<(i64, i64), Error> {
+    let row = tx
+        .query_one(
+            "SELECT COALESCE((SELECT sum(size) FROM runs WHERE team=$1),0),
+                COALESCE((SELECT sum(size) FROM uploads WHERE team=$1
+                  AND touched > statement_timestamp()-interval '24 hours'),0)",
+            &[&team],
+        )
+        .await?;
+    Ok((row.get(0), row.get(1)))
+}
+
+pub(super) async fn storage(tx: &Transaction<'_>, team: i64, limit: i64) -> Reply {
+    let (committed, reserved) = usage(tx, team).await?;
+    Ok(json!({
+        "limit_bytes":limit,"committed_bytes":committed,"reserved_bytes":reserved,
+        "available_bytes":(limit-committed-reserved).max(0)
+    }))
+}
+
+pub(super) async fn cancel(tx: &Transaction<'_>, a: &Actor, id: &str) -> Reply {
+    let removed = tx
+        .execute(
+            "DELETE FROM uploads WHERE team=$1 AND agent=$2 AND transfer=$3",
+            &[&a.team, &a.id, &id],
+        )
+        .await?
+        == 1;
+    if removed {
+        audit(tx, a.team, Some(a.id), "upload.cancelled", id).await?;
+    }
+    Ok(json!({"cancelled":removed}))
+}
+
 pub(super) async fn receive(
     tx: &Transaction<'_>,
     a: &Actor,
-    root: &Path,
+    service: &Service,
     id: &str,
     chunk: Option<(&HeaderMap, Bytes)>,
 ) -> Reply {
@@ -46,17 +82,26 @@ pub(super) async fn receive(
             json!({"offset":row.get::<_,i32>(0),"run_id":row.get::<_,String>(1),"complete":true}),
         );
     }
+    // Serialize admissions across agents, including a transfer that resumes
+    // near expiry. Other teams proceed independently.
+    if chunk.is_some() {
+        tx.query_one(
+            "SELECT id FROM teams WHERE id=$1 FOR NO KEY UPDATE",
+            &[&a.team],
+        )
+        .await?;
+    }
     // Requests for one principal hold its row lock, including the first
     // chunk when there is no upload row to lock yet.
     tx.execute(
-        "DELETE FROM uploads WHERE team=$1 AND agent=$2 AND touched<now()-interval '1 day'",
+        "DELETE FROM uploads WHERE team=$1 AND agent=$2 AND touched<=statement_timestamp()-interval '24 hours'",
         &[&a.team, &a.id],
     )
     .await?;
     let row = tx
         .query_opt(
             "SELECT octet_length(payload),size FROM uploads
-        WHERE team=$1 AND agent=$2 AND transfer=$3",
+        WHERE team=$1 AND agent=$2 AND transfer=$3 FOR UPDATE",
             key,
         )
         .await?;
@@ -76,6 +121,15 @@ pub(super) async fn receive(
     {
         return Err(CONFLICT);
     }
+    if row.is_none() {
+        let (committed, reserved) = usage(tx, a.team).await?;
+        if total as i64 > service.quota_bytes - committed - reserved {
+            return Err(Error(
+                axum::http::StatusCode::INSUFFICIENT_STORAGE,
+                "team_quota_exceeded",
+            ));
+        }
+    }
     if next < total {
         if row.is_none() {
             let count: i64 = tx
@@ -90,7 +144,7 @@ pub(super) async fn receive(
             }
         }
         tx.execute("INSERT INTO uploads(team,agent,transfer,size,payload) VALUES ($1,$2,$3,$4,$5)
-            ON CONFLICT(team,agent,transfer) DO UPDATE SET payload=uploads.payload||excluded.payload,touched=now()",
+            ON CONFLICT(team,agent,transfer) DO UPDATE SET payload=uploads.payload||excluded.payload,touched=statement_timestamp()",
             &[&a.team,&a.id,&id,&(total as i32),&bytes.as_ref()]).await?;
         return Ok(json!({"offset":next,"complete":false}));
     }
@@ -132,7 +186,7 @@ pub(super) async fn receive(
     audit(tx, a.team, Some(a.id), "run.queued", &run).await?;
     // Publish before commit. A failed commit can leave an unreferenced
     // object, but never a visible row pointing at a half-written file.
-    let path = object(root, a.team, &digest)?;
+    let path = object(&service.objects, a.team, &digest)?;
     tokio::task::spawn_blocking(move || publish(&path, &data))
         .await
         .map_err(io::Error::other)??;

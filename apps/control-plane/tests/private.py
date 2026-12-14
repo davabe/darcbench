@@ -36,7 +36,7 @@ def request(token, path, method="GET", data=None, status=200, **headers):
     try:
         conn.request(method, "/v1/" + path, data, headers)
         response = conn.getresponse()
-        assert response.status == status, (path, response.status, status)
+        assert response.status in (status if isinstance(status, tuple) else (status,)), (path, response.status, status)
         assert response.getheader("Cache-Control") == "no-store"
         if path == "history.html" and status == 200:
             assert response.getheader("Content-Type").startswith("text/html")
@@ -51,7 +51,7 @@ def provision(org, team):
 
 
 def start():
-    server = subprocess.Popen([control, "serve", "--socket", sock, "--objects", objects])
+    server = subprocess.Popen([control, "serve", "--socket", sock, "--objects", objects, "--team-quota-mib", "1"])
     for _ in range(200):
         if Path(sock).exists():
             return server
@@ -117,11 +117,48 @@ try:
     assert request(key, "uploads/" + "0"*64)["offset"] == 0
     chunk(key, b"x" * 262145, 262145, status=413)
     data = (root/"large").read_bytes()
+    limit = 1 << 20
+    request(key, "storage", status=403)
+    empty = {"limit_bytes": limit, "reserved_bytes": 0, "committed_bytes": 0,
+             "available_bytes": limit}
+    assert request(reader["token"], "storage") == empty
+    second = execute(agent, "--home", root/"wrong", "connect", "identity")
+    grant = request(owner, "invites", "POST", {"name": "second", "public_key": second["public_key"]})
+    agent2 = execute(agent, "--home", root/"wrong", *enrol, token=grant["token"])
+    keys = (key, agent2["token"])
+    assert len(data) > limit // 2
+    path = "uploads/" + hashlib.sha256(data).hexdigest()
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        replies = list(pool.map(lambda k: chunk(k, data, 1, status=(200, 507)), keys))
+    winner = replies.index({"offset": 1, "complete": False})
+    assert replies[1-winner] == {"error": "team_quota_exceeded"}
+    assert request(sibling, "storage") == request(other, "storage") == empty
+    assert not request(keys[1-winner], path, "DELETE")["cancelled"]
+    assert request(owner, "storage")["reserved_bytes"] == len(data)
+    assert request(keys[winner], path, "DELETE")["cancelled"]
+    assert not request(keys[winner], path, "DELETE")["cancelled"]
+    assert request(owner, "storage") == empty
+    chunk(key, data, 1)
+    assert execute(agent, "--home", root, "connect", "cancel", "--socket", sock,
+                   root/"large", token=key)["cancelled"]
+    chunk(keys[1], b"a" * limit, 1)
+    chunk(key, b"x", 1, status=507)
+    assert request(owner, "storage")["available_bytes"] == 0
+    team = request(owner, "me")["team"]
+    sql(f"SET darc.team='{team}'; UPDATE darc.uploads SET touched=now()-interval '25 hours'")
+    assert request(owner, "storage") == empty
     assert chunk(key, data, 1234)["offset"] == 1234
+    assert chunk(key, data, 1, 1234)["offset"] == 1235
+    assert request(owner, "storage")["reserved_bytes"] == len(data)
+    assert request(keys[1], "uploads/" + hashlib.sha256(b"a" * limit).hexdigest())["offset"] == 0
+    print("OK atomic team quota, exact capacity, cancellation, isolation, expiry and resume")
     chunk(key, data, 1234, status=409)
     stop(server)
     server = start()
+    assert request(owner, "storage")["reserved_bytes"] == len(data)
     large = upload("large", key)
+    assert not request(key, path, "DELETE")["cancelled"]
+    chunk(keys[1], data, 1, status=507)
     assert upload("large", key) == large
     small = upload("small", key)
     invalid = upload("invalid", key)
@@ -129,6 +166,8 @@ try:
     chunk(key, conflict, len(conflict), status=409)
     unredacted = (root/"small").read_bytes().replace(b"[redacted]", b"private-name")
     chunk(key, unredacted, len(unredacted), status=422)
+    used = sum(p.stat().st_size for p in objects.iterdir())
+    assert request(owner, "storage") == dict(empty, committed_bytes=used, available_bytes=limit-used)
     assert len(list(objects.iterdir())) == 3
     assert request(sibling, "runs") == request(other, "runs") == []
     request(sibling, "runs/" + large, status=404)
@@ -181,6 +220,7 @@ try:
     sql(f"UPDATE darc.principals SET requests=120, window_start=now() WHERE id={reader['id']}")
     request(reader["token"], "runs", status=429)
     events = request(owner, "audit")
+    assert sum(e["event"] == "upload.cancelled" for e in events) == 2
     assert sum(e["event"] == "job.processed" for e in events) == 4
     assert sum(e["event"] == "job.rejected" for e in events) == 1
     visible = json.dumps(events + request(owner, "principals"))
