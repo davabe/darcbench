@@ -47,7 +47,7 @@ single fact is what unblocks almost everything below.
 | Requirement | Why | How to check |
 |---|---|---|
 | Linux, x86-64 or aarch64 | Everything is Linux-specific: `/proc`, `/sys`, cgroups | `uname -a` |
-| Rust with `rustfmt` and `clippy`. MSRV is **1.82** (`rust-version` in the workspace manifest); everything here was developed and gated on **1.97** | The gate in §5 | `cargo --version` |
+| Rust with `rustfmt` and `clippy`. MSRV is **1.89** (`rust-version` in the workspace manifest); everything here was developed and gated on **1.97** | The gate in §5 | `cargo --version` |
 | **Docker or Podman, with a reachable daemon** | Every Phase 4 module | `docker info` — must print a `Server:` block |
 | **Outbound access to a container registry** | Resolving image digests | `docker pull hello-world` |
 | ≥ 4 GB RAM, ≥ 20 GB free disk | Sandboxed databases, build layers | `free -g`, `df -h` |

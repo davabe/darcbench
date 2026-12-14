@@ -84,7 +84,7 @@ The toolchains are pinned, so you do not choose versions:
 | pnpm | `packageManager` in [`apps/web/package.json`](apps/web/package.json) | 11.20.0 — pnpm ≥ 10 self-selects it |
 
 Both pins are verified in CI: a job fails if the running version is not the
-pinned one. The Rust pin is *not* the MSRV — `rust-version = "1.88"` in
+pinned one. The Rust pin is *not* the MSRV — `rust-version = "1.89"` in
 `Cargo.toml` is the minimum a consumer needs. The pin is the single version we
 all build, lint and test with, so nobody sees diagnostics nobody else sees.
 

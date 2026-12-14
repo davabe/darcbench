@@ -75,3 +75,13 @@ pub use darcbench_core::module::{
     ModuleReporter, SafetyClass,
 };
 pub use registry::Registry;
+
+/// ADR-0011 and ADR-0012 select ring for both sides of the TLS workload.
+/// Rustls 0.23.48 deprecated this provider because it lacks post-quantum
+/// algorithms. Changing the provider changes the handshake being measured
+/// and requires a separate workload review.
+fn tls_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    std::sync::Arc::new(provider)
+}

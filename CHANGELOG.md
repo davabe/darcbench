@@ -8,6 +8,12 @@ schema and scoring model. See [docs/RELEASE-STRATEGY.md](docs/RELEASE-STRATEGY.m
 
 ## [Unreleased]
 
+### Changed
+
+- Building from source now requires Rust 1.89 or newer for rusqlite 0.41.
+  The pinned toolchain stays at 1.97.1. Updated the locked SQLite, Ed25519,
+  Rustls, WebPKI and JSON dependencies following the CI advisory audit.
+
 ### Fixed
 
 - Verification now checks the displayed key fingerprint against the full
