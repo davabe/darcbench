@@ -121,8 +121,8 @@ and NUL, and asserts the result is under the root.
 | State | Meaning | Rankable |
 |---|---|---|
 | `Local` | Never left the machine | ❌ |
-| `SelfReported` | Validly signed, nothing else checked | ❌ |
-| `Validated` | Server recomputed every score; invariants held | ✅ |
+| `SelfReported` | Validly signed, without a qualifying server verdict | ❌ |
+| `Validated` | Server confirmed a calibrated standard total and all required checks passed | ✅ |
 | `Verified` | Validated + server nonce + known agent build hash | ✅ |
 | `Official` | Verified + DARCBench-controlled provisioning | ✅ |
 | `Partial` | Required modules missing or degraded | ❌ |

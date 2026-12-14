@@ -18,7 +18,7 @@ use darcbench_scoring::{CategoryKey, ScoringModel};
 use crate::bundle::Bundle;
 
 /// Version of this ruleset. Bundles record which validator judged them.
-pub const VALIDATOR_VERSION: &str = "dbv/0.1.0";
+pub const VALIDATOR_VERSION: &str = "dbv/0.2.0";
 
 /// Maximum coefficient of variation tolerated before a module's contribution
 /// is considered too noisy for a comparable score.
@@ -27,6 +27,9 @@ const MAX_ACCEPTABLE_CV: f64 = 0.25;
 #[derive(Clone, Debug, PartialEq)]
 pub struct ValidationOutcome {
     pub verdict: Verdict,
+    /// Only strict checks verify the signature. Consumers must require
+    /// `Some(true)` before accepting signed evidence.
+    pub signature_valid: Option<bool>,
     /// True when scores recomputed from the raw metrics matched the ones in
     /// the bundle. `None` when recomputation was not attempted - which, on the
     /// server path, only happens for a scoring model this build does not
@@ -37,11 +40,22 @@ pub struct ValidationOutcome {
     pub mismatch_field: Option<String>,
 }
 
+/// Recheck the signature and the original score card without issuing a
+/// server verdict. A local caller lacks that authority even after calibration.
+pub fn verify_offline(bundle: &Bundle) -> ValidationOutcome {
+    let mut outcome = validate_bundle(bundle, true);
+    if outcome.verdict.state.is_rankable() {
+        outcome.verdict.state = ResultState::SelfReported;
+    }
+    outcome
+}
+
 /// Applies the ruleset to a bundle.
 ///
 /// `server_side` selects the stricter path: it additionally requires a valid
 /// signature and score recomputation, and can award states above
-/// `SelfReported`. The agent calls it with `false`.
+/// `SelfReported` only for calibrated standard totals. The agent calls it
+/// with `false` during a run and uses [`verify_offline`] to check a file.
 pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome {
     let mut reasons: Vec<VerdictReason> = Vec::new();
     let mut fatal = false;
@@ -165,8 +179,9 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
     let mut mismatch_field = None;
     let mut recomputed_scores = None;
 
-    if server_side {
-        if bundle.verify_signature().is_err() {
+    let signature_valid = server_side.then(|| bundle.verify_signature().is_ok());
+    if let Some(valid) = signature_valid {
+        if !valid {
             reasons.push(VerdictReason::SignatureInvalid);
             fatal = true;
         }
@@ -242,7 +257,17 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
     } else if missing_required || reasons.iter().any(is_partial_reason) {
         ResultState::Partial
     } else if server_side {
-        ResultState::Validated
+        // A matching calculation can still use provisional anchors. Only
+        // the server's recomputed card may establish eligibility.
+        if !authoritative_scores.uncalibrated
+            && authoritative_scores.total_is_standard
+            && authoritative_scores.total.is_some()
+            && bundle.run.profile == darcbench_protocol::Profile::Standard
+        {
+            ResultState::Validated
+        } else {
+            ResultState::SelfReported
+        }
     } else {
         bundle.local_result_state()
     };
@@ -253,6 +278,7 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
             reasons,
             validator_version: VALIDATOR_VERSION.to_string(),
         },
+        signature_valid,
         recomputation_matched,
         mismatch_field,
     }
@@ -942,6 +968,47 @@ mod tests {
             .reasons
             .contains(&VerdictReason::ScoreRecomputationMismatch));
         assert_eq!(outcome.verdict.state, ResultState::Invalid);
+    }
+
+    /// Isolate the calibration gate. Use the five real module shapes, but
+    /// simulate a quiet standard run so no other rule can downgrade it.
+    #[test]
+    fn a_clean_signed_dev_run_is_not_rankable() {
+        let mut bundle: Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .expect("field bundle");
+        bundle.run.profile = Profile::Standard;
+        bundle.run.modules.truncate(5);
+        bundle.modules.truncate(5);
+        for module in &mut bundle.modules {
+            module.status = ModuleStatus::Completed;
+            module.warnings.clear();
+            for metric in &mut module.metrics {
+                for sample in &mut metric.samples {
+                    sample.value = metric.value;
+                }
+                metric.summary =
+                    darcbench_protocol::stats::summarize(&vec![metric.value; metric.summary.n])
+                        .expect("nonempty");
+                metric.outliers.clear();
+            }
+        }
+        let model = ScoringModel::for_version("dbs/0.2.0-dev").expect("supported model");
+        bundle.scores = model.score_run(bundle.run.profile, &bundle.modules);
+        assert!(bundle.scores.total_is_standard && bundle.scores.uncalibrated);
+        bundle.verdict.state = ResultState::Official;
+        bundle
+            .sign(&crate::AgentKey::generate().expect("key"))
+            .expect("sign");
+        let strict = validate_bundle(&bundle, true);
+        assert_eq!(validate_bundle(&bundle, false).signature_valid, None);
+        assert_eq!(strict.signature_valid, Some(true));
+        assert_eq!(strict.recomputation_matched, Some(true));
+        assert!(strict.verdict.reasons.is_empty());
+        assert_eq!(strict.verdict.state, ResultState::SelfReported);
+        assert!(!strict.verdict.state.is_rankable());
+        assert_eq!(verify_offline(&bundle), strict);
     }
 
     #[test]

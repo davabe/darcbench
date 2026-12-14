@@ -22,7 +22,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use darcbench_inventory::{Inventory, RedactionPolicy};
 use darcbench_protocol::{Profile, RunState, ENDURANCE_MAX_MINUTES, ENDURANCE_MIN_MINUTES};
-use darcbench_report::{validate_bundle, AgentKey};
+use darcbench_report::{verify_offline, AgentKey};
 
 use cli::{Cli, Command, ProxyCommand, Style};
 use config::{AccessToken, AgentConfig};
@@ -1279,10 +1279,8 @@ fn verify(cli: &Cli, style: &Style, path: &std::path::Path) -> Result<i32> {
     let bundle: darcbench_report::Bundle = serde_json::from_str(&raw)
         .with_context(|| format!("{} is not a valid bundle", path.display()))?;
 
-    let signature_ok = bundle.verify_signature().is_ok();
-    // `server_side = true` runs the strict path: signature required and every
-    // score recomputed from the raw metrics.
-    let outcome = validate_bundle(&bundle, true);
+    let outcome = verify_offline(&bundle);
+    let signature_ok = outcome.signature_valid == Some(true);
 
     if cli.json {
         println!(
