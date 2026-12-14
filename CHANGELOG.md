@@ -24,6 +24,9 @@ schema and scoring model. See [docs/RELEASE-STRATEGY.md](docs/RELEASE-STRATEGY.m
 
 ### Added
 
+- Offline and team history exports can print the selected run or comparison
+  as an A4 score sheet with source IDs and UTC timestamps.
+
 - Local administrators can recover a team owner credential with a preview,
   single-use confirmation and private file output. This retires the old key
   and that owner's pending invitations without changing enrolled agents.

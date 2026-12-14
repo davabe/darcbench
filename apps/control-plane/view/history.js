@@ -4,6 +4,11 @@ const rows = JSON.parse(get('data').textContent);
 const runs = rows.filter(row => row.status === 'processed');
 const number = value => Number.isFinite(value) ? value.toFixed(2) : '—';
 const short = row => row.id ? row.id.slice(4, 12) : 'No run ID';
+function utc(row) {
+  if (!row.started) return '';
+  const instant = new Date(row.started);
+  return Number.isFinite(instant.getTime()) ? instant.toISOString().slice(0, 16).replace('T', ' ') + ' UTC' : '';
+}
 const el = (tag, text, color) => {
   const node = document.createElement(tag);
   if (color) node.className = color;
@@ -41,6 +46,20 @@ function dial(a, b) {
     svg('text', { class: 'sub', x: 205, y: 240 }, 'METRICS'));
 }
 let compare = false;
+function paper(left, right) {
+  const selected = compare ? [left, right] : [left];
+  get('plate').textContent = compare ? '02 RUNS  /  SIDE BY SIDE' : '01 RUN  /  SCORE CHECK';
+  get('identity').replaceChildren();
+  get('provenance').replaceChildren();
+  selected.forEach((row, i) => {
+    const tag = compare ? (i ? 'B' : 'A') : 'A + B';
+    const tone = compare ? (i ? 'b' : 'a') : '';
+    get('identity').append(el('div', tag + '  /  ' + short(row) + '  /  ' + row.b.profile.toUpperCase(), tone));
+    const record = el('div', null, 'record');
+    record.append(el('span', tag, tone), el('span', row.id), el('span', utc(row)));
+    get('provenance').append(record);
+  });
+}
 function render() {
   if (compare && get('a').selectedIndex === get('b').selectedIndex) {
     get('b').selectedIndex = (get('a').selectedIndex + 1) % runs.length;
@@ -88,6 +107,7 @@ function render() {
     chart.append(row);
   }
   dial(a,b);
+  paper(left, right);
   const evidence = row => row.state.toUpperCase() + ' · ' + row.sampled + ' metrics with samples, ' +
     row.summaries + ' summary only.';
   get('evidence').textContent = 'Bars scale within each category. ' +
@@ -108,7 +128,7 @@ for (const row of rows) {
       render();
       get('a').focus();
     };
-    const started = row.started ? row.started.slice(0, 16).replace('T', ' ') + ' UTC' : '';
+    const started = utc(row);
     button.textContent += ' · ' + row.b.profile;
     line.append(button, el('span', started), el('span', row.state), el('span', number(row.b.total), 'b'));
   } else {
@@ -118,6 +138,8 @@ for (const row of rows) {
 }
 if (runs.length) {
   get('board').hidden = false;
+  get('print').hidden = false;
+  get('print').onclick = () => window.print();
   get('pair').disabled = runs.length < 2;
   if (runs.length > 1) get('b').selectedIndex = 1;
   get('model').onclick = () => { compare = false; render(); };

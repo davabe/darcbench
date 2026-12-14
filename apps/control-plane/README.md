@@ -56,6 +56,13 @@ Open the file offline to compare the original and recalculated cards, or
 select two runs to see both under one target model. Each category uses its
 own scale. A missing score is shown as a dash. The view never ranks runs.
 It accepts at most 50 input files and keeps rejected records in the index.
+Choose **Print / PDF** to open the browser print dialog for the current
+selection. Use A4 portrait and disable browser headers and footers to avoid
+printing a local file path. The printed sheet shows the selected run IDs,
+UTC timestamps, profile, metric coverage and model versions. It omits the
+rest of the index. The HTML still contains every run in the snapshot, so
+share only the PDF if the other runs are private.
+
 The Barlow Condensed font comes from the DARCBench site and includes its
 [OFL licence](view/BarlowCondensed-LICENSE.txt) in every export.
 

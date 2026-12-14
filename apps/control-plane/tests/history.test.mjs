@@ -1,0 +1,63 @@
+// Reuse the dashboard's pinned jsdom development dependency. The standalone
+// snapshot ships no JavaScript dependencies and runs with the network disabled.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { test } from 'node:test';
+
+const { JSDOM } = createRequire(new URL('../../web/package.json', import.meta.url))('jsdom');
+const view = name => readFileSync(new URL('../view/history.' + name, import.meta.url), 'utf8');
+
+function page(t, rows) {
+  const html = view('html').replace('@@CSS@@', '').replace('@@DATA@@', JSON.stringify(rows));
+  const { window } = new JSDOM(html, { runScripts: 'outside-only' });
+  t.after(() => window.close());
+  window.eval(view('js'));
+  return { window, get: id => window.document.getElementById(id) };
+}
+
+function run(key, profile = 'deep') {
+  const card = { profile, uncalibrated: true, categories: [{ key: 'memory', score: 12, count: 1 }] };
+  return {
+    id: 'run_' + key.repeat(32), started: '2026-08-28T01:30:00+02:00',
+    status: 'processed', state: 'partial', sampled: 1, summaries: 0,
+    a: { ...card, model: 'dbs/0.1.0-dev', total: 100 },
+    b: { ...card, model: 'dbs/0.2.0-dev', total: 107 }
+  };
+}
+
+test('printing follows the selected record, converts to UTC and excludes unrelated runs', t => {
+  const a = run('a'), b = run('b'), c = run('c', 'quick');
+  const { get, window } = page(t, [a, b, c]);
+  assert.equal(get('delta').textContent, '+7.00%');
+  assert.match(get('provenance').textContent, /2026-08-27 23:30 UTC/);
+  get('pair').click();
+  get('b').selectedIndex = 2;
+  get('b').dispatchEvent(new window.Event('change'));
+  assert.match(get('caption').textContent, /Different profiles/);
+  assert.equal(get('delta').textContent, '—');
+  let printed;
+  window.print = () => { printed = get('provenance').textContent; };
+  get('print').click();
+  assert.ok(printed.includes(a.id) && printed.includes(c.id) && !printed.includes(b.id));
+  get('model').click();
+  get('print').click();
+  assert.ok(printed.includes(a.id) && !printed.includes(c.id));
+});
+
+test('one usable record still prints and missing totals stay unranked', t => {
+  const only = run('a');
+  only.b.total = null;
+  const { get } = page(t, [only, { status: 'rejected', error: 'invalid_signature' }]);
+  assert.equal(get('print').hidden, false);
+  assert.equal(get('pair').disabled, true);
+  assert.equal(get('tb').textContent, '—');
+  assert.equal(get('delta').textContent, '—');
+  assert.ok(!get('provenance').textContent.includes('invalid_signature'));
+});
+
+test('no processed rows leaves the index visible without a print action', t => {
+  const { get } = page(t, [{ status: 'rejected', error: 'invalid_signature' }]);
+  assert.ok(get('board').hidden && get('print').hidden);
+  assert.ok(get('rows').textContent.includes('invalid_signature'));
+});
