@@ -5,6 +5,7 @@
 
 mod cli;
 mod config;
+mod connected;
 mod external;
 mod follow;
 mod index;
@@ -74,6 +75,11 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             // point at the next command. It never starts a benchmark on its
             // own, because a bare invocation must be safe on a production box.
             print_welcome(&style, &state_dir);
+            Ok(0)
+        }
+        Some(Command::Connect(action)) => {
+            let output = connected::run(action, &state_dir).await?;
+            println!("{output}");
             Ok(0)
         }
         Some(Command::Doctor) => doctor(&cli, &style, &state_dir),

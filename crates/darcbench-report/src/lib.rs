@@ -19,6 +19,7 @@ pub mod canonical;
 pub mod diagnosis;
 pub mod html;
 pub mod signing;
+pub mod transfer;
 pub mod validate;
 
 pub use bundle::{Bundle, BundleMeta, RunRecord, TelemetrySummary};

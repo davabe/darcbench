@@ -107,3 +107,22 @@ fn explicit_model_is_respected_or_refused_before_any_output() {
     assert_eq!(bad.status.code(), Some(2));
     assert!(bad.stdout.is_empty());
 }
+
+#[test]
+fn portable_snapshot_does_not_drop_rejections_or_include_host_fields() {
+    let run = worker()
+        .arg("--html")
+        .arg(&corpus()[0])
+        .arg("does-not-exist")
+        .output()
+        .expect("snapshot");
+    assert_eq!(run.status.code(), Some(3));
+    let html = String::from_utf8(run.stdout).expect("HTML");
+    assert!(html.contains("darcbench") || html.contains("DARC//BENCH"));
+    assert!(html.contains("unreadable"));
+    assert!(html.contains("dbs/0.1.0-dev"));
+    assert!(!html.contains("hostname"));
+    assert!(!html.contains("does-not-exist"));
+    assert!(!html.contains("public_key"));
+    assert!(html.contains("script-src 'sha256-"));
+}

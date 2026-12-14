@@ -1,0 +1,192 @@
+"""Drive the real service and agent over a private socket, without third-party clients."""
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import time
+
+root = Path(os.environ["DARC_TEST_ROOT"])
+control = os.environ["DARC_CONTROL"]
+agent = os.environ["DARC_AGENT"]
+objects = root / "objects"
+objects.mkdir(mode=0o700)
+sock = str(root / "control.sock")
+
+
+def execute(*cmd, token="", ok=True):
+    p = subprocess.run(cmd, input=token.encode(), stdout=subprocess.PIPE, timeout=20)
+    assert (p.returncode == 0) == ok, (cmd, p.returncode)
+    return json.loads(p.stdout) if p.stdout else None
+
+
+def request(token, path, method="GET", data=None, status=200, **headers):
+    conn = http.client.HTTPConnection("localhost", timeout=10)
+    conn.sock = socket.socket(socket.AF_UNIX)
+    conn.sock.settimeout(10)
+    conn.sock.connect(sock)
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    if isinstance(data, dict):
+        data = json.dumps(data)
+    try:
+        conn.request(method, "/v1/" + path, data, headers)
+        response = conn.getresponse()
+        assert response.status == status, (path, response.status, status)
+        assert response.getheader("Cache-Control") == "no-store"
+        if path == "history.html" and status == 200:
+            assert response.getheader("Content-Type").startswith("text/html")
+            return response.read().decode()
+        return json.loads(response.read())
+    finally:
+        conn.close()
+
+
+def provision(org, team):
+    return execute(control, "provision", "--org", org, "--team", team, "--owner", "lead")["token"]
+
+
+def start():
+    server = subprocess.Popen([control, "serve", "--socket", sock, "--objects", objects])
+    for _ in range(200):
+        if Path(sock).exists():
+            return server
+        assert server.poll() is None
+        time.sleep(0.025)
+    server.kill()
+    raise TimeoutError("service did not start")
+
+
+def stop(server):
+    server.send_signal(signal.SIGINT)
+    assert server.wait(timeout=10) == 0
+
+
+def sql(query):
+    return subprocess.check_output(["psql", "-XAt", "-h", root, "-p", "5432", "-U", "darc",
+        "-d", "darc", "-v", "ON_ERROR_STOP=1", "-c", query], text=True).strip()
+
+
+def upload(name, token):
+    return execute(agent, "--home", root, "connect", "upload", "--socket", sock, root / name,
+                   token=token)["run_id"]
+
+
+def chunk(token, payload, count, offset=0, status=200):
+    path = "uploads/" + hashlib.sha256(payload).hexdigest()
+    return request(token, path, "PUT", payload[offset:offset+count], status,
+                   **{"Upload-Length": str(len(payload)), "Upload-Offset": str(offset)})
+
+
+execute(control, "init")
+owner = provision("lab", "A")
+sibling = provision("lab", "B")
+other = provision("other", "A")
+server = start()
+try:
+    request(None, "runs", status=401)
+    request(None, "runs?token=dummy", status=401)
+    op = request(owner, "members", "POST", {"role": "operator", "name": "tech"})
+    reader = request(owner, "members", "POST", {"role": "reader", "name": "viewer"})
+    retired = reader["token"]
+    reader = request(retired, "rotate", "POST")
+    request(retired, "runs", status=401)
+    request(reader["token"], "invites", "POST", {}, 403)
+    request(op["token"], "members", "POST", {}, 403)
+    request(other, "principals/" + str(reader["id"]), "DELETE", status=404)
+    request(owner, "members", "POST", {"role": "owner", "name": "second"}, 400)
+    identity = execute(agent, "--home", root, "connect", "identity")
+    invite = {"name": "test agent", "public_key": identity["public_key"]}
+    expired = request(owner, "invites", "POST", invite)
+    sql(f"UPDATE darc.principals SET expires=now()-interval '1 hour' WHERE id={expired['id']}")
+    request(expired["token"], "enrol", "POST", {}, 401)
+    ticket = request(op["token"], "invites", "POST", invite)
+    enrol = ["connect", "enrol", "--socket", sock]
+    execute(agent, "--home", root/"wrong", "connect", "identity")
+    execute(agent, "--home", root/"wrong", *enrol, token=ticket["token"], ok=False)
+    issued = execute(agent, "--home", root, *enrol, token=ticket["token"])
+    request(ticket["token"], "enrol", "POST", {}, 401)
+    key = issued["token"]
+    request(key, "runs", status=403)
+    request(owner, "uploads/" + "0"*64, status=403)
+    print("OK team roles, expiry, key ownership and one-time enrolment")
+    assert request(key, "uploads/" + "0"*64)["offset"] == 0
+    chunk(key, b"x" * 262145, 262145, status=413)
+    data = (root/"large").read_bytes()
+    assert chunk(key, data, 1234)["offset"] == 1234
+    chunk(key, data, 1234, status=409)
+    stop(server)
+    server = start()
+    large = upload("large", key)
+    assert upload("large", key) == large
+    small = upload("small", key)
+    invalid = upload("invalid", key)
+    conflict = (root/"conflict").read_bytes()
+    chunk(key, conflict, len(conflict), status=409)
+    unredacted = (root/"small").read_bytes().replace(b"[redacted]", b"private-name")
+    chunk(key, unredacted, len(unredacted), status=422)
+    assert len(list(objects.iterdir())) == 3
+    assert request(sibling, "runs") == request(other, "runs") == []
+    request(sibling, "runs/" + large, status=404)
+    assert sql("SELECT count(*) FROM darc.runs") == "0"
+    assert all(r["status"] == "queued" for r in request(owner, "runs"))
+    print("OK resume after restart, duplicate, conflict, redaction and row isolation")
+    schedule = "runs/" + small + "/rescore"
+    model = {"model": "dbs/0.1.0-dev"}
+    request(reader["token"], schedule, "POST", model, 403)
+    request(other, schedule, "POST", model, 404)
+    assert request(owner, schedule, "POST", model)["created"]
+    assert not request(owner, schedule, "POST", model)["created"]
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda _: execute(control, "work", "--objects", objects), range(2)))
+    report = request(reader["token"], "history.html")
+    assert small in report and large in report and "score_mismatch" in report
+    assert "test_payload" not in report and key not in report
+    assert small not in request(other, "history.html")
+    request(key, "history.html", status=403)
+    rows = request(reader["token"], "runs")
+    assert len(rows) == 3
+    assert len(request(owner, "runs", **{"Before-Seq": str(rows[0]["seq"])})) == 2
+    assert len(request(owner, "runs/" + small)) == 2
+    bad = request(owner, "runs/" + invalid)[0]
+    assert bad["error"]["code"] == "score_mismatch" and not bad["result"]
+    pair = request(reader["token"], f"compare/{large}/{small}")
+    assert pair["same_profile"] and not pair["rankable"] and pair["same_agent"]
+    assert all(item["scores"]["uncalibrated"] for item in pair["runs"])
+    request(owner, f"compare/{large}/{invalid}", status=409)
+    print("OK two workers, immutable versions, rejected score, private comparison")
+    saved = next(path for path in objects.iterdir() if path.read_bytes() == data)
+    unavailable = root / "disconnected"
+    saved.rename(unavailable)
+    recovery = "runs/" + large + "/rescore"
+    request(owner, recovery, "POST", model)
+    execute(control, "work", "--objects", objects)
+    problem = request(owner, "runs/" + large)[0]
+    assert problem["error"]["code"] == "object_unavailable"
+    unavailable.rename(saved)
+    assert request(owner, recovery, "POST", model)["created"]
+    execute(control, "work", "--objects", objects)
+    assert request(owner, "runs/" + large)[0]["result"]["run_id"] == large
+    print("OK private HTML, missing object quarantine, restore and retry")
+    cancelled = request(op["token"], "invites", "POST", invite)
+    request(owner, "principals/" + str(op["id"]), "DELETE")
+    request(cancelled["token"], "enrol", "POST", {}, 401)
+    request(op["token"], "runs", status=401)
+    request(owner, "principals/" + str(issued["id"]), "DELETE")
+    request(key, "uploads/" + "0"*64, status=401)
+    sql(f"UPDATE darc.principals SET requests=120, window_start=now() WHERE id={reader['id']}")
+    request(reader["token"], "runs", status=429)
+    events = request(owner, "audit")
+    assert sum(e["event"] == "job.processed" for e in events) == 4
+    assert sum(e["event"] == "job.rejected" for e in events) == 1
+    visible = json.dumps(events + request(owner, "principals"))
+    assert all(s not in visible for s in (key, ticket["token"], owner))
+    assert key not in sql("SELECT secret_hash FROM darc.principals")
+    print("OK audit, revocation and per-key limits")
+finally:
+    if server.poll() is None:
+        stop(server)

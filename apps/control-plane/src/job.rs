@@ -7,7 +7,8 @@ use serde::Serialize;
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
-pub(super) enum Rejection {
+/// Machine-readable failure without paths or raw bundle contents.
+pub enum Rejection {
     Unreadable,
     TooLarge,
     Malformed,
@@ -24,8 +25,10 @@ pub(super) enum Rejection {
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct Rescored {
+/// Both score cards travel together to preserve the original claim.
+pub struct Rescored {
     run_id: RunId,
+    started_at: String,
     bundle_digest: String,
     validator_version: String,
     source_state: ResultState,
@@ -35,7 +38,8 @@ pub(super) struct Rescored {
     rescored: ScoreCard,
 }
 
-pub(super) fn rescore(bundle: Bundle, target: &ScoringModel) -> Result<Rescored, Rejection> {
+/// Validate the source model before deriving a separate target card.
+pub fn rescore(bundle: Bundle, target: &ScoringModel) -> Result<Rescored, Rejection> {
     // Verification must resolve the ORIGINAL model first. Replacing the card
     // before checking it would erase evidence of an inconsistent signed score.
     let checked = verify_offline(&bundle);
@@ -101,6 +105,7 @@ pub(super) fn rescore(bundle: Bundle, target: &ScoringModel) -> Result<Rescored,
     Ok(Rescored {
         bundle_digest: bundle.digest().map_err(|_| Rejection::Malformed)?,
         run_id: bundle.run.run_id,
+        started_at: bundle.run.started_at.to_rfc3339(),
         source_state: checked.verdict.state,
         validator_version: checked.verdict.validator_version,
         sampled_metrics,

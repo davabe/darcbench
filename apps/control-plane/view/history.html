@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-@@HASH@@'; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'">
+<title>DARC//BENCH · Run history</title>
+<style>@@CSS@@</style>
+<body>
+<header><strong>DARC<i>//</i>BENCH</strong><span>RUN HISTORY &nbsp; / &nbsp; OFFLINE</span><span id="count"></span></header>
+<main>
+<noscript>Enable JavaScript to compare these offline score cards.</noscript>
+<div id="board" hidden>
+<section class="lead">
+<div class="intro">
+<div class="eyebrow" id="note"></div>
+<h1>WHAT <i>CHANGED?</i></h1>
+<div class="mode">
+<button id="model" aria-pressed="true">Switch model</button>
+<button id="pair" aria-pressed="false">Compare runs</button>
+</div>
+<div id="pick">
+<label>A<select id="a" aria-label="First run"></select></label>
+<label id="second">B<select id="b" aria-label="Second run"></select></label>
+</div>
+<p id="caption" role="status"></p>
+</div>
+<figure><svg viewBox="0 0 410 410" id="dial" aria-hidden="true"></svg>
+<figcaption>Scored metrics &nbsp; / &nbsp; <span class="a">A outer</span> · <span class="b">B inner</span></figcaption>
+</figure>
+</section>
+<section class="score">
+<div><small id="ma"></small><b class="a" id="ta"></b></div>
+<div><small id="mb"></small><b class="b" id="tb"></b></div>
+<div><small id="dlabel"></small><b id="delta"></b></div>
+</section>
+<section id="chart" aria-label="Category scores"></section>
+<p id="evidence"></p>
+</div>
+<section class="log"><h2>RUN INDEX</h2><p id="summary"></p><div id="rows"></div></section>
+</main>
+<footer>DARC//BENCH &nbsp; · &nbsp; Scores are provisional while the model is uncalibrated. This snapshot grants no verification tier.</footer>
+<script id="data" type="application/json">@@DATA@@</script>
+<script>@@JS@@</script>
+<!-- Font licence
+@@LICENSE@@
+-->
+</body></html>

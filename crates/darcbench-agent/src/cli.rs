@@ -126,6 +126,10 @@ pub(crate) enum ProxyCommand {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Opt in to a private history service over a local Unix socket.
+    #[command(subcommand)]
+    Connect(crate::connected::Action),
+
     /// Check that this machine can run DARCBench, and report what it found.
     Doctor,
 

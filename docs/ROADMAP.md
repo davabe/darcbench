@@ -1103,7 +1103,7 @@ a WordPress run verifies the installation before recording anything.
 | Accounts, organisations, teams, RBAC | L | 3 ew |
 | Agent registration and enrolment | M | 2 ew |
 | Resumable bundle upload, object storage | M | 2 ew |
-| Validation and rescoring jobs (offline worker delivered, service integration open) | M | 2 ew |
+| Validation and rescoring jobs (private PostgreSQL worker delivered) | M | 2 ew |
 | Historical views and comparisons | L | 3 ew |
 | Remote run initiation (agent-pull, never server-push) | M | 2 ew |
 | OpenAPI document, API keys, rate limits, audit log | M | 2 ew |
@@ -1115,10 +1115,22 @@ them under `dbs/0.2.0-dev` without changing the originals. Of 240 metrics,
 27 carry only a summary. All six runs remain `Partial`. Neither model is
 calibrated.
 
-**Next integration step.** Bind jobs to tenant-owned immutable objects.
-Persist derived cards by tenant, bundle digest and target model so a queue
-retry cannot replace the source evidence or duplicate a derived card.
-Account and agent enrolment, uploads and the PostgreSQL queue are still open.
+**Private service preview.** [Private history](../apps/control-plane/PRIVATE.md)
+binds one API key to one role on one team. An agent proves possession of its
+Ed25519 key to redeem an invitation. The operator selects each upload.
+Resumable staging, the queue and the versioned results are PostgreSQL-backed.
+A local create-only object store keeps the signed evidence outside the index.
+The authenticated API includes history, side-by-side comparisons, key rotation,
+rate limits, audit events and an interactive HTML export. The same view works
+offline on the field corpus. The [OpenAPI contract](../apps/control-plane/openapi.yaml)
+covers the private endpoints.
+
+**Remaining for Phase 5.** The current transport is a private Unix socket.
+Network deployment, S3-compatible storage, account recovery, multi-team
+sessions, quotas and retention still need work. Remote initiation remains
+open. It must use agent polling with explicit local consent and the same
+preflight as a local run. Calibration and anti-replay still gate any public
+ranking.
 
 **Exit criteria:** a bundle uploaded from an agent is independently rescored
 server-side; remote runs work without any inbound connection to the agent.

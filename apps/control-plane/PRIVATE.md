@@ -1,0 +1,136 @@
+# Private history on a single Linux host
+
+This preview is for trusted local operators with a dedicated PostgreSQL
+database and a private directory on one machine. HTTP runs over a Unix
+socket. The service has no TCP listener. Do not expose it via a public proxy.
+The [API contract](openapi.yaml) describes 14 paths.
+
+## Try it without a production database
+
+From the repository root, run the following as a regular user with PostgreSQL
+server binaries available via `pg_config`, Python 3 and the pinned Rust toolchain.
+
+```bash
+./scripts/check-private.sh
+```
+
+The test creates a disposable PostgreSQL cluster with TCP disabled, tests two
+organisations and three teams, and stops and removes the cluster. It uses
+temporary identities and re-signed test copies of an archived bundle. These
+are fixtures. No benchmark runs, database imports or real uploads are needed.
+
+## Set up a private instance
+
+Use an empty, dedicated UTF-8 database owned by an unprivileged role. Local
+peer authentication is sufficient when the OS account maps to that role.
+The service refuses superuser and BYPASSRLS roles. Use an absolute path to
+the directory containing PostgreSQL's port 5432 socket. Use separate private
+directories and a separate database for each instance.
+
+```bash
+umask 077
+export DARC_PG_SOCKET=/var/run/postgresql
+export DARC_PG_DATABASE=darc
+export DARC_PG_USER=darc
+cargo build --locked --release -p darcbench-agent -p darcbench-rescore
+export PATH="$PWD/target/release:$PATH"
+export DARC_STATE="$HOME/.local/state/darc-history"
+install -d -m 700 "$DARC_STATE" "$DARC_STATE/objects"
+export SOCK="$DARC_STATE/api.sock"
+darcbench-control init
+darcbench-control provision --org Example --team Lab --owner lead > "$DARC_STATE/owner.json"
+darcbench-control serve --socket "$SOCK" --objects "$DARC_STATE/objects"
+```
+
+`init` runs once. Provision another team with the same organisation label to
+reuse the organisation. A duplicate team fails. The account that can issue
+these database commands is a trusted administrator. Keep the returned owner
+credential private. Use a fresh destination file for each new credential.
+
+In a second shell with the same environment run the queue consumer. Omitting
+`--watch` drains available work and exits. Each transaction claims one job
+with `FOR UPDATE SKIP LOCKED`. Interrupting it before commit leaves the job
+pending. A unique key binds each result to a team, canonical digest and model.
+
+```bash
+darcbench-control work --objects "$DARC_STATE/objects" --watch
+```
+
+## Enrol one agent and submit one file
+
+These examples require curl and jq. Use an installation that owns the selected
+bundle. Never copy the private signing seed to the service. The initial
+identity command prints the public half and creates a signing key only when
+one is absent. Run the example from a private shell with tracing disabled.
+
+```bash
+umask 077
+owner_request() {
+    jq -r '"Authorization: Bearer " + .token' "$DARC_STATE/owner.json" |
+        curl --fail-with-body --silent --show-error --unix-socket "$SOCK" --header @- "$@"
+}
+identity="$(darcbench connect identity)"
+invite="$(jq -c '{name:"lab-01",public_key}' <<<"$identity")"
+owner_request --json "$invite" http://localhost/v1/invites |
+    jq -er .token |
+    darcbench connect enrol --socket "$SOCK" > "$DARC_STATE/agent.json"
+jq -er .token "$DARC_STATE/agent.json" |
+    darcbench connect upload --socket "$SOCK" /absolute/path/to/bundle.json
+owner_request http://localhost/v1/runs
+owner_request http://localhost/v1/history.html > "$DARC_STATE/history.html"
+```
+
+The invitation expires after 15 minutes and works once. The proof signs
+the domain-separated ticket digest with the registered Ed25519 key. The
+agent checks its own bundle and serialises it again with redaction enabled.
+Check the contents of older bundles before transfer, including free-form
+warnings and context. The service cannot identify sensitive prose. Uploading
+is always an explicit action for one file. Standalone runs remain offline
+except for the documented network benchmark.
+
+Repeat the upload command after interruption. The transfer id hashes the
+exact compact JSON bytes, while the run digest hashes the canonical bundle.
+The server checks both identities and the signature. Completion means queued.
+A failed score check leaves a rejected job without a derived score. A missing
+or altered object produces `object_unavailable`. Restore the original file
+from backup and POST the same model to the run's rescore path. The retry
+cannot replace a completed score card.
+
+## Access and data boundaries
+
+| Grant | Capabilities |
+|---|---|
+| Owner | Operator rights plus adding and revoking human members |
+| Operator | Reader rights plus invitations, agent revocation, audit and rescoring |
+| Reader | Own identity, history, run details, offline HTML and comparisons |
+| Invitation | Redeem for the specified public key only |
+| Agent | Resume and submit its own signed bundles |
+
+Humans and agents can rotate their own token via `POST /v1/rotate`. The old
+token stops working at commit. Store the response privately. There is no
+self-service owner recovery in this preview. The database holds token hashes.
+Revoking an operator also revokes outstanding invitations they issued.
+Previously enrolled agents have independent credentials and can be revoked
+separately. The audit log records committed changes without bearer tokens.
+Reads and rejected attempts are outside the log.
+
+Each credential selects exactly one team. The service checks roles and team
+ids in queries. PostgreSQL additionally forces row-level policies on uploads,
+runs, jobs and audit records. This isolates requests handled by the application.
+The database owner and host administrator remain trusted. API keys identify
+local accounts, with no email sign-in, multi-team user sessions or public pages.
+
+Private defaults are 8 concurrent handlers, a 30-second request timeout,
+120 requests per minute per credential, four incomplete uploads per agent,
+256 KiB chunks and 8 MiB per upload. A worker sweeps unfinished uploads after
+24 hours. The offline file reader has a separate 32 MiB limit. History pages
+return at most 50 current-model jobs ordered by receipt. Pass the last
+`seq` as `Before-Seq` to page backwards. The HTML export contains up to 50
+records, no credentials or inventory. Keep exports private too.
+
+The local object store publishes owner-readable files by hard link before
+the database commit. A failed commit can leave an orphan. A retry checks
+existing bytes before reuse. Back up both the database and the object root.
+The preview has no object deletion, automatic retention policy for completed
+runs, storage quota, remote TLS transport, S3 backend or remote run execution.
+Restrict access to trusted users and monitor disk use.

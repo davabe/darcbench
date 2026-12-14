@@ -9,9 +9,9 @@ Requirements are numbered and testable. Status: ✅ implemented and tested,
 |---|---|---|
 | M1 | Standalone mode is fully useful with no account and no contact with any DARCBench service | ✅ |
 | M2 | The agent serves a browser dashboard reachable from another machine | ✅ (via tunnel) |
-| M3 | Connected mode uploads signed bundles to an optional control plane | ⏳ Phase 5 |
+| M3 | Connected mode uploads signed bundles to an optional control plane | Private Unix socket preview |
 | M4 | The agent never accepts unauthenticated remote command execution | ✅ |
-| M5 | In connected mode the agent initiates every connection; the control plane never connects inward | ⏳ Phase 5, decided in ADR-0010 |
+| M5 | In connected mode the agent initiates every connection; the control plane never connects inward | Private uploads use outbound requests only. Remote initiation pending |
 
 ## Installation and discovery
 
@@ -97,7 +97,7 @@ Requirements are numbered and testable. Status: ✅ implemented and tested,
 | U5 | HTML, JSON and NDJSON export | ✅ |
 | U6 | Keyboard navigation, sufficient contrast, reduced motion, screen-reader labels, no colour-only meaning | ✅ |
 | U7 | Usable over slow remote connections | ✅ (bounded buffers, coalesced samples) |
-| U8 | Run-to-run and server-to-server comparison | ⏳ Phase 5 |
+| U8 | Run-to-run and server-to-server comparison | Private side-by-side comparison, unranked |
 | U9 | Radar / balance visualisation | ⏳ Phase 2, once >1 category exists |
 | U10 | Public share page | ⏳ Phase 6 |
 

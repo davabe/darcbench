@@ -10,6 +10,10 @@ schema and scoring model. See [docs/RELEASE-STRATEGY.md](docs/RELEASE-STRATEGY.m
 
 ### Fixed
 
+- Verification now checks the displayed key fingerprint against the full
+  public key and uses strict Ed25519 verification. The six field bundles
+  continue to verify without changes.
+
 - Setting `NO_COLOR=1` no longer stops the CLI at argument parsing. Any
   non-empty value disables ANSI colour.
 
@@ -19,6 +23,13 @@ schema and scoring model. See [docs/RELEASE-STRATEGY.md](docs/RELEASE-STRATEGY.m
   unchanged. Strict checks expose the signature outcome directly.
 
 ### Added
+
+- The [private history preview](apps/control-plane/PRIVATE.md) supports team
+  grants, one-time agent enrolment, explicit uploads, local object storage,
+  PostgreSQL jobs, comparisons and an audited API over a Unix socket.
+- `darcbench-rescore --html` exports an offline view of up to 50 files.
+  The service uses the same renderer. The HTTP client reuses the agent's
+  Hyper stack. PostgreSQL dependencies remain confined to the service.
 
 - [Offline batch rescoring](apps/control-plane/README.md) verifies each
   original model, checks summaries against retained repetitions, and writes

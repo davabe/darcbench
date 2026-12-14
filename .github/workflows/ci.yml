@@ -197,6 +197,9 @@ jobs:
       - name: End-to-end
         run: ./scripts/e2e.sh
 
+      - name: Private history with temporary PostgreSQL
+        run: ./scripts/check-private.sh
+
   lint-latest:
     name: Lint on latest stable (advisory)
     runs-on: ubuntu-latest

@@ -1,7 +1,11 @@
 # DARCBench control plane
 
-Phase 5 starts with a batch worker for signed, local JSON files. The hosted
-service, storage, registration and queue remain open.
+Two entry points share the same validation and scoring code.
+
+- `darcbench-rescore` checks local files and produces NDJSON or an offline view.
+- `darcbench-control` runs the [private history preview](PRIVATE.md), with
+  team keys, agent enrolment, resumable uploads, a PostgreSQL queue and an
+  [HTTP API](openapi.yaml) bound to a Unix socket. No public service is enabled.
 
 ## Rescore a corpus
 
@@ -42,10 +46,23 @@ record for each occurrence. Keep the immutable source bundle for verification.
 The derived card has no agent signature and grants no verification tier.
 `Partial` and `Custom` results remain useful for analysis. Neither is rankable.
 
+## Explore a batch visually
+
+```bash
+cargo run --locked --release -p darcbench-rescore -- --html corpus/2026-08/*.json > history.html
+```
+
+Open the file offline to compare the original and recalculated cards, or
+select two runs to see both under one target model. Each category uses its
+own scale. A missing score is shown as a dash. The view never ranks runs.
+It accepts at most 50 input files and keeps rejected records in the index.
+The Barlow Condensed font comes from the DARCBench site and includes its
+[OFL licence](view/BarlowCondensed-LICENSE.txt) in every export.
+
 ## Service design
 
 [ADR-0010](../../docs/adr/0010-control-plane-deployment.md) describes how this
-worker will fit into the hosted service. The CLI assumes a local operator
+worker fits into the planned hosted service. The CLI assumes a local operator
 selects input files. Public ingestion will need separate authentication,
 tenant isolation and admission limits before any job is enqueued.
 

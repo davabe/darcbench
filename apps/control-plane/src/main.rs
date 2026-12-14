@@ -1,7 +1,7 @@
 //! Offline batch entry point. One input yields one NDJSON record, including
 //! failures, so bad evidence cannot silently disappear from a corpus.
 
-mod job;
+use darcbench_rescore as job;
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -23,6 +23,9 @@ struct Args {
     /// Exact target model. The source model always comes from the signed bundle.
     #[arg(long, default_value = SCORING_MODEL_VERSION)]
     model: String,
+    /// Render an interactive offline snapshot of up to 50 inputs on stdout.
+    #[arg(long)]
+    html: bool,
     /// Local bundle files, processed in argument order.
     #[arg(required = true)]
     bundles: Vec<PathBuf>,
@@ -70,6 +73,11 @@ fn main() -> io::Result<ExitCode> {
         eprintln!("unsupported target model: {}", args.model);
         return Ok(ExitCode::from(2));
     };
+    if args.html && args.bundles.len() > 50 {
+        eprintln!("HTML snapshots support up to 50 inputs");
+        return Ok(ExitCode::from(2));
+    }
+    let mut rows = Vec::new();
     let mut out = io::stdout().lock();
     let mut exit = ExitCode::SUCCESS;
     // Use the input ordinal for diagnostics. A file name may disclose a home
@@ -84,8 +92,18 @@ fn main() -> io::Result<ExitCode> {
                 Record::Rejected { input, error }
             }
         };
+        if args.html {
+            rows.push(match &job {
+                Ok(card) => serde_json::json!({"result":card}),
+                Err(error) => serde_json::json!({"status":"rejected","error":error}),
+            });
+            continue;
+        }
         serde_json::to_writer(&mut out, &record)?;
         out.write_all(b"\n")?;
+    }
+    if args.html {
+        out.write_all(job::snapshot(&rows).as_bytes())?;
     }
     out.flush()?;
     Ok(exit)
