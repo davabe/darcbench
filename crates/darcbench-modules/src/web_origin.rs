@@ -637,14 +637,12 @@ fn server_tls(
     // features happen to be unified across whatever crates are in one cargo
     // invocation - a condition that can change without anyone touching this
     // file. Naming it makes the ADR's decision hold locally.
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|error| OriginError::Tls(error.to_string()))?
-    .with_no_client_auth()
-    .with_single_cert(vec![certificate_der.clone()], key_der)
-    .map_err(|error| OriginError::Tls(error.to_string()))?;
+    let mut config = rustls::ServerConfig::builder_with_provider(crate::tls_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| OriginError::Tls(error.to_string()))?
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate_der.clone()], key_der)
+        .map_err(|error| OriginError::Tls(error.to_string()))?;
 
     // Without this, a client that offers ALPN gets no protocol back and has to
     // guess; with it, the one protocol this origin speaks is stated. Session
@@ -1841,13 +1839,11 @@ mod tests {
         // connecting to 127.0.0.1 can verify.
         let mut roots = rustls::RootCertStore::empty();
         roots.add(origin.certificate_der().unwrap()).unwrap();
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let config = rustls::ClientConfig::builder_with_provider(crate::tls_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
 
         let name = rustls_pki_types::ServerName::try_from("127.0.0.1")
             .unwrap()

@@ -20,6 +20,8 @@
 //! consumer should be able to branch on.
 
 use darcbench_protocol::metrics::{MetricSample, Warning, WarningCode};
+use darcbench_protocol::stats::summarize;
+use serde_json::{json, Map, Value};
 
 use crate::module::{ModuleError, ModuleParams, ModuleReporter};
 
@@ -125,61 +127,162 @@ pub fn time_reps(
     unit: &str,
     completed_units: f64,
     total_units: f64,
-    mut run_rep: impl FnMut(u32) -> (f64, f64),
+    run_rep: impl FnMut(u32) -> (f64, f64),
 ) -> Result<RepOutcome, ModuleError> {
-    let total_reps = params.warmup_reps + params.measured_reps;
-    let mut samples = Vec::with_capacity(total_reps as usize);
-    let mut measured = Vec::with_capacity(params.measured_reps as usize);
-    let mut warnings = Vec::new();
+    // All I/O modules retain fixed budgets, even on an adaptive profile.
+    Repetitions::fixed(params).measure(
+        reporter,
+        metric_key,
+        unit,
+        completed_units,
+        total_units,
+        run_rep,
+    )
+}
 
-    for rep in 0..total_reps {
-        if reporter.is_cancelled() {
-            return Err(ModuleError::Cancelled);
-        }
-        let warmup = rep < params.warmup_reps;
-        let (value, duration_ms) = run_rep(rep);
+/// One policy per module run. A metric gets exactly one stability check at
+/// its planned sample count. No repeated peeking or best-of-two selection.
+pub(crate) struct Repetitions<'a> {
+    params: &'a ModuleParams,
+    bound: Option<f64>,
+    extended: Map<String, Value>,
+}
 
-        // A warm-up that came in short is expected - caches are still cold.
-        // A *measured* repetition that did is a calibration failure, and the
-        // sample is kept and flagged rather than silently trusted.
-        if !warmup && duration_ms < MIN_REP_MS {
-            warnings.push(Warning {
-                code: WarningCode::ValidationFailed,
-                message: format!(
-                    "repetition of `{metric_key}` completed in {duration_ms:.1} ms, below the \
-                     {MIN_REP_MS} ms floor; calibration failed to reach a trustworthy duration"
-                ),
-                metric_key: Some(metric_key.to_string()),
-            });
-        }
-
-        let progress = (completed_units + (rep + 1) as f64 / total_reps as f64) / total_units;
-        reporter.sample(
-            metric_key,
-            unit,
-            rep,
-            warmup,
-            value,
-            duration_ms,
-            progress.clamp(0.0, 1.0),
-        );
-
-        samples.push(MetricSample {
-            rep,
-            value,
-            duration_ms,
-            warmup,
-        });
-        if !warmup {
-            measured.push(value);
+impl<'a> Repetitions<'a> {
+    fn fixed(params: &'a ModuleParams) -> Self {
+        Self {
+            params,
+            bound: None,
+            extended: Map::new(),
         }
     }
 
-    Ok(RepOutcome {
-        samples,
-        measured,
-        warnings,
-    })
+    pub(crate) fn cpu_memory(params: &'a ModuleParams, bound: f64) -> Self {
+        Self {
+            bound: params.adaptive_cpu_memory.then_some(bound),
+            ..Self::fixed(params)
+        }
+    }
+
+    pub(crate) fn evidence(self) -> Value {
+        json!({
+            "base_reps": self.params.measured_reps,
+            "max_reps": u64::from(self.params.measured_reps) * if self.bound.is_some() { 2 } else { 1 },
+            "stability_bound": self.bound,
+            "extended": self.extended
+        })
+    }
+
+    fn check_base(&mut self, key: &str, measured: &[f64]) -> Result<Option<Warning>, ModuleError> {
+        let Some(bound) = self.bound else {
+            return Ok(None);
+        };
+        let initial = summarize(measured).ok_or_else(|| ModuleError::NoSamples(key.to_string()))?;
+        if !initial.is_unstable(bound) {
+            return Ok(None);
+        }
+
+        self.extended.insert(
+            key.to_string(),
+            json!({
+                "initial_cv": initial.cv,
+                "initial_relative_mad": initial.relative_mad(),
+                "additional_reps": self.params.measured_reps
+            }),
+        );
+        Ok(Some(Warning {
+            code: WarningCode::Informational,
+            metric_key: Some(key.to_string()),
+            message: format!(
+                "Initial spread exceeded the {:.0}% bound for `{key}`. Adding {} repetitions and retaining all samples.",
+                bound * 100.0, self.params.measured_reps
+            ),
+        }))
+    }
+
+    pub(crate) fn measure(
+        &mut self,
+        reporter: &dyn ModuleReporter,
+        metric_key: &str,
+        unit: &str,
+        completed_units: f64,
+        total_units: f64,
+        mut run_rep: impl FnMut(u32) -> (f64, f64),
+    ) -> Result<RepOutcome, ModuleError> {
+        let params = self.params;
+        let total_reps = u64::from(params.warmup_reps) + u64::from(params.measured_reps);
+        let budget = if self.bound.is_some() {
+            params.cpu_memory_rep_budget()
+        } else {
+            total_reps
+        };
+        let mut limit = u32::try_from(budget)
+            .map_err(|_| ModuleError::Precondition("repetition budget overflow".into()))?;
+        let mut samples = Vec::with_capacity(total_reps as usize);
+        let mut measured = Vec::with_capacity(params.measured_reps as usize);
+        let mut warnings = Vec::new();
+
+        let mut rep = 0;
+        while rep < limit {
+            if reporter.is_cancelled() {
+                return Err(ModuleError::Cancelled);
+            }
+            let warmup = rep < params.warmup_reps;
+            let (value, duration_ms) = run_rep(rep);
+
+            // A warm-up that came in short is expected - caches are still cold.
+            // A *measured* repetition that did is a calibration failure, and the
+            // sample is kept and flagged rather than silently trusted.
+            if !warmup && duration_ms < MIN_REP_MS {
+                warnings.push(Warning {
+                    code: WarningCode::ValidationFailed,
+                    message: format!(
+                        "repetition of `{metric_key}` completed in {duration_ms:.1} ms, below the \
+                     {MIN_REP_MS} ms floor; calibration failed to reach a trustworthy duration"
+                    ),
+                    metric_key: Some(metric_key.to_string()),
+                });
+            }
+
+            samples.push(MetricSample {
+                rep,
+                value,
+                duration_ms,
+                warmup,
+            });
+            if !warmup {
+                measured.push(value);
+            }
+            // Decide before reporting the last base sample. A stable metric
+            // finishes its slice here. An extended metric still has room to
+            // advance, without walking progress backwards or repeating warm-ups.
+            if u64::from(rep + 1) == total_reps {
+                if let Some(warning) = self.check_base(metric_key, &measured)? {
+                    reporter.warn(warning.clone());
+                    warnings.push(warning);
+                } else {
+                    limit = rep + 1;
+                }
+            }
+            let progress = (completed_units + (rep + 1) as f64 / limit as f64) / total_units;
+            reporter.sample(
+                metric_key,
+                unit,
+                rep,
+                warmup,
+                value,
+                duration_ms,
+                progress.clamp(0.0, 1.0),
+            );
+            rep += 1;
+        }
+
+        Ok(RepOutcome {
+            samples,
+            measured,
+            warnings,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -290,11 +393,92 @@ mod tests {
         ModuleParams {
             warmup_reps: warmup,
             measured_reps: measured,
+            adaptive_cpu_memory: false,
             target_rep_ms: 100,
             threads: 1,
             facts: Default::default(),
             scratch_dir: None,
         }
+    }
+
+    #[test]
+    fn only_standard_and_deep_budget_for_a_second_cpu_memory_batch() {
+        use darcbench_protocol::Profile::*;
+        for (profile, budget) in [
+            (Quick, 6),
+            (ReadOnly, 6),
+            (Endurance, 6),
+            (Custom, 6),
+            (WebOnly, 9),
+            (Standard, 16),
+            (Deep, 25),
+        ] {
+            let p = ModuleParams::for_profile(profile);
+            assert_eq!(p.cpu_memory_rep_budget(), budget, "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn a_single_spike_does_not_buy_a_second_batch() {
+        let p = ModuleParams::for_profile(darcbench_protocol::Profile::Standard);
+        let mut policy = Repetitions::cpu_memory(&p, 0.15);
+        let result = policy
+            .measure(&NullReporter::default(), "test", "u", 0.0, 1.0, |i| {
+                (if i == 3 { 1.0 } else { 100.0 }, 50.0)
+            })
+            .expect("sample");
+        assert_eq!(result.measured.len(), 7);
+        assert!(summarize(&result.measured).unwrap().cv.unwrap() > 0.15);
+        assert!(result.warnings.is_empty());
+        assert_eq!(policy.evidence()["extended"], json!({}));
+    }
+
+    #[test]
+    fn unstable_runs_extend_once_and_keep_the_first_batch_and_short_samples() {
+        let p = ModuleParams::for_profile(darcbench_protocol::Profile::Deep);
+        let mut policy = Repetitions::cpu_memory(&p, 0.15);
+        let noisy = |i| (10.0 * i as f64, if i == 3 { 12.0 } else { 50.0 });
+        let result = policy
+            .measure(&NullReporter::default(), "test", "u", 0.0, 1.0, noisy)
+            .expect("sample");
+        assert_eq!(result.measured.len(), 22);
+        assert_eq!(result.samples.len(), 25);
+        assert!(result
+            .samples
+            .iter()
+            .enumerate()
+            .all(|(i, s)| s.rep as usize == i && s.warmup == (i < 3)));
+        assert_eq!(result.measured[0], 30.0);
+        assert_eq!(result.measured[21], 240.0);
+        let summary = summarize(&result.measured).unwrap();
+        assert_eq!(summary.median, 135.0);
+        assert!(summary.is_unstable(0.15));
+        assert_eq!(result.warnings.len(), 2);
+        assert_eq!(result.warnings[0].code, WarningCode::ValidationFailed);
+        let initial = summarize(&result.measured[..11]).unwrap();
+        let evidence = policy.evidence();
+        assert_eq!(
+            evidence["extended"]["test"]["initial_cv"],
+            json!(initial.cv)
+        );
+        assert_eq!(evidence["extended"]["test"]["additional_reps"], 11);
+        assert_eq!(evidence["max_reps"], 22);
+        let io = time_reps(&p, &NullReporter::default(), "io", "u", 0.0, 1.0, noisy).unwrap();
+        assert_eq!(io.measured.len(), 11);
+    }
+
+    #[test]
+    fn operator_cancellation_interrupts_the_extra_batch() {
+        let p = ModuleParams::for_profile(darcbench_protocol::Profile::Standard);
+        let reporter = NullReporter::default();
+        let mut policy = Repetitions::cpu_memory(&p, 0.15);
+        let result = policy.measure(&reporter, "test", "u", 0.0, 1.0, |i| {
+            if i == 9 {
+                reporter.cancel();
+            }
+            (10.0 * i as f64, 50.0)
+        });
+        assert!(matches!(result, Err(ModuleError::Cancelled)));
     }
 
     #[test]
@@ -385,6 +569,23 @@ mod tests {
             "progress must advance"
         );
         assert!(seen.iter().all(|p| (0.5..=0.75).contains(p)), "{seen:?}");
+
+        let p = ModuleParams::for_profile(darcbench_protocol::Profile::Standard);
+        let mut policy = Repetitions::cpu_memory(&p, 0.15);
+        let recorder = Recorder::default();
+        policy
+            .measure(&recorder, "noisy", "u", 0.0, 2.0, |i| {
+                (10.0 * i as f64, 50.0)
+            })
+            .unwrap();
+        policy
+            .measure(&recorder, "stable", "u", 1.0, 2.0, |_| (10.0, 50.0))
+            .unwrap();
+        let seen = recorder.0.lock().unwrap();
+        assert_eq!(seen.len(), 16 + 9);
+        assert_eq!(seen[15], 0.5);
+        assert_eq!(seen[24], 1.0);
+        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]

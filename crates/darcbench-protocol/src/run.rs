@@ -167,9 +167,9 @@ impl fmt::Display for Profile {
 pub enum ResultState {
     /// Never left the machine. No claims made.
     Local,
-    /// Uploaded with a valid agent signature, nothing else checked.
+    /// Signed by the agent, without a qualifying server verdict.
     SelfReported,
-    /// Server recomputed every score from raw metrics and all invariants held.
+    /// The server confirmed a calibrated standard total from raw metrics.
     Validated,
     /// Validated, plus the run carried a server-issued nonce and run token, and
     /// the agent build hash matched a published release.

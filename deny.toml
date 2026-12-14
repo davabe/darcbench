@@ -16,6 +16,8 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.9
+# ADR-0009. Only this service may use AGPL, never a shared dependency.
+exceptions = [{ name = "darcbench-rescore", allow = ["AGPL-3.0-only"] }]
 
 [bans]
 multiple-versions = "warn"

@@ -293,7 +293,9 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, ModuleError> {
                 .into(),
         ));
     }
-    let mut config = rustls::ClientConfig::builder()
+    let mut config = rustls::ClientConfig::builder_with_provider(crate::tls_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| ModuleError::Precondition(format!("TLS configuration failed: {error}")))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     // Every handshake must be a full one. With resumption on, the first
@@ -1196,6 +1198,7 @@ mod tests {
         ModuleParams {
             warmup_reps: 1,
             measured_reps: 5,
+            adaptive_cpu_memory: false,
             target_rep_ms: 200,
             threads: 1,
             facts: Default::default(),

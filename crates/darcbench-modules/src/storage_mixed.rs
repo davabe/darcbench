@@ -1289,6 +1289,7 @@ mod tests {
         ModuleParams {
             warmup_reps: 1,
             measured_reps: 5,
+            adaptive_cpu_memory: false,
             target_rep_ms: 25,
             threads: 2,
             facts: MachineFacts {

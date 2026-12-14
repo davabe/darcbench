@@ -53,6 +53,11 @@ so.
 | **DARC-REF-1 calibration on physical hardware** | L | 3 ew + hardware |
 | ✅ Radar / balance visualisation, run-to-run comparison in the UI | M | 2 ew |
 
+**Measurement update.** Version 1.1.0 of both CPU and memory modules
+adds [bounded adaptive sampling](BENCHMARK-METHODOLOGY.md#dynamic-repetition-for-cpu-and-memory)
+for standard and deep. The engine keeps all observations and reserves the
+maximum repetition budget at preflight. The scoring model is unchanged.
+
 **Delivered so far:** `memory.bandwidth@1.0.0` — thirteen metrics across seven
 access patterns, working sets sized from the host's own cache topology at four
 times last-level cache and capped at 25% of available memory, with a
@@ -1096,17 +1101,43 @@ a WordPress run verifies the installation before recording anything.
 
 ---
 
-## Phase 5 — Control plane
+## Phase 5 — Control plane · In progress
 
 | Deliverable | Complexity | Estimate |
 |---|---|---|
 | Accounts, organisations, teams, RBAC | L | 3 ew |
 | Agent registration and enrolment | M | 2 ew |
 | Resumable bundle upload, object storage | M | 2 ew |
-| Server-side validation and rescoring jobs | M | 2 ew |
+| Validation and rescoring jobs (private PostgreSQL worker delivered) | M | 2 ew |
 | Historical views and comparisons | L | 3 ew |
 | Remote run initiation (agent-pull, never server-push) | M | 2 ew |
 | OpenAPI document, API keys, rate limits, audit log | M | 2 ew |
+
+**Delivered locally.** The [batch worker](../apps/control-plane/README.md)
+verifies the six signed August bundles against `dbs/0.1.0-dev` and can rescore
+them under `dbs/0.2.0-dev` without changing the originals. Of 240 metrics,
+213 have repetitions from which the worker can rebuild a summary. The other
+27 carry only a summary. All six runs remain `Partial`. Neither model is
+calibrated.
+
+**Private service preview.** [Private history](../apps/control-plane/PRIVATE.md)
+binds one API key to one role on one team. An agent proves possession of its
+Ed25519 key to redeem an invitation. The operator selects each upload.
+Resumable staging, the queue and the versioned results are PostgreSQL-backed.
+A local create-only object store keeps the signed evidence outside the index.
+The authenticated API includes history, side-by-side comparisons, key rotation,
+rate limits, audit events and an interactive HTML export. The same view works
+offline on the field corpus. The [OpenAPI contract](../apps/control-plane/openapi.yaml)
+covers the private endpoints. Storage quotas reserve the full declared size
+per team and agents can cancel incomplete uploads. The local database
+operator can recover an existing owner key with an audited two-step command.
+
+**Remaining for Phase 5.** The current transport is a private Unix socket.
+Network deployment, S3-compatible storage, multi-team sessions and retention
+still need work. Remote initiation remains
+open. It must use agent polling with explicit local consent and the same
+preflight as a local run. Calibration and anti-replay still gate any public
+ranking.
 
 **Exit criteria:** a bundle uploaded from an agent is independently rescored
 server-side; remote runs work without any inbound connection to the agent.
@@ -1232,7 +1263,10 @@ one moves scores, and none of them is answered by running the calibration.
 - **A minimum-passes floor for `memory.bandwidth`.** On the largest host the
   calibrator sized one metric at a single pass per repetition, which leaves no
   internal averaging - and that host is the one whose memory module tripped the
-  variance bound.
+  variance bound. In the archived H3 runs, the one-pass metric
+  `random_read.single` had a CV of 5.7% in quick and 3.9% in deep. Both
+  are below the 15% limit. The archive alone cannot establish whether a
+  higher floor would help, so retain the calibrated count for now.
 - **~~Robust stability judgement.~~ Done.** `Summary::is_unstable` requires the
   spread to be wide *and* the robust spread - a median absolute deviation,
   scaled so one bound judges both - to agree. Over five repeated runs on one

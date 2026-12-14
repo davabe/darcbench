@@ -1,0 +1,36 @@
+[package]
+name = "darcbench-rescore"
+description = "Offline validation and rescoring worker for the DARCBench control plane."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "AGPL-3.0-only"
+repository.workspace = true
+authors.workspace = true
+publish = false
+default-run = "darcbench-rescore"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+axum.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+# ADR-0010. Kept out of the agent and shared crates.
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+clap.workspace = true
+darcbench-protocol.workspace = true
+darcbench-report.workspace = true
+darcbench-scoring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "darcbench-control"
+path = "src/control/main.rs"

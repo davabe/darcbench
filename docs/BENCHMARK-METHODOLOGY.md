@@ -38,12 +38,12 @@ approximately `target_rep_ms` (200 ms quick, 300 ms standard, 500 ms deep).
 Fixing the iteration count instead would mean a fast server finishing a
 repetition in a few milliseconds, where timer granularity, scheduler ticks and
 interrupt coalescing are a large fraction of the measurement. Calibration starts
-at one iteration and doubles until the measurement exceeds a quarter of the
-target, then extrapolates linearly — so a slow or throttled machine is never
+at one iteration and grows by a factor of 2 to 16 until the probe takes at
+least a quarter of the target, then extrapolates linearly — so a slow or throttled machine is never
 asked to do an enormous amount of work just to discover that it is slow.
 
-A repetition shorter than **20 ms** is rejected with a `ValidationFailed`
-warning: below that, the clock is measuring itself.
+The harness retains measured repetitions shorter than **20 ms** and flags
+them with `ValidationFailed`. The warning survives any subsequent extension.
 
 Because throughput (work ÷ time) is reported rather than elapsed time, differing
 iteration counts across machines do not affect comparability. Within a single
@@ -51,7 +51,7 @@ run, the count is fixed across all repetitions of a metric.
 
 ### Warm-up and measurement
 
-| Profile | Warm-up | Measured | Target rep | Passes |
+| Profile | Warm-up | Base measured | Target rep | Passes |
 |---|---:|---:|---:|---|
 | quick | 1 | 5 | 200 ms | one |
 | standard / web | 2 | 7 | 300 ms | one |
@@ -90,15 +90,31 @@ Implemented in `darcbench-protocol::stats`.
 - **Aggregation across metrics**: geometric mean, never arithmetic. See
   `docs/SCORING-SYSTEM.md`.
 
-### Dynamic repetition (Phase 2)
+### Dynamic repetition for CPU and memory
 
-Following the Phoronix Test Suite's approach
-([phoronix-test-suite.com](https://www.phoronix-test-suite.com/?k=features),
-accessed 2026-08-03), a module whose CV exceeds its declared bound will re-run
-up to twice its base repetition count. DARCBench differs in one respect: the
-final CV is still published. PTS uses the threshold to reach a stable number;
-DARCBench uses it to reach a stable number *and then tells you how hard that
-was*.
+Starting at module version 1.1.0, `cpu.mixed` and `memory.bandwidth` check
+each metric once after its base sample count in `standard` and `deep`.
+The shared `Summary::is_unstable` rule requires both CV and relative scaled
+MAD to exceed the module bound (15%). If dispersion is broad, the harness
+appends one equal batch with the same calibrated work and no second warm-up.
+
+| Profile | Base | Maximum measured per metric |
+|---|---:|---:|
+| standard | 7 | 14 |
+| deep | 11 | 22 |
+
+All measured samples from both batches feed the median, CV, outliers and
+final stability decision. A noisy second batch cannot trigger a third.
+The initial CV, relative scaled MAD and additional count are stored under
+`context.sampling.extended` by metric key. The initial decision also emits
+an informational warning. An unstable combined sample still produces a
+high-variance warning. The interval for the median remains descriptive.
+Nominal fixed-sample coverage is unverified under this stopping rule.
+
+Preflight budgets for the maximum sample count. Cancellation is checked
+before each repetition. Quick, read-only, custom, web-only and endurance
+profiles keep their fixed counts. No network transfer, filesystem write or
+other I/O workload receives additional repetitions from this policy.
 
 ### Endurance: cycles, not longer repetitions · implemented
 
@@ -248,12 +264,13 @@ sets must exceed last-level cache by a documented multiple, buffers must be
 touched before timing, and the cache topology captured in inventory is used to
 size them.
 
-**As implemented** (`memory.bandwidth@1.0.0`): the documented multiple is **4×
-last-level cache per thread**, clamped to `[32 MiB, 256 MiB]` and then to 25% of
-`MemAvailable` divided across threads — because a benchmark that pushes a live
-host into swap is an outage *and* measures the swap device. When the budget
-cannot afford at least 2× cache the run says so, and the result is downgraded
-rather than published as a DRAM figure. Buffers are written once before any
+The `memory.bandwidth@1.1.0` module targets **4× last-level cache** per
+single-thread buffer or across all threads for the parallel shape. A single
+buffer targets 32 to 512 MiB. Parallel slices target at least 4× private L2
+before the 512 MiB per-thread ceiling and the shared memory budget apply.
+The budget caps the three live Triad buffers at 25% of available memory,
+subject to a minimum page per buffer. If a shape cannot reach 2× LLC, the
+module flags possible cache contamination. Buffers are written once before any
 timing, so page faults and NUMA first-touch placement are paid for outside the
 measured region, and they are reused across repetitions so allocation never
 lands inside one. Latency uses a Sattolo shuffle, which yields a single

@@ -8,7 +8,54 @@ schema and scoring model. See [docs/RELEASE-STRATEGY.md](docs/RELEASE-STRATEGY.m
 
 ## [Unreleased]
 
+### Changed
+
+- Building from source now requires Rust 1.89 or newer for rusqlite 0.41.
+  The pinned toolchain stays at 1.97.1. Updated the locked SQLite, Ed25519,
+  Rustls, WebPKI and JSON dependencies following the CI advisory audit.
+
+### Fixed
+
+- Verification now checks the displayed key fingerprint against the full
+  public key and uses strict Ed25519 verification. The six field bundles
+  continue to verify without changes.
+
+- Setting `NO_COLOR=1` no longer stops the CLI at argument parsing. Any
+  non-empty value disables ANSI colour.
+
+- Validator `dbv/0.2.0` keeps uncalibrated totals out of `Validated`.
+  Offline verification now has an explicit `SelfReported` ceiling, including
+  for future calibrated models. Existing signatures and score formulas are
+  unchanged. Strict checks expose the signature outcome directly.
+
 ### Added
+
+- `cpu.mixed` and `memory.bandwidth` 1.1.0 append one bounded batch for
+  unstable metrics in standard and deep. All repetitions are retained.
+  Preflight includes the possible extra time. Code constructing `ModuleParams`
+  directly must set `adaptive_cpu_memory`. Profile constructors set it automatically.
+
+- Offline and team history exports can print the selected run or comparison
+  as an A4 score sheet with source IDs and UTC timestamps.
+
+- Local administrators can recover a team owner credential with a preview,
+  single-use confirmation and private file output. This retires the old key
+  and that owner's pending invitations without changing enrolled agents.
+
+- Private teams now have configurable upload quotas, a storage summary and
+  `connect cancel` for releasing the agent's unfinished transfers.
+
+- The [private history preview](apps/control-plane/PRIVATE.md) supports team
+  grants, one-time agent enrolment, explicit uploads, local object storage,
+  PostgreSQL jobs, comparisons and an audited API over a Unix socket.
+- `darcbench-rescore --html` exports an offline view of up to 50 files.
+  The service uses the same renderer. The HTTP client reuses the agent's
+  Hyper stack. PostgreSQL dependencies remain confined to the service.
+
+- [Offline batch rescoring](apps/control-plane/README.md) verifies each
+  original model, checks summaries against retained repetitions, and writes
+  both score cards to NDJSON. The command reports each rejection and continues
+  with subsequent files. This is the first part of Phase 5.
 
 **The dashboard has tests, and CI runs them**
 - 68 Vitest tests under `apps/web/src/*.test.ts(x)`, on jsdom, against the same

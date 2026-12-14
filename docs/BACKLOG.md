@@ -39,8 +39,11 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       currently reasoned, not fitted. Any change is a scoring major bump.
 - [ ] **Fit `cv_ceiling` and `weak_link_cap_factor` to a real corpus.** Both are
       published judgement calls today.
-- [ ] Dynamic repetition: re-run a module whose CV exceeds its bound, up to a
-      bounded multiple, while still publishing the final CV.
+- [x] Bounded dynamic repetition for CPU and memory in standard and deep.
+      Only unstable metrics get a second batch. Keep both batches and publish
+      initial dispersion alongside the final statistics.
+- [ ] Validate the sampling policy on repeated physical hosts. Extending
+      I/O workloads would require separate disk, traffic and runtime budgets.
 - [ ] Working-set sizing derived from measured cache topology rather than
       constants, for the memory module.
 - [x] ~~Steady-state detection for storage~~ — the drift between the first and

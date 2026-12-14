@@ -127,8 +127,8 @@ at full load for a week.
 `202 Accepted`:
 ```json
 { "run_id": "run_...", "profile": "quick",
-  "modules": [{"id": "cpu.mixed", "version": "1.0.1"},
-              {"id": "memory.bandwidth", "version": "1.0.0"},
+  "modules": [{"id": "cpu.mixed", "version": "1.1.0"},
+              {"id": "memory.bandwidth", "version": "1.1.0"},
               {"id": "storage.mixed", "version": "1.0.0"}],
   "events_url": "/api/v1/runs/run_.../events" }
 ```
@@ -220,9 +220,10 @@ There is no endpoint that accepts a command, a filesystem path, a URL or a
 hostname. Module ids resolve against a compile-time allow-list. See
 [THREAT-MODEL.md](THREAT-MODEL.md) (T-AGENT-RCE, T-AMPLIFY).
 
-## Not yet implemented
+## Private control plane
 
-Rate limiting (single-user loopback service today), OpenAPI document generation,
-and pagination (run counts are small). All are Phase 5 items tracked in
-[BACKLOG.md](BACKLOG.md), and the control-plane API — registration, upload,
-comparisons, leaderboards, fleets — is specified there rather than here.
+The agent's loopback API remains separate. The optional private service uses
+its own Unix socket, credentials, routes, rate limits and cursor pagination.
+See the [OpenAPI document](../apps/control-plane/openapi.yaml) and
+[private deployment guide](../apps/control-plane/PRIVATE.md). There is no
+leaderboard or remote command route.

@@ -60,7 +60,7 @@ use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
 use darcbench_protocol::stats::{outlier_indices, summarize};
 use darcbench_protocol::ModuleId;
 
-use crate::harness::{calibrate_with, time_reps};
+use crate::harness::{calibrate_with, Repetitions};
 use crate::module::{
     BenchmarkModule, MachineFacts, ModuleError, ModuleManifest, ModuleOutput, ModuleParams,
     ModuleReporter, SafetyClass,
@@ -68,7 +68,9 @@ use crate::module::{
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.0";
+/// Version 1.1 records bounded repeat sampling. The kernel, units, corpus,
+/// per-repetition sizing and score anchors are unchanged.
+pub const VERSION: &str = "1.1.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -757,7 +759,7 @@ impl BenchmarkModule for MemoryBandwidth {
             .iter()
             .map(|a| if a.has_multi_shape() { 2 } else { 1 })
             .sum();
-        let reps = (params.warmup_reps + params.measured_reps) as u64;
+        let reps = params.cpu_memory_rep_budget();
         // Plus roughly two repetitions per shape for calibration, and a
         // second per shape for allocating and first-touching the buffers.
         (shapes * (reps + 2) * params.target_rep_ms).div_ceil(1000) + shapes
@@ -778,6 +780,7 @@ impl BenchmarkModule for MemoryBandwidth {
         let mut metrics = Vec::new();
         let mut warnings = Vec::new();
         let mut calibration = serde_json::Map::new();
+        let mut repetitions = Repetitions::cpu_memory(params, self.manifest.stability_cv_bound);
 
         if plan.llc_assumed {
             warnings.push(Warning {
@@ -866,8 +869,7 @@ impl BenchmarkModule for MemoryBandwidth {
                     serde_json::Value::from(passes),
                 );
 
-                let outcome = time_reps(
-                    params,
+                let outcome = repetitions.measure(
                     reporter,
                     &metric_key,
                     access.unit(),
@@ -950,6 +952,7 @@ impl BenchmarkModule for MemoryBandwidth {
                 None => serde_json::Value::Null,
             },
         );
+        context.insert("sampling".into(), repetitions.evidence());
         context.insert("calibration".into(), serde_json::Value::Object(calibration));
 
         // The cache/DRAM cliff: how much faster the same scan is when it fits.
@@ -1008,6 +1011,7 @@ mod tests {
         ModuleParams {
             warmup_reps: 1,
             measured_reps: 5,
+            adaptive_cpu_memory: false,
             target_rep_ms: 25,
             threads: 2,
             // A small but realistic machine. `available_bytes` is deliberately

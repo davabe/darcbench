@@ -416,7 +416,9 @@ pub(crate) fn tls_config(
     roots.add(certificate).map_err(|error| {
         ModuleError::Precondition(format!("origin certificate rejected: {error}"))
     })?;
-    let config = rustls::ClientConfig::builder()
+    let config = rustls::ClientConfig::builder_with_provider(crate::tls_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|error| ModuleError::Precondition(format!("TLS configuration failed: {error}")))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     Ok(Arc::new(config))

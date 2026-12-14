@@ -23,7 +23,8 @@ to end, honest about what it is not.**
 |---|---|
 | ✅ Working | Agent, embedded dashboard, live event streaming, cancellation, eleven modules (`cpu.mixed`, `memory.bandwidth`, `storage.mixed`, `network.transfer`, `web.static`, `php.runtime`, `node.runtime`, `database.oltp`, `database.cache`, `wordpress.site`, `deployment.container`), every profile, scoring pipeline, signed result bundles, HTML/JSON/NDJSON reports, tamper detection, external load-generator mode, reverse-proxy integration |
 | ⚠️ Not calibrated | The scoring model `dbs/0.2.0-dev` has **not** been calibrated against reference hardware. Raw measurements are real; scores are development output |
-| ⏳ Not built yet | The control plane (Phase 5) and everything that depends on it: verification tiers above `Local`, public results, leaderboards |
+| Phase 5 in progress | [Private history](apps/control-plane/PRIVATE.md), agent enrolment, resumable uploads, independent rescoring and offline comparisons |
+| ⏳ Not built yet | Public service, remote run initiation, server verification tiers, public results and leaderboards |
 
 Every score this build produces is flagged `uncalibrated`. A `standard` run on a
 healthy machine completes with every required category measured; it still
@@ -83,7 +84,7 @@ The toolchains are pinned, so you do not choose versions:
 | pnpm | `packageManager` in [`apps/web/package.json`](apps/web/package.json) | 11.20.0 — pnpm ≥ 10 self-selects it |
 
 Both pins are verified in CI: a job fails if the running version is not the
-pinned one. The Rust pin is *not* the MSRV — `rust-version = "1.88"` in
+pinned one. The Rust pin is *not* the MSRV — `rust-version = "1.89"` in
 `Cargo.toml` is the minimum a consumer needs. The pin is the single version we
 all build, lint and test with, so nobody sees diagnostics nobody else sees.
 
@@ -166,7 +167,7 @@ authentication, on any interface.**
 ### Verify a result
 
 ```bash
-./target/release/darcbench verify ~/.local/state/darcbench/runs/run_*/bundle.json
+./target/release/darcbench verify corpus/2026-08/run_50437d01997f7a2810a44842f0376235.json
 ```
 
 ```
@@ -175,7 +176,17 @@ authentication, on any interface.**
   verdict          Partial
 ```
 
-Change one number in that file and both lines turn red.
+Changing a score breaks both checks. A successful offline check can earn at
+most `SelfReported`. A server can only award `Validated` to a calibrated
+standard total.
+
+To check a whole corpus and keep both the original and derived cards, use
+the [batch worker](apps/control-plane/README.md).
+
+```bash
+cargo run --locked --release -p darcbench-rescore -- corpus/2026-08/*.json
+cargo run --locked --release -p darcbench-rescore -- --html corpus/2026-08/*.json > history.html
+```
 
 ---
 
@@ -194,6 +205,9 @@ darcbench status              recent runs
 darcbench compare <a> <b>     two runs, metric by metric
 darcbench report [run_id]     stored bundle, or --html
 darcbench verify <bundle>     signature + score recomputation
+darcbench connect identity    local public key for optional private enrolment
+darcbench connect enrol       redeem an invitation over a Unix socket
+darcbench connect upload      send one signed bundle to private history
 darcbench prune               retention policy; reports unless --confirm
 darcbench uninstall           reports what it would remove; --confirm to do it
 ```
@@ -243,7 +257,7 @@ crates/
   darcbench-agent/      CLI, dashboard server, orchestration, preflight
 apps/
   web/                  React + TypeScript dashboard, compiled into the binary
-  control-plane/        Phase 5, not started
+  control-plane/        Phase 5 private service and offline batch worker
 benchmarks/             machine-readable module manifests
 docs/                   methodology, architecture, threat model, ADRs
 scripts/ tests/         validation and end-to-end checks

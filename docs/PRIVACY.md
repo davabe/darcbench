@@ -103,8 +103,14 @@ on an unfamiliar server opens no outbound connection at all.
 
 ## Connected mode (Phase 5)
 
-Opt-in, per run. What is uploaded is exactly the bundle, already redacted at
-serialisation time. Additionally:
+[Private history](../apps/control-plane/PRIVATE.md) is opt-in per file. The
+agent verifies the signed bundle and serialises its typed fields again under
+redaction. The service stores this compact representation. Free text from
+older agents may still contain identifying information. Review it before
+uploading. The service also stores the account and agent labels supplied
+by the operator, public keys, API key hashes and an audit of committed changes.
+
+The following requirements apply to future public sharing.
 
 - Public sharing is a separate, explicit action; uploading is not publishing.
 - Unpublishing removes the public page. The underlying evidence is retained for
