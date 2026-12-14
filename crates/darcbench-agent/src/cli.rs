@@ -23,7 +23,9 @@ pub(crate) struct Cli {
     pub(crate) json: bool,
 
     /// Disable ANSI colour. Also honoured via the NO_COLOR environment variable.
-    #[arg(long, global = true, env = "NO_COLOR")]
+    // NO_COLOR=1 is a common setting. Clap's bool parser rejects it before
+    // dispatching any command, so use the non-empty value as the default.
+    #[arg(long, global = true, default_value_t = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()))]
     pub(crate) no_color: bool,
 
     /// Never prompt; fail instead of asking. Implied by --json.

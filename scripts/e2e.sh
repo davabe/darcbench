@@ -137,6 +137,7 @@ grep -qE 'https?://' "$RUN_DIR/report.html" && bad "report references an externa
 echo
 echo "Verification"
 try "honest bundle verifies" "$BIN" verify "$RUN_DIR/bundle.json"
+try "NO_COLOR=1 accepts a signed bundle" env NO_COLOR=1 "$BIN" verify "$RUN_DIR/bundle.json"
 
 python3 -c "
 import json

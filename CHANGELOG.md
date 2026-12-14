@@ -10,6 +10,9 @@ schema and scoring model. See [docs/RELEASE-STRATEGY.md](docs/RELEASE-STRATEGY.m
 
 ### Fixed
 
+- Setting `NO_COLOR=1` no longer stops the CLI at argument parsing. Any
+  non-empty value disables ANSI colour.
+
 - Validator `dbv/0.2.0` keeps uncalibrated totals out of `Validated`.
   Offline verification now has an explicit `SelfReported` ceiling, including
   for future calibrated models. Existing signatures and score formulas are
