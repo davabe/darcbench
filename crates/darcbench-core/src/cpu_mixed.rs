@@ -37,7 +37,7 @@ use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
 use darcbench_protocol::stats::{outlier_indices, summarize};
 use darcbench_protocol::ModuleId;
 
-use crate::harness::{calibrate_with, time_reps};
+use crate::harness::{calibrate_with, Repetitions};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
     SafetyClass,
@@ -51,7 +51,9 @@ use crate::workloads::{cpu_workloads, Workload};
 /// is work over time and so is independent of the count chosen - so results
 /// stay comparable with `1.0.0` per the compatibility table in
 /// `docs/BENCHMARK-MODULE-SPEC.md`.
-pub const VERSION: &str = "1.0.1";
+/// Version 1.1 records bounded repeat sampling. The kernel, units, corpus,
+/// per-repetition sizing and score anchors are unchanged.
+pub const VERSION: &str = "1.1.0";
 
 #[derive(Debug)]
 pub struct CpuMixed {
@@ -137,7 +139,7 @@ impl BenchmarkModule for CpuMixed {
     fn estimated_duration_s(&self, params: &ModuleParams) -> u64 {
         let workloads = 5u64;
         let shapes = 2u64;
-        let reps = (params.warmup_reps + params.measured_reps) as u64;
+        let reps = params.cpu_memory_rep_budget();
         // Plus a calibration allowance of roughly two repetitions per shape.
         let reps_total = workloads * shapes * (reps + 2);
         (reps_total * params.target_rep_ms).div_ceil(1000)
@@ -158,6 +160,7 @@ impl BenchmarkModule for CpuMixed {
         let mut metrics = Vec::new();
         let mut warnings = Vec::new();
         let mut calibration = serde_json::Map::new();
+        let mut repetitions = Repetitions::cpu_memory(params, self.manifest.stability_cv_bound);
 
         for workload in &workloads {
             for (shape_name, shape_threads) in shapes {
@@ -177,8 +180,7 @@ impl BenchmarkModule for CpuMixed {
                     serde_json::Value::from(iterations),
                 );
 
-                let outcome = time_reps(
-                    params,
+                let outcome = repetitions.measure(
                     reporter,
                     &metric_key,
                     workload.unit(),
@@ -241,6 +243,7 @@ impl BenchmarkModule for CpuMixed {
                 std::env::consts::OS
             )),
         );
+        context.insert("sampling".into(), repetitions.evidence());
         context.insert("calibration".into(), serde_json::Value::Object(calibration));
 
         // Which hardware paths this CPU offered the workloads, and a warning
@@ -434,6 +437,7 @@ mod tests {
         ModuleParams {
             warmup_reps: 1,
             measured_reps: 5,
+            adaptive_cpu_memory: false,
             target_rep_ms: 25,
             threads: 2,
             facts: Default::default(),

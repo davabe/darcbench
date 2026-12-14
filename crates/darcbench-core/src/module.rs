@@ -98,8 +98,10 @@ pub struct MachineFacts {
 pub struct ModuleParams {
     /// Untimed repetitions used to warm caches, branch predictors and clocks.
     pub warmup_reps: u32,
-    /// Timed repetitions that feed the statistics.
+    /// Base number of timed repetitions that feed the statistics.
     pub measured_reps: u32,
+    /// Allow CPU and memory to append one equal batch for an unstable metric.
+    pub adaptive_cpu_memory: bool,
     /// Target wall-clock duration of a single repetition, in milliseconds.
     ///
     /// Work sizes are calibrated to hit this, so a fast machine does *more*
@@ -150,11 +152,18 @@ impl ModuleParams {
         Self {
             warmup_reps,
             measured_reps,
+            adaptive_cpu_memory: matches!(profile, Profile::Standard | Profile::Deep),
             target_rep_ms,
             threads: 0,
             facts: MachineFacts::default(),
             scratch_dir: None,
         }
+    }
+
+    /// Budget for one CPU or memory shape, including warm-up and any extension.
+    pub(crate) fn cpu_memory_rep_budget(&self) -> u64 {
+        u64::from(self.warmup_reps)
+            + u64::from(self.measured_reps) * if self.adaptive_cpu_memory { 2 } else { 1 }
     }
 
     /// Attaches the machine facts discovered by the agent's inventory pass.
@@ -380,6 +389,7 @@ mod tests {
         let p = ModuleParams {
             warmup_reps: 1,
             measured_reps: 5,
+            adaptive_cpu_memory: false,
             target_rep_ms: 100,
             threads: 0,
             facts: MachineFacts::default(),

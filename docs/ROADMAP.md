@@ -53,6 +53,11 @@ so.
 | **DARC-REF-1 calibration on physical hardware** | L | 3 ew + hardware |
 | ✅ Radar / balance visualisation, run-to-run comparison in the UI | M | 2 ew |
 
+**Measurement update.** Version 1.1.0 of both CPU and memory modules
+adds [bounded adaptive sampling](BENCHMARK-METHODOLOGY.md#dynamic-repetition-for-cpu-and-memory)
+for standard and deep. The engine keeps all observations and reserves the
+maximum repetition budget at preflight. The scoring model is unchanged.
+
 **Delivered so far:** `memory.bandwidth@1.0.0` — thirteen metrics across seven
 access patterns, working sets sized from the host's own cache topology at four
 times last-level cache and capped at 25% of available memory, with a
@@ -1258,7 +1263,10 @@ one moves scores, and none of them is answered by running the calibration.
 - **A minimum-passes floor for `memory.bandwidth`.** On the largest host the
   calibrator sized one metric at a single pass per repetition, which leaves no
   internal averaging - and that host is the one whose memory module tripped the
-  variance bound.
+  variance bound. In the archived H3 runs, the one-pass metric
+  `random_read.single` had a CV of 5.7% in quick and 3.9% in deep. Both
+  are below the 15% limit. The archive alone cannot establish whether a
+  higher floor would help, so retain the calibrated count for now.
 - **~~Robust stability judgement.~~ Done.** `Summary::is_unstable` requires the
   spread to be wide *and* the robust spread - a median absolute deviation,
   scaled so one bound judges both - to agree. Over five repeated runs on one

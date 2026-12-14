@@ -24,6 +24,11 @@ schema and scoring model. See [docs/RELEASE-STRATEGY.md](docs/RELEASE-STRATEGY.m
 
 ### Added
 
+- `cpu.mixed` and `memory.bandwidth` 1.1.0 append one bounded batch for
+  unstable metrics in standard and deep. All repetitions are retained.
+  Preflight includes the possible extra time. Code constructing `ModuleParams`
+  directly must set `adaptive_cpu_memory`. Profile constructors set it automatically.
+
 - Offline and team history exports can print the selected run or comparison
   as an A4 score sheet with source IDs and UTC timestamps.
 

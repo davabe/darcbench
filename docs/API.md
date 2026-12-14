@@ -127,8 +127,8 @@ at full load for a week.
 `202 Accepted`:
 ```json
 { "run_id": "run_...", "profile": "quick",
-  "modules": [{"id": "cpu.mixed", "version": "1.0.1"},
-              {"id": "memory.bandwidth", "version": "1.0.0"},
+  "modules": [{"id": "cpu.mixed", "version": "1.1.0"},
+              {"id": "memory.bandwidth", "version": "1.1.0"},
               {"id": "storage.mixed", "version": "1.0.0"}],
   "events_url": "/api/v1/runs/run_.../events" }
 ```

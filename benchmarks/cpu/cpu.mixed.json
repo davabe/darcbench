@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "cpu.mixed",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "title": "Mixed CPU workloads",
   "purpose": "Measure per-core and aggregate CPU performance across hashing, compression, serialisation, integer and floating-point work representative of web server duty.",
   "category": "compute",
@@ -12,7 +12,7 @@
   ],
   "implementation": {
     "kind": "native",
-    "crate": "darcbench-modules",
+    "crate": "darcbench-core",
     "entry": "cpu_mixed::CpuMixed"
   },
   "dependencies": [],
@@ -90,6 +90,7 @@
       "note": "Below 0.5 on a dedicated-vCPU plan suggests SMT saturation, thermal limits or oversubscription."
     }
   ],
+  "adaptive_sampling": "In standard and deep, append one equal batch when both CV and relative MAD exceed the stability bound. Retain both batches.",
   "repetitions": {
     "quick": {
       "warmup": 1,
@@ -99,17 +100,19 @@
     "standard": {
       "warmup": 2,
       "measured": 7,
+      "max_measured": 14,
       "target_rep_ms": 300
     },
     "deep": {
       "warmup": 3,
       "measured": 11,
+      "max_measured": 22,
       "target_rep_ms": 500
     },
     "endurance": {
-      "warmup": 2,
-      "measured": 31,
-      "target_rep_ms": 500
+      "warmup": 1,
+      "measured": 5,
+      "target_rep_ms": 200
     }
   },
   "validation": [

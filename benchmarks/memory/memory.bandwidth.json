@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "memory.bandwidth",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "title": "Memory bandwidth and latency",
   "purpose": "Measure sequential, streaming and random memory throughput plus random-access latency, at working sets sized from the host's own cache topology so the result describes DRAM rather than cache.",
   "category": "memory",
@@ -12,7 +12,7 @@
   ],
   "implementation": {
     "kind": "native",
-    "crate": "darcbench-modules",
+    "crate": "darcbench-core",
     "entry": "memory_bandwidth::MemoryBandwidth"
   },
   "dependencies": [],
@@ -118,6 +118,7 @@
       "note": "How much faster the same scan is when the working set fits in cache. Reported as context, never scored: it is a property of the cache hierarchy and a machine with a small L3 should not be penalised for it twice."
     }
   ],
+  "adaptive_sampling": "In standard and deep, append one equal batch when both CV and relative MAD exceed the stability bound. Retain both batches.",
   "repetitions": {
     "quick": {
       "warmup": 1,
@@ -127,17 +128,19 @@
     "standard": {
       "warmup": 2,
       "measured": 7,
+      "max_measured": 14,
       "target_rep_ms": 300
     },
     "deep": {
       "warmup": 3,
       "measured": 11,
+      "max_measured": 22,
       "target_rep_ms": 500
     },
     "endurance": {
-      "warmup": 2,
-      "measured": 31,
-      "target_rep_ms": 500
+      "warmup": 1,
+      "measured": 5,
+      "target_rep_ms": 200
     }
   },
   "validation": [

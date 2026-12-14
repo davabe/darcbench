@@ -1196,6 +1196,7 @@ mod tests {
         ModuleParams {
             warmup_reps: 1,
             measured_reps: 5,
+            adaptive_cpu_memory: false,
             target_rep_ms: 200,
             threads: 1,
             facts: Default::default(),
