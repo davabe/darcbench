@@ -15,7 +15,7 @@
 //! the public key is.
 
 use base64::Engine as _;
-use ed25519_dalek::{Signer as _, SigningKey, Verifier as _, VerifyingKey};
+use ed25519_dalek::{Signer as _, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, thiserror::Error)]
@@ -177,6 +177,13 @@ pub fn verify<T: Serialize>(payload: &T, signature: &Signature) -> Result<(), Si
         .map_err(|_| SigningError::BadPublicKey)?;
     let verifying = VerifyingKey::from_bytes(&key_array).map_err(|_| SigningError::BadPublicKey)?;
 
+    // The displayed fingerprint belongs to the verified key. It is outside
+    // the signed payload and must never be trusted as a separate identity.
+    use sha2::{Digest, Sha256};
+    if signature.key_id != hex::encode(&Sha256::digest(key_array)[..8]) {
+        return Err(SigningError::BadPublicKey);
+    }
+
     let sig_bytes = base64::engine::general_purpose::STANDARD
         .decode(&signature.value)
         .map_err(|_| SigningError::BadSignature)?;
@@ -188,7 +195,7 @@ pub fn verify<T: Serialize>(payload: &T, signature: &Signature) -> Result<(), Si
 
     let payload_bytes = crate::canonical::canonical_json(payload)?;
     verifying
-        .verify(&payload_bytes, &sig)
+        .verify_strict(&payload_bytes, &sig)
         .map_err(|_| SigningError::BadSignature)
 }
 
@@ -278,6 +285,14 @@ mod tests {
             verify(&payload(), &sig),
             Err(SigningError::BadPublicKey)
         ));
+    }
+
+    #[test]
+    fn altered_key_id_is_rejected() {
+        let key = AgentKey::generate().expect("key");
+        let mut sig = key.sign(&payload()).expect("sign");
+        sig.key_id.push('0');
+        assert!(verify(&payload(), &sig).is_err());
     }
 
     #[test]
