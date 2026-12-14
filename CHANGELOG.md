@@ -24,6 +24,10 @@ schema and scoring model. See [docs/RELEASE-STRATEGY.md](docs/RELEASE-STRATEGY.m
 
 ### Added
 
+- Local administrators can recover a team owner credential with a preview,
+  single-use confirmation and private file output. This retires the old key
+  and that owner's pending invitations without changing enrolled agents.
+
 - Private teams now have configurable upload quotas, a storage summary and
   `connect cancel` for releasing the agent's unfinished transfers.
 

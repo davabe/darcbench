@@ -56,6 +56,38 @@ pending. A unique key binds each result to a team, canonical digest and model.
 darcbench-control work --objects "$DARC_STATE/objects" --watch
 ```
 
+## Recover a lost team owner key
+
+The trusted local database operator can replace the credential of an
+existing active owner. This requires database access, separate from any
+API key. There is no HTTP recovery endpoint. First verify the identity and
+team out of band. Then preview the exact organisation, team and owner.
+
+```bash
+darcbench-control recover-owner --org Example --team Lab --owner lead
+```
+
+Check the returned IDs against the provisioning record. Supply the preview's
+`confirm` value and an unused absolute path in a private directory.
+
+```bash
+darcbench-control recover-owner --org Example --team Lab --owner lead \
+    --confirm "$CODE_FROM_PREVIEW" --output "$DARC_STATE/recovered.json"
+```
+
+The code guards against stale or concurrent confirmations. It grants no
+access by itself. The command writes a fresh mode 0600 credential file
+before committing, then reports the owner ID and invitation count. The old
+key and outstanding invitations issued directly by that owner stop working.
+Other members, enrolled agents and evidence remain intact. The audit log
+records `owner.recovered` with a null actor for the local administrator.
+
+If writing fails, the old credential remains valid. After an interrupted
+commit, check the new credential against `GET /v1/me` before assuming the
+change took effect. Keep the file private and update the operator's
+credential reference after verification. Review grants separately if the
+old key might have been exposed.
+
 ## Enrol one agent and submit one file
 
 These examples require curl and jq. Use an installation that owns the selected

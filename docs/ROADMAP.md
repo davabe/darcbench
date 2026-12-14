@@ -1124,11 +1124,12 @@ The authenticated API includes history, side-by-side comparisons, key rotation,
 rate limits, audit events and an interactive HTML export. The same view works
 offline on the field corpus. The [OpenAPI contract](../apps/control-plane/openapi.yaml)
 covers the private endpoints. Storage quotas reserve the full declared size
-per team and agents can cancel incomplete uploads.
+per team and agents can cancel incomplete uploads. The local database
+operator can recover an existing owner key with an audited two-step command.
 
 **Remaining for Phase 5.** The current transport is a private Unix socket.
-Network deployment, S3-compatible storage, account recovery, multi-team
-sessions and retention still need work. Remote initiation remains
+Network deployment, S3-compatible storage, multi-team sessions and retention
+still need work. Remote initiation remains
 open. It must use agent polling with explicit local consent and the same
 preflight as a local run. Calibration and anti-replay still gate any public
 ranking.

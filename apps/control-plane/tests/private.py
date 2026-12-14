@@ -212,6 +212,48 @@ try:
     assert request(owner, "runs/" + large)[0]["result"]["run_id"] == large
     print("OK private HTML, missing object quarantine, restore and retry")
     cancelled = request(op["token"], "invites", "POST", invite)
+    pending = request(owner, "invites", "POST", invite)
+    recover = [control, "recover-owner", "--org", "lab", "--team", "A", "--owner"]
+    execute(*recover, "tech", ok=False)
+    execute(*recover, "missing", ok=False)
+    preview = execute(*recover, "lead")
+    me = request(owner, "me")
+    assert "token" not in preview and preview["id"] == me["id"]
+    output = root / "new-owner.json"
+    apply = [*recover, "lead", "--confirm", preview["confirm"], "--output"]
+    execute(*apply, root/"large", ok=False)
+    assert (root/"large").read_bytes() == data
+    execute(*apply, root/"missing"/"file", ok=False)
+    assert request(owner, "me") == me
+    assert not any(e["event"] == "owner.recovered" for e in request(owner, "audit"))
+    sql(f"UPDATE darc.principals SET requests=120,window_start=now() WHERE id={me['id']}")
+    request(owner, "me", status=429)
+    # Only one administrator can apply a given preview, even on separate processes.
+    outputs = [output, root / "racing-owner.json"]
+    def attempt(path):
+        return subprocess.run([*apply, path], capture_output=True, timeout=10)
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(attempt, outputs))
+    assert sum(r.returncode == 0 for r in results) == 1
+    index = next(i for i, r in enumerate(results) if r.returncode == 0)
+    assert not outputs[1-index].exists()
+    output = outputs[index]
+    assert output.stat().st_mode & 0o777 == 0o600
+    assert json.loads(results[index].stdout)["revoked_invites"] == 1
+    previous = owner
+    owner = json.loads(output.read_text())["token"]
+    assert all(owner.encode() not in r.stdout+r.stderr for r in results)
+    request(previous, "me", status=401)
+    request(pending["token"], "enrol", "POST", {}, 401)
+    assert request(owner, "me") == me
+    assert request(sibling, "storage") == request(other, "storage") == empty
+    assert request(owner, "runs") == rows
+    assert request(key, path)["complete"]
+    active = request(owner, "principals")
+    assert not next(item for item in active if item["id"] == cancelled["id"])["revoked"]
+    assert next(item for item in active if item["id"] == pending["id"])["revoked"]
+    assert execute(*recover, "lead")["confirm"] != preview["confirm"]
+    print("OK owner recovery, rollback, concurrent confirmation, invitations and history")
     request(owner, "principals/" + str(op["id"]), "DELETE")
     request(cancelled["token"], "enrol", "POST", {}, 401)
     request(op["token"], "runs", status=401)
@@ -220,11 +262,14 @@ try:
     sql(f"UPDATE darc.principals SET requests=120, window_start=now() WHERE id={reader['id']}")
     request(reader["token"], "runs", status=429)
     events = request(owner, "audit")
+    recovered = [e for e in events if e["event"] == "owner.recovered"]
+    assert len(recovered) == 1 and recovered[0]["actor"] is None
+    assert recovered[0]["subject"] == str(me["id"])
     assert sum(e["event"] == "upload.cancelled" for e in events) == 2
     assert sum(e["event"] == "job.processed" for e in events) == 4
     assert sum(e["event"] == "job.rejected" for e in events) == 1
     visible = json.dumps(events + request(owner, "principals"))
-    assert all(s not in visible for s in (key, ticket["token"], owner))
+    assert all(s not in visible for s in (key, ticket["token"], owner, previous, preview["confirm"]))
     assert key not in sql("SELECT secret_hash FROM darc.principals")
     print("OK audit, revocation and per-key limits")
 finally:

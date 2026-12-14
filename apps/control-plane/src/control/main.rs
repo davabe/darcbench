@@ -4,6 +4,7 @@ mod access;
 mod api;
 mod evidence;
 mod history;
+mod recovery;
 
 use anyhow::{ensure, Context};
 use clap::{Parser, Subcommand};
@@ -42,6 +43,21 @@ enum Action {
         team: String,
         #[arg(long)]
         owner: String,
+    },
+    /// Preview local owner recovery. Re-run with the preview code and a fresh output path.
+    RecoverOwner {
+        #[arg(long)]
+        org: String,
+        #[arg(long)]
+        team: String,
+        #[arg(long)]
+        owner: String,
+        /// Code from the latest preview for this owner.
+        #[arg(long, requires = "output")]
+        confirm: Option<String>,
+        /// New owner JSON in an existing private directory (absolute path).
+        #[arg(long, requires = "confirm")]
+        output: Option<PathBuf>,
     },
     /// Listen on a private Unix socket inside a mode 0700 directory.
     Serve {
@@ -150,6 +166,23 @@ async fn main() -> anyhow::Result<()> {
         Action::Init => unreachable!(),
         Action::Provision { org, team, owner } => {
             let result = provision(&mut client, &org, &team, &owner).await?;
+            println!("{result}");
+        }
+        Action::RecoverOwner {
+            org,
+            team,
+            owner,
+            confirm,
+            output,
+        } => {
+            let result = recovery::recover(
+                &mut client,
+                &org,
+                &team,
+                &owner,
+                confirm.as_deref().zip(output.as_deref()),
+            )
+            .await?;
             println!("{result}");
         }
         Action::Serve {
