@@ -92,8 +92,21 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             doctor(&cli, &style, &state_dir, runner::RunPlan::from_cli(args)?)
         }
         Some(Command::Inspect { include_sensitive }) => inspect(&cli, include_sensitive),
-        Some(Command::Serve { port, bind, token }) => {
-            serve(&cli, &style, state_dir, port, &bind, token).await
+        Some(Command::Serve {
+            port,
+            bind,
+            token,
+            token_file,
+        }) => {
+            let fixed = match (token, token_file) {
+                (None, Some(path)) => {
+                    Some(AccessToken::read_file(&path).context("could not load --token-file")?)
+                }
+                (Some(value), None) => Some(AccessToken::configured(value)?),
+                (None, None) => None,
+                (Some(_), Some(_)) => anyhow::bail!("supply only one dashboard credential"),
+            };
+            serve(&cli, &style, state_dir, port, &bind, fixed).await
         }
         Some(Command::Run {
             plan,
@@ -591,7 +604,7 @@ async fn serve(
     state_dir: std::path::PathBuf,
     port: u16,
     bind: &str,
-    token: Option<String>,
+    token: Option<AccessToken>,
 ) -> Result<i32> {
     let port = config::validate_port(port).map_err(|e| anyhow::anyhow!(e))?;
     let ip: IpAddr = bind
@@ -619,7 +632,7 @@ async fn serve(
 
     let generated = token.is_none();
     let access_token = match token {
-        Some(value) => AccessToken::configured(value)?,
+        Some(value) => value,
         None => AccessToken::generate().context("could not generate an access token")?,
     };
 

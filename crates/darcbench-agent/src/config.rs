@@ -91,6 +91,46 @@ impl AccessToken {
         Ok(Self(value))
     }
 
+    /// Validate the opened descriptor before reading any credential bytes.
+    pub(crate) fn read_file(path: &Path) -> std::io::Result<Self> {
+        use rustix::fs::{open, Mode, OFlags};
+        use std::io::{Error, ErrorKind, Read};
+        use std::os::unix::fs::MetadataExt;
+
+        const LIMIT: usize = 4096;
+        let flags =
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+        let file = std::fs::File::from(open(path, flags, Mode::empty())?);
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.uid() != rustix::process::geteuid().as_raw()
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "the token file must be private, owned by this user and have exactly one link",
+            ));
+        }
+        // Allow one optional line ending. Limit the actual read even if
+        // the file grows between the metadata check and the read.
+        let mut value = String::new();
+        file.take(LIMIT as u64 + 3).read_to_string(&mut value)?;
+        if value.ends_with('\n') {
+            value.pop();
+            if value.ends_with('\r') {
+                value.pop();
+            }
+        }
+        if value.len() > LIMIT {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "the file token exceeds 4096 bytes",
+            ));
+        }
+        Self::configured(value)
+    }
+
     pub(crate) fn expose(&self) -> &str {
         &self.0
     }
@@ -705,6 +745,43 @@ mod tests {
             ..wildcard
         };
         assert_eq!(supervised.dashboard_url(), "http://[::1]:9000/");
+    }
+
+    #[test]
+    fn a_file_bearer_requires_one_private_regular_file_and_one_complete_value() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = temporary_state_dir("credentials");
+        let path = root.join("key");
+        let alias = root.join("alias");
+        let secret = "7".repeat(64);
+        new_private_file(&path).unwrap();
+        for suffix in ["", "\n", "\r\n"] {
+            std::fs::write(&path, format!("{secret}{suffix}")).unwrap();
+            assert!(AccessToken::read_file(&path).unwrap().matches(&secret));
+        }
+        for bad in [
+            String::new(),
+            format!("{secret}\n{secret}"),
+            format!("{secret}\n\n"),
+            "x".repeat(4097),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(AccessToken::read_file(&path).is_err());
+        }
+        let full = "b".repeat(4096);
+        std::fs::write(&path, format!("{full}\r\n")).unwrap();
+        assert!(AccessToken::read_file(&path).unwrap().matches(&full));
+        symlink(&path, &alias).unwrap();
+        assert!(AccessToken::read_file(&alias).is_err());
+        std::fs::remove_file(&alias).unwrap();
+        std::fs::hard_link(&path, &alias).unwrap();
+        assert!(AccessToken::read_file(&path).is_err());
+        std::fs::remove_file(alias).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(AccessToken::read_file(&path).is_err());
+        assert!(AccessToken::read_file(&root).is_err());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

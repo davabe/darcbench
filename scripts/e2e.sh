@@ -438,21 +438,27 @@ pycheck "supervised startup keeps fixed credentials private and accepts the bear
 import json,os,secrets,select,subprocess,urllib.request
 secret=secrets.token_hex(32)
 base='http://127.0.0.1:$PORT/'
-with subprocess.Popen([os.environ['DARCBENCH_BIN'],'serve','--port','$PORT','--json'],
-        env=dict(os.environ,DARCBENCH_TOKEN=secret),stdout=subprocess.PIPE,stderr=subprocess.PIPE) as service:
-    try:
-        assert select.select([service.stdout],[],[],45)[0], 'startup timeout'
-        line=service.stdout.readline()
-        assert secret.encode() not in line
-        info=json.loads(line)
-        assert info['url']==base and info['token_generated'] is False
-        req=urllib.request.Request(base+'api/v1/runs',headers={'Authorization':'Bearer '+secret})
-        with urllib.request.urlopen(req,timeout=30) as response:
-            assert response.status==200
-    finally:
-        service.terminate()
-        rest,err=service.communicate(timeout=45)
-    assert service.returncode==0 and secret.encode() not in rest+err
+credential='$STATE/dashboard.token'
+with os.fdopen(os.open(credential,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w') as f:
+    print(secret,file=f)
+for options,env in [(['--json'],dict(os.environ,DARCBENCH_TOKEN=secret)),(['--token-file',credential],os.environ)]:
+    with subprocess.Popen([os.environ['DARCBENCH_BIN'],'serve','--port','$PORT',*options],
+            env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as service:
+        try:
+            assert select.select([service.stdout],[],[],45)[0], 'startup timeout'
+            line=service.stdout.readline()
+            assert secret.encode() not in line and service.poll() is None
+            if '--json' in options:
+                info=json.loads(line)
+                assert info['url']==base and info['token_generated'] is False
+            req=urllib.request.Request(base+'api/v1/runs',headers={'Authorization':'Bearer '+secret})
+            with urllib.request.urlopen(req,timeout=30) as response:
+                assert response.status==200
+        finally:
+            service.terminate()
+            rest,err=service.communicate(timeout=45)
+        assert service.returncode==0 and secret.encode() not in rest+err
+os.unlink(credential)
 "
 "$BIN" serve --port "$PORT" --json > "$STATE/serve.json" &
 SERVE_PID=$!

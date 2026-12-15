@@ -173,6 +173,11 @@ pub(crate) enum Command {
         /// whitespace. Startup output omits configured credentials.
         #[arg(long, env = "DARCBENCH_TOKEN", hide_env_values = true)]
         token: Option<String>,
+
+        /// Read one fixed bearer of up to 4096 bytes from a private
+        /// regular file owned by the service user.
+        #[arg(long, conflicts_with = "token")]
+        token_file: Option<std::path::PathBuf>,
     },
 
     /// Run a benchmark to completion on the command line.
@@ -433,13 +438,35 @@ mod tests {
     fn serve_defaults_to_loopback_and_the_default_port() {
         let cli = Cli::parse_from(["darcbench", "serve"]);
         match cli.command {
-            Some(Command::Serve { port, bind, token }) => {
+            Some(Command::Serve {
+                port,
+                bind,
+                token,
+                token_file,
+            }) => {
                 assert_eq!(port, DEFAULT_PORT);
                 assert_eq!(bind, "127.0.0.1");
                 assert!(token.is_none());
+                assert!(token_file.is_none());
             }
             other => panic!("expected serve, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn supplying_both_bearer_sources_never_echoes_the_credential() {
+        let secret = "a".repeat(64);
+        let error = Cli::try_parse_from([
+            "darcbench",
+            "serve",
+            "--token",
+            &secret,
+            "--token-file",
+            "credential",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert!(!error.to_string().contains(&secret));
     }
 
     #[test]
