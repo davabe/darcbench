@@ -474,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn documented_repetition_policies_match_the_engine() {
+    fn documented_manifests_and_repetition_policies_match_the_engine() {
         use crate::module::RepetitionPolicy;
         let registry = Registry::builtin();
         for path in catalogue_paths() {
@@ -488,6 +488,32 @@ mod tests {
             let module = registry
                 .get(&id)
                 .unwrap_or_else(|| panic!("{id_text} is not registered"));
+            // Also check disclosures here. The release script independently
+            // checks the HTTP representation in the packaged agent.
+            let built = serde_json::to_value(module.manifest()).unwrap();
+            for (field, value) in built.as_object().unwrap() {
+                if field == "repetition_policy" {
+                    continue;
+                }
+                if matches!(
+                    field.as_str(),
+                    "dependencies" | "comparability" | "validation"
+                ) {
+                    let ordered = |input: &serde_json::Value| {
+                        let mut entries: Vec<String> =
+                            serde_json::from_value(input.clone()).unwrap();
+                        entries.sort_unstable();
+                        entries
+                    };
+                    assert_eq!(
+                        ordered(&document[field]),
+                        ordered(value),
+                        "{id_text}/{field}"
+                    );
+                } else {
+                    assert_eq!(document.get(field), Some(value), "{id_text}/{field}");
+                }
+            }
             let repetitions = document["repetitions"]
                 .as_object()
                 .unwrap_or_else(|| panic!("{id_text} has no repetitions object"));
