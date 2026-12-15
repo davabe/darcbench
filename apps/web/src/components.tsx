@@ -205,6 +205,10 @@ export function ScoreBoard({
 }) {
   const motion = useMotionAllowed(runActive);
   const shownTotal = useCountUp(total, motion);
+  const presentWeight = categories.reduce(
+    (sum, { weight }) => (weight > 0 ? sum + weight : sum),
+    0,
+  );
 
   return (
     <section className="panel" aria-labelledby="scores-heading" aria-live="polite">
@@ -232,22 +236,31 @@ export function ScoreBoard({
           <CategoryTile
             key={category.key}
             category={category}
+            presentWeight={presentWeight}
             motion={motion}
             index={index}
           />
         ))}
         {categories.length === 0 && <p className="muted">No scores yet.</p>}
       </div>
+      {presentWeight > 0 && (
+        <p className="muted">
+          Mean weights cover the scored categories before stability and the weak-link cap.
+          Derived facets carry no extra weight.
+        </p>
+      )}
     </section>
   );
 }
 
 function CategoryTile({
   category,
+  presentWeight,
   motion,
   index,
 }: {
   category: CategoryScore;
+  presentWeight: number;
   motion: boolean;
   index: number;
 }) {
@@ -265,8 +278,11 @@ function CategoryTile({
         {Math.round(shown ?? category.score)}
       </div>
       <span className="sr-only">{`${category.label} ${Math.round(category.score)}`}</span>
-      {category.weight > 0 && (
-        <div className="muted">weight {Math.round(category.weight * 100)}%</div>
+      {category.weight > 0 && presentWeight > 0 && Number.isFinite(presentWeight) && (
+        <div className="muted">
+          Nominal {Math.round(category.weight * 100)}% · mean weight{' '}
+          {((category.weight / presentWeight) * 100).toFixed(2)}%
+        </div>
       )}
     </div>
   );

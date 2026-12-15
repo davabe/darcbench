@@ -62,8 +62,25 @@ describe('ScoreBoard', () => {
       />,
     );
 
-    expect(screen.getAllByText(/^weight/)).toHaveLength(1);
-    expect(screen.getByText('weight 30%')).toBeTruthy();
+    expect(screen.getAllByText(/mean weight/)).toHaveLength(1);
+    expect(screen.getByText('Nominal 30% · mean weight 100.00%')).toBeTruthy();
+  });
+
+  it('renormalizes over scored categories as a provisional basket changes', () => {
+    const quick = [
+      category('compute', 400, 0.26), category('memory', 800, 0.12),
+      category('storage', 500, 0.2), category('multi_core', 1500, 0),
+    ];
+    const { rerender } = render(
+      <ScoreBoard total={500} categories={quick} provisional verdict={null} />,
+    );
+    expect(screen.getByText('Nominal 26% · mean weight 44.83%')).toBeTruthy();
+    const full = [...quick, category('web', 800, 0.18), category('network', 500, 0.08)];
+    rerender(<ScoreBoard total={600} categories={full} provisional={false} verdict="partial" />);
+    expect(screen.queryByText(/44.83%/)).toBeNull();
+    expect(screen.getByText('Nominal 26% · mean weight 30.95%')).toBeTruthy();
+    expect(screen.getByText('Nominal 18% · mean weight 21.43%')).toBeTruthy();
+    expect(screen.getByText('Nominal 8% · mean weight 9.52%')).toBeTruthy();
   });
 });
 

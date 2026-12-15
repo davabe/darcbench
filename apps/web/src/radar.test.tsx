@@ -90,7 +90,17 @@ describe('CategoryBalancePanel', () => {
       />,
     );
 
-    expect(screen.getByRole('note').textContent).toContain('Weak-link cap applied');
+    expect(screen.getByRole('note').textContent).toContain('Total at the weak-link cap');
+  });
+
+  it('cannot infer a deduction from equality with the cap alone', () => {
+    // With CV zero these weights give a geometric mean equal to 4 × 100.
+    const compute = 100 * 4 ** (0.38 / 0.26);
+    const categories = [category('compute', compute, 0.26), category('memory', 100, 0.12)];
+    render(<CategoryBalancePanel categories={categories} total={400} />);
+    const note = screen.getByRole('note').textContent;
+    expect(note).toContain('Total at the weak-link cap');
+    expect(note).not.toContain('cap applied');
   });
 
   it('withholds the balance word with a single category', () => {
