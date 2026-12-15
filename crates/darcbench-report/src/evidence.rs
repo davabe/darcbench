@@ -47,7 +47,9 @@ pub struct EvidenceCounts {
     pub cpu_allocation_gaps: usize,
     /// Storage results without a verified binding to a visible block extent.
     pub unresolved_storage_targets: usize,
-    /// Distinct QD1 p99 series with an unresolved measured rank.
+    /// Distinct QD1 p99 series below the 100 operation floor in any pass.
+    pub undersampled_storage_tails: usize,
+    /// Distinct QD1 p99 series with a measured rank below timer resolution.
     pub unresolved_storage_tails: usize,
     /// Distinct Valkey PING metric keys reported as zero.
     pub unresolved_cache_latencies: usize,
@@ -78,6 +80,7 @@ impl EvidenceCounts {
             && self.changed_comparability_modules == 0
             && self.cpu_allocation_gaps == 0
             && self.unresolved_storage_targets == 0
+            && self.undersampled_storage_tails == 0
             && self.unresolved_storage_tails == 0
             && self.unresolved_cache_latencies == 0
             && self.unresolved_network_paths == 0
@@ -147,6 +150,7 @@ pub(crate) fn check_bundle(
     counts.changed_comparability_modules = coverage.changed.len();
     counts.cpu_allocation_gaps = coverage.cpu_allocation_gaps;
     counts.unresolved_storage_targets = coverage.unresolved_storage_targets;
+    counts.undersampled_storage_tails = coverage.undersampled_tails.len();
     counts.unresolved_storage_tails = coverage.unresolved_tails.len();
     counts.unresolved_cache_latencies = coverage.unresolved_cache.len();
     counts.unresolved_network_paths = coverage.unresolved_network.len();
@@ -174,6 +178,7 @@ pub(crate) struct ComparisonCoverage<'a> {
     pub unresolved_storage_targets: usize,
     pub incomplete: BTreeSet<&'a str>,
     pub changed: BTreeSet<&'a str>,
+    pub undersampled_tails: BTreeSet<&'static str>,
     pub unresolved_tails: BTreeSet<&'static str>,
     pub unresolved_cache: BTreeSet<&'static str>,
     pub unresolved_network: BTreeSet<&'static str>,
@@ -186,30 +191,32 @@ pub(crate) const STORAGE_TAIL_KEYS: [(&str, &str); 2] = [
     ("random_write_4k.qd1", "latency_write_4k.p99"),
 ];
 
-/// Inspect the complete rank trace, including series the producer withheld.
-/// A zero duration supplies no positive denominator for a latency ratio.
-pub(crate) fn unresolved_storage_tails(
-    m: &ModuleResult,
-) -> impl Iterator<Item = &'static str> + '_ {
+/// The signed primary shape remains available even if its derived
+/// latency metric was withheld in every cycle.
+pub(crate) fn storage_tail_rows(
+    module: &ModuleResult,
+) -> impl Iterator<Item = (&'static str, &serde_json::Value)> {
+    let counts = match (module.module.id.as_str(), module.module.version.as_str()) {
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2") => module.context.get("io_counts"),
+        _ => None,
+    };
     STORAGE_TAIL_KEYS
         .into_iter()
-        .filter_map(move |(shape, key)| {
-            if m.module.id.as_str() != "storage.mixed"
-                || !matches!(
-                    m.module.version.as_str(),
-                    "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2"
-                )
-            {
-                return None;
-            }
-            let row = m.context.get("io_counts")?.get(shape)?;
-            let zero = row
-                .get("tail_observations")?
-                .as_array()?
-                .iter()
-                .any(|p| p.get("p99_ms").and_then(serde_json::Value::as_f64) == Some(0.0));
-            zero.then_some(key)
-        })
+        .filter_map(move |(shape, key)| Some((key, counts?.get(shape)?)))
+}
+
+/// A zero duration supplies no positive denominator for a latency ratio.
+pub(crate) fn unresolved_storage_tails(
+    module: &ModuleResult,
+) -> impl Iterator<Item = &'static str> + '_ {
+    storage_tail_rows(module).filter_map(|(key, row)| {
+        let zero = row
+            .get("tail_observations")?
+            .as_array()?
+            .iter()
+            .any(|p| p.get("p99_ms").and_then(serde_json::Value::as_f64) == Some(0.0));
+        zero.then_some(key)
+    })
 }
 
 pub(crate) fn unresolved_cache_latencies(
@@ -324,6 +331,15 @@ pub(crate) fn comparison_coverage(
             coverage.incomplete.insert(id);
         }
         if id == "storage.mixed" {
+            for (key, row) in storage_tail_rows(module) {
+                if row
+                    .get("operations_per_repetition")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|n| n < 100)
+                {
+                    coverage.undersampled_tails.insert(key);
+                }
+            }
             let invalid = || InconsistentMetric {
                 module_index,
                 metric_index: 0,
@@ -3621,6 +3637,107 @@ pub(crate) mod io_tests {
         b
     }
 
+    fn one_short_storage_tail(read: bool) -> ModuleResult {
+        // Keep the write budget intact. Replace only the read shape.
+        let mut m = bound_storage(if read { 100 } else { 99 });
+        let other = bound_storage(if read { 99 } else { 100 });
+        let primary = "random_read_4k.qd1";
+        let tail = "latency_read_4k.p99";
+        for (field, key) in [
+            ("io_counts", primary),
+            ("calibration", "random_read_4k.qd1.operations"),
+        ] {
+            m.context.get_mut(field).unwrap()[key] = other.context[field][key].clone();
+        }
+        m.metrics.retain(|p| p.key != primary && p.key != tail);
+        m.metrics.extend(
+            other
+                .metrics
+                .into_iter()
+                .filter(|p| p.key == primary || p.key == tail),
+        );
+        m.warnings.retain(|w| w.metric_key.as_deref() != Some(tail));
+        if read {
+            warn(&mut m, Some(tail), WarningCode::ValidationFailed);
+        }
+        m
+    }
+
+    #[test]
+    fn undersampled_storage_tail_is_a_coverage_gap_even_with_a_verified_disk() {
+        for read in [false, true] {
+            let mut b = quick_bundle(one_short_storage_tail(read));
+            bind_cycles(&mut b);
+            b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+            b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+            let checked = crate::verify_offline(&b);
+            assert_eq!(checked.signature_valid, Some(true));
+            assert_eq!(checked.recomputation_matched, Some(true));
+            let counts = checked.evidence.unwrap();
+            assert_eq!(counts.sampled_metrics, 9);
+            assert_eq!(counts.undersampled_storage_tails, 1);
+            assert!(
+                crate::html::render(&b).contains("below 100 operations per repetition &middot; 1")
+            );
+            assert_eq!(counts.unresolved_storage_tails, 0);
+            assert_eq!(counts.unresolved_storage_targets, 0);
+            assert!(!counts.comparison_facts_checked());
+            b.modules[0].warnings[0].metric_key = Some("other".into());
+            assert_eq!(check_bundle(&b, None).unwrap_err().field, "samples");
+        }
+    }
+
+    #[test]
+    fn undersampled_storage_tail_interior_and_absent_series_cannot_establish_retention() {
+        for read in [false, true] {
+            for all in [false, true] {
+                let mut b = endurance_bundle(6);
+                b.modules.clear();
+                b.run.modules = vec![bound_storage(100).module];
+                for cycle in 0..6 {
+                    let mut m = if all || cycle == 2 {
+                        one_short_storage_tail(read)
+                    } else {
+                        bound_storage(100)
+                    };
+                    m.cycle = cycle;
+                    b.modules.push(m);
+                }
+                bind_cycles(&mut b);
+                let original = darcbench_scoring::sustained::analyse(&b.modules).unwrap();
+                let report = crate::performance_diagnostics(&b);
+                assert!(report.aggregate_retention.is_none());
+                assert!(report
+                    .metrics
+                    .iter()
+                    .all(|m| m.aggregate_without_metric.is_none()));
+                assert_eq!(report.categories[0].compared_metrics, 9);
+                assert_eq!(report.categories[0].metric_count, 10);
+                let coverage = comparison_coverage(&b).unwrap();
+                assert_eq!(coverage.undersampled_tails.len(), 1);
+                let key = if read {
+                    "latency_read_4k.p99"
+                } else {
+                    "latency_write_4k.p99"
+                };
+                assert!(coverage.undersampled_tails.contains(key));
+                let missing = report.metrics.iter().find(|m| m.key.ends_with(key));
+                if all {
+                    assert!(missing.is_none());
+                } else {
+                    let missing = missing.unwrap();
+                    assert_eq!(missing.observations, 5);
+                    assert!(missing.retention.is_none());
+                    assert!(missing.complete_endpoints.is_none());
+                }
+                assert_eq!(
+                    darcbench_scoring::sustained::analyse(&b.modules).unwrap(),
+                    original
+                );
+            }
+        }
+    }
+
     fn bind_cycles(b: &mut crate::Bundle) {
         for m in &mut b.modules {
             m.context.remove(crate::bundle::COMPARABILITY_CONTEXT_KEY);
@@ -4806,6 +4923,7 @@ pub(crate) mod io_tests {
         let checked = crate::verify_offline(&b);
         assert_eq!(checked.recomputation_matched, Some(true));
         assert_eq!(checked.evidence.unwrap().unresolved_storage_tails, 1);
+        assert_eq!(checked.evidence.unwrap().undersampled_storage_tails, 0);
         assert_eq!(
             inspect(&tied_read_ranks(0.000_001))
                 .unwrap()

@@ -234,7 +234,7 @@ else:
 for op in ('read','write'):
     row=c['io_counts'][f'random_{op}_4k.qd1']
     n=row['operations_per_repetition']
-    assert n>=100 and row['synchronous_jobs']==1
+    assert n>=100 and row['synchronous_jobs']==1, (op, n, row['synchronous_jobs'])
     rank=(n*99+99)//100
     assert row['p99_rank']==rank
     metric=next(m for m in storage['metrics'] if m['key']==f'latency_{op}_4k.p99')
@@ -332,6 +332,7 @@ mount=storage['context']['scratch_mount']
 assert checked['evidence']==dict(consistent=True, sampled_metrics=33, summary_only_metrics=0,
     contract_checked_modules=3, unknown_contract_modules=0, missing_comparability_records=int(unobserved)+int(mount is None),
     unresolved_storage_targets=int(mount is None or mount['device'] is None),
+    undersampled_storage_tails=0,
     changed_comparability_modules=0, cpu_allocation_gaps=0, unresolved_storage_tails=0, unresolved_cache_latencies=0,
     unresolved_network_paths=0, empty_web_capacity_windows=0, unresolved_web_latencies=0, incomplete_modules=0,
     unattempted_modules=0), checked['evidence']

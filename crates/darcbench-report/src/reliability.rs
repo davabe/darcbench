@@ -118,6 +118,7 @@ pub struct StorageTail {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CategoryDiagnostics {
     pub category: CategoryKey,
+    /// Observed metrics plus anchored QD1 series withheld in every cycle.
     pub metric_count: usize,
     pub compared_metrics: usize,
     /// Unweighted median over observed, comparable metrics in this category.
@@ -411,69 +412,58 @@ fn short_retention(
 }
 
 fn storage_tails(module: &ModuleResult) -> impl Iterator<Item = StorageTail> + '_ {
-    crate::evidence::STORAGE_TAIL_KEYS
-        .into_iter()
-        .filter_map(move |(shape, key)| {
-            if module.module.id.as_str() != "storage.mixed"
-                || !matches!(
-                    module.module.version.as_str(),
-                    "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2"
-                )
+    crate::evidence::storage_tail_rows(module).filter_map(move |(key, counts)| {
+        let synchronous_jobs = counts.get("synchronous_jobs")?.as_u64()?;
+        let operations_per_repetition = counts.get("operations_per_repetition")?.as_u64()?;
+        let p99_rank = counts.get("p99_rank")?.as_u64()?;
+        // ceil(0.99 n) = n - floor(n / 100), without overflow on untrusted input.
+        let positions_above_rank = operations_per_repetition / 100;
+        if operations_per_repetition == 0
+            || synchronous_jobs != 1
+            || p99_rank != operations_per_repetition - positions_above_rank
+        {
+            return None;
+        }
+        let published = module
+            .metric(key)
+            .filter(|_| operations_per_repetition >= 100);
+        let p99_ms = published
+            .filter(|_| !crate::evidence::unresolved_storage_tails(module).any(|k| k == key))
+            .map(|metric| metric.value);
+        let diagnostic = |level: u64, minimum| {
+            if !matches!(module.module.version.as_str(), "3.1.0" | "3.1.1" | "3.1.2")
+                || operations_per_repetition < minimum
             {
                 return None;
             }
-            let counts = module.context.get("io_counts")?.get(shape)?;
-            let synchronous_jobs = counts.get("synchronous_jobs")?.as_u64()?;
-            let operations_per_repetition = counts.get("operations_per_repetition")?.as_u64()?;
-            let p99_rank = counts.get("p99_rank")?.as_u64()?;
-            // ceil(0.99 n) = n - floor(n / 100), without overflow on untrusted input.
-            let positions_above_rank = operations_per_repetition / 100;
-            if operations_per_repetition == 0
-                || synchronous_jobs != 1
-                || p99_rank != operations_per_repetition - positions_above_rank
-            {
-                return None;
-            }
-            let published = module
-                .metric(key)
-                .filter(|_| operations_per_repetition >= 100);
-            let p99_ms = published
-                .filter(|_| !crate::evidence::unresolved_storage_tails(module).any(|k| k == key))
-                .map(|metric| metric.value);
-            let diagnostic = |level: u64, minimum| {
-                if !matches!(module.module.version.as_str(), "3.1.0" | "3.1.1" | "3.1.2")
-                    || operations_per_repetition < minimum
-                {
-                    return None;
-                }
-                let rows = counts.get("tail_observations")?.as_array()?;
-                let values = rows
-                    .iter()
-                    .map(|row| {
-                        row.get("quantiles")?
-                            .as_array()?
-                            .iter()
-                            .find(|q| q.get("permille").and_then(|v| v.as_u64()) == Some(level))?
-                            .get("value_ms")?
-                            .as_f64()
-                            .filter(|v| v.is_finite() && *v > 0.0)
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                median(values)
-            };
-            Some(StorageTail {
-                key,
-                synchronous_jobs,
-                operations_per_repetition,
-                p99_rank,
-                positions_above_rank,
-                published: published.is_some(),
-                p50_ms: diagnostic(500, 2),
-                p95_ms: diagnostic(950, 20),
-                p99_ms,
-                p999_ms: diagnostic(999, 1000),
-            })
+            let rows = counts.get("tail_observations")?.as_array()?;
+            let values = rows
+                .iter()
+                .map(|row| {
+                    row.get("quantiles")?
+                        .as_array()?
+                        .iter()
+                        .find(|q| q.get("permille").and_then(|v| v.as_u64()) == Some(level))?
+                        .get("value_ms")?
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            median(values)
+        };
+        Some(StorageTail {
+            key,
+            synchronous_jobs,
+            operations_per_repetition,
+            p99_rank,
+            positions_above_rank,
+            published: published.is_some(),
+            p50_ms: diagnostic(500, 2),
+            p95_ms: diagnostic(950, 20),
+            p99_ms,
+            p999_ms: diagnostic(999, 1000),
         })
+    })
 }
 
 fn cycle_diagnostics(
@@ -569,6 +559,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
     let aggregate_comparable = coverage.as_ref().is_ok_and(|c| {
         c.changed.is_empty()
             && c.incomplete.is_empty()
+            && c.undersampled_tails.is_empty()
             && c.unresolved_tails.is_empty()
             && c.unresolved_cache.is_empty()
             && c.unresolved_network.is_empty()
@@ -587,7 +578,9 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             let id = first.module.id.as_str();
             !c.changed.contains(id)
                 && (!across_cycles || !c.incomplete.contains(id))
-                && !(id == "storage.mixed" && c.unresolved_tails.contains(metric.key.as_str()))
+                && !(id == "storage.mixed"
+                    && (c.unresolved_tails.contains(metric.key.as_str())
+                        || c.undersampled_tails.contains(metric.key.as_str())))
                 && !(id == "database.cache" && c.unresolved_cache.contains(metric.key.as_str()))
                 && !(id == "network.transfer" && c.unresolved_network.contains(metric.key.as_str()))
                 && !(id == "web.static"
@@ -791,9 +784,26 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             .filter_map(|m| m.retention.map(|r| (&m.key, r)))
             .collect();
         let worst = compared.iter().min_by(|a, b| a.1.total_cmp(&b.1));
+        // A storage p99 can be missing for the entire run. A denominator
+        // formed only from survivors would imply complete tail coverage.
+        let withheld = coverage
+            .as_ref()
+            .ok()
+            .into_iter()
+            .flat_map(|c| c.undersampled_tails.union(&c.unresolved_tails))
+            .filter(|key| {
+                model
+                    .as_ref()
+                    .and_then(|m| m.reference.get("storage.mixed", key))
+                    .is_some_and(|anchor| anchor.category == category)
+                    && !members
+                        .iter()
+                        .any(|m| m.key.strip_prefix("storage.mixed/") == Some(**key))
+            })
+            .count();
         categories.push(CategoryDiagnostics {
             category,
-            metric_count: members.len(),
+            metric_count: members.len() + withheld,
             compared_metrics: compared.len(),
             median_retention: median(compared.iter().map(|p| p.1).collect()),
             worst_retention: worst.map(|p| p.1),

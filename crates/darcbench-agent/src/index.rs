@@ -1569,6 +1569,10 @@ fn comparison_evidence_gaps(
             "contains a zero Web latency despite successful responses",
         ),
         (
+            counts.undersampled_storage_tails,
+            "has fewer than 100 operations per repetition for a QD1 p99 series",
+        ),
+        (
             counts.unresolved_storage_tails,
             "contains QD1 p99 observations below timer resolution",
         ),
@@ -2646,6 +2650,7 @@ mod tests {
             contract_checked_modules: 4,
             cpu_allocation_gaps: 2,
             unresolved_storage_targets: 1,
+            undersampled_storage_tails: 1,
             unresolved_storage_tails: 1,
             changed_comparability_modules: 1,
             unresolved_web_latencies: 1,
@@ -2653,7 +2658,10 @@ mod tests {
         };
         let (mut conflicts, mut gaps) = (vec![], vec![]);
         comparison_evidence_gaps("candidate", &counts, &mut conflicts, &mut gaps);
-        assert_eq!(conflicts.len(), 3);
+        assert_eq!(conflicts.len(), 4);
+        assert!(conflicts
+            .iter()
+            .any(|message| message.contains("100 operations")));
         assert_eq!(gaps.len(), 2);
         assert!(gaps[0].contains("CPU quota") && gaps[1].contains("scratch device"));
         let common = BTreeMap::from([("threads".into(), 2.into())]);

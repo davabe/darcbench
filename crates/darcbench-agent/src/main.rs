@@ -1592,6 +1592,12 @@ fn verify(
                         counts.unresolved_storage_targets
                     );
                 }
+                if counts.undersampled_storage_tails > 0 {
+                    println!(
+                        "  storage          {} QD1 p99 series withheld below 100 operations per repetition",
+                        counts.undersampled_storage_tails
+                    );
+                }
                 if counts.unresolved_storage_tails > 0 {
                     println!(
                         "  storage          {} QD1 p99 series below timer resolution",

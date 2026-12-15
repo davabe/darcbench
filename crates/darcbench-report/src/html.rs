@@ -391,6 +391,14 @@ pub fn render(bundle: &Bundle) -> String {
                 counts.unresolved_storage_targets,
             ));
         }
+        if counts.undersampled_storage_tails != 0 {
+            html.push_str(&format!(
+                "<li>QD1 p99 series below 100 operations per repetition &middot; {}.
+                The affected series cannot support a comparison. Aggregate retention
+                is unavailable even if the opening and closing cycles had enough operations.</li>",
+                counts.undersampled_storage_tails,
+            ));
+        }
         if counts.unresolved_storage_tails != 0 {
             html.push_str(&format!(
                 "<li>QD1 p99 series with a measured rank below timer resolution &middot; {}.
