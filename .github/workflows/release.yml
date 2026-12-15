@@ -1,326 +1,341 @@
 name: Release
 
-# A release is a tag on `main`. Two ways to start one, and both end the same:
-# static binaries built, attested and published.
-#
-# - Push a `vX.Y.Z` tag. The tag must already be on `main`.
-# - Run this workflow by hand from `main` with the tag to create. The tag is
-#   created atomically on the commit the run was started from, once every build
-#   has passed - so a failed build leaves no tag behind, and a failure after it
-#   is resumed by running again from the same commit. It is created with
-#   `GITHUB_TOKEN`, whose events never start workflows, so it does not also
-#   trigger the push path and publish twice.
-#
-# Nothing else starts it, so a release cannot come from a branch nobody reviewed.
+# Push a tag already on main, or dispatch from main to create the tag after
+# validation. Retries leave existing releases, drafts and tags untouched.
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to create on main and release, e.g. v0.3.0. Must match the workspace version."
+        description: "Tag to create on main, e.g. v0.3.0-rc.1. Must match the workspace."
         required: true
         type: string
 
-# Two runs for the same tag must not race to publish one release.
 concurrency:
   group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
-# Read-only by default. Only `publish` is granted write, and only what it uses.
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
 jobs:
-  # Everything that can make this release wrong without making it fail to build
-  # is checked first, before any minutes are spent compiling.
   verify:
-    name: Verify the tag
-    runs-on: ubuntu-latest
+    name: Verify the source and release notes
+    runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
-      prerelease: ${{ steps.version.outputs.prerelease }}
+      create_tag: ${{ steps.version.outputs.create_tag }}
+      notes_sha256: ${{ steps.version.outputs.notes_sha256 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          # Full history and tags: the commit has to be shown to be on `main`,
-          # and a hand-started run must not reuse a tag that exists.
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: The tag names the version the binary reports
+      - name: Validate the commit, tag, workspace versions and dated changelog
         id: version
         env:
-          # Through the environment, never interpolated into the script: an
-          # input is text a person typed.
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main ]] || {
+              echo "::error::Dispatch releases from main."
+              exit 1
+            }
             tag="$INPUT_TAG"
           else
+            [[ "$GITHUB_REF_TYPE" == tag ]]
             tag="$GITHUB_REF_NAME"
           fi
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
-            echo "::error::'$tag' is not a vX.Y.Z tag"
-            exit 1
-          }
-          version="${tag#v}"
-          declared="$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p}' Cargo.toml)"
-          echo "tag=$tag declared=$declared"
-          # `agent_version` goes into every bundle and is a comparability key. A
-          # binary published as v0.3.0 that reports 0.2.0 would put its results
-          # beside the wrong ones.
-          [ "$version" = "$declared" ] || {
-            echo "::error::tag $tag does not match the workspace version $declared in Cargo.toml"
-            exit 1
-          }
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          case "$version" in
-            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
-            *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
-          esac
-
-      - name: The commit is on main
-        env:
-          TAG: ${{ steps.version.outputs.tag }}
-        run: |
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
-            echo "::error::$TAG would be released from $GITHUB_SHA, which is not on main"
+            echo "::error::The selected commit is not on main."
             exit 1
           }
-
-      # Early and cheap; `publish` repeats it atomically, because a tag can
-      # appear between here and there.
-      - name: A hand-started run creates a new tag, never moves one
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          TAG: ${{ steps.version.outputs.tag }}
-        run: |
-          existing="$(git rev-parse -q --verify "refs/tags/$TAG^{commit}" || true)"
-          # The same commit is a resumed run whose publish failed after the tag
-          # was created; anything else is somebody else's tag.
-          if [ -n "$existing" ] && [ "$existing" != "$GITHUB_SHA" ]; then
-            echo "::error::$TAG already exists on $existing, not $GITHUB_SHA. Choose a new version."
+          [[ "$tag" == v* ]] || { echo "::error::Expected a v-prefixed release tag."; exit 1; }
+          version="${tag#v}"
+          # The script checks SemVer before tag values enter outputs or commands.
+          ./scripts/release-notes.sh "$version" --check-workspace > changes.md
+          existing="$(git rev-parse -q --verify "refs/tags/$tag^{commit}" || true)"
+          create_tag=false
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -z "$existing" ]]; then
+            create_tag=true
+          elif [[ "$existing" != "$GITHUB_SHA" ]]; then
+            echo "::error::The tag must point at the exact commit being built."
             exit 1
           fi
+          {
+            if [[ "$version" == *-* ]]; then
+              echo "**Prerelease for testing.**"
+              echo
+            fi
+            echo "**Scores from this release are uncalibrated.** Raw measurements are real. See [ROADMAP](https://github.com/${GITHUB_REPOSITORY}/blob/${tag}/docs/ROADMAP.md)."
+            echo
+            echo "Static Linux binaries for x86-64 and arm64. Verify each downloaded asset with \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`. Use \`sha256sum --check --strict SHA256SUMS\` for the complete set. \`AGENT-BUILD-HASHES\` lists the \`agent_build_hash\` for each extracted binary."
+            echo
+            cat changes.md
+          } > notes.md
+          [[ "$(wc -m < notes.md)" -le 125000 ]]
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "create_tag=$create_tag"
+            echo "notes_sha256=$(sha256sum notes.md | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: The changelog has this release's section
-        run: ./scripts/release-notes.sh "${{ steps.version.outputs.version }}" > /dev/null
-
-  web:
-    name: Web UI
-    needs: verify
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          package_json_file: apps/web/package.json
-      # No dependency cache in this workflow, here or below. A cache is written
-      # by any branch's CI, and a release built from one would contain whatever
-      # that branch put there. Slower, and every input is the tag's.
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Install and build
-        working-directory: apps/web
-        run: pnpm install --frozen-lockfile && pnpm build
-      - uses: actions/upload-artifact@v4
-        with:
-          name: web-dist
-          path: apps/web/dist
+          name: release-notes
+          path: notes.md
           if-no-files-found: error
+
+  checks:
+    name: Release checks
+    needs: verify
+    uses: ./.github/workflows/ci.yml
+    with:
+      release: true
 
   build:
     name: Build (${{ matrix.target }})
-    needs: [verify, web]
-    runs-on: ubuntu-latest
+    needs: [verify, checks]
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: true
       matrix:
-        # Static musl only: one file, no libc version to match, and the build
-        # the calibration runbook requires. A glibc build from this runner would
-        # need glibc 2.39 and not start on Debian 12.
         target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
     env:
+      TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.verify.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - name: Install pinned Rust toolchain
-        run: rustup show
-
-      - uses: actions/download-artifact@v4
+      # The reusable workflow builds and tests this dashboard once, without
+      # restoring a dependency cache for a release.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: web-dist
           path: apps/web/dist
 
-      # The same script a contributor runs, so a release binary is produced the
-      # way field and calibration binaries are. It pins zig by checksum and
-      # refuses a binary that is not static or not the requested architecture.
-      - name: Build the static binary
-        run: ./scripts/build-static.sh --target "${{ matrix.target }}"
-
-      - name: The binary runs, embeds the dashboard, and reports this version
+      - name: Build the pinned static binary
         run: |
-          bin="target/${{ matrix.target }}/release/darcbench"
-          case "${{ matrix.target }}" in
-            aarch64-*)
-              sudo apt-get update -qq
-              sudo apt-get install -y -qq qemu-user-static
-              run() { qemu-aarch64-static "$bin" "$@"; }
-              ;;
-            *) run() { "$bin" "$@"; } ;;
-          esac
-          reported="$(run --version)"
-          echo "$reported"
-          [ "$reported" = "darcbench $VERSION" ] || {
-            echo "::error::binary reports '$reported', expected 'darcbench $VERSION'"
-            exit 1
-          }
-          # `doctor` exits 2 when preflight would refuse a run, which a shared
-          # runner under load legitimately can. That is the runner's state, not
-          # the binary's; anything else is a crash.
-          status=0
-          run doctor --json --home "$RUNNER_TEMP/darcbench-home" > doctor.json || status=$?
-          cat doctor.json
-          [ "$status" = 0 ] || [ "$status" = 2 ] || {
-            echo "::error::doctor exited $status"
-            exit 1
-          }
-          # A release that silently fell back to the built-in console would
-          # still pass every check above.
-          jq -e '.ui_bundled == true' doctor.json > /dev/null || {
-            echo "::error::the dashboard is not embedded in this binary"
-            exit 1
-          }
+          test -s apps/web/dist/index.html
+          test -s apps/web/dist/assets/app.js
+          test -s apps/web/dist/assets/index.css
+          test -z "$(find apps/web/dist -type l -print -quit)"
+          rustup show
+          ./scripts/build-static.sh --target "$TARGET"
 
-      - name: Package
-        run: |
-          name="darcbench-v${VERSION}-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/darcbench" "dist/$name/"
-          cp LICENSE README.md CHANGELOG.md "dist/$name/"
-          # Deterministic archive: fixed order, owner and mtime (the tagged
-          # commit's), and no timestamp in the gzip header. Two builds of the
-          # same binary produce the same archive.
+      - name: Package the binary and record its digest
+        env:
+          DARCBENCH_BIN: target/${{ matrix.target }}/release/darcbench
+        run: &package |
+          export LC_ALL=C
+          umask 022
+          name="darcbench-v$VERSION-$TARGET"
+          mkdir dist
+          install -d -m 0755 "dist/$name"
+          install -m 0755 "$DARCBENCH_BIN" "dist/$name/darcbench"
+          install -m 0644 LICENSE README.md CHANGELOG.md "dist/$name/"
           mtime="$(git log -1 --format=%ct)"
-          tar --sort=name --mtime="@$mtime" --owner=0 --group=0 --numeric-owner \
+          tar --format=ustar --sort=name --mtime="@$mtime" --owner=0 --group=0 --numeric-owner \
               -C dist -cf - "$name" | gzip -n -9 > "dist/$name.tar.gz"
-          # The bare binary's hash is what a bundle records as `agent_build_hash`,
-          # so it is published separately from the archive's: it is how anyone
-          # checks that a result came from this release.
-          (cd "dist/$name" && sha256sum darcbench) \
-            | sed "s|darcbench\$|$name/darcbench|" > "dist/$name.binary.sha256"
+          (cd dist && sha256sum "$name/darcbench" > "$name.binary.sha256")
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-${{ matrix.target }}
+          name: package-${{ matrix.target }}
           path: |
             dist/*.tar.gz
             dist/*.binary.sha256
           if-no-files-found: error
 
-  publish:
-    name: Publish
+  native:
+    name: Test the archive (${{ matrix.target }})
     needs: [verify, build]
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    outputs:
+      x86_64: ${{ steps.check.outputs.x86_64 }}
+      aarch64: ${{ steps.check.outputs.aarch64 }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package-${{ matrix.target }}
+          path: incoming
+
+      - name: Read only the expected archived binary
+        run: |
+          name="darcbench-v$VERSION-$TARGET"
+          bin="$RUNNER_TEMP/darcbench"
+          tar -xOzf "incoming/$name.tar.gz" -- "$name/darcbench" > "$bin"
+          chmod 0755 "$bin"
+          echo "DARCBENCH_BIN=$bin" >> "$GITHUB_ENV"
+
+      # Repack independently from the binary bytes and the checked-out docs.
+      # Comparing the archive also checks paths, file types, modes and ordering.
+      - name: Reconstruct the deterministic package
+        run: *package
+
+      - name: Check package bytes, version, embedded dashboard and model
+        id: check
+        run: |
+          name="darcbench-v$VERSION-$TARGET"
+          cmp "incoming/$name.tar.gz" "dist/$name.tar.gz"
+          cmp "incoming/$name.binary.sha256" "dist/$name.binary.sha256"
+          digest="$(sha256sum < "dist/$name.tar.gz" | cut -d' ' -f1)"
+          echo "${TARGET%%-*}=$digest" >> "$GITHUB_OUTPUT"
+          [[ "$("$DARCBENCH_BIN" --version)" == "darcbench $VERSION" ]]
+          status=0
+          "$DARCBENCH_BIN" doctor --json --home "$RUNNER_TEMP/darcbench-home" > doctor.json || status=$?
+          [[ "$status" == 0 || "$status" == 2 ]]
+          jq -e --arg version "$VERSION" \
+            '.agent_version == $version and .ui_bundled == true and .scoring_calibrated == false' \
+            doctor.json > /dev/null
+      - name: Exercise the shipped agent end to end
+        run: |
+          ./scripts/check-manifests.sh
+          ./scripts/e2e.sh --require-dashboard
+
+  # All compilation, execution of repository code and native testing happen on
+  # separate read-only runners. This job has no checkout and runs no binaries
+  # from the artifacts.
+  publish:
+    name: Attest and publish
+    needs: [verify, native]
+    runs-on: ubuntu-24.04
     permissions:
-      contents: write       # create the release
-      id-token: write       # sign the provenance attestation (keyless)
-      attestations: write   # store it
+      contents: write
+      id-token: write
+      attestations: write
     env:
       TAG: ${{ needs.verify.outputs.tag }}
       VERSION: ${{ needs.verify.outputs.version }}
-      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: release-*
-          path: dist
-          merge-multiple: true
-
-      - name: Checksums
-        working-directory: dist
-        run: |
-          sha256sum -- *.tar.gz > SHA256SUMS
-          # One file mapping every published binary to the `agent_build_hash` a
-          # bundle produced by it will carry.
-          cat -- *.binary.sha256 | sed 's/^/sha256:/' > AGENT-BUILD-HASHES
-          rm -f -- *.binary.sha256
-          cat SHA256SUMS AGENT-BUILD-HASHES
-
-      # SLSA build provenance, signed through Sigstore with this workflow's
-      # identity: anyone can check an archive was built here, from this tag,
-      # with `gh attestation verify <file> --repo davabe/darcbench`.
-      - uses: actions/attest-build-provenance@v2
+          name: release-notes
+          path: notes
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          subject-path: dist/*.tar.gz
+          pattern: package-*
+          path: packages
+          merge-multiple: false
 
-      - name: Release notes
+      - name: Verify the recorded binary digests and prepare an exact asset set
+        env:
+          NOTES_SHA256: ${{ needs.verify.outputs.notes_sha256 }}
+          TESTED_X86_64: ${{ needs.native.outputs.x86_64 }}
+          TESTED_AARCH64: ${{ needs.native.outputs.aarch64 }}
         run: |
-          {
-            echo "**Scores from this release are uncalibrated.** Raw measurements are real; every score is flagged \`uncalibrated\` until \`dbs/1.0.0\`. See [ROADMAP](https://github.com/davabe/darcbench/blob/${TAG}/docs/ROADMAP.md)."
-            echo
-            echo "Static Linux binaries for x86-64 and arm64. Verify a download with \`sha256sum -c SHA256SUMS --ignore-missing\` and \`gh attestation verify <archive> --repo ${GITHUB_REPOSITORY}\`. \`AGENT-BUILD-HASHES\` lists the \`agent_build_hash\` each binary writes into its result bundles."
-            echo
-            ./scripts/release-notes.sh "$VERSION"
-          } > notes.md
-          wc -c notes.md
+          export LC_ALL=C
+          printf '%s  notes/notes.md\n' "$NOTES_SHA256" | sha256sum --strict --check -
+          mkdir dist
+          for target in aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+            name="darcbench-v$VERSION-$target"
+            package="packages/package-$target"
+            archive="$name.tar.gz"
+            install -m 0644 "$package/$archive" "dist/$archive"
+            # Compare the digest of the archived bytes with the original bare
+            # binary digest. Never interpret a downloaded line as a file path.
+            hash="$(tar -xOzf "dist/$archive" -- "$name/darcbench" | sha256sum | cut -d' ' -f1)"
+            printf '%s  %s/darcbench\n' "$hash" "$name" | cmp - "$package/$name.binary.sha256"
+            printf 'sha256:%s  %s/darcbench\n' "$hash" "$name" >> dist/AGENT-BUILD-HASHES
+          done
+          cd dist || exit 1
+          printf '%s  darcbench-v%s-%s-unknown-linux-musl.tar.gz\n' \
+            "$TESTED_X86_64" "$VERSION" x86_64 "$TESTED_AARCH64" "$VERSION" aarch64 \
+            | sha256sum --strict --check -
+          sha256sum -- *.tar.gz AGENT-BUILD-HASHES > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
 
-      # The tag must name the commit every job above built, whoever created it
-      # and whenever. A hand-started run creates it here through the API, which
-      # refuses a ref that already exists - so a tag pushed after `verify` ran
-      # cannot be adopted. An existing tag is accepted only on this exact commit:
-      # that is a pushed tag, or this run resuming one whose publish failed.
-      - name: Pin the tag to the built commit
+      # Query pending tags too. Only an explicit null on a visible repository
+      # permits publication. Ambiguous retries need an operator's review.
+      - name: Refuse any existing release or draft
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          tag_commit() {
-            local peeled
-            peeled="$(git ls-remote origin "refs/tags/$TAG^{}" | cut -f1)"
-            [ -n "$peeled" ] || peeled="$(git ls-remote origin "refs/tags/$TAG" | cut -f1)"
-            echo "$peeled"
-          }
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ -z "$(tag_commit)" ]; then
-            object="$(gh api "repos/$GITHUB_REPOSITORY/git/tags" \
-              -f tag="$TAG" -f message="DARCBench $TAG" \
-              -f object="$GITHUB_SHA" -f type=commit --jq .sha)"
-            gh api "repos/$GITHUB_REPOSITORY/git/refs" \
-              -f ref="refs/tags/$TAG" -f sha="$object" > /dev/null \
-              || echo "::warning::$TAG appeared while this run was creating it; checking where it points"
-          fi
-          actual="$(tag_commit)"
-          [ "$actual" = "$GITHUB_SHA" ] || {
-            echo "::error::$TAG points at ${actual:-nothing}, but these artifacts were built from $GITHUB_SHA"
+          # GraphQL binds these variables from the separate form fields.
+          # shellcheck disable=SC2016
+          response="$(gh api graphql \
+            -f owner="${GH_REPO%%/*}" -f name="${GH_REPO#*/}" -f tag="$TAG" \
+            -f query='query($owner: String!, $name: String!, $tag: String!) {
+              repository(owner: $owner, name: $name) { release(tagName: $tag) { id } }
+            }')"
+          jq -es 'length == 1 and (.[0] | .errors == null and
+            (.data.repository | type == "object" and has("release") and .release == null))' \
+            <<< "$response" > /dev/null || {
+            echo "::error::A release or draft exists, or the lookup was inconclusive. Review the tag before retrying."
             exit 1
           }
 
-      # `gh release create` is a draft, the uploads, then publication - several
-      # calls, not one. A run that failed between them leaves a draft, which a
-      # rerun replaces; a published release is never replaced.
-      - name: Publish the release
+      - name: Pin the tag to the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CREATE_TAG: ${{ needs.verify.outputs.create_tag }}
         run: |
-          if state="$(gh release view "$TAG" --json isDraft --jq .isDraft 2> /dev/null)"; then
-            if [ "$state" = true ]; then
-              echo "replacing the draft an earlier attempt left"
-              gh release delete "$TAG" --yes
-            else
-              echo "::error::$TAG is already published; a release is never replaced"
-              exit 1
-            fi
+          if [[ "$CREATE_TAG" == true ]]; then
+            object="$(gh api "repos/$GH_REPO/git/tags" \
+              -f tag="$TAG" -f message="DARCBench $TAG" \
+              -f object="$GITHUB_SHA" -f type=commit --jq .sha)"
+            gh api "repos/$GH_REPO/git/refs" \
+              -f ref="refs/tags/$TAG" -f sha="$object" > /dev/null \
+              || echo "::warning::Checking whether the tag was created concurrently."
           fi
+          ref="$(gh api "repos/$GH_REPO/git/ref/tags/$TAG")"
+          if [[ "$(jq -r '.object.type' <<< "$ref")" == tag ]]; then
+            object="$(jq -er '.object.sha' <<< "$ref")"
+            ref="$(gh api "repos/$GH_REPO/git/tags/$object")"
+          fi
+          jq -e --arg sha "$GITHUB_SHA" \
+            '.object.type == "commit" and .object.sha == $sha' <<< "$ref" > /dev/null || {
+            echo "::error::The tag does not resolve to the tested commit."
+            exit 1
+          }
+
+      # Include the archive checksums and per-binary hash manifest as subjects.
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
+        with:
+          subject-path: dist/*
+
+      - name: Publish the attested files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
           flags=()
-          [ "${{ needs.verify.outputs.prerelease }}" = "true" ] && flags+=(--prerelease)
+          if [[ "$VERSION" == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          (cd dist && sha256sum --check --strict SHA256SUMS)
           gh release create "$TAG" \
             --verify-tag \
             --title "DARCBench $TAG" \
-            --notes-file notes.md \
+            --notes-file notes/notes.md \
             "${flags[@]}" \
             dist/*.tar.gz dist/SHA256SUMS dist/AGENT-BUILD-HASHES

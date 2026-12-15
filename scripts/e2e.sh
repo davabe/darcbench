@@ -5,15 +5,23 @@
 # detection -> serve -> API auth -> CSRF -> endurance cycles -> run index,
 # comparison and retention -> SSE -> cancel.
 #
-# Everything runs against a throwaway state directory, so this is safe to run
-# on a development machine. It is CPU-intensive for ~30 seconds.
+# Use an isolated development machine. Includes a quick storage workload and
+# at least two minutes of CPU load. All preflight protections remain enabled.
 set -euo pipefail
+
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --require-dashboard ) ]]; then
+  echo "usage: scripts/e2e.sh [--require-dashboard]" >&2
+  exit 2
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${DARCBENCH_BIN:-$ROOT/target/release/darcbench}"
+export DARCBENCH_BIN="$BIN"
 PORT="${DARCBENCH_E2E_PORT:-7899}"
 STATE="$(mktemp -d -t darcbench-e2e-XXXXXX)"
-export DARCBENCH_HOME="$STATE"
+export DARCBENCH_HOME="$STATE/agent"
+export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
+unset DARCBENCH_TOKEN DARCBENCH_TICKET
 
 pass=0; fail=0
 ok()   { printf '  \033[32mok\033[0m   %s\n' "$1"; pass=$((pass+1)); }
@@ -32,7 +40,10 @@ pycheck(){ local label="$1"; shift; if python3 -c "$*" 2>"$STATE/pyerr"; then ok
 try(){ local label="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$label"; else bad "$label"; fi; }
 
 cleanup() {
-  [ -n "${SERVE_PID:-}" ] && kill "$SERVE_PID" 2>/dev/null || true
+  if [ -n "${SERVE_PID:-}" ]; then
+    kill "$SERVE_PID" 2>/dev/null || true
+    wait "$SERVE_PID" 2>/dev/null || true
+  fi
   rm -rf "$STATE"
 }
 trap cleanup EXIT
@@ -52,7 +63,7 @@ echo
 echo "CLI"
 try "--version" "$BIN" --version
 if "$BIN" doctor --json > "$STATE/doctor.json"; then ok "doctor --json exits 0"; else bad "doctor --json exits 0"; fi
-pycheck "doctor reports uncalibrated model and zero writes" "
+pycheck "doctor reports uncalibrated model, storage wear and zero egress" "
 import json
 d=json.load(open('$STATE/doctor.json'))
 assert d['scoring_calibrated'] is False, 'model must report itself uncalibrated'
@@ -80,7 +91,7 @@ assert i['inventory']['cpu']['logical_cpus'] >= 1
 # --- full run --------------------------------------------------------------
 echo
 echo "Benchmark run"
-"$BIN" run --profile quick --force --json > "$STATE/run.json"
+"$BIN" run --profile quick --json > "$STATE/run.json"
 pycheck "run produces a signed, correctly-labelled Partial bundle" "
 import json
 b=json.load(open('$STATE/run.json'))
@@ -108,14 +119,14 @@ cats={c['key'] for c in b['scores']['categories']}
 assert {'compute','memory','storage'} <= cats, f'expected compute, memory and storage, got {cats}'
 # The storage module writes; the run must leave nothing behind.
 import os
-scratch = os.path.join('$STATE', 'scratch')
+scratch = os.path.join('$DARCBENCH_HOME', 'scratch')
 leftovers = os.listdir(scratch) if os.path.isdir(scratch) else []
 assert not leftovers, f'the storage fixture was not cleaned up: {leftovers}'
 "
 
-RUN_DIR=$(find "$STATE/runs" -mindepth 1 -maxdepth 1 -type d | head -1)
+RUN_DIR=$(find "$DARCBENCH_HOME/runs" -mindepth 1 -maxdepth 1 -type d | head -1)
 for f in bundle.json report.html events.ndjson; do
-  [ -s "$RUN_DIR/$f" ] && ok "artifact $f written" || bad "artifact $f missing"
+  if [ -s "$RUN_DIR/$f" ]; then ok "artifact $f written"; else bad "artifact $f missing"; fi
 done
 
 pycheck "event stream is gapless, complete and terminal" "
@@ -130,13 +141,39 @@ assert lines[-1]['type']=='run.completed', 'log must end with run.completed, end
 "
 
 try "report carries the uncalibrated banner" grep -q "Provisional scores" "$RUN_DIR/report.html"
-grep -qE 'https?://' "$RUN_DIR/report.html" && bad "report references an external URL" \
-  || ok "report is self-contained"
+if grep -qE 'https?://' "$RUN_DIR/report.html"; then
+  bad "report references an external URL"
+else
+  ok "report is self-contained"
+fi
 
 # --- verification -----------------------------------------------------------
 echo
 echo "Verification"
 try "honest bundle verifies" "$BIN" verify "$RUN_DIR/bundle.json"
+"$BIN" verify --json "$RUN_DIR/bundle.json" --events "$RUN_DIR/events.ndjson" > "$STATE/audit.json"
+pycheck "independent evidence agrees with all quick metrics" "
+import json
+checked=json.load(open('$STATE/audit.json'))
+assert checked['signature_valid'] and checked['scores_recomputed_match']
+assert checked['evidence']==dict(consistent=True, sampled_metrics=33, summary_only_metrics=0,
+    contract_checked_modules=3, unknown_contract_modules=0, missing_comparability_records=0,
+    incomplete_modules=0, unattempted_modules=0)
+log=checked['event_log']
+assert log['consistent'] and log['telemetry_recomputed']
+assert log['signed_prefix']+2==log['events']==sum(1 for _ in open('$RUN_DIR/events.ndjson'))
+"
+head -n -1 "$RUN_DIR/events.ndjson" > "$STATE/incomplete.ndjson"
+if "$BIN" verify --json "$RUN_DIR/bundle.json" --events "$STATE/incomplete.ndjson" > "$STATE/truncated.json"; then
+  bad "incomplete event stream was accepted"
+else
+  check "a missing notification rejects an otherwise valid log" "$?" "3"
+  pycheck "bundle and event verification are separate checks" "
+import json
+checked=json.load(open('$STATE/truncated.json'))
+assert checked['signature_valid'] and not checked['event_log']['consistent']
+"
+fi
 try "NO_COLOR=1 accepts a signed bundle" env NO_COLOR=1 "$BIN" verify "$RUN_DIR/bundle.json"
 
 python3 -c "
@@ -154,17 +191,60 @@ for t in tampered-score tampered-metric; do
   fi
 done
 
+# Carry the secret through a pipe between two unprivileged CLI processes.
+# No token or ticket is written to the test log or passed on the command line.
+if python3 -I - "$BIN" "$STATE/external" <<'PY'
+import json, os, select, subprocess, sys
+binary, state = sys.argv[1:]
+command = [binary, '--json', '--home', state]
+target = subprocess.Popen(command + ['web-target','--bind','127.0.0.1','--tls','--minutes','1'],
+                          stdout=subprocess.PIPE, text=True)
+try:
+    assert select.select([target.stdout], [], [], 15)[0], 'target startup timeout'
+    offer = json.loads(target.stdout.readline())
+    assert offer['origin'].startswith('127.0.0.1:') and offer['tls'] is True
+    driver = subprocess.run(command + ['web-drive','--ticket','-','--shape','requests.small_keepalive',
+                                       '--rate','2','--seconds','1','--connections','1'],
+                            input=offer['ticket']+'\n',text=True,stdout=subprocess.PIPE,timeout=30,check=True)
+    result = json.loads(driver.stdout)
+    assert result['tls'] is True, 'web-drive must record the TLS transport'
+    assert result['planned_body_bytes']==3*1024 and result['body_limit_bytes']==512*1024**2
+    assert target.wait(timeout=15)==0
+    verdict = json.loads(target.stdout.readline())
+    assert verdict['tls'] is True, 'web-target must record the TLS transport'
+    assert verdict['served']==3 and verdict['refused']==0
+    assert verdict['reserved_body_bytes']==result['planned_body_bytes']
+    assert verdict['report']['protocol']=='darcbench.external/2'
+    assert verdict['report']['shapes']==result['shapes']
+    assert len(os.listdir(os.path.join(state,'external')))==1
+finally:
+    if target.poll() is None:
+        target.terminate()
+        target.wait(timeout=5)
+PY
+then ok "external TLS requires live consent and reconciles measured and warm-up bodies"
+else bad "external TLS consent and report reconciliation"; fi
+
 # --- server -----------------------------------------------------------------
 echo
 echo "Agent API"
-TOKEN=$(python3 -c "print('e'*64)")
-"$BIN" serve --port "$PORT" --token "$TOKEN" --json > "$STATE/serve.json" 2>&1 &
+"$BIN" serve --port "$PORT" --json > "$STATE/serve.json" &
 SERVE_PID=$!
 B="http://127.0.0.1:$PORT"
 for _ in $(seq 1 100); do
-  curl -sf "$B/healthz" >/dev/null 2>&1 && break
+  kill -0 "$SERVE_PID" || exit 1
+  [ -s "$STATE/serve.json" ] && break
   sleep 0.1
 done
+TOKEN=$(python3 - "$STATE/serve.json" "$PORT" <<'PY'
+import json, sys, urllib.parse
+state = json.load(open(sys.argv[1]))
+assert state['listening']=='127.0.0.1:'+sys.argv[2] and state['loopback_only']
+url = urllib.parse.urlsplit(state['url'])
+assert not url.query
+print(urllib.parse.parse_qs(url.fragment)['token'][0])
+PY
+)
 
 # The run above was made by a *previous* process. Every per-run endpoint used to
 # resolve only through the in-memory run list, so `serve` listed this run and
@@ -176,6 +256,19 @@ for ep in "" "/bundle" "/report"; do
   check "serve answers ${ep:-/} for a run from an earlier process" \
     "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/$RUN_ID$ep")" "200"
 done
+pycheck "the historical run retains the original times, module IDs and progress" "
+import json, urllib.request
+original=json.load(open('$RUN_DIR/bundle.json'))['run']
+def fetch(endpoint):
+    req=urllib.request.Request('$B/api/v1/runs'+endpoint, headers={'Authorization':'Bearer $TOKEN'})
+    return json.load(urllib.request.urlopen(req,timeout=30))
+summary=fetch('/$RUN_ID')['summary']
+assert summary in fetch('')['runs']
+assert summary['created_at']==original['started_at']
+assert summary['finished_at']==original['finished_at']
+assert summary['modules']==[m['id'] for m in original['modules']]
+assert summary['progress']==1.0
+"
 pycheck "the replayed event stream is the recorded log, gapless and terminal" "
 import json, urllib.request
 req = urllib.request.Request('$B/api/v1/runs/$RUN_ID/events',
@@ -187,7 +280,7 @@ for block in body.split('\n\n'):
         if line.startswith('id:'):   seqs.append(int(line[3:].strip()))
         if line.startswith('event:'): kinds.append(line[6:].strip())
 assert seqs, 'the replay delivered no events'
-assert seqs == sorted(seqs) and len(seqs) == len(set(seqs)), 'replay must be ordered and gapless'
+assert seqs == list(range(len(seqs))), 'replay must be ordered and gapless'
 assert kinds[-1] == 'run.completed', 'replay must end where the log ends, got ' + kinds[-1]
 on_disk = sum(1 for _ in open('$RUN_DIR/events.ndjson'))
 assert len(seqs) == on_disk, f'replayed {len(seqs)} of {on_disk} recorded events'
@@ -198,8 +291,42 @@ check "an unknown run id is still 404"  "$(curl -s -o /dev/null -w '%{http_code}
 
 check "healthz is unauthenticated"      "$(curl -s -o /dev/null -w '%{http_code}' "$B/healthz")" "200"
 check "inventory requires a token"      "$(curl -s -o /dev/null -w '%{http_code}' "$B/api/v1/inventory")" "401"
-check "cookie auth cannot start a run"  "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Cookie: darcbench_session=$TOKEN" -H 'Content-Type: application/json' -d '{}' "$B/api/v1/runs")" "403"
-check "query auth cannot start a run"   "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$B/api/v1/runs?token=$TOKEN")" "403"
+curl -fsS -o /dev/null -c "$STATE/cookies" -X POST -H "Authorization: Bearer $TOKEN" "$B/api/v1/session"
+SESSION=$(awk '$6 == "darcbench_session" {print $7}' "$STATE/cookies")
+if [[ -n "$SESSION" && "$SESSION" != "$TOKEN" ]]; then ok "session is a separate credential"; else bad "session separation"; fi
+check "cookie auth reads inventory" "$(curl -s -o /dev/null -w '%{http_code}' -b "$STATE/cookies" "$B/api/v1/inventory")" "200"
+check "cookie cannot reveal identifying fields" "$(curl -fsS -b "$STATE/cookies" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "True"
+check "loopback bearer can request identifying fields" "$(curl -fsS -H "Authorization: Bearer $TOKEN" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "False"
+check "cookie auth cannot start a run" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -b "$STATE/cookies" -H 'Content-Type: application/json' -d '{}' "$B/api/v1/runs")" "403"
+check "session cannot be replayed as bearer" "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $SESSION" "$B/api/v1/inventory")" "401"
+curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"profile":"quick"}' "$B/api/v1/preflight" > "$STATE/preview.json"
+pycheck "preview discloses quick costs without executing" "
+import json
+p=json.load(open('$STATE/preview.json'))
+assert p['estimated_write_volume_bytes'] > 0
+assert p['estimated_network_bytes'] == 0
+assert type(p['passed']) is bool
+"
+"$BIN" doctor --profile standard-local --json > "$STATE/local.json"
+curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"profile":"standard_local"}' "$B/api/v1/preflight" > "$STATE/local-api.json"
+pycheck "standard-local uses the same local plan in CLI and API" "
+import json
+d=json.load(open('$STATE/local.json'))
+assert d['profile']=='custom' and d['workload_profile']=='standard'
+assert d['modules']==['cpu.mixed','memory.bandwidth','storage.mixed','web.static']
+p=json.load(open('$STATE/local-api.json'))
+assert p['estimated_network_bytes']==d['preflight']['estimated_network_bytes']==0
+for key in ('estimated_duration_s','estimated_bytes_written','estimated_write_volume_bytes'):
+    assert p[key]==d['preflight'][key] and p[key]>0
+"
+# Use only the read-only planner for egress tests, even if validation regresses.
+for plan in '{"profile":"endurance","modules":["network.transfer"]}' '{"profile":"endurance","duration_minutes":2,"modules":["network.transfer"]}' '{"profile":"quick","modules":["network.transfer","network.transfer"]}'; do
+  check "preflight rejects a repeated transfer budget" "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "$plan" "$B/api/v1/preflight")" "400"
+done
+for api in runs preflight; do
+  check "$api rejects duplicate modules" "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"profile":"quick","modules":["cpu.mixed","cpu.mixed"]}' "$B/api/v1/$api")" "400"
+done
+check "query auth cannot start a run"   "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"profile":"quick"}' "$B/api/v1/runs?token=$TOKEN")" "403"
 check "malformed run id is rejected"    "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/..%2f..%2fetc%2fpasswd")" "400"
 check "unknown profile is rejected"     "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"profile":"nonsense"}' "$B/api/v1/runs")" "400"
 # The web profile used to resolve to nothing and be refused. It now runs
@@ -215,8 +342,59 @@ assert web['modules'] == ['web.static', 'php.runtime', 'node.runtime'], web['mod
 assert 'web.static' in profiles['standard']['modules'], profiles['standard']['modules']
 "
 
-curl -sI "$B/" | grep -qi 'content-security-policy' && ok "CSP header present" || bad "CSP header missing"
-curl -sI "$B/" | grep -qi 'x-frame-options: DENY'   && ok "X-Frame-Options DENY" || bad "X-Frame-Options missing"
+curl -fsSI "$B/" > "$STATE/response-headers"
+try "CSP header present" grep -qi 'content-security-policy' "$STATE/response-headers"
+try "X-Frame-Options DENY" grep -qi 'x-frame-options: DENY' "$STATE/response-headers"
+
+# The SPA also returns 200 for a missing asset. Verify the live entry point,
+# relative URLs and actual response types without following links or redirects.
+if python3 -I - "$PORT" "$STATE/doctor.json" "${1:-}" <<'PY'
+import http.client, json, sys
+from html.parser import HTMLParser
+
+def fetch(path, mime):
+    conn = http.client.HTTPConnection('127.0.0.1', int(sys.argv[1]), timeout=10)
+    try:
+        conn.request('GET', path)
+        response = conn.getresponse()
+        assert response.status == 200, (path, response.status)
+        assert response.headers.get_content_type() == mime, (path, response.getheader('Content-Type'))
+        body = response.read()
+        assert body.strip(), f'empty response for {path}'
+        return body
+    finally:
+        conn.close()
+
+class EntryPoint(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.scripts, self.styles = [], []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == 'script':
+            self.scripts.append((attrs.get('type'), attrs.get('src')))
+        if tag == 'link' and attrs.get('rel') == 'stylesheet':
+            self.styles.append(attrs.get('href'))
+
+bundled = json.load(open(sys.argv[2]))['ui_bundled']
+assert type(bundled) is bool
+if sys.argv[3] == '--require-dashboard':
+    assert bundled, 'the tested agent must embed the full dashboard'
+entry = EntryPoint()
+entry.feed(fetch('/', 'text/html').decode())
+entry.close()
+if bundled:
+    assert entry.scripts == [('module', './assets/app.js')], entry.scripts
+    assert entry.styles == ['./assets/index.css'], entry.styles
+    fetch('/assets/app.js', 'text/javascript')
+    fetch('/assets/index.css', 'text/css')
+else:
+    assert entry.scripts == [(None, './__darcbench/fallback.js')], entry.scripts
+    fetch('/__darcbench/fallback.js', 'text/javascript')
+PY
+then ok "the embedded UI serves its linked assets with the correct media types"
+else bad "embedded UI or linked assets"; fi
 
 # The network module is checked by inspecting the catalogue, never by running
 # it. This script executes on every change; a benchmark suite whose test suite
@@ -263,19 +441,30 @@ assert p['endurance']['nominal_minutes'][0] >= 60, p['endurance']['nominal_minut
 # two cycles complete even though the target elapses during the first.
 echo
 echo "Endurance cycles"
-"$BIN" run --profile endurance --duration-minutes 2 --modules cpu.mixed --force --json \
+"$BIN" run --profile endurance --duration-minutes 2 --modules cpu.mixed --json \
   > "$STATE/endurance.json"
+CYCLING_ID=$(python3 -c "import json; print(json.load(open('$STATE/endurance.json'))['run']['run_id'])")
+try "independent replay reconstructs Endurance telemetry and diagnosis" \
+  "$BIN" verify "$STATE/endurance.json" --events "$DARCBENCH_HOME/runs/$CYCLING_ID/events.ndjson"
 pycheck "a cycling run repeats, tags its cycles and reports what it retained" "
 import json
 b=json.load(open('$STATE/endurance.json'))
 assert b['run']['state']=='completed', b['run']['state']
 # An overridden duration is never a standard run: it was given less time to decline.
 assert b['run']['profile']=='custom', b['run']['profile']
+assert b['run']['workload_profile']=='endurance'
+assert b['run']['cycle_target_minutes']==2
 assert b['run'].get('stopped_because') is None, b['run']['stopped_because']
 
 cycles=[m['cycle'] for m in b['modules']]
 assert len(cycles) >= 2, f'a cycling run must complete at least two cycles, got {len(cycles)}'
 assert cycles==list(range(len(cycles))), f'cycles must be tagged in order: {cycles}'
+windows=b['telemetry']['cycle_windows']
+assert [w['cycle'] for w in windows]==cycles
+end=0
+for w in windows:
+    assert end <= w['start'] <= w['end'] <= b['telemetry']['samples']
+    end=w['end']
 
 s=b['scores']['sustained']
 assert s['cycles']==len(cycles), (s['cycles'], len(cycles))
@@ -296,6 +485,7 @@ b=json.load(open('$STATE/run.json'))
 assert 'sustained' not in b['scores'] or b['scores']['sustained'] is None, \
     'a run never given time to decline has not shown that it would not'
 assert b.get('sustained_diagnosis') is None
+assert 'cycle_windows' not in b['telemetry']
 assert all(m.get('cycle',0)==0 for m in b['modules'])
 "
 
@@ -307,7 +497,7 @@ assert all(m.get('cycle',0)==0 for m in b['modules'])
 echo
 echo "Runtime modules"
 if [ -x /usr/bin/php ] || [ -x /usr/local/bin/php ]; then
-  "$BIN" run --profile web --modules php.runtime --force --json > "$STATE/php.json" 2>/dev/null \
+  "$BIN" run --profile web --modules php.runtime --json > "$STATE/php.json" 2>/dev/null \
     || true
   pycheck "the PHP module measures the interpreter and discloses exactly which one" "
 import json
@@ -325,10 +515,14 @@ for m in php['metrics']:
     assert m['value'] > 0, m['key']
     assert m['unit'], m['key']
 
-# bcrypt is deliberately expensive and must dominate every cheap workload. If it
-# does not, the pinned cost is not being applied.
-rate={m['key']: m['value'] for m in php['metrics']}
-assert rate['json.encode'] > rate['hash.password'] * 100, rate
+# Check the length and both cost digits in every successful hash instead
+# of assuming a speed ratio between unrelated operations.
+import math
+check=php['context']['bcrypt_check']
+assert check['iterations'] > 0 and check['checksum'] == check['iterations']*(60+256*ord('0')+ord('8'))
+for s in next(m for m in php['metrics'] if m['key']=='hash.password')['samples']:
+    if s['value']>0:
+        assert math.isclose(s['value']*s['duration_ms']/1000,check['iterations'],rel_tol=1e-12)
 assert next(m for m in php['metrics'] if m['key']=='startup.cold')['direction'] == 'lower_is_better'
 
 # Disclosure is part of the deliverable: a PHP number whose runtime cannot be
@@ -341,8 +535,9 @@ assert php['context']['bcrypt_cost'] == 8
 
 # The module writes one script and must not leave it behind.
 import os, glob
-assert not glob.glob(os.path.join('$STATE','scratch','*.php')), 'the workload script survived'
+assert not glob.glob(os.path.join('$DARCBENCH_HOME','scratch','*.php')), 'the workload script survived'
 "
+  try "independent verification of the PHP runtime" "$BIN" verify "$STATE/php.json"
 else
   ok "no PHP on this host; the module's own precondition path is unit-tested"
 fi
@@ -360,7 +555,7 @@ for runtime in ('php.runtime', 'node.runtime'):
 # The Node module refuses a runtime it cannot vouch for, which is the case on
 # any host whose Node came from a version manager or a user-unpacked tarball.
 # Both outcomes are correct; what must never happen is silence.
-"$BIN" run --profile web --modules node.runtime --force --json > "$STATE/node.json" 2>"$STATE/node.err" || true
+"$BIN" run --profile web --modules node.runtime --json > "$STATE/node.json" 2>"$STATE/node.err" || true
 pycheck "the Node module either measures its runtime or refuses it with a reason" "
 import json
 try:
@@ -377,14 +572,34 @@ else:
         expected={'json.stringify','json.parse','ssr.render','crypto.hash','async.fileio',
                   'module.load','startup.cold'}
         assert keys == expected, f'expected {expected}, got {keys}'
-        rate={m['key']: m['value'] for m in node['metrics']}
-        assert rate['json.stringify'] > rate['module.load'] * 100, rate
+        import math, os, subprocess
+        context=node['context']
+        assert node['module']['version']=='2.0.0' and context['module_tree_size']==64
+        check=context['module_load_check']
+        assert check['iterations']>0 and check['checksum']==check['iterations']*64*48
+        io=context['async_fileio']
+        probes=io['calibration']
+        assert 1<=len(probes)<=14 and all(1<=p['iterations']<=8192 for p in probes)
+        assert 1<=io['iterations_per_rep']<=8192 and io['payload_bytes']==4096
+        for m in node['metrics']:
+            assert m['value']>0 and m['summary']['n']>=3 and m['unit']
+            if m['key'] in ('module.load','async.fileio'):
+                n=check['iterations'] if m['key']=='module.load' else io['iterations_per_rep']
+                for s in m['samples']:
+                    if s['value']>0:
+                        assert math.isclose(s['value']*s['duration_ms']/1000,n,rel_tol=1e-12)
+                if m['key']=='async.fileio':
+                    assert io['planned_payload_bytes']==4096*(n*len(m['samples'])+sum(p['iterations'] for p in probes))
+        audit=json.loads(subprocess.check_output([os.environ['DARCBENCH_BIN'],'verify','--json','$STATE/node.json']))
+        assert audit['signature_valid'] and audit['scores_recomputed_match']
+        assert audit['evidence']['contract_checked_modules']==1
+        assert audit['evidence']['missing_comparability_records']==0
         d=node['context']['node']
         assert d['path'].startswith('/') and d['version'] and d['v8'], d
         assert d['jitless'] is False, d
         assert node['context']['dependency_install'].startswith('not performed'), node['context']
     else:
-        assert node.get('error'), node
+        assert node['status']=='failed' and any(s in (node.get('error') or '') for s in ('no Node.js','T-EXEC')), node
 "
 
 # --- run index, comparison and retention ---------------------------------------
@@ -417,8 +632,7 @@ endurance=json.load(open('$STATE/endurance.json'))['run']['run_id']
 assert quick in ids and endurance in ids, (quick, endurance, ids)
 open('$STATE/ids.txt','w').write(quick + chr(10) + endurance)
 "
-[ -f "$STATE/index.db" ] && ok "the index is a file under the state directory" \
-  || bad "no index.db under the state directory"
+try "the index is a file under the state directory" test -f "$DARCBENCH_HOME/index.db"
 
 # The quick run and the endurance run: different profiles and different module
 # sets, so the comparison has both matched and unmatched metrics to report.
@@ -442,13 +656,15 @@ for m in c['metrics']:
 # The quick run measured memory and storage too; the endurance run did not.
 assert c['unmatched'], 'metrics only one run has must be named, not dropped'
 "
-"$BIN" compare "$INDEX_A" run_00000000000000000000000000000000 --json > /dev/null 2>&1 \
-  && bad "comparing an unknown run must fail" || ok "comparing an unknown run fails cleanly"
-"$BIN" compare not-a-run-id "$INDEX_B" --json > /dev/null 2>&1 \
-  && bad "a malformed run id must be rejected" || ok "a malformed run id is rejected"
+if "$BIN" compare "$INDEX_A" run_00000000000000000000000000000000 --json > /dev/null 2>&1; then
+  bad "comparing an unknown run must fail"
+else ok "comparing an unknown run fails cleanly"; fi
+if "$BIN" compare not-a-run-id "$INDEX_B" --json > /dev/null 2>&1; then
+  bad "a malformed run id must be rejected"
+else ok "a malformed run id is rejected"; fi
 
-"$BIN" prune --json > /dev/null 2>&1 \
-  && bad "a prune with no policy must refuse" || ok "a prune with no policy refuses"
+if "$BIN" prune --json > /dev/null 2>&1; then bad "a prune with no policy must refuse"
+else ok "a prune with no policy refuses"; fi
 "$BIN" prune --keep-last 1 --json > "$STATE/prune-dry.json"
 pycheck "a prune without --confirm reports and deletes nothing" "
 import json, os
@@ -456,11 +672,11 @@ p=json.load(open('$STATE/prune-dry.json'))
 assert p['applied'] is False
 assert p['removed'], 'keeping one of several runs must select the rest'
 for run_id in p['removed']:
-    assert os.path.isdir(os.path.join('$STATE','runs',run_id)), \\
+    assert os.path.isdir(os.path.join('$DARCBENCH_HOME','runs',run_id)), \\
         f'{run_id} was deleted by a dry run'
 "
-"$BIN" prune --keep-last 0 --json > /dev/null 2>&1 \
-  && bad "a policy of zero must refuse" || ok "a policy of zero refuses"
+if "$BIN" prune --keep-last 0 --json > /dev/null 2>&1; then bad "a policy of zero must refuse"
+else ok "a policy of zero refuses"; fi
 "$BIN" prune --keep-last 1 --confirm --json > "$STATE/prune.json"
 # Re-listed *after* the prune: asserting against the pre-prune listing would
 # pass whatever the prune actually did, which is the failure mode this check
@@ -472,7 +688,7 @@ p=json.load(open('$STATE/prune.json'))
 assert p['applied'] is True
 assert not p['failed'], p['failed']
 for run_id in p['removed']:
-    assert not os.path.exists(os.path.join('$STATE','runs',run_id)), run_id
+    assert not os.path.exists(os.path.join('$DARCBENCH_HOME','runs',run_id)), run_id
 remaining=json.load(open('$STATE/status-after-prune.json'))['runs']
 ids=[r['run_id'] for r in remaining]
 assert ids, 'a prune must never empty the directory it was told to keep one of'
@@ -484,15 +700,15 @@ for run_id in p['removed']:
 echo
 echo "Live run and cancellation"
 RID=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-      -d '{"profile":"quick","force":true}' "$B/api/v1/runs" \
+      -d '{"profile":"quick"}' "$B/api/v1/runs" \
       | python3 -c "import json,sys; print(json.load(sys.stdin)['run_id'])")
 if [ -n "$RID" ]; then ok "run accepted ($RID)"; else bad "the API did not return a run id"; fi
 
-check "concurrent run refused" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"profile":"quick","force":true}' "$B/api/v1/runs")" "409"
+check "concurrent run refused" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"profile":"quick"}' "$B/api/v1/runs")" "409"
 
 timeout 8 curl -sN -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/$RID/events" > "$STATE/sse.txt" 2>/dev/null || true
-[ "$(grep -c '^data:' "$STATE/sse.txt")" -gt 5 ] && ok "SSE stream delivers events" || bad "SSE stream produced too few events"
-grep -q '^id: ' "$STATE/sse.txt" && ok "SSE events carry replay ids" || bad "SSE events missing id"
+try "SSE stream delivers events" test "$(grep -c '^data:' "$STATE/sse.txt")" -gt 5
+try "SSE events carry replay ids" grep -q '^id: ' "$STATE/sse.txt"
 
 curl -s -X POST -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/$RID/cancel" >/dev/null
 for _ in $(seq 1 200); do
@@ -502,6 +718,31 @@ for _ in $(seq 1 200); do
   sleep 0.25
 done
 check "cancellation reaches a terminal state" "$STATE_NOW" "cancelled"
+pycheck "the signed cancellation preserves every started attempt" "
+import json
+base='$DARCBENCH_HOME/runs/$RID/'
+b=json.load(open(base+'bundle.json'))
+events=[json.loads(line) for line in open(base+'events.ndjson')]
+assert b['run']['state']=='cancelled' and b['verdict']['state']=='invalid'
+assert b['signature']['algorithm']=='ed25519'
+starts=[e['module'] for e in events if e['type']=='module.started']
+assert starts and starts==[m['module'] for m in b['modules']]
+stops=[e['module'] for e in events if e['type']=='module.cancelled']
+assert stops==[m['module'] for m in b['modules'] if m['status']=='cancelled']
+assert all(not m['metrics'] for m in b['modules'] if m['status']=='cancelled')
+assert b['telemetry']['samples']==sum(e['type']=='module.telemetry' for e in events)
+"
+if "$BIN" verify --json "$DARCBENCH_HOME/runs/$RID/bundle.json" \
+    --events "$DARCBENCH_HOME/runs/$RID/events.ndjson" > "$STATE/cancel-check.json"; then
+  bad "the cancelled run was accepted"
+else
+  check "a cancellation remains invalid after log verification" "$?" "3"
+  pycheck "the interrupted run has a consistent log" "
+import json
+c=json.load(open('$STATE/cancel-check.json'))
+assert c['signature_valid'] and c['event_log']['consistent'] and c['event_log']['telemetry_recomputed']
+"
+fi
 
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"

@@ -4,6 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 # A second push to a branch makes the first run's result irrelevant. Without
 # this, both run to completion - and the expensive jobs here are a full release
@@ -23,7 +31,9 @@ jobs:
     name: Rust
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # No toolchain version here on purpose: `rust-toolchain.toml` is the
       # single source of truth, and `rustup show` installs exactly what it
@@ -32,7 +42,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Verify the pinned toolchain is what we are actually using
         run: |
@@ -48,12 +58,16 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 
       # Release, not debug: cpu.mixed calibration in a debug build wastes
       # minutes, and debug builds are not comparable anyway.
       - name: Test
-        run: cargo test --workspace --release
+        env:
+          # Several agent tests saturate all visible CPUs. Competing tests
+          # can trip the same load checks we need to exercise in isolation.
+          RUST_TEST_THREADS: "1"
+        run: cargo test --workspace --release --locked
 
   # The cross-platform ratchet (ADR-0015).
   #
@@ -62,10 +76,6 @@ jobs:
   # becomes portable, and removing one is a deliberate act that has to be
   # argued for in a pull request. That is what turns "the core is portable"
   # from an assertion into something CI can fail on.
-  #
-  # Not advisory. The other advisory jobs here exist because their input can
-  # change underneath us (latest stable clippy, a future MSRV). This one is
-  # entirely within our control, so a regression is a bug, not news.
   #
   # `darcbench-core` joined here when it was extracted out of `darcbench-modules`
   # (ADR-0015). Green on both runners is what makes "the engine is portable" a
@@ -88,12 +98,14 @@ jobs:
     env:
       PORTABLE_CRATES: "-p darcbench-protocol -p darcbench-scoring -p darcbench-core -p darcbench-characterise"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Install pinned Rust toolchain
         run: rustup show
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       # Same intent as the `rust` job's pin check, written portably: that job
       # uses `grep -oP`, which is GNU-only and is not what macOS ships. The
@@ -111,27 +123,34 @@ jobs:
           }
 
       - name: Clippy
-        run: cargo clippy $PORTABLE_CRATES --all-targets --all-features -- -D warnings
+        run: |
+          read -r -a portable <<< "$PORTABLE_CRATES"
+          cargo clippy --locked "${portable[@]}" --all-targets --all-features -- -D warnings
 
       - name: Test
-        run: cargo test $PORTABLE_CRATES --release
+        run: |
+          read -r -a portable <<< "$PORTABLE_CRATES"
+          cargo test --locked "${portable[@]}" --release
 
   web:
     name: Web UI
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # No `version` here: action-setup reads the pinned `packageManager` field
       # from apps/web/package.json, so the pin has exactly one home.
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         with:
           package_json_file: apps/web/package.json
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
-          cache: pnpm
+          # Release builds consume this dashboard directly. Keep them cache-free.
+          cache: ${{ !inputs.release && 'pnpm' || '' }}
           cache-dependency-path: apps/web/pnpm-lock.yaml
 
       # Run from apps/web, the directory the pin lives in and the directory the
@@ -166,30 +185,37 @@ jobs:
         working-directory: apps/web
         run: pnpm test
 
-      - name: Offline history and print selection
-        run: node --test apps/control-plane/tests/history.test.mjs
+      - name: Audit dashboard dependencies
+        working-directory: apps/web
+        run: pnpm audit --audit-level high
 
-      - uses: actions/upload-artifact@v4
+      - name: Offline history and print selection
+        run: node --test apps/control-plane/tests/history.test.mjs crates/darcbench-modules/js/bench.test.cjs
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: web-dist
           path: apps/web/dist
+          if-no-files-found: error
 
   e2e:
     name: End-to-end
     runs-on: ubuntu-latest
     needs: [web]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup show
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/download-artifact@v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: web-dist
           path: apps/web/dist
 
       - name: Build agent with the UI embedded
-        run: cargo build --release -p darcbench-agent
+        run: cargo build --locked --release -p darcbench-agent
 
       - name: Protocol parity (Rust enum vs TypeScript)
         run: ./scripts/check-protocol-parity.sh
@@ -198,7 +224,7 @@ jobs:
         run: ./scripts/check-manifests.sh
 
       - name: End-to-end
-        run: ./scripts/e2e.sh
+        run: ./scripts/e2e.sh --require-dashboard
 
       - name: Private history with temporary PostgreSQL
         run: ./scripts/check-private.sh
@@ -212,42 +238,37 @@ jobs:
     # was found.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install current stable
         run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Report the version gap
         run: |
           echo "pinned : $(grep -oP '(?<=^channel = ")[^"]+' rust-toolchain.toml)"
           echo "stable : $(rustup run stable rustc --version | cut -d' ' -f2)"
       - name: Clippy on stable
-        run: rustup run stable cargo clippy --all-targets --all-features -- -D warnings
+        run: rustup run stable cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
       - name: Format on stable
         run: rustup run stable cargo fmt --all -- --check
 
   msrv:
-    name: MSRV (advisory)
+    name: MSRV
     runs-on: ubuntu-latest
-    # `rust-version` in the workspace Cargo.toml promises consumers can build
-    # this with 1.82. Nothing verified that promise: CI built with the pinned
-    # 1.97.1 and with current stable, and both are far newer, so an MSRV
-    # violation introduced by a dependency bump or a newer language feature
-    # would have shipped unnoticed.
-    #
-    # Advisory for the same reason `lint-latest` is: the point is to make the
-    # gap visible before it blocks anyone. Promote it to a blocking job once it
-    # has been green for a release, or raise `rust-version` to whatever it
-    # actually needs - either is an honest answer; the current silence is not.
-    continue-on-error: true
+    # The workspace promises Rust 1.89. The manifest controls the checked
+    # version, so a dependency raising the floor fails until explicitly reviewed.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install the declared MSRV toolchain
         run: |
           msrv="$(grep -oP '(?<=^rust-version = ")[^"]+' Cargo.toml)"
           echo "declared MSRV: $msrv"
           rustup toolchain install "$msrv" --profile minimal
           echo "MSRV=$msrv" >> "$GITHUB_ENV"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # `check`, not `test`: the promise is that a consumer can build the
       # workspace, and the test suite pulls in dev-dependencies whose own MSRV
       # is not part of that promise.
@@ -258,31 +279,40 @@ jobs:
     name: Supply chain
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup show
       # Prebuilt binaries, not `cargo install`. Building these two from source
       # took several minutes of every CI run and produced a byte-identical
       # result each time; they are tools this workflow runs, not dependencies of
       # the product, so there is nothing to be gained from compiling them here.
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-audit,cargo-deny
       - name: Advisory audit
         run: cargo audit
       - name: Licence and dependency policy
-        run: cargo deny check licenses bans sources
-      # SBOM generation and artifact signing land in Phase 8; see
-      # docs/RELEASE-STRATEGY.md.
+        run: cargo deny --locked check advisories licenses bans sources
+      # Release provenance is recorded separately in the release workflow.
 
   docs:
     name: Documentation
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # A script rather than an inline block, so a contributor can run the same
       # check before pushing. It also covers what the inline version did not:
       # the ADRs under docs/adr/, CONTRIBUTING.md, SECURITY.md, and the
       # repository paths this codebase names in its doc comments.
       - name: Every documented path exists
         run: ./scripts/check-links.sh
+      - name: Validate prerelease metadata before tagging
+        run: |
+          version="$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          if [[ "$version" == *-* ]]; then
+            ./scripts/release-notes.sh "$version" --check-workspace >/dev/null
+          fi

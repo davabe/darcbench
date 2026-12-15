@@ -20,11 +20,11 @@
 # under test.
 set -uo pipefail
 
-cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 missing=0
 
-while IFS= read -r md; do
+while IFS= read -r -d '' md; do
   dir=$(dirname "$md")
   while IFS= read -r link; do
     [ -n "$link" ] || continue
@@ -33,8 +33,8 @@ while IFS= read -r md; do
            | sed 's/^](//; s/)$//' \
            | grep -vE '^(https?:|mailto:|#)' \
            | sed 's/#.*//')
-done < <(find . -name '*.md' -not -path './.git/*' -not -path '*/node_modules/*' \
-           -not -path './.toolchain/*' -not -path './target/*')
+done < <(find . -type f -name '*.md' -not -path './.git/*' -not -path '*/node_modules/*' \
+           -not -path './.toolchain/*' -not -path './target/*' -print0)
 
 # Vendored and generated trees are excluded the way the Markdown pass above
 # already excludes them. Without this the scan reads every TypeScript file under

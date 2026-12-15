@@ -15,20 +15,31 @@ fi
 
 STATE="$(mktemp -d -t darcbench-manifest-XXXXXX)"
 trap 'rm -rf "$STATE"' EXIT
-export DARCBENCH_HOME="$STATE"
+export DARCBENCH_HOME="$STATE/agent"
+export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
+unset DARCBENCH_TOKEN
 
-TOKEN=$(python3 -c "print('m'*64)")
 PORT="${DARCBENCH_MANIFEST_PORT:-7898}"
-"$BIN" serve --port "$PORT" --token "$TOKEN" --json >/dev/null 2>&1 &
+"$BIN" serve --port "$PORT" --json >"$STATE/server.json" &
 PID=$!
 trap 'kill $PID 2>/dev/null || true; rm -rf "$STATE"' EXIT
 
 for _ in $(seq 1 100); do
-  curl -sf "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && break
+  kill -0 "$PID" || exit 1
+  [ -s "$STATE/server.json" ] && break
   sleep 0.1
 done
 
-curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/api/v1/modules" > "$STATE/live.json"
+# Read the actual credential only after our listener has bound. An occupied
+# port must fail this test before a client contacts any other service.
+python3 - "$STATE/server.json" "$PORT" >"$STATE/auth" <<'PY'
+import json, sys, urllib.parse
+state = json.load(open(sys.argv[1]))
+assert state["listening"] == "127.0.0.1:" + sys.argv[2] and state["loopback_only"]
+url = urllib.parse.urlsplit(state["url"])
+print("Authorization: Bearer", urllib.parse.parse_qs(url.fragment)["token"][0])
+PY
+curl -q -fsS --max-time 10 -H "@$STATE/auth" "http://127.0.0.1:$PORT/api/v1/modules" > "$STATE/live.json"
 
 python3 - "$ROOT" "$STATE/live.json" <<'PY'
 import json, sys, pathlib

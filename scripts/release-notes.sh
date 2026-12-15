@@ -1,43 +1,73 @@
 #!/usr/bin/env bash
-# Prints the release notes for one version, taken from CHANGELOG.md.
-#
-# The changelog is the single record of what a release contains, so the notes
-# are cut from it rather than written a second time in a workflow, where the two
-# would drift. Run it locally to see exactly what a tag will publish.
-#
-# Usage:  scripts/release-notes.sh <version>      e.g. 0.2.0, not v0.2.0
-#
-# Exits non-zero if the changelog has no `## [<version>] — <date>` section: a
-# release whose notes are missing has not been prepared, and publishing it with
-# an empty body would hide that.
+# Print one dated CHANGELOG section. The optional workspace check is for
+# releases only, so older versions remain readable after a version bump.
 set -euo pipefail
-
-VERSION="${1:?usage: scripts/release-notes.sh <version>}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CHANGELOG="$ROOT/CHANGELOG.md"
-REPO_URL="https://github.com/davabe/darcbench"
+exec python3 -I - "$ROOT" "$@" <<'PY'
+import argparse
+import datetime
+import json
+from pathlib import Path
+import re
 
-# GitHub rejects a release body over 125,000 characters. A long section is
-# replaced by its summary (everything before its first `###`) and a link, rather
-# than truncated mid-sentence.
-LIMIT=120000
+parser = argparse.ArgumentParser(prog="scripts/release-notes.sh")
+parser.add_argument("root", type=Path, help=argparse.SUPPRESS)
+parser.add_argument("version", help="0.3.0 or 0.3.0-rc.1, without a leading v")
+parser.add_argument("--check-workspace", action="store_true")
+args = parser.parse_args()
+version = args.version
 
-section="$(awk -v v="$VERSION" '
-    $0 ~ "^## \\[" v "\\] " { found = 1; next }
-    found && /^## \[/ { exit }
-    found { print }
-' "$CHANGELOG")"
+# Release tags use SemVer without build metadata. Numeric identifiers must
+# be canonical, including the individual identifiers in a prerelease.
+number = r"(?:0|[1-9][0-9]*)"
+ident = rf"(?:{number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+if not re.fullmatch(rf"{number}\.{number}\.{number}(?:-{ident}(?:\.{ident})*)?", version):
+    parser.error("expected X.Y.Z or X.Y.Z-prerelease")
 
-if [ -z "${section//[[:space:]]/}" ]; then
-    echo "CHANGELOG.md has no '## [$VERSION] — <date>' section" >&2
-    exit 1
-fi
+if args.check_workspace:
+    import tomllib
 
-link="$REPO_URL/blob/v$VERSION/CHANGELOG.md"
-if [ "${#section}" -gt "$LIMIT" ]; then
-    summary="$(printf '%s\n' "$section" | awk '/^### /{exit} {print}')"
-    printf '%s\n\nThe full list of changes is too long for a release page: see [CHANGELOG.md](%s).\n' \
-        "$summary" "$link"
-else
-    printf '%s\n\n---\nSource of these notes: [CHANGELOG.md](%s).\n' "$section" "$link"
-fi
+    workspace = tomllib.loads((args.root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    lock = tomllib.loads((args.root / "Cargo.lock").read_text(encoding="utf-8"))
+    web = json.loads((args.root / "apps/web/package.json").read_text(encoding="utf-8"))
+    versions = {"workspace": workspace["package"]["version"], "dashboard": web["version"]}
+    for name, dep in workspace["dependencies"].items():
+        if isinstance(dep, dict) and "path" in dep:
+            versions[f"dependency {name}"] = dep.get("version")
+    for package in lock["package"]:
+        if "source" not in package:
+            versions[f"locked {package['name']}"] = package["version"]
+    for source, value in versions.items():
+        if value != version:
+            parser.error(f"{source} has version {value}, expected {version}")
+
+lines = (args.root / "CHANGELOG.md").read_text(encoding="utf-8").splitlines()
+heading = f"## [{version}]"
+matches = [i for i, line in enumerate(lines) if line.startswith(heading)]
+if len(matches) != 1:
+    parser.error(f"CHANGELOG.md needs exactly one '{heading} — YYYY-MM-DD' section")
+start = matches[0]
+date = lines[start].removeprefix(heading + " — ")
+try:
+    if datetime.date.fromisoformat(date).isoformat() != date:
+        raise ValueError
+except ValueError:
+    parser.error(f"{heading} must have a valid date in the format ' — YYYY-MM-DD'")
+
+stop = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
+body = "\n".join(lines[start + 1:stop]).strip()
+if not body:
+    parser.error(f"CHANGELOG.md has no release notes under {heading}")
+
+# Reserve space for the workflow's verification instructions. If even the
+# summary is too long, link the full section instead of truncating its text.
+link = f"https://github.com/davabe/darcbench/blob/v{version}/CHANGELOG.md"
+limit = 120_000
+if len(body) > limit:
+    summary = re.split(r"(?m)^### ", body, maxsplit=1)[0].strip()
+    if 0 < len(summary) <= limit:
+        print(summary, end="\n\n")
+    print(f"See [CHANGELOG.md]({link}) for the full list of changes.")
+else:
+    print(f"{body}\n\n---\nSource of these notes: [CHANGELOG.md]({link}).")
+PY
