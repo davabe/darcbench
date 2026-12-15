@@ -606,7 +606,7 @@ pub fn render(bundle: &Bundle) -> String {
         r#"<section><h2>Telemetry during the run</h2><table><tbody>
         <tr><th>Samples</th><td>{samples}</td></tr>
         <tr><th>Mean CPU busy</th><td>{busy}</td></tr>
-        <tr><th>Peak CPU used by other work</th><td>{external}</td></tr>
+        <tr><th>Peak residual CPU</th><td>{external}</td></tr>
         <tr><th>Mean / peak CPU steal</th><td>{steal}</td></tr>
         <tr><th>Mean I/O wait</th><td>{iowait}</td></tr>
         {cgroup}
@@ -633,7 +633,7 @@ pub fn render(bundle: &Bundle) -> String {
         external = available(
             t.cpu_external_samples,
             format!(
-                "{:.1}% of visible CPU capacity, excluding measured process time",
+                "{:.1}% of visible CPU capacity after process accounting. May include benchmark containers, child processes, kernel work or unrelated activity.",
                 t.cpu_external_busy_pct_max
             )
         ),
@@ -1027,11 +1027,11 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
             r#"<h3>Attempts to review</h3>
             <p>Cycle numbers start at zero. A cycle can cover the scoring model's
             observed modules even if a requested module never returned measurements.
-            The external load column records warnings. Unavailable readings cannot
+            The residual CPU column records load warnings. Unavailable readings cannot
             rule out contention.</p>
             <div class="scroll"><table class="metrics"><thead><tr><th>Cycle</th>
             <th>Observed set complete</th><th>Without results</th><th>Failed</th>
-            <th>Cancelled</th><th>External load</th></tr></thead><tbody>"#,
+            <th>Cancelled</th><th>Residual CPU warnings</th></tr></thead><tbody>"#,
         );
         for row in exceptions {
             html.push_str(&format!(
@@ -1363,6 +1363,22 @@ mod tests {
             reason: "unreadable controller".into(),
         });
         assert!(render(&b).contains("cgroup CPU limit</th><td>unresolved"));
+    }
+
+    #[test]
+    fn residual_cpu_includes_unattributed_benchmark_work() {
+        let mut b = bundle();
+        b.telemetry =
+            crate::TelemetrySummary::from_samples(&[darcbench_inventory::TelemetrySnapshot {
+                cpu_busy_pct: 100.0,
+                cpu_external_busy_pct: 100.0,
+                ..Default::default()
+            }]);
+        let html = render(&b);
+        assert!(html.contains("Peak residual CPU"));
+        assert!(html.contains("100.0% of visible CPU capacity"));
+        assert!(html.contains("benchmark containers"));
+        assert!(!html.contains("CPU used by other work"));
     }
 
     #[test]

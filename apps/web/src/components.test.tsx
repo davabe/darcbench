@@ -129,14 +129,18 @@ describe('Telemetry', () => {
     ...overrides,
   });
 
-  it('warns, in words, when something else is competing for the CPU', () => {
-    render(<Telemetry latest={point({ cpuExternal: 12 })} history={[point()]} />);
-    expect(screen.getByText(/CPU activity outside/)).toBeTruthy();
+  it('distinguishes a large residual from evidence of another workload', () => {
+    render(<Telemetry latest={point({ cpuBusy: 100, cpuExternal: 100 })} history={[point()]} />);
+    const tile = screen.getByText('Residual CPU').parentElement!;
+    expect(within(tile).getByText('100.0%').classList.contains('alert')).toBe(false);
+    expect(within(tile).getByText(/benchmark containers/)).toBeTruthy();
+    expect(screen.queryByText('Other work')).toBeNull();
   });
 
-  it('stays quiet when the run has the machine to itself', () => {
+  it('keeps the residual label even on quiet intervals', () => {
     render(<Telemetry latest={point({ cpuExternal: 2 })} history={[point()]} />);
-    expect(screen.queryByText(/CPU activity outside/)).toBeNull();
+    expect(screen.getByText('Residual CPU')).toBeTruthy();
+    expect(screen.queryByText(/benchmark containers/)).toBeNull();
     expect(screen.queryByText(/elevated CPU steal/)).toBeNull();
   });
 

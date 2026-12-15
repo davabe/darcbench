@@ -1,8 +1,8 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import type { AgentMeta, PreflightCompleted, ProfileInfo } from './types';
-import { preflightCompleted, runCreated } from './test/events';
+import { preflightCompleted, runCreated, telemetry } from './test/events';
 import fallbackHtml from '../../../crates/darcbench-agent/ui/fallback.html?raw';
 import fallbackJs from '../../../crates/darcbench-agent/ui/fallback.js?raw';
 
@@ -143,6 +143,7 @@ describe('startup', () => {
 describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
   let doc: Document;
   let streams: string[];
+  let stream: EventTarget;
   const button = (name: string) => Array.from(doc.querySelectorAll('button')).find((b) => b.textContent === name)!;
   const check = () => button('Check preflight');
   const start = () => button('Start benchmark');
@@ -152,7 +153,11 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
   async function setup(options: Parameters<typeof agent>[0], token = true) {
     streams = [];
     vi.stubGlobal('EventSource', class extends EventTarget {
-      constructor(url: string) { super(); streams.push(new URL(url, window.location.href).pathname); }
+      constructor(url: string) {
+        super();
+        stream = this;
+        streams.push(new URL(url, window.location.href).pathname);
+      }
       close() {}
     });
     window.history.replaceState({}, '', '/darcbench/' + (token ? '?token=secret' : ''));
@@ -177,6 +182,29 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
     ).map(([, init]) => JSON.parse(String(init?.body)));
     return plans;
   }
+
+  it('preserves unavailable CPU readings separately from a valid zero residual', async () => {
+    await setup({ active: true });
+    await waitFor(() => expect(streams.length).toBeGreaterThan(0));
+    const show = (data: ReturnType<typeof telemetry>) => {
+      act(() => {
+        stream.dispatchEvent(new MessageEvent('module.telemetry', { data: JSON.stringify(data) }));
+      });
+    };
+    const value = (name: string) => {
+      const label = Array.from(doc.querySelectorAll('.tile-label, .tile .k')).find(e => e.textContent === name);
+      return label?.nextElementSibling?.textContent?.replace(/\s/g, '');
+    };
+    show({ ...telemetry(0, 0), cpu_unavailable: true });
+    await waitFor(() => expect(value('CPU busy')).toBe('—'));
+    expect(value('Residual CPU')).toBe('—');
+    expect(value('CPU steal')).toBe('—');
+    show({ ...telemetry(1, 97), cpu_external_unavailable: true });
+    await waitFor(() => expect(value('CPU busy')).toBe('97.0%'));
+    expect(value('Residual CPU')).toBe('—');
+    show(telemetry(2, 45));
+    await waitFor(() => expect(value('Residual CPU')).toBe('0.0%'));
+  });
 
   const warning: PreflightCompleted = {
     ...preflightCompleted(0, false),

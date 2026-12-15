@@ -328,12 +328,8 @@ export function Telemetry({
           <Sparkline points={history.map((p) => p.cpuBusy)} max={100} />
         </div>
         <div className="tile">
-          {/* The tile that says whether the run is alone on the machine. CPU
-              busy cannot answer that - a benchmark drives it to 100% by
-              design - so this one carries the only load number an operator can
-              act on while the run is in flight. */}
-          <div className="tile-label">Other work</div>
-          <div className={`tile-value ${latest?.cpuExternal != null && latest.cpuExternal >= 10 ? 'alert' : ''}`}>
+          <div className="tile-label">Residual CPU</div>
+          <div className="tile-value">
             {latest?.cpuExternal != null ? `${latest.cpuExternal.toFixed(1)}%` : '—'}
           </div>
           <Sparkline
@@ -342,8 +338,8 @@ export function Telemetry({
           />
           {latest?.cpuExternal != null && latest.cpuExternal >= 10 && (
             <div className="muted">
-              CPU activity outside the measured process is elevated. Host counters may include
-              workloads outside the assigned CPUs or cgroup.
+              May include benchmark containers, child processes, kernel work or other workloads
+              anywhere on the host.
             </div>
           )}
         </div>

@@ -227,11 +227,10 @@ pub struct TelemetryEvent {
     pub module: Option<ModuleId>,
     /// Percentage of CPU time in user+system across all cores, `[0, 100]`.
     pub cpu_busy_pct: f64,
-    /// The share of `cpu_busy_pct` that the agent process did not consume.
-    ///
-    /// Zero on a dedicated machine. Anything sustained above a few percent is
-    /// competition for the measurement, which is why the run watchdog reads
-    /// this field and not the load average.
+    /// Residual busy time after process accounting, as a percentage of
+    /// visible CPU capacity. Includes unattributed kernel, child process
+    /// and container work. The raw series also covers observations
+    /// excluded from the run's residual load guard.
     #[serde(default)]
     pub cpu_external_busy_pct: f64,
     /// Missing counter deltas leave numerical placeholders for v1 consumers.

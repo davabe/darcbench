@@ -318,9 +318,10 @@
         break;
 
       case "module.telemetry":
-        setText("t-cpu", fmt(event.cpu_busy_pct, 1) + " %");
-        setText("t-external", fmt(event.cpu_external_busy_pct, 1) + " %");
-        setText("t-steal", fmt(event.cpu_steal_pct, 2) + " %");
+        setText("t-cpu", event.cpu_unavailable ? "—" : fmt(event.cpu_busy_pct, 1) + " %");
+        setText("t-external", event.cpu_unavailable || event.cpu_external_unavailable
+          ? "—" : fmt(event.cpu_external_busy_pct, 1) + " %");
+        setText("t-steal", event.cpu_unavailable ? "—" : fmt(event.cpu_steal_pct, 2) + " %");
         setText("t-load", fmt(event.load1, 2));
         setText("t-mem", gib(event.mem_used_bytes) + " / " + gib(event.mem_total_bytes));
         setText("t-freq", event.cpu_freq_mhz ? fmt(event.cpu_freq_mhz, 0) + " MHz" : "n/a");

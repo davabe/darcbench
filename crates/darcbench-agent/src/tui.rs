@@ -1085,21 +1085,10 @@ fn render_telemetry(frame: &mut Frame<'_>, area: Rect, view: &View) {
         0.0
     };
 
-    // External CPU is the one line here that can invalidate the run, so it is
-    // coloured by threshold rather than by category: anything sustained above a
-    // few percent is competition for the measurement, which is why the watchdog
-    // reads this field. See `TelemetryEvent::cpu_external_busy_pct`.
+    // Raw residuals include intervals where container work prevents
+    // attribution. The watchdog reports sustained eligible episodes.
     let percent =
         |value: Option<f64>| value.map_or_else(|| "   n/a".to_string(), |v| format!("{v:>5.1}%"));
-    let external_colour = if latest.cpu_external.is_none() {
-        palette::DIM
-    } else if latest.cpu_external.is_some_and(|v| v > 5.0) {
-        palette::BAD
-    } else if latest.cpu_external.is_some_and(|v| v > 1.0) {
-        palette::WARN
-    } else {
-        palette::OK
-    };
     let steal_colour = if latest.cpu_steal.is_some_and(|v| v > 2.0) {
         palette::BAD
     } else {
@@ -1114,10 +1103,10 @@ fn render_telemetry(frame: &mut Frame<'_>, area: Rect, view: &View) {
             palette::CYAN,
         ),
         telemetry_line(
-            "external",
+            "residual",
             &sparkline(&series(|p| p.cpu_external.unwrap_or(f64::NAN)), cells),
             &percent(latest.cpu_external),
-            external_colour,
+            palette::DIM,
         ),
         telemetry_line(
             "steal",
@@ -1739,6 +1728,21 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn a_residual_spike_does_not_diagnose_competition() {
+        let mut view = populated();
+        let latest = view.telemetry.back_mut().unwrap();
+        latest.cpu_busy = Some(100.0);
+        latest.cpu_external = Some(100.0);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(112, 40)).unwrap();
+        terminal.draw(|frame| render(frame, &view)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = as_text(buffer);
+        let line = text.lines().find(|line| line.contains("residual")).unwrap();
+        assert!(line.contains("100.0%"));
+        assert!(!text.contains("external"));
     }
 
     /// Renders a full frame and prints it. `cargo test -- --nocapture
