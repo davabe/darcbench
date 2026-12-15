@@ -585,7 +585,14 @@ async fn list_runs(
         .list(RUN_LIST_LIMIT)
         .unwrap_or_default()
     {
-        if known.contains(&indexed.run_id) {
+        // The in-memory fallback index may outlive a prune by a different
+        // process. A stale row cannot make a missing artifact visible.
+        if known.contains(&indexed.run_id)
+            || !indexed
+                .run_id
+                .parse::<RunId>()
+                .is_ok_and(|id| state.manager.bundle_metadata(&id).is_some())
+        {
             continue;
         }
         runs.push(indexed_summary(&indexed));
@@ -697,6 +704,7 @@ async fn get_run(
         .get(id.as_str())
         .ok()
         .flatten()
+        .filter(|_| state.manager.bundle_metadata(&id).is_some())
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?;
     Ok(Json(serde_json::json!({
         "summary": indexed_summary(&indexed),
@@ -1044,6 +1052,59 @@ mod tests {
             &format!("{SESSION_COOKIE}={}", token.expose()),
         );
         assert_eq!(authenticate(&wrong_cookie, None, &token, &session()), None);
+    }
+
+    #[tokio::test]
+    async fn prune_removes_published_runs_from_the_live_api() {
+        let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&dir).unwrap();
+        let key = darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap();
+        let manager = Arc::new(RunManager::new(dir.clone(), Arc::new(key)));
+        let old = manager.publish_test_run(60);
+        let newest = manager.publish_test_run(0);
+        assert!(manager.get(&old).is_some());
+        let state = AppState {
+            manager: manager.clone(),
+            token: token(),
+            session: session(),
+            loopback_only: true,
+        };
+        let request = || State(state.clone());
+        let auth = || {
+            headers_with(
+                header::AUTHORIZATION,
+                &format!("Bearer {}", token().expose()),
+            )
+        };
+        let path = || Path(old.to_string());
+        let query = || Query(TokenQuery::default());
+        let policy = crate::index::RetentionPolicy {
+            keep_last: Some(1),
+            older_than_days: None,
+        };
+        // An independent index models a separate CLI while serve keeps a
+        // stale cached row as well as a terminal handle.
+        let other = crate::index::RunIndex::in_memory().unwrap();
+        other.reconcile(&dir.join("runs")).unwrap();
+        let outcome = other.prune(&dir.join("runs"), policy, false).unwrap();
+        assert_eq!(outcome.removed, [old.to_string()]);
+        assert!(manager.index().get(old.as_str()).unwrap().is_some());
+        assert!(!manager.run_dir(&old).exists());
+        let statuses = [
+            get_run(request(), auth(), path(), query()).await.err(),
+            get_bundle(request(), auth(), path(), query()).await.err(),
+            get_report(request(), auth(), path(), query()).await.err(),
+            stream_events(request(), auth(), path(), query())
+                .await
+                .err(),
+        ]
+        .map(|e| e.map(|e| e.status));
+        let list = list_runs(request(), auth(), query()).await.unwrap().0;
+        assert!(manager.get(&newest).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(statuses, [Some(StatusCode::NOT_FOUND); 4]);
+        assert_eq!(list["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(list["runs"][0]["run_id"], newest.as_str());
     }
 
     #[tokio::test]

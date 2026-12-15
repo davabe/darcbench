@@ -368,6 +368,10 @@ pub(crate) fn ensure_private_directory(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn validate_regular_file(path: &Path) -> Result<(), StateDirError> {
+    regular_file_metadata(path).map(|_| ())
+}
+
+pub(crate) fn regular_file_metadata(path: &Path) -> Result<std::fs::Metadata, StateDirError> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|_| StateDirError::Unmanaged(path.to_path_buf()))?;
     if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
@@ -383,7 +387,7 @@ pub(crate) fn validate_regular_file(path: &Path) -> Result<(), StateDirError> {
             return Err(StateDirError::Untrusted(path.to_path_buf()));
         }
     }
-    Ok(())
+    Ok(metadata)
 }
 
 fn validate_marker(marker: &Path) -> Result<(), StateDirError> {

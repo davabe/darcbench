@@ -825,6 +825,9 @@ pub(crate) struct RunHandle {
     truncated: AtomicBool,
     /// The full stream until publication, including failed saves.
     record: Mutex<EventRecord>,
+    /// Set only when the bundle has reached its final path. A later prune
+    /// and a write that failed before publication have different semantics.
+    published: std::sync::OnceLock<std::fs::Metadata>,
     /// A sync error after publication cannot change a signed outcome.
     durability_unconfirmed: AtomicBool,
     // Drop the live channel on the terminal event even while the handle
@@ -889,6 +892,7 @@ impl RunHandle {
             events: RwLock::new(VecDeque::new()),
             truncated: AtomicBool::new(false),
             record: Mutex::new(EventRecord::new()),
+            published: std::sync::OnceLock::new(),
             durability_unconfirmed: AtomicBool::new(false),
             tx: Mutex::new(Some(tx)),
             cancel: CancellationToken::new(),
@@ -1310,35 +1314,42 @@ impl RunManager {
         RunIndex::compare_saved(&self.state_dir.join("runs"), baseline, candidate)
     }
 
-    /// Drops finished runs from the registry once disk can answer for them.
-    ///
-    /// `runs` used to grow for the lifetime of the process: every run this
-    /// agent had ever executed kept its bundle, its replay buffer and its whole
-    /// telemetry series resident. For `darcbench run` that is one run and it
-    /// does not matter. For a `serve` process taking scheduled runs it is an
-    /// unbounded leak, and it is the shape of deployment this product is aimed
-    /// at.
-    ///
-    /// Two rules make the eviction safe rather than merely cheap.
-    ///
-    /// **Only terminal runs.** A run in flight is the one thing memory is
-    /// authoritative for.
-    ///
-    /// **Only runs whose bundle is on disk.** This is the load-bearing half.
-    /// Every per-run endpoint now falls back to the run directory, so an evicted
-    /// run is still fully answerable - but a run that ended without writing a
-    /// bundle has nothing to fall back *to*, and dropping it would turn a
-    /// readable failure into a 404. Those are exactly the runs whose detail an
-    /// operator most wants, so they stay resident. One `stat` per finished run,
-    /// paid only when a new run starts.
-    ///
-    /// The newest [`RETAINED_RUNS_IN_MEMORY`] are kept regardless, so a
-    /// dashboard watching the run that just ended is served from memory rather
-    /// than re-reading the log it was already streaming.
-    fn evict_replayable(&self, runs: &mut Vec<Arc<RunHandle>>) {
-        let replayable = |run: &Arc<RunHandle>| {
-            run.state().is_terminal() && self.run_dir(&run.id).join("bundle.json").is_file()
+    /// A separate CLI can prune a published run while this server is idle.
+    /// Never revive a removed or replaced bundle from the replay cache.
+    /// A run whose commit failed is still recoverable in memory.
+    fn visible(&self, run: &RunHandle) -> bool {
+        let Some(saved) = run.published.get() else {
+            return true;
         };
+        let Some(now) = self.bundle_metadata(&run.id) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (saved.dev(), saved.ino(), saved.ctime(), saved.ctime_nsec())
+                != (now.dev(), now.ino(), now.ctime(), now.ctime_nsec())
+            {
+                return false;
+            }
+        }
+        saved.len() == now.len() && saved.modified().ok() == now.modified().ok()
+    }
+
+    pub(crate) fn bundle_metadata(&self, id: &RunId) -> Option<std::fs::Metadata> {
+        let root = self.state_dir.join("runs");
+        crate::config::validate_directory(&root, true).ok()?;
+        let dir = root.join(id.as_str());
+        crate::config::validate_directory(&dir, true).ok()?;
+        crate::config::regular_file_metadata(&dir.join("bundle.json")).ok()
+    }
+
+    /// Drop stale handles first, then keep a bounded set for fast replay.
+    /// Active work and unpublished failures still depend on the registry.
+    fn evict_replayable(&self, runs: &mut Vec<Arc<RunHandle>>) {
+        runs.retain(|run| !run.state().is_terminal() || self.visible(run));
+        let replayable =
+            |run: &Arc<RunHandle>| run.state().is_terminal() && run.published.get().is_some();
         let mut evictable = runs.iter().filter(|r| replayable(r)).count();
         if evictable <= RETAINED_RUNS_IN_MEMORY {
             return;
@@ -1432,14 +1443,21 @@ impl RunManager {
             .ok()?
             .handles
             .iter()
-            .find(|r| &r.id == id)
+            .find(|r| &r.id == id && self.visible(r))
             .cloned()
     }
 
     pub(crate) fn list(&self) -> Vec<RunSummary> {
         self.runs
             .read()
-            .map(|runs| runs.handles.iter().rev().map(|r| r.summary()).collect())
+            .map(|runs| {
+                runs.handles
+                    .iter()
+                    .rev()
+                    .filter(|r| self.visible(r))
+                    .map(|r| r.summary())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -2334,14 +2352,15 @@ impl RunManager {
         let dir = runs.join(format!(".{}.partial", handle.id));
         let final_dir = self.run_dir(&handle.id);
         crate::config::create_private_directory(&dir)?;
-        let bytes = {
+        let published = {
             let file = crate::config::new_private_file(&dir.join("bundle.json"))?;
             let mut writer = std::io::BufWriter::new(file);
             serde_json::to_writer_pretty(&mut writer, bundle).map_err(std::io::Error::other)?;
             writer.flush()?;
             writer.get_ref().sync_all()?;
-            writer.get_ref().metadata()?.len()
+            writer.get_ref().metadata()?
         };
+        let bytes = published.len();
         if bytes != expected {
             return Err(RunError::Internal(
                 "serialized bundle size changed during commit".into(),
@@ -2388,6 +2407,7 @@ impl RunManager {
         std::fs::rename(dir, &final_dir)?;
         // No errors may escape after the rename. Another reader could
         // already have verified this signature and its terminal log.
+        let _ = handle.published.set(published);
         let sync_error = self.sync_runs(&runs).err();
         // The SQLite index is a recoverable cache of the committed bundle.
         if let Err(error) = self.index.record(bundle, &final_dir.join("bundle.json")) {
@@ -2585,6 +2605,36 @@ mod tests {
         Arc::new(RunManager::new(dir, key))
     }
 
+    impl RunManager {
+        /// Publish an owned, signed record through the same rename and index
+        /// path as a real run, without executing any benchmark in this test.
+        pub(crate) fn publish_test_run(&self, age_seconds: u64) -> RunId {
+            let mut bundle: Bundle = serde_json::from_str(include_str!(
+                "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+            ))
+            .unwrap();
+            let id = RunId::try_new().unwrap();
+            bundle.run.run_id = id.clone();
+            bundle.run.finished_at = darcbench_protocol::Timestamp::now()
+                .checked_sub(Duration::from_secs(age_seconds))
+                .unwrap();
+            let handle = RunHandle::new(
+                id.clone(),
+                bundle.run.profile,
+                bundle.run.modules.clone(),
+                None,
+            );
+            bundle.run.event_count = 0;
+            bundle.run.events_digest = handle.record.lock().unwrap().digest_so_far();
+            bundle.sign(&self.key).unwrap();
+            self.persist(&handle, &bundle).unwrap();
+            *handle.bundle.write().unwrap() = Some(bundle);
+            handle.set_state(RunState::Completed);
+            self.runs.write().unwrap().handles.push(handle);
+            id
+        }
+    }
+
     /// The cheapest module set that still exercises the whole pipeline.
     ///
     /// Tests about the *orchestrator* - event ordering, artifacts, replay -
@@ -2618,6 +2668,8 @@ mod tests {
             )
             .await;
         assert_eq!(handle.state(), RunState::Failed);
+        assert!(handle.published.get().is_none());
+        assert!(manager.visible(&handle));
         let failed = handle.bundle().expect("recoverable failure evidence");
         assert!(!handle.record.lock().unwrap().ndjson.is_empty());
         assert_eq!(failed.run.state, RunState::Failed);
@@ -4033,6 +4085,7 @@ mod tests {
     #[test]
     fn eviction_keeps_what_disk_cannot_answer_for() {
         let manager = manager();
+        crate::config::ensure_private_directory(&manager.state_dir.join("runs")).unwrap();
 
         let push = |state: RunState, with_bundle: bool| {
             let handle =
@@ -4040,8 +4093,12 @@ mod tests {
             handle.set_state(state);
             if with_bundle {
                 let dir = manager.run_dir(&handle.id);
-                std::fs::create_dir_all(&dir).expect("run dir");
-                std::fs::write(dir.join("bundle.json"), b"{}").expect("bundle");
+                crate::config::create_private_directory(&dir).expect("run dir");
+                crate::artifacts::write_new(&dir.join("bundle.json"), b"{}").expect("bundle");
+                handle
+                    .published
+                    .set(std::fs::metadata(dir.join("bundle.json")).unwrap())
+                    .unwrap();
             }
             manager
                 .runs
@@ -4126,6 +4183,27 @@ mod tests {
 
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(&manager.state_dir);
+    }
+
+    #[test]
+    fn admission_discards_stale_runs_even_below_the_replay_limit() {
+        let manager = manager();
+        let deleted = manager.publish_test_run(60);
+        let kept = manager.publish_test_run(0);
+        std::fs::remove_dir_all(manager.run_dir(&deleted)).unwrap();
+        {
+            let mut runs = manager.runs.write().unwrap();
+            manager.evict_replayable(&mut runs.handles);
+            assert_eq!(runs.handles.len(), 1);
+            assert_eq!(runs.handles[0].id, kept);
+        }
+        // A regular file replacement must not revive the cached bundle.
+        let bundle = manager.run_dir(&kept).join("bundle.json");
+        std::fs::remove_file(&bundle).unwrap();
+        crate::artifacts::write_new(&bundle, b"{}").unwrap();
+        assert!(manager.get(&kept).is_none());
+        assert!(manager.stored_bundle(&kept).is_none());
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
     }
 
     #[test]
