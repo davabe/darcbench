@@ -313,7 +313,9 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
     // that takes a large share of a live host's memory can push it into reclaim
     // or swap, which is both an outage and a measurement of the swap device.
     if estimated_peak_memory_bytes > 0 {
-        let available = inventory.memory.available_bytes;
+        let available = inventory
+            .platform
+            .effective_available_memory(inventory.memory.available_bytes);
         let share = if available > 0 {
             estimated_peak_memory_bytes as f64 / available as f64
         } else {

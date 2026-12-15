@@ -1806,7 +1806,12 @@ fn machine_facts(inventory: &Inventory, scratch: Option<&StatePath>) -> MachineF
         l2_cache_bytes,
         // `MemAvailable`, not `MemFree`: the point is what a fresh allocation
         // can actually get without pushing the host into reclaim.
-        available_bytes: Some(inventory.memory.available_bytes).filter(|bytes| *bytes > 0),
+        available_bytes: Some(
+            inventory
+                .platform
+                .effective_available_memory(inventory.memory.available_bytes),
+        )
+        .filter(|bytes| *bytes > 0),
         numa_nodes: inventory.cpu.numa_nodes,
         // Measured on the filesystem that will actually hold the scratch files,
         // which on a real host is often not the one holding `/`. Unknown stays

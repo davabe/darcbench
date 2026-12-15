@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "memory.bandwidth",
-  "version": "1.1.0",
+  "version": "2.0.1",
   "title": "Memory bandwidth and latency",
   "purpose": "Measure sequential, streaming and random memory throughput plus random-access latency, at working sets sized from the host's own cache topology so the result describes DRAM rather than cache.",
   "category": "memory",
@@ -26,10 +26,10 @@
     "max_working_set_bytes": 536870912,
     "memory_budget_fraction": 0.25,
     "min_credible_multiple": 2,
-    "note": "The documented multiple applies to what a shape actually streams. For the single-threaded shape that is one thread's buffer; for the multi-threaded shape it is the aggregate across threads, because the threads share the last-level cache and evict each other. Each thread's slice must also exceed l2_multiple times its private L2. Sizes are clamped to max_working_set_bytes and then to memory_budget_fraction of MemAvailable divided across threads. A shape whose working set falls below min_credible_multiple times cache is reported as cache-contaminated and downgrades the result to Degraded.",
+    "note": "The documented multiple applies to what a shape actually streams. For the single-threaded shape that is one thread's buffer; for the multi-threaded shape it is the aggregate across threads, because the threads share the last-level cache and evict each other. Each thread's slice must also exceed l2_multiple times its private L2. Sizes are clamped to max_working_set_bytes and then to memory_budget_fraction of the smaller of host MemAvailable and effective cgroup availability, divided across threads. A shape whose working set falls below min_credible_multiple times cache is reported as cache-contaminated and downgrades the result to Degraded.",
     "l2_multiple": 4
   },
-  "preparation": "Allocate one working set per thread and write every element before any timing, so page faults, zero-page sharing and NUMA first-touch placement are paid for outside the measured region. Buffers are reused across repetitions.",
+  "preparation": "Allocate and write one working set in each parallel preparation worker before any timing, so page faults and zero-page sharing are paid outside the measured region without forcing every page onto the coordinator's NUMA node. Preparation and timed workers remain unpinned under the operating system's default policy. A start barrier releases all timed workers together, and the clock stops at a completion barrier before thread teardown. Buffers are reused across repetitions.",
   "calibration": "Per access pattern and shape, grow a probe from one pass by a bounded proportional step until a repetition exceeds a quarter of target_rep_ms, then extrapolate linearly. Capped at 2^24 passes.",
   "warmup": "warmup_reps repetitions per metric, streamed and retained but excluded from statistics.",
   "workloads": [
@@ -157,16 +157,16 @@
   "stability_cv_bound": 0.15,
   "comparability": [
     "module.version",
-    "cpu.architecture",
+    "platform.architecture",
     "agent.build_target",
-    "params.threads",
+    "threads",
     "plan.single_bytes",
     "plan.multi_bytes_per_thread",
     "plan.llc_bytes"
   ],
   "limitations": [
     "Working sets are sized from the cache topology the host reports. Inside a container or a hypervisor that exports none, a documented default is used instead and the result records that it was assumed.",
-    "Thread placement is left to the operating system, so on a multi-socket machine the multi-threaded figures reflect default first-touch NUMA placement rather than an isolated per-node measurement. Binding threads to nodes needs privileges this module deliberately does not take.",
+    "Thread placement is left to the operating system. Single-thread buffers are first-touched by the thread that measures them; each multi-thread worker first-touches its own allocation in parallel. Multi-thread workers are unpinned, so multi-socket figures describe default NUMA policy rather than an isolated per-node or explicitly interleaved best case.",
     "The kernels are plain loops: no hand-written SIMD and no explicit non-temporal stores, so they measure what a normal optimised program achieves, including whatever the compiler auto-vectorises. sequential_copy is the exception - it delegates to the platform memcpy, which is what real software does and which may use non-temporal stores or other tricks the other kernels do not. That is why it can report more total traffic than a plain read of the same buffer.",
     "Copy and Triad count traffic in both directions, as STREAM does, so their figures are roughly double and triple a one-way read of the same buffer.",
     "Random-access latency includes TLB misses, which is what a real workload experiences but makes the figure sensitive to huge-page configuration."

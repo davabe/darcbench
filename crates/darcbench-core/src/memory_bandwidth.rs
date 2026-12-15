@@ -68,9 +68,10 @@ use crate::module::{
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
 /// Workload-definition version. Major bump = results are not comparable.
-/// Version 1.1 records bounded repeat sampling. The kernel, units, corpus,
-/// per-repetition sizing and score anchors are unchanged.
-pub const VERSION: &str = "1.1.0";
+/// Version 2 distributes multi-thread first-touch preparation across workers
+/// and constrains sizing by effective cgroup memory. Version 2.0.1 keeps a
+/// single-thread working set on the coordinator that will measure it.
+pub const VERSION: &str = "2.0.1";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -502,6 +503,44 @@ impl WorkingSet {
     }
 }
 
+/// Allocates and first-touches working sets on their execution topology.
+///
+/// A single-thread shape remains on the coordinator because that same thread
+/// executes the timed kernel. Moving preparation to a short-lived helper can
+/// place its pages on a different NUMA node and turn a local latency workload
+/// into an accidental remote-memory workload. Multi-thread shapes prepare one
+/// state per worker so pages are not all placed by the coordinator. Timed
+/// workers remain scheduler-controlled; this is the default-policy
+/// measurement, not an artificially pinned best case.
+fn prepare_states(access: Access, bytes: u64, threads: usize) -> Vec<WorkingSet> {
+    if threads <= 1 {
+        return vec![WorkingSet::prepare(access, bytes, CORPUS_SEED)];
+    }
+
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|thread| {
+                scope.spawn(move || {
+                    WorkingSet::prepare(
+                        access,
+                        bytes,
+                        CORPUS_SEED ^ ((thread as u64).wrapping_mul(0x9E37_79B9)),
+                    )
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            // A worker panic is an internal benchmark defect, not recoverable
+            // measurement noise. Preserve the panic and its diagnostic.
+            .map(|handle| match handle.join() {
+                Ok(state) => state,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    })
+}
+
 /// A random permutation of `0..len` as a single cycle.
 ///
 /// Built with a Sattolo shuffle rather than Fisher-Yates: Sattolo produces a
@@ -622,19 +661,35 @@ fn time_shape(access: Access, plan: &Plan, states: &mut [WorkingSet], passes: u6
     // the kernels may have touched.
     let chase_steps = states.first().map(WorkingSet::chase_steps).unwrap_or(0);
 
-    let start = Instant::now();
-    if states.len() <= 1 {
+    let elapsed = if states.len() <= 1 {
+        let start = Instant::now();
         if let Some(state) = states.first_mut() {
             execute(access, state, passes);
         }
+        start.elapsed()
     } else {
+        let workers = states.len();
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(workers + 1));
+        let done = std::sync::Arc::new(std::sync::Barrier::new(workers + 1));
         std::thread::scope(|scope| {
             for state in states.iter_mut() {
-                scope.spawn(move || execute(access, state, passes));
+                let ready = ready.clone();
+                let done = done.clone();
+                scope.spawn(move || {
+                    ready.wait();
+                    execute(access, state, passes);
+                    done.wait();
+                });
             }
-        });
-    }
-    let elapsed = start.elapsed();
+            // Every worker exists and is waiting before the clock starts. The
+            // completion barrier stops the clock when the slowest worker
+            // finishes, before thread teardown and joins.
+            ready.wait();
+            let start = Instant::now();
+            done.wait();
+            start.elapsed()
+        })
+    };
     let seconds = elapsed.as_secs_f64().max(f64::EPSILON);
 
     let value = if access == Access::LatencyRandom {
@@ -705,10 +760,10 @@ impl MemoryBandwidth {
                      container or a hypervisor that exports none, a documented default is used \
                      instead and the result records that it was assumed."
                         .to_string(),
-                    "Thread placement is left to the operating system, so on a multi-socket \
-                     machine the multi-threaded figures reflect default first-touch NUMA \
-                     placement rather than an isolated per-node measurement. Binding threads to \
-                     nodes needs privileges this module deliberately does not take."
+                    "Thread placement is left to the operating system. Each multi-thread worker \
+                     first-touches its own allocation in parallel, but preparation and timed \
+                     workers are unpinned. Multi-socket figures therefore describe default NUMA \
+                     policy rather than an isolated per-node or explicitly interleaved best case."
                         .to_string(),
                     "The kernels are plain loops: no hand-written SIMD and no explicit \
                      non-temporal stores, so they measure what a normal optimised program \
@@ -847,15 +902,7 @@ impl BenchmarkModule for MemoryBandwidth {
                 let working_set = plan.bytes(access, shape_threads);
 
                 // Allocated and first-touched once, outside every timed region.
-                let mut states: Vec<WorkingSet> = (0..shape_threads)
-                    .map(|thread| {
-                        WorkingSet::prepare(
-                            access,
-                            working_set,
-                            CORPUS_SEED ^ ((thread as u64).wrapping_mul(0x9E37_79B9)),
-                        )
-                    })
-                    .collect();
+                let mut states = prepare_states(access, working_set, shape_threads);
 
                 if reporter.is_cancelled() {
                     return Err(ModuleError::Cancelled);
@@ -943,6 +990,7 @@ impl BenchmarkModule for MemoryBandwidth {
                 "multi_contaminated": plan.multi_contaminated,
                 "peak_alloc_bytes": plan.peak_alloc_bytes,
                 "memory_budget_fraction": MEMORY_BUDGET_FRACTION,
+                "first_touch": "single_coordinator_multi_parallel_unpinned_workers",
             }),
         );
         context.insert(
@@ -964,10 +1012,11 @@ impl BenchmarkModule for MemoryBandwidth {
             let warning = Warning {
                 code: WarningCode::Informational,
                 message: format!(
-                    "This machine has {} NUMA nodes. Threads were placed by the operating \
-                     system, so the multi-threaded figures include whatever cross-node traffic \
-                     the default policy produced. They are a fair description of what an \
-                     unpinned workload gets, not of the hardware's best case.",
+                    "This machine has {} NUMA nodes. Single-thread buffers were first-touched by \
+                     the thread that measured them; each multi-thread worker first-touched its \
+                     own allocation in parallel. Workers remained scheduler-placed, so the \
+                     multi-threaded figures describe default NUMA policy, not a pinned or \
+                     explicitly interleaved hardware best case.",
                     params.facts.numa_nodes.unwrap_or_default()
                 ),
                 metric_key: None,
@@ -1034,6 +1083,18 @@ mod tests {
         assert!(
             ModuleId::new(MODULE_ID).is_ok(),
             "MODULE_ID `{MODULE_ID}` violates the ModuleId grammar; the constructor would panic"
+        );
+    }
+
+    #[test]
+    fn parallel_preparation_builds_distinct_worker_states() {
+        let states = prepare_states(Access::RandomRead, 64 << 10, 3);
+        assert_eq!(states.len(), 3);
+        assert!(states.iter().all(|state| !state.a.is_empty()));
+        assert!(states.iter().all(|state| !state.permutation.is_empty()));
+        assert_ne!(
+            states[0].permutation, states[1].permutation,
+            "worker seeds must not create identical random access streams"
         );
     }
 
