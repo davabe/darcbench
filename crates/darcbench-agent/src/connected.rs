@@ -16,6 +16,8 @@ use std::{
 };
 use tokio::net::UnixStream;
 
+use crate::config;
+
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum Action {
     /// Print this installation's public key. Create its signing identity if missing.
@@ -89,11 +91,16 @@ async fn request(socket: &Path, token: &str, req: Request<Full<Bytes>>) -> Resul
 pub(crate) async fn run(action: Action, home: &Path) -> Result<Value> {
     let key_path = home.join("agent.key");
     if matches!(action, Action::Identity) {
+        std::fs::create_dir_all(home)?;
+        config::validate_state_dir_location(home)
+            .context("refusing unsafe agent state directory")?;
         let key = AgentKey::load_or_create(&key_path)?;
+        config::mark_state_dir(home).context("could not mark the agent state directory")?;
         return Ok(json!({"public_key":key.public_key_b64(),"key_id":key.key_id()}));
     }
     ensure!(key_path.is_file(), "use connect identity before enrolment");
     let key = AgentKey::load_or_create(&key_path)?;
+    config::mark_state_dir(home).context("could not mark the agent state directory")?;
     let token = token()?;
     let cancel = matches!(action, Action::Cancel { .. });
     match action {

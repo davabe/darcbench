@@ -519,10 +519,13 @@ async fn serve(
 
     std::fs::create_dir_all(&state_dir)
         .with_context(|| format!("could not create {}", state_dir.display()))?;
+    config::validate_state_dir_location(&state_dir)
+        .context("refusing unsafe agent state directory")?;
     let key = Arc::new(
         AgentKey::load_or_create(&state_dir.join("agent.key"))
             .context("could not load or create the agent signing key")?,
     );
+    config::mark_state_dir(&state_dir).context("could not mark the agent state directory")?;
 
     let access_token = match token {
         Some(value) if value.len() >= 32 => AccessToken::from_string(value),
@@ -703,7 +706,10 @@ async fn run(
 
     std::fs::create_dir_all(&state_dir)
         .with_context(|| format!("could not create {}", state_dir.display()))?;
+    config::validate_state_dir_location(&state_dir)
+        .context("refusing unsafe agent state directory")?;
     let key = Arc::new(AgentKey::load_or_create(&state_dir.join("agent.key"))?);
+    config::mark_state_dir(&state_dir).context("could not mark the agent state directory")?;
     let manager = Arc::new(RunManager::new(state_dir.clone(), key));
     manager.reconcile_index();
 
@@ -1341,18 +1347,7 @@ fn verify(cli: &Cli, style: &Style, path: &std::path::Path) -> Result<i32> {
 
 fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: bool) -> Result<i32> {
     let targets = [state_dir.to_path_buf()];
-    if cli.json {
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "would_remove": targets,
-                "removed": confirm,
-                "note": "DARCBench only ever creates files under its state directory. It never \
-                         modifies web server, panel or firewall configuration, so there is \
-                         nothing else to undo.",
-            }))?
-        );
-    } else {
+    if !cli.json {
         println!("{}", style.bold("DARCBench uninstall"));
         println!();
         println!("  DARCBench writes only inside its state directory and never modifies");
@@ -1370,12 +1365,36 @@ fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: boo
         }
     }
 
+    let mut removed = false;
     if confirm && state_dir.exists() {
+        config::validate_uninstall_target(state_dir).with_context(|| {
+            format!(
+                "refusing to remove unverified state directory {}",
+                state_dir.display()
+            )
+        })?;
+        // Revalidate immediately before removal to narrow the opportunity for
+        // a concurrent path substitution. Rust's recursive remover does not
+        // follow directory symlinks on supported platforms.
+        config::validate_uninstall_target(state_dir)?;
         std::fs::remove_dir_all(state_dir)
             .with_context(|| format!("could not remove {}", state_dir.display()))?;
+        removed = true;
         if !cli.json {
             println!("  {}", style.green("Removed."));
         }
+    }
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::to_string(&serde_json::json!({
+                "would_remove": targets,
+                "removed": removed,
+                "note": "DARCBench only ever creates files under its state directory. It never \
+                         modifies web server, panel or firewall configuration, so there is \
+                         nothing else to undo.",
+            }))?
+        );
     }
     Ok(0)
 }

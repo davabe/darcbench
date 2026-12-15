@@ -1,12 +1,21 @@
 //! Agent configuration, state directory and access tokens.
 
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 /// Default port. Chosen high and unusual so it is unlikely to collide with
 /// anything already running on a hosting server, and never 80/443, which
 /// DARCBench must never take over.
 pub(crate) const DEFAULT_PORT: u16 = 7842;
+
+/// Identifies a directory that DARCBench created and may remove on request.
+///
+/// Uninstall must never infer ownership merely from a user-supplied `--home`
+/// path. The marker is deliberately paired with `agent.key` validation below;
+/// neither file alone is sufficient evidence that a directory is agent state.
+const STATE_MARKER: &str = ".darcbench-state-v1";
+const STATE_MARKER_CONTENT: &[u8] = b"DARCBench managed state directory\nversion=1\n";
 
 /// Ports the agent refuses to bind, no matter what is requested.
 ///
@@ -129,6 +138,108 @@ pub(crate) fn default_state_dir() -> PathBuf {
     PathBuf::from("/var/lib/darcbench")
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StateDirError {
+    #[error("state directory must be an absolute, normalized path: {0}")]
+    UnsafePath(PathBuf),
+    #[error("state directory is too broad to manage safely: {0}")]
+    BroadPath(PathBuf),
+    #[error("state directory resolves through a symlink: {0}")]
+    SymlinkedPath(PathBuf),
+    #[error("state directory appears to be a source repository: {0}")]
+    SourceRepository(PathBuf),
+    #[error("state directory is not marked as DARCBench-managed: {0}")]
+    Unmanaged(PathBuf),
+    #[error("state directory metadata could not be inspected: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Records that a successfully opened agent state directory is DARCBench-managed.
+///
+/// Callers create or validate `agent.key` first. This permits safe migration of
+/// pre-marker installations without blessing an arbitrary empty directory.
+pub(crate) fn mark_state_dir(state_dir: &Path) -> Result<(), StateDirError> {
+    validate_state_path(state_dir)?;
+    validate_regular_file(&state_dir.join("agent.key"))?;
+
+    let marker = state_dir.join(STATE_MARKER);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
+        Ok(mut file) => {
+            file.write_all(STATE_MARKER_CONTENT)?;
+            file.sync_all()?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            validate_marker(&marker)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// Validates all evidence required before recursively removing agent state.
+pub(crate) fn validate_uninstall_target(state_dir: &Path) -> Result<(), StateDirError> {
+    validate_state_path(state_dir)?;
+    validate_regular_file(&state_dir.join("agent.key"))?;
+    validate_marker(&state_dir.join(STATE_MARKER))
+}
+
+/// Validates a state root before any key or database is created inside it.
+pub(crate) fn validate_state_dir_location(state_dir: &Path) -> Result<(), StateDirError> {
+    validate_state_path(state_dir)
+}
+
+fn validate_state_path(state_dir: &Path) -> Result<(), StateDirError> {
+    if !state_dir.is_absolute()
+        || state_dir
+            .components()
+            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
+    {
+        return Err(StateDirError::UnsafePath(state_dir.to_path_buf()));
+    }
+
+    let depth = state_dir
+        .components()
+        .filter(|component| matches!(component, Component::Normal(_)))
+        .count();
+    if depth < 3 {
+        return Err(StateDirError::BroadPath(state_dir.to_path_buf()));
+    }
+    if state_dir.join(".git").exists() {
+        return Err(StateDirError::SourceRepository(state_dir.to_path_buf()));
+    }
+
+    let canonical = state_dir.canonicalize()?;
+    if canonical != state_dir {
+        return Err(StateDirError::SymlinkedPath(state_dir.to_path_buf()));
+    }
+    let metadata = std::fs::symlink_metadata(state_dir)?;
+    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
+        return Err(StateDirError::UnsafePath(state_dir.to_path_buf()));
+    }
+    Ok(())
+}
+
+fn validate_regular_file(path: &Path) -> Result<(), StateDirError> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|_| StateDirError::Unmanaged(path.to_path_buf()))?;
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return Err(StateDirError::Unmanaged(path.to_path_buf()));
+    }
+    Ok(())
+}
+
+fn validate_marker(marker: &Path) -> Result<(), StateDirError> {
+    validate_regular_file(marker)?;
+    if std::fs::read(marker)? != STATE_MARKER_CONTENT {
+        return Err(StateDirError::Unmanaged(marker.to_path_buf()));
+    }
+    Ok(())
+}
+
 /// A validated, absolute path inside the state directory.
 ///
 /// Every filesystem write the agent performs goes through this type. The
@@ -197,6 +308,19 @@ pub(crate) fn validate_port(port: u16) -> Result<u16, String> {
 mod tests {
     use super::*;
 
+    fn temporary_state_dir(label: &str) -> PathBuf {
+        let token = AccessToken::generate().expect("test token");
+        let path = std::env::temp_dir()
+            .join("darcbench-state-tests")
+            .join(format!(
+                "{label}-{}-{}",
+                std::process::id(),
+                &token.expose()[..12]
+            ));
+        std::fs::create_dir_all(&path).expect("create test state directory");
+        path.canonicalize().expect("canonical test state directory")
+    }
+
     #[test]
     fn tokens_are_high_entropy_and_unique() {
         let a = AccessToken::generate().expect("token");
@@ -223,6 +347,69 @@ mod tests {
         let rendered = format!("{token:?}");
         assert!(!rendered.contains(token.expose()));
         assert!(rendered.contains("redacted"));
+    }
+
+    #[test]
+    fn uninstall_requires_agent_key_and_valid_marker() {
+        let state = temporary_state_dir("managed");
+        assert!(matches!(
+            validate_uninstall_target(&state),
+            Err(StateDirError::Unmanaged(_))
+        ));
+
+        std::fs::write(state.join("agent.key"), b"test key").expect("write key sentinel");
+        mark_state_dir(&state).expect("mark state");
+        validate_uninstall_target(&state).expect("validate managed state");
+
+        std::fs::write(state.join(STATE_MARKER), b"forged marker").expect("corrupt marker");
+        assert!(matches!(
+            validate_uninstall_target(&state),
+            Err(StateDirError::Unmanaged(_))
+        ));
+        std::fs::remove_dir_all(&state).expect("remove isolated test state");
+    }
+
+    #[test]
+    fn uninstall_rejects_broad_and_source_repository_paths() {
+        for broad in [
+            Path::new("/"),
+            Path::new("/home"),
+            Path::new("/home/example"),
+        ] {
+            assert!(matches!(
+                validate_uninstall_target(broad),
+                Err(StateDirError::BroadPath(_))
+            ));
+        }
+
+        let state = temporary_state_dir("repository");
+        std::fs::create_dir(state.join(".git")).expect("create repository sentinel");
+        std::fs::write(state.join("agent.key"), b"test key").expect("write key sentinel");
+        assert!(matches!(
+            mark_state_dir(&state),
+            Err(StateDirError::SourceRepository(_))
+        ));
+        std::fs::remove_dir_all(&state).expect("remove isolated test state");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_rejects_a_symlinked_state_directory() {
+        let real = temporary_state_dir("real");
+        std::fs::write(real.join("agent.key"), b"test key").expect("write key sentinel");
+        mark_state_dir(&real).expect("mark real state");
+
+        let link_parent = temporary_state_dir("link-parent");
+        let link = link_parent.join("state-link");
+        std::os::unix::fs::symlink(&real, &link).expect("create state symlink");
+        assert!(matches!(
+            validate_uninstall_target(&link),
+            Err(StateDirError::SymlinkedPath(_))
+        ));
+
+        std::fs::remove_file(&link).expect("remove test symlink");
+        std::fs::remove_dir_all(&link_parent).expect("remove test link parent");
+        std::fs::remove_dir_all(&real).expect("remove isolated test state");
     }
 
     #[test]
