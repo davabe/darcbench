@@ -93,18 +93,21 @@
 //!   no way to authenticate. It is emitted from `$scheme` rather than
 //!   hardcoded, so it is right in both cases.
 
-use std::io::Write as _;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::fs::File;
+use std::io::{Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use darcbench_inventory::Inventory;
 use darcbench_modules::runtime_exec;
+use rustix::fs::{OFlags, RenameFlags, CWD};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::cli::{Cli, Style};
-use crate::config::StatePath;
+use crate::config::{self, StatePath};
 
 /// The receipt, under the state directory, that makes rollback possible.
 const RECEIPT_FILE: &str = "proxy.json";
@@ -245,7 +248,7 @@ const APACHE_VALIDATORS: &[&str] = &[
 /// Written before the reload command is printed and removed by a successful
 /// rollback. A rollback that guessed - "delete anything called darcbench.conf"
 /// - would eventually delete a file somebody else put there.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Receipt {
     server: String,
     /// The file DARCBench created.
@@ -255,6 +258,56 @@ struct Receipt {
     port: u16,
     location: String,
     written_at: String,
+    /// The renderer used by the released 0.2.0 agent predates this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_sha256: Option<String>,
+}
+
+fn backup_path(target: &Path) -> PathBuf {
+    let mut path = target.as_os_str().to_owned();
+    path.push(BACKUP_SUFFIX);
+    path.into()
+}
+
+impl Receipt {
+    /// A receipt can identify one of our layouts but cannot choose a path.
+    fn layout(&self) -> Result<&'static Layout> {
+        let layout = LAYOUTS
+            .iter()
+            .find(|layout| {
+                self.server == format!("{:?}", layout.server).to_lowercase()
+                    && self.file.as_os_str() == layout.file
+            })
+            .context("the proxy receipt does not identify a supported configuration file")?;
+        if let Some(backup) = &self.backup {
+            anyhow::ensure!(
+                backup.as_os_str() == backup_path(&layout.target()).as_os_str(),
+                "unexpected backup path in the proxy receipt"
+            );
+        }
+        if let Some(version) = &self.agent_version {
+            anyhow::ensure!(
+                !version.is_empty()
+                    && version
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+                    && self.backup.is_some() == self.backup_sha256.is_some(),
+                "invalid proxy receipt metadata"
+            );
+        } else {
+            anyhow::ensure!(
+                self.backup_sha256.is_none(),
+                "a legacy proxy receipt cannot authenticate a backup"
+            );
+        }
+        anyhow::ensure!(
+            validate_location(&self.location)? == self.location,
+            "the proxy receipt has an invalid prefix"
+        );
+        Ok(layout)
+    }
 }
 
 fn receipt_path(state_dir: &Path) -> Result<PathBuf> {
@@ -277,13 +330,13 @@ fn receipt_path(state_dir: &Path) -> Result<PathBuf> {
 /// writes as root and the web server executes. The same is true of Apache and
 /// `<`. So the grammar is an allow-list of characters that cannot terminate
 /// anything, not a blocklist of the ones noticed so far.
-fn validate_location(location: &str) -> Result<String> {
+pub(crate) fn validate_location(location: &str) -> Result<String> {
     anyhow::ensure!(
         location.starts_with('/'),
         "the URL prefix must start with `/`"
     );
     anyhow::ensure!(
-        location.len() <= 128,
+        location.len() + usize::from(!location.ends_with('/')) <= 128,
         "the URL prefix must be at most 128 characters"
     );
     anyhow::ensure!(
@@ -294,8 +347,10 @@ fn validate_location(location: &str) -> Result<String> {
          close the configuration block it is written into and turn a prefix into a directive."
     );
     anyhow::ensure!(
-        !location.contains(".."),
-        "the URL prefix may not contain `..`"
+        !location.contains("..")
+            && !location.contains("//")
+            && !location.split('/').any(|part| part == "."),
+        "the URL prefix must be a normalized path"
     );
     // A prefix without a trailing slash makes `/darcbenchfoo` match too, which
     // is a surprise nobody wants on a shared hostname.
@@ -311,10 +366,40 @@ fn validate_location(location: &str) -> Result<String> {
 // ---------------------------------------------------------------------------
 
 fn generate(layout: &Layout, port: u16, location: &str) -> String {
-    let version = crate::runner::AGENT_VERSION;
+    render(layout, port, location, Some(crate::runner::AGENT_VERSION))
+}
+
+/// Rollback compares the complete file with the exact bytes originally generated.
+/// A receipt without a version belongs to 0.2.0 and used a different upstream URI.
+fn render(layout: &Layout, port: u16, location: &str, version: Option<&str>) -> String {
+    let legacy = version.is_none();
+    let version = version.unwrap_or("0.2.0");
+    let upstream = if legacy { location } else { "/" };
+    let base = location.trim_end_matches('/');
+    // Relative assets and API requests need a directory URL. Preserve the
+    // bootstrap query on the redirect. Apache carries it through automatically.
+    let redirect = if legacy || base.is_empty() {
+        String::new()
+    } else {
+        match layout.server {
+            Server::Nginx => format!(
+                "location = {base} {{\n    absolute_redirect off;\n    return 308 {location}$is_args$args;\n}}\n\n"
+            ),
+            Server::Apache => format!(
+                "RedirectMatch 308 \"^{}$\" \"{location}\"\n\n",
+                base.replace('.', "[.]")
+            ),
+        }
+    };
     match layout.server {
-        Server::Nginx => format!(
-            "# Generated by DARCBench {version}. Safe to delete: removing this file and\n\
+        Server::Nginx => {
+            let prefix = if legacy {
+                String::new()
+            } else {
+                format!("    proxy_set_header X-Forwarded-Prefix {location};\n")
+            };
+            format!(
+                "# Generated by DARCBench {version}. Safe to delete: removing this file and\n\
              # reloading nginx returns the server to exactly its previous behaviour.\n\
              #\n\
              # Written by `darcbench proxy apply`; undo with `darcbench proxy rollback`.\n\
@@ -323,8 +408,8 @@ fn generate(layout: &Layout, port: u16, location: &str) -> String {
              # appears inside a server block. DARCBench did not add that line and cannot\n\
              # remove it: editing your configuration is yours to do and to undo.\n\
              \n\
-             location {location} {{\n\
-             \x20   proxy_pass http://127.0.0.1:{port}{location};\n\
+             {redirect}location {location} {{\n\
+             \x20   proxy_pass http://127.0.0.1:{port}{upstream};\n\
              \x20   proxy_http_version 1.1;\n\
              \n\
              \x20   proxy_set_header Host              $host;\n\
@@ -333,7 +418,7 @@ fn generate(layout: &Layout, port: u16, location: &str) -> String {
              \x20   # The agent always speaks plain HTTP, so it cannot tell whether the\n\
              \x20   # browser reached it over TLS - and it marks the session cookie `Secure`\n\
              \x20   # only when it did. From $scheme, so it is correct on both.\n\
-             \x20   proxy_set_header X-Forwarded-Proto $scheme;\n\
+             \x20   proxy_set_header X-Forwarded-Proto $scheme;\n{prefix}\
              \n\
              \x20   # The dashboard's live progress is a Server-Sent Events stream. A\n\
              \x20   # buffering proxy holds it until the buffer fills, so a running\n\
@@ -343,8 +428,20 @@ fn generate(layout: &Layout, port: u16, location: &str) -> String {
              \x20   proxy_read_timeout 3600s;\n\
              \x20   chunked_transfer_encoding off;\n\
              }}\n"
-        ),
-        Server::Apache => format!(
+            )
+        }
+        Server::Apache => {
+            let modules = if legacy {
+                "proxy proxy_http"
+            } else {
+                "proxy proxy_http alias headers"
+            };
+            let headers = if legacy {
+                "    RequestHeader set X-Forwarded-Proto \"https\" env=HTTPS\n    SetEnvIf X-Forwarded-Proto \"^$\" no_proto\n".to_string()
+            } else {
+                format!("    RequestHeader set X-Forwarded-Proto \"expr=%{{REQUEST_SCHEME}}\"\n    RequestHeader set X-Forwarded-Prefix \"{location}\"\n")
+            };
+            format!(
             "# Generated by DARCBench {version}. Safe to delete: removing this file and\n\
              # reloading Apache returns the server to exactly its previous behaviour.\n\
              #\n\
@@ -355,19 +452,18 @@ fn generate(layout: &Layout, port: u16, location: &str) -> String {
              # remove it: editing your configuration is yours to do and to undo.\n\
              #\n\
              # Needs mod_proxy and mod_proxy_http:\n\
-             #   a2enmod proxy proxy_http     (Debian/Ubuntu)\n\
+             #   a2enmod {modules}     (Debian/Ubuntu)\n\
              \n\
-             <Location {location}>\n\
-             \x20   ProxyPass        http://127.0.0.1:{port}{location} flushpackets=on timeout=3600\n\
-             \x20   ProxyPassReverse http://127.0.0.1:{port}{location}\n\
+             {redirect}<Location {location}>\n\
+             \x20   ProxyPass        http://127.0.0.1:{port}{upstream} flushpackets=on timeout=3600\n\
+             \x20   ProxyPassReverse http://127.0.0.1:{port}{upstream}\n\
              \n\
              \x20   # See the nginx equivalent for why this header is derived rather\n\
              \x20   # than hardcoded: the agent speaks plain HTTP and marks its session\n\
              \x20   # cookie `Secure` only when the browser used TLS.\n\
-             \x20   RequestHeader set X-Forwarded-Proto \"https\" env=HTTPS\n\
-             \x20   SetEnvIf X-Forwarded-Proto \"^$\" no_proto\n\
-             </Location>\n"
-        ),
+             {headers}</Location>\n"
+            )
+        }
     }
 }
 
@@ -432,6 +528,7 @@ pub(crate) fn preview(
     location: &str,
 ) -> Result<i32> {
     let server: Server = server.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+    config::validate_port(port).map_err(anyhow::Error::msg)?;
     let location = validate_location(location)?;
     let layout = preflight(server)?;
     let body = generate(layout, port, &location);
@@ -478,6 +575,7 @@ pub(crate) fn apply(
     confirm: bool,
 ) -> Result<i32> {
     let server: Server = server.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+    config::validate_port(port).map_err(anyhow::Error::msg)?;
     let location = validate_location(location)?;
     let layout = preflight(server)?;
 
@@ -492,8 +590,11 @@ pub(crate) fn apply(
         return Ok(2);
     }
 
+    config::prepare_state_dir(state_dir)?;
+    let _state_guard = lock_directory(state_dir)?;
+    let _config_guard = lock_directory(layout.config_root())?;
     let receipt_file = receipt_path(state_dir)?;
-    if receipt_file.exists() {
+    if receipt_file.try_exists()? {
         eprintln!(
             "{}",
             style.red(&format!(
@@ -507,52 +608,47 @@ pub(crate) fn apply(
     }
 
     let target = layout.target();
-    let backup = if target.exists() {
-        // Something is already at our path. Moved aside rather than
-        // overwritten - and if the backup itself exists we stop, because
-        // overwriting a backup destroys the only copy of whatever the last
-        // attempt displaced.
-        let backup = PathBuf::from(format!("{}{BACKUP_SUFFIX}", target.display()));
-        anyhow::ensure!(
-            !backup.exists(),
-            "{} already exists. Move it somewhere safe first: overwriting it would destroy the \
-             only copy of whatever was displaced last time.",
-            backup.display()
+    if let Some(reference) = find_reference(&target) {
+        anyhow::bail!(
+            "{reference} already names {}. Remove the include before staging a snippet",
+            target.display()
         );
-        std::fs::rename(&target, &backup)
-            .with_context(|| format!("could not move {} aside", target.display()))?;
-        Some(backup)
-    } else {
-        None
-    };
-
-    let body = generate(layout, port, &location);
-    if let Err(error) = write_config(&target, &body) {
-        restore(&target, backup.as_deref());
-        return Err(error);
     }
-
+    let original = read_regular(&target, MAX_CONFIG_BYTES)?;
+    anyhow::ensure!(
+        !original
+            .as_deref()
+            .is_some_and(|bytes| bytes.starts_with(b"# Generated by DARCBench ")),
+        "{} is already managed by DARCBench. Roll back the original installation first.",
+        target.display()
+    );
+    let backup = backup_path(&target);
+    anyhow::ensure!(
+        read_regular(&backup, MAX_CONFIG_BYTES)?.is_none(),
+        "{} already exists. Preserve it before installing a new snippet.",
+        backup.display()
+    );
+    let body = generate(layout, port, &location);
     let receipt = Receipt {
         server: format!("{server:?}").to_lowercase(),
         file: target.clone(),
-        backup: backup.clone(),
+        backup: original.as_ref().map(|_| backup),
         port,
         location: location.clone(),
         written_at: darcbench_protocol::Timestamp::now().to_rfc3339(),
+        agent_version: Some(crate::runner::AGENT_VERSION.to_string()),
+        backup_sha256: original.as_deref().map(fingerprint),
     };
-    // Undone on failure, not propagated. A full or read-only state directory
-    // would otherwise leave the generated file installed, the operator's file
-    // moved aside, and no receipt - so `rollback` has nothing to act on and
-    // the next `apply` is refused because both the target and its backup
-    // exist. The operator is left reconstructing by hand an operation this
-    // command exists to make reversible.
-    if let Err(error) = write_receipt(&receipt_file, &receipt) {
-        undo_files(&target, backup.as_deref());
-        return Err(error.context(
-            "the configuration was written and then removed, because the receipt that makes \
-             `darcbench proxy rollback` possible could not be saved. A change this program \
-             cannot record is a change it cannot undo, and it will not leave one behind",
-        ));
+    // Reserve and sync the recovery record before displacing the first byte.
+    write_receipt(&receipt_file, &receipt)?;
+    if let Some(backup) = &receipt.backup {
+        move_aside(&target, backup)?;
+    }
+    if let Err(error) = write_config(&target, &body) {
+        undo_files(&receipt_file, &receipt, &target, &body).with_context(|| {
+            format!("installation failed ({error:#}) and rollback needs attention")
+        })?;
+        return Err(error);
     }
 
     // Checked in isolation, by wrapping the snippet in a minimal complete
@@ -563,8 +659,9 @@ pub(crate) fn apply(
         // The file is inert, so leaving it would harm nothing - but a broken
         // snippet the operator is about to `include` is a trap, and removing
         // it is what keeps `apply` from ever handing them one.
-        undo_files(&target, backup.as_deref());
-        let _ = std::fs::remove_file(&receipt_file);
+        undo_files(&receipt_file, &receipt, &target, &body).with_context(|| {
+            format!("{validator} rejected the snippet and rollback needs attention")
+        })?;
         eprintln!(
             "{}",
             style.red(&format!(
@@ -633,7 +730,7 @@ pub(crate) fn rollback(
     force: bool,
 ) -> Result<i32> {
     let receipt_file = receipt_path(state_dir)?;
-    let Ok(raw) = std::fs::read(&receipt_file) else {
+    let Some(receipt) = read_receipt(&receipt_file)? else {
         eprintln!(
             "{}",
             style.yellow(&format!(
@@ -645,8 +742,7 @@ pub(crate) fn rollback(
         );
         return Ok(2);
     };
-    let receipt: Receipt = serde_json::from_slice(&raw)
-        .with_context(|| format!("{} is unreadable", receipt_file.display()))?;
+    let layout = receipt.layout()?;
 
     if !confirm {
         println!("Would remove {}", receipt.file.display());
@@ -665,13 +761,16 @@ pub(crate) fn rollback(
         return Ok(2);
     }
 
+    let _state_guard = lock_directory(state_dir)?;
+    let _config_guard = lock_directory(layout.config_root())?;
+    let target = layout.target();
     // Removing the snippet while something still includes it guarantees an
     // outage at the next reload - and that reload may be for an unrelated
     // reason, days later, by somebody who has never heard of DARCBench. So
     // the config tree is searched for references first, and a live one stops
     // this rather than producing a warning nobody reads.
     if !force {
-        if let Some(reference) = find_reference(&receipt.file) {
+        if let Some(reference) = find_reference(&target) {
             eprintln!(
                 "{}",
                 style.red(&format!(
@@ -688,15 +787,14 @@ pub(crate) fn rollback(
         }
     }
 
-    undo_files(&receipt.file, receipt.backup.as_deref());
-    std::fs::remove_file(&receipt_file)
-        .with_context(|| format!("could not remove {}", receipt_file.display()))?;
-
-    let reload = LAYOUTS
-        .iter()
-        .find(|layout| layout.target() == receipt.file)
-        .map(|layout| layout.reload_command())
-        .unwrap_or("reload your web server");
+    let body = render(
+        layout,
+        receipt.port,
+        &receipt.location,
+        receipt.agent_version.as_deref(),
+    );
+    undo_files(&receipt_file, &receipt, &target, &body)?;
+    let reload = layout.reload_command();
 
     if cli.json {
         println!(
@@ -719,9 +817,7 @@ pub(crate) fn rollback(
 /// Reports whether a DARCBench proxy configuration is installed.
 pub(crate) fn status(cli: &Cli, style: &Style, state_dir: &Path) -> Result<i32> {
     let receipt_file = receipt_path(state_dir)?;
-    let receipt: Option<Receipt> = std::fs::read(&receipt_file)
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok());
+    let receipt = read_receipt(&receipt_file)?;
 
     match receipt {
         None => {
@@ -739,7 +835,8 @@ pub(crate) fn status(cli: &Cli, style: &Style, state_dir: &Path) -> Result<i32> 
             // The file is checked rather than assumed. An operator who deleted
             // it by hand should be told the receipt is stale, not told the
             // configuration is present.
-            let present = receipt.file.exists();
+            let layout = receipt.layout()?;
+            let present = read_regular(&layout.target(), MAX_CONFIG_BYTES)?.is_some();
             if cli.json {
                 println!(
                     "{}",
@@ -783,31 +880,134 @@ pub(crate) fn status(cli: &Cli, style: &Style, state_dir: &Path) -> Result<i32> 
 /// program creates is - a config file a local user can edit is a config file a
 /// local user can turn into a proxy to anywhere.
 fn write_config(target: &Path, body: &str) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut file = std::fs::OpenOptions::new()
+    write_new(target, body.as_bytes(), 0o644)
+}
+
+fn write_new(target: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let mut file = File::options()
         .write(true)
         .create_new(true)
-        .mode(0o644)
+        .mode(mode)
         .open(target)
         .with_context(|| format!("could not create {}", target.display()))?;
-    file.write_all(body.as_bytes())
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("could not write {}", target.display()))?;
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        // Only discard our own incomplete file. A replacement belongs to the
+        // operator, even if it appeared while this descriptor was open.
+        let written = file.metadata()?;
+        let current = target.symlink_metadata()?;
+        if (written.dev(), written.ino()) == (current.dev(), current.ino()) {
+            std::fs::remove_file(target)?;
+        }
+        return Err(error).with_context(|| format!("could not write {}", target.display()));
+    }
     Ok(())
 }
 
-/// Puts a displaced file back, best effort.
-fn restore(target: &Path, backup: Option<&Path>) {
-    if let Some(backup) = backup {
-        let _ = std::fs::rename(backup, target);
-    }
+const MAX_CONFIG_BYTES: u64 = 4 << 20;
+
+/// Serialize apply and rollback across processes without creating lock files
+/// in a web server's configuration tree.
+fn lock_directory(dir: &Path) -> Result<File> {
+    anyhow::ensure!(
+        dir.canonicalize()? == dir,
+        "unsafe proxy directory {}",
+        dir.display()
+    );
+    let file = File::options()
+        .read(true)
+        .custom_flags((OFlags::DIRECTORY | OFlags::NOFOLLOW).bits() as i32)
+        .open(dir)?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0,
+        "proxy directory {} must belong to the caller and be writable only by its owner",
+        dir.display()
+    );
+    file.try_lock()
+        .with_context(|| format!("cannot lock {}", dir.display()))?;
+    Ok(file)
 }
 
-/// The whole undo: remove what we made, put back what we moved.
-///
-fn undo_files(target: &Path, backup: Option<&Path>) {
-    let _ = std::fs::remove_file(target);
-    restore(target, backup);
+/// Absence is distinct from an unreadable, linked, special or oversized file.
+fn read_regular(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+    let entry = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    anyhow::ensure!(entry.is_file(), "{} must be a regular file", path.display());
+    let file = File::options()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file()
+            && meta.nlink() == 1
+            && (entry.dev(), entry.ino()) == (meta.dev(), meta.ino())
+            && meta.uid() == rustix::process::geteuid().as_raw()
+            && meta.mode() & 0o022 == 0,
+        "refusing an untrusted proxy file at {}",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= limit,
+        "{} is too large",
+        path.display()
+    );
+    Ok(Some(bytes))
+}
+
+fn fingerprint(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn move_aside(from: &Path, to: &Path) -> Result<()> {
+    rustix::fs::renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)
+        .with_context(|| format!("could not move {} to {}", from.display(), to.display()))
+}
+
+/// All ownership and content checks precede deletion. A failed restore keeps
+/// both the backup and the receipt, so a later retry can finish the operation.
+fn undo_files(receipt_file: &Path, receipt: &Receipt, target: &Path, body: &str) -> Result<()> {
+    anyhow::ensure!(
+        read_receipt(receipt_file)?.as_ref() == Some(receipt),
+        "proxy receipt changed before rollback"
+    );
+    let current = read_regular(target, MAX_CONFIG_BYTES)?;
+    let backup = backup_path(target);
+    let saved = read_regular(&backup, MAX_CONFIG_BYTES)?;
+    // A crash can leave just the receipt, before the initial move or after
+    // restoration. The digest proves the original is already back in place.
+    let restored = saved.is_none()
+        && receipt.backup_sha256.is_some()
+        && current.as_deref().map(fingerprint) == receipt.backup_sha256;
+    if !restored {
+        anyhow::ensure!(
+            current
+                .as_deref()
+                .is_none_or(|bytes| bytes == body.as_bytes()),
+            "the snippet {} was modified. Preserve it and inspect the receipt before retrying",
+            target.display()
+        );
+        anyhow::ensure!(
+            receipt.backup.is_some() == saved.is_some()
+                && saved.as_deref().map(fingerprint) == receipt.backup_sha256,
+            "cannot verify the original backup at {}. Review it manually. The receipt was retained",
+            backup.display()
+        );
+        if current.is_some() {
+            std::fs::remove_file(target)
+                .with_context(|| format!("could not remove {}", target.display()))?;
+        }
+        if saved.is_some() {
+            move_aside(&backup, target)?;
+        }
+    }
+    std::fs::remove_file(receipt_file)
+        .with_context(|| format!("could not remove {}", receipt_file.display()))
 }
 
 /// Finds a configuration file that still names `snippet`, if one does.
@@ -870,12 +1070,23 @@ fn find_reference(snippet: &Path) -> Option<String> {
 }
 
 fn write_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("could not create {}", parent.display()))?;
+    write_new(path, &serde_json::to_vec_pretty(receipt)?, 0o600)?;
+    File::open(path.parent().context("missing receipt directory")?)?.sync_all()?;
+    Ok(())
+}
+
+fn read_receipt(path: &Path) -> Result<Option<Receipt>> {
+    let state = path.parent().context("missing receipt directory")?;
+    if !state.try_exists()? {
+        return Ok(None);
     }
-    std::fs::write(path, serde_json::to_vec_pretty(receipt)?)
-        .with_context(|| format!("could not write {}", path.display()))
+    config::validate_state_dir_location(state)?;
+    read_regular(path, 16 << 10)?
+        .map(|raw| {
+            serde_json::from_slice(&raw)
+                .with_context(|| format!("{} is unreadable", path.display()))
+        })
+        .transpose()
 }
 
 enum Validation {
@@ -1107,10 +1318,9 @@ fn report_applied(
     println!(
         "{}",
         style.yellow(&format!(
-            "The dashboard will then be reachable at {} on whichever hostname that server block \
-             answers. Its token is the only thing protecting it, and the token will appear in \
-             your web server's access log the first time a browser follows the bootstrap URL. \
-             Put the prefix behind whatever authentication your other admin paths use.",
+            "The dashboard will be reachable at {} on every hostname served by that block. \
+             Use HTTPS and your usual admin authentication. Keep the bootstrap fragment private \
+             and exclude authorization headers, cookies and legacy token queries from logs.",
             receipt.location
         ))
     );
@@ -1151,6 +1361,9 @@ mod tests {
         assert!(validate_location("darcbench").is_err());
         assert!(validate_location("../etc").is_err());
         assert!(validate_location("/a/../../b").is_err());
+        assert!(validate_location("/a/./b").is_err());
+        assert!(validate_location("//host").is_err());
+        assert!(validate_location("/a//b").is_err());
         assert!(validate_location(&format!("/{}", "a".repeat(200))).is_err());
     }
 
@@ -1179,7 +1392,46 @@ mod tests {
         // site makes the browser discard the cookie and the event stream then
         // has no way to authenticate.
         assert!(!body.contains("X-Forwarded-Proto https"), "{body}");
-        assert!(body.contains("proxy_pass http://127.0.0.1:7842/darcbench/"));
+        assert!(body.contains("proxy_pass http://127.0.0.1:7842/;"));
+        assert!(body.contains("proxy_set_header X-Forwarded-Prefix /darcbench/;"));
+        assert!(body.contains("location = /darcbench {"));
+        assert!(body.contains("return 308 /darcbench/$is_args$args;"));
+    }
+
+    #[test]
+    fn apache_redirects_only_the_exact_mount_and_replaces_client_headers() {
+        let body = generate(&LAYOUTS[1], 7842, "/tools/bench.v2/");
+        assert!(body.contains("RedirectMatch 308 \"^/tools/bench[.]v2$\" \"/tools/bench.v2/\""));
+        assert!(body.contains("<Location /tools/bench.v2/>"));
+        assert!(body.contains("ProxyPass        http://127.0.0.1:7842/ flushpackets=on"));
+        assert!(body.contains("ProxyPassReverse http://127.0.0.1:7842/\n"));
+        assert!(body.contains("RequestHeader set X-Forwarded-Prefix \"/tools/bench.v2/\""));
+        assert!(body.contains("RequestHeader set X-Forwarded-Proto \"expr=%{REQUEST_SCHEME}\""));
+    }
+
+    #[test]
+    fn root_mount_does_not_redirect_to_itself() {
+        for layout in LAYOUTS {
+            let body = generate(layout, 7842, "/");
+            assert!(!body.contains("308"), "{body}");
+        }
+    }
+
+    #[test]
+    fn unversioned_receipts_reproduce_the_released_0_2_0_snippets() {
+        // SHA-256 of the original templates at tag v0.2.0 for this port and mount.
+        for layout in LAYOUTS {
+            let expected = match layout.server {
+                Server::Nginx => "33a81bb7f0cc7a59f6844a914b0fda102e00842900548e05d36c200c324de81e",
+                Server::Apache => {
+                    "f639981baa2460b2a4c3d63d68e1056444780ef67a654eb435f225430e53476a"
+                }
+            };
+            assert_eq!(
+                fingerprint(render(layout, 7842, "/darcbench/", None).as_bytes()),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -1247,13 +1499,16 @@ mod tests {
     fn undo_removes_what_was_made_and_restores_what_was_moved() {
         let dir = tempdir();
         let target = dir.join("darcbench-location.conf");
-        let backup = dir.join("darcbench-location.conf.darcbench-backup");
+        let backup = backup_path(&target);
+        let state = tempdir();
+        let path = state.join(RECEIPT_FILE);
+        let receipt = sample_receipt(true);
+        write_receipt(&path, &receipt).unwrap();
+        write_config(&backup, "the operator's file").unwrap();
+        write_config(&target, "ours").unwrap();
+        undo_files(&path, &receipt, &target, "ours").unwrap();
 
-        std::fs::write(&backup, "the operator's file").unwrap();
-        std::fs::write(&target, "ours").unwrap();
-
-        undo_files(&target, Some(&backup));
-
+        assert!(!path.exists());
         assert!(!backup.exists(), "the backup was not moved back");
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
@@ -1265,9 +1520,124 @@ mod tests {
     fn undo_with_no_backup_leaves_nothing_behind() {
         let dir = tempdir();
         let target = dir.join("darcbench-location.conf");
-        std::fs::write(&target, "ours").unwrap();
-        undo_files(&target, None);
+        let state = tempdir();
+        let path = state.join(RECEIPT_FILE);
+        let receipt = sample_receipt(false);
+        write_receipt(&path, &receipt).unwrap();
+        write_config(&target, "ours").unwrap();
+        undo_files(&path, &receipt, &target, "ours").unwrap();
         assert!(!target.exists());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn rollback_rejects_modified_snippets_and_missing_or_changed_backups_before_any_deletion() {
+        for (snippet, original) in [
+            ("edited", Some("the operator's file")),
+            ("ours", Some("changed")),
+            ("ours", None),
+        ] {
+            let dir = tempdir();
+            let target = dir.join("snippet");
+            let state = tempdir();
+            let path = state.join(RECEIPT_FILE);
+            let receipt = sample_receipt(true);
+            write_receipt(&path, &receipt).unwrap();
+            write_config(&target, snippet).unwrap();
+            if let Some(original) = original {
+                write_config(&backup_path(&target), original).unwrap();
+            }
+            assert!(undo_files(&path, &receipt, &target, "ours").is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), snippet);
+            assert_eq!(
+                std::fs::read_to_string(backup_path(&target))
+                    .ok()
+                    .as_deref(),
+                original
+            );
+            assert_eq!(read_receipt(&path).unwrap(), Some(receipt));
+        }
+    }
+
+    #[test]
+    fn recovery_after_an_interrupted_restore_never_deletes_the_original() {
+        let dir = tempdir();
+        let target = dir.join("snippet");
+        let state = tempdir();
+        let path = state.join(RECEIPT_FILE);
+        let receipt = sample_receipt(true);
+        write_config(&target, "the operator's file").unwrap();
+        write_receipt(&path, &receipt).unwrap();
+        undo_files(&path, &receipt, &target, "ours").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "the operator's file"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_legacy_backup_requires_manual_review_and_stays_in_place() {
+        let dir = tempdir();
+        let state = tempdir();
+        let target = dir.join("snippet");
+        let path = state.join(RECEIPT_FILE);
+        let mut receipt = sample_receipt(true);
+        receipt.agent_version = None;
+        assert!(receipt.layout().is_err());
+        receipt.backup_sha256 = None;
+        let layout = receipt.layout().unwrap();
+        let body = render(layout, receipt.port, &receipt.location, None);
+        write_config(&target, &body).unwrap();
+        write_config(&backup_path(&target), "operator file").unwrap();
+        write_receipt(&path, &receipt).unwrap();
+        assert!(undo_files(&path, &receipt, &target, &body).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), body);
+        assert_eq!(
+            std::fs::read_to_string(backup_path(&target)).unwrap(),
+            "operator file"
+        );
+        assert_eq!(read_receipt(&path).unwrap(), Some(receipt));
+    }
+
+    #[test]
+    fn receipt_paths_and_server_must_match_a_single_compiled_layout() {
+        let mut receipt = sample_receipt(true);
+        assert!(receipt.layout().is_ok());
+        receipt.server = "apache".into();
+        assert!(receipt.layout().is_err());
+        receipt.server = "nginx".into();
+        receipt.backup = Some(PathBuf::from("/unexpected"));
+        assert!(receipt.layout().is_err());
+        receipt.file = PathBuf::from("/unexpected");
+        receipt.backup = Some(backup_path(&receipt.file));
+        assert!(receipt.layout().is_err());
+    }
+
+    #[test]
+    fn proxy_files_reject_links_and_never_replace_a_racing_destination() {
+        let dir = tempdir();
+        let file = dir.join("file");
+        let state = tempdir();
+        let link = state.join(RECEIPT_FILE);
+        write_config(&file, "untouched").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(read_receipt(&link).is_err());
+        assert!(write_receipt(&link, &sample_receipt(false)).is_err());
+        assert!(move_aside(&file, &link).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "untouched");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::hard_link(&file, &link).unwrap();
+        assert!(read_regular(&file, MAX_CONFIG_BYTES).is_err());
+    }
+
+    #[test]
+    fn mutation_locks_are_exclusive_and_released_on_error_paths() {
+        let dir = tempdir();
+        let guard = lock_directory(&dir).unwrap();
+        assert!(lock_directory(&dir).is_err());
+        drop(guard);
+        assert!(lock_directory(&dir).is_ok());
     }
 
     #[test]
@@ -1336,25 +1706,42 @@ mod tests {
         // to survive being written and read back exactly.
         let dir = tempdir();
         let path = dir.join("proxy.json");
-        let receipt = Receipt {
+        let receipt = sample_receipt(true);
+        write_receipt(&path, &receipt).unwrap();
+        assert!(write_receipt(&path, &sample_receipt(false)).is_err());
+        assert_eq!(read_receipt(&path).unwrap(), Some(receipt));
+    }
+
+    fn sample_receipt(with_backup: bool) -> Receipt {
+        Receipt {
             server: "nginx".to_string(),
-            file: PathBuf::from("/etc/nginx/darcbench-location.conf"),
-            backup: Some(PathBuf::from("/etc/nginx/darcbench-location.conf.bak")),
+            file: LAYOUTS[0].target(),
+            backup: with_backup.then(|| backup_path(&LAYOUTS[0].target())),
             port: 7842,
             location: "/darcbench/".to_string(),
             written_at: "2026-01-01T00:00:00Z".to_string(),
-        };
-        write_receipt(&path, &receipt).unwrap();
-        let back: Receipt = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(back.file, receipt.file);
-        assert_eq!(back.backup, receipt.backup);
+            agent_version: Some(crate::runner::AGENT_VERSION.into()),
+            backup_sha256: with_backup.then(|| fingerprint(b"the operator's file")),
+        }
     }
 
-    fn tempdir() -> PathBuf {
-        let mut raw = [0u8; 8];
-        getrandom::getrandom(&mut raw).unwrap();
-        let dir = std::env::temp_dir().join(format!("darcbench-proxy-{}", hex::encode(raw)));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tempdir() -> TempDir {
+        TempDir(scratch_dir().unwrap())
     }
 }
