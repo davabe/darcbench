@@ -598,6 +598,78 @@ pub fn render(bundle: &Bundle) -> String {
     html
 }
 
+fn render_tail_depth(html: &mut String, report: &crate::PerformanceDiagnostics) {
+    let mut sizes = std::collections::BTreeMap::new();
+    let mut changed = false;
+    for tail in report.cycles.iter().flat_map(|row| &row.storage_tails) {
+        changed |= sizes
+            .insert(tail.key, tail.operations_per_repetition)
+            .is_some_and(|n| n != tail.operations_per_repetition);
+    }
+    if sizes.is_empty() {
+        return;
+    }
+    html.push_str("<h3>Storage p99 sample sizes</h3>");
+    if changed {
+        html.push_str("<p><strong>Sample sizes changed between cycles.</strong> The nearest rank can move relative to rare slow operations even when the latency distribution stays constant. Check the counts before attributing a change to the device.</p>");
+    }
+    html.push_str(
+        r#"<details><summary>View operation counts and ranks</summary>
+        <p>The module takes the median of repetition p99 values. Within each repetition,
+        rank starts at one. Positions above the rank can include tied values. Fewer
+        than 100 operations suppress the metric. Synchronous jobs count software
+        workers. The device queue depth is unknown.</p>
+        <div class="scroll"><table class="metrics"><thead><tr><th>Cycle</th>
+        <th>Metric</th><th>Jobs</th><th>Operations per repetition</th>
+        <th>p99 rank</th><th>Positions above</th><th>Reported</th></tr></thead><tbody>"#,
+    );
+    for row in &report.cycles {
+        for tail in &row.storage_tails {
+            html.push_str(&format!(
+                "<tr><th>{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                row.cycle, escape(tail.key), tail.synchronous_jobs, tail.operations_per_repetition,
+                tail.p99_rank, tail.positions_above_rank, if tail.published { "Yes" } else { "No" },
+            ));
+        }
+    }
+    html.push_str("</tbody></table></div></details>");
+}
+
+fn render_sensitivity(html: &mut String, report: &crate::PerformanceDiagnostics) {
+    use darcbench_scoring::sustained::RETENTION_FLOOR;
+
+    let Some(aggregate) = report.aggregate_retention else {
+        return;
+    };
+    let mut omitted = report
+        .metrics
+        .iter()
+        .filter_map(|metric| Some((&metric.key, metric.aggregate_without_metric?)))
+        .peekable();
+    if omitted.peek().is_none() {
+        return;
+    }
+    html.push_str(&format!(
+        "<p>Aggregate retention was {:.2}%. The sensitivity check holds the cycles fixed
+        and omits one metric at a time from the geometric mean. A change across the {:.0}%
+        threshold identifies an influential measurement. It gives no reason to discard it.
+        See each estimate in the metric table.</p>",
+        100.0 * aggregate,
+        100.0 * RETENTION_FLOOR
+    ));
+    for (key, value) in omitted {
+        // Ignore a possible last-bit difference from subtracting a log term.
+        if (value < RETENTION_FLOOR) != (aggregate < RETENTION_FLOOR)
+            && (value - RETENTION_FLOOR).abs() > 1e-12
+        {
+            html.push_str(&format!(
+                "<p><strong>Sensitive to <code>{}</code>.</strong> Without this metric the aggregate would be {:.2}%.</p>",
+                escape(key), 100.0 * value
+            ));
+        }
+    }
+}
+
 fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics) {
     let retention = |value: Option<f64>| {
         value
@@ -634,6 +706,8 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
     } else {
         html.push_str("<p>Short-run retention compares the first and last thirds of positive measured repetitions, with at least two per window and five overall. It cannot establish sustained capacity.</p>");
     }
+    render_sensitivity(html, report);
+    render_tail_depth(html, report);
     for module in &report.missing_modules {
         html.push_str(&format!(
             "<p>No measurements available for <code>{}</code>.</p>",
@@ -744,6 +818,12 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
                 notes.push("Too few observations for the spread screen".into());
             }
             if report.across_cycles {
+                if let Some(value) = metric.aggregate_without_metric {
+                    notes.push(format!(
+                        "Aggregate without this metric {:.2}%",
+                        value * 100.0
+                    ));
+                }
                 notes.push(format!(
                     "Within-cycle signals / checked {}",
                     fraction(metric.within_cycle_signals, metric.within_cycles_checked)
@@ -968,6 +1048,35 @@ mod tests {
     }
 
     #[test]
+    fn the_report_distinguishes_p99_positions_from_strictly_slower_operations() {
+        let mut b = historical();
+        let storage = crate::evidence::io_tests::storage_fixture;
+        b.modules = vec![storage(199), storage(200)];
+        b.modules[1].cycle = 1;
+        b.run.modules = vec![b.modules[0].module.clone()];
+        let mut report = crate::performance_diagnostics(&b);
+        let mut html = String::new();
+        render_diagnostics(&mut html, &report);
+        assert!(html.contains("Sample sizes changed between cycles"));
+        assert!(html.contains("199</td><td>198</td><td>1</td>"));
+        assert!(html.contains("200</td><td>198</td><td>2</td>"));
+        assert!(html.contains("tied values"));
+        report.metrics[0].key = "<untrusted>".into();
+        report.aggregate_retention = Some(0.93);
+        report.metrics[0].aggregate_without_metric = Some(1.0);
+        html.clear();
+        render_diagnostics(&mut html, &report);
+        assert!(html.contains("Sensitive to <code>&lt;untrusted&gt;</code>"));
+        assert!(!html.contains("<untrusted>"));
+        assert!(html.contains("the aggregate would be 100.00%"));
+        b.modules.pop();
+        html.clear();
+        render_diagnostics(&mut html, &crate::performance_diagnostics(&b));
+        assert!(!html.contains("Sample sizes changed"));
+        assert!(!html.contains("Aggregate without"));
+    }
+
+    #[test]
     fn interrupted_attempt_and_later_observation_are_visible() {
         let mut report = crate::performance_diagnostics(&historical());
         report.cycles.push(crate::reliability::CycleDiagnostics {
@@ -977,6 +1086,7 @@ mod tests {
             cancelled_modules: vec!["web.static".into()],
             failed_modules: Vec::new(),
             external_load_modules: vec!["<test>".into()],
+            storage_tails: Vec::new(),
         });
         report.metrics[0].after_scored_cycle = Some((2, 0.41));
         let mut html = String::new();

@@ -30,8 +30,8 @@ pub use canonical::{canonical_json, CANONICALIZATION};
 pub use diagnosis::{diagnose, SustainedCause, SustainedDiagnosis};
 pub use evidence::{EvidenceCounts, InconsistentMetric};
 pub use reliability::{
-    performance_diagnostics, CategoryDiagnostics, MetricDiagnostics, PerformanceDiagnostics,
-    Separation, SeriesSpread,
+    performance_diagnostics, CategoryDiagnostics, CycleDiagnostics, MetricDiagnostics,
+    PerformanceDiagnostics, Separation, SeriesSpread, StorageTail,
 };
 pub use signing::{AgentKey, Signature, SigningError};
 pub use validate::{validate_bundle, verify_offline, ValidationOutcome};

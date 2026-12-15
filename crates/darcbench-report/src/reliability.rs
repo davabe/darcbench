@@ -20,6 +20,8 @@ pub struct PerformanceDiagnostics {
     pub observed_cycles: usize,
     /// Complete cycles in the scoring model's retention comparison, if available.
     pub retention_cycles: Option<usize>,
+    /// Uncapped geometric mean over the scorer's observed metric set.
+    pub aggregate_retention: Option<f64>,
     /// Plan coverage and observations by cycle, including failed attempts.
     pub cycles: Vec<CycleDiagnostics>,
     pub missing_modules: Vec<String>,
@@ -39,6 +41,20 @@ pub struct CycleDiagnostics {
     pub failed_modules: Vec<String>,
     /// Actual ExternalLoad warnings, including on failed or cancelled attempts.
     pub external_load_modules: Vec<String>,
+    /// The nearest-rank sample sizes, including shapes below the reporting floor.
+    pub storage_tails: Vec<StorageTail>,
+}
+
+/// Ranks refer to positions in the sorted sample. Ties can make the number
+/// of strictly slower operations smaller than the number of positions above.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StorageTail {
+    pub key: &'static str,
+    pub synchronous_jobs: u64,
+    pub operations_per_repetition: u64,
+    pub p99_rank: u64,
+    pub positions_above_rank: u64,
+    pub published: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -71,6 +87,9 @@ pub struct MetricDiagnostics {
     pub degraded_cycles: usize,
     /// Closing performance divided by opening performance, adjusted for direction.
     pub retention: Option<f64>,
+    /// Leave one metric out of the same complete-cycle retention calculation.
+    /// The original measurements, retention windows and score are unchanged.
+    pub aggregate_without_metric: Option<f64>,
     /// Latest later observation and its direction-adjusted performance
     /// relative to the scored cycle, when both have this metric.
     pub after_scored_cycle: Option<(u32, f64)>,
@@ -186,6 +205,39 @@ fn short_retention(points: &[Point], direction: Direction) -> Option<f64> {
     performance_ratio(opening, closing, direction)
 }
 
+fn storage_tails(module: &ModuleResult) -> impl Iterator<Item = StorageTail> + '_ {
+    [
+        ("random_read_4k.qd1", "latency_read_4k.p99"),
+        ("random_write_4k.qd1", "latency_write_4k.p99"),
+    ]
+    .into_iter()
+    .filter_map(move |(shape, key)| {
+        if module.module.id.as_str() != "storage.mixed" || module.module.version != "3.0.0" {
+            return None;
+        }
+        let counts = module.context.get("io_counts")?.get(shape)?;
+        let synchronous_jobs = counts.get("synchronous_jobs")?.as_u64()?;
+        let operations_per_repetition = counts.get("operations_per_repetition")?.as_u64()?;
+        let p99_rank = counts.get("p99_rank")?.as_u64()?;
+        // ceil(0.99 n) = n - floor(n / 100), without overflow on untrusted input.
+        let positions_above_rank = operations_per_repetition / 100;
+        if operations_per_repetition == 0
+            || synchronous_jobs != 1
+            || p99_rank != operations_per_repetition - positions_above_rank
+        {
+            return None;
+        }
+        Some(StorageTail {
+            key,
+            synchronous_jobs,
+            operations_per_repetition,
+            p99_rank,
+            positions_above_rank,
+            published: module.metrics.iter().any(|metric| metric.key == key),
+        })
+    })
+}
+
 fn cycle_diagnostics(
     cycle: u32,
     modules: &[&ModuleResult],
@@ -196,11 +248,13 @@ fn cycle_diagnostics(
     let mut cancelled = BTreeSet::new();
     let mut failed = BTreeSet::new();
     let mut load = BTreeSet::new();
+    let mut tails = Vec::new();
     for module in modules {
         let id = module.module.id.as_str();
         match module.status {
             ModuleStatus::Completed | ModuleStatus::Degraded => {
                 missing.remove(id);
+                tails.extend(storage_tails(module));
             }
             ModuleStatus::Cancelled => {
                 cancelled.insert(id.to_owned());
@@ -225,6 +279,7 @@ fn cycle_diagnostics(
         cancelled_modules: cancelled.into_iter().collect(),
         failed_modules: failed.into_iter().collect(),
         external_load_modules: load.into_iter().collect(),
+        storage_tails: tails,
     }
 }
 
@@ -262,6 +317,15 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
     // Reuse the scorer's exact complete-cycle windows for retention. Spread
     // also shows measured points in cycles that missed a different module.
     let sustained = sustained::analyse(&bundle.modules);
+    // One sum in the scorer's stable key order keeps this linear in the
+    // number of metrics. Hold the observed module basket and windows fixed.
+    let sensitivity = sustained
+        .as_ref()
+        .filter(|s| s.by_metric.len() > 1)
+        .map(|s| {
+            let log_sum = s.by_metric.values().map(|v| v.ln()).sum::<f64>();
+            (log_sum, (s.by_metric.len() - 1) as f64)
+        });
     let complete = sustained::complete_cycles(&bundle.modules);
     let mut metrics = Vec::new();
     for (key, mut entries) in groups {
@@ -336,6 +400,10 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 performance_ratio(baseline, value, metric.direction)?,
             ))
         });
+        let aggregate_without_metric = sensitivity.zip(retention).and_then(|((sum, n), r)| {
+            let value = ((sum - r.ln()) / n).exp();
+            (value.is_finite() && value > 0.0).then_some(value)
+        });
         metrics.push(MetricDiagnostics {
             key,
             category: anchor.map(|a| a.category),
@@ -351,6 +419,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             summary_only_series,
             degraded_cycles,
             retention,
+            aggregate_without_metric,
             after_scored_cycle,
             spread: if consistent_series {
                 spread(&points).map(|mut summary| {
@@ -419,6 +488,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 )
             })
             .collect(),
+        aggregate_retention: sustained.as_ref().map(|s| s.retention),
         retention_cycles: sustained.map(|s| s.cycles),
         missing_modules: missing.into_iter().map(str::to_owned).collect(),
         categories,
@@ -595,6 +665,87 @@ mod tests {
         let d = performance_diagnostics(&b);
         assert_eq!(d.missing_modules, ["cpu.mixed"]);
         assert!(d.metrics.is_empty() && d.categories.is_empty());
+    }
+
+    #[test]
+    fn storage_rank_positions_cover_thin_samples_and_integer_boundaries() {
+        let mut b = fixture();
+        b.run.profile = Profile::Endurance;
+        b.modules.clear();
+        for (cycle, n) in [99, 100, 199, 200].into_iter().enumerate() {
+            let mut module = crate::evidence::io_tests::storage_fixture(n);
+            module.cycle = cycle as u32;
+            b.modules.push(module);
+        }
+        b.run.modules = vec![b.modules[0].module.clone()];
+        let diagnostics = performance_diagnostics(&b);
+        assert_eq!(diagnostics.cycles.len(), 4);
+        for (cycle, (ops, rank, above)) in [(99, 99, 0), (100, 99, 1), (199, 198, 1), (200, 198, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            let tails = &diagnostics.cycles[cycle].storage_tails;
+            assert_eq!(tails.len(), 2);
+            assert_eq!(tails[0].key, "latency_read_4k.p99");
+            assert_eq!(tails[1].key, "latency_write_4k.p99");
+            for tail in tails {
+                assert_eq!(tail.operations_per_repetition, ops);
+                assert_eq!(tail.p99_rank, rank);
+                assert_eq!(tail.positions_above_rank, above);
+                assert_eq!(tail.published, ops >= 100);
+            }
+        }
+        let mut module = b.modules.pop().unwrap();
+        module.context["io_counts"]["random_read_4k.qd1"]["p99_rank"] = u64::MAX.into();
+        module.context["io_counts"]["random_write_4k.qd1"]["synchronous_jobs"] = 16.into();
+        assert_eq!(storage_tails(&module).count(), 0);
+        assert_eq!(storage_tails(&b.modules[0]).count(), 2);
+        b.modules[0].module.version = "1.0.0".into();
+        assert_eq!(storage_tails(&b.modules[0]).count(), 0);
+    }
+
+    #[test]
+    fn one_variable_latency_can_move_the_aggregate_across_the_decline_floor() {
+        let mut b = fixture();
+        b.run.profile = Profile::Endurance;
+        let first = &mut b.modules[0];
+        let base = first.metrics[0].clone();
+        first.metrics = (0..33)
+            .map(|i| {
+                let mut current = base.clone();
+                current.key = format!("test_latency_{i}");
+                current.direction = Direction::LowerIsBetter;
+                series(&mut current, &[1.0; 5]);
+                current
+            })
+            .collect();
+        let mut last = first.clone();
+        last.cycle = 1;
+        series(&mut last.metrics[0], &[10.0; 5]);
+        b.modules.push(last);
+        let before = b.modules.clone();
+        let d = performance_diagnostics(&b);
+        assert_eq!(b.modules, before);
+        let retained = d.aggregate_retention.unwrap();
+        assert!((retained - 0.1_f64.powf(1.0 / 33.0)).abs() < 1e-12);
+        assert!(retained < sustained::RETENTION_FLOOR);
+        for metric in &d.metrics {
+            let expected = if metric.key.ends_with("_0") {
+                1.0
+            } else {
+                0.1_f64.powf(1.0 / 32.0)
+            };
+            assert!((metric.aggregate_without_metric.unwrap() - expected).abs() < 1e-12);
+        }
+        for module in &mut b.modules {
+            module.metrics.truncate(1);
+        }
+        let d = performance_diagnostics(&b);
+        assert_eq!(d.metrics[0].retention, Some(0.1));
+        assert!(d.metrics[0].aggregate_without_metric.is_none());
+        b.modules.pop();
+        let d = performance_diagnostics(&b);
+        assert!(d.aggregate_retention.is_none() && d.metrics[0].aggregate_without_metric.is_none());
     }
 
     #[test]
