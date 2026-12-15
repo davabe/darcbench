@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{read_file, read_parse, Gap};
 
+pub mod domains;
+
 /// Instruction-set extensions DARCBench cares about, because each materially
 /// changes the performance of a workload the suite runs.
 const TRACKED_FLAGS: &[&str] = &[
@@ -311,6 +313,10 @@ fn affinity_from_status(status: Option<&str>) -> Option<Vec<usize>> {
 /// Parse the kernel's ascending ranges. Reject a partial or overlapping list
 /// instead of guessing which CPUs it meant.
 fn cpu_ids(list: &str) -> Option<Vec<usize>> {
+    cpu_ids_bounded(list, 1 << 20)
+}
+
+fn cpu_ids_bounded(list: &str, limit: usize) -> Option<Vec<usize>> {
     let mut ids = Vec::new();
     for range in list.trim().split(',') {
         let (first, last) = range.split_once('-').unwrap_or((range, range));
@@ -324,7 +330,7 @@ fn cpu_ids(list: &str) -> Option<Vec<usize>> {
             return None;
         }
         // Bound expansion if a malformed mount supplies a huge range.
-        if u64::from(last) - u64::from(first) + 1 + ids.len() as u64 > 1 << 20 {
+        if u64::from(last) - u64::from(first) + 1 + ids.len() as u64 > limit as u64 {
             return None;
         }
         ids.extend((first..=last).map(|cpu| cpu as usize));

@@ -660,17 +660,23 @@ impl RunPlan {
         inventory: &Inventory,
         thermals: darcbench_inventory::telemetry::CpuThermals,
     ) -> darcbench_protocol::events::PreflightCompleted {
-        let state_dir = crate::config::planned_state_dir(state_dir).ok();
-        self.preflight(
-            registry,
-            state_dir,
-            inventory,
-            &self.parameters(registry, state_dir, inventory),
-            false,
-            thermals,
-        )
+        self.preview_with_params(registry, state_dir, inventory, thermals)
+            .0
     }
 
+    /// Keep the exact resource plan behind the preflight response for doctor.
+    pub(crate) fn preview_with_params(
+        &self,
+        registry: &Registry,
+        state_dir: &std::path::Path,
+        inventory: &Inventory,
+        thermals: darcbench_inventory::telemetry::CpuThermals,
+    ) -> (darcbench_protocol::events::PreflightCompleted, ModuleParams) {
+        let state_dir = crate::config::planned_state_dir(state_dir).ok();
+        let params = self.parameters(registry, state_dir, inventory);
+        let result = self.preflight(registry, state_dir, inventory, &params, false, thermals);
+        (result, params)
+    }
     pub(crate) fn resolve(
         registry: &Registry,
         workload: Profile,

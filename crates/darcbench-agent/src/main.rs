@@ -11,6 +11,7 @@ mod evidence_cost;
 mod external;
 mod follow;
 mod index;
+mod memory_scope;
 mod preflight;
 mod proxy;
 mod runner;
@@ -318,8 +319,13 @@ fn doctor(
     let inventory = Inventory::collect();
     let registry = darcbench_modules::Registry::builtin();
     let thermals = darcbench_inventory::TelemetrySampler::new().cpu_thermals();
-    let result = plan.preview(&registry, state_dir, &inventory, thermals);
+    let (result, params) = plan.preview_with_params(&registry, state_dir, &inventory, thermals);
     let temperature = thermals.cpu_temp_c;
+    let memory_plan = plan
+        .modules()
+        .iter()
+        .any(|id| id.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID)
+        .then(|| memory_scope::MemoryScope::observe(&inventory.cpu, &params));
     if cli.json {
         println!(
             "{}",
@@ -338,6 +344,7 @@ fn doctor(
                 "affinity_cpus": inventory.cpu.affinity_cpu_count,
                 "proc_stat_cpus": inventory.cpu.proc_stat_cpu_count,
                 "cgroup_cpu_quota": inventory.platform.cgroup_cpu_limit,
+                "memory_plan": memory_plan,
                 "modules": plan.modules(),
                 "preflight": result,
                 "gaps": inventory.gaps,
@@ -429,6 +436,36 @@ fn doctor(
             .join(", "),
     );
     row("risk class", &risk_painted);
+    if let Some(memory) = memory_plan {
+        row(
+            "memory buffers",
+            &format!(
+                "{} single, {} × {} multi",
+                human_bytes(memory.single_bytes),
+                memory.threads,
+                human_bytes(memory.multi_bytes_per_thread)
+            ),
+        );
+        match memory.cache_review {
+            Some(r) => {
+                row(
+                    "LLC domains",
+                    &format!(
+                        "{} visible, up to {} at once",
+                        r.last_level_domains,
+                        human_bytes(r.concurrent_llc_bytes)
+                    ),
+                );
+                if r.multi_small || r.single_small || r.cache_may_spill {
+                    row(
+                        "cache scope",
+                        "working sets may cross their intended cache boundaries",
+                    );
+                }
+            }
+            None => row("LLC domains", "unavailable · cache coverage uncertain"),
+        }
+    }
     row("time", &format!("~{} s", result.estimated_duration_s));
     // Space and wear are different costs and both belong on this screen: the
     // first is what has to be free, the second is flash endurance spent
