@@ -17,7 +17,7 @@ production. Neither was found by reading the code.
 ```bash
 git clone https://github.com/davabe/darcbench && cd darcbench
 rustup show                              # installs the pinned toolchain
-(cd apps/web && pnpm install)            # pnpm >= 10 self-selects the pinned version
+(cd apps/web && pnpm install --frozen-lockfile)
 ```
 
 **Always run pnpm from `apps/web`.** `pnpm --dir apps/web ...` from the
@@ -30,21 +30,18 @@ ran pnpm 10.33.0 under Corepack and 11.20.0 under a plain pnpm binary — the sa
 command, two different versions, which is the exact failure the pin exists to
 prevent.
 
-Do not install a toolchain by hand. Both are pinned and both pins are enforced
-by a CI step that fails when the running version is not the pinned one:
+Use the workspace pins and the CI version of Node for release builds.
+Run package-manager commands inside `apps/web`.
 
 | | Pinned in | Version |
 |---|---|---|
 | Rust | `rust-toolchain.toml` | 1.97.1 |
+| Node.js | `.github/workflows/ci.yml` | 24.20.0 |
 | pnpm | `packageManager` in `apps/web/package.json` | 11.20.0 |
 
-This is not bureaucracy — version skew has broken this project twice. A clippy
-lint that exists in 1.97 but not 1.94 turned CI red after a green local run, and
-a build-script policy that pnpm 10 treats as a warning but pnpm 11 treats as a
-hard error broke `install && build` on a contributor's machine while CI stayed
-green. The pin is *not* the MSRV: `rust-version = "1.82"` in `Cargo.toml` is the
-minimum a consumer must be able to build with; the pin is the one version we all
-develop against.
+Rust and pnpm version drift have each caused build failures in past
+changes. The workspace minimum is Rust 1.89. CI checks that floor
+separately from development on the pinned compiler.
 
 ### Bumping a pin
 
@@ -61,12 +58,16 @@ not pulled yet are still on it.
 ## Before you push
 
 ```bash
-cargo fmt --all
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --workspace --release
-(cd apps/web && pnpm test && pnpm build) # build runs tsc --noEmit
-./scripts/check-links.sh                 # no compiler needed; run it first
-./scripts/e2e.sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --release --locked
+(cd apps/web && pnpm test && pnpm build)
+./scripts/check-links.sh
+python3 -I scripts/test-field-study.py
+python3 -I scripts/test-release-notes.py
+cargo build --locked --release -p darcbench-agent
+./scripts/check-manifests.sh
+./scripts/e2e.sh --require-dashboard
 ```
 
 `--release` matters: `cpu.mixed` calibration in a debug build wastes minutes, and

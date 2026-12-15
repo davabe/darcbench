@@ -16,8 +16,9 @@ things, and refuses to publish a number it cannot defend.
 
 ## Status
 
-**Phases 1, 3 and 4 complete; Phase 2 complete except calibration. Working end
-to end, honest about what it is not.**
+**0.3.0-rc.1 is a Linux release candidate for field testing.**
+The measurement engine and offline reports are available for evaluation.
+Physical reference calibration and public ranking remain open.
 
 | | |
 |---|---|
@@ -32,12 +33,12 @@ cannot be `Validated`, because that tier needs a calibrated model and a server
 that recomputes the score. That is the correct answer, not a limitation we are
 hiding.
 
-`network.transfer` is the only module that contacts anything outside the
-machine. It reaches a compile-time list of public measurement endpoints, sends
-them nothing about you or your machine, is bounded by a transfer ceiling the
-module enforces, and names both the volume and every operator in preflight
-before the run starts. The `quick` profile excludes it, so a first run on an
-unfamiliar server opens no outbound connection at all.
+Default `quick` and `standard-local` avoid external measurement traffic.
+Standard and Deep run [network.transfer](docs/BENCHMARK-METHODOLOGY.md#network).
+MySygnal and Speeed can observe your source IP, request times and workload
+version. The agent sends no results or inventory to them. Preflight names
+both services and the 512 MiB HTTP response allowance. Metered traffic
+can be higher. The agent paces downloads and stops on an HTTP refusal.
 
 ---
 
@@ -73,25 +74,25 @@ DARCBench is built around four commitments:
 
 ## Quick start
 
-**Requires:** Linux (x86-64 or arm64). Node.js 22 and pnpm ≥ 10 are optional —
-without them the agent serves a built-in console instead of the React dashboard.
+The agent supports Linux x86-64 and arm64. The tested static packages
+include the dashboard. See [how to verify a field build](docs/RELEASE-STRATEGY.md#field-builds)
+and the [offline CPU and memory study](docs/FIELD-STUDY.md). That study
+requires Python 3.11 or newer. It uses an explicit subset with Standard
+sampling, returns a Custom result and never contacts a measurement service.
 
-The toolchains are pinned, so you do not choose versions:
+For a source build, install Rust through rustup. Node.js and pnpm are
+optional if you only need the built-in console. Release builds use the
+following toolchains.
 
 | | Pinned in | Version |
 |---|---|---|
-| Rust | [`rust-toolchain.toml`](rust-toolchain.toml) | 1.97.1 — `rustup` installs and selects it automatically |
+| Rust | [`rust-toolchain.toml`](rust-toolchain.toml) | 1.97.1 |
+| Node.js | [CI workflow](.github/workflows/ci.yml) | 24.20.0 |
 | pnpm | `packageManager` in [`apps/web/package.json`](apps/web/package.json) | 11.20.0 — pnpm ≥ 10 self-selects it |
 
-Both pins are verified in CI: a job fails if the running version is not the
-pinned one. The Rust pin is *not* the MSRV — `rust-version = "1.89"` in
-`Cargo.toml` is the minimum a consumer needs. The pin is the single version we
-all build, lint and test with, so nobody sees diagnostics nobody else sees.
-
-The MSRV is measured rather than aspirational: the `msrv` CI job builds the
-workspace with exactly that toolchain, and `Cargo.toml` records which
-dependencies set the floor. It moves up when a dependency requires it, and that
-is a change with a changelog entry — never a silent one.
+CI verifies the Rust and pnpm pins and separately checks the workspace
+minimum of Rust 1.89. Run pnpm inside `apps/web` so that the dashboard
+uses its own package manager version.
 
 > **On dependency build scripts.** [`apps/web/pnpm-workspace.yaml`](apps/web/pnpm-workspace.yaml)
 > declares `allowBuilds: { esbuild: false }`. esbuild's postinstall script is
@@ -108,7 +109,7 @@ is a change with a changelog entry — never a silent one.
 git clone https://github.com/davabe/darcbench && cd darcbench
 
 # Optional: build the full dashboard (skip for a Rust-only build)
-(cd apps/web && pnpm install && pnpm build)
+(cd apps/web && pnpm install --frozen-lockfile && pnpm build)
 
 cargo build --release          # binary at target/release/darcbench
 ```
@@ -154,15 +155,18 @@ DARCBench doctor
 ./target/release/darcbench serve
 ```
 
-The agent prints a loopback URL containing a one-time token. From another
-machine, forward the port rather than exposing it:
+By default the agent prints a loopback URL with a secret fragment.
+The bearer stays valid for the life of the process. For a remote
+machine, forward the port over SSH.
 
 ```bash
 ssh -N -L 7842:127.0.0.1:7842 user@your-server
 ```
 
-Then open the printed URL locally. **The dashboard is never available without
-authentication, on any interface.**
+Open the printed URL locally. The shell, static assets, health check
+and capability metadata are public. The inventory, results and workload
+controls require authentication. With a fixed bearer, add the private
+`#token=` fragment yourself. See [dashboard access](docs/INSTALLER-AND-DISCOVERY.md#dashboard-access).
 
 ### Verify a result
 

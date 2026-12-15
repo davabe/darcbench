@@ -5,20 +5,13 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 
 ## Correctness and methodology
 
-- [ ] **A category score has no upper bound, and `web.static` can reach 6.7x the
-      reference on a large host.** Measured on 2026-08-25: 72 threads, 45 MiB
-      L3, Web = 6745 against anchors set for DARC-REF-1's core count. The
-      offenders are the loopback throughput metrics -
-      `throughput.large` returned **75 GiB/s**, which is not a web server, it is
-      a memcpy over loopback, and it scales with cores and memory bandwidth
-      almost without limit. `requests.small_keepalive` came back at 949k req/s.
-      Two separate problems live here and they need separating before any
-      leaderboard exists. **Calibration fixes the anchors** — they are declared
-      targets and say so. **Calibration does not fix the shape**: a metric whose
-      ceiling is memory bandwidth, carried at weight 0.75 inside a category
-      called Web, is a "buy more cores to top the web table" vector. The
-      `weak_link_cap` bounds the *total* to 4x the weakest category (1670 here,
-      so it never fired) and bounds no individual category at all.
+- [ ] **Establish how much the loopback Web metrics measure local copying.**
+      The [field archive](FIELD-EVIDENCE.md) reports 75 GiB/s for a large
+      local object on one host. Compare independent load generators with
+      repeated local runs at matched response sizes and concurrency.
+      Record CPU, memory, connection and request-rate evidence. Isolate
+      routing effects before proposing new weights. The weak-link cap
+      applies to the total. It cannot bound a single category.
 - [x] ~~A dispersion metric was judged for dispersing.~~
       `network.transfer/tcp_connect.jitter` is a spread. The module already
       exempted it from its own stability warning, with the reasoning written
@@ -44,52 +37,43 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       initial dispersion alongside the final statistics.
 - [ ] Validate the sampling policy on repeated physical hosts. Extending
       I/O workloads would require separate disk, traffic and runtime budgets.
-- [ ] Working-set sizing derived from measured cache topology rather than
-      constants, for the memory module.
-- [x] ~~Steady-state detection for storage~~ — the drift between the first and
-      last third of the measured repetitions is published per write workload and
-      warns below 0.70. Full SSD *preconditioning* is still open: it would take
-      hours and write far more than a benchmark should, so the affordable half
-      shipped first.
-- [x] ~~Multi-endpoint network aggregation that does not let one fast CDN
-      dominate~~ — latency, connect and jitter are sampled across three
-      operators and reduced to one value per repetition. **Throughput is still
-      single-provider**, and that is the part worth keeping open: a second bulk
-      endpoint needs an operator whose published purpose covers being sent the
-      traffic, which is a conversation rather than a coding task.
+- [ ] Validate alternate working-set rules against measured cache and
+      NUMA topology. The current memory plan already records eligible
+      cache domains and flags limited coverage. Check both the serial
+      and the distributed working sets before changing the plan.
+- [x] Report short-run storage write retention, including sensitivity
+      to the choice of opening and closing windows on Quick. Full SSD
+      preconditioning remains outside the default write budget.
+- [x] Retain path and timing observations from two authorised speed-test
+      services. The [network design](BENCHMARK-METHODOLOGY.md#network)
+      uses one download provider and both services may share infrastructure.
+- [ ] Evaluate a second independent download service under explicit
+      permission, rate limits and the total response budget.
 - [ ] Packet loss for `network.transfer`. Needs ICMP or raw sockets, so it is
       blocked on the privileged helper below. Declared as not measured today
       rather than inferred from TCP behaviour.
 - [ ] Upload throughput for `network.transfer`, subject to finding an endpoint
       whose published purpose covers receiving bulk data.
-- [ ] IPv6 measured as its own path rather than merely detected. Doubles the
-      traffic sent to a third party, so it needs a reason beyond completeness.
+- [ ] Compare matched IPv4 and IPv6 routes on controlled hosts. Current
+      runs record observed families and responders. A paired experiment
+      needs its own traffic allowance.
 - [ ] Network in the endurance profile, to catch bandwidth quotas and traffic
       shaping over an hour — a real phenomenon the profile currently cannot see.
       Blocked on an endpoint whose operator has agreed to an hour of traffic;
       the existing allow-list is bounded by a per-run ceiling that cycling would
       breach. This is a conversation, not a code change.
-- [x] ~~A runtime load ceiling~~ — the telemetry sampler subtracts the agent's
-      own CPU consumption from the machine's, so the guard sees only work the
-      benchmark did not do. Sustained competition degrades the modules measured
-      under it; heavy competition over five minutes stops the run. **Still open
-      in it:** the guard is not enforced under container scope, because
-      `/proc/stat` without a namespaced `/proc` describes the host and every
-      other tenant would read as external load. Reading the cgroup's own
-      `cpu.stat` would close that, and would also give the figure a denominator
-      of the CPUs the run is entitled to rather than the ones the host has.
-- [ ] Kernel writeback is charged to the runtime load ceiling as external work.
-      `storage.mixed` fills its fixture with buffered writes, and the flush
-      threads' CPU is not in the agent's own `utime`+`stime`, so a slow disk on
-      a low-core host could in principle degrade a storage module for the
-      agent's own I/O. Not observed, and it needs 10% of the machine sustained
-      for 20 s; the fix is the same cgroup accounting the container-scope gap
-      needs.
-- [ ] A namespaced-`/proc` test for the runtime load ceiling. The guard is
-      disarmed under container scope *or* a cgroup CPU quota below the host's
-      CPU count, which covers the common cases; a container with no quota and no
-      detectable marker is still missed, and the honest test is whether
-      `/proc/stat` is namespaced rather than any inference from labels.
+- [x] Distinguish whole-machine residual CPU from attributed process time
+      in the runtime load ceiling. Count valid observations and reset on
+      intervals overlapping container work. Preserve temperature and time
+      checks throughout. See [methodology](BENCHMARK-METHODOLOGY.md).
+- [ ] Validate residual CPU under buffered fixture setup, kernel
+      writeback and interpreter churn on small machines. The agent tracks
+      [live supervised interpreters](experiments/2026-12-15-interpreter-cpu.md).
+      Compare process and cgroup accounting with known membership and
+      preserve gaps during handover before changing the guard.
+- [ ] Detect namespaced `/proc` directly. The load guard already detects
+      container scope and limits narrower than the visible CPU count.
+      A container with no marker or quota may still read host totals.
 - [ ] The load ceiling's thresholds are a share of the whole machine, so 10%
       means 6.4 cores on a 64-core host and 0.2 on a 2-vCPU VPS - a ~30x spread
       in operational meaning across the fleet this tool targets. A share is the
@@ -162,13 +146,13 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       the target had to pass every other check either way - but "you may choose
       which trusted binary we execute" is not a property to leave in a program
       whose argument is that it does not execute what it has not verified.
-- [ ] Per-cycle telemetry alignment. The sustained diagnosis compares the
-      opening and closing thirds of the whole telemetry series, which is right
-      when cycles are evenly spaced and slightly off when one cycle ran long.
-      Tagging each snapshot with its cycle would make the windows exact.
-- [ ] Record external tool versions (fio, and any others) in the bundle;
-      comparability depends on them. No module shells out to anything today, so
-      this is currently vacuous — it becomes real with the first adapter.
+- [x] Bind telemetry to signed cycle windows. Retention diagnostics
+      check cycle positions and preserve missing observations. Review
+      irregular intervals and incomplete cycles in physical trials.
+- [ ] Record versions and configurations for future external adapters.
+      Runtime and service contracts already include interpreter and
+      database versions where applicable. Retain separate fio evidence
+      for controlled comparisons.
 - [ ] Optional fio adapter for `storage.mixed`, as a cross-check against the
       native implementation and as a route to io_uring queue depths. See the
       Phase 2 note in [ROADMAP.md](ROADMAP.md) for why native came first.
@@ -203,18 +187,16 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       run directories with no bundle. What is missing is noticing that such a
       directory belongs to a run that was interrupted, and saying so.
 - [x] ~~Watchdog: max runtime, load ceiling, thermal guard, transfer ceiling.~~
-- [ ] `--dry-run` that reports the full plan without executing.
+- [x] Preview the selected plan and resource estimates with `doctor`.
+      Runtime checks still apply when the actual workload starts.
 - [ ] Privileged helper separated from the unprivileged HTTP process, for the
       Phase 2+ modules that need capabilities.
 - [ ] Shell completions.
-- [ ] The query-string token authenticates *every* read endpoint, not only the
-      one that needs it. `EventSource` cannot set headers, which is the reason
-      the mechanism exists, but the UI actually spends it once on
-      `POST /api/v1/session?token=` and rides the cookie afterwards. Behind the
-      reverse proxy of ADR-0014 a query token lands in the proxy's access log in
-      plaintext, so the blast radius is wider than the need. Narrowing it to the
-      session endpoint is a documented API change (`docs/API.md` lists `?token=`
-      as ambient auth on the whole surface), not a bug fix.
+- [ ] Plan a compatibility window for removing legacy query credentials
+      from the [read API](API.md). The current dashboard uses a fragment
+      for generated tokens, sends a bearer header to open a session and
+      uses a read-only cookie for EventSource. Legacy query credentials
+      can still reach proxy access logs.
 - [ ] `EventRecord::append` encodes every event twice and allocates a
       `serde_json::Value` tree for the second: once with `to_vec` for the NDJSON
       log, then again through `canonical_json`, which goes via `to_value` before
@@ -222,17 +204,18 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       module's own doc comment argues that the observer's cost is charged to the
       measurement. A canonical serialiser that writes straight to the hasher
       would remove the intermediate tree and one of the two encodings.
-- [ ] `EventRecord::ndjson` accumulates the whole event log in memory for the
-      lifetime of the run and is written out only at the end. Same exposure as
-      the unbounded `RunManager::runs` above, and the same fix shape: stream it
-      to `events.ndjson` as it is produced.
+- [ ] Evaluate streaming `EventRecord::ndjson` to private storage during a
+      run. Preflight budgets for the retained record and the manager bounds
+      resident completed runs. A streaming design must preserve order,
+      cancellation and the signed prefix under persistence failures.
 
 ## Protocol and clients
 
 - [ ] Generate TypeScript types from the Rust protocol once it stabilises;
       today a CI parity check covers the gap.
-- [ ] `scripts/check-protocol-parity.sh` — currently referenced by
-      `apps/web/src/types.ts` and needs to actually exist in CI.
+- [x] `scripts/check-protocol-parity.sh` compares each Rust wire tag
+      with its `Event::kind` mapping and the dashboard event list in CI.
+      Regression tests cover incomplete declarations, duplicates and drift.
 - [ ] Fuzz the event and bundle decoders (`cargo-fuzz`).
 - [ ] Compression for the SSE stream on slow links.
 
@@ -248,15 +231,17 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       comparison, which needs a second machine's bundle to be importable, and
       pagination of the run list, bounded at 200 rows today.
 - [ ] Raw metric explorer with per-repetition drill-down.
-- [ ] Printable report view distinct from the HTML export.
+- [ ] Consider an additional local print view. Private history already
+      provides an offline comparator and printable score sheet.
 - [ ] Settings: telemetry rate, theme, redaction preference.
 - [ ] Automated Playwright tests in CI; today browser verification is manual.
 
 ## Testing
 
-- [ ] Low disk, missing dependency, occupied port, failed container, database
-      startup failure, invalid WordPress installation, no internet — all
-      currently untested paths that matter once Phase 2–4 modules exist.
+- [ ] Extend end-to-end failure coverage across low space, missing
+      prerequisites, occupied ports, failed container or database startup,
+      invalid WordPress provisioning and unavailable network services.
+      Include post-failure cleanup and retention of partial evidence.
 - [x] ~~`scripts/e2e.sh` never fetches a per-run endpoint for a run it did not
       start inside the serving process~~ - which is why the `serve` defect above
       survived 45 green checks. It now asserts that `serve` returns the summary,
@@ -264,22 +249,19 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       event stream matches `events.ndjson` line for line and ends on
       `run.completed`, and that cancelling a finished run is still refused.
 - [ ] Root vs non-root test matrix.
-- [ ] arm64 CI runners.
+- [x] Add a native arm64 CI job for the Linux candidate archive.
 - [ ] Slow-SSE-client test with a deliberately throttled consumer.
 - [ ] Tampered-bundle corpus as a fixture set.
 - [ ] Coverage measurement (`cargo-llvm-cov`).
-- [ ] Multi-machine reproducibility corpus — blocked on calibration hardware.
-- [ ] Promote the `msrv` CI job from advisory to blocking, or raise
-      `rust-version`. `Cargo.toml` promises 1.82 and, until that job was added,
-      nothing built with it: CI used the pinned 1.97.1 and current stable, both
-      far newer. The job follows the `lint-latest` precedent and does not block
-      a merge yet, which means the promise is now *visible* rather than kept.
-- [ ] `deny.toml` carries an `[advisories]` section with `yanked = "deny"` that
-      is never evaluated: CI runs `cargo deny check licenses bans sources`, and
-      advisories are covered separately by `cargo audit`, which does not deny
-      yanked crates unless asked. Either add `advisories` to the `cargo deny`
-      invocation or delete the dead config — the current state reads as a policy
-      and behaves as a comment.
+- [ ] Collect [repeated CPU and memory measurements](FIELD-STUDY.md)
+      from at least five distinct physical machines, separating the
+      diverse survey from the reference calibration.
+- [x] Enforce the declared MSRV (Rust 1.89) as a blocking workspace check.
+- [x] Run `cargo deny` with advisories, licences, bans and sources in CI.
+- [x] Bind eligible two-member MD RAID1 arrays to their visible members.
+- [ ] Extend target attribution only where kernel observations can
+      distinguish the full stack. Include negative and changing-layout
+      controls before supporting additional volume managers.
 
 ## Research
 

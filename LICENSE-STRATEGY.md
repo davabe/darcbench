@@ -49,22 +49,25 @@ precisely what makes the scores worth anything.
 - Implement the scoring model yourself and check our numbers.
 - Self-host the control plane for your own infrastructure.
 
-## What triggers the AGPL
+## Control plane
 
-Offering a **modified** control plane as a network service. Then the AGPL source
-obligation applies, or you take a commercial licence. Running an unmodified
-self-hosted control plane for your own organisation triggers nothing.
+The [control-plane manifest](apps/control-plane/Cargo.toml) specifies
+[AGPL-3.0-only](https://spdx.org/licenses/AGPL-3.0-only.html).
+See section 13 for network interaction with modified versions. The Linux
+agent archives omit the control plane. The repository [licence](LICENSE)
+covers the agent and its first-party code.
 
 ## Third-party licences
 
-- **fio** (GPL-2.0) — invoked as a declared external dependency in Phase 2.
-  Never vendored, never linked. GPL obligations do not propagate to a program
-  that executes another program.
-- **sysbench** (GPL-2.0) — same position, if used at all.
-- **No proprietary benchmark binaries are bundled**, ever. That includes
-  Geekbench, which some comparable tools redistribute.
-- Rust and npm dependency licences are audited in CI; an SBOM ships with every
-  release from Phase 8.
+- The storage workload is implemented in the agent. Neither fio nor
+  sysbench is required or bundled. Some development experiments use fio
+  as an independent comparison tool.
+- No proprietary benchmark executable is included.
+- The Linux candidate archives contain target-specific third-party
+  notices, Rust copyright information and a CycloneDX inventory. CI
+  checks the locked Rust graph and the dashboard inputs against the
+  [distribution files](distribution/). Review changes to dependencies,
+  native runtime components, notices and inventory digests together.
 
 ## Trademarks
 
