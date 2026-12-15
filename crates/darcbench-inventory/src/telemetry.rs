@@ -90,6 +90,9 @@ pub struct TelemetrySnapshot {
     /// The process counter was missing in one endpoint of the CPU interval.
     #[serde(default)]
     pub cpu_external_unavailable: bool,
+    /// Number of sampler intervals covered by this CPU delta, including gaps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_interval_ticks: Option<u32>,
     /// Delta for this cgroup subtree, including other members of the group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_cpu: Option<CgroupCpuInterval>,
@@ -105,6 +108,71 @@ struct CpuTotals {
     iowait: u64,
     steal: u64,
     total: u64,
+}
+
+/// Keep the process and machine baselines together across missing ticks.
+/// A valid multi-tick delta still supplies the external-load watchdog.
+/// Cycle comparisons also need to know where the interval started.
+#[derive(Debug, Default)]
+struct CpuAccounting {
+    previous: Option<(CpuTotals, Option<u64>)>,
+    missed: u32,
+}
+
+impl CpuAccounting {
+    fn sample(&mut self, totals: Option<CpuTotals>, process: Option<u64>) -> TelemetrySnapshot {
+        let mut snapshot = TelemetrySnapshot {
+            cpu_unavailable: true,
+            cpu_external_unavailable: true,
+            ..Default::default()
+        };
+        let Some(current) = totals else {
+            self.missed = self.missed.saturating_add(1);
+            return snapshot;
+        };
+        let ticks = std::mem::take(&mut self.missed).saturating_add(1);
+        let Some((previous, previous_process)) = self.previous.replace((current, process)) else {
+            return snapshot;
+        };
+        let Some(delta) = current.delta(previous) else {
+            return snapshot;
+        };
+        let pct = |v: u64| v as f64 / delta.total as f64 * 100.0;
+        // Neither steal nor I/O wait is time spent executing our workload.
+        let busy = delta.total - delta.idle - delta.iowait - delta.steal;
+        snapshot.cpu_unavailable = false;
+        snapshot.cpu_interval_ticks = Some(ticks);
+        snapshot.cpu_busy_pct = pct(busy);
+        snapshot.cpu_iowait_pct = pct(delta.iowait);
+        snapshot.cpu_steal_pct = pct(delta.steal);
+        if let Some(ours) = process
+            .zip(previous_process)
+            .and_then(|(a, b)| a.checked_sub(b))
+        {
+            // A jiffy of skew between files can put process time ahead.
+            snapshot.cpu_external_unavailable = false;
+            snapshot.cpu_external_busy_pct = pct(busy.saturating_sub(ours));
+        }
+        snapshot
+    }
+}
+
+impl CpuTotals {
+    fn delta(self, before: Self) -> Option<Self> {
+        // Linux documents possible decreases in iowait. A negative or
+        // inconsistent interval has no interpretable component shares.
+        let delta = Self {
+            total: self.total.checked_sub(before.total)?,
+            idle: self.idle.checked_sub(before.idle)?,
+            iowait: self.iowait.checked_sub(before.iowait)?,
+            steal: self.steal.checked_sub(before.steal)?,
+        };
+        let inactive = delta
+            .idle
+            .checked_add(delta.iowait)?
+            .checked_add(delta.steal)?;
+        (delta.total > 0 && delta.total >= inactive).then_some(delta)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -207,10 +275,7 @@ enum ThermalSource {
 /// resolved in [`TelemetrySampler::new`] and reused.
 #[derive(Debug)]
 pub struct TelemetrySampler {
-    previous_cpu: Option<CpuTotals>,
-    /// Cumulative user+system jiffies of *this* process, for the external-load
-    /// subtraction. Same unit as [`CpuTotals`], which is the point.
-    previous_self_cpu: Option<u64>,
+    cpu: CpuAccounting,
     previous_cgroup: Option<(PathBuf, CgroupTotals, std::time::Instant)>,
     sampled_quota: crate::cpu::CpuQuota,
     previous_io: Option<(IoTotals, std::time::Instant)>,
@@ -239,8 +304,7 @@ impl TelemetrySampler {
     /// readings.
     pub fn new() -> Self {
         Self {
-            previous_cpu: None,
-            previous_self_cpu: None,
+            cpu: CpuAccounting::default(),
             previous_cgroup: None,
             sampled_quota: crate::cpu::CpuQuota::Unresolved,
             previous_io: None,
@@ -330,65 +394,10 @@ impl TelemetrySampler {
     /// The first call after construction cannot produce rates (there is no
     /// previous reading to subtract). CPU percentages are marked unavailable.
     pub fn sample(&mut self) -> TelemetrySnapshot {
-        let mut snapshot = TelemetrySnapshot::default();
-
-        // --- CPU ----------------------------------------------------------
-        //
-        // Read before the machine totals, so the two windows overlap as closely
-        // as the two reads allow. Any skew between them shows up as external
-        // load that is not there, and the guard that consumes this figure is
-        // one that stops runs.
+        // Keep the process and machine counter reads as close as possible.
         let current_self_cpu = read_self_cpu_jiffies(&mut self.buffer);
         let totals = read_cpu_totals(&mut self.buffer);
-        // Declared before the percentages are computed, so every early exit
-        // below still leaves the snapshot describing itself honestly.
-        snapshot.cpu_unavailable = true;
-        snapshot.cpu_external_unavailable = true;
-        if let Some(current) = totals {
-            if let Some(previous) = self.previous_cpu {
-                let total = current.total.saturating_sub(previous.total);
-                if total > 0 {
-                    snapshot.cpu_unavailable = false;
-                    let idle = current.idle.saturating_sub(previous.idle);
-                    let iowait = current.iowait.saturating_sub(previous.iowait);
-                    let steal = current.steal.saturating_sub(previous.steal);
-                    let pct = |v: u64| (v as f64 / total as f64) * 100.0;
-                    // `busy` deliberately excludes iowait and steal: neither is
-                    // this workload making progress, and folding them into a
-                    // single "CPU used" number is how monitoring tools hide
-                    // noisy neighbours.
-                    let busy = total
-                        .saturating_sub(idle)
-                        .saturating_sub(iowait)
-                        .saturating_sub(steal);
-                    snapshot.cpu_busy_pct = pct(busy).clamp(0.0, 100.0);
-                    snapshot.cpu_iowait_pct = pct(iowait).clamp(0.0, 100.0);
-                    snapshot.cpu_steal_pct = pct(steal).clamp(0.0, 100.0);
-
-                    // Busy time minus our own. `saturating_sub` rather than a
-                    // signed difference because the two files are read a few
-                    // microseconds apart and the accounting is quantised to a
-                    // jiffy: a self total marginally ahead of the machine total
-                    // is ordinary skew, not negative external load.
-                    if let (Some(current_self), Some(previous_self)) =
-                        (current_self_cpu, self.previous_self_cpu)
-                    {
-                        if let Some(ours) = current_self.checked_sub(previous_self) {
-                            snapshot.cpu_external_unavailable = false;
-                            snapshot.cpu_external_busy_pct =
-                                pct(busy.saturating_sub(ours)).clamp(0.0, 100.0);
-                        }
-                    }
-                }
-            }
-            self.previous_cpu = Some(current);
-            // Advanced only alongside the machine totals, so the two deltas
-            // always span the same interval. Updating it unconditionally meant
-            // that a single failed `/proc/stat` read left a two-interval
-            // machine delta facing a one-interval self delta, overstating
-            // external load for that sample - on a signal that stops runs.
-            self.previous_self_cpu = current_self_cpu;
-        }
+        let mut snapshot = self.cpu.sample(totals, current_self_cpu);
         snapshot.cgroup_cpu = self.sample_cgroup();
 
         // --- load / memory ------------------------------------------------
@@ -634,7 +643,7 @@ fn read_cpu_totals(buffer: &mut String) -> Option<CpuTotals> {
         idle: fields[3],
         iowait: fields[4],
         steal: fields[7],
-        total: fields.iter().sum(),
+        total: fields.into_iter().try_fold(0u64, u64::checked_add)?,
     })
 }
 
@@ -764,6 +773,77 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cpu_gaps_keep_watchdog_counters_aligned_and_disclose_the_span() {
+        let mut cpu = CpuAccounting::default();
+        let counter = |total, steal| {
+            Some(CpuTotals {
+                total,
+                steal,
+                ..Default::default()
+            })
+        };
+        assert!(cpu.sample(counter(100, 0), Some(10)).cpu_unavailable);
+        let missing = cpu.sample(None, Some(70));
+        assert!(missing.cpu_unavailable && missing.cpu_external_unavailable);
+        assert_eq!(missing.cpu_interval_ticks, None);
+        let recovered = cpu.sample(counter(300, 50), Some(110));
+        assert_eq!(recovered.cpu_interval_ticks, Some(2));
+        assert_eq!(recovered.cpu_steal_pct, 25.0);
+        assert!(!recovered.cpu_external_unavailable);
+        assert_eq!(recovered.cpu_external_busy_pct, 25.0);
+        let clean = cpu.sample(counter(400, 50), None);
+        assert_eq!(clean.cpu_interval_ticks, Some(1));
+        assert_eq!(clean.cpu_steal_pct, 0.0);
+        assert!(clean.cpu_external_unavailable);
+        assert!(
+            cpu.sample(counter(500, 50), Some(120))
+                .cpu_external_unavailable
+        );
+        assert_eq!(
+            cpu.sample(counter(600, 50), Some(130))
+                .cpu_external_busy_pct,
+            90.0
+        );
+    }
+
+    #[test]
+    fn invalid_cpu_deltas_rebase_instead_of_reporting_zero_load() {
+        let mut cpu = CpuAccounting::default();
+        let prior = CpuTotals {
+            total: 100,
+            iowait: 20,
+            ..Default::default()
+        };
+        for next in [
+            CpuTotals {
+                total: 120,
+                iowait: 19,
+                ..prior
+            },
+            CpuTotals {
+                total: 110,
+                steal: 20,
+                ..prior
+            },
+            CpuTotals { total: 99, ..prior },
+            prior,
+        ] {
+            cpu.sample(Some(prior), None);
+            let reset = cpu.sample(Some(next), None);
+            assert!(reset.cpu_unavailable);
+            assert!(reset.cpu_interval_ticks.is_none());
+            let fresh = cpu.sample(
+                Some(CpuTotals {
+                    total: next.total + 100,
+                    ..next
+                }),
+                None,
+            );
+            assert_eq!(fresh.cpu_interval_ticks, Some(1));
+        }
+    }
+
+    #[test]
     fn cgroup_cpu_deltas_keep_missing_quota_counters_distinct_from_zero() {
         let before = CgroupTotals::parse(
             "usage_usec 100\nnr_periods 4\nnr_throttled 3\nthrottled_usec 30\n",
@@ -822,8 +902,7 @@ mod tests {
             write(amd.join(name), raw).unwrap();
         }
         let sampler = TelemetrySampler {
-            previous_cpu: None,
-            previous_self_cpu: None,
+            cpu: CpuAccounting::default(),
             previous_cgroup: None,
             sampled_quota: crate::cpu::CpuQuota::Unresolved,
             previous_io: None,

@@ -167,7 +167,7 @@ fn check_stream(
         summary
             .cycle_windows
             .clone_from(&bundle.telemetry.cycle_windows);
-        if summary != bundle.telemetry {
+        if summary != bundle.telemetry || !valid_cpu_intervals(&samples) {
             return Err(LogError::Telemetry);
         }
         let diagnosis = crate::diagnosis::diagnose_cycles(
@@ -184,6 +184,27 @@ fn check_stream(
         events: count,
         telemetry_recomputed: current,
     })
+}
+
+/// The sampler takes a baseline before the first recorded tick. A delta
+/// can bridge missing reads but cannot extend across a successful reading.
+/// Older events omit the span. A counter reset can also start a fresh
+/// baseline on a tick that did not itself supply a percentage.
+fn valid_cpu_intervals(samples: &[TelemetrySnapshot]) -> bool {
+    let mut missed = 0u32;
+    for sample in samples {
+        if let Some(span) = sample.cpu_interval_ticks {
+            if span == 0 || sample.cpu_unavailable || span > missed.saturating_add(1) {
+                return false;
+            }
+        }
+        missed = if sample.cpu_unavailable {
+            missed.saturating_add(1)
+        } else {
+            0
+        };
+    }
+    true
 }
 
 fn check_end(bundle: &Bundle, event: &Envelope, i: usize, prefix: usize) -> Result<(), LogError> {
@@ -603,6 +624,30 @@ mod tests {
         RunState,
     };
     use darcbench_scoring::ScoringModel;
+
+    #[test]
+    fn cpu_ticks_must_fit_between_recorded_counter_reads() {
+        let tick = |span, unavailable| TelemetrySnapshot {
+            cpu_interval_ticks: span,
+            cpu_unavailable: unavailable,
+            ..Default::default()
+        };
+        let gap = || tick(None, true);
+        assert!(valid_cpu_intervals(&[
+            tick(None, false),
+            gap(),
+            tick(Some(2), false)
+        ]));
+        assert!(valid_cpu_intervals(&[gap(), gap(), tick(Some(1), false)]));
+        assert!(!valid_cpu_intervals(&[tick(Some(0), false)]));
+        assert!(!valid_cpu_intervals(&[tick(Some(1), true)]));
+        assert!(!valid_cpu_intervals(&[gap(), tick(Some(3), false)]));
+        assert!(!valid_cpu_intervals(&[
+            gap(),
+            tick(Some(2), false),
+            tick(Some(2), false)
+        ]));
+    }
 
     #[test]
     fn only_legacy_notifications_allow_time_spent_persisting_the_bundle() {

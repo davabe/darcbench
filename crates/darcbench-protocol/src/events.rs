@@ -239,6 +239,9 @@ pub struct TelemetryEvent {
     pub cpu_unavailable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cpu_external_unavailable: bool,
+    /// Number of sampler intervals covered by this CPU delta, including gaps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_interval_ticks: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_cpu: Option<CgroupCpuInterval>,
     /// Percentage of CPU time stolen by the hypervisor, `[0, 100]`.

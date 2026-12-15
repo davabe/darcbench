@@ -159,6 +159,7 @@ export type DarcEvent =
       cpu_external_busy_pct: number;
       cpu_unavailable?: boolean;
       cpu_external_unavailable?: boolean;
+      cpu_interval_ticks?: number;
       cgroup_cpu?: {
         elapsed_usec: number;
         usage_usec: number;

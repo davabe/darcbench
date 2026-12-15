@@ -2019,6 +2019,7 @@ impl RunManager {
                     cpu_external_busy_pct: snapshot.cpu_external_busy_pct,
                     cpu_unavailable: snapshot.cpu_unavailable,
                     cpu_external_unavailable: snapshot.cpu_external_unavailable,
+                    cpu_interval_ticks: snapshot.cpu_interval_ticks,
                     cgroup_cpu: snapshot.cgroup_cpu,
                     cpu_steal_pct: snapshot.cpu_steal_pct,
                     cpu_iowait_pct: snapshot.cpu_iowait_pct,

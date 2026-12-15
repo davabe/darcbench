@@ -102,13 +102,18 @@ impl Window<'_> {
         let mut n = 0usize;
         for slice in &self.slices {
             let before = n;
-            // The initial delta may begin in a different cycle. Absolute
-            // sensor samples do not have that dependency.
-            let skip = usize::from(self.by_cycle && interval);
+            // Recovered counters can include more than one tick. Keep
+            // every interval whose start lies in the selected cycle.
+            // Older records use the original one-tick convention.
             for value in slice
                 .iter()
-                .skip(skip)
-                .filter_map(&project)
+                .enumerate()
+                .filter(|(i, tick)| {
+                    !self.by_cycle
+                        || !interval
+                        || *i >= tick.cpu_interval_ticks.unwrap_or(1).max(1) as usize
+                })
+                .filter_map(|(_, tick)| project(tick))
                 .filter(|v| v.is_finite())
             {
                 total += value;
@@ -392,6 +397,7 @@ mod tests {
             psi_mem_some_avg10: None,
             cpu_unavailable: false,
             cpu_external_unavailable: false,
+            cpu_interval_ticks: None,
             cgroup_cpu: None,
             disk_read_bytes_per_s: 0,
             disk_write_bytes_per_s: 0,
@@ -518,6 +524,40 @@ mod tests {
         assert_eq!(d.cause, SustainedCause::Undiagnosed);
         assert!(d.evidence.signals.contains(&SustainedSignal::FrequencyFell));
         assert!(d.evidence.signals.contains(&SustainedSignal::StealRose));
+    }
+
+    #[test]
+    fn a_recovered_delta_can_still_begin_in_the_previous_cycle() {
+        let good = sample(0.0, Some(2000.0), Some(50.0));
+        let opening = vec![good.clone(); 4];
+        let mut missing = good.clone();
+        missing.cpu_unavailable = true;
+        let mut raw = serde_json::to_value(sample(25.0, Some(2000.0), Some(90.0))).unwrap();
+        raw["cpu_interval_ticks"] = 2.into();
+        let recovered = serde_json::from_value(raw).unwrap();
+        let closing = [missing, recovered, good.clone(), good.clone()];
+        let measure = |slice| {
+            gather(
+                &opening,
+                &Window {
+                    slices: vec![&opening],
+                    by_cycle: true,
+                },
+                &Window {
+                    slices: vec![slice],
+                    by_cycle: true,
+                },
+            )
+        };
+        // The second reading spans the boundary. Its temperature still
+        // belongs to this cycle. The next two CPU intervals lie inside it.
+        let evidence = measure(&closing);
+        assert_eq!(evidence.steal_pct_closing, 0.0);
+        assert_eq!(evidence.steal_windows_available, Some(true));
+        assert!(!evidence.signals.contains(&SustainedSignal::StealRose));
+        assert!(!evidence.signals.contains(&SustainedSignal::StealHigh));
+        assert_eq!(evidence.temperature_rise_c, Some(10.0));
+        assert_eq!(measure(&closing[..3]).steal_windows_available, Some(false));
     }
 
     #[test]
