@@ -1779,10 +1779,9 @@ impl RunManager {
                 break;
             }
             let elapsed = started.elapsed();
-            // Retention needs two points. A single-cycle endurance run is a
-            // standard run wearing the wrong name, so the second cycle is run
-            // even if the target has already elapsed - and the overshoot is
-            // bounded, because a cycle is deliberately short.
+            // Retention needs two points. The second cycle can overshoot
+            // the requested target substantially on a slow machine. All
+            // admission checks and the independent watchdog still apply.
             if cycle < MIN_ENDURANCE_CYCLES {
                 continue;
             }

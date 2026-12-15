@@ -330,6 +330,7 @@ impl SampleClock {
 struct Attempts {
     stage: Stage,
     completed: usize,
+    first_queue_ms: Option<u64>,
     ticks: usize,
     preflight: Option<(u64, PreflightCompleted)>,
     samples: Vec<ModuleSampleEvent>,
@@ -395,6 +396,7 @@ impl Attempts {
             | ModuleStarted(info) => {
                 self.stage = match (&event.event, self.stage) {
                     (ModuleQueued(_), Stage::Idle) => {
+                        self.first_queue_ms.get_or_insert(event.mono_ms);
                         // There is one sampler. It pushes each point before
                         // emitting its event and only then starts another.
                         if window.is_some_and(|w| w.start > self.ticks + 1) {
@@ -519,6 +521,20 @@ impl Attempts {
                     _ => false,
                 };
                 self.completed += 1;
+                if let Some(minutes) = bundle.run.cycle_target_minutes {
+                    if self.completed < bundle.modules.len()
+                        && width != 0
+                        && self.completed.is_multiple_of(width)
+                        && !could_start_next_cycle(
+                            minutes,
+                            self.completed / width,
+                            self.first_queue_ms.ok_or(LogError::Attempts)?,
+                            event.mono_ms,
+                        )
+                    {
+                        return Err(LogError::Attempts);
+                    }
+                }
                 self.samples.clear();
                 self.stage = Stage::Idle;
                 valid
@@ -560,6 +576,20 @@ impl Attempts {
         check_disclosed_resources(bundle, &preflight)?;
         check_storage_budget(bundle, &preflight)
     }
+}
+
+/// The cycle clock starts no later than the first queue. The forecast
+/// runs after the last terminal attempt and before the next queue. Every
+/// event clock floors to whole milliseconds. Use the shortest possible
+/// interval in integer nanoseconds and the same integer division as the
+/// producer. A delay after admission cannot invalidate an earlier forecast.
+fn could_start_next_cycle(minutes: u32, cycles: usize, first_ms: u64, end_ms: u64) -> bool {
+    if cycles < 2 {
+        return true;
+    }
+    let gap = u128::from(end_ms.saturating_sub(first_ms));
+    let lower_ns = (gap * 1_000_000).saturating_sub(999_999);
+    lower_ns + lower_ns / cycles as u128 <= u128::from(minutes) * 60_000_000_000
 }
 
 /// The signed prefix is the only place to check the operator's resource
@@ -1551,6 +1581,42 @@ mod tests {
         b.modules[0].error = Some("failed".into());
         b.run.state = RunState::Failed;
         signed_replay_with(b, &[preflight()], fatal).unwrap();
+    }
+
+    #[test]
+    fn a_long_gap_before_the_second_completion_can_rule_out_a_third_cycle() {
+        let mut b = endurance_bundle(3);
+        b.modules.retain(|m| m.module.id.as_str() == "cpu.mixed");
+        b.run.modules.retain(|m| m.id.as_str() == "cpu.mixed");
+        b.run.cycle_target_minutes = Some(2);
+        b.run.duration_ms = 120_000;
+        let replay = |end: u64, before: usize| {
+            signed_replay_with(b.clone(), &[preflight()], |events| {
+                let second_end = events
+                    .iter()
+                    .filter(|(_, e)| matches!(e, Event::ModuleCompleted(_)))
+                    .nth(1)
+                    .unwrap()
+                    .0;
+                let mut queued = 0;
+                for (ms, event) in events {
+                    if matches!(event, Event::ModuleQueued(_)) {
+                        queued += 1;
+                    }
+                    if queued >= before && !matches!(event, Event::ScoreFinal(_)) {
+                        *ms += end - second_end;
+                    }
+                }
+            })
+            .map(|_| ())
+        };
+        // The cycle clock starts before the first queue. Delays after
+        // admission of cycle three do not change the earlier forecast.
+        replay(86_084, 1).unwrap();
+        replay(86_084, 3).unwrap();
+        replay(80_000, 2).unwrap();
+        assert_eq!(replay(86_084, 2), Err(LogError::Attempts));
+        assert_eq!(replay(80_001, 2), Err(LogError::Attempts));
     }
 
     #[test]
