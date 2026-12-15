@@ -381,11 +381,10 @@ impl Watchdog {
             return Some(WatchdogVerdict::Abort(Warning {
                 code: WarningCode::ValidationFailed,
                 message: format!(
-                    "Stopped by the watchdog after {} minutes, past this run's {} minute ceiling. \
-                     Something inside a cycle stopped making progress; the results collected up \
-                     to that point are kept and the run is marked interrupted.",
-                    elapsed.as_secs() / 60,
-                    ceiling.as_secs() / 60,
+                    "The run reached its {} second time limit. The watchdog stopped it at \
+                     {} seconds and kept the measurements collected so far.",
+                    ceiling.as_secs(),
+                    elapsed.as_secs(),
                 ),
                 metric_key: None,
             }));
@@ -2850,9 +2849,15 @@ mod tests {
             .await
             .expect("run should start");
 
-        assert_eq!(handle.state(), RunState::Completed);
         let bundle = handle.bundle().expect("bundle");
-
+        assert_eq!(
+            handle.state(),
+            RunState::Completed,
+            "stopped after {} ms with {} attempts, reason {:?}",
+            bundle.run.duration_ms,
+            bundle.modules.len(),
+            bundle.run.stopped_because
+        );
         assert!(
             bundle.modules.len() >= MIN_ENDURANCE_CYCLES as usize,
             "a cycling run must complete at least {MIN_ENDURANCE_CYCLES} cycles, got {}",
@@ -2937,6 +2942,25 @@ mod tests {
         assert!(bundle.run.stopped_because.is_none());
 
         let _ = std::fs::remove_dir_all(&manager.state_dir);
+    }
+
+    #[test]
+    fn the_runtime_watchdog_reports_the_observed_deadline_without_diagnosing_a_stall() {
+        let mut handle = RunHandle::new(
+            RunId::try_new().unwrap(),
+            Profile::Endurance,
+            vec![],
+            Some(Duration::from_secs(120)),
+        );
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        let sample = TelemetrySnapshot::default();
+        assert!(watchdog.check(&handle, &sample).is_none());
+        Arc::get_mut(&mut handle).unwrap().started = Instant::now() - Duration::from_secs(241);
+        let Some(WatchdogVerdict::Abort(warning)) = watchdog.check(&handle, &sample) else {
+            panic!("a slow but advancing cycle still has a hard deadline");
+        };
+        assert!(warning.message.contains("240 second time limit"));
+        assert!(!warning.message.contains("stopped making progress"));
     }
 
     /// The watchdog's runtime ceiling must sit above what was asked for, or an
