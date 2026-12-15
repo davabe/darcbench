@@ -2640,6 +2640,21 @@ mod tests {
             scoring_model: manager.model.version.clone(),
             environment_digest: "test".into(),
         }));
+        handle.emit(Event::PreflightStarted(PreflightStarted {
+            checks: vec!["modules.selected".into()],
+        }));
+        handle.emit(Event::PreflightCompleted(
+            darcbench_protocol::events::PreflightCompleted {
+                risk: darcbench_protocol::events::RiskClass::Unsupported,
+                passed: false,
+                findings: vec![],
+                estimated_duration_s: 0,
+                estimated_bytes_written: 0,
+                estimated_network_bytes: 0,
+                estimated_peak_memory_bytes: 0,
+                estimated_write_volume_bytes: 0,
+            },
+        ));
         manager
             .finalise(
                 &handle,

@@ -32,6 +32,8 @@ pub enum LogError {
     Terminal,
     #[error("attempts differ from the signed module results")]
     Attempts,
+    #[error("the preflight sequence is inconsistent with the recorded run")]
+    Preflight,
     #[error("Endurance storage reservations disagree with the signed preflight")]
     StorageBudget,
     #[error("telemetry differs from the signed summary")]
@@ -257,17 +259,24 @@ struct Attempts {
     stage: Stage,
     completed: usize,
     ticks: usize,
-    seen_preflight: bool,
-    preflight: Option<PreflightCompleted>,
+    preflight: Option<(u64, PreflightCompleted)>,
     samples: Vec<ModuleSampleEvent>,
     sample_limit: Option<usize>,
 }
 
 impl Attempts {
     fn observe(&mut self, bundle: &Bundle, event: &Envelope) -> Result<(), LogError> {
+        use darcbench_protocol::RunState;
         use Event::*;
         if event.seq == 0 && !matches!(&event.event, RunCreated(_)) {
             return Err(LogError::Attempts);
+        }
+        // These are synchronous. The sampler and module workers start only
+        // after admission, so no other event can occupy either position.
+        if (event.seq == 1) != matches!(&event.event, PreflightStarted(_))
+            || (event.seq == 2) != matches!(&event.event, PreflightCompleted(_))
+        {
+            return Err(LogError::Preflight);
         }
         let width = bundle.run.modules.len();
         let completed = self.completed;
@@ -291,13 +300,20 @@ impl Attempts {
                     && info.agent_version == bundle.meta.agent_version
                     && info.scoring_model == bundle.scores.scoring_model
             }
+            PreflightStarted(_) => true,
             PreflightCompleted(info) => {
-                if self.seen_preflight || completed != 0 || !matches!(self.stage, Stage::Idle) {
-                    self.preflight = None;
-                } else {
-                    self.preflight = Some(info.clone());
+                if info.passed {
+                    if info.findings.iter().any(|finding| finding.blocking) {
+                        return Err(LogError::Preflight);
+                    }
+                } else if bundle.run.state != RunState::Failed
+                    || !bundle.modules.is_empty()
+                    || !bundle.telemetry.cycle_windows.is_empty()
+                    || bundle.telemetry.samples != 0
+                {
+                    return Err(LogError::Preflight);
                 }
-                self.seen_preflight = true;
+                self.preflight = Some((event.mono_ms, info.clone()));
                 true
             }
             ModuleQueued(info)
@@ -381,9 +397,18 @@ impl Attempts {
                         result.module == info.module
                             && result.status == ModuleStatus::Failed
                             && result.error.as_ref() == Some(&info.error)
+                            && (!info.fatal
+                                || (completed + 1 == bundle.modules.len()
+                                    && matches!(
+                                        bundle.run.state,
+                                        RunState::Failed | RunState::Cancelled
+                                    )))
                     }
                     ModuleCancelled(info) => {
-                        positioned(info) && result.status == ModuleStatus::Cancelled
+                        positioned(info)
+                            && result.status == ModuleStatus::Cancelled
+                            && completed + 1 == bundle.modules.len()
+                            && bundle.run.state == RunState::Cancelled
                     }
                     _ => false,
                 };
@@ -397,6 +422,21 @@ impl Attempts {
                 true
             }
             ScoreFinal(_) => {
+                let (setup, _) = self.preflight.as_ref().ok_or(LogError::Preflight)?;
+                if let (RunState::Completed, Some(minutes)) =
+                    (bundle.run.state, bundle.run.cycle_target_minutes)
+                {
+                    // This is an upper bound. Scratch setup, shutdown and
+                    // scoring are also inside the two signed timestamps.
+                    let cycles = completed.checked_div(width).ok_or(LogError::Attempts)?;
+                    if !crate::evidence::could_finish_endurance(
+                        minutes,
+                        cycles,
+                        event.mono_ms - setup,
+                    ) {
+                        return Err(LogError::Attempts);
+                    }
+                }
                 event.seq.checked_add(1) == Some(bundle.run.event_count)
                     && event.mono_ms <= bundle.run.duration_ms
             }
@@ -410,17 +450,15 @@ impl Attempts {
         if !matches!(self.stage, Stage::Idle) || self.completed != bundle.modules.len() {
             return Err(LogError::Attempts);
         }
-        check_storage_budget(bundle, self.preflight.as_ref())
+        let (_, preflight) = self.preflight.ok_or(LogError::Preflight)?;
+        check_storage_budget(bundle, &preflight)
     }
 }
 
 /// Storage v3 is the sole writer in the current Endurance catalogue. The
 /// signed preflight records the fixture footprint once and the logical write
 /// budget across all projected passes. A bundle alone lacks this prefix.
-fn check_storage_budget(
-    bundle: &Bundle,
-    preflight: Option<&PreflightCompleted>,
-) -> Result<(), LogError> {
+fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Result<(), LogError> {
     let windows = &bundle.telemetry.cycle_windows;
     let run = &bundle.run;
     if windows.is_empty() || run.workload_profile != Some(Profile::Endurance) {
@@ -431,7 +469,6 @@ fn check_storage_budget(
     }) else {
         return Ok(());
     };
-    let preflight = preflight.ok_or(LogError::StorageBudget)?;
     let fixture = preflight.estimated_bytes_written;
     if !preflight.passed || !crate::evidence::valid_storage_fixture(fixture) {
         return Err(LogError::StorageBudget);
@@ -591,6 +628,12 @@ mod tests {
                 environment_digest: b.run.environment_digest.clone(),
             }),
         )];
+        events.push((
+            0,
+            Event::PreflightStarted(darcbench_protocol::events::PreflightStarted {
+                checks: vec!["modules.selected".into()],
+            }),
+        ));
         events.extend(
             checks
                 .iter()
@@ -784,15 +827,15 @@ mod tests {
         }
         assert_eq!(
             replay(|events| {
-                events.insert(6, events[6].clone());
+                events.insert(7, events[7].clone());
             }),
             Err(LogError::Attempts)
         );
-        assert_eq!(replay(|events| events.swap(6, 7)), Err(LogError::Attempts));
+        assert_eq!(replay(|events| events.swap(7, 8)), Err(LogError::Attempts));
         assert_eq!(
             replay(|events| {
-                let (_, sample) = events.remove(6);
-                events.insert(2, (0, sample));
+                let (_, sample) = events.remove(7);
+                events.insert(3, (0, sample));
             }),
             Err(LogError::Attempts)
         );
@@ -809,7 +852,7 @@ mod tests {
             |s| s.module_progress = 1.1,
         ] {
             let result = signed_replay_with(endurance_bundle(2), &[preflight()], |events| {
-                if let Event::ModuleSample(sample) = &mut events[7].1 {
+                if let Event::ModuleSample(sample) = &mut events[8].1 {
                     assert!(!sample.warmup);
                     assert_eq!(sample.rep, 1);
                     change(sample);
@@ -824,9 +867,9 @@ mod tests {
         use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
         for id in ["web.static", "php.runtime", "node.runtime"] {
             let b = quick_bundle(fixture(id));
-            signed_replay(b.clone(), &[]).unwrap();
+            signed_replay(b.clone(), &[preflight()]).unwrap();
             for last in [false, true] {
-                let changed = signed_replay_with(b.clone(), &[], |events| {
+                let changed = signed_replay_with(b.clone(), &[preflight()], |events| {
                     let mut samples = events.iter_mut().filter_map(|(_, e)| match e {
                         Event::ModuleSample(s) => Some(s),
                         _ => None,
@@ -848,7 +891,7 @@ mod tests {
     fn a_withheld_runtime_metric_does_not_erase_the_observations() {
         use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
         let mut b = quick_bundle(fixture("php.runtime"));
-        let log = signed_replay(b.clone(), &[]).unwrap();
+        let log = signed_replay(b.clone(), &[preflight()]).unwrap();
         let original: Vec<_> = log
             .events
             .into_iter()
@@ -869,11 +912,11 @@ mod tests {
             metric_key: Some("json.encode".into()),
         });
         assert_eq!(
-            signed_replay(b.clone(), &[]).map(|_| ()),
+            signed_replay(b.clone(), &[preflight()]).map(|_| ()),
             Err(LogError::Attempts)
         );
-        signed_replay_with(b, &[], |events| {
-            events.splice(5..5, original);
+        signed_replay_with(b, &[preflight()], |events| {
+            events.splice(7..7, original);
         })
         .unwrap();
     }
@@ -891,7 +934,7 @@ mod tests {
         let replay = |module: &str| {
             signed_replay_with(b.clone(), &[preflight()], |events| {
                 events.insert(
-                    6,
+                    7,
                     (
                         0,
                         Event::ModuleSample(darcbench_protocol::events::ModuleSampleEvent {
@@ -921,7 +964,7 @@ mod tests {
         replay(|_| {}).unwrap();
         assert_eq!(
             replay(|events| {
-                if let Event::ModuleStarted(info) = &mut events[5].1 {
+                if let Event::ModuleStarted(info) = &mut events[6].1 {
                     info.index = 1;
                 }
             }),
@@ -929,13 +972,13 @@ mod tests {
         );
         assert_eq!(
             replay(|events| {
-                if let Event::ModuleWarmup(info) = &mut events[4].1 {
+                if let Event::ModuleWarmup(info) = &mut events[5].1 {
                     info.total += 1;
                 }
             }),
             Err(LogError::Attempts)
         );
-        assert_eq!(replay(|events| events.swap(2, 3)), Err(LogError::Attempts));
+        assert_eq!(replay(|events| events.swap(3, 4)), Err(LogError::Attempts));
         assert_eq!(
             replay(|events| {
                 events
@@ -974,7 +1017,7 @@ mod tests {
                         ),
                     )
                 };
-                events.splice(6..6, [tick(), tick()]);
+                events.splice(7..7, [tick(), tick()]);
             })
             .map(|_| ())
         };
@@ -1053,6 +1096,92 @@ mod tests {
     }
 
     #[test]
+    fn even_cpu_only_runs_need_prior_admission() {
+        use darcbench_protocol::events::{PreflightFinding, Severity};
+        let mut b = endurance_bundle(2);
+        b.modules.retain(|m| m.module.id.as_str() == "cpu.mixed");
+        b.run.modules.retain(|m| m.id.as_str() == "cpu.mixed");
+        signed_replay(b.clone(), &[preflight()]).unwrap();
+        let mut blocking = preflight();
+        blocking.findings.push(PreflightFinding {
+            check: "memory.allocation".into(),
+            message: "insufficient memory".into(),
+            severity: Severity::Error,
+            blocking: true,
+        });
+        for checks in [
+            vec![],
+            vec![preflight(), preflight()],
+            vec![PreflightCompleted {
+                passed: false,
+                ..preflight()
+            }],
+            vec![blocking],
+        ] {
+            assert!(signed_replay(b.clone(), &checks).is_err(), "{checks:?}");
+        }
+        for index in [1, 2] {
+            assert!(signed_replay_with(b.clone(), &[preflight()], |events| {
+                events.swap(index, index + 1);
+            })
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn failed_or_cancelled_attempts_cannot_restart_after_a_stop() {
+        let mut b = endurance_bundle(2);
+        let first = &mut b.modules[0];
+        first.status = ModuleStatus::Failed;
+        first.error = Some("unavailable".into());
+        first.metrics.clear();
+        first.context.clear();
+        // One failed storage pass costs its full allowance, leaving one.
+        signed_replay(b.clone(), &[preflight()]).unwrap();
+        let fatal = |events: &mut Vec<(u64, Event)>| {
+            let (_, Event::ModuleFailed(error)) = events
+                .iter_mut()
+                .find(|(_, e)| matches!(e, Event::ModuleFailed(_)))
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            error.fatal = true;
+        };
+        assert!(signed_replay_with(b.clone(), &[preflight()], fatal).is_err());
+        b.modules[0].status = ModuleStatus::Cancelled;
+        b.modules[0].error = None;
+        b.run.state = RunState::Cancelled;
+        assert!(signed_replay(b.clone(), &[preflight()]).is_err());
+        b.modules.truncate(1);
+        b.telemetry.cycle_windows.truncate(1);
+        signed_replay(b.clone(), &[preflight()]).unwrap();
+        b.modules[0].status = ModuleStatus::Failed;
+        b.modules[0].error = Some("failed".into());
+        b.run.state = RunState::Failed;
+        signed_replay_with(b, &[preflight()], fatal).unwrap();
+    }
+
+    #[test]
+    fn setup_time_cannot_complete_an_endurance_run() {
+        let mut b = endurance_bundle(2);
+        b.modules.retain(|m| m.module.id.as_str() == "cpu.mixed");
+        b.run.modules.retain(|m| m.id.as_str() == "cpu.mixed");
+        b.run.duration_ms = 120_000;
+        let setup = |offset| {
+            signed_replay_with(b.clone(), &[preflight()], |events| {
+                for (time, e) in events.iter_mut().skip(2) {
+                    if !matches!(e, Event::ScoreFinal(_)) {
+                        *time += offset;
+                    }
+                }
+            })
+        };
+        setup(40_000).unwrap();
+        assert!(setup(40_001).is_err());
+    }
+
+    #[test]
     fn endurance_requires_one_matching_signed_preflight_for_storage() {
         let b = endurance_bundle(2);
         for checks in [
@@ -1062,6 +1191,13 @@ mod tests {
                 passed: false,
                 ..preflight()
             }],
+        ] {
+            assert_eq!(
+                signed_replay(b.clone(), &checks).unwrap_err(),
+                LogError::Preflight
+            );
+        }
+        for checks in [
             vec![PreflightCompleted {
                 estimated_duration_s: 127,
                 ..preflight()
