@@ -96,12 +96,16 @@ pub(crate) fn matches_attempt(
                     .into_iter()
                     .map(|(key, unit, _)| (key, unit))
                     .chain([("latency.small_mean", "ms")]);
-                fixed_prefix(samples, profile, shapes, |series| {
-                    series.iter().all(|s| {
-                        let elapsed = s.duration_ms * (1.0 + 1e-12);
-                        elapsed >= phase && (s.unit != "ms" || s.value <= elapsed)
+                let (warm, measured, _) = schedule(profile);
+                let count = warm + measured;
+                let has_capacity = enough_successes(&samples[..count.min(samples.len())]);
+                (samples.len() <= SHAPES.len() * count || has_capacity)
+                    && fixed_prefix(samples, profile, shapes, |series| {
+                        series.iter().all(|s| {
+                            let elapsed = s.duration_ms * (1.0 + 1e-12);
+                            elapsed >= phase && (s.unit != "ms" || s.value <= elapsed)
+                        })
                     })
-                })
             }
             Source::Services(rules) => {
                 let shapes = rules.iter().filter_map(|&(key, unit, _, kind)| {
@@ -133,6 +137,11 @@ pub(crate) fn matches_attempt(
     }
     let mut stream = Observations(samples.iter());
     stream.check(source, result, profile).is_some() && stream.0.len() == 0
+}
+
+/// Warm-ups are never evidence for starting a dependent phase.
+pub(super) fn enough_successes(series: &[ModuleSampleEvent]) -> bool {
+    series.iter().filter(|s| !s.warmup && s.value > 0.0).count() >= 3
 }
 
 /// Fixed schedules can stop at any observation. They cannot switch
@@ -521,14 +530,31 @@ mod tests {
         };
         let payload = 8 << 20;
         let ample = 241 << 20;
+        let buffer = 64 << 10;
         for end in 0..=samples.len() {
-            assert!(accepts(&samples[..end], ample));
+            // Preparation, each observed slot, and at most one further
+            // invocation (including all four parallel connections).
+            let next = end + 1;
+            let requests =
+                (next.saturating_sub(6).min(6) + 4 * next.saturating_sub(12).min(6)) as u64;
+            let maximum = (1 + 2 * next.min(6) as u64) * buffer + requests * (payload + buffer);
+            assert!(accepts(&samples[..end], maximum), "prefix {end}");
+            assert!(!accepts(&samples[..end], maximum + 1), "prefix {end}");
         }
         assert!(!accepts(&samples[6..], ample));
         assert!(!accepts(&samples[..1], 14));
         assert!(!accepts(&samples[..7], payload));
         assert!(!accepts(&samples[..13], 9 * payload));
         assert!(accepts(&samples[..13], 10 * payload + 4096));
+        let mut sparse = samples.clone();
+        for s in &mut sparse[1..4] {
+            s.value = 0.0;
+        }
+        assert!(accepts(&sparse[..6], 4096));
+        assert!(!accepts(&sparse[..6], 13 * buffer + 1));
+        assert!(!accepts(&sparse[..7], payload + 4096));
+        sparse[1].value = 1.0;
+        assert!(accepts(&sparse[..7], payload + 4096));
         samples[12].value = 0.0;
         assert!(accepts(&samples[..13], 6 * payload + 4096));
         samples[12].value = 1.0;
@@ -538,6 +564,22 @@ mod tests {
         samples[12].value = 400.0;
         samples[1].value = 1001.0;
         assert!(!accepts(&samples, ample));
+    }
+
+    #[test]
+    fn stopped_latency_requires_three_measured_capacity_results() {
+        let mut m = crate::evidence::contract_tests::fixture("web.static");
+        let mut events = direct_events(&m);
+        m.status = ModuleStatus::Cancelled;
+        m.metrics.clear();
+        m.context.clear();
+        for s in &mut events[1..4] {
+            s.value = 0.0;
+        }
+        assert!(matches_attempt(&m, Profile::Quick, 1, &events[..30]));
+        assert!(!matches_attempt(&m, Profile::Quick, 1, &events[..31]));
+        events[1].value = 100.0;
+        assert!(matches_attempt(&m, Profile::Quick, 1, &events[..31]));
     }
 
     #[test]

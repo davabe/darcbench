@@ -148,24 +148,31 @@ fn minimum_header(wanted: u64) -> u64 {
     b"HTTP/1.1 200\r\nContent-Length:\r\n\r\n".len() as u64 + u64::from(wanted.ilog10() + 1)
 }
 
-/// Only the successful slots provide a lower bound. A failed request can
-/// consume an unknown share of the budget. Never infer zero traffic from it.
+/// Successful slots provide a lower bound. Even a failed request cannot
+/// spend more than its body and one 64 KiB response allowance.
 pub(super) fn matches_prefix(
     module: &ModuleResult,
     workload: super::Profile,
     samples: &[ModuleSampleEvent],
 ) -> bool {
-    if samples.is_empty() {
-        return true;
-    }
     let policy = match module.module.version.as_str() {
         "3.0.0" => Policy::V3,
         "4.0.0" => Policy::V4,
         _ => return false,
     };
     let (warm, measured, _) = super::schedule(workload);
-    let (_, wanted) = policy.allowance((warm + measured) as u64);
-    let mut minimum = policy.status_bytes(); // preparation
+    let count = warm + measured;
+    let (_, wanted) = policy.allowance(count as u64);
+    let connected = super::stream::enough_successes(&samples[..count.min(samples.len())]);
+    if samples.len() > count && !connected {
+        return false;
+    }
+    // The preparation itself may have failed before reading any bytes.
+    let mut minimum = if samples.is_empty() {
+        0
+    } else {
+        policy.status_bytes()
+    };
     for sample in samples {
         if sample.value == 0.0 {
             continue;
@@ -203,15 +210,25 @@ pub(super) fn matches_prefix(
     }
     let Some(partial) = module.context.get("transfer_partial") else {
         // A panic can drop local counters before returning to the runner.
-        return module.status == darcbench_protocol::metrics::ModuleStatus::Failed
-            && module.error.as_deref() == Some("The module worker did not complete.");
+        return samples.is_empty()
+            || (module.status == darcbench_protocol::metrics::ModuleStatus::Failed
+                && module.error.as_deref() == Some("The module worker did not complete."));
     };
+    // Cancellation or refusal can occur after charging the next group
+    // but before emitting its sample. No later group can have started.
+    let next = samples.len() + 1;
+    let mut maximum = (1 + policy.paths() * next.min(count)) as u64 * BUFFER;
+    if connected {
+        let singles = next.saturating_sub(count).min(count);
+        let groups = next.saturating_sub(2 * count).min(count);
+        maximum += (singles + 4 * groups) as u64 * (wanted + BUFFER);
+    }
     if partial["refused_status"].is_u64() {
         minimum += policy.status_bytes();
     }
     partial["bytes_spent"]
         .as_u64()
-        .is_some_and(|n| (minimum..=CEILING).contains(&n))
+        .is_some_and(|n| (minimum..=maximum.min(CEILING)).contains(&n))
 }
 
 pub(super) fn partial_consistent(module: &ModuleResult) -> bool {
