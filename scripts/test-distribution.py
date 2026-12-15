@@ -68,6 +68,11 @@ def exercise(target, version, dist, base):
 
     clean = verify("original", True)
     check_inventory(clean / name, version, target)
+    for source in ("scripts/field-study.py", "docs/FIELD-STUDY.md"):
+        require((clean / name / Path(source).name).read_bytes() == (ROOT / source).read_bytes(),
+                f"Missing or changed field kit member {source}")
+    subprocess.run(["python3", "-I", clean / name / "field-study.py", "--help"],
+                   stdout=subprocess.DEVNULL, check=True)
     original_sum = hashlib.sha256(original.read_bytes()).hexdigest()
     require((clean / f"{target}.sha256").read_text() == f"{original_sum}  {original.name}\n",
             "The tested archive digest must refer to the original bytes")
@@ -98,6 +103,10 @@ def exercise(target, version, dist, base):
     repack()
     verify("modified-document")
     shutil.copyfile(clean / name / "README.md", directory / "README.md")
+    (directory / "field-study.py").write_bytes(b"print('changed')\n")
+    repack()
+    verify("modified-field-kit")
+    shutil.copyfile(clean / name / "field-study.py", directory / "field-study.py")
     member = directory / "COMPONENTS.cdx.json"
     member.write_text(member.read_text().replace(target, next(t for t in TARGETS if t != target)))
     repack()
@@ -113,7 +122,7 @@ def exercise(target, version, dist, base):
     (directory / "THIRD-PARTY-NOTICES.txt").write_bytes(b"incomplete\n")
     repack()
     verify("modified-notices")
-    print(f"Verified {target} package, reproducibility, inventory and seven rejection cases")
+    print(f"Verified {target} package, reproducibility, inventory and eight rejection cases")
 
 
 if __name__ == "__main__":

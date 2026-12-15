@@ -324,6 +324,8 @@ jobs:
       # repository paths this codebase names in its doc comments.
       - name: Every documented path exists
         run: ./scripts/check-links.sh
+      - name: Test the offline field protocol
+        run: python3 -I scripts/test-field-study.py
       - name: Validate prerelease metadata before tagging
         id: metadata
         env:
