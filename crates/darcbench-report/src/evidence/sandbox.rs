@@ -88,7 +88,7 @@ pub(super) fn consistent(module: &ModuleResult) -> bool {
         ("database.cache", "2.1.0") => &["valkey"],
         ("database.oltp", "2.1.0") => &["postgres"],
         ("wordpress.site", "1.1.0" | "2.0.0" | "2.0.1") => &["mariadb", "wordpress"],
-        ("deployment.container", "2.0.0" | "2.0.1") => &[],
+        ("deployment.container", "2.0.0" | "2.0.1" | "3.0.0") => &[],
         _ => return true,
     };
     let services = module.context.get("service_cgroups");

@@ -5,10 +5,10 @@
 //! | Metric | Unit | What it predicts |
 //! |---|---|---|
 //! | `build.uncached` | s | A CI job with a cold cache: every layer rebuilt |
-//! | `build.cached` | s | The same build with a warm layer cache - the common case |
-//! | `cache.speedup` | × | What the layer cache is worth here, as a ratio |
+//! | `build.cached` | s | The same build with cache use enabled |
+//! | `cache.speedup` | × | First build time divided by repeat time, including slowdowns |
 //! | `image.save` | MiB/s | Writing an image out: `docker save`, a registry push's local half |
-//! | `image.load` | MiB/s | Reading one back in: extraction, decompression, layer commit |
+//! | `image.load` | MiB/s | Reimporting a local archive after removing the tag |
 //!
 //! # The base image is `scratch`, and that is what makes this module work
 //!
@@ -73,7 +73,7 @@ use crate::module::{
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "2.0.1";
+pub const VERSION: &str = "3.0.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -275,10 +275,7 @@ impl DeploymentContainer {
                 id,
                 version: VERSION.into(),
                 title: "Container deployment".into(),
-                purpose: "Measure what a deploy costs on this machine: building an image with a \
-                          cold and a warm layer cache, writing it out and reading it back, and \
-                          starting a container until it answers."
-                    .into(),
+                purpose: "Measure local image builds with and without cache reuse enabled, archive export and reimport, fresh container starts and time to the expected HTTP response.".into(),
                 repetition_policy: RepetitionPolicy::Fixed,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
@@ -295,10 +292,7 @@ impl DeploymentContainer {
                     "A build that did not succeed produces no metric rather than a duration; a \
                      failed build finishes quickly and would read as a fast machine."
                         .into(),
-                    "The cached build must not be slower than the uncached one. If it is, the \
-                     cache did not hit and the pair describes two cold builds, so the speedup \
-                     ratio is withheld."
-                        .into(),
+                    "Retain every successful build time. Report the first time divided by the repeat time for every successful pair, including ratios below one.".into(),
                     "A startup metric needs a majority of its repetitions to have succeeded. \
                      Below that the machine is failing to start containers, which is a finding \
                      rather than a set of slow samples to average."
@@ -327,10 +321,7 @@ impl DeploymentContainer {
                      tmpfs. The storage driver is configured daemon-wide and is not this \
                      program's to change - changing it would be T-CONFIG."
                         .into(),
-                    "The layer cache is warmed by this module's own first build, so the cached \
-                     figure is a best case. A CI cache that has to be restored from elsewhere \
-                     pays a transfer this does not measure."
-                        .into(),
+                    "The second build can reuse local layers. Both operations run once. The timing ratio does not establish whether any layer was reused.".into(),
                     "Every figure here measures the container daemon as much as the machine. \
                      The storage driver decides what a layer commit costs, and overlay2 on ext4 \
                      against the same silicon with a copy-on-write-whole-file driver differ by \
@@ -482,48 +473,7 @@ impl DeploymentContainer {
             return Err(ModuleError::Cancelled);
         }
 
-        match (&uncached, &cached) {
-            (Some(cold), Some(warm)) => {
-                push_seconds(&mut metrics, UNCACHED, "Build, cold cache", *cold);
-                push_seconds(&mut metrics, CACHED, "Build, warm cache", *warm);
-
-                if warm > cold {
-                    // Not a slow machine: a cache that did not hit. The pair
-                    // then describes two cold builds and the ratio below would
-                    // be a number about nothing.
-                    warnings.push(Warning {
-                        code: WarningCode::ValidationFailed,
-                        message: format!(
-                            "the cached build took {warm:.2}s against {cold:.2}s uncached, so the \
-                             layer cache did not hit. The two figures describe two cold builds \
-                             and the speedup ratio is withheld."
-                        ),
-                        metric_key: Some(SPEEDUP.key.into()),
-                    });
-                } else if *warm > 0.0 {
-                    let speedup = cold / warm;
-                    metrics.push(Metric {
-                        key: SPEEDUP.key.into(),
-                        label: "Layer cache speedup".into(),
-                        unit: SPEEDUP.unit.into(),
-                        value: speedup,
-                        direction: SPEEDUP.direction,
-                        summary: single(speedup),
-                        samples: Vec::new(),
-                        outliers: Vec::new(),
-                        measures_dispersion: false,
-                        tail_quantile: false,
-                    });
-                }
-            }
-            _ => warnings.push(Warning {
-                code: WarningCode::ValidationFailed,
-                message: "a build did not succeed, so no duration is reported for it. A failed \
-                          build finishes quickly and would read as a fast machine."
-                    .into(),
-                metric_key: Some(UNCACHED.key.into()),
-            }),
-        }
+        push_build_pair(&mut metrics, &mut warnings, uncached, cached);
 
         // Save and load, as rates rather than durations, because the useful
         // comparison across machines is throughput and the archive is the same
@@ -534,12 +484,18 @@ impl DeploymentContainer {
                 let bytes = std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
                 push_rate(&mut metrics, IMAGE_SAVE, "Image write-out", bytes, seconds);
 
-                // The image has to be gone before it is loaded, or `load`
-                // recognises every layer and measures nothing.
+                // A tag removal permits reimport. The engine may still
+                // retain cached layers or content-addressed blobs.
                 if runtime.remove_image(tag) {
                     storage.recheck(NextWrite::Import)?;
                     if let Some(seconds) = timed(|| runtime.load_image(archive, IMAGE_TIMEOUT)) {
-                        push_rate(&mut metrics, IMAGE_LOAD, "Image extraction", bytes, seconds);
+                        push_rate(
+                            &mut metrics,
+                            IMAGE_LOAD,
+                            "Local image reimport",
+                            bytes,
+                            seconds,
+                        );
                     }
                 }
             }
@@ -625,19 +581,11 @@ impl DeploymentContainer {
             ),
             (
                 "health_signal".to_string(),
-                "an HTTP status line from busybox httpd on the published loopback port. A TCP \
-                 connect is not used and would not work: the runtime publishes a port with a \
-                 userland proxy that accepts as soon as the container exists, whatever the \
-                 server inside is doing. The response is a 404 - the document root is an empty \
-                 tmpfs, because filling it would need a host path inside a container - and a 404 \
-                 from a running server is a response."
-                    .to_string(),
+                "First complete HTTP 404 status line from the published loopback port of BusyBox httpd serving an empty tmpfs.".to_owned(),
             ),
             (
                 "layer_cache_origin".to_string(),
-                "warmed by this module's own first build, so the cached figure is a best case. A \
-                 CI cache restored from elsewhere pays a transfer this does not measure."
-                    .to_string(),
+                "The repeat build enables the local cache immediately after the uncached build. Actual layer reuse is unknown.".to_owned(),
             ),
         ] {
             context_map.insert(key, serde_json::Value::String(value));
@@ -650,11 +598,6 @@ impl DeploymentContainer {
     }
 }
 
-/// Runs a control command and returns how long it took, or `None` if it failed.
-///
-/// `None` rather than the elapsed time, because a build that failed finished
-/// quickly and reporting its duration would read as a fast machine - the same
-/// trap `is_credible` catches in the database modules.
 impl DeploymentContainer {
     /// What starting a container costs on this machine, and what it costs
     /// before it answers.
@@ -837,7 +780,7 @@ fn final_status_line(source: impl std::io::Read) -> bool {
     }) else {
         return false;
     };
-    matches!(status, [b'2'..=b'5', b'0'..=b'9', b'0'..=b'9', b' ', reason @ ..]
+    matches!(status, [b'4', b'0', b'4', b' ', reason @ ..]
         if reason.iter().all(|&b| b == b'\t' || (b >= 32 && b != 127)))
 }
 /// How long one HTTP attempt may block.
@@ -938,6 +881,51 @@ where
         }
         _ => None,
     }
+}
+
+fn push_build_pair(
+    metrics: &mut Vec<Metric>,
+    warnings: &mut Vec<Warning>,
+    uncached: Option<f64>,
+    cached: Option<f64>,
+) {
+    let Some(first) = uncached else {
+        warnings.push(Warning {
+            code: WarningCode::ValidationFailed,
+            message: "The uncached build failed. The repeat build and its ratio require a successful first build.".into(),
+            metric_key: Some(UNCACHED.key.into()),
+        });
+        return;
+    };
+    push_seconds(metrics, UNCACHED, "Build without cache", first);
+    let Some(second) = cached else {
+        warnings.push(Warning {
+            code: WarningCode::ValidationFailed,
+            message:
+                "The repeat build failed. The first build is retained and the ratio is unavailable."
+                    .into(),
+            metric_key: Some(CACHED.key.into()),
+        });
+        return;
+    };
+    push_seconds(metrics, CACHED, "Build with cache enabled", second);
+
+    // This is an observed timing ratio. Latency alone cannot tell us
+    // whether any individual layer was reused. Omitting slow ratios also
+    // changes the denominator of the geometric mean at exactly 1.0.
+    let ratio = first / second;
+    metrics.push(Metric {
+        key: SPEEDUP.key.into(),
+        label: "First / repeat build time".into(),
+        unit: SPEEDUP.unit.into(),
+        value: ratio,
+        direction: SPEEDUP.direction,
+        summary: single(ratio),
+        samples: Vec::new(),
+        outliers: Vec::new(),
+        measures_dispersion: false,
+        tail_quantile: false,
+    });
 }
 
 fn push_seconds(metrics: &mut Vec<Metric>, spec: MetricSpec, label: &str, seconds: f64) {
@@ -1045,8 +1033,11 @@ mod tests {
         let one = &b"HTTP/1."[..];
         let two = &b"0 404 Not Found\r\nContent-Length: 0\r\n\r\n"[..];
         assert!(final_status_line(one.chain(two)));
-        assert!(final_status_line(&b"HTTP/1.1 200 OK\r\n"[..]));
+        assert!(final_status_line(&b"HTTP/1.1 404 Not Found\r\n"[..]));
         for incomplete in [
+            "HTTP/1.1 200 OK\r\n",
+            "HTTP/1.1 502 Bad Gateway\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\n",
             "HTTP/",
             "HTTP/1.0 200",
             "HTTP/1.1 404 Not Found\n",
@@ -1059,7 +1050,7 @@ mod tests {
         ] {
             assert!(!final_status_line(incomplete.as_bytes()), "{incomplete:?}");
         }
-        let huge = format!("HTTP/1.1 200 {}\r\n", "x".repeat(512));
+        let huge = format!("HTTP/1.1 404 {}\r\n", "x".repeat(512));
         assert!(!final_status_line(huge.as_bytes()));
     }
 
@@ -1270,11 +1261,11 @@ mod tests {
             .limitations
             .iter()
             .any(|note| note.contains("rather than an application image")));
-        // And that the cached figure is a best case.
+        // The timing pair cannot establish that a layer was reused.
         assert!(manifest
             .limitations
             .iter()
-            .any(|note| note.contains("best case")));
+            .any(|note| note.contains("does not establish whether any layer was reused")));
     }
 
     #[test]
@@ -1298,15 +1289,34 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_build_slower_than_a_cold_one_is_a_cache_miss_not_a_slow_machine() {
-        // Asserted on the manifest's validation rules, because the branch
-        // itself needs a daemon. The rule has to exist for the ratio to mean
-        // anything: two cold builds produce a speedup near 1.0 that would read
-        // as "this machine's cache is worthless".
-        let manifest = DeploymentContainer::new().manifest().clone();
-        assert!(manifest
-            .validation
+    fn an_observed_slowdown_is_a_ratio_below_one() {
+        for warm in [1.49, 1.50, 1.51, 3.0] {
+            let mut metrics = Vec::new();
+            let mut warnings = Vec::new();
+            push_build_pair(&mut metrics, &mut warnings, Some(1.5), Some(warm));
+            let ratio = metrics
+                .iter()
+                .find(|m| m.key == SPEEDUP.key)
+                .expect("both builds succeeded");
+            assert_eq!(ratio.value, 1.5 / warm);
+            assert_eq!(metrics.len(), 3);
+            assert!(warnings.iter().all(|w| !w.message.contains("did not hit")));
+        }
+    }
+
+    #[test]
+    fn an_unsuccessful_second_build_keeps_the_first() {
+        let mut metrics = Vec::new();
+        let mut warnings = Vec::new();
+        push_build_pair(&mut metrics, &mut warnings, Some(1.5), None);
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].key, UNCACHED.key);
+        assert_eq!(metrics[0].value, 1.5);
+        assert!(warnings
             .iter()
-            .any(|rule| rule.contains("must not be slower")));
+            .any(|w| w.metric_key.as_deref() == Some(CACHED.key)));
+        assert!(!warnings
+            .iter()
+            .any(|w| w.metric_key.as_deref() == Some(UNCACHED.key)));
     }
 }

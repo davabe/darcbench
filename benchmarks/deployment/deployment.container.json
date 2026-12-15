@@ -1,9 +1,9 @@
 {
   "schema": "darcbench.module/1",
   "id": "deployment.container",
-  "version": "2.0.1",
+  "version": "3.0.0",
   "title": "Container deployment",
-  "purpose": "Measure what a deploy costs on this machine: building an image with a cold and a warm layer cache, writing it out and reading it back, and starting a container until it answers.",
+  "purpose": "Measure local image builds with and without cache reuse enabled, archive export and reimport, fresh container starts and time to the expected HTTP response.",
   "category": "deployment",
   "safety_class": "provisions_services",
   "supported_architectures": ["x86_64", "aarch64"],
@@ -42,7 +42,7 @@
   },
   "preparation": "The build context is generated in a private scratch directory. BusyBox must already be present before the startup and health phases begin.",
   "calibration": "None. Every figure here is the duration or rate of a fixed, identical operation, so there is no work size to calibrate to a target duration.",
-  "warmup": "The cached build is preceded by the uncached one, which is what warms the layer cache. That is disclosed as a limitation rather than presented as neutral: a CI cache restored from elsewhere pays a transfer this does not measure.",
+  "warmup": "The same context is built twice. The second build may reuse layers from the first. The startup tests follow a separate, untimed limits probe.",
   "workloads": [
     {
       "key": "build.uncached",
@@ -55,15 +55,15 @@
       "key": "build.cached",
       "unit": "s",
       "direction": "lower_is_better",
-      "description": "The same build with the layer cache warm",
-      "represents": "What every push after the first one costs - the common case"
+      "description": "The same build with local cache reuse enabled",
+      "represents": "One immediate rebuild of an unchanged context"
     },
     {
       "key": "cache.speedup",
       "unit": "x",
       "direction": "higher_is_better",
       "description": "The ratio of the two above",
-      "represents": "Whether the layer cache is working on this host. Deliberately the lowest-weighted metric: a machine with a slow uncached build earns a large ratio for having had further to fall"
+      "represents": "The observed first-build duration divided by the repeat duration, including slowdowns. This ratio alone cannot identify cache hits."
     },
     {
       "key": "image.save",
@@ -76,8 +76,8 @@
       "key": "image.load",
       "unit": "MiB/s",
       "direction": "higher_is_better",
-      "description": "Reading it back: extraction, decompression, layer commit",
-      "represents": "The local half of a registry pull, and what a rollback costs"
+      "description": "Local reimport of the exported image after tag removal",
+      "represents": "Local import throughput. Layers and blobs may still be cached."
     },
     {
       "key": "startup.cold",
@@ -90,7 +90,7 @@
       "key": "health.to_serving",
       "unit": "ms",
       "direction": "lower_is_better",
-      "description": "From asking for a container to getting an HTTP status line out of it, over 5 repetitions",
+      "description": "Elapsed time to the first complete HTTP 404 status line from a BusyBox server with an empty document root, over five attempts",
       "represents": "What an operator waits through on a rolling restart, including port publication"
     }
   ],
@@ -110,7 +110,7 @@
   },
   "validation": [
     "A build that did not succeed produces no metric rather than a duration; a failed build finishes quickly and would read as a fast machine.",
-    "The cached build must not be slower than the uncached one. If it is, the cache did not hit and the pair describes two cold builds, so the speedup ratio is withheld.",
+    "Retain every successful build time. Report the first time divided by the repeat time for every successful pair, including ratios below one.",
     "A startup metric needs a majority of its repetitions to have succeeded. Below that the machine is failing to start containers, which is a finding rather than a set of slow samples to average.",
     "Any metric whose coefficient of variation exceeds the stability bound raises a warning and degrades the result."
   ],
@@ -136,7 +136,7 @@
     "health.to_serving includes the runtime's port publication, which a container started without a published port does not pay. It is timed from the moment the container is asked for, because that is when an operator starts waiting.",
     "The build is FROM scratch and runs with --network none, so no registry or package mirror is involved. That is deliberate: a build starting FROM a real base image would mostly measure a registry, which network.transfer measures directly and under a bounded ceiling.",
     "This is the one module that writes to a host filesystem it cannot put on a tmpfs. The storage driver is configured daemon-wide and is not this program's to change - changing it would be T-CONFIG.",
-    "The layer cache is warmed by this module's own first build, so the cached figure is a best case. A CI cache that has to be restored from elsewhere pays a transfer this does not measure.",
+    "The second build can reuse local layers. Both operations run once. The timing ratio does not establish whether any layer was reused.",
     "Every figure here measures the container daemon as much as the machine. The storage driver decides what a layer commit costs, and overlay2 on ext4 against the same silicon with a copy-on-write-whole-file driver differ by more than any two CPUs in this market do. The runtime is recorded in comparability so the comparison layer can refuse on evidence."
   ],
   "scoring": {

@@ -246,7 +246,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             }
         }
         ("database.oltp", _) => oltp::comparability(version)?,
-        ("deployment.container", "1.0.1" | "1.0.2" | "2.0.0" | "2.0.1") => {
+        ("deployment.container", "1.0.1" | "1.0.2" | "2.0.0" | "2.0.1" | "3.0.0") => {
             const KEYS: &[&str] = &[
                 "runtime",
                 "runtime_version",
@@ -255,7 +255,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 "layers",
                 "sandbox",
             ];
-            if matches!(version, "2.0.0" | "2.0.1") {
+            if matches!(version, "2.0.0" | "2.0.1" | "3.0.0") {
                 KEYS
             } else {
                 &KEYS[..5]
@@ -801,7 +801,7 @@ mod contracts {
                 ("roundtrip.unloaded_max", "ms", Lower, Single),
             ],
             ("database.oltp", _) => super::oltp::rules(version)?,
-            ("deployment.container", "1.0.1" | "1.0.2" | "2.0.0" | "2.0.1") => &[
+            ("deployment.container", "1.0.1" | "1.0.2" | "2.0.0" | "2.0.1" | "3.0.0") => &[
                 ("build.uncached", "s", Lower, Single),
                 ("build.cached", "s", Lower, Single),
                 ("cache.speedup", "x", Higher, Single),
@@ -865,6 +865,12 @@ mod contracts {
             (_, Network | Jitter | Observed(_)) => true,
             ("origin.cold", _) => false,
             ("roundtrip.unloaded_max", _) => absent("roundtrip.unloaded_mean"),
+            ("build.cached", _) if module.module.version == "3.0.0" => {
+                absent("build.uncached") || withheld(module, key)
+            }
+            ("cache.speedup", _) if module.module.version == "3.0.0" => {
+                absent("build.uncached") || absent("build.cached")
+            }
             ("build.cached", _) => absent("build.uncached"),
             ("cache.speedup", _) => absent("build.uncached") || withheld(module, key),
             ("health.to_serving", _) => absent("startup.cold") || withheld(module, key),
@@ -1157,6 +1163,12 @@ mod contracts {
                 _ => false,
             },
             "deployment.container" => {
+                if module.module.version == "3.0.0"
+                    && value("image.save").is_some()
+                    && value("build.uncached").is_none()
+                {
+                    return false;
+                }
                 if value("image.load").is_some() && value("image.save").is_none() {
                     return false;
                 }
@@ -1166,9 +1178,13 @@ mod contracts {
                     value("cache.speedup"),
                 ) {
                     (Some(cold), Some(warm), Some(ratio)) => {
-                        warm <= cold && close_positive(ratio, cold / warm)
+                        (module.module.version == "3.0.0" || warm <= cold)
+                            && close_positive(ratio, cold / warm)
                     }
-                    (Some(cold), Some(warm), None) => warm > cold,
+                    (Some(_), None, None) => module.module.version == "3.0.0",
+                    (Some(cold), Some(warm), None) => {
+                        module.module.version != "3.0.0" && warm > cold
+                    }
                     (None, None, None) => true,
                     _ => false,
                 }
@@ -3274,6 +3290,49 @@ pub(crate) mod contract_tests {
             11.0,
         );
         inspect(&m).unwrap();
+    }
+
+    #[test]
+    fn deployment_v3_preserves_a_visible_regression_and_a_successful_first_build() {
+        let mut m = fixture("deployment.container");
+        m.module.version = "3.0.0".into();
+        m.duration_ms = 60_000.0;
+        m.context.insert("sandbox".into(), json!({
+            "engine": "docker", "version": "29.1.3",
+            "limits":{"memory_bytes":1073741824,"memory_controller":"v2","pids":512,"swap_bytes":0}
+        }));
+        inspect(&m).unwrap();
+        set_single(
+            m.metrics
+                .iter_mut()
+                .find(|m| m.key == "build.cached")
+                .unwrap(),
+            11.0,
+        );
+        assert!(inspect(&m).is_err());
+        set_single(
+            m.metrics
+                .iter_mut()
+                .find(|m| m.key == "cache.speedup")
+                .unwrap(),
+            10.0 / 11.0,
+        );
+        inspect(&m).unwrap();
+        omit(&mut m, "cache.speedup");
+        warn(&mut m, Some("cache.speedup"), WarningCode::ValidationFailed);
+        assert!(inspect(&m).is_err());
+        omit(&mut m, "build.cached");
+        assert!(inspect(&m).is_err());
+        warn(&mut m, Some("build.cached"), WarningCode::ValidationFailed);
+        inspect(&m).unwrap();
+        omit(&mut m, "build.uncached");
+        warn(
+            &mut m,
+            Some("build.uncached"),
+            WarningCode::ValidationFailed,
+        );
+        // An export with no successful build is an impossible record.
+        assert!(inspect(&m).is_err());
     }
 
     #[test]
