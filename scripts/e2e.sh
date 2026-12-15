@@ -415,7 +415,14 @@ for plan in '{"profile":"endurance","modules":["network.transfer"]}' '{"profile"
   check "preflight rejects a repeated transfer budget" "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" -H 'Content-Type: application/json' -d "$plan" "$B/api/v1/preflight")" "400"
 done
 for api in runs preflight; do
+  # Keep the launch case inert even if the decoder ever ignores unknown
+  # fields again. The deliberately unknown profile also blocks scheduling.
+  check "$api rejects misspelled limits before planning" "$(curl -q -s -o "$STATE/rejected-$api.json" -w '%{http_code}' -H "@$STATE/auth" -H 'Content-Type: application/json' -d '{"profile":"invalid-plan","durationMinutes":2}' "$B/api/v1/$api")" "422"
+  pycheck "$api reports the request format error" "import json; assert json.load(open('$STATE/rejected-$api.json'))['code']=='invalid_run_request'"
   check "$api rejects duplicate modules" "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" -H 'Content-Type: application/json' -d '{"profile":"quick","modules":["cpu.mixed","cpu.mixed"]}' "$B/api/v1/$api")" "400"
+done
+for plan in '{"profile":"standard","module":["cpu.mixed"]}' '{"profile":"endurance","durationMinutes":2}'; do
+  check "preflight refuses ambiguous workload scope" "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" -H 'Content-Type: application/json' -d "$plan" "$B/api/v1/preflight")" "422"
 done
 check "query auth cannot start a run"   "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"profile":"quick"}' --config "$STATE/query-auth")" "403"
 check "malformed run id is rejected"    "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" "$B/api/v1/runs/..%2f..%2fetc%2fpasswd")" "400"

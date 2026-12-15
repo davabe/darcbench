@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{rejection::JsonRejection, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -422,7 +422,10 @@ async fn modules(
     ))
 }
 
+// A typo in a module selection or duration would silently expand the
+// operator's request. The preview and launch routes share the same parser.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreateRunRequest {
     #[serde(default)]
     pub(crate) profile: Option<String>,
@@ -440,6 +443,16 @@ pub(crate) struct CreateRunRequest {
     /// comparable with one that ran the standard hour.
     #[serde(default)]
     pub(crate) duration_minutes: Option<u32>,
+}
+
+impl From<JsonRejection> for ApiError {
+    fn from(error: JsonRejection) -> Self {
+        ApiError::new(
+            error.status(),
+            "invalid_run_request",
+            "Expected a JSON object with only profile, modules, force and duration_minutes.",
+        )
+    }
 }
 
 fn resolve_plan(manager: &RunManager, request: CreateRunRequest) -> Result<RunPlan, ApiError> {
@@ -484,9 +497,10 @@ async fn preview_run(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<TokenQuery>,
-    Json(request): Json<CreateRunRequest>,
+    request: Result<Json<CreateRunRequest>, JsonRejection>,
 ) -> Result<Json<darcbench_protocol::events::PreflightCompleted>, ApiError> {
     require(&headers, &query, &state, true)?;
+    let Json(request) = request?;
     let plan = resolve_plan(&state.manager, request)?;
     let result = tokio::task::spawn_blocking(move || state.manager.preview(&plan))
         .await
@@ -504,9 +518,10 @@ async fn create_run(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<TokenQuery>,
-    Json(request): Json<CreateRunRequest>,
+    request: Result<Json<CreateRunRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     require(&headers, &query, &state, true)?;
+    let Json(request) = request?;
     let force = request.force;
     let plan = resolve_plan(&state.manager, request)?;
     let handle = state.manager.start(plan, force)?;
@@ -937,6 +952,37 @@ async fn security_headers(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_misspelled_limit_cannot_expand_the_workload() {
+        for body in [
+            r#"{"profile":"endurance","durationMinutes":2}"#,
+            r#"{"profile":"standard","module":["cpu.mixed"]}"#,
+            r#"{"profile":"quick","moduless":[]}"#,
+            r#"{"profile":"quick","profile":"standard"}"#,
+            r#"{"profile":"endurance","duration_minutes":"2"}"#,
+            r#"{"profile":"standard","force":true,"network":false}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CreateRunRequest>(body).is_err(),
+                "{body}"
+            );
+        }
+        let request: CreateRunRequest = serde_json::from_str(
+            r#"{"profile":"endurance","duration_minutes":2,"modules":["cpu.mixed"]}"#,
+        )
+        .unwrap();
+        assert_eq!(request.duration_minutes, Some(2));
+        assert_eq!(request.modules.unwrap(), ["cpu.mixed"]);
+        assert!(!request.force);
+        for body in [
+            "{}",
+            r#"{"profile":"standard_local"}"#,
+            r#"{"profile":"quick","force":false,"duration_minutes":null}"#,
+        ] {
+            assert!(serde_json::from_str::<CreateRunRequest>(body).is_ok());
+        }
+    }
 
     #[tokio::test]
     async fn lag_ends_the_stream_before_any_gap_is_sent() {
