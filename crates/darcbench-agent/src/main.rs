@@ -18,6 +18,7 @@ mod tui;
 mod ui;
 
 use std::future::{Future, IntoFuture};
+use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -45,7 +46,7 @@ fn main() -> Result<()> {
     match exit {
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!("darcbench: {error:#}");
+            let _ = writeln!(io::stderr(), "darcbench: {error:#}");
             std::process::exit(1);
         }
     }
@@ -607,8 +608,10 @@ async fn serve(
         .await
         .with_context(|| format!("could not bind {address}"))?;
 
+    let mut out = io::stdout();
     if cli.json {
-        println!(
+        writeln!(
+            out,
             "{}",
             serde_json::to_string(&serde_json::json!({
                 "listening": address.to_string(),
@@ -616,43 +619,47 @@ async fn serve(
                 "loopback_only": config.is_loopback(),
                 "ui_bundled": ui::has_bundled_ui(),
             }))?
-        );
+        )?;
     } else {
-        println!("{}", style.bold("DARC//BENCH agent"));
-        println!();
-        println!("  Open: {}", style.cyan(&config.dashboard_url()));
-        println!();
+        writeln!(out, "{}", style.bold("DARC//BENCH agent"))?;
+        writeln!(out)?;
+        writeln!(out, "  Open: {}", style.cyan(&config.dashboard_url()))?;
+        writeln!(out)?;
         if config.is_loopback() {
-            println!(
+            writeln!(
+                out,
                 "  {}",
                 style.dim("Bound to loopback. From another machine, forward the port:")
-            );
-            println!(
+            )?;
+            writeln!(
+                out,
                 "  {}",
                 style.dim(&format!(
                     "    ssh -N -L {port}:127.0.0.1:{port} user@this-server"
                 ))
-            );
+            )?;
         } else {
-            println!(
+            writeln!(
+                out,
                 "  {} bound to {ip}, which is reachable beyond this machine.",
                 style.yellow("WARNING:")
-            );
-            println!(
+            )?;
+            writeln!(
+                out,
                 "  {}",
                 style.yellow(
                     "  The token is the only thing protecting it and it travels in clear over \
                      plain HTTP. Put it behind TLS, or prefer an SSH tunnel to loopback."
                 )
-            );
+            )?;
         }
-        println!();
-        println!(
+        writeln!(out)?;
+        writeln!(
+            out,
             "  {}",
             style.dim("Ctrl-C to stop. No benchmark starts until you ask for one.")
-        );
+        )?;
     }
-
     let drain = CancellationToken::new();
     let server = axum::serve(listener, app)
         .with_graceful_shutdown(drain.clone().cancelled_owned())
@@ -673,7 +680,7 @@ async fn serve(
     result.context("the dashboard server stopped unexpectedly")?;
 
     if !cli.json {
-        println!("\n{}", style.dim("Agent stopped."));
+        writeln!(out, "\n{}", style.dim("Agent stopped."))?;
     }
     Ok(0)
 }
@@ -757,7 +764,9 @@ async fn run(
         if dashboard {
             tui::drive(handle.clone()).await?;
         } else if !cli.json {
-            follow::plain(handle.clone(), style).await;
+            follow::plain(handle.clone(), style)
+                .await
+                .context("could not write run progress")?;
         }
         // The terminal event and the state observed by CLI callers must agree.
         handle.wait_for_terminal().await;
@@ -776,20 +785,22 @@ async fn run(
             .with_context(|| format!("could not write {}", path.display()))?;
     }
 
+    let mut out = io::stdout();
     if cli.json {
-        println!("{}", serde_json::to_string(&bundle)?);
+        writeln!(out, "{}", serde_json::to_string(&bundle)?)?;
     } else {
-        println!();
-        println!("  run          {}", handle.id);
-        println!("  state        {:?}", handle.state());
-        println!("  verdict      {:?}", bundle.verdict.state);
+        writeln!(out)?;
+        writeln!(out, "  run          {}", handle.id)?;
+        writeln!(out, "  state        {:?}", handle.state())?;
+        writeln!(out, "  verdict      {:?}", bundle.verdict.state)?;
         for (key, value) in &bundle.scores.facets {
-            println!("  {key:<12} {value:.0}");
+            writeln!(out, "  {key:<12} {value:.0}")?;
         }
         for category in &bundle.scores.categories {
-            println!("  {:<12} {:.0}", category.key.key(), category.score);
+            writeln!(out, "  {:<12} {:.0}", category.key.key(), category.score)?;
         }
-        println!(
+        writeln!(
+            out,
             "  {:<12} {}",
             "total",
             bundle
@@ -797,20 +808,20 @@ async fn run(
                 .total
                 .map(|v| format!("{v:.0}"))
                 .unwrap_or_else(|| "n/a".into())
-        );
+        )?;
         if manager.run_dir(&handle.id).join("bundle.json").is_file() {
-            println!();
-            println!(
+            writeln!(out)?;
+            writeln!(
+                out,
                 "  {}",
                 style.dim(&format!(
                     "Artifacts: {}/runs/{}/",
                     state_dir.display(),
                     handle.id
                 ))
-            );
+            )?;
         }
     }
-
     Ok(match handle.state() {
         RunState::Completed => 0,
         RunState::Cancelled => 130,

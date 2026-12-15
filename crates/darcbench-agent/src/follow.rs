@@ -11,11 +11,12 @@
 //!
 //! Samples. A `deep` profile emits thousands of `module.sample` events and a
 //! line each would bury the events that matter in a log somebody has to scroll.
-//! Progress is instead folded and emitted at most once per module per decile,
+//! Progress is instead folded and emitted at most once per module per quarter,
 //! so the volume of output is a function of the module count and not of how
 //! fast the machine under test happens to be.
 
 use std::collections::BTreeMap;
+use std::io::{self, Write};
 use std::sync::Arc;
 
 use darcbench_protocol::metrics::ModuleStatus;
@@ -28,7 +29,10 @@ use crate::runner::RunHandle;
 const STEPS: [f64; 4] = [0.25, 0.5, 0.75, 1.0];
 
 /// Follows `handle` to completion, printing a line per meaningful transition.
-pub(crate) async fn plain(handle: Arc<RunHandle>, style: &Style) {
+pub(crate) async fn plain(handle: Arc<RunHandle>, style: &Style) -> io::Result<()> {
+    // Output failure is a cancellation path. With panic=abort, println! can
+    // terminate the process before the manager cleans up and signs the run.
+    let mut out = io::stdout();
     // Subscribe before taking the backlog, for the same reason `tui::drive`
     // does: the other order has a window in which an event reaches nobody.
     let mut events = handle.subscribe();
@@ -36,7 +40,7 @@ pub(crate) async fn plain(handle: Arc<RunHandle>, style: &Style) {
 
     let mut state = Progress::default();
     for envelope in &backlog {
-        state.fold(&envelope.event, envelope.seq, style);
+        state.fold(&envelope.event, envelope.seq, style, &mut out)?;
     }
 
     // The handle itself owns a sender, so a terminal event already present
@@ -47,11 +51,11 @@ pub(crate) async fn plain(handle: Arc<RunHandle>, style: &Style) {
         let next = tokio::select! {
             biased;
             event = events.recv() => event,
-            _ = &mut done => return,
+            _ = &mut done => return Ok(()),
         };
         match next {
             Ok(envelope) => {
-                state.fold(&envelope.event, envelope.seq, style);
+                state.fold(&envelope.event, envelope.seq, style, &mut out)?;
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                 // Under lag the replay buffer is the only complete source. The
@@ -62,27 +66,34 @@ pub(crate) async fn plain(handle: Arc<RunHandle>, style: &Style) {
                     .or_else(|| handle.events_since(None))
                     .unwrap_or_default()
                 {
-                    state.fold(&envelope.event, envelope.seq, style);
+                    state.fold(&envelope.event, envelope.seq, style, &mut out)?;
                 }
             }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
         }
     }
+    Ok(())
 }
 
 #[derive(Default)]
 struct Progress {
-    /// Highest decile already announced, per module.
+    /// Highest quarter already announced, per module.
     announced: BTreeMap<ModuleId, usize>,
     last_seq: Option<u64>,
     terminal: bool,
 }
 
 impl Progress {
-    fn fold(&mut self, event: &Event, seq: u64, style: &Style) {
+    fn fold(
+        &mut self,
+        event: &Event,
+        seq: u64,
+        style: &Style,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
         if let Some(seen) = self.last_seq {
             if seq <= seen {
-                return;
+                return Ok(());
             }
             if seq > seen + 1 {
                 // A lost module start could otherwise suppress all later
@@ -95,23 +106,26 @@ impl Progress {
 
         match event {
             Event::RunCreated(created) => {
-                println!(
+                writeln!(
+                    out,
                     "{} profile {}  ({} module(s), agent {})",
                     style.bold("DARCBench"),
                     created.profile,
                     created.modules.len(),
                     created.agent_version
-                );
-                println!(
+                )?;
+                writeln!(
+                    out,
                     "{}",
                     style.yellow(
                         "Scoring model is uncalibrated development output; raw measurements are \
                          real."
                     )
-                );
+                )?;
             }
             Event::PreflightCompleted(preflight) => {
-                println!(
+                writeln!(
+                    out,
                     "  preflight    {:?}  {}  ~{}s",
                     preflight.risk,
                     if preflight.passed {
@@ -120,7 +134,7 @@ impl Progress {
                         style.red("BLOCKED")
                     },
                     preflight.estimated_duration_s
-                );
+                )?;
                 for finding in &preflight.findings {
                     use darcbench_protocol::events::Severity;
                     let label = match finding.severity {
@@ -129,7 +143,7 @@ impl Progress {
                         Severity::Error => style.red("error"),
                         Severity::Info => continue,
                     };
-                    println!("    {} {}", label, finding.message);
+                    writeln!(out, "    {} {}", label, finding.message)?;
                 }
             }
             Event::ModuleStarted(life) => {
@@ -140,13 +154,14 @@ impl Progress {
                 // An hour-long run would have shown progress for its first
                 // cycle and then gone quiet for the rest.
                 self.announced.remove(&life.module.id);
-                println!(
+                writeln!(
+                    out,
                     "  {} {} ({}/{})",
                     style.cyan("start "),
                     life.module.id,
                     life.index + 1,
                     life.total
-                );
+                )?;
             }
             Event::ModuleSample(sample) => {
                 let reached = STEPS
@@ -159,25 +174,28 @@ impl Progress {
                     // `saturating_sub(1)` because `reached` is a count, and the
                     // last entry of STEPS is the one just crossed.
                     let step = STEPS[reached.saturating_sub(1).min(STEPS.len() - 1)];
-                    println!(
+                    writeln!(
+                        out,
                         "         {}  {:.0}%",
                         style.dim(sample.module.as_str()),
                         step * 100.0
-                    );
+                    )?;
                 }
             }
             Event::ModuleWarning(warning) => {
-                println!(
+                writeln!(
+                    out,
                     "  {} {}: {}",
                     style.yellow("warn  "),
                     warning.module,
                     warning.warning.message
-                );
+                )?;
             }
             Event::ModuleCompleted(completed) => {
                 let result = &completed.result;
                 let status = format!("{:?}", result.status).to_lowercase();
-                println!(
+                writeln!(
+                    out,
                     "  {} {} {} (cycle {}, {} metric(s))",
                     match result.status {
                         ModuleStatus::Completed => style.green("done  "),
@@ -188,29 +206,31 @@ impl Progress {
                     status,
                     result.cycle,
                     result.metrics.len()
-                );
+                )?;
             }
             Event::ModuleFailed(failed) => {
-                println!(
+                writeln!(
+                    out,
                     "  {} {}: {}",
                     style.red("failed"),
                     failed.module.id,
                     failed.error
-                );
+                )?;
             }
             Event::RunCompleted(completed) => {
-                println!(
+                writeln!(
+                    out,
                     "  {} {:?}  verdict {:?}",
                     style.bold("finish"),
                     completed.state,
                     completed.verdict.state
-                );
+                )?;
             }
             _ => {}
         }
+        Ok(())
     }
 }
-
 #[cfg(test)]
 // In tests, `unwrap`/`expect` panicking *is* the failure signal.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
@@ -222,11 +242,39 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_progress_pipe_propagates_the_error_to_the_supervisor() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut progress = Progress::default();
+        let style = Style::new(false);
+        let error = progress
+            .fold(&started(), 0, &style, &mut Closed)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(!progress.terminal);
+        let mut bytes = Vec::new();
+        progress.fold(&sample(0.25), 1, &style, &mut bytes).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap().trim(), "cpu.mixed  25%");
+    }
+
+    #[test]
     fn a_gap_resets_progress_after_a_missing_cycle_boundary() {
         let mut progress = Progress::default();
         let style = Style::new(false);
-        progress.fold(&sample(1.0), 0, &style);
-        progress.fold(&sample(0.25), 2, &style);
+        progress
+            .fold(&sample(1.0), 0, &style, &mut io::sink())
+            .unwrap();
+        progress
+            .fold(&sample(0.25), 2, &style, &mut io::sink())
+            .unwrap();
         assert_eq!(progress.announced.get(&module()), Some(&1));
     }
 
@@ -234,7 +282,9 @@ mod tests {
     fn a_terminal_backlog_does_not_need_another_event() {
         let mut progress = Progress::default();
         let style = Style::new(false);
-        progress.fold(&started(), 0, &style);
+        progress
+            .fold(&started(), 0, &style, &mut io::sink())
+            .unwrap();
         assert!(!progress.terminal);
         let event = Event::RunCompleted(darcbench_protocol::events::RunCompleted {
             state: darcbench_protocol::RunState::Completed,
@@ -248,11 +298,11 @@ mod tests {
             modules_failed: 0,
             final_seq: 1,
         });
-        progress.fold(&event, 1, &style);
+        progress.fold(&event, 1, &style, &mut io::sink()).unwrap();
         assert!(progress.terminal);
     }
 
-    /// The whole point of the decile gate: a module emitting thousands of
+    /// The whole point of the quarter-step gate: a module emitting thousands of
     /// samples must not emit thousands of lines.
     #[test]
     fn progress_is_announced_at_most_once_per_step() {
@@ -304,7 +354,9 @@ mod tests {
         let mut seq = 0;
 
         for cycle in 0..3 {
-            progress.fold(&started(), seq, &style);
+            progress
+                .fold(&started(), seq, &style, &mut io::sink())
+                .unwrap();
             seq += 1;
             assert_eq!(
                 progress.announced.get(&id).copied().unwrap_or(0),
@@ -315,7 +367,9 @@ mod tests {
             // Real sample events, folded through the real path - the reset is
             // only worth testing against the code that reads it.
             for rep in 1..=20u32 {
-                progress.fold(&sample(f64::from(rep) / 20.0), seq, &style);
+                progress
+                    .fold(&sample(f64::from(rep) / 20.0), seq, &style, &mut io::sink())
+                    .unwrap();
                 seq += 1;
             }
             assert_eq!(
@@ -354,11 +408,11 @@ mod tests {
             total: 1,
             phase: None,
         });
-        progress.fold(&event, 7, &style);
+        progress.fold(&event, 7, &style, &mut io::sink()).unwrap();
         assert_eq!(progress.last_seq, Some(7));
         // Older and equal sequence numbers are both already folded.
-        progress.fold(&event, 7, &style);
-        progress.fold(&event, 3, &style);
+        progress.fold(&event, 7, &style, &mut io::sink()).unwrap();
+        progress.fold(&event, 3, &style, &mut io::sink()).unwrap();
         assert_eq!(progress.last_seq, Some(7));
     }
 }
