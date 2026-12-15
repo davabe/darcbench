@@ -15,7 +15,7 @@ rust-version = "1.89"
 license = "Apache-2.0"
 repository = "https://github.com/davabe/darcbench"
 # The product's own site: what it measures, how to run it, the leaderboards.
-# `authors` above carries the owner, getDARC / Tombatossals Softworks LLC, whose
+# `authors` carries the owner, getDARC / Tombatossals Softworks LLC, whose
 # domain stays on the things that identify the *vendor* rather than the product -
 # the security contact and the container label. See docs/PUBLIC-RESULTS.md.
 homepage = "https://darcbench.com"
@@ -31,7 +31,6 @@ jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 ed25519-dalek = "3"
 flate2 = "1.0"
-futures-core = "0.3"
 getrandom = "0.2"
 hex = "0.4"
 # Use the TLS provider's HMAC implementation for live origin consent.
@@ -75,8 +74,6 @@ thiserror = "2.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs", "io-util"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-tower = "0.5"
-tower-http = { version = "0.6", features = ["set-header", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
