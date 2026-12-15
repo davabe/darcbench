@@ -7,6 +7,8 @@
 use std::io::{self, BufRead};
 use std::path::{Component, Path, PathBuf};
 
+use crate::cpu::CpuBudget;
+
 pub(crate) mod sandbox;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +88,9 @@ fn invalid() -> io::Error {
 
 impl Layout {
     fn current() -> io::Result<Self> {
-        Self::for_membership(std::fs::read_to_string("/proc/self/cgroup")?)
+        // A threaded hierarchy can place the workload coordinator and the
+        // process leader under different CPU controllers.
+        Self::for_membership(std::fs::read_to_string("/proc/thread-self/cgroup")?)
     }
 
     // Even for a service in a separate mount namespace, resolve the
@@ -185,32 +189,32 @@ fn number(value: &str) -> io::Result<u64> {
     value.trim().parse().map_err(|_| invalid())
 }
 
-fn cpu_rate(quota: &str, period: &str, unlimited: &str) -> io::Result<Option<f64>> {
+fn finite_budget(quota: &str, period: &str, unlimited: &str) -> io::Result<Option<CpuBudget>> {
     let period = number(period)?;
-    if period == 0 {
+    if !(1_000..=1_000_000).contains(&period) {
         return Err(invalid());
     }
     if quota.trim() == unlimited {
         return Ok(None);
     }
-    let quota = number(quota)?;
-    if quota == 0 {
-        return Err(invalid());
-    }
-    Ok(Some(quota as f64 / period as f64))
+    Ok(Some(CpuBudget {
+        quota_us: number(quota)?,
+        period_us: period,
+        burst_us: None,
+    }))
 }
 
 fn cpu_bounds(
     tree: &Hierarchy,
     read: impl Fn(&Path) -> io::Result<Option<String>>,
-) -> io::Result<Option<f64>> {
-    let mut tightest: Option<f64> = None;
+) -> io::Result<Vec<CpuBudget>> {
+    let mut budgets = Vec::new();
     for dir in tree.directories() {
         let cap = match tree.version {
             Version::V1 => {
                 let quota = read(&dir.join("cpu.cfs_quota_us"))?.ok_or_else(invalid)?;
                 let period = read(&dir.join("cpu.cfs_period_us"))?.ok_or_else(invalid)?;
-                cpu_rate(&quota, &period, "-1")?
+                finite_budget(&quota, &period, "-1")?
             }
             Version::V2 => {
                 let Some(max) = read(&dir.join("cpu.max"))? else {
@@ -222,14 +226,22 @@ fn cpu_bounds(
                 if parts.next().is_some() {
                     return Err(invalid());
                 }
-                cpu_rate(quota, period, "max")?
+                finite_budget(quota, period, "max")?
             }
         };
-        if let Some(value) = cap {
-            tightest = Some(tightest.map_or(value, |old| old.min(value)));
+        if let Some(mut budget) = cap {
+            let burst = match tree.version {
+                Version::V1 => "cpu.cfs_burst_us",
+                Version::V2 => "cpu.max.burst",
+            };
+            budget.burst_us = read(&dir.join(burst))?.as_deref().map(number).transpose()?;
+            if !budget.is_valid() {
+                return Err(invalid());
+            }
+            budgets.push(budget);
         }
     }
-    Ok(tightest)
+    Ok(budgets)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -285,15 +297,15 @@ impl Layout {
         }
     }
 
-    fn cpu(&self) -> io::Result<Option<f64>> {
+    fn cpu(&self) -> io::Result<Vec<CpuBudget>> {
         match self.visible("cpu")? {
-            None => Ok(None),
+            None => Ok(Vec::new()),
             Some(tree) => cpu_bounds(&tree, control),
         }
     }
 }
 
-pub(crate) fn limits() -> (io::Result<Memory>, io::Result<Option<f64>>) {
+pub(crate) fn limits() -> (io::Result<Memory>, io::Result<Vec<CpuBudget>>) {
     match Layout::current() {
         Ok(layout) => (layout.memory(), layout.cpu()),
         Err(error) => (Err(error), Err(invalid())),
@@ -305,14 +317,13 @@ pub(crate) fn live_memory() -> io::Result<Memory> {
 }
 
 /// Resolve the quota and v2 counter source from the same membership snapshot.
-pub(crate) fn cpu_observation() -> (crate::cpu::CpuQuota, Option<PathBuf>) {
-    use crate::cpu::CpuQuota;
+pub(crate) fn cpu_observation() -> (Option<Vec<CpuBudget>>, Option<PathBuf>) {
     let tree = match Layout::current().and_then(|layout| layout.visible("cpu")) {
         Ok(Some(tree)) => tree,
-        Ok(None) => return (CpuQuota::NoVisibleLimit, None),
-        Err(_) => return (CpuQuota::Unresolved, None),
+        Ok(None) => return (Some(Vec::new()), None),
+        Err(_) => return (None, None),
     };
-    let limit = CpuQuota::from_read(cpu_bounds(&tree, control));
+    let limit = cpu_bounds(&tree, control).ok();
     let stat = (tree.version == Version::V2).then(|| tree.leaf.join("cpu.stat"));
     (limit, stat)
 }
@@ -379,11 +390,43 @@ mod tests {
             ("/cores/jobs/bench/cpu.cfs_period_us", "100000"),
             ("/cores/jobs/cpu.cfs_quota_us", "50000"),
             ("/cores/jobs/cpu.cfs_period_us", "100000"),
+            ("/cores/jobs/cpu.cfs_burst_us", "5000"),
             ("/cores/cpu.cfs_quota_us", "10000"),
             ("/cores/cpu.cfs_period_us", "10000"),
         ]);
-        assert_eq!(cpu_bounds(&cpu, values).unwrap(), Some(0.5));
+        let budgets = cpu_bounds(&cpu, values).unwrap();
+        assert_eq!(budgets.len(), 2);
+        assert_eq!(budgets[0].burst_us, Some(5_000));
+        assert_eq!(budgets[1].burst_us, None);
+        assert_eq!(CpuBudget::tightest(&budgets), Some(0.5));
         assert!(memory_bounds(&mem, read_files(&[])).is_err());
+    }
+
+    #[test]
+    fn cpu_chain_preserves_equal_rates_and_nonbinding_ancestors() {
+        let files = [
+            ("/cg/jobs/bench/cpu.max", "50000 100000"),
+            ("/cg/jobs/bench/cpu.max.burst", "1000"),
+            ("/cg/jobs/cpu.max", "500000 1000000"),
+            ("/cg/cpu.max", "200000 100000"),
+        ];
+        let budgets = cpu_bounds(&v2(), read_files(&files)).unwrap();
+        assert_eq!(budgets.len(), 3);
+        assert_eq!(budgets[0].period_us, 100_000);
+        assert_eq!(budgets[0].burst_us, Some(1_000));
+        assert_eq!(budgets[1].period_us, 1_000_000);
+        assert_eq!(budgets[2].quota_us, 200_000);
+        assert_eq!(CpuBudget::tightest(&budgets), Some(0.5));
+        for (index, invalid) in [
+            (1, "denied"),
+            (1, "50001"),
+            (2, "1 1000"),
+            (3, "1000 1000001"),
+        ] {
+            let mut bad = files;
+            bad[index].1 = invalid;
+            assert!(cpu_bounds(&v2(), read_files(&bad)).is_err());
+        }
     }
 
     #[test]
@@ -394,7 +437,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let observed = |tree: &Hierarchy, entries: &[(&str, &str)]| {
-            CpuQuota::from_read(cpu_bounds(tree, read_files(entries)))
+            CpuQuota::from_budgets(cpu_bounds(tree, read_files(entries)).ok().as_deref())
         };
         let mut legacy = [
             ("/cores/work/cpu.cfs_quota_us", "-1"),
@@ -471,7 +514,7 @@ mod tests {
             ("/cg/jobs/cpu.max", "max 100000\n"),
         ]);
         assert_eq!(memory_bounds(&v2(), &values).unwrap(), Memory::default());
-        assert_eq!(cpu_bounds(&v2(), &values).unwrap(), None);
+        assert!(cpu_bounds(&v2(), &values).unwrap().is_empty());
         let zero = read_files(&[
             ("/cg/jobs/memory.max", "0"),
             ("/cg/jobs/memory.current", "0"),
@@ -481,11 +524,14 @@ mod tests {
             let files = [("/cg/jobs/memory.max", bad)];
             assert!(memory_bounds(&v2(), read_files(&files)).is_err());
         }
-        assert!(cpu_rate("100", "0", "max").is_err());
+        assert!(finite_budget("100", "0", "max").is_err());
         let values = read_files(&[
             ("/cg/jobs/cpu.max", "200000 100000"),
             ("/cg/jobs/bench/cpu.max", "25000 100000"),
         ]);
-        assert_eq!(cpu_bounds(&v2(), values).unwrap(), Some(0.25));
+        assert_eq!(
+            CpuBudget::tightest(&cpu_bounds(&v2(), values).unwrap()),
+            Some(0.25)
+        );
     }
 }

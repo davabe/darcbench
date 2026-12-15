@@ -8,13 +8,35 @@ use serde_json::Value;
 pub(super) fn check(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
     let cpu = &bundle.environment.cpu;
     let platform = &bundle.environment.platform;
+    let unresolved = darcbench_inventory::cpu::CpuQuota::from_inventory(&bundle.environment)
+        == darcbench_inventory::cpu::CpuQuota::Unresolved;
+    if let Some(chain) = &platform.cgroup_cpu_budgets {
+        let rate = chain
+            .iter()
+            .map(|q| q.quota_us as f64 / q.period_us as f64)
+            .reduce(f64::min);
+        if unresolved || chain.iter().any(|q| !q.is_valid()) || platform.cgroup_cpu_limit != rate {
+            return Err(InconsistentMetric {
+                module_index: 0,
+                metric_index: 0,
+                field: "environment.platform.cgroup_cpu_budgets",
+            });
+        }
+    }
     for (module_index, m) in bundle.modules.iter().enumerate() {
-        if !matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
-            || !matches!(
-                (m.module.id.as_str(), m.module.version.as_str()),
-                ("cpu.mixed", "1.1.2") | ("memory.bandwidth", "3.0.1")
-            )
-        {
+        if !matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded) {
+            continue;
+        }
+        let workload = (m.module.id.as_str(), m.module.version.as_str());
+        let fixed = matches!(
+            workload,
+            ("cpu.mixed", "1.1.2") | ("memory.bandwidth", "3.0.1")
+        );
+        // A blocked preflight may record missing readings. A successful cycle
+        // with the fixed allocation guard could not have started without them.
+        let guarded = bundle.run.cycle_target_minutes.is_some()
+            && (fixed || workload == ("storage.mixed", "3.1.1"));
+        if !fixed && !guarded {
             continue;
         }
         let mismatch = |field| InconsistentMetric {
@@ -22,19 +44,32 @@ pub(super) fn check(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
             metric_index: 0,
             field,
         };
+        if guarded && unresolved {
+            return Err(mismatch("environment.platform.cgroup_cpu_limit"));
+        }
         let workers = cpu.logical_cpus;
-        if workers == 0
-            || m.context.get("threads").and_then(Value::as_u64) != Some(workers as u64)
-            || m.context.get("threads_fixed").and_then(Value::as_bool) != Some(true)
+        if (guarded && cpu.affinity_cpu_ids.is_none())
             || cpu.affinity_cpu_ids.as_ref().map(Vec::len) != cpu.affinity_cpu_count
             || cpu.affinity_cpu_count.is_some_and(|n| workers > n)
             || cpu
                 .affinity_cpu_ids
                 .as_ref()
                 .is_some_and(|ids| ids.windows(2).any(|pair| pair[0] >= pair[1]))
+        {
+            return Err(mismatch("environment.cpu.affinity_cpu_ids"));
+        }
+        if workers == 0
             || platform
                 .cgroup_cpu_limit
                 .is_some_and(|q| !q.is_finite() || q <= 0.0 || workers > q.ceil() as usize)
+        {
+            return Err(mismatch("environment.cpu.logical_cpus"));
+        }
+        if !fixed {
+            continue;
+        }
+        if m.context.get("threads").and_then(Value::as_u64) != Some(workers as u64)
+            || m.context.get("threads_fixed").and_then(Value::as_bool) != Some(true)
         {
             return Err(mismatch("context.threads"));
         }

@@ -90,6 +90,10 @@ pub struct Platform {
     pub container_runtime: Option<String>,
     /// Tightest visible CPU quota divided by its period, in CPU equivalents.
     pub cgroup_cpu_limit: Option<f64>,
+    /// Finite limits from the calling thread to the visible root. An empty
+    /// list means no visible limit. Older or unresolved inventories omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_cpu_budgets: Option<Vec<crate::cpu::CpuBudget>>,
     pub cgroup_mem_limit_bytes: Option<u64>,
     /// Controller discovery or a limit read failed. No workload may budget
     /// against host memory alone in this case. Older inventories omit it.
@@ -190,7 +194,11 @@ impl Platform {
             virtualization,
             virtualization_evidence: evidence,
             container_runtime,
-            cgroup_cpu_limit: cpu.ok().flatten(),
+            cgroup_cpu_limit: cpu
+                .as_deref()
+                .ok()
+                .and_then(crate::cpu::CpuBudget::tightest),
+            cgroup_cpu_budgets: cpu.ok(),
             cgroup_mem_limit_bytes: memory.limit,
             cgroup_mem_unresolved,
             cgroup_mem_available_bytes: memory.remaining.into(),

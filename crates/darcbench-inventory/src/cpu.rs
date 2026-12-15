@@ -189,6 +189,31 @@ impl CpuInfo {
     }
 }
 
+/// A finite CFS bandwidth limit. Equal CPU equivalents can hide different
+/// replenishment intervals or allowances for accumulated CPU time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuBudget {
+    pub quota_us: u64,
+    pub period_us: u64,
+    /// Absent when this kernel has no burst control for the group.
+    pub burst_us: Option<u64>,
+}
+
+impl CpuBudget {
+    pub fn is_valid(&self) -> bool {
+        self.quota_us >= 1_000
+            && (1_000..=1_000_000).contains(&self.period_us)
+            && self.burst_us.is_none_or(|v| v <= self.quota_us)
+    }
+
+    pub(crate) fn tightest(budgets: &[Self]) -> Option<f64> {
+        budgets
+            .iter()
+            .map(|q| q.quota_us as f64 / q.period_us as f64)
+            .reduce(f64::min)
+    }
+}
+
 /// An absent controller or a readable unlimited quota is different from
 /// a CPU time budget the agent could not establish.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,12 +239,11 @@ impl CpuQuota {
         }
     }
 
-    pub(crate) fn from_read(limit: std::io::Result<Option<f64>>) -> Self {
-        match limit {
-            Ok(None) => Self::NoVisibleLimit,
-            Ok(Some(n)) => Self::Limited(n),
-            Err(_) => Self::Unresolved,
-        }
+    pub(crate) fn from_budgets(budgets: Option<&[CpuBudget]>) -> Self {
+        let Some(budgets) = budgets else {
+            return Self::Unresolved;
+        };
+        CpuBudget::tightest(budgets).map_or(Self::NoVisibleLimit, Self::Limited)
     }
 }
 
@@ -228,17 +252,31 @@ impl CpuQuota {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CpuAllocation {
     pub quota: CpuQuota,
+    pub budgets: Vec<CpuBudget>,
     pub affinity: Option<Vec<usize>>,
 }
 
 impl CpuAllocation {
     pub fn current() -> Self {
-        Self::with_quota(crate::cgroup::cpu_observation().0)
+        Self::with_budgets(crate::cgroup::cpu_observation().0)
     }
 
-    pub(crate) fn with_quota(quota: CpuQuota) -> Self {
+    pub fn from_inventory(inventory: &crate::Inventory) -> Self {
         Self {
-            quota,
+            quota: CpuQuota::from_inventory(inventory),
+            budgets: inventory
+                .platform
+                .cgroup_cpu_budgets
+                .clone()
+                .unwrap_or_default(),
+            affinity: inventory.cpu.affinity_cpu_ids.clone(),
+        }
+    }
+
+    pub(crate) fn with_budgets(budgets: Option<Vec<CpuBudget>>) -> Self {
+        Self {
+            quota: CpuQuota::from_budgets(budgets.as_deref()),
+            budgets: budgets.unwrap_or_default(),
             affinity: affinity(),
         }
     }

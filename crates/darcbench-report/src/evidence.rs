@@ -70,7 +70,10 @@ pub struct InconsistentMetric {
 
 impl std::fmt::Display for InconsistentMetric {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.field.starts_with("run.") || self.field == "telemetry" {
+        if self.field.starts_with("run.")
+            || self.field.starts_with("environment.")
+            || self.field == "telemetry"
+        {
             return f.write_str(self.field);
         }
         write!(f, "modules[{}]", self.module_index)?;
@@ -4864,6 +4867,114 @@ mod tests {
                 b.run.environment_digest = b.environment.performance_digest();
                 assert!(check_bundle(&b, None).is_err(), "{id} {field}");
             }
+        }
+    }
+
+    #[test]
+    fn successful_endurance_means_allocation_was_observable_even_for_storage_only() {
+        use super::io_tests::{quantile_fixture, quick_bundle};
+        for m in [
+            frozen_fixture("cpu.mixed"),
+            frozen_fixture("memory.bandwidth"),
+            quantile_fixture(1000),
+        ] {
+            let mut b = quick_bundle(m);
+            b.run.workload_profile = Some(Profile::Endurance);
+            b.run.cycle_target_minutes = Some(2);
+            let mut second = b.modules[0].clone();
+            second.cycle = 1;
+            b.modules.push(second);
+            b.telemetry.cycle_windows = (0..2)
+                .map(|cycle| crate::bundle::CycleWindow {
+                    cycle,
+                    start: 0,
+                    end: 0,
+                })
+                .collect();
+            b.run.duration_ms = b
+                .modules
+                .iter()
+                .map(|m| m.duration_ms.ceil() as u64)
+                .sum::<u64>()
+                .max(120_000);
+            b.environment.cpu.affinity_cpu_ids = Some((0..8).collect());
+            b.environment.cpu.affinity_cpu_count = Some(8);
+            b.run.environment_digest = b.environment.performance_digest();
+            check_bundle(&b, None).unwrap();
+            for field in ["mask", "quota", "placement", "count"] {
+                let mut mutated = b.clone();
+                let inv = &mut mutated.environment;
+                match field {
+                    "mask" => {
+                        inv.cpu.affinity_cpu_ids = None;
+                        inv.cpu.affinity_cpu_count = None;
+                    }
+                    "quota" => inv.gaps.push(darcbench_inventory::Gap {
+                        field: "platform.cgroup_cpu_limit".into(),
+                        reason: "permission denied".into(),
+                    }),
+                    "placement" => inv.cpu.affinity_cpu_ids = Some(vec![3; 8]),
+                    _ => inv.cpu.affinity_cpu_count = Some(9),
+                }
+                mutated.run.environment_digest = inv.performance_digest();
+                assert!(
+                    check_bundle(&mutated, None).is_err(),
+                    "{} {field}",
+                    b.modules[0].module.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn signed_cpu_budgets_reconstruct_the_tightest_visible_rate() {
+        use super::io_tests::quick_bundle;
+        use darcbench_inventory::cpu::CpuBudget;
+        let mut b = quick_bundle(frozen_fixture("cpu.mixed"));
+        let cap = CpuBudget {
+            quota_us: 800_000,
+            period_us: 100_000,
+            burst_us: Some(0),
+        };
+        let parent = CpuBudget {
+            quota_us: 900_000,
+            ..cap
+        };
+        b.environment.platform.cgroup_cpu_limit = Some(8.0);
+        b.environment.platform.cgroup_cpu_budgets = Some(vec![cap, parent]);
+        b.run.environment_digest = b.environment.performance_digest();
+        check_bundle(&b, None).unwrap();
+        for invalid in [
+            vec![],
+            vec![parent],
+            vec![
+                cap,
+                CpuBudget {
+                    period_us: 0,
+                    ..parent
+                },
+            ],
+            vec![
+                cap,
+                CpuBudget {
+                    burst_us: Some(900_001),
+                    ..parent
+                },
+            ],
+            vec![
+                cap,
+                CpuBudget {
+                    quota_us: 799_999,
+                    ..parent
+                },
+            ],
+        ] {
+            b.environment.platform.cgroup_cpu_budgets = Some(invalid);
+            b.run.environment_digest = b.environment.performance_digest();
+            assert_eq!(
+                check_bundle(&b, None).unwrap_err().field,
+                "environment.platform.cgroup_cpu_budgets"
+            );
         }
     }
 

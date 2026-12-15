@@ -248,6 +248,8 @@ fn allocation_change(initial: &CpuAllocation, live: &CpuAllocation) -> Option<Wa
             value(initial.quota),
             value(live.quota)
         )
+    } else if initial.budgets != live.budgets {
+        "a visible CPU quota, period or burst allowance changed".into()
     } else if initial.affinity.is_none() || live.affinity.is_none() {
         "the CPU affinity could not be established".into()
     } else if initial.affinity != live.affinity {
@@ -1616,10 +1618,9 @@ impl RunManager {
 
         // --- telemetry ------------------------------------------------------
         handle.set_state(RunState::Running);
-        let allocation = handle.cycle_target.map(|_| CpuAllocation {
-            quota: CpuQuota::from_inventory(&inventory),
-            affinity: inventory.cpu.affinity_cpu_ids.clone(),
-        });
+        let allocation = handle
+            .cycle_target
+            .map(|_| CpuAllocation::from_inventory(&inventory));
         let telemetry_task = self.spawn_telemetry(
             handle.clone(),
             allocation.clone(),
@@ -2628,16 +2629,35 @@ mod tests {
         assert_eq!(params.effective_threads(), 8);
         let original = CpuAllocation {
             quota: CpuQuota::Limited(1.75),
+            budgets: vec![darcbench_inventory::cpu::CpuBudget {
+                quota_us: 175_000,
+                period_us: 100_000,
+                burst_us: Some(0),
+            }],
             affinity: Some(vec![1, 2]),
         };
         let mut now = original.clone();
         assert!(allocation_change(&original, &now).is_none());
+        let mut changed = original.clone();
+        changed.budgets[0].quota_us *= 5;
+        changed.budgets[0].period_us *= 5;
+        assert!(allocation_change(&original, &changed)
+            .unwrap()
+            .message
+            .contains("period"));
+        let mut burst = original.clone();
+        burst.budgets[0].burst_us = Some(10_000);
+        assert!(allocation_change(&original, &burst)
+            .unwrap()
+            .message
+            .contains("burst"));
         now.quota = CpuQuota::Limited(1.25);
         assert!(allocation_change(&original, &now)
             .unwrap()
             .message
             .contains("1.25 CPUs"));
         now.quota = CpuQuota::NoVisibleLimit;
+        now.budgets.clear();
         assert!(allocation_change(&original, &now).is_some());
         assert!(allocation_change(&now, &now).is_none());
         let unlimited = now.clone();
@@ -2647,7 +2667,7 @@ mod tests {
             .message
             .contains("could not be established"));
         assert!(allocation_change(&now, &now).is_some());
-        now.quota = original.quota;
+        now = original.clone();
         now.affinity = None;
         assert!(allocation_change(&original, &now).is_some());
         now.affinity = Some(vec![3, 4]);

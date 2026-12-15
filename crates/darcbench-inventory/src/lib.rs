@@ -191,6 +191,9 @@ impl Inventory {
             material["affinity_cpu_ids"] = serde_json::json!(ids);
             material["cpu_governor"] = serde_json::json!(self.cpu.governor);
         }
+        if let Some(budgets) = &self.platform.cgroup_cpu_budgets {
+            material["cgroup_cpu_budgets"] = serde_json::json!(budgets);
+        }
         let bytes = serde_json::to_vec(&material).unwrap_or_default();
         format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
     }
@@ -303,6 +306,30 @@ mod tests {
         inv.cpu.affinity_cpu_ids = Some(vec![1, 4]);
         inv.cpu.governor = Some("performance".into());
         assert_ne!(initial, inv.performance_digest());
+    }
+
+    #[test]
+    fn equal_cpu_rates_with_different_periods_have_different_digests() {
+        let mut inv = Inventory::collect();
+        inv.platform.cgroup_cpu_limit = Some(0.5);
+        inv.platform.cgroup_cpu_budgets = None;
+        let legacy = inv.performance_digest();
+        let raw = serde_json::to_value(&inv).unwrap();
+        assert!(raw["platform"].get("cgroup_cpu_budgets").is_none());
+        let restored: Inventory = serde_json::from_value(raw).unwrap();
+        assert_eq!(restored.performance_digest(), legacy);
+        let mut budget = cpu::CpuBudget {
+            quota_us: 50_000,
+            period_us: 100_000,
+            burst_us: Some(0),
+        };
+        inv.platform.cgroup_cpu_budgets = Some(vec![budget]);
+        let before = inv.performance_digest();
+        assert_ne!(before, legacy);
+        budget.quota_us *= 10;
+        budget.period_us *= 10;
+        inv.platform.cgroup_cpu_budgets = Some(vec![budget]);
+        assert_ne!(before, inv.performance_digest());
     }
 
     #[test]

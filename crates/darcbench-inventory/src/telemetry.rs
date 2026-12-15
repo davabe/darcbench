@@ -276,7 +276,7 @@ enum ThermalSource {
 pub struct TelemetrySampler {
     cpu: CpuAccounting,
     previous_cgroup: Option<(PathBuf, CgroupTotals, std::time::Instant)>,
-    sampled_quota: crate::cpu::CpuQuota,
+    sampled_budgets: Option<Vec<crate::cpu::CpuBudget>>,
     io: io::IoSampler,
     frequency: FrequencySource,
     /// Channel identities and paths are discovered once. Values are live.
@@ -302,7 +302,7 @@ impl TelemetrySampler {
         Self {
             cpu: CpuAccounting::default(),
             previous_cgroup: None,
-            sampled_quota: crate::cpu::CpuQuota::Unresolved,
+            sampled_budgets: None,
             io: io::IoSampler::default(),
             frequency: resolve_frequency_source(),
             thermal_zones: resolve_thermal_zones(),
@@ -357,8 +357,8 @@ impl TelemetrySampler {
         // Resolve membership on every tick so migration cannot splice the
         // counter histories of two different groups. No path is published.
         let previous = self.previous_cgroup.take();
-        let (quota, source) = crate::cgroup::cpu_observation();
-        self.sampled_quota = quota;
+        let (budgets, source) = crate::cgroup::cpu_observation();
+        self.sampled_budgets = budgets;
         let path = source?;
         if !read_into(path.to_str()?, &mut self.buffer) {
             return None;
@@ -381,7 +381,7 @@ impl TelemetrySampler {
     /// Quota resolved with the most recent sample. Affinity belongs to
     /// the calling thread, so read it on the sampler's worker.
     pub fn cpu_allocation(&self) -> crate::cpu::CpuAllocation {
-        crate::cpu::CpuAllocation::with_quota(self.sampled_quota)
+        crate::cpu::CpuAllocation::with_budgets(self.sampled_budgets.clone())
     }
 
     /// Takes one observation.
@@ -821,7 +821,7 @@ mod tests {
         let sampler = TelemetrySampler {
             cpu: CpuAccounting::default(),
             previous_cgroup: None,
-            sampled_quota: crate::cpu::CpuQuota::Unresolved,
+            sampled_budgets: None,
             io: io::IoSampler::default(),
             frequency: FrequencySource::Unavailable,
             thermal_zones: package_sensors(&root),
