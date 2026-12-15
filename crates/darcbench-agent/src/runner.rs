@@ -24,7 +24,7 @@ use darcbench_inventory::cpu::{CpuAllocation, CpuQuota};
 use darcbench_inventory::platform::Scope;
 use darcbench_inventory::{Inventory, TelemetrySampler, TelemetrySnapshot};
 use darcbench_modules::module::ModuleReporter;
-use darcbench_modules::{MachineFacts, ModuleError, ModuleParams, Registry};
+use darcbench_modules::{MachineFacts, ModuleError, ModuleOutput, ModuleParams, Registry};
 use darcbench_protocol::events::{
     Envelope, Event, Heartbeat, ModuleCompletedEvent, ModuleFailedEvent, ModuleLifecycle,
     ModuleSampleEvent, ModuleWarningEvent, PreflightStarted, ReportGenerated, RunCompleted,
@@ -1693,7 +1693,9 @@ impl RunManager {
                 break;
             }
             let window_start = handle.cycle_target.map(|_| handle.telemetry_count());
-            let progress = self.run_cycle(&handle, &plan.modules, &params, cycle).await;
+            let progress = self
+                .run_cycle(&handle, &plan.modules, &params, cycle, allocation.as_ref())
+                .await;
             if let Some(warning) = allocation
                 .as_ref()
                 .and_then(|initial| allocation_change(initial, &CpuAllocation::current()))
@@ -1797,6 +1799,7 @@ impl RunManager {
         modules: &[ModuleId],
         params: &ModuleParams,
         cycle: u32,
+        allocation: Option<&CpuAllocation>,
     ) -> bool {
         let mut progress = false;
         handle.completed_in_cycle.store(0, Ordering::Relaxed);
@@ -1836,17 +1839,20 @@ impl RunManager {
             };
             let module_for_task = module.clone();
             let params_for_task = params.clone();
+            let expected = allocation.cloned();
 
             // Benchmarks are CPU-bound and must never run on the async
             // runtime's worker threads: they would starve the HTTP server and
             // the telemetry sampler, and the run would appear frozen in the UI.
             let outcome = tokio::task::spawn_blocking(move || {
-                let peak = module_for_task.estimated_peak_memory_bytes(&params_for_task);
-                if peak > 0 {
-                    let available = darcbench_inventory::platform::available_memory_now();
-                    reporter.check_live_memory(peak, available)?;
-                }
-                module_for_task.run(&params_for_task, &reporter)
+                reporter.run_on_coordinator(expected.as_ref(), CpuAllocation::current, || {
+                    let peak = module_for_task.estimated_peak_memory_bytes(&params_for_task);
+                    if peak > 0 {
+                        let available = darcbench_inventory::platform::available_memory_now();
+                        reporter.check_live_memory(peak, available)?;
+                    }
+                    module_for_task.run(&params_for_task, &reporter)
+                })
             })
             .await;
 
@@ -2486,6 +2492,40 @@ fn memory_planning_bytes(available: u64) -> u64 {
 }
 
 impl RunReporter {
+    /// The blocking thread executes single-worker loads and gives newly
+    /// spawned workers their initial affinity. Sweeping the async runtime's
+    /// threads alone cannot establish its placement. Keep both observations
+    /// outside the timed repetitions and preserve any completed work.
+    fn run_on_coordinator(
+        &self,
+        expected: Option<&CpuAllocation>,
+        mut observe: impl FnMut() -> CpuAllocation,
+        run: impl FnOnce() -> Result<ModuleOutput, ModuleError>,
+    ) -> Result<ModuleOutput, ModuleError> {
+        let Some(expected) = expected else {
+            return run();
+        };
+        let mut check = || {
+            let mut warning = allocation_change(expected, &observe())?;
+            warning
+                .message
+                .push_str(" Detected on the workload coordinator.");
+            self.request_stop(&warning.message);
+            self.warn(warning.clone());
+            Some(warning)
+        };
+        if check().is_some() || self.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        let mut result = run();
+        if let Some(warning) = check() {
+            if let Ok(output) = &mut result {
+                output.warnings.push(warning);
+            }
+        }
+        result
+    }
+
     fn check_live_memory(&self, peak: u64, available: u64) -> Result<(), ModuleError> {
         let ceiling = if self.module.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID {
             darcbench_modules::memory_bandwidth::MEMORY_BUDGET_FRACTION
@@ -2675,6 +2715,56 @@ mod tests {
             .unwrap()
             .message
             .contains("affinity"));
+    }
+
+    #[test]
+    fn coordinator_placement_stops_before_launch_and_keeps_work_on_a_late_change() {
+        let make = || RunReporter {
+            handle: RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None),
+            module: ModuleId::new("cpu.mixed").unwrap(),
+        };
+        let original = CpuAllocation {
+            quota: CpuQuota::NoVisibleLimit,
+            budgets: vec![],
+            affinity: Some(vec![0, 1]),
+        };
+        let moved = CpuAllocation {
+            affinity: Some(vec![0]),
+            ..original.clone()
+        };
+        let early = make();
+        let result = early.run_on_coordinator(Some(&original), || moved.clone(), || unreachable!());
+        assert!(matches!(result, Err(ModuleError::Cancelled)));
+        assert!(early.is_cancelled());
+
+        let measured = || {
+            Ok(ModuleOutput {
+                context: serde_json::from_value(serde_json::json!({"retained":true})).unwrap(),
+                metrics: vec![],
+                warnings: vec![],
+            })
+        };
+        let mut reads = [original.clone(), moved].into_iter();
+        let late = make();
+        let output = late
+            .run_on_coordinator(Some(&original), || reads.next().unwrap(), measured)
+            .unwrap();
+        assert!(late.is_cancelled());
+        assert_eq!(output.context["retained"], true);
+        assert_eq!(output.warnings[0].code, WarningCode::ValidationFailed);
+        assert!(late
+            .handle
+            .stopped_because
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .contains("coordinator"));
+        let once = make();
+        assert!(once
+            .run_on_coordinator(None, || unreachable!(), measured)
+            .is_ok());
+        assert!(!once.is_cancelled());
     }
 
     #[test]
