@@ -1431,11 +1431,7 @@ fn report(
     } else if diagnostics {
         println!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "run_id": bundle.run.run_id,
-                "bundle_digest": bundle.digest()?,
-                "diagnostics": darcbench_report::performance_diagnostics(&bundle),
-            }))?
+            serde_json::to_string_pretty(&diagnostic_report(&bundle)?)?
         );
     } else if bundle.environment.has_private_mount_data() {
         anyhow::bail!("the signed legacy bundle includes private mount data. Use --html or --diagnostics for a redacted report. The original file is unchanged.");
@@ -1445,6 +1441,30 @@ fn report(
         println!("{}", serde_json::to_string_pretty(&bundle)?);
     }
     Ok(0)
+}
+
+fn diagnostic_report(bundle: &darcbench_report::Bundle) -> Result<serde_json::Value> {
+    let checked = verify_offline(bundle);
+    anyhow::ensure!(
+        checked.signature_valid == Some(true),
+        "invalid bundle signature"
+    );
+    checked
+        .evidence
+        .context("inconsistent measurement evidence")?;
+    match checked.score_card {
+        Some(Ok(())) => {}
+        Some(Err(field)) => anyhow::bail!("inconsistent score card field {field}"),
+        None => anyhow::bail!("unsupported source scoring model"),
+    }
+    // Interrupted runs can have useful verified observations. Preserve the
+    // independent verdict next to them, including an Invalid outcome.
+    Ok(serde_json::json!({
+        "run_id": bundle.run.run_id,
+        "bundle_digest": bundle.digest()?,
+        "verdict": checked.verdict,
+        "diagnostics": darcbench_report::performance_diagnostics(bundle),
+    }))
 }
 
 fn load_bundle(
@@ -1537,6 +1557,8 @@ fn verify(
                 }),
                 "scores_recomputed_match": outcome.recomputation_matched,
                 "score_mismatch_field": outcome.mismatch_field,
+                "score_card_matched": outcome.score_card.map(|card| card.is_ok()),
+                "score_card_mismatch_field": outcome.score_card.and_then(Result::err),
                 "verdict": outcome.verdict,
                 "digest": bundle.digest().ok(),
             }))?
@@ -1553,16 +1575,10 @@ fn verify(
         );
         println!(
             "  score recompute  {}",
-            match (outcome.recomputation_matched, &outcome.mismatch_field) {
-                (Some(true), _) => style.green("matches raw metrics"),
-                (Some(false), Some(field)) => style.red(&format!(
-                    "MISMATCH in `{field}` - scores do not follow from the measurements"
-                )),
-                (Some(false), None) => {
-                    style.red("MISMATCH - scores do not follow from the measurements")
-                }
-                (None, _) =>
-                    style.red("IMPOSSIBLE - this build cannot recompute that scoring model"),
+            match outcome.score_card {
+                Some(Ok(())) => style.green("matches reported metrics"),
+                Some(Err(field)) => style.red(&format!("MISMATCH in score card field `{field}`")),
+                None => style.red("IMPOSSIBLE - this build cannot recompute that scoring model"),
             }
         );
         match outcome.evidence {
@@ -1698,6 +1714,33 @@ fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: boo
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_check_the_source_and_retain_an_interrupted_verdict() {
+        let original: darcbench_report::Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        let key = AgentKey::generate().unwrap();
+        assert!(diagnostic_report(&original).is_ok());
+        let mut b = original.clone();
+        b.run.state = RunState::Cancelled;
+        assert!(diagnostic_report(&b).is_err());
+        b.sign(&key).unwrap();
+        let report = diagnostic_report(&b).unwrap();
+        assert_eq!(report["verdict"]["state"], "invalid");
+        assert!(report["diagnostics"]["cycles"].is_array());
+        for change in ["telemetry", "score", "unknown"] {
+            let mut b = original.clone();
+            match change {
+                "telemetry" => b.telemetry.cpu_samples = Some(b.telemetry.samples + 1),
+                "score" => b.scores.total = Some(123_456.0),
+                _ => b.scores.scoring_model = "dbs/unknown".into(),
+            }
+            b.sign(&key).unwrap();
+            assert!(diagnostic_report(&b).is_err(), "{change}");
+        }
+    }
 
     #[test]
     fn report_uses_signed_completion_order_and_preserves_explicit_interrupted_runs() {

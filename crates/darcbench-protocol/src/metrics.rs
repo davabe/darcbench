@@ -120,8 +120,8 @@ pub struct Metric {
 #[serde(rename_all = "snake_case")]
 pub enum ModuleStatus {
     Completed,
-    /// Ran, but a validation check failed; metrics exist and are retained but
-    /// must not contribute to a standard score.
+    /// Completed with a quality warning. The development models may include
+    /// these metrics in their totals. Validation prevents public ranking.
     Degraded,
     Failed,
     Cancelled,

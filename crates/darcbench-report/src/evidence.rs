@@ -97,12 +97,19 @@ pub struct InconsistentMetric {
     pub field: &'static str,
 }
 
-impl std::fmt::Display for InconsistentMetric {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.field.starts_with("run.")
+impl InconsistentMetric {
+    /// Run-wide checks have no module or metric location. Their numeric
+    /// indices are placeholders and must never be shown as coordinates.
+    pub fn is_global(&self) -> bool {
+        self.field.starts_with("run.")
             || self.field.starts_with("environment.")
             || self.field == "telemetry"
-        {
+    }
+}
+
+impl std::fmt::Display for InconsistentMetric {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_global() {
             return f.write_str(self.field);
         }
         write!(f, "modules[{}]", self.module_index)?;

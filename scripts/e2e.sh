@@ -339,6 +339,7 @@ pycheck "independent evidence agrees with all quick metrics" "
 import json
 checked=json.load(open('$STATE/audit.json'))
 assert checked['signature_valid'] and checked['scores_recomputed_match']
+assert checked['score_card_matched'] and checked['score_card_mismatch_field'] is None
 unobserved=json.load(open('$STATE/doctor.json'))['memory_plan']['cache_domains'] is None
 storage=next(m for m in json.load(open('$RUN_DIR/bundle.json'))['modules'] if m['module']['id']=='storage.mixed')
 mount=storage['context']['scratch_mount']
@@ -360,6 +361,7 @@ b=json.load(open('$RUN_DIR/bundle.json'))
 m=next(m for m in b['modules'] if m['module']['id']=='memory.bandwidth')
 c=m['context']
 details=json.load(open('$STATE/diagnostics.json'))
+assert details['verdict']==json.load(open('$STATE/audit.json'))['verdict']
 plan=details['diagnostics']['cycles'][0]['memory_plan']
 assert plan['threads']==c['threads'] and plan['domain_check_supported']
 for key in ['single_bytes','multi_bytes_per_thread','multi_bytes_aggregate','cache_bytes']:

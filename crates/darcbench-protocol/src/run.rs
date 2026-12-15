@@ -275,6 +275,8 @@ pub enum VerdictReason {
         expected: String,
     },
     SignatureInvalid,
+    /// The independent check found inconsistent measurement evidence, a
+    /// differing score card, or both. The verification output separates them.
     ScoreRecomputationMismatch,
     ReplayDetected,
 }

@@ -54,7 +54,7 @@ pub fn rescore(bundle: Bundle, target: &ScoringModel) -> Result<Rescored, Reject
         .recomputation_matched
         .ok_or(Rejection::UnsupportedSourceModel)?;
     let evidence = checked.evidence.map_err(|issue| {
-        if issue.field.starts_with("run.") || issue.field == "telemetry" {
+        if issue.is_global() {
             Rejection::InconsistentEvidence { field: issue.field }
         } else {
             Rejection::InconsistentMetric {
@@ -143,6 +143,19 @@ mod tests {
         assert!(matches!(
             signed(bundle),
             Err(Rejection::InconsistentEvidence { field: "telemetry" })
+        ));
+    }
+
+    #[test]
+    fn invalid_cpu_limits_are_reported_at_the_environment_level() {
+        let mut bundle = fixture();
+        bundle.environment.platform.cgroup_cpu_limit = Some(2.0);
+        bundle.environment.platform.cgroup_cpu_budgets = Some(vec![]);
+        assert!(matches!(
+            signed(bundle),
+            Err(Rejection::InconsistentEvidence {
+                field: "environment.platform.cgroup_cpu_budgets"
+            })
         ));
     }
 

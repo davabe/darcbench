@@ -33,6 +33,10 @@ pub struct ValidationOutcome {
     pub signature_valid: Option<bool>,
     /// Repetitions and summaries checked on both the local and strict paths.
     pub evidence: Result<EvidenceCounts, InconsistentMetric>,
+    /// Reproduction from the reported metric values alone. An exact match
+    /// can still accompany inconsistent samples or telemetry. The inner
+    /// error names the first differing field of the source score card.
+    pub score_card: Option<Result<(), &'static str>>,
     /// True when the samples back the recorded summaries and the source
     /// model reproduces the card. `None` for a local check or unknown model.
     pub recomputation_matched: Option<bool>,
@@ -230,7 +234,7 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
     // This runs *before* the eligibility checks below, because on the server
     // path the recomputed score card - not the one in the bundle - is what
     // those checks must be based on.
-    let mut recomputation_matched = None;
+    let mut score_card = None;
     let mut mismatch_field = evidence.err().map(|issue| issue.to_string());
     let mut recomputed_scores = None;
 
@@ -247,14 +251,13 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
         // unverifiable the first time the model moved.
         if let Some(model) = source_model {
             let recomputed = model.score_run(bundle.run.profile, &bundle.modules);
-            match scores_match(&recomputed, &bundle.scores) {
-                Ok(()) => recomputation_matched = Some(evidence.is_ok()),
-                Err(field) => {
+            score_card = Some(scores_match(&recomputed, &bundle.scores));
+            if let Some(Err(field)) = score_card {
+                if evidence.is_ok() {
                     reasons.push(VerdictReason::ScoreRecomputationMismatch);
-                    mismatch_field.get_or_insert_with(|| field.to_string());
-                    recomputation_matched = Some(false);
-                    fatal = true;
                 }
+                mismatch_field.get_or_insert_with(|| field.to_string());
+                fatal = true;
             }
             recomputed_scores = Some(recomputed);
         } else {
@@ -337,7 +340,8 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
         },
         signature_valid,
         evidence,
-        recomputation_matched,
+        score_card,
+        recomputation_matched: score_card.map(|card| card.is_ok() && evidence.is_ok()),
         mismatch_field,
     }
 }
@@ -1154,6 +1158,8 @@ mod tests {
             let verified = verify_offline(&b);
             assert_eq!(verified.signature_valid, Some(true));
             assert_eq!(verified.verdict.state, ResultState::Invalid, "{change}");
+            assert_eq!(verified.score_card, Some(Ok(())), "{change}");
+            assert_eq!(validate_bundle(&b, false).score_card, None);
             assert_eq!(verified.recomputation_matched, Some(false));
             assert_eq!(
                 verified.mismatch_field.as_deref(),
@@ -1162,6 +1168,28 @@ mod tests {
             );
             assert_eq!(validate_bundle(&b, false).evidence, verified.evidence);
         }
+    }
+
+    #[test]
+    fn inconsistent_telemetry_and_card_keep_both_findings() {
+        let key = crate::signing::AgentKey::generate().unwrap();
+        let mut b = field_bundle();
+        b.telemetry.cpu_samples = Some(b.telemetry.samples + 1);
+        b.scores.total = Some(123_456.0);
+        b.sign(&key).unwrap();
+        let checked = verify_offline(&b);
+        assert_eq!(checked.mismatch_field.as_deref(), Some("telemetry"));
+        assert_eq!(checked.score_card, Some(Err("total")));
+        assert_eq!(checked.recomputation_matched, Some(false));
+        assert_eq!(
+            checked
+                .verdict
+                .reasons
+                .iter()
+                .filter(|r| **r == VerdictReason::ScoreRecomputationMismatch)
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -1362,6 +1390,7 @@ mod tests {
                 if found == "dbs/99.0.0-fictional"
         )));
         assert_eq!(outcome.recomputation_matched, None);
+        assert_eq!(outcome.score_card, None);
     }
 
     /// Clearing `missing_required_categories` must not dodge the downgrade.
@@ -1382,6 +1411,7 @@ mod tests {
         bundle.sign(&key).expect("sign");
 
         let outcome = validate_bundle(&bundle, true);
+        assert_eq!(outcome.score_card, Some(Err("missing_required_categories")));
         assert_eq!(outcome.recomputation_matched, Some(false));
         assert_eq!(
             outcome.mismatch_field.as_deref(),
