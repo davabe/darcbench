@@ -56,6 +56,29 @@ test('one usable record still prints and missing totals stay unranked', t => {
   assert.ok(!get('provenance').textContent.includes('invalid_signature'));
 });
 
+test('repeated inputs and rejected records keep their ordinals outside the selector', t => {
+  const a = { ...run('a'), input: 1 };
+  const duplicate = { id: a.id, input: 2, status: 'duplicate' };
+  const rejected = { input: 3, status: 'rejected', error: 'unreadable' };
+  const { get } = page(t, [a, duplicate, rejected]);
+  assert.equal(get('pair').disabled, true);
+  assert.equal(get('a').length, 1);
+  assert.match(get('rows').textContent, /#2.*duplicate.*#3.*unreadable/);
+  assert.match(get('count').textContent, /1 .*3/);
+  assert.ok(!get('provenance').textContent.includes('#2'));
+});
+
+test('only distinct unambiguous identities enter comparisons and print output', t => {
+  const a = run('a'), b = run('b');
+  const conflict = { id: run('c').id, status: 'conflict' };
+  const { get } = page(t, [a, { id: a.id, status: 'duplicate' }, b, conflict, conflict]);
+  assert.equal(get('b').length, 2);
+  get('pair').click();
+  const print = get('provenance').textContent;
+  assert.ok(print.includes(a.id) && print.includes(b.id) && !print.includes(conflict.id));
+  assert.match(get('rows').textContent, /conflict/);
+});
+
 test('module coverage distinguishes missing checks from zero and follows both records', t => {
   const a = { ...run('a'), checked: 0, unknown: 5, incomplete: 6, unattempted: 0, unverified: 5,
     changed: 2, cpuAllocationGaps: 1, storageTails: 0, cacheLatencies: 1, networkPaths: 4,

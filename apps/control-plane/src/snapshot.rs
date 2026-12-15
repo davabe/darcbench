@@ -2,6 +2,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 fn card(c: &Value) -> Value {
     let categories: Vec<_> = c["categories"]
@@ -17,14 +18,41 @@ fn card(c: &Value) -> Value {
 /// Project successful jobs onto the few fields needed by the view. Never embed
 /// a raw bundle, credentials, module context or free-form warnings in the page.
 pub fn snapshot(rows: &[Value]) -> String {
+    // PostgreSQL enforces unique team/run pairs. A local batch can repeat
+    // the same input or contain two independently signed claims for one ID.
+    // Decide before projecting any cards so input order cannot resolve a
+    // conflict. The digest stays out of the exported document.
+    let mut identities = BTreeMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        let result = &row["result"];
+        if let Some(id) = result["run_id"].as_str() {
+            let digest = result["bundle_digest"].as_str();
+            let first = identities.entry(id).or_insert(Some((index, digest)));
+            if let Some((prior, original)) = first {
+                if *prior != index && (digest.is_none() || *original != digest) {
+                    *first = None;
+                }
+            }
+        }
+    }
     let data: Vec<_> = rows
         .iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(index, r)| {
             let result = &r["result"];
+            let input = r["input"].as_u64();
             if !result.is_object() {
-                return json!({"id":r["run_id"],"status":r["status"],"error":r["error"]["code"]});
+                return json!({"input":input,"id":r["run_id"],"status":r["status"],"error":r["error"]["code"]});
             }
-            json!({"id":result["run_id"],"started":result["started_at"],"status":"processed","state":result["source_state"],
+            if let Some(id) = result["run_id"].as_str() {
+                let Some((first, _)) = identities[id] else {
+                    return json!({"input":input,"id":id,"status":"conflict","error":"different_bundles"});
+                };
+                if first != index {
+                    return json!({"input":input,"id":id,"status":"duplicate","error":"repeated_run"});
+                }
+            }
+            json!({"input":input,"id":result["run_id"],"started":result["started_at"],"status":"processed","state":result["source_state"],
             "a":card(&result["original"]),"b":card(&result["rescored"]),
             "sampled":result["sampled_metrics"],"summaries":result["summary_only_metrics"],
             "checked":result["contract_checked_modules"],"unknown":result["unknown_contract_modules"],
@@ -95,6 +123,20 @@ mod tests {
             assert!(html.contains(&format!("\"{key}\":null")));
         }
         assert!(!html.contains("SECRET"));
+    }
+
+    #[test]
+    fn a_conflicting_id_cannot_win_by_input_order() {
+        let same_id =
+            |n, digest| json!({"input":n, "result":{"run_id":"same", "bundle_digest":digest}});
+        let html = snapshot(&[
+            same_id(1, "secret-digest-A"),
+            same_id(2, "secret-digest-A"),
+            same_id(3, "secret-digest-B"),
+        ]);
+        assert_eq!(html.matches(r#""status":"conflict""#).count(), 3);
+        assert!(!html.contains("secret-digest"));
+        assert!(!html.contains(r#""status":"processed""#));
     }
 
     #[test]

@@ -4,6 +4,7 @@ const rows = JSON.parse(get('data').textContent);
 const runs = rows.filter(row => row.status === 'processed');
 const number = value => Number.isFinite(value) ? value.toFixed(2) : '—';
 const short = row => row.id ? row.id.slice(4, 12) : 'No run ID';
+const entry = row => (Number.isSafeInteger(row.input) ? '#' + row.input + ' · ' : '') + short(row);
 function utc(row) {
   if (!row.started) return '';
   const instant = new Date(row.started);
@@ -138,14 +139,17 @@ function render() {
   get('evidence').textContent = 'Bars scale within each category. ' + coverage +
     (coverage.includes('—') ? ' A dash means the check is unavailable.' : '');
 }
-get('count').textContent = runs.length + ' / ' + rows.length + ' PROCESSED';
-get('summary').textContent = runs.length ? 'Select a run to see the signed score and the recalculation. The last column shows the recalculated total.' : 'No processed runs in this snapshot.';
+get('count').textContent = runs.length + ' SELECTABLE / ' + rows.length + ' RECORDS';
+get('summary').textContent = runs.length ? 'Select a run to see the signed score and the recalculation. The last column shows the recalculated total.' : 'No selectable runs in this snapshot.';
+if (rows.some(row => row.status === 'duplicate' || row.status === 'conflict')) {
+  get('summary').textContent += ' Repeated inputs count once. Conflicting bundles with the same run ID are excluded from selection.';
+}
 for (const row of rows) {
   const line = el('div', null, 'entry');
   if (row.status === 'processed') {
-    const name = short(row) + ' · ' + row.b.profile;
+    const name = entry(row) + ' · ' + row.b.profile;
     for (const id of ['a', 'b']) get(id).add(new Option(name));
-    const button = el('button', short(row));
+    const button = el('button', entry(row));
     button.title = row.id;
     button.onclick = () => {
       get('a').selectedIndex = runs.indexOf(row);
@@ -157,7 +161,7 @@ for (const row of rows) {
     button.textContent += ' · ' + row.b.profile;
     line.append(button, el('span', started), el('span', row.state), el('span', number(row.b.total), 'b'));
   } else {
-    line.append(el('span', short(row)), el('span', row.status), el('span', row.error || '—'));
+    line.append(el('span', entry(row)), el('span', row.status), el('span', row.error || '—'));
   }
   get('rows').append(line);
 }

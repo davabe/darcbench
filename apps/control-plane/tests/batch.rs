@@ -145,6 +145,7 @@ fn portable_snapshot_does_not_drop_rejections_or_include_host_fields() {
     let run = worker()
         .arg("--html")
         .arg(&corpus()[0])
+        .arg(&corpus()[0])
         .arg("does-not-exist")
         .output()
         .expect("snapshot");
@@ -157,4 +158,20 @@ fn portable_snapshot_does_not_drop_rejections_or_include_host_fields() {
     assert!(!html.contains("does-not-exist"));
     assert!(!html.contains("public_key"));
     assert!(html.contains("script-src 'sha256-"));
+    let data = html
+        .split_once(r#"<script id="data" type="application/json">"#)
+        .expect("data island")
+        .1
+        .split_once("</script>")
+        .expect("data end")
+        .0;
+    let rows: Vec<Value> = serde_json::from_str(data).expect("snapshot rows");
+    assert_eq!(rows.len(), 3);
+    for (i, status) in ["processed", "duplicate", "rejected"].iter().enumerate() {
+        assert_eq!(rows[i]["input"], i + 1);
+        assert_eq!(rows[i]["status"], *status);
+        assert!(rows[i].get("digest").is_none());
+    }
+    assert_eq!(rows[1]["id"], rows[0]["id"]);
+    assert!(rows[1].get("b").is_none());
 }

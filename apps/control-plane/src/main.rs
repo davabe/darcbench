@@ -94,8 +94,8 @@ fn main() -> io::Result<ExitCode> {
         };
         if args.html {
             rows.push(match &job {
-                Ok(card) => serde_json::json!({"result":card}),
-                Err(error) => serde_json::json!({"status":"rejected","error":error}),
+                Ok(card) => serde_json::json!({"input":input,"result":card}),
+                Err(error) => serde_json::json!({"input":input,"status":"rejected","error":error}),
             });
             continue;
         }
