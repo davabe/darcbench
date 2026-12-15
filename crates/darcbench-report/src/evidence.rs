@@ -186,7 +186,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "data_directory_is_tmpfs",
         ],
         ("database.oltp", _) => oltp::comparability(version)?,
-        ("deployment.container", "1.0.1") => &[
+        ("deployment.container", "1.0.1" | "1.0.2") => &[
             "runtime",
             "runtime_version",
             "storage_driver",
@@ -260,7 +260,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "measured_reps",
             "latency_load_share",
         ],
-        ("wordpress.site", "1.0.1") => &[
+        ("wordpress.site", "1.0.1" | "1.0.2") => &[
             "wordpress_image",
             "wordpress_version",
             "php_version",
@@ -638,7 +638,7 @@ mod contracts {
                 ("roundtrip.unloaded_max", "ms", Lower, Single),
             ],
             ("database.oltp", _) => super::oltp::rules(version)?,
-            ("deployment.container", "1.0.1") => &[
+            ("deployment.container", "1.0.1" | "1.0.2") => &[
                 ("build.uncached", "s", Lower, Single),
                 ("build.cached", "s", Lower, Single),
                 ("cache.speedup", "x", Higher, Single),
@@ -674,7 +674,7 @@ mod contracts {
                 ("hash.password", "ops/s", Higher, Runtime),
                 ("startup.cold", "ms", Lower, Runtime),
             ],
-            ("wordpress.site", "1.0.1") => &[
+            ("wordpress.site", "1.0.1" | "1.0.2") => &[
                 ("origin.cold", "ms", Lower, Single),
                 ("origin.warm", "ms", Lower, Duration(9)),
                 ("database.archive", "ms", Lower, Duration(9)),

@@ -95,7 +95,7 @@ use crate::module::{
 use crate::wordpress_fixture::{Fixture, FixtureSize, FIXTURE_VERSION};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.1";
+pub const VERSION: &str = "1.0.2";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -456,7 +456,7 @@ impl WordpressSite {
                 repetition_policy: RepetitionPolicy::Fixed,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
-                    "Docker on /var/run/docker.sock or local Podman, with MariaDB, WordPress and WP-CLI preloaded by digest".into(),
+                    "Docker on /var/run/docker.sock (Engine 28+ for published ports) or local Podman, with MariaDB, WordPress and WP-CLI preloaded by digest".into(),
                     "3 GiB of free memory for MariaDB, WordPress and one simultaneous WP-CLI container"
                         .into(),
                     "About 350 MB in the container runtime's storage for the WordPress volume"
@@ -588,6 +588,7 @@ impl BenchmarkModule for WordpressSite {
     ) -> Result<ModuleOutput, ModuleError> {
         let images = StackImages::resolve()?;
         let runtime = Runtime::discover(reporter).map_err(not_measured)?;
+        runtime.require_loopback().map_err(not_measured)?;
         images.ensure_present(&runtime)?;
         let run_id = runtime.id();
         let network = runtime.create_network().map_err(not_measured)?;

@@ -544,6 +544,7 @@ impl Drop for Session {
 #[derive(Clone)]
 pub struct Runtime<'a> {
     exec: Interpreter,
+    server_version: String,
     session: Arc<Session>,
     reporter: &'a dyn ModuleReporter,
 }
@@ -581,6 +582,8 @@ pub enum ContainerError {
     Start { runtime: String, detail: String },
     #[error("{0}")]
     Cleanup(String),
+    #[error("publishing a service on loopback requires a verified Docker Engine version of at least 28.0.0. Older engines can expose the service to other hosts on the local network")]
+    UnsafeLoopback,
     #[error("the container started but published no loopback port for {port}/tcp")]
     NoPort { port: u16 },
     #[error(
@@ -648,8 +651,9 @@ impl<'a> Runtime<'a> {
             runtime: exec.reported_path().to_owned(),
             detail: format!("could not create a private client configuration ({error})"),
         })?;
-        let runtime = Self {
+        let mut runtime = Self {
             exec,
+            server_version: String::new(),
             session: Arc::new(session),
             reporter,
         };
@@ -664,6 +668,7 @@ impl<'a> Runtime<'a> {
                 detail: first_line(&format!("{}{}", output.stderr, output.stdout)),
             });
         }
+        runtime.server_version = output.stdout.trim().to_owned();
         Ok(runtime)
     }
 
@@ -676,6 +681,16 @@ impl<'a> Runtime<'a> {
             .path
             .file_name()
             .is_some_and(|name| name == "podman")
+    }
+
+    /// Docker documents LAN reachability of localhost publications before
+    /// Engine 28. Check the server, even when the local CLI is newer.
+    pub(crate) fn require_loopback(&self) -> Result<(), ContainerError> {
+        if self.podman() || docker_loopback_supported(&self.server_version) {
+            Ok(())
+        } else {
+            Err(ContainerError::UnsafeLoopback)
+        }
     }
 
     fn version_template(&self) -> &'static str {
@@ -1155,6 +1170,31 @@ impl<'a> Runtime<'a> {
     }
 }
 
+fn docker_loopback_supported(version: &str) -> bool {
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let mut parts = version.splitn(2, ['+', '-']);
+    let release = parts.next().unwrap_or_default();
+    if parts.next().is_some_and(|suffix| {
+        suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-+~".contains(&b))
+    }) {
+        return false;
+    }
+    let mut components = release.split('.').map(|s| s.parse::<u32>());
+    let (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) = (
+        components.next(),
+        components.next(),
+        components.next(),
+        components.next(),
+    ) else {
+        return false;
+    };
+    let core = (major, minor, patch);
+    core > (28, 0, 0) || (core == (28, 0, 0) && !version[release.len()..].starts_with('-'))
+}
+
 fn valid_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -1519,6 +1559,9 @@ impl<'a> Sandbox<'a> {
     ) -> Result<Self, ContainerError> {
         // Before anything else, so an unpinned image never reaches a daemon.
         let reference = image.reference()?;
+        if image.service_port != 0 {
+            runtime.require_loopback()?;
+        }
         let name = container_name(run_id, image.key);
         let args = run_args(image, runtime.id(), reference, &name, options);
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -2377,7 +2420,7 @@ if test "$2" = inspect; then
     fi
 fi
 case "$1" in
-    info) echo "simulator" ;;
+    info) echo "29.1.3" ;;
     image)
         test "$2" = inspect
         case "$*" in
@@ -2459,6 +2502,60 @@ esac
             assert!(!log.contains(" pull "));
             assert!(!log.contains(" run "));
         }
+    }
+
+    #[test]
+    fn docker_loopback_publication_checks_the_engine_release() {
+        for version in ["28.0.0", "v28.0.0+build.1", "28.0.1-0ubuntu1", "29.1.3"] {
+            assert!(docker_loopback_supported(version), "{version}");
+        }
+        for version in [
+            "",
+            "27.9.9",
+            "28",
+            "28.0",
+            "28.0.0-rc.1",
+            "28.0.0.1",
+            "29.0.x",
+            "29.0.0\n20.0.0",
+            "29.0.0-",
+        ] {
+            assert!(!docker_loopback_supported(version), "{version}");
+        }
+    }
+
+    #[test]
+    fn a_legacy_docker_daemon_can_only_launch_unpublished_work() {
+        let reporter = StopReporter::default();
+        let (_dir, mut runtime) = simulated("docker", &reporter);
+        for version in ["27.5.1", "unknown"] {
+            runtime.server_version = version.into();
+            assert!(matches!(
+                Sandbox::launch_without_waiting(
+                    &runtime,
+                    &TEST_IMAGE,
+                    runtime.id(),
+                    &Launch::default()
+                ),
+                Err(ContainerError::UnsafeLoopback)
+            ));
+        }
+        assert!(!commands(&runtime).contains(" run "));
+        let database = Image::from_allow_list("valkey").unwrap();
+        let instance =
+            Sandbox::launch_without_waiting(&runtime, database, runtime.id(), &Launch::default())
+                .unwrap();
+        drop(instance);
+        let busybox = Image::from_allow_list("busybox").unwrap();
+        runtime
+            .run_ephemeral(busybox, runtime.id(), &["true"], CONTROL_TIMEOUT)
+            .unwrap();
+        let log = commands(&runtime);
+        assert_eq!(log.matches(" run ").count(), 2);
+        assert!(!log.contains("--publish"));
+        let (_dir, mut podman) = simulated("podman", &reporter);
+        podman.server_version = "5.2.2".into();
+        assert!(podman.require_loopback().is_ok());
     }
 
     #[test]

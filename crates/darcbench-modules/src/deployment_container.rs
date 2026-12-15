@@ -73,7 +73,7 @@ use crate::module::{
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.1";
+pub const VERSION: &str = "1.0.2";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -283,7 +283,7 @@ impl DeploymentContainer {
                 repetition_policy: RepetitionPolicy::Fixed,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
-                    "Docker on /var/run/docker.sock or local Podman, with BusyBox for the startup and health phases preloaded by digest".into(),
+                    "Docker on /var/run/docker.sock (Engine 28+ for published ports) or local Podman, with BusyBox for the startup and health phases preloaded by digest".into(),
                     "1 GiB of free memory for the startup and health containers, run one at a time".into(),
                     "About 72 MiB of free space in the daemon's storage and the scratch directory"
                         .into(),
@@ -725,6 +725,15 @@ impl DeploymentContainer {
             STARTUP_REPS,
         );
 
+        // The foreground startup measurement above publishes no port.
+        if let Err(error) = runtime.require_loopback() {
+            warnings.push(Warning {
+                code: WarningCode::ValidationFailed,
+                message: error.to_string(),
+                metric_key: Some(HEALTH.key.into()),
+            });
+            return;
+        }
         let mut serves = Vec::with_capacity(HEALTH_REPS);
         for index in 0..HEALTH_REPS {
             if runtime.is_cancelled() {

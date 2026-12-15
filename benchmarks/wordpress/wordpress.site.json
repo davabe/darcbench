@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "wordpress.site",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "title": "WordPress site",
   "purpose": "Measure what a WordPress page costs on this machine - cold, warm, an archive and the admin dashboard - against a WordPress and MariaDB this agent creates in containers and destroys when the module ends.",
   "category": "web",
@@ -14,7 +14,7 @@
     "note": "The only module that runs somebody else's application. Everywhere else DARCBench supplies the workload, because a run against the operator's software measures their configuration; here the question is how WordPress runs on this machine and there is no proxy for WordPress."
   },
   "dependencies": [
-    "Docker on /var/run/docker.sock or local Podman, with MariaDB, WordPress and WP-CLI preloaded by digest",
+    "Docker on /var/run/docker.sock (Engine 28+ for published ports) or local Podman, with MariaDB, WordPress and WP-CLI preloaded by digest",
     "3 GiB of free memory for MariaDB, WordPress and one simultaneous WP-CLI container",
     "About 350 MB in the container runtime's storage for the WordPress volume"
   ],
