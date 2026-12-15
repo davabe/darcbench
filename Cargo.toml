@@ -113,3 +113,9 @@ strip = "symbols"
 # docs/BENCHMARK-METHODOLOGY.md section "Build determinism".
 [profile.bench]
 inherits = "release"
+
+# The Endurance integration test runs real kernels under the production
+# watchdog. Keep test assertions and overflow checks, and optimise just the
+# core workloads. See docs/experiments/2026-12-15-agent-boundaries.md.
+[profile.test.package.darcbench-core]
+opt-level = 3
