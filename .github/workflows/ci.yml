@@ -312,6 +312,7 @@ jobs:
         run: ./scripts/check-links.sh
       - name: Validate prerelease metadata before tagging
         run: |
+          python3 -I scripts/test-release-notes.py
           version="$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
           if [[ "$version" == *-* ]]; then
             ./scripts/release-notes.sh "$version" --check-workspace >/dev/null

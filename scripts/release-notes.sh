@@ -59,6 +59,34 @@ body = "\n".join(lines[start + 1:stop]).strip()
 if not body:
     parser.error(f"CHANGELOG.md has no release notes under {heading}")
 
+if args.check_workspace:
+    # Only the selected dated section describes this checkout. Historical
+    # sections and the unreleased work can refer to different contracts.
+    expected = {}
+    for path in sorted((args.root / "benchmarks").rglob("*.json")):
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        module = doc["id"]
+        if module in expected:
+            parser.error(f"duplicate workload manifest for {module}")
+        expected[module] = doc["version"]
+    if not expected:
+        parser.error("no workload manifests found")
+    observed = {}
+    for module, tag in re.findall(r"`([a-z][a-z0-9_.]*)@([^`\s]+)`", body):
+        if module in observed:
+            parser.error(f"{heading} repeats {module}")
+        observed[module] = tag
+    problems = []
+    for module in sorted(expected.keys() | observed.keys()):
+        if module not in expected:
+            problems.append(f"unknown workload {module}")
+        elif module not in observed:
+            problems.append(f"missing `{module}@{expected[module]}`")
+        elif observed[module] != expected[module]:
+            problems.append(f"{module} has version {observed[module]}, expected {expected[module]}")
+    if problems:
+        parser.error(f"{heading} workload versions disagree with the catalogue\n" + "\n".join(problems))
+
 # Reserve space for the workflow's verification instructions. If even the
 # summary is too long, link the full section instead of truncating its text.
 link = f"https://github.com/davabe/darcbench/blob/v{version}/CHANGELOG.md"
