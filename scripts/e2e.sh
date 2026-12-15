@@ -717,7 +717,7 @@ mods={m['module']['id']: m for m in b['modules']}
 assert 'php.runtime' in mods, list(mods)
 php=mods['php.runtime']
 assert php['status'] in ('completed','degraded'), php['status']
-assert php['module']['version']=='2.0.0'
+assert php['module']['version']=='2.0.1'
 assert php['context']['startup_wait_method'] in ('pidfd_poll','waitid_250us','mixed')
 
 keys={m['key'] for m in php['metrics']}
@@ -788,7 +788,7 @@ else:
         assert keys == expected, f'expected {expected}, got {keys}'
         import math, os, subprocess
         context=node['context']
-        assert node['module']['version']=='3.0.0' and context['module_tree_size']==64
+        assert node['module']['version']=='3.0.1' and context['module_tree_size']==64
         assert context['startup_wait_method'] in ('pidfd_poll','waitid_250us','mixed')
         check=context['module_load_check']
         assert check['iterations']>0 and check['checksum']==check['iterations']*64*48

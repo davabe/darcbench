@@ -26,7 +26,7 @@ use darcbench_inventory::cpu::{CpuAllocation, CpuBudget, CpuInfo, CpuQuota};
 #[cfg(test)]
 use darcbench_inventory::platform::Scope;
 use darcbench_inventory::{Inventory, TelemetrySampler, TelemetrySnapshot};
-use darcbench_modules::module::ModuleReporter;
+use darcbench_modules::module::{InterpreterEvent, ModuleReporter};
 use darcbench_modules::{MachineFacts, ModuleError, ModuleOutput, ModuleParams, Registry};
 use darcbench_protocol::events::{
     Envelope, Event, Heartbeat, ModuleCompletedEvent, ModuleFailedEvent, ModuleLifecycle,
@@ -198,8 +198,8 @@ fn hard_runtime_ceiling(handle: &RunHandle) -> Duration {
 }
 
 /// Residual CPU as a percentage of the whole machine. Process accounting
-/// includes reaped children. Unreaped children and kernel work can still
-/// contribute to the residual. Neither threshold establishes its cause.
+/// includes reaped children and the live interpreter under supervision.
+/// Other children and kernel work can contribute to the residual.
 const EXTERNAL_LOAD_WARN_PCT: f64 = 10.0;
 /// Count consecutive valid observations. A missed tick has no vote.
 const EXTERNAL_LOAD_WARN_SAMPLES: u32 = 20;
@@ -847,6 +847,8 @@ pub(crate) struct RunHandle {
     /// Odd while suspended, even while active. The sole writer is the
     /// module loop. Each change invalidates outstanding CPU deltas.
     load_epoch: AtomicU64,
+    /// One interpreter at a time, local to this run. No PID enters an event.
+    interpreter: darcbench_inventory::telemetry::InterpreterCpu,
 }
 
 impl std::fmt::Debug for RunHandle {
@@ -894,6 +896,7 @@ impl RunHandle {
             attempt_warnings: Mutex::new(AttemptWarnings::default()),
             guards_not_enforced: RwLock::new(Vec::new()),
             load_epoch: AtomicU64::new(0),
+            interpreter: Default::default(),
         })
     }
 
@@ -945,6 +948,11 @@ impl RunHandle {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
+        if self.interpreter.incomplete() {
+            guards.push(
+                "Live interpreter CPU accounting was incomplete. Residual CPU is unavailable across affected intervals.".to_string(),
+            );
+        }
         if self.load_epoch() > 0 {
             guards.push(
                 "The runtime load ceiling was suspended for container workloads. CPU intervals \
@@ -1256,6 +1264,17 @@ struct RunReporter {
 }
 
 impl ModuleReporter for RunReporter {
+    fn interpreter_event(&self, event: InterpreterEvent) {
+        if matches!(self.module.as_str(), "php.runtime" | "node.runtime") {
+            let interpreter = &self.handle.interpreter;
+            match event {
+                InterpreterEvent::Started(pid) => interpreter.started(pid),
+                InterpreterEvent::Reaping => interpreter.reaping(),
+                InterpreterEvent::Finished => interpreter.finished(),
+            }
+        }
+    }
+
     fn sample(
         &self,
         metric_key: &str,
@@ -2110,7 +2129,9 @@ impl RunManager {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
-                let snapshot = tokio::task::block_in_place(|| sampler.sample());
+                let snapshot = tokio::task::block_in_place(|| {
+                    sampler.sample_with_interpreter(&handle.interpreter)
+                });
                 let change = if handle.cycle_target.is_some() {
                     allocation_change(&allocation, &sampler.cpu_allocation())
                 } else {
@@ -4074,6 +4095,52 @@ mod tests {
                 Watchdog::for_scope(scope).disclosures().is_empty(),
                 "{scope:?} enforces the ceiling and must claim nothing about it"
             );
+        }
+    }
+
+    #[test]
+    fn a_lost_interpreter_counter_holds_the_load_guard_through_recovery() {
+        let handle = watchdog_handle();
+        let mut watchdog = Watchdog::for_scope(Scope::VirtualMachine);
+        let heavy = external(EXTERNAL_LOAD_ABORT_PCT);
+        for _ in 1..EXTERNAL_LOAD_ABORT_SAMPLES {
+            watchdog.check(&handle, &heavy);
+        }
+        let missing = TelemetrySnapshot {
+            cpu_busy_pct: 80.0,
+            cpu_external_unavailable: true,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            assert!(watchdog.check(&handle, &missing).is_none());
+        }
+        assert!(matches!(
+            watchdog.check(&handle, &heavy),
+            Some(WatchdogVerdict::Abort(_))
+        ));
+    }
+
+    #[test]
+    fn only_approved_interpreters_register_with_the_run_cpu_observer() {
+        for id in ["php.runtime", "node.runtime", "database.cache", "cpu.mixed"] {
+            let reporter = RunReporter {
+                handle: watchdog_handle(),
+                module: ModuleId::new(id).unwrap(),
+            };
+            let mut sampler = TelemetrySampler::new();
+            reporter.interpreter_event(InterpreterEvent::Started(std::process::id()));
+            // The agent itself cannot be its own interpreter child.
+            sampler.sample_with_interpreter(&reporter.handle.interpreter);
+            reporter.interpreter_event(InterpreterEvent::Reaping);
+            reporter.interpreter_event(InterpreterEvent::Finished);
+            assert_eq!(
+                reporter.handle.interpreter.incomplete(),
+                id.ends_with(".runtime")
+            );
+            let guards = reporter.handle.guards_not_enforced();
+            assert_eq!(guards.len(), usize::from(id.ends_with(".runtime")));
+            assert!(guards.iter().all(|g| g.starts_with("Live interpreter CPU")));
+            assert!(reporter.handle.finish_module().is_empty());
         }
     }
 

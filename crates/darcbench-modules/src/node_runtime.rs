@@ -72,7 +72,7 @@ use crate::module::{
 use crate::runtime_exec::{self, Interpreter, ScriptFile};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "3.0.0";
+pub const VERSION: &str = "3.0.1";
 const FILE_BYTES: u64 = 4096;
 const FILE_OPS: u64 = 8192;
 const MODULE_TREE_LIMIT: u64 = 64 * 1024;

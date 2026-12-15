@@ -240,6 +240,15 @@ impl ModuleParams {
     }
 }
 
+/// Transient notifications for one supervised interpreter at a time.
+/// The ID is local to this process namespace and must never enter a report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterpreterEvent {
+    Started(u32),
+    Reaping,
+    Finished,
+}
+
 /// The channel a running module uses to report progress.
 ///
 /// Implemented by the agent's run loop. Modules must call
@@ -261,6 +270,10 @@ pub trait ModuleReporter: Send + Sync {
     );
 
     fn warn(&self, warning: Warning);
+
+    /// Synchronous, non-blocking local accounting only. Implementations
+    /// must leave process control to the module that created the child.
+    fn interpreter_event(&self, _event: InterpreterEvent) {}
 
     /// Give the hosting agent an opportunity to reject a planned peak
     /// before allocating large buffers. The workload must still enforce
@@ -403,18 +416,11 @@ pub trait BenchmarkModule: Send + Sync {
     /// Whether this module's work happens where the agent's own CPU accounting
     /// cannot see it.
     ///
-    /// The runtime load ceiling asks "is anything other than this benchmark
-    /// using the CPU" by subtracting this process's own consumption from the
-    /// machine's. `/proc/self/stat` sums every thread of this process **and
-    /// its reaped children**, so a module that forks an interpreter is counted
-    /// correctly - which is why `php.runtime` and `node.runtime` return `false`
-    /// here despite doing all their work in child processes.
-    ///
-    /// A container is different in kind. It is started by a daemon and is not
-    /// this process's child at any remove, so nothing it burns can ever be
-    /// attributed to this run. The subtraction then leaves the benchmark's own
-    /// workload sitting in the "somebody else" column, and the ceiling fires on
-    /// an idle machine.
+    /// The agent estimates residual CPU after subtracting its own threads,
+    /// reaped children and the currently supervised interpreter. PHP and
+    /// Node publish short-lived interpreter observations and keep the
+    /// guard active. A container service may run under a separate daemon
+    /// and its CPU consumption cannot be attributed in the same way.
     ///
     /// That is not hypothetical: the first `darcbench run` over the database
     /// modules reported `database.oltp` **degraded** on a quiet host, with

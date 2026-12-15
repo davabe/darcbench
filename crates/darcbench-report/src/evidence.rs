@@ -451,7 +451,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "node.v8",
             "node.jitless",
         ],
-        ("node.runtime", "3.0.0") => &[
+        ("node.runtime", "3.0.0" | "3.0.1") => &[
             "module.version",
             "agent.build_target",
             "node.version",
@@ -467,7 +467,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "php.opcache_enabled",
             "php.zts",
         ],
-        ("php.runtime", "2.0.0") => &[
+        ("php.runtime", "2.0.0" | "2.0.1") => &[
             "module.version",
             "agent.build_target",
             "php.version",
@@ -1038,7 +1038,7 @@ mod contracts {
                 ("download.single", "Mbit/s", Higher, Network),
                 ("download.multi", "Mbit/s", Higher, Network),
             ],
-            ("node.runtime", "1.0.1" | "2.0.0" | "3.0.0") => &[
+            ("node.runtime", "1.0.1" | "2.0.0" | "3.0.0" | "3.0.1") => &[
                 ("json.stringify", "ops/s", Higher, Runtime),
                 ("json.parse", "ops/s", Higher, Runtime),
                 ("ssr.render", "ops/s", Higher, Runtime),
@@ -1047,7 +1047,7 @@ mod contracts {
                 ("module.load", "ops/s", Higher, Runtime),
                 ("startup.cold", "ms", Lower, Runtime),
             ],
-            ("php.runtime", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0") => &[
+            ("php.runtime", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1") => &[
                 ("json.encode", "ops/s", Higher, Runtime),
                 ("json.decode", "ops/s", Higher, Runtime),
                 ("array.ops", "ops/s", Higher, Runtime),
@@ -1121,8 +1121,11 @@ mod contracts {
         !matches!(
             (key, module.module.version.as_str()),
             ("startup.cold", _)
-                | ("async.fileio" | "module.load", "2.0.0" | "3.0.0")
-                | ("hash.password", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0")
+                | ("async.fileio" | "module.load", "2.0.0" | "3.0.0" | "3.0.1")
+                | (
+                    "hash.password",
+                    "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1"
+                )
         )
     }
 
@@ -1185,10 +1188,10 @@ mod contracts {
                         .and_then(serde_json::Value::as_u64)
                         == Some(8);
                 }
-                ("hash.password", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0") => {
+                ("hash.password", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1") => {
                     ("bcrypt_cost", 8, "bcrypt_check", 60 + 256 * 48 + 56)
                 }
-                ("module.load", "2.0.0" | "3.0.0") => {
+                ("module.load", "2.0.0" | "3.0.0" | "3.0.1") => {
                     ("module_tree_size", 64, "module_load_check", 64 * 48)
                 }
                 _ => return true,
@@ -1473,7 +1476,7 @@ mod contracts {
         }
         if matches!(
             (id, version),
-            ("node.runtime", "3.0.0") | ("php.runtime", "2.0.0")
+            ("node.runtime", "3.0.0" | "3.0.1") | ("php.runtime", "2.0.0" | "2.0.1")
         ) {
             let valid = match module
                 .context
@@ -1489,12 +1492,12 @@ mod contracts {
                 return Err(issue(0, "context.startup_wait_method"));
             }
         }
-        if matches!((id, version), ("node.runtime", "2.0.0" | "3.0.0"))
+        if matches!((id, version), ("node.runtime", "2.0.0" | "3.0.0" | "3.0.1"))
             && !node_file_budget(module, workload)
         {
             return Err(issue(0, "context.async_fileio"));
         }
-        if matches!((id, version), ("php.runtime", "1.1.0" | "2.0.0"))
+        if matches!((id, version), ("php.runtime", "1.1.0" | "2.0.0" | "2.0.1"))
             && !php_calibration(module, workload, rules)
         {
             return Err(issue(0, "context.calibration"));
@@ -2095,8 +2098,9 @@ pub(crate) mod contract_tests {
         let mut module = result(
             id,
             match id {
-                "database.cache" | "php.runtime" => "2.0.0",
-                "node.runtime" => "3.0.0",
+                "database.cache" => "2.0.0",
+                "php.runtime" => "2.0.1",
+                "node.runtime" => "3.0.1",
                 _ => "1.0.1",
             },
         );
@@ -2972,6 +2976,31 @@ pub(crate) mod contract_tests {
             .unwrap()
             .remove("array.ops");
         assert_eq!(inspect(&missing).unwrap_err().field, "context.calibration");
+    }
+
+    #[test]
+    fn live_cpu_accounting_preserves_all_runtime_measurement_contracts() {
+        for (id, before, after) in [
+            ("php.runtime", "2.0.0", "2.0.1"),
+            ("node.runtime", "3.0.0", "3.0.1"),
+        ] {
+            assert!(comparability_keys(id, after).is_some());
+            assert_eq!(
+                comparability_keys(id, after),
+                comparability_keys(id, before)
+            );
+            for version in [before, after] {
+                let mut m = fixture(id);
+                m.module.version = version.into();
+                m.context.insert("workload_version".into(), json!(version));
+                inspect(&m).unwrap();
+                m.context.remove("startup_wait_method");
+                assert_eq!(
+                    inspect(&m).unwrap_err().field,
+                    "context.startup_wait_method"
+                );
+            }
+        }
     }
 
     #[test]

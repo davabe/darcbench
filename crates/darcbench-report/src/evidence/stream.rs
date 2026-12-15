@@ -537,7 +537,7 @@ mod tests {
         m.status = ModuleStatus::Cancelled;
         m.metrics.clear();
         m.context.clear();
-        for version in ["2.0.0", "3.0.0"] {
+        for version in ["2.0.0", "3.0.0", "3.0.1"] {
             m.module.version = version.into();
             events[24].duration_ms = 200.0;
             events[24].value = 40_960.0;

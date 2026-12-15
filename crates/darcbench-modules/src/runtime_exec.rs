@@ -30,7 +30,7 @@
 //! See [ADR-0013](../../../docs/adr/0013-executing-a-discovered-runtime.md).
 
 use crate::harness::{time_reps, RepOutcome};
-use crate::module::{ModuleError, ModuleParams, ModuleReporter};
+use crate::module::{InterpreterEvent, ModuleError, ModuleParams, ModuleReporter};
 use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
 use darcbench_protocol::stats::{metric_outlier_indices, summarize};
 use std::os::fd::OwnedFd;
@@ -913,6 +913,16 @@ pub(crate) fn run_container(
     )
 }
 
+/// Close the observation on every path, including a lost wait handle.
+/// Supervisor ownership and the deadline are independent of telemetry.
+struct InterpreterObservation<'a>(&'a dyn ModuleReporter);
+
+impl Drop for InterpreterObservation<'_> {
+    fn drop(&mut self) {
+        self.0.interpreter_event(InterpreterEvent::Finished);
+    }
+}
+
 fn execute(
     interpreter: &Interpreter,
     args: &[&str],
@@ -930,6 +940,7 @@ fn execute(
 
     let mut command = Command::new(&interpreter.path);
     let isolated = reporter.is_some() || client.is_some();
+    let observe = reporter.filter(|_| client.is_none());
     if isolated {
         command.process_group(0);
     }
@@ -964,6 +975,10 @@ fn execute(
             path: path.clone(),
             source,
         })?;
+    let observation = observe.map(|reporter| {
+        reporter.interpreter_event(InterpreterEvent::Started(child.id()));
+        InterpreterObservation(reporter)
+    });
 
     // Before the readers, because a child that fills its output pipe while
     // waiting for input would otherwise deadlock against a writer that has not
@@ -990,7 +1005,15 @@ fn execute(
     let stderr = drain(child.stderr.take());
 
     if isolated {
-        let status = wait_for_group(&mut child, reporter, started, timeout, &path, startup_waits)?;
+        let status = wait_for_group(
+            &mut child,
+            reporter,
+            started,
+            timeout,
+            &path,
+            startup_waits,
+            observation,
+        )?;
         return Ok(Output {
             status,
             stdout: collect(stdout, "stdout"),
@@ -1083,6 +1106,7 @@ fn wait_for_group(
     timeout: Duration,
     path: &str,
     startup_waits: Option<&AtomicU8>,
+    observation: Option<InterpreterObservation<'_>>,
 ) -> Result<Option<i32>, ExecError> {
     use rustix::process::{kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
     let pid = Pid::from_child(child);
@@ -1137,7 +1161,11 @@ fn wait_for_group(
     if pid == Pid::INIT || kill_process_group(pid, Signal::KILL).is_err() {
         let _ = child.kill();
     }
+    if let Some(observer) = &observation {
+        observer.0.interpreter_event(InterpreterEvent::Reaping);
+    }
     reap(child);
+    drop(observation);
     if let Some(observed) = startup_waits {
         // Include the selected backend even when the first waitid saw exit.
         methods |= if pidfd.is_some() {
@@ -1443,6 +1471,23 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
+    #[derive(Default)]
+    struct Supervision {
+        cancel: NullReporter,
+        events: std::sync::Mutex<Vec<InterpreterEvent>>,
+    }
+
+    impl ModuleReporter for Supervision {
+        fn sample(&self, _: &str, _: &str, _: u32, _: bool, _: f64, _: f64, _: f64) {}
+        fn warn(&self, _: Warning) {}
+        fn is_cancelled(&self) -> bool {
+            self.cancel.is_cancelled()
+        }
+        fn interpreter_event(&self, event: InterpreterEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
     #[test]
     fn runtime_contract_stops_the_group_on_timeout_cancel_and_normal_exit() {
         // A second process would create a marker if it survived its leader.
@@ -1459,7 +1504,7 @@ mod tests {
         )
         .unwrap();
         for mode in ["timeout", "cancel", "success"] {
-            let reporter = NullReporter::default();
+            let reporter = Supervision::default();
             let ready = script.directory.join(format!("child.{mode}.ready"));
             let timeout = if mode == "timeout" {
                 Duration::from_millis(200)
@@ -1473,7 +1518,7 @@ mod tests {
                         while !ready.exists() && Instant::now() < deadline {
                             std::thread::sleep(Duration::from_millis(5));
                         }
-                        reporter.cancel();
+                        reporter.cancel.cancel();
                     });
                 }
                 run_cancellable(
@@ -1485,6 +1530,14 @@ mod tests {
                 )
             });
             assert!(ready.exists(), "the child must have started");
+            use InterpreterEvent::{Finished, Reaping, Started};
+            assert!(
+                matches!(
+                    reporter.events.lock().unwrap().as_slice(),
+                    [Started(pid), Reaping, Finished] if *pid > 1
+                ),
+                "{mode}"
+            );
             match mode {
                 "timeout" => assert!(matches!(result, Err(ExecError::Timeout { .. }))),
                 "cancel" => assert!(matches!(result, Err(ExecError::Cancelled))),
@@ -1507,15 +1560,20 @@ mod tests {
 
     #[test]
     fn runtime_contract_stops_before_spawn_and_uses_only_private_container_configuration() {
-        let reporter = NullReporter::default();
-        reporter.cancel();
+        let reporter = Supervision::default();
         let missing = Interpreter {
             path: "/nonexistent".into(),
         };
         assert!(matches!(
             run_cancellable(&missing, &[], Duration::from_secs(1), &reporter, None),
+            Err(ExecError::Spawn { .. })
+        ));
+        reporter.cancel.cancel();
+        assert!(matches!(
+            run_cancellable(&missing, &[], Duration::from_secs(1), &reporter, None),
             Err(ExecError::Cancelled)
         ));
+        assert!(reporter.events.lock().unwrap().is_empty());
         let env = Interpreter {
             path: "/usr/bin/env".into(),
         };
@@ -1525,7 +1583,17 @@ mod tests {
             credentials: &[],
             paths: &[],
         };
-        let output = run_container(&env, &[], None, Duration::from_secs(2), None, client).unwrap();
+        let container = Supervision::default();
+        let output = run_container(
+            &env,
+            &[],
+            None,
+            Duration::from_secs(2),
+            Some(&container),
+            client,
+        )
+        .unwrap();
+        assert!(container.events.lock().unwrap().is_empty());
         let mut variables: Vec<_> = output.stdout.lines().collect();
         variables.sort_unstable();
         assert_eq!(
