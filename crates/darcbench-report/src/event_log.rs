@@ -1017,6 +1017,7 @@ mod tests {
         let mut full = endurance_bundle(2);
         full.run.profile = Profile::Endurance;
         full.run.cycle_target_minutes = Some(60);
+        full.run.duration_ms = 2_400_000;
         // The custom fixture visits storage first. The named profile has
         // a fixed CPU, memory, storage order in every pass.
         full.run.modules.rotate_left(1);

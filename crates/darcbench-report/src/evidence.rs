@@ -319,6 +319,16 @@ fn requires_workload_profile(id: &str, version: &str) -> bool {
     comparability_keys(id, version).is_some()
         || matches!((id, version), ("database.cache" | "node.runtime", "1.0.1"))
 }
+
+/// The agent stops normally after n passes when elapsed + elapsed / n
+/// exceeds the target. The true cycling time is strictly below this upper
+/// bound because both the run clock and event timestamps truncate to ms.
+/// Meeting this necessary condition cannot prove the full time was active.
+pub(crate) fn could_finish_endurance(minutes: u32, cycles: usize, upper_ms: u64) -> bool {
+    let n = cycles as u128;
+    n >= 2 && (u128::from(upper_ms) + 1) * (n + 1) > u128::from(minutes) * 60_000 * n
+}
+
 /// Each cycle attempts the declared set once, including failed and skipped
 /// attempts. An interruption can leave the last cycle unfinished. Never use
 /// an untrusted cycle number as an allocation size or loop bound.
@@ -384,7 +394,23 @@ fn check_plan(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
     }
     let mut seen = BTreeSet::new();
     let mut elapsed = 0.0;
+    let mut progress = false;
     for (index, m) in bundle.modules.iter().enumerate() {
+        let cycle = index / plan.len();
+        if index % plan.len() == 0 {
+            seen.clear();
+            if let Some(minutes) = run.cycle_target_minutes {
+                // After two passes, even just the preceding module time
+                // can rule out room for another. Leave 1 ms for summation.
+                if cycle >= 2
+                    && elapsed - 1.0
+                        > f64::from(minutes) * 60_000.0 * cycle as f64 / (cycle + 1) as f64
+                {
+                    return Err(mismatch(index, "run.duration_ms"));
+                }
+            }
+            progress = false;
+        }
         // Worker threads may overlap inside a module. The agent dispatches
         // modules sequentially, including failed and interrupted attempts.
         // The run timer, unlike attempt durations, truncates to whole ms.
@@ -395,12 +421,17 @@ fn check_plan(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
         if elapsed > run.duration_ms as f64 + 1.0 {
             return Err(mismatch(index, "run.duration_ms"));
         }
-        let cycle = index / plan.len();
         if m.cycle as usize != cycle || (cycle > 0 && !cycling && !legacy_custom) {
             return Err(mismatch(index, "cycle"));
         }
-        if index % plan.len() == 0 {
-            seen.clear();
+        progress |= matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
+            && !m.metrics.is_empty();
+        if run.cycle_target_minutes.is_some()
+            && !progress
+            && (index + 1).is_multiple_of(plan.len())
+            && (complete || index + 1 < bundle.modules.len())
+        {
+            return Err(mismatch(index + 1 - plan.len(), "run.modules"));
         }
         let id = m.module.id.as_str();
         let Some(version) = plan.get(id) else {
@@ -428,6 +459,13 @@ fn check_plan(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
         && bundle.telemetry.cycle_windows.len() != cycles
     {
         return Err(mismatch(0, "telemetry"));
+    }
+    if complete
+        && run
+            .cycle_target_minutes
+            .is_some_and(|minutes| !could_finish_endurance(minutes, cycles, run.duration_ms))
+    {
+        return Err(mismatch(0, "run.duration_ms"));
     }
     Ok(())
 }
@@ -3563,7 +3601,7 @@ pub(crate) mod io_tests {
     pub(crate) fn endurance_bundle(cycles: u32) -> crate::Bundle {
         let mut b = quick_bundle(storage_fixture(100));
         b.run.workload_profile = Some(Profile::Endurance);
-        b.run.cycle_target_minutes = Some(2);
+        b.run.cycle_target_minutes = Some(if cycles > 2 { 3 } else { 2 });
         b.modules.push(super::tests::quick_fixture("cpu.mixed"));
         b.modules
             .push(super::tests::quick_fixture("memory.bandwidth"));
@@ -3586,6 +3624,56 @@ pub(crate) mod io_tests {
         }
         b.run.duration_ms = b.modules.iter().map(|m| m.duration_ms.ceil() as u64).sum();
         b
+    }
+
+    #[test]
+    fn endurance_completion_requires_a_reachable_target() {
+        use darcbench_protocol::RunState;
+        let mut b = endurance_bundle(2);
+        for m in &mut b.modules {
+            m.duration_ms = 10_000.0;
+        }
+        // With two passes, a target of 120 s requires more than 80 s of
+        // cycling. A recorded 80,000 ms can include a fractional ms.
+        b.run.duration_ms = 80_000;
+        check_plan(&b).unwrap();
+        b.run.duration_ms = 79_999;
+        assert_eq!(check_plan(&b).unwrap_err().field, "run.duration_ms");
+        for state in [RunState::Cancelled, RunState::Failed] {
+            b.run.state = state;
+            check_plan(&b).unwrap();
+        }
+        b.run.state = RunState::Completed;
+        b.run.duration_ms = u64::MAX;
+        check_plan(&b).unwrap();
+        let mut three = endurance_bundle(3);
+        three.run.cycle_target_minutes = Some(2);
+        assert_eq!(check_plan(&three).unwrap_err().module_index, 6);
+        for m in &mut three.modules {
+            m.duration_ms = 1.0;
+        }
+        three.run.duration_ms = 89_999;
+        assert!(check_plan(&three).is_err());
+        three.run.duration_ms = 90_000;
+        check_plan(&three).unwrap();
+    }
+
+    #[test]
+    fn an_empty_pass_stops_endurance_even_after_a_successful_pass() {
+        let mut b = endurance_bundle(2);
+        for m in &mut b.modules[3..] {
+            m.status = ModuleStatus::Failed;
+            m.error = Some("Unavailable".into());
+            m.metrics.clear();
+        }
+        assert_eq!(check_plan(&b).unwrap_err().module_index, 3);
+        b.run.state = darcbench_protocol::RunState::Failed;
+        check_plan(&b).unwrap();
+        b.modules.rotate_left(3);
+        for (i, m) in b.modules.iter_mut().enumerate() {
+            m.cycle = (i / 3) as u32;
+        }
+        assert_eq!(check_plan(&b).unwrap_err().module_index, 0);
     }
 
     #[test]
@@ -4706,6 +4794,8 @@ mod tests {
             );
         }
         b.run.cycle_target_minutes = Some(1440);
+        assert_eq!(check_plan(&b).unwrap_err().field, "run.duration_ms");
+        b.run.duration_ms = 57_600_000;
         check_plan(&b).unwrap();
         b.run.modules.rotate_left(1);
         for pass in b.modules.chunks_exact_mut(3) {
@@ -4720,6 +4810,9 @@ mod tests {
             );
         }
         b.run.cycle_target_minutes = Some(60);
+        b.run.duration_ms = 2_399_999;
+        assert_eq!(check_plan(&b).unwrap_err().field, "run.duration_ms");
+        b.run.duration_ms += 1;
         check_plan(&b).unwrap();
         b.run.workload_profile = None;
         b.run.cycle_target_minutes = None;
