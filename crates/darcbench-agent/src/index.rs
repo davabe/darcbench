@@ -712,6 +712,13 @@ impl RunIndex {
                 problems.push(format!("The {side} failed independent validation."));
             } else if validation
                 .evidence
+                .is_ok_and(|counts| counts.unresolved_cache_latencies != 0)
+            {
+                problems.push(format!(
+                    "The {side} contains Valkey PING latencies reported as zero at the client timer resolution."
+                ));
+            } else if validation
+                .evidence
                 .is_ok_and(|counts| counts.unresolved_storage_tails != 0)
             {
                 problems.push(format!(

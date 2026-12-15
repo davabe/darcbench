@@ -1402,6 +1402,7 @@ fn verify(
             "missing_comparability_records": counts.missing_comparability_records,
             "changed_comparability_modules": counts.changed_comparability_modules,
             "unresolved_storage_tails": counts.unresolved_storage_tails,
+            "unresolved_cache_latencies": counts.unresolved_cache_latencies,
             "incomplete_modules": counts.incomplete_modules,
             "unattempted_modules": counts.unattempted_modules,
         }),
@@ -1469,6 +1470,12 @@ fn verify(
                     "  comparison       {} results lack verified facts, {} modules changed across cycles",
                     counts.missing_comparability_records, counts.changed_comparability_modules
                 );
+                if counts.unresolved_cache_latencies > 0 {
+                    println!(
+                        "  cache            {} Valkey PING metrics reported as zero at the client timer resolution",
+                        counts.unresolved_cache_latencies
+                    );
+                }
                 if counts.unresolved_storage_tails > 0 {
                     println!(
                         "  storage          {} QD1 p99 series below timer resolution",

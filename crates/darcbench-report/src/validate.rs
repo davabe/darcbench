@@ -112,6 +112,16 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
 
     // --- module outcomes --------------------------------------------------
     for module in &bundle.modules {
+        if module.status == ModuleStatus::Completed
+            && evidence::unresolved_cache_latencies(module)
+                .next()
+                .is_some()
+        {
+            reasons.push(VerdictReason::ModuleDegraded {
+                module: module.module.id.clone(),
+                reason: "A Valkey PING latency was zero at the client timer resolution.".into(),
+            });
+        }
         // Earlier storage workloads could publish a zero p99. Retain their
         // original arithmetic while exposing the lost timing information.
         if module.status == ModuleStatus::Completed

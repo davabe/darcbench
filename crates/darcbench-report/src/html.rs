@@ -339,6 +339,14 @@ pub fn render(bundle: &Bundle) -> String {
             counts.incomplete_modules, counts.unattempted_modules,
             counts.missing_comparability_records, counts.changed_comparability_modules,
         ));
+        if counts.unresolved_cache_latencies != 0 {
+            html.push_str(&format!(
+                "<li>Valkey PING metrics reported as zero &middot; {}.
+                The client measures whole milliseconds and rounds the mean. Values of zero
+                stay in the raw data and cannot enter the score or support a comparison.</li>",
+                counts.unresolved_cache_latencies,
+            ));
+        }
         if counts.unresolved_storage_tails != 0 {
             html.push_str(&format!(
                 "<li>QD1 p99 series with a measured rank below timer resolution &middot; {}.

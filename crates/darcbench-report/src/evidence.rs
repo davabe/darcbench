@@ -33,6 +33,8 @@ pub struct EvidenceCounts {
     pub changed_comparability_modules: usize,
     /// Distinct QD1 p99 series with an unresolved measured rank.
     pub unresolved_storage_tails: usize,
+    /// Distinct Valkey PING metric keys reported as zero.
+    pub unresolved_cache_latencies: usize,
     /// Failed or cancelled attempts, irrespective of workload version.
     pub incomplete_modules: usize,
     /// Explicitly skipped modules and unstarted slots in an interrupted pass.
@@ -53,6 +55,7 @@ impl EvidenceCounts {
             && self.missing_comparability_records == 0
             && self.changed_comparability_modules == 0
             && self.unresolved_storage_tails == 0
+            && self.unresolved_cache_latencies == 0
     }
 }
 
@@ -113,6 +116,7 @@ pub(crate) fn check_bundle(
     counts.missing_comparability_records = coverage.missing_records;
     counts.changed_comparability_modules = coverage.changed.len();
     counts.unresolved_storage_tails = coverage.unresolved_tails.len();
+    counts.unresolved_cache_latencies = coverage.unresolved_cache.len();
     let width = bundle.run.modules.len();
     if width != 0 {
         // A cancellation can arrive before the first module or immediately
@@ -134,6 +138,7 @@ pub(crate) struct ComparisonCoverage<'a> {
     pub incomplete: BTreeSet<&'a str>,
     pub changed: BTreeSet<&'a str>,
     pub unresolved_tails: BTreeSet<&'static str>,
+    pub unresolved_cache: BTreeSet<&'static str>,
 }
 
 pub(crate) const STORAGE_TAIL_KEYS: [(&str, &str); 2] = [
@@ -164,6 +169,17 @@ pub(crate) fn unresolved_storage_tails(
         })
 }
 
+pub(crate) fn unresolved_cache_latencies(
+    module: &ModuleResult,
+) -> impl Iterator<Item = &'static str> + '_ {
+    ["roundtrip.unloaded_mean", "roundtrip.unloaded_max"]
+        .into_iter()
+        .filter(|key| {
+            module.module.id.as_str() == "database.cache"
+                && module.metric(key).is_some_and(|metric| metric.value == 0.0)
+        })
+}
+
 /// A changing configuration can faithfully describe a signed run. Keep its
 /// historical arithmetic reproducible and withhold comparison eligibility.
 pub(crate) fn comparison_coverage(
@@ -183,6 +199,9 @@ pub(crate) fn comparison_coverage(
         coverage
             .unresolved_tails
             .extend(unresolved_storage_tails(module));
+        coverage
+            .unresolved_cache
+            .extend(unresolved_cache_latencies(module));
         let binding = if comparability_keys(id, &module.module.version).is_some() {
             crate::bundle::bound_comparability_record(module, &bundle.meta, &environment)
         } else {
@@ -1305,6 +1324,11 @@ mod contracts {
         ) && !cache_reads(module)
         {
             return Err(issue(0, "context.read_phases"));
+        }
+        if matches!((id, version), ("database.cache", "2.0.0" | "2.1.0"))
+            && !super::cache::historical_clock(module)
+        {
+            return Err(issue(0, "cache.duration"));
         }
         if matches!(
             (id, version),
@@ -3063,8 +3087,8 @@ pub(crate) mod contract_tests {
                 "clients":"50", "requests_per_command":"100000", "keyspace":"10000",
                 "preloaded_keys":10000, "value_bytes":"64", "pipeline_depth":"16",
                 "roundtrip_probe_samples":"471", "read_phases":{
-                    "get.throughput":{"hits":100000,"misses":0,"ops_per_second":10.0},
-                    "pipelined.throughput":{"hits":100000,"misses":0,"ops_per_second":10.0}
+                    "get.throughput":{"hits":100000,"misses":0,"ops_per_second":100000.0},
+                    "pipelined.throughput":{"hits":100000,"misses":0,"ops_per_second":100000.0}
                 }
             })
             .as_object()
@@ -3079,7 +3103,14 @@ pub(crate) mod contract_tests {
             metric.direction = direction;
             match kind {
                 Single | Estimated(_) | Observed(_) => {
-                    set_single(&mut metric, if key == "cache.speedup" { 1.0 } else { 10.0 });
+                    let value = if key == "cache.speedup" {
+                        1.0
+                    } else if id == "database.cache" && key.ends_with(".throughput") {
+                        100_000.0
+                    } else {
+                        10.0
+                    };
+                    set_single(&mut metric, value);
                     metric.tail_quantile = matches!(kind, Estimated(_) | Observed(95 | 99));
                 }
                 Duration(n) => {
@@ -3272,6 +3303,80 @@ pub(crate) mod contract_tests {
         }
     }
 
+    #[test]
+    fn a_signed_zero_cache_mean_keeps_its_score_but_loses_comparison_eligibility() {
+        let mut module = fixture("database.cache");
+        for (key, value) in [
+            ("valkey_version", "8.1.9"),
+            ("valkey_image", "valkey-fixture"),
+            ("appendonly", "no"),
+            ("save", "3600 1 300 100 60 10000"),
+            ("io_threads", "1"),
+            ("data_directory_is_tmpfs", "yes"),
+        ] {
+            module.context.insert(key.into(), json!(value));
+        }
+        let mean = "roundtrip.unloaded_mean";
+        set_single(
+            module.metrics.iter_mut().find(|m| m.key == mean).unwrap(),
+            0.0,
+        );
+        set_single(
+            module
+                .metrics
+                .iter_mut()
+                .find(|m| m.key == "roundtrip.unloaded_max")
+                .unwrap(),
+            1.0,
+        );
+        let mut b = io_tests::quick_bundle(module);
+        let env = b.comparison_environment();
+        let missing =
+            crate::bundle::attach_comparability_records(&mut b.modules, &b.meta, &env, &|id| {
+                comparability_keys(id.as_str(), "2.0.0")
+                    .unwrap()
+                    .iter()
+                    .map(|k| k.to_string())
+                    .collect()
+            });
+        assert!(missing.is_empty(), "{missing:?}");
+        b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+        assert!(b
+            .scores
+            .unreferenced_metrics
+            .contains(&format!("database.cache/{mean}")));
+        b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+        let checked = crate::verify_offline(&b);
+        assert_eq!(checked.signature_valid, Some(true));
+        assert_eq!(checked.recomputation_matched, Some(true));
+        let evidence = checked.evidence.unwrap();
+        assert!(evidence.all_contracts_checked());
+        assert_eq!(evidence.missing_comparability_records, 0);
+        assert!(!evidence.comparison_facts_checked());
+        assert!(checked.verdict.reasons.iter().any(
+            |reason| matches!(reason, darcbench_protocol::VerdictReason::ModuleDegraded {reason,..}
+                if reason.contains("timer resolution"))
+        ));
+        let diagnostics = crate::performance_diagnostics(&b);
+        assert!(
+            !diagnostics
+                .metrics
+                .iter()
+                .find(|m| m.key.ends_with(mean))
+                .unwrap()
+                .consistent_series
+        );
+        assert!(
+            diagnostics
+                .metrics
+                .iter()
+                .find(|m| m.key.ends_with("get.throughput"))
+                .unwrap()
+                .consistent_series
+        );
+        assert!(crate::html::render(&b).contains("Valkey PING"));
+    }
+
     fn cache_with_windows() -> ModuleResult {
         let mut m = fixture("database.cache");
         m.module.version = "2.2.0".into();
@@ -3371,7 +3476,34 @@ pub(crate) mod contract_tests {
         assert!(inspect(&slow).is_err());
         slow.module.version = "2.1.0".into();
         slow.context.remove("cache_trace");
-        inspect(&slow).unwrap(); // The old contract did not collect phase clocks.
+        assert!(inspect(&slow).is_err());
+    }
+
+    #[test]
+    fn earlier_valkey_results_must_fit_their_whole_module_and_service_clocks() {
+        let mut m = cache_with_windows();
+        m.module.version = "2.1.0".into();
+        m.context.remove("cache_trace");
+        inspect(&m).unwrap();
+        let mut short = m.clone();
+        short.context["service_cgroups"]["valkey"]["interval_us"] = json!(1);
+        assert!(inspect(&short).is_err());
+        // Permit one fractional tick at each client boundary.
+        m.context["service_cgroups"]["valkey"]["interval_us"] = json!(8_996_000);
+        inspect(&m).unwrap();
+        m.module.version = "2.0.0".into();
+        m.context.remove("service_cgroups");
+        m.context.remove("sandbox");
+        m.duration_ms = 8_996.0;
+        inspect(&m).unwrap();
+        m.duration_ms = 8_995.0;
+        assert!(inspect(&m).is_err());
+        m.duration_ms = 20_000.0;
+        m.context.insert(
+            "roundtrip_probe_samples".into(),
+            json!(u64::MAX.to_string()),
+        );
+        assert!(inspect(&m).is_err());
     }
 
     #[test]

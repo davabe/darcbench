@@ -53,6 +53,41 @@ fn recorded(module: &ModuleResult, key: &str, value: Option<f64>) -> bool {
         && withheld(module, key) == value.is_none_or(|v| v == 0.0)
 }
 
+/// Versions 2.0 and 2.1 lack individual timers. Test only what can be
+/// established from their published rates and enclosing clocks. A printed
+/// rate can be rounded down by 0.005 ops/s. The client uses two f32
+/// divisions. Inflate the denominator by two full epsilons and allow one
+/// millisecond tick per command before comparing the serial lower bound.
+pub(super) fn historical_clock(m: &ModuleResult) -> bool {
+    let mut required_ms = 0.0;
+    for key in PHASES {
+        if let Some(metric) = m.metric(key) {
+            let upper = (metric.value + 0.005) * (1.0 + 2.0 * f64::from(f32::EPSILON));
+            required_ms += (100_000_000.0 / upper - 1.0).max(0.0);
+        }
+    }
+    if let (Some(mean), Some(max)) = (m.metric(MEAN), m.metric(MAX)) {
+        let Some(n) = m
+            .context
+            .get("roundtrip_probe_samples")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            return false;
+        };
+        let ping = ((mean.value - 1.005).max(0.0) * n as f64).max(max.value - 1.0);
+        required_ms += (10.0 * n.saturating_sub(1) as f64 + ping).max(5_000.0);
+    }
+    if !m.duration_ms.is_finite() || required_ms > m.duration_ms + 1e-6 {
+        return false;
+    }
+    m.module.version == "2.0.0"
+        || m.context
+            .get("service_cgroups")
+            .and_then(|s| s["valkey"]["interval_us"].as_u64())
+            .is_some_and(|us| required_ms <= (us as f64 + 1.0) / 1_000.0)
+}
+
 pub(super) fn consistent(module: &ModuleResult) -> bool {
     let interrupted = matches!(
         module.status,
