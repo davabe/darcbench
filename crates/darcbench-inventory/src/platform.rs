@@ -4,6 +4,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{parse_kv, read_file, Gap, Sensitive};
 
+pub(crate) const CPU_LIMIT_FIELD: &str = "platform.cgroup_cpu_limit";
+
 /// What the measurement actually describes.
 ///
 /// This is the single most important honesty field in the whole inventory. A
@@ -174,7 +176,7 @@ impl Platform {
         }
         if cpu.is_err() {
             gaps.push(Gap {
-                field: "platform.cgroup_cpu_limit".into(),
+                field: CPU_LIMIT_FIELD.into(),
                 reason: "cannot establish CPU quotas across visible cgroup ancestors".into(),
             });
         }

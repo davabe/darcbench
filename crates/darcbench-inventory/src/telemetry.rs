@@ -212,7 +212,7 @@ pub struct TelemetrySampler {
     /// subtraction. Same unit as [`CpuTotals`], which is the point.
     previous_self_cpu: Option<u64>,
     previous_cgroup: Option<(PathBuf, CgroupTotals, std::time::Instant)>,
-    sampled_quota: Option<f64>,
+    sampled_quota: crate::cpu::CpuQuota,
     previous_io: Option<(IoTotals, std::time::Instant)>,
     /// Sector size assumed for `/proc/diskstats`, which always counts in
     /// 512-byte units regardless of the device's physical block size.
@@ -242,7 +242,7 @@ impl TelemetrySampler {
             previous_cpu: None,
             previous_self_cpu: None,
             previous_cgroup: None,
-            sampled_quota: None,
+            sampled_quota: crate::cpu::CpuQuota::Unresolved,
             previous_io: None,
             sector_bytes: 512,
             frequency: resolve_frequency_source(),
@@ -825,7 +825,7 @@ mod tests {
             previous_cpu: None,
             previous_self_cpu: None,
             previous_cgroup: None,
-            sampled_quota: None,
+            sampled_quota: crate::cpu::CpuQuota::Unresolved,
             previous_io: None,
             sector_bytes: 512,
             frequency: FrequencySource::Unavailable,

@@ -298,15 +298,14 @@ pub(crate) fn live_memory() -> io::Result<Memory> {
 }
 
 /// Resolve the quota and v2 counter source from the same membership snapshot.
-pub(crate) fn cpu_observation() -> (Option<f64>, Option<PathBuf>) {
-    let Some(tree) = Layout::current()
-        .ok()
-        .and_then(|l| l.visible("cpu").ok())
-        .flatten()
-    else {
-        return (None, None);
+pub(crate) fn cpu_observation() -> (crate::cpu::CpuQuota, Option<PathBuf>) {
+    use crate::cpu::CpuQuota;
+    let tree = match Layout::current().and_then(|layout| layout.visible("cpu")) {
+        Ok(Some(tree)) => tree,
+        Ok(None) => return (CpuQuota::NoVisibleLimit, None),
+        Err(_) => return (CpuQuota::Unresolved, None),
     };
-    let limit = cpu_bounds(&tree, control).ok().flatten();
+    let limit = CpuQuota::from_read(cpu_bounds(&tree, control));
     let stat = (tree.version == Version::V2).then(|| tree.leaf.join("cpu.stat"));
     (limit, stat)
 }
@@ -378,6 +377,36 @@ mod tests {
         ]);
         assert_eq!(cpu_bounds(&cpu, values).unwrap(), Some(0.5));
         assert!(memory_bounds(&mem, read_files(&[])).is_err());
+    }
+
+    #[test]
+    fn a_denied_quota_read_is_distinct_from_a_visible_unlimited_budget() {
+        use crate::cpu::CpuQuota;
+        let v1 = layout("2:cpu:/work\n", "1 2 0:4 / /cores rw - cgroup none rw,cpu")
+            .resolve("cpu")
+            .unwrap()
+            .unwrap();
+        let observed = |tree: &Hierarchy, entries: &[(&str, &str)]| {
+            CpuQuota::from_read(cpu_bounds(tree, read_files(entries)))
+        };
+        let mut legacy = [
+            ("/cores/work/cpu.cfs_quota_us", "-1"),
+            ("/cores/work/cpu.cfs_period_us", "100000"),
+            ("/cores/cpu.cfs_quota_us", "-1"),
+            ("/cores/cpu.cfs_period_us", "100000"),
+        ];
+        assert_eq!(observed(&v1, &legacy), CpuQuota::NoVisibleLimit);
+        legacy[2].1 = "denied";
+        assert_eq!(observed(&v1, &legacy), CpuQuota::Unresolved);
+        let mut unified = [
+            ("/cg/jobs/bench/cpu.max", "max 100000"),
+            ("/cg/jobs/cpu.max", "max 100000"),
+        ];
+        assert_eq!(observed(&v2(), &unified), CpuQuota::NoVisibleLimit);
+        unified[0].1 = "50000 100000";
+        assert_eq!(observed(&v2(), &unified), CpuQuota::Limited(0.5));
+        unified[1].1 = "denied";
+        assert_eq!(observed(&v2(), &unified), CpuQuota::Unresolved);
     }
 
     #[test]

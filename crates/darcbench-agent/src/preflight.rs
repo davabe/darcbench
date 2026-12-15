@@ -14,7 +14,7 @@
 use crate::evidence_cost::{pass_count, EvidencePlan};
 use darcbench_inventory::software::ProductionLikelihood;
 use darcbench_inventory::telemetry::CpuThermals;
-use darcbench_inventory::{platform::Scope, Inventory};
+use darcbench_inventory::{cpu::CpuQuota, platform::Scope, Inventory};
 use darcbench_modules::{storage_mixed, ModuleParams, Registry, SafetyClass, MEMORY_BLOCK_SHARE};
 use darcbench_protocol::events::{PreflightCompleted, PreflightFinding, RiskClass, Severity};
 use darcbench_protocol::{ModuleId, Profile};
@@ -504,7 +504,25 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             blocking: false,
         });
     }
-    if let Some(limit) = inventory.platform.cgroup_cpu_limit {
+    if inventory.cpu.affinity_cpu_ids.is_none() && input.cycle_target.is_some() {
+        findings.push(PreflightFinding {
+            check: "environment.cpu_affinity".into(),
+            severity: Severity::Error,
+            message:
+                "Endurance requires a readable CPU affinity mask to check placement across cycles."
+                    .into(),
+            blocking: true,
+        });
+    }
+    if CpuQuota::from_inventory(inventory) == CpuQuota::Unresolved {
+        let blocking = input.cycle_target.is_some();
+        findings.push(PreflightFinding {
+            check: "environment.cgroup_cpu".into(),
+            severity: if blocking { Severity::Error } else { Severity::Warning },
+            message: "Cannot establish the CPU quota across visible cgroup ancestors. Endurance needs this reading to compare cycles.".into(),
+            blocking,
+        });
+    } else if let Some(limit) = inventory.platform.cgroup_cpu_limit {
         if limit > 0.0 && limit < visible as f64 {
             findings.push(PreflightFinding {
                 check: "environment.cgroup_cpu".into(),
@@ -1320,6 +1338,34 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.check == "environment.scope"));
+    }
+
+    #[test]
+    fn only_cycling_requires_observable_cpu_allocation() {
+        let registry = Registry::builtin();
+        let modules = [ModuleId::new("cpu.mixed").unwrap()];
+        let dir = std::env::temp_dir();
+        let mut inv = quiet_inventory();
+        inv.platform.cgroup_cpu_limit = None;
+        inv.gaps.push(darcbench_inventory::Gap {
+            field: "platform.cgroup_cpu_limit".into(),
+            reason: "permission denied".into(),
+        });
+        let one = run(&input(&inv, &registry, &modules, &dir, &quick_params(&dir)));
+        assert!(one
+            .findings
+            .iter()
+            .any(|f| f.check == "environment.cgroup_cpu" && !f.blocking));
+        inv.cpu.affinity_cpu_ids = None;
+        let params = ModuleParams::for_profile(Profile::Endurance);
+        let repeated = run(&cycling_input(&inv, &registry, &modules, &dir, &params, 2));
+        assert!(!repeated.passed);
+        for check in ["environment.cpu_affinity", "environment.cgroup_cpu"] {
+            assert!(repeated
+                .findings
+                .iter()
+                .any(|f| f.check == check && f.blocking));
+        }
     }
 
     #[test]

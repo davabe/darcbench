@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::index::RunIndex;
-use darcbench_inventory::cpu::CpuAllocation;
+use darcbench_inventory::cpu::{CpuAllocation, CpuQuota};
 use darcbench_inventory::platform::Scope;
 use darcbench_inventory::{Inventory, TelemetrySampler, TelemetrySnapshot};
 use darcbench_modules::module::ModuleReporter;
@@ -235,15 +235,21 @@ enum WatchdogVerdict {
 /// A new quota changes how much CPU time a cycle can receive. Even a
 /// same-sized replacement affinity mask can move work to a different socket.
 fn allocation_change(initial: &CpuAllocation, live: &CpuAllocation) -> Option<Warning> {
-    let change = if initial.quota != live.quota {
-        let value = |quota: Option<f64>| {
-            quota.map_or_else(|| "no visible limit".into(), |v| format!("{v} CPUs"))
+    let change = if initial.quota == CpuQuota::Unresolved || live.quota == CpuQuota::Unresolved {
+        "the CPU quota could not be established".into()
+    } else if initial.quota != live.quota {
+        let value = |quota| match quota {
+            CpuQuota::NoVisibleLimit => "no visible limit".into(),
+            CpuQuota::Limited(v) => format!("{v} CPUs"),
+            CpuQuota::Unresolved => "unknown".into(),
         };
         format!(
             "the visible CPU quota changed from {} to {}",
             value(initial.quota),
             value(live.quota)
         )
+    } else if initial.affinity.is_none() || live.affinity.is_none() {
+        "the CPU affinity could not be established".into()
     } else if initial.affinity != live.affinity {
         "the observed CPU affinity changed".into()
     } else {
@@ -1525,6 +1531,7 @@ impl RunManager {
                 "cpu.thermal_coverage".into(),
                 "memory.worker_budget".into(),
                 "environment.scope".into(),
+                "environment.cpu_affinity".into(),
                 "environment.cgroup_cpu".into(),
                 "process.privileges".into(),
             ],
@@ -1591,7 +1598,7 @@ impl RunManager {
         // --- telemetry ------------------------------------------------------
         handle.set_state(RunState::Running);
         let allocation = handle.cycle_target.map(|_| CpuAllocation {
-            quota: inventory.platform.cgroup_cpu_limit,
+            quota: CpuQuota::from_inventory(&inventory),
             affinity: inventory.cpu.affinity_cpu_ids.clone(),
         });
         let telemetry_task = self.spawn_telemetry(
@@ -2521,19 +2528,29 @@ mod tests {
         inventory.cpu.logical_cpus = 2;
         assert_eq!(params.effective_threads(), 8);
         let original = CpuAllocation {
-            quota: Some(1.75),
+            quota: CpuQuota::Limited(1.75),
             affinity: Some(vec![1, 2]),
         };
         let mut now = original.clone();
         assert!(allocation_change(&original, &now).is_none());
-        now.quota = Some(1.25);
+        now.quota = CpuQuota::Limited(1.25);
         assert!(allocation_change(&original, &now)
             .unwrap()
             .message
             .contains("1.25 CPUs"));
-        now.quota = None;
+        now.quota = CpuQuota::NoVisibleLimit;
         assert!(allocation_change(&original, &now).is_some());
+        assert!(allocation_change(&now, &now).is_none());
+        let unlimited = now.clone();
+        now.quota = CpuQuota::Unresolved;
+        assert!(allocation_change(&unlimited, &now)
+            .unwrap()
+            .message
+            .contains("could not be established"));
+        assert!(allocation_change(&now, &now).is_some());
         now.quota = original.quota;
+        now.affinity = None;
+        assert!(allocation_change(&original, &now).is_some());
         now.affinity = Some(vec![3, 4]);
         assert!(allocation_change(&original, &now)
             .unwrap()

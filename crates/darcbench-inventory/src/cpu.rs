@@ -189,11 +189,45 @@ impl CpuInfo {
     }
 }
 
+/// An absent controller or a readable unlimited quota is different from
+/// a CPU time budget the agent could not establish.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CpuQuota {
+    Unresolved,
+    NoVisibleLimit,
+    Limited(f64),
+}
+
+impl CpuQuota {
+    pub fn from_inventory(inventory: &crate::Inventory) -> Self {
+        if inventory
+            .gaps
+            .iter()
+            .any(|g| g.field == crate::platform::CPU_LIMIT_FIELD)
+        {
+            Self::Unresolved
+        } else {
+            inventory
+                .platform
+                .cgroup_cpu_limit
+                .map_or(Self::NoVisibleLimit, Self::Limited)
+        }
+    }
+
+    pub(crate) fn from_read(limit: std::io::Result<Option<f64>>) -> Self {
+        match limit {
+            Ok(None) => Self::NoVisibleLimit,
+            Ok(Some(n)) => Self::Limited(n),
+            Err(_) => Self::Unresolved,
+        }
+    }
+}
+
 /// Inputs to a fixed worker plan that an administrator can change at runtime.
 /// A cpuset can change physical placement without changing cardinality.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CpuAllocation {
-    pub quota: Option<f64>,
+    pub quota: CpuQuota,
     pub affinity: Option<Vec<usize>>,
 }
 
@@ -202,7 +236,7 @@ impl CpuAllocation {
         Self::with_quota(crate::cgroup::cpu_observation().0)
     }
 
-    pub(crate) fn with_quota(quota: Option<f64>) -> Self {
+    pub(crate) fn with_quota(quota: CpuQuota) -> Self {
         Self {
             quota,
             affinity: affinity(),
