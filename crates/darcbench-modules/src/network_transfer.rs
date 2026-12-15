@@ -174,7 +174,7 @@ const MIN_DOWNLOAD_BYTES: u64 = 1 << 20;
 /// against a 512 MiB ceiling, and the module would spend the second half of
 /// every long run tripping its own emergency brake.
 fn download_bytes(params: &ModuleParams) -> u64 {
-    let reps = (params.warmup_reps + params.measured_reps).max(1) as u64;
+    let reps = (u64::from(params.warmup_reps) + u64::from(params.measured_reps)).max(1);
     // Both download shapes run every repetition: one stream, then four.
     let transfers = reps.saturating_mul(1 + PARALLEL_STREAMS as u64);
     let payload_budget = TRANSFER_CEILING_BYTES.saturating_sub(response_overhead_reserve(params));
@@ -188,7 +188,7 @@ fn download_bytes(params: &ModuleParams) -> u64 {
 /// sizing from consuming the entire ceiling and starving later probes or the
 /// final multi-stream repetition.
 fn response_overhead_reserve(params: &ModuleParams) -> u64 {
-    let reps = (params.warmup_reps + params.measured_reps).max(1) as u64;
+    let reps = (u64::from(params.warmup_reps) + u64::from(params.measured_reps)).max(1);
     let latency_connections = reps.saturating_mul(1 + LATENCY_ENDPOINTS.len() as u64);
     let download_connections = reps.saturating_mul(1 + PARALLEL_STREAMS as u64);
     let reachability_connection = 1_u64;
@@ -824,13 +824,13 @@ impl BenchmarkModule for NetworkTransfer {
     }
 
     fn estimated_duration_s(&self, params: &ModuleParams) -> u64 {
-        let reps = (params.warmup_reps + params.measured_reps) as u64;
-        // Latency shapes are quick; the two download shapes dominate and are
-        // bounded by the fixed transfer size rather than by a time target.
-        let latency_s = reps * (LATENCY_ENDPOINTS.len() as u64 + 1) / 4;
-        // Assume a pessimistic 20 Mbit/s so the estimate is not optimistic.
-        let download_mib = (download_bytes(params) >> 20) * reps * (1 + PARALLEL_STREAMS as u64);
-        latency_s + download_mib * 8 / 20
+        let reps = u64::from(params.warmup_reps) + u64::from(params.measured_reps);
+        // Allow 250 ms per serial probe and share an assumed 20 Mbit/s
+        // across the parallel streams. Round only after summing the full
+        // payload. Connection setup and congestion can still add time.
+        let latency_s = (reps * (LATENCY_ENDPOINTS.len() as u64 + 1)).div_ceil(4);
+        let bytes = download_bytes(params) * reps * (1 + PARALLEL_STREAMS as u64);
+        latency_s + (bytes * 8).div_ceil(20_000_000)
     }
 
     fn run(
@@ -1583,7 +1583,7 @@ mod tests {
             Profile::Endurance,
         ] {
             let params = ModuleParams::for_profile(profile);
-            let reps = (params.warmup_reps + params.measured_reps).max(1) as u64;
+            let reps = (u64::from(params.warmup_reps) + u64::from(params.measured_reps)).max(1);
             let per_stream = download_bytes(&params);
             let planned = reps * (1 + PARALLEL_STREAMS as u64) * per_stream;
 
@@ -2607,12 +2607,15 @@ mod tests {
     }
 
     #[test]
-    fn estimated_duration_is_not_optimistic() {
+    fn duration_estimates_keep_fractional_mib_and_use_decimal_megabits() {
         let module = NetworkTransfer::new();
-        let params = ModuleParams::for_profile(Profile::Standard);
-        assert!(
-            module.estimated_duration_s(&params) > 0,
-            "an estimate of zero would tell an operator the run is free"
-        );
+        for (profile, seconds) in [
+            (Profile::Quick, 107),
+            (Profile::Standard, 160),
+            (Profile::Deep, 226),
+        ] {
+            let params = ModuleParams::for_profile(profile);
+            assert_eq!(module.estimated_duration_s(&params), seconds, "{profile:?}");
+        }
     }
 }
