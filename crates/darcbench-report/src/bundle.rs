@@ -851,7 +851,12 @@ impl Bundle {
     /// Older runs have no per-cycle coordinates or CPU coverage counters.
     pub fn telemetry_consistent(&self) -> bool {
         let t = &self.telemetry;
-        if (self.run.workload_profile.is_some() && !t.plausible_cpu())
+        let current = self.run.workload_profile.is_some();
+        if (current && !t.plausible_cpu())
+            || (current
+                && self.run.state == RunState::Completed
+                && t.cpu_critical_margin_c_min
+                    .is_some_and(|margin| margin <= 0.0))
             || t.cpu_samples.is_some_and(|n| n > t.samples)
             || t.cpu_external_samples
                 .is_some_and(|n| n > t.cpu_samples.unwrap_or(t.samples))
@@ -1647,6 +1652,23 @@ mod tests {
         assert!(b.telemetry_consistent());
         b.run.cycle_target_minutes = None;
         assert!(!b.telemetry_consistent());
+    }
+
+    #[test]
+    fn a_completed_current_run_cannot_reach_a_reported_sensor_limit() {
+        let mut b = crate::evidence::io_tests::endurance_bundle(2);
+        b.telemetry.samples = 1;
+        b.telemetry.cpu_temp_c_max = Some(95.0);
+        b.telemetry.cpu_critical_margin_samples = Some(1);
+        b.telemetry.cpu_critical_margin_c_min = Some(0.1);
+        assert!(b.telemetry_consistent());
+        b.telemetry.cpu_critical_margin_c_min = Some(0.0);
+        assert!(!b.telemetry_consistent());
+        b.run.state = RunState::Cancelled;
+        assert!(b.telemetry_consistent());
+        b.run.state = RunState::Completed;
+        b.run.workload_profile = None;
+        assert!(b.telemetry_consistent());
     }
 
     #[test]

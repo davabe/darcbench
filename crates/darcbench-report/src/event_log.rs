@@ -9,7 +9,7 @@ use darcbench_protocol::events::{
     Envelope, Event, ModuleSampleEvent, PreflightCompleted, RunCompleted,
 };
 use darcbench_protocol::metrics::ModuleStatus;
-use darcbench_protocol::Profile;
+use darcbench_protocol::{Profile, RunState};
 use sha2::{Digest, Sha256};
 
 use crate::evidence::stream;
@@ -168,7 +168,10 @@ fn check_stream(
         summary
             .cycle_windows
             .clone_from(&bundle.telemetry.cycle_windows);
-        if summary != bundle.telemetry || !valid_counter_intervals(&samples) {
+        if summary != bundle.telemetry
+            || !valid_counter_intervals(&samples)
+            || !thermal_stop_consistent(&samples, bundle.run.state)
+        {
             return Err(LogError::Telemetry);
         }
         let diagnosis = crate::diagnosis::diagnose_cycles(
@@ -225,6 +228,28 @@ fn valid_counter_intervals(samples: &[TelemetrySnapshot]) -> bool {
         } else {
             0
         };
+    }
+    true
+}
+
+/// The sampler exits at the first abort. A worker may finish an invocation
+/// before seeing cancellation, but there cannot be another watchdog tick.
+/// These are the thresholds of the signed workload-profile producer.
+fn thermal_stop_consistent(samples: &[TelemetrySnapshot], state: RunState) -> bool {
+    let mut hot = 0;
+    for (index, sample) in samples.iter().enumerate() {
+        if sample.cpu_temp_c.is_some_and(|temp| temp >= 100.0) {
+            hot += 1;
+        } else {
+            hot = 0;
+        }
+        if hot == 30
+            || sample
+                .cpu_critical_margin_c
+                .is_some_and(|margin| margin <= 0.0)
+        {
+            return index + 1 == samples.len() && state != RunState::Completed;
+        }
     }
     true
 }
@@ -356,7 +381,6 @@ struct Attempts {
 
 impl Attempts {
     fn observe(&mut self, bundle: &Bundle, event: &Envelope) -> Result<(), LogError> {
-        use darcbench_protocol::RunState;
         use Event::*;
         if event.seq == 0 && !matches!(&event.event, RunCreated(_)) {
             return Err(LogError::Attempts);
@@ -823,12 +847,9 @@ fn check_single_storage_pass(
 mod tests {
     use super::*;
     use crate::evidence::io_tests::endurance_bundle;
-    use darcbench_protocol::{
-        events::{
-            ModuleCompletedEvent, ModuleFailedEvent, ModuleLifecycle, PreflightCompleted,
-            PreflightFinding, ReportGenerated, RiskClass, RunCreated, Severity,
-        },
-        RunState,
+    use darcbench_protocol::events::{
+        ModuleCompletedEvent, ModuleFailedEvent, ModuleLifecycle, PreflightCompleted,
+        PreflightFinding, ReportGenerated, RiskClass, RunCreated, Severity,
     };
     use darcbench_scoring::ScoringModel;
 
@@ -861,6 +882,61 @@ mod tests {
         replay(80.0, 80.0, 20.0).unwrap();
         assert_eq!(replay(80.0, 80.0, 30.0), Err(LogError::Telemetry));
         assert_eq!(replay(80.0, 90.0, 20.0), Err(LogError::Telemetry));
+    }
+
+    #[test]
+    fn the_thermal_stop_is_the_last_watchdog_observation() {
+        let replay = |state, margins: &[Option<f64>], temps: &[f64]| {
+            let mut b = endurance_bundle(2);
+            b.run.state = state;
+            b.telemetry.cycle_windows[0].end = temps.len();
+            b.telemetry.cycle_windows[1].start = temps.len();
+            b.telemetry.cycle_windows[1].end = temps.len();
+            signed_replay_with(b, &[preflight()], |events| {
+                let ticks = temps.iter().enumerate().map(|(i, &temp)| {
+                    let sample = TelemetrySnapshot {
+                        cpu_temp_c: Some(temp),
+                        cpu_critical_margin_c: margins.get(i).copied().flatten(),
+                        ..Default::default()
+                    };
+                    let tick =
+                        serde_json::from_value(serde_json::to_value(sample).unwrap()).unwrap();
+                    (0, Event::ModuleTelemetry(tick))
+                });
+                events.splice(7..7, ticks);
+            })
+            .map(|_| ())
+        };
+        use RunState::{Cancelled, Completed};
+        replay(Completed, &[Some(0.1)], &[95.0]).unwrap();
+        replay(Cancelled, &[Some(0.0)], &[95.0]).unwrap();
+        // A completed run at zero margin already fails offline verification
+        // of the summary, before replay. Check the independent tick rule too.
+        assert!(!thermal_stop_consistent(
+            &[TelemetrySnapshot {
+                cpu_temp_c: Some(95.0),
+                cpu_critical_margin_c: Some(0.0),
+                ..Default::default()
+            }],
+            Completed
+        ));
+        assert_eq!(
+            replay(Cancelled, &[Some(-0.1)], &[95.0, 75.0]),
+            Err(LogError::Telemetry)
+        );
+        replay(Completed, &[], &[100.0; 29]).unwrap();
+        let mut interrupted = [100.0; 31];
+        interrupted[1] = 99.9;
+        replay(Completed, &[], &interrupted).unwrap();
+        replay(Cancelled, &[], &[100.0; 30]).unwrap();
+        assert_eq!(
+            replay(Completed, &[], &[100.0; 30]),
+            Err(LogError::Telemetry)
+        );
+        assert_eq!(
+            replay(Cancelled, &[], &[100.0; 31]),
+            Err(LogError::Telemetry)
+        );
     }
 
     #[test]
