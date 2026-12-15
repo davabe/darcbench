@@ -2,8 +2,8 @@
 //! this reconstruction independent of the network client. A change to these
 //! bounds or to the meaning of a stream requires a new workload version.
 
+use super::contracts::withheld;
 use darcbench_protocol::{
-    metrics::{ModuleStatus, WarningCode},
     stats::{metric_outlier_indices, summarize},
     Direction, MetricSample, ModuleResult,
 };
@@ -11,6 +11,9 @@ use serde::Deserialize;
 
 const CEILING: u64 = 512 << 20;
 const BUFFER: u64 = 64 << 10;
+// The shortest status accepted by http_status uses a bare LF.
+const STATUS_BYTES: u64 = b"HTTP/1.1 200\n".len() as u64;
+const REQUEST_DEADLINE_NS: u64 = 60_000_000_000;
 const CONNECT: &str = "tcp_connect.mean";
 const LATENCY: &str = "context.latency_attempts";
 const DOWNLOAD: &str = "context.download_attempts";
@@ -40,6 +43,8 @@ struct Path {
     connect_ms: f64,
     tls_ms: f64,
     ttfb_ms: f64,
+    #[serde(rename = "ipv6")]
+    _ipv6: bool,
 }
 
 #[derive(Deserialize)]
@@ -56,10 +61,39 @@ struct Stream {
     start_ns: u64,
     end_ns: u64,
     truncated: bool,
+    #[serde(rename = "ipv6")]
+    _ipv6: bool,
+}
+
+// Do not allow a relabelled endpoint to inherit another route's timings.
+// Only the v3 producer's fixed order gives the primary TLS and TTFB slot
+// and the per-endpoint TCP series their meaning.
+fn check_paths(module: &ModuleResult) -> Result<(), Issue> {
+    let ctx = &module.context;
+    let endpoints = serde_json::json!([
+        {"host":"speed.cloudflare.com","operator":"Cloudflare","role":"Throughput"},
+        {"host":"one.one.one.one","operator":"Cloudflare","role":"LatencyProbe"},
+        {"host":"dns.google","operator":"Google Public DNS","role":"LatencyProbe"},
+        {"host":"dns.quad9.net","operator":"Quad9","role":"LatencyProbe"}
+    ]);
+    if ctx.get("endpoints") != Some(&endpoints) {
+        return Err((CONNECT, "context.endpoints"));
+    }
+    let flag = |key| ctx.get(key).and_then(serde_json::Value::as_bool);
+    match (flag("ipv6_available"), flag("reachability_used_ipv6")) {
+        (Some(true), Some(_)) | (Some(false), Some(false)) => Ok(()),
+        _ => Err((CONNECT, "context.reachability_used_ipv6")),
+    }
+}
+
+/// Allow for summing independently rounded floating-point milliseconds.
+fn fits(elapsed_ms: f64, window_ms: f64) -> bool {
+    window_ms.is_finite() && elapsed_ms <= window_ms * (1.0 + 1e-12)
 }
 
 pub(super) fn check(module: &ModuleResult, workload: super::Profile) -> Result<(), Issue> {
     let ctx = &module.context;
+    check_paths(module)?;
     let transfer = ctx
         .get("transfer")
         .and_then(|v| Transfer::deserialize(v).ok())
@@ -81,7 +115,7 @@ pub(super) fn check(module: &ModuleResult, workload: super::Profile) -> Result<(
     let wanted = (CEILING.saturating_sub(reserve) / (5 * n)).clamp(1 << 20, 8 << 20);
     if transfer.ceiling_bytes != CEILING
         || transfer.bytes_spent > CEILING
-        || !(1..=BUFFER).contains(&transfer.preparation_bytes)
+        || !(STATUS_BYTES..=BUFFER).contains(&transfer.preparation_bytes)
         || transfer.parallel_streams != 4
         || transfer.download_bytes_per_stream != wanted
         || transfer.response_overhead_reserve_bytes != reserve
@@ -89,13 +123,22 @@ pub(super) fn check(module: &ModuleResult, workload: super::Profile) -> Result<(
         return Err((CONNECT, TRANSFER));
     }
     let mut spent = transfer.preparation_bytes + verify_probes(module, &probes)?;
+    // Four probe metrics share one serial loop. Each download group
+    // runs in a separate repetition, with its streams in parallel.
+    let mut elapsed_ms: f64 = probes.iter().map(|p| p.sample.duration_ms).sum();
     let downloads = ctx
         .get("download_attempts")
         .and_then(|v| v.as_object())
         .ok_or(("download.single", DOWNLOAD))?;
+    if downloads
+        .keys()
+        .any(|key| !matches!(key.as_str(), "download.single" | "download.multi"))
+    {
+        return Err(("download.single", DOWNLOAD));
+    }
     for (key, count) in [("download.single", 1), ("download.multi", 4)] {
         let Some(records) = downloads.get(key) else {
-            if spent == CEILING && module.metric(key).is_none() && degraded_for(module, key) {
+            if spent == CEILING && module.metric(key).is_none() && withheld(module, key) {
                 continue;
             }
             return Err((key, DOWNLOAD));
@@ -110,12 +153,14 @@ pub(super) fn check(module: &ModuleResult, workload: super::Profile) -> Result<(
             let sample = attempt.sample;
             if sample.rep != probe.sample.rep
                 || sample.warmup != probe.sample.warmup
-                || sample.duration_ms < 0.0
                 || sample.value != rate
-                || (rate == 0.0 && !sample.warmup && !degraded_for(module, key))
+                || (!sample.warmup
+                    && (rate == 0.0 || sample.duration_ms < 20.0)
+                    && !withheld(module, key))
             {
                 return Err((key, DOWNLOAD));
             }
+            elapsed_ms += sample.duration_ms;
             spent = spent
                 .checked_add(attempt.response_bytes)
                 .ok_or((key, TRANSFER))?;
@@ -128,35 +173,40 @@ pub(super) fn check(module: &ModuleResult, workload: super::Profile) -> Result<(
     if spent != transfer.bytes_spent {
         return Err((CONNECT, TRANSFER));
     }
+    if !fits(elapsed_ms, module.duration_ms) {
+        return Err(("", "duration_ms"));
+    }
     Ok(())
-}
-
-fn degraded_for(module: &ModuleResult, key: &str) -> bool {
-    module.status == ModuleStatus::Degraded
-        && module.warnings.iter().any(|w| {
-            w.code == WarningCode::ValidationFailed && w.metric_key.as_deref() == Some(key)
-        })
 }
 
 /// None is an inconsistent record. Zero is an honest failed attempt.
 fn recompute_rate(attempt: &Attempt, count: usize, wanted: u64) -> Option<f64> {
-    if attempt.streams.len() != count || attempt.response_bytes > count as u64 * (wanted + BUFFER) {
+    if attempt.streams.len() != count {
         return None;
     }
+    // One complete HTTP 200 header with an exact decimal Content-Length
+    // must fit in the opening read alongside the untimed payload.
+    let header =
+        b"HTTP/1.1 200\r\nContent-Length:\r\n\r\n".len() as u64 + u64::from(wanted.ilog10() + 1);
     let mut timed = 0;
-    let mut received = 0;
+    let mut min_bytes = 0;
+    let mut max_bytes = 0;
     let mut end = 0;
     let mut origin = u64::MAX;
     let mut valid = true;
     for slot in &attempt.streams {
         let Some(s) = slot else {
+            // A failed request can lose its phase record after consuming
+            // some or all of its HTTP allowance.
+            max_bytes += wanted + BUFFER;
             valid = false;
             continue;
         };
         let duration = s.end_ns.checked_sub(s.start_ns)?;
         if s.received_bytes > wanted
             || s.timed_bytes > s.received_bytes
-            || s.received_bytes - s.timed_bytes > BUFFER
+            || s.received_bytes - s.timed_bytes > BUFFER - header
+            || duration >= REQUEST_DEADLINE_NS
             || s.truncated != (s.received_bytes < wanted)
         {
             return None;
@@ -165,9 +215,13 @@ fn recompute_rate(attempt: &Attempt, count: usize, wanted: u64) -> Option<f64> {
         origin = origin.min(s.start_ns);
         end = end.max(s.end_ns);
         timed += s.timed_bytes;
-        received += s.received_bytes;
+        min_bytes += s.received_bytes + header;
+        max_bytes += s.timed_bytes + BUFFER;
     }
-    if received > attempt.response_bytes || (origin != u64::MAX && origin != 0) {
+    if !(min_bytes..=max_bytes).contains(&attempt.response_bytes)
+        || (origin != u64::MAX && origin != 0)
+        || !fits(end as f64 / 1e6, attempt.sample.duration_ms)
+    {
         return None;
     }
     if !valid {
@@ -213,24 +267,30 @@ fn verify_probes(module: &ModuleResult, probes: &[Probe]) -> Result<u64, Issue> 
         if probe.sample.warmup != warmup
             || probe.sample.rep as usize != rep
             || probe.response_bytes > 4 * BUFFER
+            || probe.response_bytes < STATUS_BYTES * probe.paths.iter().flatten().count() as u64
+            || (!warmup && probe.sample.duration_ms < 20.0 && !withheld(module, CONNECT))
         {
             return Err((CONNECT, LATENCY));
         }
         spent += probe.response_bytes;
+        let mut serial_ms = 0.0;
         for (path, answer) in paths.iter_mut().zip(&probe.paths) {
             let Some(p) = answer else {
                 failed += 1;
                 continue;
             };
-            if [p.dns_ms, p.connect_ms, p.tls_ms, p.ttfb_ms]
-                .iter()
-                .any(|v| *v < 0.0)
-            {
+            let phases = [p.dns_ms, p.connect_ms, p.tls_ms, p.ttfb_ms];
+            let request_ms: f64 = phases.iter().sum();
+            if phases.iter().any(|v| *v < 0.0) || request_ms >= REQUEST_DEADLINE_NS as f64 / 1e6 {
                 return Err((CONNECT, LATENCY));
             }
+            serial_ms += request_ms;
             if !warmup && p.connect_ms > 0.0 {
                 path.push(p.connect_ms);
             }
+        }
+        if !fits(serial_ms, probe.sample.duration_ms) {
+            return Err((CONNECT, LATENCY));
         }
         let median = |phase: fn(&Path) -> f64| {
             let values: Vec<_> = probe

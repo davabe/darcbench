@@ -2212,6 +2212,200 @@ mod tests {
         assert_eq!(high_variance, [Some("download.single")]);
     }
 
+    // The request double advances body and phase clocks, not Instant::now().
+    // Give the enclosing serial calls matching windows without sleeping.
+    fn set_attempt_ms(
+        module: &mut darcbench_protocol::ModuleResult,
+        key: &str,
+        index: usize,
+        ms: f64,
+    ) {
+        let latency = key == TCP_MEAN.key;
+        let attempts = if latency {
+            module.context.get_mut("latency_attempts").unwrap()
+        } else {
+            &mut module.context.get_mut("download_attempts").unwrap()[key]
+        };
+        attempts[index]["sample"]["duration_ms"] = ms.into();
+        for m in &mut module.metrics {
+            if !m.samples.is_empty()
+                && (m.key == key || (latency && PATH_LATENCY_METRICS.contains(&m.key.as_str())))
+            {
+                m.samples[index].duration_ms = ms;
+            }
+        }
+    }
+
+    fn align_test_clocks(module: &mut darcbench_protocol::ModuleResult) {
+        let mut elapsed_ms = 0.0;
+        for (i, secs) in [1, 1, 9, 2, 8, 3].into_iter().enumerate() {
+            let probe_ms = if i == 0 {
+                16.0 * 999.0
+            } else {
+                (16.0 * i as f64).max(20.0)
+            };
+            for (key, ms) in [
+                (TCP_MEAN.key, probe_ms),
+                ("download.single", f64::from(secs * 1000)),
+                ("download.multi", 1000.0),
+            ] {
+                set_attempt_ms(module, key, i, ms);
+                elapsed_ms += ms;
+            }
+        }
+        module.duration_ms = elapsed_ms;
+        module
+            .warnings
+            .retain(|w| !w.message.contains("below the 20 ms floor"));
+    }
+
+    fn accepts(b: &darcbench_report::Bundle) -> bool {
+        darcbench_report::validate_bundle(b, false).evidence.is_ok()
+    }
+
+    #[test]
+    fn network_clocks_must_fit_the_serial_module_window() {
+        let mut b = simulated_bundle(0);
+        assert!(accepts(&b));
+        b.modules[0].duration_ms -= 0.001;
+        assert!(!accepts(&b));
+    }
+
+    #[test]
+    fn network_duplicate_samples_cannot_hide_an_impossible_phase_clock() {
+        for (key, index, ms) in [
+            (TCP_MEAN.key, 0, 15_983.999),
+            (TCP_MEAN.key, 5, 79.999),
+            ("download.single", 2, 8_999.999),
+            ("download.multi", 0, 999.999),
+        ] {
+            let mut b = simulated_bundle(0);
+            set_attempt_ms(&mut b.modules[0], key, index, ms);
+            assert!(!accepts(&b), "{key}/{index}");
+        }
+    }
+
+    #[test]
+    fn short_measured_network_clock_needs_the_harness_warning() {
+        let mut b = simulated_bundle(0);
+        set_attempt_ms(&mut b.modules[0], TCP_MEAN.key, 1, 19.0);
+        assert!(!accepts(&b));
+        b.modules[0].warnings.push(Warning {
+            code: WarningCode::ValidationFailed,
+            metric_key: Some(TCP_MEAN.key.into()),
+            message: "short measured clock".into(),
+        });
+        b.modules[0].status = darcbench_protocol::metrics::ModuleStatus::Degraded;
+        assert!(accepts(&b));
+    }
+
+    fn reprice(b: &mut darcbench_report::Bundle, key: &str, bytes: u64) {
+        let ctx = &mut b.modules[0].context;
+        let field = match key {
+            "preparation" => &mut ctx.get_mut("transfer").unwrap()["preparation_bytes"],
+            "latency" => &mut ctx.get_mut("latency_attempts").unwrap()[0]["response_bytes"],
+            key => &mut ctx.get_mut("download_attempts").unwrap()[key][0]["response_bytes"],
+        };
+        let old = field.as_u64().unwrap();
+        *field = bytes.into();
+        let spent = &mut ctx.get_mut("transfer").unwrap()["bytes_spent"];
+        *spent = (spent.as_u64().unwrap() - old + bytes).into();
+    }
+
+    #[test]
+    fn response_accounting_includes_received_headers_and_caps_the_opening_read() {
+        let header = b"HTTP/1.1 200\r\nContent-Length:8388608\r\n\r\n".len() as u64;
+        let payload = MAX_DOWNLOAD_BYTES;
+        for (key, min, max) in [
+            ("preparation", 13, READ_CHUNK as u64),
+            ("latency", 4 * 13, 4 * READ_CHUNK as u64),
+            (
+                "download.single",
+                payload + header,
+                payload - 64 + READ_CHUNK as u64,
+            ),
+            (
+                "download.multi",
+                4 * (payload + header),
+                4 * (payload - 64 + READ_CHUNK as u64),
+            ),
+        ] {
+            let mut b = simulated_bundle(0);
+            for (bytes, ok) in [(min - 1, false), (min, true), (max, true), (max + 1, false)] {
+                reprice(&mut b, key, bytes);
+                assert_eq!(accepts(&b), ok, "{key}/{bytes}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_absent_stream_can_still_have_consumed_response_bytes() {
+        let mut b = simulated_bundle(1);
+        let attempt =
+            &mut b.modules[0].context.get_mut("download_attempts").unwrap()["download.multi"][1];
+        let truncated = attempt["streams"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|s| s["truncated"] == true)
+            .unwrap();
+        *truncated = serde_json::Value::Null;
+        assert!(accepts(&b));
+    }
+
+    #[test]
+    fn a_slow_probe_cannot_outlive_its_request_deadline() {
+        let mut b = simulated_bundle(0);
+        // This non-primary TLS time has no effect on the reported medians.
+        set_attempt_ms(&mut b.modules[0], TCP_MEAN.key, 1, 61_000.0);
+        b.modules[0].duration_ms += 61_000.0;
+        let set = |b: &mut darcbench_report::Bundle, ms: f64| {
+            b.modules[0].context.get_mut("latency_attempts").unwrap()[1]["paths"][1]["tls_ms"] =
+                ms.into();
+        };
+        set(&mut b, 59_996.999);
+        assert!(accepts(&b));
+        set(&mut b, 59_997.0);
+        assert!(!accepts(&b));
+    }
+
+    #[test]
+    fn network_evidence_requires_the_declared_path_order_and_address_families() {
+        let b = simulated_bundle(0);
+        let mut reordered = b.clone();
+        reordered.modules[0]
+            .context
+            .get_mut("endpoints")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .swap(1, 2);
+        assert!(!accepts(&reordered));
+        let mut missing = b.clone();
+        missing.modules[0]
+            .context
+            .get_mut("latency_attempts")
+            .unwrap()[1]["paths"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("ipv6");
+        assert!(!accepts(&missing));
+        let mut missing = b.clone();
+        missing.modules[0]
+            .context
+            .get_mut("download_attempts")
+            .unwrap()["download.multi"][2]["streams"][3]["ipv6"] = "false".into();
+        assert!(!accepts(&missing));
+        let mut impossible = b;
+        let ctx = &mut impossible.modules[0].context;
+        ctx.insert("reachability_used_ipv6".into(), true.into());
+        assert!(accepts(&impossible));
+        impossible.modules[0]
+            .context
+            .insert("ipv6_available".into(), false.into());
+        assert!(!accepts(&impossible));
+    }
+
     fn simulated_bundle(failed_reps: u64) -> darcbench_report::Bundle {
         use darcbench_protocol::metrics::ModuleStatus;
 
@@ -2233,6 +2427,7 @@ mod tests {
         module.metrics = output.metrics;
         module.context = output.context;
         module.warnings = output.warnings;
+        align_test_clocks(module);
         module.status = if module.warnings.iter().any(|w| w.code.degrades_result()) {
             ModuleStatus::Degraded
         } else {
