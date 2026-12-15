@@ -13,6 +13,9 @@ import viteConfig from './vite.config';
 export default mergeConfig(
   viteConfig,
   defineConfig({
+    // Run the agent's built-in console against the same mock API as React.
+    // Only Vitest needs access to the two raw files outside this package.
+    server: { fs: { allow: ['.', '../../crates/darcbench-agent/ui'] } },
     test: {
       environment: 'jsdom',
       include: ['src/**/*.test.{ts,tsx}'],

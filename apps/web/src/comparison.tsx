@@ -41,6 +41,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from './api';
 import type { MetricDelta, RunComparison, RunListEntry, RunState } from './types';
+import { formatMeasurement } from './format';
 
 /**
  * Run states that can appear in the picker.
@@ -81,26 +82,9 @@ function describeFailure(caught: unknown, fallback: string): string {
     );
   }
   if (caught instanceof ApiError && caught.status === 401) {
-    return 'Not authenticated. Open the URL the agent printed, including its ?token= parameter.';
+    return 'Not authenticated. Open the URL the agent printed, including its #token= fragment.';
   }
   return caught instanceof Error ? caught.message : fallback;
-}
-
-/**
- * A measurement, printed at a precision that suits its magnitude.
- *
- * One column carries a 0.41 ms fsync and a 12 400 MB/s sequential read. A fixed
- * two decimals renders the first as `0.41` and the second as `12400.00`, which
- * is four digits of noise on one row and a loss of everything interesting on
- * the other. This is presentation only: the value in the bundle is what is
- * true, and the ratio beside it is computed from the full-precision number.
- */
-function formatMeasurement(value: number): string {
-  const magnitude = Math.abs(value);
-  if (magnitude !== 0 && (magnitude < 0.001 || magnitude >= 1e7)) return value.toExponential(2);
-  if (magnitude >= 1000) return value.toFixed(0);
-  if (magnitude >= 1) return value.toFixed(2);
-  return value.toFixed(4);
 }
 
 function formatTimestamp(iso: string | null | undefined): string {
@@ -231,16 +215,24 @@ function TotalChangeTile({ comparison }: { comparison: RunComparison }) {
   // A total is missing whenever a run produced no score - an invalid run, or one
   // whose modules all failed. Saying so is the finding; printing a change
   // against nothing would not be.
-  if (baseline === null || candidate === null || baseline <= 0) {
+  if (baseline === null || candidate === null || baseline <= 0 || candidate <= 0) {
     return (
       <div className="tile">
         <div className="tile-label">Total score change</div>
         <div className="tile-value">—</div>
         <div className="muted">
-          At least one of these runs has no positive total score, so there is no change to state.
-          The metric rows below are unaffected: they are raw measurements and do not depend on the
-          scoring model having produced a total.
+          At least one run has no positive total score.
         </div>
+      </div>
+    );
+  }
+
+  if (!comparison.comparable || comparison.comparability_status !== 'comparable' || comparison.metrics.length === 0) {
+    return (
+      <div className="tile">
+        <div className="tile-label">Total score change</div>
+        <div className="tile-value">—</div>
+        <div className="muted">A score change requires comparable runs with shared metrics.</div>
       </div>
     );
   }
@@ -253,13 +245,7 @@ function TotalChangeTile({ comparison }: { comparison: RunComparison }) {
     <div className="tile">
       <div className="tile-label">Total score change</div>
       <div className={`tile-value ${reading.toneClass}`}>{reading.text}</div>
-      <div className="muted">
-        {reading.word}
-        {comparison.comparable
-          ? ''
-          : ' — these runs are labelled not directly comparable above, and a score difference is' +
-            ' the first thing that becomes meaningless when they are.'}
-      </div>
+      <div className="muted">{reading.word}</div>
     </div>
   );
 }
@@ -298,6 +284,7 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
     () => tally(comparison.metrics),
     [comparison.metrics],
   );
+  const comparable = comparison.comparable && comparison.comparability_status === 'comparable' && rows.length > 0;
 
   return (
     <>
@@ -306,20 +293,16 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
           are not what they look like. */}
       {comparison.comparability_status === 'incomparable' ? (
         <div className="banner" role="note">
-          <strong>Not directly comparable.</strong> The comparison below is still real — these are
-          the measurements both runs produced — but part of the difference is the difference between
-          the runs themselves, not between the machine at two points in time:
+          <strong>Not directly comparable.</strong> Differences in the run conditions may affect the measurements.
           <ul className="reasons">
             {comparison.incomparable_reasons.map((reason) => (
               <li key={reason}>{reason}</li>
             ))}
           </ul>
         </div>
-      ) : comparison.comparability_status === 'unknown' ? (
+      ) : !comparable ? (
         <div className="banner" role="note">
-          <strong>Comparability unknown.</strong> At least one run predates complete signed
-          comparability evidence. The shared measurements are shown, but equality of workload
-          conditions cannot be demonstrated:
+          <strong>Comparability unknown.</strong> There is insufficient evidence to compare these runs directly.
           <ul className="reasons">
             {comparison.comparability_unknown_reasons.map((reason) => (
               <li key={reason}>{reason}</li>
@@ -328,8 +311,8 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
         </div>
       ) : (
         <p className="muted">
-          Same machine, profile, scoring model and agent build: the agent found nothing that would
-          make these two runs disagree for a reason other than the machine.
+          These runs pass the agent’s comparability checks. Matching recorded conditions cannot
+          establish machine identity or explain the cause of a change.
         </p>
       )}
 
@@ -352,14 +335,14 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
       </div>
 
       <p className="muted">
-        Change is <strong>direction-adjusted</strong>: a positive change always means the candidate
-        did better, whichever way the metric runs. A throughput that rose and a latency that fell
-        both read as a gain, so no row has to be reinterpreted against the meaning of its unit.
-        {rows.length > 0 && (
+        Changes are <strong>direction-adjusted</strong>. Positive values indicate higher throughput
+        or lower latency. These percentages describe the observed values without testing statistical
+        significance.
+        {comparable && (
           <>
             {' '}
             {rows.length} {rows.length === 1 ? 'metric' : 'metrics'} lined up — {better} better,{' '}
-            {worse} worse, {unchanged} unchanged — largest regression first.
+            {worse} worse, {unchanged} unchanged at the displayed precision.
           </>
         )}
       </p>
@@ -385,13 +368,7 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
             {rows.length === 0 && (
               <tr>
                 <td colSpan={5} className="muted">
-                  No metric appears in both runs as a positive measurement, so there is nothing to
-                  line up.
-                  {comparison.unmatched.length > 0
-                    ? ' Every metric either run did produce is named below, under “Not compared”.'
-                    : ' Neither run left any metric in the index, which usually means both bundles' +
-                      ' were written by an agent that did not index metrics, or that every module' +
-                      ' failed.'}
+                  No shared metric has compatible positive measurements.
                 </td>
               </tr>
             )}
@@ -405,7 +382,7 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
                 <td className="num">{formatMeasurement(row.baseline)}</td>
                 <td className="num">{formatMeasurement(row.candidate)}</td>
                 <td className="num">
-                  <ChangeCell reading={row.reading} />
+                  {comparable ? <ChangeCell reading={row.reading} /> : row.reading.text}
                 </td>
                 <td>{row.unit}</td>
               </tr>
@@ -437,10 +414,8 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
       )}
 
       <p className="muted">
-        Only the first cycle of each run is compared. A cycling profile’s later cycles measure a
-        machine that has already been under load for an hour, so lining cycle 7 of one run up
-        against cycle 2 of another would compare two different questions; what an endurance run
-        retained is its own published number.
+        Metric rows compare the first cycle of each run. For cycling profiles the total score can
+        reflect a later cycle. See each report for sustained performance.
       </p>
     </>
   );

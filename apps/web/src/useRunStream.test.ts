@@ -15,6 +15,7 @@ import type { DarcEvent } from './types';
 import { EVENT_KINDS } from './types';
 import {
   category,
+  metric,
   moduleCompleted,
   moduleStarted,
   moduleWarning,
@@ -45,7 +46,7 @@ describe('the event fold', () => {
     expect(view.state).toBe('completed');
     expect(view.profile).toBe('quick');
     expect(view.moduleTotal).toBe(2);
-    expect(view.risk).toBe('heavy_load');
+    expect(view.preflight?.risk).toBe('heavy_load');
     expect(view.results).toHaveLength(1);
     expect(view.total).toBe(900);
     expect(view.scoresFinal).toBe(true);
@@ -77,14 +78,14 @@ describe('the event fold', () => {
     const view = fold([sample(0, { value: 1 }), sample(1, { value: 2 }), sample(2, { key: 'other', value: 3 })]);
 
     expect(view.liveMetrics.size).toBe(2);
-    expect(view.liveMetrics.get('hash.single')?.value).toBe(2);
+    expect([...view.liveMetrics.values()].find((row) => row.key === 'hash.single')?.value).toBe(2);
   });
 
-  it('fails the run when preflight blocks it, and logs that as an error', () => {
+  it('keeps listening for the terminal verdict when preflight blocks the run', () => {
     const view = fold([runCreated(0), preflightCompleted(1, false)]);
 
-    expect(view.state).toBe('failed');
-    expect(view.preflightPassed).toBe(false);
+    expect(view.state).toBe('finalizing');
+    expect(view.preflight?.passed).toBe(false);
     expect(view.log.at(-1)?.severity).toBe('error');
     expect(view.log.at(-1)?.text).toContain('BLOCKED');
   });
@@ -94,6 +95,15 @@ describe('the event fold', () => {
 
     expect(view.scoresFinal).toBe(false);
     expect(view.uncalibrated).toBe(true);
+  });
+
+  it('separates missing host counters from cgroup usage', () => {
+    const view = fold([{ ...telemetry(0), cpu_unavailable: true,
+      cgroup_cpu: { usage_usec: 4200, elapsed_usec: 2000, throttled_periods: 3 } }]);
+    expect(view.latest).toMatchObject({ cpuBusy: null, cpuExternal: null, cpuSteal: null,
+      cgroupCpus: 2.1, throttledPeriods: 3 });
+    const partial = fold([{ ...telemetry(1, 7), cpu_external_unavailable: true }]);
+    expect(partial.latest).toMatchObject({ cpuBusy: 7, cpuExternal: null });
   });
 
   it(`bounds telemetry to the last ${TELEMETRY_WINDOW} points`, () => {
@@ -129,6 +139,8 @@ describe('the event fold', () => {
 
 /** Enough of `EventSource` to drive the hook: named listeners, open, error, close. */
 class FakeEventSource {
+  static CLOSED = 2;
+  readyState = 0;
   static instances: FakeEventSource[] = [];
   readonly listeners = new Map<string, ((event: MessageEvent<string>) => void)[]>();
   onopen: (() => void) | null = null;
@@ -172,7 +184,7 @@ describe('useRunStream', () => {
 
   function connected() {
     const hook = renderHook(() => useRunStream());
-    act(() => hook.result.current.connect('run_abc'));
+    act(() => hook.result.current.connect(runCreated(0).run_id));
     const source = FakeEventSource.instances.at(-1)!;
     return { hook, source };
   }
@@ -180,7 +192,7 @@ describe('useRunStream', () => {
   it('subscribes to the run’s event URL and to every named event kind', () => {
     const { source } = connected();
 
-    expect(source.url).toBe('/api/v1/runs/run_abc/events');
+    expect(source.url).toBe(`./api/v1/runs/${runCreated(0).run_id}/events`);
     expect([...source.listeners.keys()].sort()).toEqual([...EVENT_KINDS].sort());
   });
 
@@ -246,7 +258,33 @@ describe('useRunStream', () => {
     expect(source.closed).toBe(false);
   });
 
-  it('merges live values with final results, final winning', () => {
+  it('replays a permanently closed cursor once and warns if a gap remains', () => {
+    const { hook, source } = connected();
+    act(() => {
+      source.emit(runCreated(0));
+      source.readyState = FakeEventSource.CLOSED;
+      source.onerror?.();
+    });
+    const replay = FakeEventSource.instances.at(-1)!;
+    expect(replay).not.toBe(source);
+    expect(replay.url).toBe(source.url);
+    act(() => replay.emit(runCompleted(10)));
+    expect(hook.result.current.view.state).toBe('completed');
+    expect(hook.result.current.view.incomplete).toBe(true);
+  });
+
+  it('stops retrying a permanently unavailable stream', () => {
+    const { hook } = connected();
+    for (let index = 0; index < 2; index++) {
+      const current = FakeEventSource.instances.at(-1)!;
+      current.readyState = FakeEventSource.CLOSED;
+      act(() => current.onerror?.());
+    }
+    expect(FakeEventSource.instances).toHaveLength(2);
+    expect(hook.result.current.view.streamClosed).toBe(true);
+  });
+
+  it('replaces live values with final results, removing withheld measurements', () => {
     const { hook, source } = connected();
 
     act(() => {
@@ -257,9 +295,65 @@ describe('useRunStream', () => {
     });
 
     const metrics = hook.result.current.metrics;
-    expect(metrics.map((m) => m.key)).toEqual(['hash.single', 'live.only']);
+    expect(metrics.map((m) => m.key)).toEqual(['hash.single']);
     expect(metrics[0]?.value).toBe(120);
     expect('summary' in metrics[0]!).toBe(true);
+  });
+
+  it('preserves shared keys across modules and cycles, even during a new live sample', () => {
+    const { hook, source } = connected();
+    const completed = (seq: number, id: string, cycle: number) => {
+      const event = moduleCompleted(seq, [metric('startup.cold', seq + 1)]);
+      event.result.module.id = id;
+      event.result.cycle = cycle;
+      return event;
+    };
+    act(() => {
+      source.emit(completed(0, 'runtime.node', 0));
+      source.emit(completed(1, 'runtime.php', 0));
+      source.emit({ ...sample(2, { key: 'startup.cold' }), module: 'runtime.node' });
+      vi.advanceTimersByTime(FLUSH_MS);
+    });
+    expect(hook.result.current.metrics.map((row) => row.cycle)).toEqual([0, null, 0]);
+    act(() => {
+      source.emit(completed(3, 'runtime.node', 1));
+      source.emit(sample(4));
+      source.emit({ ...moduleStarted(5), type: 'module.failed', error: 'failed', fatal: false });
+      vi.advanceTimersByTime(FLUSH_MS);
+    });
+    expect(hook.result.current.metrics.map((row) => [row.module, row.cycle, row.value])).toEqual([
+      ['runtime.node', 0, 1], ['runtime.node', 1, 4], ['runtime.php', 0, 2],
+    ]);
+  });
+
+  it('ignores foreign frames and flags a missing sequence', () => {
+    const { hook, source } = connected();
+    act(() => {
+      source.emit({ ...runCompleted(0), run_id: 'another' });
+      source.emit({ ...runCompleted(0), protocol: 'future' });
+      source.emit(runCreated(1));
+      vi.advanceTimersByTime(FLUSH_MS);
+    });
+    expect(hook.result.current.view.incomplete).toBe(true);
+    expect(hook.result.current.view.verdict).toBeNull();
+    expect(source.closed).toBe(false);
+  });
+
+  it('waits for the final score and verdict after a failed preflight', () => {
+    const { hook, source } = connected();
+    act(() => {
+      source.emit(runCreated(0));
+      source.emit(preflightCompleted(1, false));
+      vi.advanceTimersByTime(FLUSH_MS);
+    });
+    expect(source.closed).toBe(false);
+    act(() => {
+      source.emit(score(2, true, [], null));
+      source.emit({ ...runCompleted(3), state: 'failed' });
+    });
+    expect(hook.result.current.view.state).toBe('failed');
+    expect(hook.result.current.view.scoresFinal).toBe(true);
+    expect(source.closed).toBe(true);
   });
 
   it('closes the stream on unmount', () => {

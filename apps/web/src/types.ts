@@ -73,6 +73,8 @@ export interface Warning {
 
 export interface ModuleResult {
   module: ModuleRef;
+  /** Zero-based. Older, single-pass results omitted this field. */
+  cycle?: number;
   status: 'completed' | 'degraded' | 'failed' | 'cancelled' | 'skipped';
   duration_ms: number;
   metrics: Metric[];
@@ -86,6 +88,18 @@ export interface PreflightFinding {
   severity: Severity;
   message: string;
   blocking: boolean;
+}
+
+/** Both POST /preflight and the check repeated at run start return these fields. */
+export interface PreflightCompleted {
+  risk: RiskClass;
+  passed: boolean;
+  findings: PreflightFinding[];
+  estimated_duration_s: number;
+  estimated_bytes_written: number;
+  estimated_network_bytes: number;
+  estimated_peak_memory_bytes: number;
+  estimated_write_volume_bytes: number;
 }
 
 export interface CategoryScore {
@@ -114,17 +128,7 @@ export type DarcEvent =
       environment_digest: string;
     })
   | (Base & { type: 'run.preflight.started'; checks: string[] })
-  | (Base & {
-      type: 'run.preflight.completed';
-      risk: RiskClass;
-      passed: boolean;
-      findings: PreflightFinding[];
-      estimated_duration_s: number;
-      estimated_bytes_written: number;
-      estimated_network_bytes: number;
-      estimated_peak_memory_bytes: number;
-      estimated_write_volume_bytes: number;
-    })
+  | (Base & PreflightCompleted & { type: 'run.preflight.completed' })
   | (Base & {
       type:
         | 'module.queued'
@@ -153,6 +157,15 @@ export type DarcEvent =
       module: string | null;
       cpu_busy_pct: number;
       cpu_external_busy_pct: number;
+      cpu_unavailable?: boolean;
+      cpu_external_unavailable?: boolean;
+      cgroup_cpu?: {
+        elapsed_usec: number;
+        usage_usec: number;
+        periods?: number;
+        throttled_periods?: number;
+        throttled_usec?: number;
+      };
       cpu_steal_pct: number;
       cpu_iowait_pct: number;
       load1: number;
@@ -161,6 +174,8 @@ export type DarcEvent =
       swap_used_bytes: number;
       cpu_freq_mhz: number | null;
       cpu_temp_c: number | null;
+      cpu_critical_margin_c?: number;
+      cpu_critical_margin_partial?: boolean;
       psi_cpu_some_avg10: number | null;
       disk_read_bytes_per_s: number;
       disk_write_bytes_per_s: number;
@@ -251,7 +266,7 @@ export interface RunListEntry {
   created_at: string;
   finished_at?: string | null;
   modules: string[];
-  /** Fraction in `[0, 1]`, derived from completed modules rather than elapsed time. */
+  /** Fraction of modules completed or degraded in the current or last pass. */
   progress: number;
   total_score?: number | null;
   result_state?: ResultState | null;

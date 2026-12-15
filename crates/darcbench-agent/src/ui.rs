@@ -110,6 +110,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundled_dashboard_contains_its_local_script_and_stylesheet() {
+        if has_bundled_ui() {
+            let asset = |name: &str| {
+                EMBEDDED_UI
+                    .iter()
+                    .find(|(route, _, _)| *route == name)
+                    .expect("missing public dashboard asset")
+            };
+            let html = std::str::from_utf8(asset("/index.html").2).unwrap();
+            for route in ["/assets/app.js", "/assets/index.css"] {
+                assert!(html.contains(&format!("\".{route}\"")));
+                assert!(!asset(route).2.is_empty());
+            }
+            assert_eq!(EMBEDDED_UI.len(), 3);
+        }
+    }
+
+    #[test]
     fn root_resolves_to_the_spa_entry_point() {
         assert_eq!(normalise("/"), "/index.html");
         assert_eq!(normalise(""), "/index.html");

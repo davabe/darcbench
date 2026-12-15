@@ -11,7 +11,7 @@ import {
 } from './components';
 import { RunComparisonPanel } from './comparison';
 import { CategoryBalancePanel } from './radar';
-import type { AgentMeta, Inventory, ProfileInfo } from './types';
+import type { AgentMeta, Inventory, PreflightCompleted, ProfileInfo } from './types';
 import { useRunStream } from './useRunStream';
 
 type Phase = 'connecting' | 'ready' | 'error';
@@ -23,6 +23,8 @@ export default function App() {
   const [inventory, setInventory] = useState<Inventory | null>(null);
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
   const [selected, setSelected] = useState<string>('quick');
+  const [canControl, setCanControl] = useState(false);
+  const [preview, setPreview] = useState<PreflightCompleted | null>(null);
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -40,23 +42,27 @@ export default function App() {
           // otherwise a failed exchange would leave no way back in.
           scrubUrl();
         }
-        const [agentMeta, profileList, inv] = await Promise.all([
+        const [agentMeta, profileList, inv, runs] = await Promise.all([
           api.meta(),
           api.profiles(),
           api.inventory(),
+          api.runs(),
         ]);
         if (cancelled) return;
         setMeta(agentMeta);
         setProfiles(profileList);
         setInventory(inv.inventory);
+        const active = runs.find((run) => ['created', 'preflight', 'running', 'finalizing'].includes(run.state));
         const firstAvailable = profileList.find((p) => p.available);
-        if (firstAvailable) setSelected(firstAvailable.key);
+        setCanControl(Boolean(token));
+        if (active) connect(active.run_id);
+        if (firstAvailable) setSelected(active?.profile ?? firstAvailable.key);
         setPhase('ready');
       } catch (caught) {
         if (cancelled) return;
         const message =
           caught instanceof ApiError && caught.status === 401
-            ? 'Not authenticated. Open the URL the agent printed, including its ?token= parameter.'
+            ? 'Not authenticated. Open the URL the agent printed, including its #token= fragment.'
             : caught instanceof Error
               ? caught.message
               : 'Could not reach the agent.';
@@ -68,20 +74,51 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [connect]);
 
-  const start = useCallback(async () => {
+  const running = ['created', 'preflight', 'running', 'finalizing'].includes(view.state);
+  const finished = view.state === 'completed' || view.state === 'failed' || view.state === 'cancelled';
+  const canCheck = canControl && !running && !busy && profiles.some((p) => p.key === selected && p.available);
+  const blocked = preview?.findings.some((finding) => finding.blocking);
+  const canOverride = preview?.risk === 'production_risk' && !preview.passed && !blocked &&
+    preview.findings.some((finding) => finding.severity === 'warning');
+  const canStart = canCheck && !blocked && (preview?.passed || (canOverride && acknowledged));
+
+  function resetPreview() {
+    setPreview(null);
+    setAcknowledged(false);
+  }
+
+  async function checkPlan() {
+    if (!canCheck) return;
+    resetPreview();
     setBusy(true);
     setError(null);
     try {
-      const run = await api.startRun(selected, acknowledged);
+      setPreview(await api.preflight(selected));
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : 'Could not check the plan.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function start() {
+    if (!canStart) return;
+    // Consent is single-use, even if a conflicting run or a network error
+    // prevents the request from succeeding.
+    resetPreview();
+    setBusy(true);
+    setError(null);
+    try {
+      const run = await api.startRun(selected, canOverride && acknowledged);
       connect(run.run_id);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not start the run.');
     } finally {
       setBusy(false);
     }
-  }, [selected, acknowledged, connect]);
+  }
 
   const cancel = useCallback(async () => {
     if (!view.runId) return;
@@ -94,9 +131,6 @@ export default function App() {
       setBusy(false);
     }
   }, [view.runId]);
-
-  const running = view.state === 'running' || view.state === 'preflight' || view.state === 'created';
-  const finished = view.state === 'completed' || view.state === 'failed' || view.state === 'cancelled';
 
   if (phase === 'connecting') {
     return (
@@ -154,9 +188,9 @@ export default function App() {
               <dd>{inventory.cpu.governor ?? 'not exposed'}</dd>
             </div>
           </dl>
-          {inventory.platform.scope === 'Container' && (
+          {inventory.platform.scope === 'container' && (
             <p className="muted">
-              Measurements will describe this container, not the host, and are labelled accordingly.
+              Measurements describe the resources available inside this container.
             </p>
           )}
           {inventory.software.production_signals.length > 0 && (
@@ -169,14 +203,24 @@ export default function App() {
 
       <section className="panel" aria-labelledby="control-heading">
         <h2 id="control-heading">Run control</h2>
+        {phase === 'ready' && !canControl && (
+          <p className="banner" role="note">
+            Read-only session. Reopen the original agent URL with its token to start or cancel a run.
+          </p>
+        )}
         <div className="controls">
           <label htmlFor="profile">Profile</label>
           <select
             id="profile"
             value={selected}
-            disabled={running || busy}
-            onChange={(event) => setSelected(event.target.value)}
+            disabled={!canControl || running || busy}
+            onChange={(event) => {
+              resetPreview();
+              setError(null);
+              setSelected(event.target.value);
+            }}
           >
+            {running && !profiles.some((p) => p.key === selected) && <option>{selected}</option>}
             {profiles.map((profile) => (
               <option key={profile.key} value={profile.key} disabled={!profile.available}>
                 {profile.key} · {profile.nominal_minutes[0]}–{profile.nominal_minutes[1]} min
@@ -185,30 +229,62 @@ export default function App() {
             ))}
           </select>
 
-          <button className="primary" onClick={start} disabled={running || busy}>
+          <button onClick={checkPlan} disabled={!canCheck}>
+            Check preflight
+          </button>
+        </div>
+        {selected === 'standard_local' && (
+          <p className="muted">
+            Standard sampling for CPU, memory, storage and loopback web. No external transfers.
+            Saved as Custom and excluded from standard rankings.
+          </p>
+        )}
+        {selected === 'quick' && (
+          <p className="muted">
+            Quick measures CPU, memory and storage with five repetitions. Use it for an initial
+            check. Standard sampling provides more observations for comparisons.
+          </p>
+        )}
+        {preview && (
+          <>
+            <RiskPanel check={preview} heading={`Preflight preview · ${selected}`} />
+            <p className="muted">The agent repeats these checks when you start.</p>
+            {canOverride ? (
+              <label className="ack">
+                <input
+                  type="checkbox"
+                  checked={acknowledged}
+                  disabled={!canCheck}
+                  onChange={(event) => setAcknowledged(event.target.checked)}
+                />
+                I accept the production risk and want to proceed despite warnings for this run.
+              </label>
+            ) : (blocked || !preview.passed) && (
+              <p role="alert">Preflight blocked this plan. Resolve the findings and check again.</p>
+            )}
+          </>
+        )}
+        <div className="controls">
+          <button className="primary" onClick={start} disabled={!canStart}>
             Start benchmark
           </button>
-          <button className="danger" onClick={cancel} disabled={!running || busy}>
+          <button className="danger" onClick={cancel} disabled={!canControl || !running || busy || view.state === 'finalizing'}>
             Cancel
           </button>
 
           <span className={`status status-${view.state}`} role="status" aria-live="polite">
             {view.state}
-            {running ? (view.connected ? ' · streaming' : ' · reconnecting') : ''}
+            {running && (view.connected ? ' · streaming' : view.streamClosed ? ' · disconnected' : ' · reconnecting')}
           </span>
+          {running && view.streamClosed && view.runId && (
+            <button onClick={() => connect(view.runId!)}>Reconnect to run</button>
+          )}
         </div>
 
-        <label className="ack">
-          <input
-            type="checkbox"
-            checked={acknowledged}
-            disabled={running}
-            onChange={(event) => setAcknowledged(event.target.checked)}
-          />
-          Proceed despite preflight warnings (this machine may be serving live traffic)
-        </label>
-
-        <progress value={view.progress} max={1} aria-label="Run progress" />
+        {view.incomplete && (
+          <p className="banner" role="alert">Some events are missing. Use the final report for complete results.</p>
+        )}
+        <progress value={view.progress} max={1} aria-label="Module progress" />
         {view.currentModule && (
           <p className="muted">
             {view.currentModule}
@@ -231,11 +307,9 @@ export default function App() {
         )}
       </section>
 
-      <RiskPanel
-        risk={view.risk}
-        findings={view.findings}
-        estimatedSeconds={view.estimatedSeconds}
-      />
+      {!preview && view.preflight && (
+        <RiskPanel check={view.preflight} heading={`Run preflight · ${view.profile ?? view.runId}`} />
+      )}
 
       <ScoreBoard
         total={view.total}
@@ -270,8 +344,8 @@ export default function App() {
       <EventLog lines={view.log} />
 
       <footer className="foot">
-        DARCBench · Tombatossals Softworks LLC · raw measurements are reproducible from the
-        result bundle; scores are derived and can be recomputed from it.
+        DARCBench · Tombatossals Softworks LLC · the result bundle records the raw samples
+        used to compute the scores.
       </footer>
     </main>
   );

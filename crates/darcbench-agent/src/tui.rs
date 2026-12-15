@@ -201,7 +201,16 @@ impl Phase {
     }
 }
 
-/// A live metric and the tail of its samples.
+/// Samples lack a cycle on the wire. Only the completed result can identify
+/// the cycle, so live and finalized tracks always have separate identities.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct MetricKey {
+    module: ModuleId,
+    cycle: Option<u32>,
+    key: String,
+}
+
+/// A live sample or final median and the tail of its samples.
 #[derive(Clone, Debug, Default)]
 struct MetricTrack {
     value: f64,
@@ -234,7 +243,7 @@ enum Severity {
 struct View {
     profile: Profile,
     modules: Vec<ModuleRow>,
-    metrics: BTreeMap<String, MetricTrack>,
+    metrics: BTreeMap<MetricKey, MetricTrack>,
     telemetry: VecDeque<TelemetryPoint>,
     log: VecDeque<(Severity, String)>,
     categories: Vec<(String, f64)>,
@@ -258,9 +267,9 @@ struct View {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct TelemetryPoint {
-    cpu_busy: f64,
-    cpu_external: f64,
-    cpu_steal: f64,
+    cpu_busy: Option<f64>,
+    cpu_external: Option<f64>,
+    cpu_steal: Option<f64>,
     mem_used: u64,
     mem_total: u64,
     load1: f64,
@@ -302,12 +311,24 @@ impl View {
         self.modules.iter_mut().find(|row| &row.id == id)
     }
 
+    fn clear_module(&mut self, module: &ModuleId) {
+        self.metrics.retain(|key, _| &key.module != module);
+    }
+
     /// Folds one envelope. Out-of-order and replayed envelopes are ignored by
     /// sequence number, which is the same rule the browser client applies.
     fn fold(&mut self, envelope: &Envelope) {
         if let Some(seen) = self.last_seq {
             if envelope.seq <= seen {
                 return;
+            }
+            if envelope.seq > seen + 1 {
+                // If replay was truncated we may have missed a cycle boundary.
+                self.metrics.clear();
+                self.note(
+                    Severity::Warning,
+                    "Event gap. Metric charts restarted.".into(),
+                );
             }
         }
         self.last_seq = Some(envelope.seq);
@@ -331,23 +352,36 @@ impl View {
                 self.state = if preflight.passed {
                     RunState::Running
                 } else {
-                    RunState::Failed
+                    // The agent still prepares the report and terminal verdict.
+                    RunState::Finalizing
                 };
-                for finding in &preflight
-                    .findings
-                    .iter()
-                    .filter(|f| f.blocking)
-                    .collect::<Vec<_>>()
-                {
-                    self.note(
-                        Severity::Error,
-                        format!("{}: {}", finding.check, finding.message),
-                    );
+                // Production risk can prevent a start on warnings alone.
+                // Keep hard blockers last since the footer shows one line.
+                for blocking in [false, true] {
+                    for finding in preflight.findings.iter().filter(|f| f.blocking == blocking) {
+                        use darcbench_protocol::events::Severity as FindingSeverity;
+                        let severity = match finding.severity {
+                            FindingSeverity::Info if !blocking => continue,
+                            FindingSeverity::Warning if !blocking => Severity::Warning,
+                            _ => Severity::Error,
+                        };
+                        self.note(severity, format!("{}: {}", finding.check, finding.message));
+                    }
                 }
             }
             Event::ModuleQueued(life) => {
+                // The progress bar describes one pass over the module set.
+                // Never carry 100% or a previous pass's series into the next.
+                if life.index == 0 {
+                    self.metrics.clear();
+                    for row in &mut self.modules {
+                        row.phase = Phase::Queued;
+                        row.progress = 0.0;
+                    }
+                }
                 if let Some(row) = self.row_mut(&life.module.id) {
                     row.phase = Phase::Queued;
+                    row.progress = 0.0;
                 }
             }
             Event::ModulePreparing(life) => {
@@ -361,8 +395,10 @@ impl View {
                 }
             }
             Event::ModuleStarted(life) => {
+                self.clear_module(&life.module.id);
                 if let Some(row) = self.row_mut(&life.module.id) {
                     row.phase = Phase::Running;
+                    row.progress = 0.0;
                 }
                 self.state = RunState::Running;
             }
@@ -385,7 +421,12 @@ impl View {
                 }
                 self.metric_clock = self.metric_clock.wrapping_add(1);
                 let stamp = self.metric_clock;
-                let track = self.metrics.entry(sample.metric_key.clone()).or_default();
+                let key = MetricKey {
+                    module: sample.module.clone(),
+                    cycle: None,
+                    key: sample.metric_key.clone(),
+                };
+                let track = self.metrics.entry(key).or_default();
                 track.value = sample.value;
                 track.unit.clone_from(&sample.unit);
                 track.rep = sample.rep;
@@ -400,9 +441,11 @@ impl View {
                     self.telemetry.pop_front();
                 }
                 self.telemetry.push_back(TelemetryPoint {
-                    cpu_busy: telemetry.cpu_busy_pct,
-                    cpu_external: telemetry.cpu_external_busy_pct,
-                    cpu_steal: telemetry.cpu_steal_pct,
+                    cpu_busy: (!telemetry.cpu_unavailable).then_some(telemetry.cpu_busy_pct),
+                    cpu_external: (!telemetry.cpu_unavailable
+                        && !telemetry.cpu_external_unavailable)
+                        .then_some(telemetry.cpu_external_busy_pct),
+                    cpu_steal: (!telemetry.cpu_unavailable).then_some(telemetry.cpu_steal_pct),
                     mem_used: telemetry.mem_used_bytes,
                     mem_total: telemetry.mem_total_bytes,
                     load1: telemetry.load1,
@@ -418,6 +461,39 @@ impl View {
             }
             Event::ModuleCompleted(completed) => {
                 let result = &completed.result;
+                // A live sample can later be withheld. Build the final rows
+                // only from the module's actual result, including its median.
+                self.clear_module(&result.module.id);
+                for metric in &result.metrics {
+                    let key = MetricKey {
+                        module: result.module.id.clone(),
+                        cycle: Some(result.cycle),
+                        key: metric.key.clone(),
+                    };
+                    self.metric_clock = self.metric_clock.wrapping_add(1);
+                    let mut history = VecDeque::new();
+                    for sample in metric
+                        .samples
+                        .iter()
+                        .rev()
+                        .filter(|sample| {
+                            !sample.warmup && sample.value.is_finite() && sample.value > 0.0
+                        })
+                        .take(HISTORY)
+                    {
+                        history.push_front(sample.value);
+                    }
+                    self.metrics.insert(
+                        key,
+                        MetricTrack {
+                            value: metric.value,
+                            unit: metric.unit.clone(),
+                            history,
+                            updated: self.metric_clock,
+                            ..MetricTrack::default()
+                        },
+                    );
+                }
                 if let Some(row) = self.row_mut(&result.module.id) {
                     row.phase = Phase::Done(result.status);
                     row.progress = 1.0;
@@ -432,6 +508,7 @@ impl View {
                 );
             }
             Event::ModuleFailed(failed) => {
+                self.clear_module(&failed.module.id);
                 if let Some(row) = self.row_mut(&failed.module.id) {
                     row.phase = Phase::Done(ModuleStatus::Failed);
                 }
@@ -441,6 +518,7 @@ impl View {
                 );
             }
             Event::ModuleCancelled(life) => {
+                self.clear_module(&life.module.id);
                 if let Some(row) = self.row_mut(&life.module.id) {
                     row.phase = Phase::Done(ModuleStatus::Cancelled);
                 }
@@ -456,9 +534,11 @@ impl View {
                 self.scores_final = !score.provisional;
             }
             Event::RunCompleted(completed) => {
+                self.metrics.retain(|key, _| key.cycle.is_some());
                 self.state = completed.state;
             }
             Event::RunInvalidated(_) => {
+                self.metrics.retain(|key, _| key.cycle.is_some());
                 self.state = RunState::Failed;
             }
             _ => {}
@@ -500,15 +580,8 @@ fn sparkline(values: &VecDeque<f64>, cells: usize) -> String {
     if values.is_empty() {
         return " ".repeat(cells);
     }
-    let tail: Vec<f64> = values
-        .iter()
-        .rev()
-        .take(cells)
-        .rev()
-        .copied()
-        .filter(|v| v.is_finite())
-        .collect();
-    if tail.is_empty() {
+    let tail: Vec<f64> = values.iter().rev().take(cells).rev().copied().collect();
+    if tail.iter().all(|v| !v.is_finite()) {
         return " ".repeat(cells);
     }
     let min = tail.iter().copied().fold(f64::INFINITY, f64::min);
@@ -519,6 +592,10 @@ fn sparkline(values: &VecDeque<f64>, cells: usize) -> String {
         out.push(' ');
     }
     for value in &tail {
+        if !value.is_finite() {
+            out.push(' ');
+            continue;
+        }
         // A flat series is drawn mid-height rather than at the floor: a run of
         // identical values is steady, not zero, and drawing it as an empty
         // trough reads as a stall.
@@ -1020,14 +1097,18 @@ fn render_telemetry(frame: &mut Frame<'_>, area: Rect, view: &View) {
     // coloured by threshold rather than by category: anything sustained above a
     // few percent is competition for the measurement, which is why the watchdog
     // reads this field. See `TelemetryEvent::cpu_external_busy_pct`.
-    let external_colour = if latest.cpu_external > 5.0 {
+    let percent =
+        |value: Option<f64>| value.map_or_else(|| "   n/a".to_string(), |v| format!("{v:>5.1}%"));
+    let external_colour = if latest.cpu_external.is_none() {
+        palette::DIM
+    } else if latest.cpu_external.is_some_and(|v| v > 5.0) {
         palette::BAD
-    } else if latest.cpu_external > 1.0 {
+    } else if latest.cpu_external.is_some_and(|v| v > 1.0) {
         palette::WARN
     } else {
         palette::OK
     };
-    let steal_colour = if latest.cpu_steal > 2.0 {
+    let steal_colour = if latest.cpu_steal.is_some_and(|v| v > 2.0) {
         palette::BAD
     } else {
         palette::DIM
@@ -1036,20 +1117,20 @@ fn render_telemetry(frame: &mut Frame<'_>, area: Rect, view: &View) {
     let mut lines = vec![
         telemetry_line(
             "cpu",
-            &sparkline(&series(|p| p.cpu_busy), cells),
-            &format!("{:>5.1}%", latest.cpu_busy),
+            &sparkline(&series(|p| p.cpu_busy.unwrap_or(f64::NAN)), cells),
+            &percent(latest.cpu_busy),
             palette::CYAN,
         ),
         telemetry_line(
             "external",
-            &sparkline(&series(|p| p.cpu_external), cells),
-            &format!("{:>5.1}%", latest.cpu_external),
+            &sparkline(&series(|p| p.cpu_external.unwrap_or(f64::NAN)), cells),
+            &percent(latest.cpu_external),
             external_colour,
         ),
         telemetry_line(
             "steal",
-            &sparkline(&series(|p| p.cpu_steal), cells),
-            &format!("{:>5.1}%", latest.cpu_steal),
+            &sparkline(&series(|p| p.cpu_steal.unwrap_or(f64::NAN)), cells),
+            &percent(latest.cpu_steal),
             steal_colour,
         ),
         telemetry_line(
@@ -1140,14 +1221,14 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, view: &View) {
     // Borders, the four fixed columns and the four inter-column gaps. Drawing a
     // fixed-width sparkline into a flexible column would either clip it or
     // leave a gap, so the glyph count is derived from the space it actually got.
-    let spark_cells = (area.width as usize)
-        .saturating_sub(2 + 30 + 12 + 8 + 8 + 4)
-        .clamp(6, HISTORY);
+    let flexible = area.width.saturating_sub(2 + 12 + 8 + 11 + 4);
+    let label_width = flexible.saturating_sub(6).clamp(30, 48);
+    let spark_cells = usize::from(flexible.saturating_sub(label_width)).min(HISTORY);
 
     // Newest-first, then alphabetical as the tie-break so the order is stable
     // across frames while nothing is arriving - a table that reshuffled itself
     // every tick would be unreadable.
-    let mut ordered: Vec<(&String, &MetricTrack)> = view.metrics.iter().collect();
+    let mut ordered: Vec<_> = view.metrics.iter().collect();
     ordered.sort_by(|(left_key, left), (right_key, right)| {
         right
             .updated
@@ -1159,8 +1240,19 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, view: &View) {
         .into_iter()
         .take(capacity)
         .map(|(key, track)| {
+            let module = Span::styled(key.module.to_string(), Style::default().fg(palette::DIM));
+            let metric = Span::styled(key.key.clone(), Style::default().fg(palette::FG));
+            let (label, height) = if module.width() + metric.width() < usize::from(label_width) {
+                (vec![Line::from(vec![module, Span::raw(" "), metric])], 1)
+            } else {
+                (vec![Line::from(module), Line::from(metric)], 2)
+            };
+            let phase = match key.cycle {
+                None => format!("rep {}", track.rep),
+                Some(cycle) => format!("cycle {cycle}"),
+            };
             Row::new(vec![
-                Cell::from(Span::styled(key.clone(), Style::default().fg(palette::FG))),
+                Cell::from(ratatui::text::Text::from(label)),
                 Cell::from(Span::styled(
                     format_value(track.value),
                     Style::default()
@@ -1175,11 +1267,9 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, view: &View) {
                     sparkline(&track.history, spark_cells),
                     Style::default().fg(palette::BLUE),
                 )),
-                Cell::from(Span::styled(
-                    format!("rep {}", track.rep),
-                    Style::default().fg(palette::DIM),
-                )),
+                Cell::from(Span::styled(phase, Style::default().fg(palette::DIM))),
             ])
+            .height(height)
         })
         .collect();
 
@@ -1191,11 +1281,11 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, view: &View) {
             // whitespace between a metric and its own value on a wide terminal
             // while the chart stayed stubbornly narrow.
             [
-                Constraint::Length(30),
+                Constraint::Length(label_width),
                 Constraint::Length(12),
                 Constraint::Length(8),
-                Constraint::Min(12),
-                Constraint::Length(8),
+                Constraint::Min(6),
+                Constraint::Length(11),
             ],
         )
         .column_spacing(1)
@@ -1304,12 +1394,173 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, view: &View) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+    use darcbench_protocol::events::{ModuleCompletedEvent, ModuleLifecycle, ModuleSampleEvent};
+    use darcbench_protocol::{Direction, Metric, MetricSample, ModuleRef, ModuleResult, Timestamp};
+
+    fn envelope(seq: u64, event: Event) -> Envelope {
+        Envelope {
+            protocol: darcbench_protocol::PROTOCOL_VERSION.into(),
+            run_id: "run_0123456789abcdef0123456789abcdef".parse().unwrap(),
+            seq,
+            ts: Timestamp::now(),
+            mono_ms: seq,
+            event,
+        }
+    }
+
+    fn sample(module: &str, value: f64) -> Event {
+        Event::ModuleSample(ModuleSampleEvent {
+            module: ModuleId::new(module).unwrap(),
+            metric_key: "startup.cold".into(),
+            rep: 0,
+            warmup: false,
+            value,
+            unit: "ms".into(),
+            duration_ms: 100.0,
+            module_progress: 0.5,
+        })
+    }
+
+    #[test]
+    fn production_warnings_are_visible_while_the_blocked_report_is_finalizing() {
+        use darcbench_protocol::events::{PreflightCompleted, PreflightFinding, RiskClass};
+        let mut view = View::new(Profile::Standard);
+        let preview = PreflightCompleted {
+            risk: RiskClass::ProductionRisk,
+            passed: false,
+            findings: vec![PreflightFinding {
+                check: "production".into(),
+                severity: darcbench_protocol::events::Severity::Warning,
+                message: "Live traffic".into(),
+                blocking: false,
+            }],
+            estimated_duration_s: 300,
+            estimated_bytes_written: 0,
+            estimated_network_bytes: 0,
+            estimated_peak_memory_bytes: 0,
+            estimated_write_volume_bytes: 0,
+        };
+        view.fold(&envelope(0, Event::PreflightCompleted(preview)));
+        assert_eq!(view.state, RunState::Finalizing);
+        let (severity, message) = view.log.back().unwrap();
+        assert_eq!(*severity, Severity::Warning);
+        assert!(message.contains("Live traffic"));
+    }
+
+    #[test]
+    fn shared_keys_are_separate_and_each_cycle_starts_fresh() {
+        let mut view = View::new(Profile::Endurance);
+        let php = ModuleRef {
+            id: ModuleId::new("php.runtime").unwrap(),
+            version: "1.0.1".into(),
+        };
+        view.modules.push(ModuleRow {
+            id: php.id.clone(),
+            phase: Phase::Running,
+            progress: 0.0,
+        });
+        view.fold(&envelope(0, sample("php.runtime", 9.0)));
+        view.fold(&envelope(1, sample("node.runtime", 3.0)));
+        assert_eq!(view.metrics.len(), 2);
+        assert!(view.metrics.values().all(|track| track.history.len() == 1));
+
+        let now = Timestamp::now();
+        let metric = Metric {
+            key: "startup.cold".into(),
+            label: "Cold start".into(),
+            unit: "ms".into(),
+            direction: Direction::LowerIsBetter,
+            value: 2.0,
+            summary: darcbench_protocol::stats::summarize(&[1.0, 2.0, 9.0]).unwrap(),
+            samples: [1.0, 2.0, 9.0]
+                .into_iter()
+                .enumerate()
+                .map(|(rep, value)| MetricSample {
+                    rep: rep as u32,
+                    value,
+                    duration_ms: 100.0,
+                    warmup: false,
+                })
+                .collect(),
+            outliers: vec![],
+            measures_dispersion: false,
+            tail_quantile: false,
+        };
+        let result = ModuleResult {
+            module: php.clone(),
+            status: ModuleStatus::Completed,
+            cycle: 3,
+            started_at: now,
+            finished_at: now,
+            duration_ms: 300.0,
+            metrics: vec![metric],
+            warnings: vec![],
+            error: None,
+            context: Default::default(),
+        };
+        view.fold(&envelope(
+            2,
+            Event::ModuleCompleted(Box::new(ModuleCompletedEvent { result })),
+        ));
+        assert_eq!(view.metrics.len(), 2);
+        let key = MetricKey {
+            module: php.id.clone(),
+            cycle: Some(3),
+            key: "startup.cold".into(),
+        };
+        assert_eq!(view.metrics[&key].value, 2.0);
+        assert_eq!(view.metrics[&key].history.len(), 3);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 8)).unwrap();
+        terminal
+            .draw(|frame| render_metrics(frame, frame.area(), &view))
+            .unwrap();
+        let text = as_text(terminal.backend().buffer());
+        assert!(
+            text.lines()
+                .any(|line| line.contains("php.runtime startup.cold") && line.contains("cycle 3")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.contains("node.runtime startup.cold") && line.contains("rep 0")),
+            "{text}"
+        );
+
+        let next = ModuleLifecycle {
+            module: php,
+            index: 0,
+            total: 2,
+            phase: None,
+        };
+        view.fold(&envelope(3, Event::ModuleQueued(next.clone())));
+        assert_eq!(view.overall_progress(), 0.0);
+        assert!(view.metrics.is_empty());
+        view.fold(&envelope(4, sample("php.runtime", 8.0)));
+        assert_eq!(view.metrics.values().next().unwrap().history, [8.0]);
+        view.fold(&envelope(5, Event::ModuleCancelled(next)));
+        assert!(view.metrics.is_empty());
+    }
+
+    #[test]
+    fn a_replay_gap_cannot_join_samples_from_different_passes() {
+        let mut view = View::new(Profile::Endurance);
+        view.fold(&envelope(0, sample("php.runtime", 1.0)));
+        view.fold(&envelope(2, sample("php.runtime", 7.0)));
+        view.fold(&envelope(2, sample("php.runtime", 8.0)));
+        assert_eq!(view.metrics.values().next().unwrap().history, [7.0]);
+    }
 
     #[test]
     fn sparkline_pads_to_the_requested_width() {
         let values: VecDeque<f64> = [1.0, 2.0, 3.0].into_iter().collect();
         assert_eq!(sparkline(&values, 8).chars().count(), 8);
         assert_eq!(sparkline(&VecDeque::new(), 8).chars().count(), 8);
+    }
+
+    #[test]
+    fn gaps_in_telemetry_keep_their_position() {
+        let values = VecDeque::from([1.0, f64::NAN, 3.0]);
+        assert_eq!(sparkline(&values, 3).chars().nth(1), Some(' '));
     }
 
     #[test]
@@ -1437,11 +1688,18 @@ mod tests {
                 progress: 0.0,
             },
         ];
-        for (key, value, unit) in [
-            ("crypto_sha256.single", 1842.5, "MiB/s"),
-            ("latency_random.single", 0.0184, "ms"),
+        for (module, key, value, unit) in [
+            ("cpu.mixed", "crypto_sha256.single", 1842.5, "MiB/s"),
+            ("memory.bandwidth", "latency_random.single", 0.0184, "ms"),
         ] {
-            let track = view.metrics.entry(key.to_string()).or_default();
+            let track = view
+                .metrics
+                .entry(MetricKey {
+                    module: ModuleId::new(module).unwrap(),
+                    cycle: None,
+                    key: key.to_string(),
+                })
+                .or_default();
             track.value = value;
             track.unit = unit.to_string();
             track.rep = 4;
@@ -1451,9 +1709,9 @@ mod tests {
         }
         for i in 0..30 {
             view.telemetry.push_back(TelemetryPoint {
-                cpu_busy: 88.0 + f64::from(i % 7),
-                cpu_external: 0.4,
-                cpu_steal: 0.0,
+                cpu_busy: Some(88.0 + f64::from(i % 7)),
+                cpu_external: Some(0.4),
+                cpu_steal: Some(0.0),
                 mem_used: 6_012_000_000,
                 mem_total: 16_000_000_000,
                 load1: 7.5,

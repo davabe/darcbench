@@ -39,28 +39,33 @@ pub(crate) async fn plain(handle: Arc<RunHandle>, style: &Style) {
         state.fold(&envelope.event, envelope.seq, style);
     }
 
-    loop {
-        match events.recv().await {
+    // The handle itself owns a sender, so a terminal event already present
+    // in the backlog may be the last notification we will ever receive.
+    let done = handle.wait_for_terminal();
+    tokio::pin!(done);
+    while !state.terminal {
+        let next = tokio::select! {
+            biased;
+            event = events.recv() => event,
+            _ = &mut done => return,
+        };
+        match next {
             Ok(envelope) => {
-                let terminal = envelope.event.is_stream_terminal();
                 state.fold(&envelope.event, envelope.seq, style);
-                if terminal {
-                    return;
-                }
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                 // Under lag the replay buffer is the only complete source. The
                 // fold is idempotent by sequence number, so re-reading it
                 // cannot double-print.
-                for envelope in handle.events_since(state.last_seq).unwrap_or_default() {
+                for envelope in handle
+                    .events_since(state.last_seq)
+                    .or_else(|| handle.events_since(None))
+                    .unwrap_or_default()
+                {
                     state.fold(&envelope.event, envelope.seq, style);
                 }
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-        }
-
-        if handle.state().is_terminal() {
-            return;
         }
     }
 }
@@ -70,6 +75,7 @@ struct Progress {
     /// Highest decile already announced, per module.
     announced: BTreeMap<ModuleId, usize>,
     last_seq: Option<u64>,
+    terminal: bool,
 }
 
 impl Progress {
@@ -78,8 +84,14 @@ impl Progress {
             if seq <= seen {
                 return;
             }
+            if seq > seen + 1 {
+                // A lost module start could otherwise suppress all later
+                // progress for the same module in a new Endurance cycle.
+                self.announced.clear();
+            }
         }
         self.last_seq = Some(seq);
+        self.terminal |= event.is_stream_terminal();
 
         match event {
             Event::RunCreated(created) => {
@@ -109,8 +121,15 @@ impl Progress {
                     },
                     preflight.estimated_duration_s
                 );
-                for finding in preflight.findings.iter().filter(|f| f.blocking) {
-                    println!("    {} {}", style.red("blocked"), finding.message);
+                for finding in &preflight.findings {
+                    use darcbench_protocol::events::Severity;
+                    let label = match finding.severity {
+                        _ if finding.blocking => style.red("blocked"),
+                        Severity::Warning => style.yellow("warning"),
+                        Severity::Error => style.red("error"),
+                        Severity::Info => continue,
+                    };
+                    println!("    {} {}", label, finding.message);
                 }
             }
             Event::ModuleStarted(life) => {
@@ -159,7 +178,7 @@ impl Progress {
                 let result = &completed.result;
                 let status = format!("{:?}", result.status).to_lowercase();
                 println!(
-                    "  {} {} {} ({} metric(s))",
+                    "  {} {} {} (cycle {}, {} metric(s))",
                     match result.status {
                         ModuleStatus::Completed => style.green("done  "),
                         ModuleStatus::Failed | ModuleStatus::Cancelled => style.red("done  "),
@@ -167,6 +186,7 @@ impl Progress {
                     },
                     result.module.id,
                     status,
+                    result.cycle,
                     result.metrics.len()
                 );
             }
@@ -199,6 +219,37 @@ mod tests {
 
     fn module() -> ModuleId {
         ModuleId::new("cpu.mixed").unwrap()
+    }
+
+    #[test]
+    fn a_gap_resets_progress_after_a_missing_cycle_boundary() {
+        let mut progress = Progress::default();
+        let style = Style::new(false);
+        progress.fold(&sample(1.0), 0, &style);
+        progress.fold(&sample(0.25), 2, &style);
+        assert_eq!(progress.announced.get(&module()), Some(&1));
+    }
+
+    #[test]
+    fn a_terminal_backlog_does_not_need_another_event() {
+        let mut progress = Progress::default();
+        let style = Style::new(false);
+        progress.fold(&started(), 0, &style);
+        assert!(!progress.terminal);
+        let event = Event::RunCompleted(darcbench_protocol::events::RunCompleted {
+            state: darcbench_protocol::RunState::Completed,
+            verdict: darcbench_protocol::Verdict {
+                state: darcbench_protocol::ResultState::Local,
+                reasons: vec![],
+                validator_version: "test".into(),
+            },
+            duration_ms: 0,
+            modules_completed: 0,
+            modules_failed: 0,
+            final_seq: 1,
+        });
+        progress.fold(&event, 1, &style);
+        assert!(progress.terminal);
     }
 
     /// The whole point of the decile gate: a module emitting thousands of

@@ -17,7 +17,8 @@ let fetchMock: ReturnType<typeof vi.fn<(input: RequestInfo | URL, init?: Request
 
 function lastCall() {
   const [path, init] = fetchMock.mock.calls.at(-1)!;
-  return { path: String(path), init: init!, headers: new Headers(init!.headers) };
+  const url = new URL(String(path), window.location.href);
+  return { path: url.pathname + url.search, init: init!, headers: new Headers(init!.headers) };
 }
 
 beforeEach(() => {
@@ -61,12 +62,14 @@ describe('authentication', () => {
     expect(window.location.pathname).toBe('/dashboard');
   });
 
-  it('exchanges the token for a session with the token URL-encoded', async () => {
-    const { api } = await freshApi();
+  it('keeps the session token out of request URLs and decodes reserved characters', async () => {
+    window.history.replaceState({}, '', '/#token=a%26b%3Dc');
+    const { api, bootstrapToken } = await freshApi();
 
-    await api.openSession('a&b=c');
+    await api.openSession(bootstrapToken()!);
 
-    expect(lastCall().path).toBe('/api/v1/session?token=a%26b%3Dc');
+    expect(lastCall().path).toBe('/api/v1/session');
+    expect(lastCall().headers.get('Authorization')).toBe('Bearer a&b=c');
     expect(lastCall().init.method).toBe('POST');
   });
 });
@@ -90,9 +93,28 @@ describe('requests', () => {
     await api.compare('run/../a', 'b?c');
     expect(lastCall().path).toBe('/api/v1/runs/run%2F..%2Fa/compare/b%3Fc');
 
-    expect(api.eventsUrl('a/b')).toBe('/api/v1/runs/a%2Fb/events');
-    expect(api.reportUrl('a/b')).toBe('/api/v1/runs/a%2Fb/report');
-    expect(api.bundleUrl('a/b')).toBe('/api/v1/runs/a%2Fb/bundle');
+    expect(api.eventsUrl('a/b')).toBe('./api/v1/runs/a%2Fb/events');
+    expect(api.reportUrl('a/b')).toBe('./api/v1/runs/a%2Fb/report');
+    expect(api.bundleUrl('a/b')).toBe('./api/v1/runs/a%2Fb/bundle');
+  });
+
+  it('resolves requests, stream and downloads under the same proxy prefix', async () => {
+    window.history.replaceState({}, '', '/team/lab/?token=secret');
+    const { api, bootstrapToken, scrubUrl } = await freshApi();
+    await api.openSession(bootstrapToken()!);
+    expect(lastCall().path).toBe('/team/lab/api/v1/session');
+    scrubUrl();
+    await api.preflight('quick');
+    expect(lastCall().path).toBe('/team/lab/api/v1/preflight');
+    expect(lastCall().headers.get('Authorization')).toBe('Bearer secret');
+    expect(lastCall().headers.get('Content-Type')).toBe('application/json');
+    expect(lastCall().init.method).toBe('POST');
+    expect(JSON.parse(String(lastCall().init.body))).toEqual({ profile: 'quick', force: false });
+    for (const url of [api.eventsUrl('r'), api.reportUrl('r'), api.bundleUrl('r')]) {
+      expect(new URL(url, window.location.href).pathname).toMatch(/^\/team\/lab\/api\/v1\/runs\/r\//);
+    }
+    await api.cancelRun('r');
+    expect(lastCall().path).toBe('/team/lab/api/v1/runs/r/cancel');
   });
 
   it('unwraps list endpoints', async () => {

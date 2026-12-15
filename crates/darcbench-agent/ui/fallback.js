@@ -5,7 +5,7 @@
  * -Policy can stay at `script-src 'self'` with no `unsafe-inline` escape hatch.
  *
  * Auth flow, mirroring the React UI:
- *   1. Read `?token=` from the URL.
+ *   1. Read the token from the fragment, accepting legacy query links.
  *   2. POST it to /api/v1/session, which sets an HttpOnly session cookie.
  *   3. Strip the token from the address bar so it does not linger in history.
  *   4. Keep the token in memory for the `Authorization` header, which mutating
@@ -17,7 +17,11 @@
   var token = null;
   var runId = null;
   var source = null;
+  var lastSeq = -1;
   var metrics = new Map();
+  var preview = null;
+  var busy = false;
+  var apiRoot = "./api/v1";
 
   var $ = function (id) { return document.getElementById(id); };
 
@@ -76,11 +80,11 @@
   // --- bootstrap ----------------------------------------------------------
 
   function bootstrap() {
-    var params = new URLSearchParams(window.location.search);
-    token = params.get("token");
+    var params = new URLSearchParams(window.location.hash.slice(1));
+    token = params.get("token") || new URLSearchParams(window.location.search).get("token");
 
     var ready = token
-      ? api("/api/v1/session?token=" + encodeURIComponent(token), { method: "POST" })
+      ? api(apiRoot + "/session", { method: "POST" })
           .then(function () {
             // Remove the secret from the address bar, history and any future
             // Referer header.
@@ -89,7 +93,7 @@
       : Promise.resolve();
 
     return ready
-      .then(function () { return api("/api/v1/meta"); })
+      .then(function () { return api(apiRoot + "/meta"); })
       .then(function (meta) {
         if (!meta.scoring_calibrated) {
           var banner = $("calibration");
@@ -101,7 +105,7 @@
             "development output and are not comparable with any calibrated release."
           );
         }
-        return api("/api/v1/profiles");
+        return api(apiRoot + "/profiles");
       })
       .then(function (data) {
         var select = $("profile");
@@ -118,59 +122,155 @@
         });
         var firstAvailable = data.profiles.find(function (p) { return p.available; });
         if (firstAvailable) { select.value = firstAvailable.key; }
+        return api(apiRoot + "/runs");
+      })
+      .then(function (data) {
+        $("readonly").hidden = Boolean(token);
+        var active = data.runs.find(function (run) {
+          return ["created", "preflight", "running", "finalizing"].includes(run.state);
+        });
+        if (active) {
+          runId = active.run_id;
+          $("profile").value = active.profile;
+          setState(active.state, "warn");
+          listen(runId);
+        }
+        controls();
       })
       .catch(function (error) {
         log("error", error.message);
-        setState("not authenticated", "bad");
+        setState("could not load agent", "bad");
       });
   }
 
   // --- run control ---------------------------------------------------------
 
+  function controls() {
+    var option = $("profile").selectedOptions[0];
+    var locked = !token || busy || Boolean(runId);
+    $("profile").disabled = locked;
+    $("check").disabled = locked || !option || option.disabled;
+    $("cancel").disabled = !token || !runId || busy;
+    $("start").disabled = $("check").disabled || !preview || preview.profile !== $("profile").value ||
+      !(preview.passed || (preview.canOverride && $("ack").checked));
+  }
+
+  function resetPreview() {
+    preview = null;
+    $("ack").checked = false;
+    $("ack").disabled = true;
+    $("preflight").hidden = true;
+    controls();
+  }
+
+  function postPlan(path, profile, force) {
+    return api(apiRoot + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ profile: profile, force: force })
+    });
+  }
+
+  function estimate(bytes) {
+    if (!Number.isFinite(bytes)) { return "unknown"; }
+    return bytes < 1048576 ? bytes + " B" : fmt(bytes / 1048576, 1) + " MiB";
+  }
+
+  function checkPlan() {
+    if ($("check").disabled) { return; }
+    var profile = $("profile").value;
+    busy = true;
+    resetPreview();
+    setState("checking", "warn");
+    postPlan("/preflight", profile, false)
+      .then(function (check) {
+        var blocked = check.findings.some(function (finding) { return finding.blocking; });
+        var canOverride = check.risk === "production_risk" && !check.passed && !blocked &&
+          check.findings.some(function (finding) { return finding.severity === "warning"; });
+        setText("risk", profile + " · " + check.risk.replace(/_/g, " ") + " · about " +
+          check.estimated_duration_s + "s");
+        setText("costs", "Estimated peak memory " + estimate(check.estimated_peak_memory_bytes) +
+          " · disk space " + estimate(check.estimated_bytes_written) +
+          " · total writes " + estimate(check.estimated_write_volume_bytes) +
+          " · HTTP response limit " + estimate(check.estimated_network_bytes));
+        var list = $("findings");
+        list.replaceChildren();
+        check.findings.forEach(function (finding) {
+          var item = document.createElement("li");
+          item.textContent = (finding.blocking ? "BLOCKING " : "") +
+            finding.severity + " · " + finding.check + " · " + finding.message;
+          list.appendChild(item);
+        });
+        $("ack-label").hidden = !canOverride;
+        $("ack").disabled = !canOverride;
+        $("preflight").hidden = false;
+        preview = { profile: profile, passed: check.passed && !blocked, canOverride: canOverride };
+        setState(preview.passed ? "ready" : canOverride ? "confirmation required" : "blocked",
+          preview.passed ? "ok" : "warn");
+      })
+      .catch(function (error) {
+        log("error", error.message);
+        setState("preflight failed", "bad");
+      })
+      .finally(function () { busy = false; controls(); });
+  }
+
   function start() {
-    var select = $("profile");
+    if ($("start").disabled || !preview) { return; }
+    var plan = preview;
+    var force = plan.canOverride && $("ack").checked;
+    busy = true;
+    resetPreview();
     metrics.clear();
     renderMetrics();
     setText("s-total", "—");
     var categories = $("s-categories");
     if (categories) { categories.innerHTML = ""; }
 
-    api("/api/v1/runs", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ profile: select ? select.value : "quick", force: true })
-    })
+    setText("artifacts", "");
+    postPlan("/runs", plan.profile, force)
       .then(function (run) {
         runId = run.run_id;
         log("run.accepted", runId);
-        $("start").disabled = true;
-        $("cancel").disabled = false;
         setState("running", "warn");
         listen(runId);
       })
       .catch(function (error) {
         log("error", error.message);
         setState("failed to start", "bad");
-      });
+      })
+      .finally(function () { busy = false; controls(); });
   }
 
   function cancel() {
     if (!runId) { return; }
     $("cancel").disabled = true;
     setState("cancelling", "warn");
-    api("/api/v1/runs/" + encodeURIComponent(runId) + "/cancel", { method: "POST" })
-      .catch(function (error) { log("error", error.message); });
+    api(apiRoot + "/runs/" + encodeURIComponent(runId) + "/cancel", { method: "POST" })
+      .catch(function (error) { log("error", error.message); controls(); });
   }
 
   // --- event stream ---------------------------------------------------------
 
-  function listen(id) {
+  function listen(id, retry = true) {
     if (source) { source.close(); }
+    if (retry) { lastSeq = -1; }
     // EventSource cannot set headers, so the session cookie authenticates the
     // stream. Streaming is read-only, so cookie auth carries no CSRF risk.
-    source = new EventSource("/api/v1/runs/" + encodeURIComponent(id) + "/events");
+    source = new EventSource(apiRoot + "/runs/" + encodeURIComponent(id) + "/events");
     source.onmessage = function (event) { handle(JSON.parse(event.data)); };
-    source.onerror = function () { log("stream", "disconnected; the browser will retry"); };
+    var current = source;
+    source.onerror = function () {
+      if (source !== current) { return; }
+      if (current.readyState !== EventSource.CLOSED) {
+        log("stream", "Disconnected. The browser will retry.");
+      } else if (retry) {
+        listen(id, false);
+      } else {
+        setState("disconnected", "bad");
+        log("stream", "Reopen the agent URL to reconnect.");
+      }
+    };
     ["run.created", "run.preflight.started", "run.preflight.completed", "module.queued",
      "module.preparing", "module.warmup", "module.started", "module.sample", "module.telemetry",
      "module.warning", "module.completed", "module.failed", "module.cancelled",
@@ -181,6 +281,14 @@
   }
 
   function handle(event) {
+    if (event.run_id !== runId || event.protocol !== "darcbench.events/1") { return; }
+    if (!Number.isSafeInteger(event.seq) || event.seq <= lastSeq) { return; }
+    if (event.seq !== lastSeq + 1) {
+      retireLive();
+      renderMetrics();
+      log("stream", "Some events are missing. Use the final report for complete results.");
+    }
+    lastSeq = event.seq;
     switch (event.type) {
       case "run.created":
         log("run.created", event.profile + " · " + event.modules.length + " module(s)");
@@ -195,15 +303,14 @@
         break;
 
       case "module.started":
+        $("progress").value = 0;
         setText("t-module", event.module.id);
         log("module.started", event.module.id + "@" + event.module.version);
         break;
 
       case "module.sample":
         if (!event.warmup) {
-          metrics.set(event.metric_key, {
-            key: event.metric_key, value: event.value, unit: event.unit
-          });
+          storeMetric(event.module, null, event.metric_key, event.value, event.unit, null);
           renderMetrics();
         }
         var progress = $("progress");
@@ -224,20 +331,20 @@
         break;
 
       case "module.completed":
+        retireLive(event.result.module.id);
         event.result.metrics.forEach(function (metric) {
-          metrics.set(metric.key, {
-            key: metric.key,
-            value: metric.value,
-            unit: metric.unit,
-            cv: metric.summary.cv
-          });
+          storeMetric(event.result.module.id, event.result.cycle ?? 0, metric.key, metric.value,
+            metric.unit, metric.summary.cv);
         });
         renderMetrics();
         log("module.completed", event.result.module.id + " · " + event.result.status);
         break;
 
+      case "module.cancelled":
       case "module.failed":
-        log("module.failed", event.module.id + ": " + event.error);
+        retireLive(event.module.id);
+        renderMetrics();
+        log(event.type, event.module.id + " " + (event.error || ""));
         break;
 
       case "score.provisional":
@@ -274,23 +381,42 @@
 
   function finish() {
     if (source) { source.close(); source = null; }
-    $("start").disabled = false;
-    $("cancel").disabled = true;
+    retireLive();
+    renderMetrics();
     var progress = $("progress");
     if (progress) { progress.value = 1; }
     if (runId) {
       var reportLink = document.createElement("a");
-      reportLink.href = "/api/v1/runs/" + encodeURIComponent(runId) + "/report";
+      reportLink.href = apiRoot + "/runs/" + encodeURIComponent(runId) + "/report";
       reportLink.textContent = "Open full HTML report";
       var artifacts = $("artifacts");
       if (artifacts) {
         artifacts.appendChild(document.createTextNode(" "));
         artifacts.appendChild(reportLink);
+        var bundleLink = document.createElement("a");
+        bundleLink.href = apiRoot + "/runs/" + encodeURIComponent(runId) + "/bundle";
+        bundleLink.textContent = "Download JSON bundle";
+        artifacts.appendChild(document.createTextNode(" · "));
+        artifacts.appendChild(bundleLink);
       }
     }
+    runId = null;
+    controls();
   }
 
   // --- rendering ---------------------------------------------------------------
+
+  function storeMetric(module, cycle, key, value, unit, cv) {
+    metrics.set(JSON.stringify([module, cycle, key]), {
+      module: module, cycle: cycle, key: key, value: value, unit: unit, cv: cv
+    });
+  }
+
+  function retireLive(module) {
+    metrics.forEach(function (metric, id) {
+      if (metric.cycle === null && (!module || module === metric.module)) { metrics.delete(id); }
+    });
+  }
 
   function renderMetrics() {
     var body = $("metrics");
@@ -299,7 +425,7 @@
     if (metrics.size === 0) {
       var empty = document.createElement("tr");
       var cell = document.createElement("td");
-      cell.colSpan = 4;
+      cell.colSpan = 6;
       cell.style.color = "var(--dim)";
       cell.textContent = "No results yet.";
       empty.appendChild(cell);
@@ -313,11 +439,11 @@
         // textContent throughout: metric keys and units come from the agent,
         // but building DOM nodes rather than HTML strings keeps injection
         // structurally impossible.
-        [metric.key, fmt(metric.value, 2), metric.unit,
+        [metric.module, metric.cycle ?? "live", metric.key, Number(metric.value.toPrecision(5)), metric.unit,
          metric.cv === null || metric.cv === undefined ? "—" : fmt(metric.cv * 100, 1) + " %"]
           .forEach(function (value, index) {
             var cell = document.createElement("td");
-            if (index === 1 || index === 3) { cell.className = "num"; }
+            if (index === 3 || index === 5) { cell.className = "num"; }
             cell.textContent = value;
             row.appendChild(cell);
           });
@@ -352,6 +478,9 @@
   // --- wire up -------------------------------------------------------------------
 
   document.addEventListener("DOMContentLoaded", function () {
+    $("check").addEventListener("click", checkPlan);
+    $("profile").addEventListener("change", function () { resetPreview(); setState("idle"); });
+    $("ack").addEventListener("change", controls);
     $("start").addEventListener("click", start);
     $("cancel").addEventListener("click", cancel);
     bootstrap();

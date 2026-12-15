@@ -1,7 +1,10 @@
-import { render, screen } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
-import type { AgentMeta, ProfileInfo } from './types';
+import type { AgentMeta, PreflightCompleted, ProfileInfo } from './types';
+import { preflightCompleted, runCreated } from './test/events';
+import fallbackHtml from '../../../crates/darcbench-agent/ui/fallback.html?raw';
+import fallbackJs from '../../../crates/darcbench-agent/ui/fallback.js?raw';
 
 const META: AgentMeta = {
   product: 'DARCBench',
@@ -17,6 +20,7 @@ const META: AgentMeta = {
 const PROFILES: ProfileInfo[] = [
   { key: 'web', standard: true, nominal_minutes: [8, 15], modules: [], available: false },
   { key: 'standard', standard: true, nominal_minutes: [10, 20], modules: ['cpu.mixed'], available: true },
+  { key: 'quick', standard: true, nominal_minutes: [1, 2], modules: ['storage.mixed'], available: true },
 ];
 
 function json(body: unknown, status = 200) {
@@ -24,9 +28,10 @@ function json(body: unknown, status = 200) {
 }
 
 /** The agent, as far as the dashboard's startup can see it. */
-function agent({ sessionStatus = 200 } = {}) {
-  return vi.fn(async (input: RequestInfo | URL) => {
-    const path = String(input).split('?')[0];
+function agent({ sessionStatus = 200, active = false, preview = preflightCompleted(0) as PreflightCompleted,
+  startStatus = 202, previewStatus = 200 } = {}) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), window.location.href).pathname.replace(/^\/darcbench\//, '/');
     switch (path) {
       case '/api/v1/session':
         return sessionStatus === 200
@@ -38,8 +43,14 @@ function agent({ sessionStatus = 200 } = {}) {
         return json({ profiles: PROFILES });
       case '/api/v1/inventory':
         return json({ inventory: null, redacted: true, performance_digest: '' });
+      case '/api/v1/preflight':
+        return previewStatus === 200 ? json(preview) : json({ message: 'Plan rejected' }, previewStatus);
       case '/api/v1/runs':
-        return json({ runs: [] });
+        if (init?.method === 'POST') {
+          return startStatus === 202 ? json({ run_id: runCreated(0).run_id }, startStatus)
+            : json({ message: 'Already running' }, startStatus);
+        }
+        return json({ runs: active ? [{ run_id: runCreated(0).run_id, state: 'running', profile: 'quick' }] : [] });
       default:
         return json({ code: 'not_found', message: path }, 404);
     }
@@ -59,14 +70,15 @@ beforeEach(() => {
 
 describe('startup', () => {
   it('exchanges the token for a session before anything else, then scrubs it from the URL', async () => {
-    window.history.replaceState({}, '', '/?token=s3cret');
+    window.history.replaceState({}, '', '/#token=s3cret');
     const fetchMock = agent();
     vi.stubGlobal('fetch', fetchMock);
 
     await renderApp();
     await screen.findByText('Run control');
 
-    expect(String(fetchMock.mock.calls[0]?.[0])).toBe('/api/v1/session?token=s3cret');
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe('./api/v1/session');
+    expect(window.location.hash).toBe('');
     expect(window.location.search).toBe('');
   });
 
@@ -100,5 +112,117 @@ describe('startup', () => {
     expect((await screen.findByText('Provisional scoring model.')).closest('[role="note"]')?.textContent).toContain(
       'dbs/0.2.0-dev',
     );
+  });
+});
+
+// Exercise both consoles against the same protocol responses. The fallback
+// script runs against an isolated DOM, never the live document or an agent.
+describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
+  let doc: Document;
+  let streams: string[];
+  const button = (name: string) => Array.from(doc.querySelectorAll('button')).find((b) => b.textContent === name)!;
+  const check = () => button('Check preflight');
+  const start = () => button('Start benchmark');
+  const ack = () => doc.querySelector<HTMLInputElement>('input[type=checkbox]:not(:disabled)');
+  const profile = () => doc.querySelector<HTMLSelectElement>('#profile')!;
+
+  async function setup(options: Parameters<typeof agent>[0], token = true) {
+    streams = [];
+    vi.stubGlobal('EventSource', class extends EventTarget {
+      constructor(url: string) { super(); streams.push(new URL(url, window.location.href).pathname); }
+      close() {}
+    });
+    window.history.replaceState({}, '', '/darcbench/' + (token ? '?token=secret' : ''));
+    const mock = agent(options);
+    vi.stubGlobal('fetch', mock);
+    if (consoleName === 'dashboard') {
+      await renderApp();
+      doc = document;
+      await screen.findByText('Run control');
+    } else {
+      const frame = document.body.appendChild(document.createElement('iframe'));
+      onTestFinished(() => frame.remove());
+      doc = frame.contentDocument!;
+      doc.body.innerHTML = new DOMParser().parseFromString(fallbackHtml, 'text/html').body.innerHTML;
+      new Function('document', fallbackJs)(doc);
+      doc.dispatchEvent(new Event('DOMContentLoaded'));
+      expect(doc.querySelector('script')?.getAttribute('src')).toBe('./__darcbench/fallback.js');
+    }
+    await waitFor(() => expect(profile().value).toBe(options?.active ? 'quick' : 'standard'));
+    const plans = (name: string) => mock.mock.calls.filter(([url, init]) =>
+      String(url).endsWith('/' + name) && init?.method === 'POST',
+    ).map(([, init]) => JSON.parse(String(init?.body)));
+    return plans;
+  }
+
+  const warning: PreflightCompleted = {
+    ...preflightCompleted(0, false),
+    findings: [{ check: 'production', message: 'Live traffic detected', severity: 'warning', blocking: false }],
+  };
+
+  it('presents resource estimates before starting and never forces a passing check', async () => {
+    const plans = await setup({ preview: {
+      ...preflightCompleted(0), estimated_bytes_written: 8 * 2 ** 20,
+      estimated_write_volume_bytes: 64 * 2 ** 20, estimated_network_bytes: 5 * 2 ** 20,
+      estimated_peak_memory_bytes: 16 * 2 ** 20,
+    } });
+    expect(start().disabled).toBe(true);
+    fireEvent.click(check());
+    await waitFor(() => expect(start().disabled).toBe(false));
+    expect(plans('preflight')).toEqual([{ profile: 'standard', force: false }]);
+    expect(plans('runs')).toEqual([]);
+    for (const value of [8, 64, 5, 16]) expect(doc.body.textContent).toContain(`${value}.0 MiB`);
+    expect(doc.body.textContent).not.toContain('Nothing is written');
+    expect(ack()).toBeNull();
+    fireEvent.click(start());
+    await waitFor(() => expect(streams).toEqual([`/darcbench/api/v1/runs/${runCreated(0).run_id}/events`]));
+    expect(plans('runs')).toEqual([{ profile: 'standard', force: false }]);
+  });
+
+  it('limits consent to one checked plan and consumes it even on a failed start', async () => {
+    const plans = await setup({ preview: warning, startStatus: 409 });
+    fireEvent.click(check());
+    await waitFor(() => expect(ack()?.checked).toBe(false));
+    expect(start().disabled).toBe(true);
+    fireEvent.click(ack()!);
+    expect(start().disabled).toBe(false);
+    fireEvent.change(profile(), { target: { value: 'quick' } });
+    expect(start().disabled).toBe(true);
+    fireEvent.click(check());
+    await waitFor(() => expect(ack()?.checked).toBe(false));
+    expect(plans('preflight').at(-1)).toEqual({ profile: 'quick', force: false });
+    fireEvent.click(ack()!);
+    fireEvent.click(start());
+    await waitFor(() => expect(check().disabled).toBe(false));
+    expect(plans('runs')).toEqual([{ profile: 'quick', force: true }]);
+    expect(start().disabled).toBe(true);
+    fireEvent.click(check());
+    await waitFor(() => expect(ack()?.checked).toBe(false));
+  });
+
+  it('never offers to override a blocker', async () => {
+    const plans = await setup({ preview: { ...warning, findings: [
+      ...warning.findings, { check: 'memory', message: 'Insufficient memory', severity: 'error', blocking: true },
+    ] } });
+    fireEvent.click(check());
+    await waitFor(() => expect(doc.body.textContent).toContain('Insufficient memory'));
+    expect(ack()).toBeNull();
+    expect(start().disabled).toBe(true);
+    expect(plans('runs')).toEqual([]);
+  });
+
+  it('fails closed when the plan is rejected', async () => {
+    await setup({ previewStatus: 400 });
+    fireEvent.click(check());
+    await waitFor(() => expect(doc.body.textContent).toContain('Plan rejected'));
+    expect(start().disabled).toBe(true);
+  });
+
+  it.each([false, true])('rejoins a run on reload, token present %s', async (token) => {
+    await setup({ active: true }, token);
+    await waitFor(() => expect(streams).toHaveLength(1));
+    expect(start().disabled).toBe(true);
+    expect(button('Cancel').disabled).toBe(!token);
+    if (!token) expect(doc.body.textContent).toContain('Read-only session');
   });
 });

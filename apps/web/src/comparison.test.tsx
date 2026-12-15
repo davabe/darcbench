@@ -158,6 +158,8 @@ describe('a comparison', () => {
     expect(rows[0]?.textContent).toContain('-50.0%');
     expect(rows[0]?.textContent).toContain('worse');
     expect(screen.getByText(/1 better/).textContent).toContain('4 metrics lined up — 1 better, 2 worse, 1 unchanged');
+    expect(screen.queryByText(/same machine/i)).toBeNull();
+    expect(screen.getByText(/without testing statistical significance/)).toBeTruthy();
   });
 
   // A change that displays as 0.0% must not be captioned as a finding.
@@ -194,7 +196,16 @@ describe('a comparison', () => {
     const banner = screen.getByRole('note');
     expect(banner.textContent).toContain('Not directly comparable');
     expect(banner.textContent).toContain('different scoring model');
+    expect(screen.getByText(/A score change requires comparable runs/)).toBeTruthy();
+    expect(screen.queryByText('better')).toBeNull();
+    expect(screen.queryByText('-10.0%')).toBeNull();
     expect(banner.compareDocumentPosition(screen.getByRole('table')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('does not claim comparability or a total change without shared metrics', async () => {
+    await compareWith(comparison());
+    expect(screen.getByText('Comparability unknown.')).toBeTruthy();
+    expect(screen.queryByText('-10.0%')).toBeNull();
   });
 
   it('labels historical comparisons whose workload facts cannot be proven', async () => {
