@@ -153,6 +153,17 @@ pub(crate) struct PreflightInput<'a> {
 
 /// Runs every preflight check.
 pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
+    let results = input
+        .state_dir
+        .map(|dir| ResultsSpace::at(&dir.join("runs")))
+        .unwrap_or(ResultsSpace {
+            free: None,
+            memory_backed: true,
+        });
+    check(input, results)
+}
+
+fn check(input: &PreflightInput<'_>, results: ResultsSpace) -> PreflightCompleted {
     let mut findings = Vec::new();
     let inventory = input.inventory;
 
@@ -196,10 +207,7 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
 
     // --- module resolution ------------------------------------------------
     let plan = EvidencePlan::new(input.modules, input.registry, input.params);
-    let evidence = input
-        .cycle_target
-        .map(|target| plan.project(target))
-        .unwrap_or_default();
+    let evidence = plan.for_run(input.cycle_target);
     let mut estimated_bytes_written = 0u64;
     // The unlinked fixture and private deployment workspace disappear at
     // their respective module boundaries. A failed deployment cleanup stops
@@ -213,13 +221,6 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
         .and(input.params.facts.free_scratch_bytes);
     let mut storage = None;
     let mut estimated_network_bytes = 0u64;
-    let results = input
-        .state_dir
-        .map(|dir| ResultsSpace::at(&dir.join("runs")))
-        .unwrap_or(ResultsSpace {
-            free: None,
-            memory_backed: true,
-        });
     let estimated_peak_memory_bytes = plan.peak(evidence, results);
     let mut estimated_write_volume_bytes = 0u64;
     let mut max_safety = SafetyClass::Observational;
@@ -334,6 +335,18 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
     estimated_write_volume_bytes = estimated_write_volume_bytes.saturating_mul(cycles);
     estimated_network_bytes = estimated_network_bytes.saturating_mul(cycles);
 
+    if input.cycle_target.is_none() && !input.modules.is_empty() {
+        findings.push(PreflightFinding {
+            check: "run.retained_evidence".into(),
+            severity: Severity::Info,
+            message: format!(
+                "The single pass includes about {} MiB of memory for retained evidence and {} MiB of results space in addition to the 2 GiB reserve. Actual sizes depend on run length and diagnostics.",
+                evidence.memory.div_ceil(1 << 20),
+                evidence.output.div_ceil(1 << 20),
+            ),
+            blocking: false,
+        });
+    }
     if let Some(target) = input.cycle_target {
         use darcbench_report::transfer::{MAX_LOCAL_JSON, MAX_RESCORE_BYTES, MAX_UPLOAD};
         findings.push(PreflightFinding {
@@ -951,28 +964,40 @@ mod tests {
         )
         .unwrap();
         let mut inv = quiet_inventory();
-        inv.cpu.logical_cpus = 256;
         inv.memory.total_bytes = 8 << 30;
         inv.memory.available_bytes = 4 << 30;
-        inv.platform.cgroup_mem_limit_bytes = Some(256 << 20);
+        inv.platform.cgroup_mem_limit_bytes = Some(2 << 30);
         inv.platform.cgroup_mem_unresolved = false;
-        let minimum = darcbench_modules::memory_bandwidth::Plan::minimum_available_bytes(256);
-        // For headroom below 512 MiB the planner reserves floor(n/16).
-        // Find the first integer n for which ceil(15n/16) >= minimum.
-        let boundary = (minimum - 1) * 16 / 15 + 1;
-        for available in [minimum, boundary - 1, boundary, boundary + 1] {
-            inv.platform.cgroup_mem_available_bytes = Some(available).into();
-            let preview = plan.preview(
-                &registry,
-                &std::env::temp_dir(),
-                &inv,
-                CpuThermals::default(),
-            );
-            let blocked = preview
-                .findings
-                .iter()
-                .any(|f| f.check == "memory.worker_budget" && f.blocking);
-            assert_eq!(blocked, available < boundary, "available {available}");
+        for workers in [256, 1024] {
+            inv.cpu.logical_cpus = workers;
+            let minimum =
+                darcbench_modules::memory_bandwidth::Plan::minimum_available_bytes(workers);
+            let mut params = ModuleParams::for_profile(Profile::Quick);
+            params.threads = workers;
+            let modules = [ModuleId::new("memory.bandwidth").unwrap()];
+            let evidence = EvidencePlan::new(&modules, &registry, &params).for_run(None);
+            // Invert ceil(15n/16) >= minimum, allowing for the 32 MiB cap.
+            // The two reservations overlap. Only the larger one binds.
+            let reserve = ((minimum - 1) / 15).min(32 << 20);
+            let boundary = minimum + reserve.max(evidence.memory);
+            for available in [minimum, boundary - 1, boundary, boundary + 1] {
+                inv.platform.cgroup_mem_available_bytes = Some(available).into();
+                let preview = plan.preview(
+                    &registry,
+                    &std::env::temp_dir(),
+                    &inv,
+                    CpuThermals::default(),
+                );
+                let blocked = preview
+                    .findings
+                    .iter()
+                    .any(|f| f.check == "memory.worker_budget" && f.blocking);
+                assert_eq!(
+                    blocked,
+                    available < boundary,
+                    "workers {workers}, available {available}"
+                );
+            }
         }
     }
 
@@ -984,7 +1009,9 @@ mod tests {
         let mut params = quick_params(&dir);
         params.threads = 32;
         let minimum = darcbench_modules::memory_bandwidth::Plan::minimum_available_bytes(32);
-        for available in [minimum - 1, minimum] {
+        let evidence = EvidencePlan::new(&modules, &registry, &params).for_run(None);
+        let required = minimum + evidence.memory;
+        for available in [minimum - 1, minimum, required - 1, required] {
             let mut inventory = quiet_inventory();
             inventory.memory.available_bytes = available;
             let result = run(&input(&inventory, &registry, &modules, &dir, &params));
@@ -993,7 +1020,7 @@ mod tests {
                     .findings
                     .iter()
                     .any(|f| f.check == "memory.worker_budget" && f.blocking),
-                available < minimum
+                available < required
             );
         }
     }
@@ -1053,6 +1080,41 @@ mod tests {
             );
             if !disclosed {
                 assert!(!refused, "an undisclosed share must never block");
+            }
+        }
+    }
+
+    #[test]
+    fn even_a_single_pass_needs_room_to_commit_the_evidence() {
+        let inv = quiet_inventory();
+        let registry = Registry::builtin();
+        let modules = [ModuleId::new("cpu.mixed").unwrap()];
+        let dir = std::env::temp_dir();
+        let params = ModuleParams::for_profile(Profile::Quick);
+        let input = input(&inv, &registry, &modules, &dir, &params);
+        let plan = EvidencePlan::new(&modules, &registry, &params);
+        let cost = plan.cost(1, plan.pass_seconds);
+        for memory_backed in [false, true] {
+            for (free, blocked) in [
+                (None, true),
+                (Some(MIN_FREE_BYTES + (512 << 10)), true),
+                (Some(MIN_FREE_BYTES + cost.output - 1), true),
+                (Some(MIN_FREE_BYTES + cost.output), false),
+            ] {
+                let results = ResultsSpace {
+                    free,
+                    memory_backed,
+                };
+                let check = check(&input, results);
+                assert_eq!(
+                    check
+                        .findings
+                        .iter()
+                        .any(|f| f.blocking && f.check == "storage.results_space"),
+                    blocked
+                );
+                assert_eq!(check.estimated_peak_memory_bytes, plan.peak(cost, results));
+                assert_eq!(check.estimated_write_volume_bytes, 0);
             }
         }
     }
@@ -1403,11 +1465,16 @@ mod tests {
             cycling.estimated_write_volume_bytes > once.estimated_write_volume_bytes,
             "flash endurance accumulates across cycles and must be estimated across them"
         );
-        let projection = EvidencePlan::new(&modules, &registry, &params)
-            .project(std::time::Duration::from_secs(3600));
+        let plan = EvidencePlan::new(&modules, &registry, &params);
+        let projection = plan.project(std::time::Duration::from_secs(3600));
+        let results = ResultsSpace::at(&dir.join("runs"));
+        assert_eq!(
+            once.estimated_peak_memory_bytes,
+            plan.peak(plan.for_run(None), results)
+        );
         assert_eq!(
             cycling.estimated_peak_memory_bytes,
-            once.estimated_peak_memory_bytes + projection.memory
+            plan.peak(projection, results)
         );
         assert!(projection.memory > 0);
         assert_eq!(

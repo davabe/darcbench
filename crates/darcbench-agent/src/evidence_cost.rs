@@ -1,4 +1,4 @@
-//! Resource planning for repeated local measurements.
+//! Resource planning for single-pass and repeated local measurements.
 //!
 //! Work buffers are reused. Evidence survives every pass until the agent
 //! commits the signed bundle, event log and report. Size allowances are
@@ -7,7 +7,10 @@
 
 use crate::runner::{MIN_ENDURANCE_CYCLES, REPLAY_BUFFER};
 use darcbench_inventory::storage::StorageInfo;
-use darcbench_modules::{cpu_mixed, memory_bandwidth, storage_mixed, ModuleParams, Registry};
+use darcbench_modules::module::RepetitionPolicy;
+use darcbench_modules::{
+    cpu_mixed, database_oltp, memory_bandwidth, storage_mixed, ModuleParams, Registry,
+};
 use darcbench_protocol::ModuleId;
 use std::time::Duration;
 
@@ -102,6 +105,7 @@ impl EvidencePlan {
     pub(crate) fn new(ids: &[ModuleId], registry: &Registry, params: &ModuleParams) -> Self {
         let mut plan = Self::default();
         for id in ids {
+            let mut repetitions = 6;
             if let Some(module) = registry.get(id) {
                 plan.pass_seconds = plan
                     .pass_seconds
@@ -111,6 +115,13 @@ impl EvidencePlan {
                 if id.as_str() == memory_bandwidth::MODULE_ID {
                     plan.memory_workload_bytes = bytes;
                 }
+                repetitions = match module.manifest().repetition_policy {
+                    RepetitionPolicy::Fixed => 6,
+                    RepetitionPolicy::Profiled => {
+                        u64::from(params.measured_reps) + u64::from(params.warmup_reps)
+                    }
+                    RepetitionPolicy::AdaptiveCpuMemory => params.cpu_memory_rep_budget(),
+                };
             }
             // KiB for non-telemetry events and compact module results, then
             // event slots. Endurance uses one warm-up and five repetitions.
@@ -122,13 +133,18 @@ impl EvidencePlan {
                 // record, plus a review and at most one new warning.
                 memory_bandwidth::MODULE_ID => (62, 74, 113),
                 storage_mixed::MODULE_ID => (72, 40, 96),
+                // Two scheduled latency traces of up to 8192 rows each.
+                database_oltp::MODULE_ID => (640, 640, 128),
                 // Unknown selections fail preflight. Reserve space even in
                 // their preview until a new cycling workload has its own rate.
                 _ => (96, 64, 128),
             };
-            plan.stream_kib += stream;
-            plan.compact_kib += compact;
-            plan.events += slots;
+            // Scale the whole allowance conservatively above the Quick
+            // and Endurance baseline of one warm-up plus five samples.
+            let scale = |n: u64| (n * repetitions.max(6)).div_ceil(6);
+            plan.stream_kib += scale(stream);
+            plan.compact_kib += scale(compact);
+            plan.events += scale(slots);
         }
         plan
     }
@@ -141,6 +157,13 @@ impl EvidencePlan {
                 .as_secs()
                 .max(passes.saturating_mul(self.pass_seconds)),
         )
+    }
+
+    pub(crate) fn for_run(self, target: Option<Duration>) -> EvidenceCost {
+        match target {
+            Some(duration) => self.project(duration),
+            None => self.cost(1, self.pass_seconds),
+        }
     }
 
     /// Estimate at a real cycle boundary. More cycles can fit than originally

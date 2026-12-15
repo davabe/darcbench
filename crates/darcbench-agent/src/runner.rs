@@ -676,11 +676,10 @@ impl RunPlan {
             // When memory is the binding constraint, avoid planning right at
             // the refusal boundary. Allow for agent growth and preceding
             // modules. Freeze the working sets once, including for Endurance.
-            let evidence = self.cycle_target.map_or(0, |target| {
+            let evidence =
                 crate::evidence_cost::EvidencePlan::new(&self.modules, registry, &params)
-                    .project(target)
-                    .memory
-            });
+                    .for_run(self.cycle_target)
+                    .memory;
             params.facts.available_bytes = params.facts.available_bytes.map(|available| {
                 memory_planning_bytes(available).min(available.saturating_sub(evidence))
             });

@@ -217,7 +217,7 @@ impl ModuleParams {
     }
 
     /// Budget for one CPU or memory shape, including warm-up and any extension.
-    pub(crate) fn cpu_memory_rep_budget(&self) -> u64 {
+    pub fn cpu_memory_rep_budget(&self) -> u64 {
         u64::from(self.warmup_reps)
             + u64::from(self.measured_reps) * if self.adaptive_cpu_memory { 2 } else { 1 }
     }
