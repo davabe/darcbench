@@ -78,8 +78,8 @@
 //! across two of them is not one these numbers support, which is why every one
 //! is in `comparability`.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::io::Read;
+
 use std::time::{Duration, Instant};
 
 use crate::registry::MetricSpec;
@@ -95,7 +95,7 @@ use crate::module::{
 use crate::wordpress_fixture::{Fixture, FixtureSize, FIXTURE_VERSION};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.1.0";
+pub const VERSION: &str = "2.0.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -184,13 +184,8 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(900);
 /// How long one HTTP request may take before it is abandoned.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Workers for the capacity phase, clamped.
-///
-/// One per logical CPU. Fewer would leave the machine idle and measure the
-/// generator; many more would measure Apache's process pool refusing
-/// connections, which is a configuration rather than a capability.
-const CAPACITY_WORKERS: (usize, usize) = (2, 32);
-
+/// Respect the resolved thread count, including a one-worker plan.
+const MAX_CAPACITY_WORKERS: usize = 32;
 /// How long the capacity phase saturates the machine.
 ///
 /// Ten seconds. A WordPress render is tens of milliseconds, so this is
@@ -208,217 +203,56 @@ const CAPACITY_SECONDS: u64 = 10;
 const PLAUSIBLE_PAGE_BYTES: usize = 20 * 1024;
 
 // ---------------------------------------------------------------------------
-// A very small HTTP client
+// Client and evidence
 // ---------------------------------------------------------------------------
 
-/// What one request returned.
-#[derive(Clone, Debug)]
-pub(crate) struct Response {
-    pub(crate) status: u16,
-    pub(crate) body_bytes: usize,
-    pub(crate) elapsed_ms: f64,
-    /// Cookies the response set, as `name=value`, in the order they arrived.
-    pub(crate) cookies: Vec<String>,
+mod http;
+#[cfg(test)]
+use http::parse_response;
+use http::Client;
+
+#[derive(serde::Serialize)]
+struct Attempt {
+    warmup: bool,
+    elapsed_ms: f64,
+    status: Option<u16>,
+    body_bytes: Option<usize>,
 }
 
-/// Reads the status line and the `Set-Cookie` headers out of a raw response.
-///
-/// Written against the format rather than with a regular expression, for the
-/// same reason every other parser here is: a pattern that silently matched
-/// nothing would produce a confident zero, and a status of zero would be
-/// refused by the caller rather than published - which is only true because
-/// the caller checks.
-pub(crate) fn parse_response(raw: &[u8]) -> Option<(u16, usize, Vec<String>)> {
-    // The body may be anything at all, so only the head is treated as text.
-    // No blank line: the response was truncated, which is not a fast page.
-    let at = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let body_len = raw.len().saturating_sub(at + 4);
-    let head = String::from_utf8_lossy(&raw[..at]);
-
-    // The version is whatever the server chose to answer with, which is not
-    // always the one that was asked for: Apache answers an HTTP/1.0 request
-    // with an HTTP/1.1 status line.
-    let status_line = head.lines().next()?;
-    let status: u16 = status_line
-        .strip_prefix("HTTP/1.1 ")
-        .or_else(|| status_line.strip_prefix("HTTP/1.0 "))?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()?;
-
-    // Even on loopback a peer may close the connection halfway through a page.
-    let mut length = None;
-    for line in head.lines().skip(1) {
-        let (field, value) = line.split_once(':')?;
-        if field.eq_ignore_ascii_case("Content-Length") {
-            if length.is_some() {
-                return None;
-            }
-            length = Some(value.trim().parse::<usize>().ok()?);
-        } else if field.eq_ignore_ascii_case("Transfer-Encoding") {
-            return None;
-        }
-    }
-    if length.is_some_and(|expected| expected != body_len) {
-        return None;
-    }
-
-    let cookies = head
-        .lines()
-        .filter_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.trim()
-                .eq_ignore_ascii_case("set-cookie")
-                // Only the `name=value` pair; the attributes after the first
-                // `;` are the browser's business and this is not one.
-                .then(|| {
-                    value
-                        .trim()
-                        .split(';')
-                        .next()
-                        .unwrap_or_default()
-                        .to_string()
-                })
-        })
-        .filter(|pair| pair.contains('='))
-        .collect();
-
-    Some((status, body_len, cookies))
-}
-
-/// Bound a misbehaving local peer independently of its declared body size.
-fn read_page(stream: &mut TcpStream, started: Instant) -> Option<Vec<u8>> {
-    const MAX_RESPONSE: usize = 4 * 1024 * 1024;
-    let mut raw = Vec::with_capacity(128 * 1024);
-    let mut buf = [0; 16 * 1024];
-    loop {
-        let remaining = REQUEST_TIMEOUT.checked_sub(started.elapsed())?;
-        stream.set_read_timeout(Some(remaining)).ok()?;
-        let n = stream.read(&mut buf).ok()?;
-        if n == 0 {
-            return Some(raw);
-        }
-        if raw.len() + n > MAX_RESPONSE {
-            return None;
-        }
-        raw.extend_from_slice(&buf[..n]);
+impl Attempt {
+    fn usable(&self) -> bool {
+        self.status == Some(200) && self.body_bytes.is_some_and(|n| n >= PLAUSIBLE_PAGE_BYTES)
     }
 }
 
-/// Sends one HTTP request and times it.
-///
-/// HTTP/1.0 with `Connection: close`, which makes the server close the socket
-/// when the body ends and removes any need to understand `Content-Length` or
-/// chunked encoding here. The cost is a connection per request, which is the
-/// honest shape anyway: this measures page *render* time, and a browser
-/// arriving at a WordPress site pays a connection too.
-fn request(
-    address: SocketAddr,
-    method: &str,
+fn series(
+    client: &Client<'_>,
     path: &str,
     cookies: &[String],
-    body: Option<&str>,
-) -> Option<Response> {
-    // **The port belongs in the `Host` header.** WordPress stores its own URL
-    // - including the published port, because that is what it was installed
-    // with - and canonical-redirects anything that arrives claiming a
-    // different one. A `Host: 127.0.0.1` with the port left off got
-    // `301 Moved Permanently` for every request, which is a redirect and
-    // therefore the fastest page on the site.
-    let mut head = format!(
-        "{method} {path} HTTP/1.0\r\nHost: {address}\r\nConnection: close\r\n\
-         User-Agent: darcbench\r\n"
-    );
-    if !cookies.is_empty() {
-        head.push_str(&format!("Cookie: {}\r\n", cookies.join("; ")));
-    }
-    if let Some(body) = body {
-        head.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
-        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    head.push_str("\r\n");
-
-    let started = Instant::now();
-    let mut stream = TcpStream::connect_timeout(&address, REQUEST_TIMEOUT).ok()?;
-    stream.set_write_timeout(Some(REQUEST_TIMEOUT)).ok()?;
-    stream.write_all(head.as_bytes()).ok()?;
-    if let Some(body) = body {
-        stream.write_all(body.as_bytes()).ok()?;
-    }
-    stream.flush().ok()?;
-
-    // Read to the end, because the whole body is what the server had to
-    // produce. Stopping at the headers would time how fast PHP can start
-    // sending rather than how long the page took to build.
-    let raw = read_page(&mut stream, started)?;
-    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-
-    let (status, body_bytes, cookies) = parse_response(&raw)?;
-    Some(Response {
-        status,
-        body_bytes,
-        elapsed_ms,
-        cookies,
-    })
-}
-
-/// Fetches a page and returns its body as text, for verification.
-fn fetch_text(address: SocketAddr, path: &str, cookies: &[String]) -> Option<String> {
-    let mut head = format!(
-        "GET {path} HTTP/1.0\r\nHost: {address}\r\nConnection: close\r\nUser-Agent: darcbench\r\n"
-    );
-    if !cookies.is_empty() {
-        head.push_str(&format!("Cookie: {}\r\n", cookies.join("; ")));
-    }
-    head.push_str("\r\n");
-    let mut stream = TcpStream::connect_timeout(&address, REQUEST_TIMEOUT).ok()?;
-    stream.set_write_timeout(Some(REQUEST_TIMEOUT)).ok()?;
-    stream.write_all(head.as_bytes()).ok()?;
-    let raw = read_page(&mut stream, Instant::now())?;
-    if parse_response(&raw)?.0 != 200 {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&raw).into_owned())
-}
-
-/// The site, as something the shared load generator can drive.
-///
-/// One connection per request rather than one held per worker, which
-/// `LoadTarget` would allow. That is the honest shape here: this measures how
-/// many *page renders* the machine sustains, and a WordPress render is three
-/// orders of magnitude more expensive than the connection in front of it. A
-/// pooled connection would shave a rounding error off a number dominated by
-/// PHP and MariaDB.
-struct SiteUnderLoad<'a> {
-    address: SocketAddr,
-    reporter: &'a dyn ModuleReporter,
-}
-
-impl crate::loadgen::LoadTarget for SiteUnderLoad<'_> {
-    fn is_cancelled(&self) -> bool {
-        self.reporter.is_cancelled()
-    }
-
-    fn request(&self, _worker: usize) -> Result<u64, String> {
-        // A failure has to be an error rather than a fast success, for the same
-        // reason the latency phases refuse anything that is not a 200 of
-        // plausible size: an error page and a redirect are the two fastest
-        // things a WordPress can return, and counting them would report a
-        // machine as fastest at the moment it broke.
-        match request(self.address, "GET", "/", &[], None) {
-            Some(response)
-                if response.status == 200 && response.body_bytes >= PLAUSIBLE_PAGE_BYTES =>
-            {
-                Ok(response.body_bytes as u64)
-            }
-            Some(response) => Err(format!(
-                "HTTP {} of {} bytes",
-                response.status, response.body_bytes
-            )),
-            None => Err("no response".to_string()),
+    warmup: bool,
+) -> Result<Vec<Attempt>, ModuleError> {
+    let count = if warmup { WARMUPS } else { REQUESTS };
+    let mut attempts = Vec::with_capacity(count);
+    for _ in 0..count {
+        if client.reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
         }
+        let started = Instant::now();
+        let response = client.get(path, cookies);
+        if client.reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        attempts.push(Attempt {
+            warmup,
+            elapsed_ms: response.as_ref().map_or_else(
+                || started.elapsed().as_secs_f64() * 1_000.0,
+                |r| r.elapsed_ms,
+            ),
+            status: response.as_ref().map(|r| r.status),
+            body_bytes: response.map(|r| r.body_bytes),
+        });
     }
+    Ok(attempts)
 }
 
 // ---------------------------------------------------------------------------
@@ -483,9 +317,8 @@ impl WordpressSite {
                      request is a redirect with an empty body, which would be the fastest page on \
                      the site and a measurement of nothing."
                         .into(),
-                    "A metric needs a majority of its requests to have succeeded, and every \
-                     response must be a 200 of plausible size."
-                        .into(),
+                    "Every sequential request records its elapsed time and HTTP outcome. Capacity counts successes, failures and unfinished requests separately.".into(),
+                    "A timed series needs a strict majority of complete HTTP 200 responses with at least 20 KiB of body data.".into(),
                     "Any metric whose coefficient of variation exceeds the stability bound \
                      raises a warning and degrades the result."
                         .into(),
@@ -512,26 +345,12 @@ impl WordpressSite {
                      own theme rather than the operator's - the same choice web.static makes \
                      about serving its own origin rather than the operator's nginx."
                         .into(),
-                    "The measuring process shares the machine with the stack it measures, so \
-                     every figure is a floor. It is a much smaller share than in the load-driven \
-                     modules - this issues one request at a time and spends the wait blocked - \
-                     but it is not zero."
-                        .into(),
+                    "The client shares CPU with both services. Latency requests run sequentially before the concurrent capacity phase.".into(),
                     "WordPress is served over plaintext HTTP on loopback. TLS termination is a \
                      real cost of running a site and is measured by web.static, which does it \
                      without a CMS in the way."
                         .into(),
-                    "origin.capacity is closed-loop and deliberately so: workers looping flat out \
-                     ask the machine for everything it will give, which is the capacity question, \
-                     and the phase produces no latency distribution for coordinated omission to \
-                     distort. It runs last, after every latency metric, so its saturation cannot \
-                     reach them."
-                        .into(),
-                    "origin.capacity is a floor twice over. The generator shares the machine with \
-                     the stack it drives, so on a small host it takes a share of the same cores \
-                     Apache needs - which understates a machine with threads to spare by less \
-                     than it understates one without."
-                        .into(),
+                    "Capacity uses 1–32 workers for a fixed ten-second window. Requests still in flight at the deadline reduce the success fraction and never contribute to throughput.".into(),
                 ],
                 comparability: vec![
                     "wordpress_image".into(),
@@ -546,6 +365,7 @@ impl WordpressSite {
                     "opcache".into(),
                     "theme".into(),
                     "sandbox".into(),
+                    "capacity.workers".into(),
                 ],
                 stability_cv_bound: 0.2,
             },
@@ -571,20 +391,16 @@ impl BenchmarkModule for WordpressSite {
 
     /// Dominated by setup rather than by measurement.
     ///
-    /// The four metrics are about forty requests between them, which is
-    /// seconds. What takes the time is standing the stack up: MariaDB
-    /// initialising, WordPress unpacking itself into a volume, and three
-    /// hundred posts going in one at a time through WordPress's API. Six
-    /// minutes is comfortable on a fast machine and not obviously generous on
-    /// a small VPS with a slow disk, which is the direction preflight should
-    /// err in.
+    /// The full latency schedule sends 58 requests plus authentication.
+    /// Setup imports three hundred posts through the WordPress API.
+    /// Slow hosts can exceed this planning estimate.
     fn estimated_duration_s(&self, _params: &ModuleParams) -> u64 {
         360
     }
 
     fn run(
         &self,
-        _params: &ModuleParams,
+        params: &ModuleParams,
         reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
         let images = StackImages::resolve()?;
@@ -594,7 +410,8 @@ impl BenchmarkModule for WordpressSite {
         runtime.probe_limits(images.database)?;
         let run_id = runtime.id();
         let network = runtime.create_network().map_err(not_measured)?;
-        let outcome = self.with_stack(&runtime, &images, run_id, &network, reporter);
+        let workers = params.effective_threads().clamp(1, MAX_CAPACITY_WORKERS);
+        let outcome = self.with_stack(&runtime, &images, run_id, &network, reporter, workers);
         runtime.remove_network(&network);
         runtime.finish(outcome)
     }
@@ -651,6 +468,7 @@ impl WordpressSite {
         run_id: &str,
         network: &str,
         reporter: &dyn ModuleReporter,
+        workers: usize,
     ) -> Result<ModuleOutput, ModuleError> {
         let db_env = vec![
             "MARIADB_ROOT_HOST=localhost".into(),
@@ -713,7 +531,8 @@ impl WordpressSite {
         if reporter.is_cancelled() {
             return Err(ModuleError::Cancelled);
         }
-        let cold = self.cold_request(address, &imported)?;
+        let client = Client { address, reporter };
+        let cold = self.cold_request(&client, &imported)?;
 
         let mut output = self.measure(
             runtime,
@@ -725,7 +544,8 @@ impl WordpressSite {
             cold,
             imported,
             &admin_password,
-            reporter,
+            &client,
+            workers,
         )?;
         web.record_resources(WP_IMAGE_KEY, &mut output)?;
         database.record_resources(DB_IMAGE_KEY, &mut output)?;
@@ -733,19 +553,32 @@ impl WordpressSite {
     }
 
     /// The first request the site ever serves, timed, and checked.
-    fn cold_request(&self, address: SocketAddr, imported: &Imported) -> Result<f64, ModuleError> {
-        let started = Instant::now();
-        let body = fetch_text(address, "/", &[]).ok_or_else(|| {
-            ModuleError::Precondition(
-                "the site did not answer a request for its homepage, so nothing is measured."
-                    .into(),
-            )
+    fn cold_request(
+        &self,
+        client: &Client<'_>,
+        imported: &Imported,
+    ) -> Result<Attempt, ModuleError> {
+        let response = client.get("/", &[]);
+        if client.reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        let page = response.ok_or_else(|| {
+            ModuleError::Precondition("the site did not return a complete homepage".into())
         })?;
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        self.verify(&body, imported)?;
-        Ok(elapsed_ms)
+        if !page.usable() {
+            return Err(ModuleError::Precondition(format!(
+                "homepage returned HTTP {} with {} body bytes",
+                page.status, page.body_bytes
+            )));
+        }
+        self.verify(&String::from_utf8_lossy(page.body()), imported)?;
+        Ok(Attempt {
+            warmup: false,
+            elapsed_ms: page.elapsed_ms,
+            status: Some(page.status),
+            body_bytes: Some(page.body_bytes),
+        })
     }
-
     /// Runs `wp core install`, then confirms WordPress agrees that it worked.
     fn install(
         &self,
@@ -865,20 +698,6 @@ impl WordpressSite {
     /// that - it says the command believed it succeeded - so this asks the
     /// server the same question a visitor would.
     fn verify(&self, body: &str, imported: &Imported) -> Result<(), ModuleError> {
-        if !body.starts_with("HTTP/1.1 200") && !body.starts_with("HTTP/1.0 200") {
-            return Err(ModuleError::Precondition(format!(
-                "the homepage answered `{}` rather than 200. A site that redirects to its own \
-                 setup screen renders fast and measures nothing.",
-                first_line(body)
-            )));
-        }
-        if body.len() < PLAUSIBLE_PAGE_BYTES {
-            return Err(ModuleError::Precondition(format!(
-                "the homepage was {} bytes, below the {PLAUSIBLE_PAGE_BYTES} a rendered page \
-                 could plausibly be. An error page is small and quick.",
-                body.len()
-            )));
-        }
         // The strongest of the three: the content this module inserted has to
         // be on the page it is about to time. A themed WordPress with an empty
         // database passes the two checks above.
@@ -901,7 +720,7 @@ impl WordpressSite {
 }
 
 impl WordpressSite {
-    /// The four timed dimensions, and everything the bundle has to disclose.
+    /// Four latency metrics followed by a fixed-window capacity phase.
     #[allow(clippy::too_many_arguments)]
     fn measure(
         &self,
@@ -911,14 +730,16 @@ impl WordpressSite {
         network: &str,
         env: &[String],
         web: &Sandbox<'_>,
-        cold_ms: f64,
+        cold: Attempt,
         imported: Imported,
         admin_password: &str,
-        reporter: &dyn ModuleReporter,
+        client: &Client<'_>,
+        workers: usize,
     ) -> Result<ModuleOutput, ModuleError> {
-        let address = web
-            .address()
-            .ok_or_else(|| ModuleError::Precondition("no WordPress loopback address".into()))?;
+        let reporter = client.reporter;
+        let cold_ms = cold.elapsed_ms;
+        let mut attempts = serde_json::Map::new();
+        attempts.insert(COLD.key.into(), serde_json::json!([cold]));
         let mut metrics = Vec::new();
         let mut warnings = Vec::new();
 
@@ -953,69 +774,49 @@ impl WordpressSite {
             .unwrap_or_default();
         let archive = format!("/?category_name={category}");
 
-        // **One warm-up pass over every path before any of them is timed.**
-        //
-        // Not an optimisation - a correction. The first version warmed each
-        // path immediately before timing it, in order, so `origin.warm` was
-        // measured while the stack was still climbing out of the cold start
-        // that had just been measured deliberately. It came back at 94 ms with
-        // a 64% coefficient of variation while the *archive* - a strictly
-        // heavier page, timed a few seconds later - came back at 43 ms with
-        // 5.5%. A warm page slower and six times noisier than a heavy one is
-        // not a finding about the machine; it is a finding about the order.
-        //
-        // Warming everything first costs a few more requests and removes the
-        // ordering bias entirely, which also means the three steady-state
-        // metrics can be compared with each other rather than only across
-        // machines.
-        for path in ["/", archive.as_str()] {
-            for _ in 0..WARMUPS {
-                if reporter.is_cancelled() {
-                    return Err(ModuleError::Cancelled);
-                }
-                let _ = request(address, "GET", path, &[], None);
+        // Warm both public paths before timing either. Authentication is
+        // performed later, so the dashboard has one local warm-up pass.
+        let home = series(client, "/", &[], true)?;
+        let archive_warm = series(client, &archive, &[], true)?;
+        let mut record = |spec: MetricSpec,
+                          label: &str,
+                          path: &str,
+                          cookies: &[String],
+                          mut rows: Vec<Attempt>|
+         -> Result<(), ModuleError> {
+            rows.extend(series(client, path, cookies, true)?);
+            rows.extend(series(client, path, cookies, false)?);
+            let samples = rows
+                .iter()
+                .filter(|a| !a.warmup && a.usable())
+                .map(|a| a.elapsed_ms)
+                .collect();
+            if rows.iter().any(|a| a.warmup && !a.usable()) {
+                warnings.push(Warning {
+                    code: WarningCode::ValidationFailed,
+                    metric_key: Some(spec.key.into()),
+                    message: format!("A warm-up for {} returned no usable page.", spec.key),
+                });
             }
-        }
-
-        for (spec, label, path) in [
-            (WARM, "Homepage, warm", "/"),
-            (ARCHIVE, "Category archive", archive.as_str()),
-        ] {
-            if reporter.is_cancelled() {
-                return Err(ModuleError::Cancelled);
-            }
-            let samples = self.time_path(address, path, &[], reporter);
+            attempts.insert(spec.key.into(), serde_json::json!(rows));
             push_distribution(&mut metrics, &mut warnings, spec, label, samples);
-        }
-
-        // Admin last, because it is the only phase that needs a session and the
-        // only one whose failure is a failure of this module rather than of the
-        // machine.
-        if reporter.is_cancelled() {
-            return Err(ModuleError::Cancelled);
-        }
-        match self.log_in(address, admin_password) {
-            Some(session) => {
-                let samples = self.time_path(address, "/wp-admin/", &session, reporter);
-                push_distribution(
-                    &mut metrics,
-                    &mut warnings,
-                    ADMIN,
-                    "Admin dashboard",
-                    samples,
-                );
+            Ok(())
+        };
+        record(WARM, "Homepage, warm", "/", &[], home)?;
+        record(ARCHIVE, "Category archive", &archive, &[], archive_warm)?;
+        match self.log_in(client, admin_password) {
+            Some(session) => record(ADMIN, "Admin dashboard", "/wp-admin/", &session, Vec::new())?,
+            None => {
+                warnings.push(Warning {
+                    code: WarningCode::ValidationFailed,
+                    metric_key: Some(ADMIN.key.into()),
+                    message:
+                        "Could not verify a signed-in admin session. Dashboard timing withheld."
+                            .into(),
+                });
+                attempts.insert(ADMIN.key.into(), serde_json::json!([]));
             }
-            None => warnings.push(Warning {
-                code: WarningCode::ValidationFailed,
-                message: "could not sign in to wp-admin, so the admin dashboard is not measured. \
-                          It is withheld rather than measured signed-out, because an \
-                          unauthenticated wp-admin request is a redirect with an empty body - the \
-                          fastest response the site can produce and a measurement of nothing."
-                    .into(),
-                metric_key: Some(ADMIN.key.into()),
-            }),
         }
-
         // --- capacity ---------------------------------------------------------
         //
         // **Last, and that placement is the measurement's own precondition.**
@@ -1030,23 +831,17 @@ impl WordpressSite {
         // out ask the machine for everything it will give and report what it
         // gave. That is exactly the capacity question, and the phase produces
         // no latency distribution for the omission to distort. See
-        // `loadgen::capacity_sample`.
+        // `loadgen::fixed_capacity`.
         if reporter.is_cancelled() {
             return Err(ModuleError::Cancelled);
         }
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(CAPACITY_WORKERS.0)
-            .clamp(CAPACITY_WORKERS.0, CAPACITY_WORKERS.1);
-        let sample = crate::loadgen::capacity_sample(
-            &SiteUnderLoad { address, reporter },
+        let sample = crate::loadgen::fixed_capacity(
             workers,
             Duration::from_secs(CAPACITY_SECONDS),
+            || reporter.is_cancelled(),
+            |end| client.capacity_request(end),
         )?;
-        if reporter.is_cancelled() {
-            return Err(ModuleError::Cancelled);
-        }
-        let capacity = sample.rate();
+        let capacity = sample.completed as f64 / CAPACITY_SECONDS as f64;
         if sample.errors > 0 {
             warnings.push(Warning {
                 code: WarningCode::ValidationFailed,
@@ -1054,7 +849,7 @@ impl WordpressSite {
                 metric_key: Some(CAPACITY.key.into()),
             });
         }
-        if sample.completed > sample.errors && capacity > 0.0 {
+        if sample.completed > sample.errors + sample.unfinished {
             metrics.push(Metric {
                 key: CAPACITY.key.into(),
                 label: "Homepage renders sustained".into(),
@@ -1105,48 +900,24 @@ impl WordpressSite {
             }
         }
 
-        let context = self.disclosure(
+        let mut context = self.disclosure(
             runtime, images, run_id, network, env, web, imported, workers,
+        );
+        context.insert("page_attempts".into(), attempts.into());
+        context.insert(
+            "capacity".into(),
+            serde_json::json!({
+                "workers": workers, "seconds": CAPACITY_SECONDS,
+                "elapsed_us": sample.elapsed.as_micros() as u64,
+                "completed": sample.completed, "errors": sample.errors,
+                "unfinished": sample.unfinished,
+            }),
         );
         Ok(ModuleOutput {
             metrics,
             warnings,
             context,
         })
-    }
-
-    /// Warms a path, then times it [`REQUESTS`] times.
-    ///
-    /// A response that is not a 200, or that is too small to be a page,
-    /// contributes no sample. Both are the same failure wearing different
-    /// clothes: an error page and a redirect are the two fastest things a
-    /// WordPress can return, so admitting either would reward the site for
-    /// breaking.
-    fn time_path(
-        &self,
-        address: SocketAddr,
-        path: &str,
-        cookies: &[String],
-        reporter: &dyn ModuleReporter,
-    ) -> Vec<f64> {
-        // Warms this path again even though the caller warmed every path
-        // already. The second pass is cheap and covers the case the first
-        // cannot: a path that needs a session, which does not exist until
-        // after the global pass has run.
-        for _ in 0..WARMUPS {
-            if reporter.is_cancelled() {
-                return Vec::new();
-            }
-            let _ = request(address, "GET", path, cookies, None);
-        }
-        (0..REQUESTS)
-            .take_while(|_| !reporter.is_cancelled())
-            .filter_map(|_| {
-                let response = request(address, "GET", path, cookies, None)?;
-                (response.status == 200 && response.body_bytes >= PLAUSIBLE_PAGE_BYTES)
-                    .then_some(response.elapsed_ms)
-            })
-            .collect()
     }
 
     /// Signs in and returns the session cookies, or `None`.
@@ -1158,7 +929,7 @@ impl WordpressSite {
     /// `None` rather than an error, because a failure here costs one metric
     /// and not the run - and because the caller says so in a warning instead
     /// of measuring a signed-out redirect.
-    fn log_in(&self, address: SocketAddr, admin_password: &str) -> Option<Vec<String>> {
+    fn log_in(&self, client: &Client<'_>, admin_password: &str) -> Option<Vec<String>> {
         // WordPress refuses a login unless the client demonstrates it keeps
         // cookies, by sending back one the login form set. Sending it up front
         // is what a browser does on its second attempt.
@@ -1166,14 +937,12 @@ impl WordpressSite {
         let body = format!(
             "log={ADMIN_USER}&pwd={admin_password}&wp-submit=Log+In&testcookie=1&redirect_to=%2Fwp-admin%2F"
         );
-        let response = request(
-            address,
-            "POST",
+        let response = client.request(
             "/wp-login.php",
             std::slice::from_ref(&test_cookie),
             Some(&body),
+            None,
         )?;
-
         // A successful login is a redirect that sets cookies. A *failed* one
         // is a 200 with the form again - which is why the status is checked
         // rather than only the cookies.
@@ -1194,10 +963,14 @@ impl WordpressSite {
 
         // Proven rather than assumed: wp-admin must answer 200 with a page,
         // where a signed-out request gets a 302 and no body.
-        let probe = request(address, "GET", "/wp-admin/", &session, None)?;
-        (probe.status == 200 && probe.body_bytes >= PLAUSIBLE_PAGE_BYTES).then_some(session)
+        if client.reporter.is_cancelled() {
+            return None;
+        }
+        client
+            .get("/wp-admin/", &session)?
+            .usable()
+            .then_some(session)
     }
-
     /// Everything the bundle must record about what was measured.
     #[allow(clippy::too_many_arguments)]
     fn disclosure(
@@ -1328,9 +1101,7 @@ impl WordpressSite {
             ),
             (
                 "client_shares_the_machine",
-                "yes - the measuring process runs beside the stack it measures, so every figure \
-                 is a floor. A much smaller share than in the load-driven modules: this issues \
-                 one request at a time and spends the wait blocked."
+                "yes. The client uses sequential latency requests and concurrent capacity workers."
                     .to_string(),
             ),
             (
@@ -1624,6 +1395,42 @@ mod tests {
         assert!(args
             .iter()
             .all(|arg| !arg.starts_with("--admin_password=") && !arg.contains(&first)));
+    }
+
+    #[test]
+    fn a_deadline_or_cancellation_before_admission_prevents_connect_and_login() {
+        use crate::module::NullReporter;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let reporter = NullReporter::default();
+        let client = Client {
+            address: listener.local_addr().unwrap(),
+            reporter: &reporter,
+        };
+        assert!(!client.capacity_request(Instant::now()));
+        reporter.cancel();
+        assert!(matches!(
+            series(&client, "/", &[], true),
+            Err(ModuleError::Cancelled)
+        ));
+        assert!(WordpressSite::new().log_in(&client, "fixture").is_none());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn a_cookie_cannot_introduce_another_header_or_ambiguous_length() {
+        for head in [
+            "HTTP/1.0 0200 OK",
+            "HTTP/1.1 200 OK\r\nContent-Length : 7",
+            "HTTP/1.1 200 OK\r\nContent-Length: +7",
+            "HTTP/1.1 200 OK\r\nSet-Cookie: wordpress_x=a\rX-Test: b",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked",
+        ] {
+            assert!(parse_response(format!("{head}\r\n\r\nexample").as_bytes()).is_none());
+        }
     }
 
     #[test]

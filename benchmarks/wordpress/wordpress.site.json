@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "wordpress.site",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "title": "WordPress site",
   "purpose": "Measure what a WordPress page costs on this machine - cold, warm, an archive and the admin dashboard - against a WordPress and MariaDB this agent creates in containers and destroys when the module ends.",
   "category": "web",
@@ -55,14 +55,14 @@
     "verification": "the script reports back how many posts and comments it inserted and the fixture's own checksum, and all three must match before anything is timed."
   },
   "calibration": "None. Every figure is the wall time of a fixed HTTP request against a fixed corpus.",
-  "warmup": "One pass of 6 untimed requests over every timed path before any of them is timed, and 6 more immediately before each. The global pass is a correction rather than an optimisation: warming each path only immediately before timing it measured origin.warm while the stack was still climbing out of the cold start, at 94 ms and 64% variation against an archive - a strictly heavier page - at 43 ms and 5.5%.",
+  "warmup": "Six initial requests each for home and archive, then six more before timing each public path. The authenticated dashboard gets six local warm-ups.",
   "workloads": [
     {
       "key": "origin.cold",
       "unit": "ms",
       "direction": "lower_is_better",
       "description": "The first request the site ever serves",
-      "represents": "What the first visitor after a deploy or a restart waits through: nothing warm anywhere"
+      "represents": "The first measured homepage after the disposable fixture is imported"
     },
     {
       "key": "origin.warm",
@@ -97,13 +97,14 @@
   "derived_metrics": [],
   "repetitions": {
     "kind": "fixed",
-    "note": "Nine timed requests per steady-state latency metric, summarised by the median. origin.cold is one observation per new stack and has no distribution. origin.capacity uses one 10-second closed-loop window with 2–32 clients."
+    "note": "Nine timed requests per steady-state latency metric, summarised by the median. origin.cold is one observation per new stack and has no distribution. origin.capacity uses one 10-second closed-loop window with 1–32 clients."
   },
   "validation": [
     "The install is verified before anything is timed, by evidence rather than by an exit code: the homepage must be a page of plausible size containing a title the fixture generated. A WordPress serving a setup screen would produce fast, meaningless numbers.",
     "The import must insert exactly the number of posts and comments the fixture contains, and report the fixture's own checksum back. A partial import is a different site.",
     "The admin measurement must be authenticated. An unauthenticated wp-admin request is a redirect with an empty body, which would be the fastest page on the site and a measurement of nothing.",
-    "A metric needs a majority of its requests to have succeeded, and every response must be a 200 of plausible size.",
+    "Every sequential request records its elapsed time and HTTP outcome. Capacity counts successes, failures and unfinished requests separately.",
+    "A timed series needs a strict majority of complete HTTP 200 responses with at least 20 KiB of body data.",
     "Any metric whose coefficient of variation exceeds the stability bound raises a warning and degrades the result."
   ],
   "abort_conditions": [
@@ -127,7 +128,8 @@
     "page_cache",
     "opcache",
     "theme",
-    "sandbox"
+    "sandbox",
+    "capacity.workers"
   ],
   "limitations": [
     "The MariaDB and WordPress counters cover separate, overlapping service windows. They include setup and readiness and exclude WP-CLI processes.",
@@ -136,10 +138,9 @@
     "`origin.cold` and `origin.warm` are NOT a cached-versus-uncached pair. What differs between them is PHP's opcode cache and the database's buffer pool; both are pages WordPress built from scratch.",
     "One stack only: Apache with PHP 8.3 against MariaDB, all pinned by digest. A comparison across a different PHP version, web server or database is not one these numbers support, which is why each is declared in comparability.",
     "The theme is whichever one the pinned WordPress ships as its default. A theme is a large part of what a render costs, so this measures WordPress's own theme rather than the operator's - the same choice web.static makes about serving its own origin rather than the operator's nginx.",
-    "The measuring process shares the machine with the stack it measures, so every figure is a floor. It is a much smaller share than in the load-driven modules - this issues one request at a time and spends the wait blocked - but it is not zero.",
+    "The client shares CPU with both services. Latency requests run sequentially before the concurrent capacity phase.",
     "WordPress is served over plaintext HTTP on loopback. TLS termination is a real cost of running a site and is measured by web.static, which does it without a CMS in the way.",
-    "origin.capacity is closed-loop and deliberately so: workers looping flat out ask the machine for everything it will give, which is the capacity question, and the phase produces no latency distribution for coordinated omission to distort. It runs last, after every latency metric, so its saturation cannot reach them.",
-    "origin.capacity is a floor twice over. The generator shares the machine with the stack it drives, so on a small host it takes a share of the same cores Apache needs - which understates a machine with threads to spare by less than it understates one without."
+    "Capacity uses 1–32 workers for a fixed ten-second window. Requests still in flight at the deadline reduce the success fraction and never contribute to throughput."
   ],
   "scoring": {
     "category": "web",

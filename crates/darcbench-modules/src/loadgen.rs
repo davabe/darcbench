@@ -74,6 +74,9 @@ use std::time::{Duration, Instant};
 use crate::module::ModuleError;
 use darcbench_protocol::metrics::{Warning, WarningCode};
 
+mod fixed;
+pub(crate) use fixed::fixed_capacity;
+
 /// Three f64 sample buffers per request plus merging and uneven worker load.
 pub(crate) const MAX_PHASE_REQUESTS: u64 = 1 << 20;
 const MAX_WORKERS: usize = 256;

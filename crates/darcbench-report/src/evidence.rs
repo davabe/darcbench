@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 mod oltp;
 mod sandbox;
 pub(crate) mod stream;
+mod wordpress;
 
 use darcbench_protocol::{
     metrics::ModuleStatus, stats::summary_matches_samples, Metric, ModuleResult, Profile,
@@ -277,7 +278,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "measured_reps",
             "latency_load_share",
         ],
-        ("wordpress.site", "1.0.1" | "1.0.2" | "1.1.0") => {
+        ("wordpress.site", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0") => {
             const KEYS: &[&str] = &[
                 "wordpress_image",
                 "wordpress_version",
@@ -291,11 +292,12 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 "opcache",
                 "theme",
                 "sandbox",
+                "capacity.workers",
             ];
-            if version == "1.1.0" {
-                KEYS
-            } else {
-                &KEYS[..11]
+            match version {
+                "2.0.0" => KEYS,
+                "1.1.0" => &KEYS[..12],
+                _ => &KEYS[..11],
             }
         }
         _ => return None,
@@ -574,6 +576,7 @@ fn check(
                 match (id, version) {
                     ("network.transfer", "3.0.0") => network_v3::check(module, workload),
                     ("database.oltp", "2.0.0" | "2.1.0") => oltp::check(module),
+                    ("wordpress.site", "2.0.0") => wordpress::check(module),
                     _ => Ok(()),
                 }
             }
@@ -699,7 +702,7 @@ mod contracts {
                 ("hash.password", "ops/s", Higher, Runtime),
                 ("startup.cold", "ms", Lower, Runtime),
             ],
-            ("wordpress.site", "1.0.1" | "1.0.2" | "1.1.0") => &[
+            ("wordpress.site", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0") => &[
                 ("origin.cold", "ms", Lower, Single),
                 ("origin.warm", "ms", Lower, Duration(9)),
                 ("database.archive", "ms", Lower, Duration(9)),
