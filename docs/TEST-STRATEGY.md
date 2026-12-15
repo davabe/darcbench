@@ -75,7 +75,14 @@ cluster. Check CI on the exact revision for current counts and results.
   real hardware change.
 
 ### Lifecycle
-- A full quick run produces a signed bundle with 10 metrics.
+- A full Quick run produces a signed bundle with 33 metrics across CPU
+  (10), memory (13) and storage (10).
+- Required Quick and Endurance integration runs propagate a nonzero exit
+  without a retry. Before temporary state is removed, the harness tries
+  to report the run state, last module, its status and a stop category.
+  Only predefined labels are printed from the bundle. Missing or truncated
+  output cannot identify the cause. A cancellation alone cannot distinguish
+  resource pressure from a signal.
 - The event stream is gapless, correctly ordered and terminates.
 - Only one run at a time; a second is refused with 409.
 - Cancellation produces a terminal `Invalid` bundle without corrupting the

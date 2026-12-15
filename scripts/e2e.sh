@@ -53,6 +53,68 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Keep the original status, including 130 for cancellation. Only emit known
+# categories. A bundle can contain identifiers, local paths and free text.
+required_run() {
+  local file=$1 status=0
+  shift
+  "$@" > "$file" || status=$?
+  if (( status != 0 )); then
+    printf 'Required run exited %s\n' "$status" >&2
+    python3 -I - "$file" >&2 <<'PY' || echo "Run diagnostic unavailable" >&2
+import json,sys
+def known(value, allowed):
+    return value if value in allowed else "unknown"
+def describe():
+    with open(sys.argv[1],"rb") as stream:
+        limit=16*1024*1024
+        raw=stream.read(limit+1)
+    if len(raw)>limit:
+        return "Run diagnostic exceeds the size limit"
+    bundle=json.loads(raw)
+    run=bundle["run"]
+    state=known(run.get("state"),("completed","cancelled","failed"))
+    last=(bundle["modules"] or [{}])[-1]
+    module=known(last.get("module",{}).get("id"),("cpu.mixed","memory.bandwidth","storage.mixed"))
+    status=known(last.get("status"),("completed","degraded","cancelled","failed"))
+    reason=run.get("stopped_because") or ""
+    prefixes=(
+        ("Stopped before allocating ", "memory"),
+        ("CPU allocation check failed", "cpu-allocation"),
+        ("The watchdog stopped the run at the critical limit", "thermal-margin"),
+        ("The watchdog stopped the run after ", "thermal-limit"),
+        ("The watchdog stopped the run at the load ceiling", "load"),
+        ("The run reached its ", "time"),
+        ("The watchdog ", "watchdog"),
+        ("Another cycle would exceed ", "cycle-memory"),
+        ("Insufficient live memory ", "cycle-memory"),
+        ("Cannot confirm space for another cycle", "cycle-space"),
+    )
+    stop=next((label for prefix,label in prefixes if reason.startswith(prefix)),
+              "other" if reason else "unspecified")
+    return f"state={state} last={module} status={status} stop={stop}"
+try:
+    print(describe())
+except (OSError,ValueError,KeyError,IndexError,TypeError,AttributeError,RecursionError):
+    print("Run diagnostic unavailable")
+PY
+    return "$status"
+  fi
+}
+
+check_required_run() {
+  local file="$STATE/refusal.json" message status=0
+  message=$(required_run "$file" bash -c 'cat; exit 130' 2>&1 <<'JSON'
+{"run":{"state":"cancelled","stopped_because":"Stopped before allocating PRIVATE"},
+ "modules":[{"module":{"id":"memory.bandwidth"},"status":"failed","error":"PRIVATE"}]}
+JSON
+  ) || status=$?
+  [[ "$status" == 130 && "$message" == $'Required run exited 130\nstate=cancelled last=memory.bandwidth status=failed stop=memory' ]] || return 1
+  status=0
+  message=$(required_run "$file" bash -c 'echo "{PRIVATE"; exit 1' 2>&1) || status=$?
+  [[ "$status" == 1 && "$message" == $'Required run exited 1\nRun diagnostic unavailable' ]]
+}
+
 if [ ! -x "$BIN" ]; then
   echo "darcbench binary not found at $BIN" >&2
   echo "build it with: cargo build --release" >&2
@@ -66,6 +128,7 @@ echo
 
 # --- CLI ------------------------------------------------------------------
 echo "CLI"
+try "required runs preserve exit status and disclose only fixed diagnostic labels" check_required_run
 try "--version" "$BIN" --version
 if "$BIN" doctor --json > "$STATE/doctor.json"; then ok "doctor --json exits 0"; else bad "doctor --json exits 0"; fi
 pycheck "doctor reports uncalibrated model, storage wear and zero egress" "
@@ -134,7 +197,7 @@ else:
 # --- full run --------------------------------------------------------------
 echo
 echo "Benchmark run"
-"$BIN" run --profile quick --output "$STATE/extra.json" --json > "$STATE/run.json"
+required_run "$STATE/run.json" "$BIN" run --profile quick --output "$STATE/extra.json" --json
 pycheck "the separate export is private and reproduces the signed result" "
 import os,json
 with open('$STATE/extra.json') as extra:
@@ -782,8 +845,7 @@ assert p['endurance']['nominal_minutes'][0] >= 60, p['endurance']['nominal_minut
 # two cycles complete even though the target elapses during the first.
 echo
 echo "Endurance cycles"
-"$BIN" run --profile endurance --duration-minutes 2 --modules cpu.mixed --json \
-  > "$STATE/endurance.json"
+required_run "$STATE/endurance.json" "$BIN" run --profile endurance --duration-minutes 2 --modules cpu.mixed --json
 CYCLING_ID=$(python3 -c "import json; print(json.load(open('$STATE/endurance.json'))['run']['run_id'])")
 try "independent replay reconstructs Endurance telemetry and diagnosis" \
   "$BIN" verify "$STATE/endurance.json" --events "$DARCBENCH_HOME/runs/$CYCLING_ID/events.ndjson"
