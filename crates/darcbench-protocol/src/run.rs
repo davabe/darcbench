@@ -296,6 +296,10 @@ pub struct RunSummary {
     pub total_score: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_state: Option<ResultState>,
+    /// The current writer observed an error syncing the parent directory
+    /// after publication. Absence makes no claim about power-loss recovery.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub durability_unconfirmed: bool,
 }
 
 #[cfg(test)]

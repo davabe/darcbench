@@ -824,7 +824,7 @@ async fn run(
         }
     }
     Ok(match handle.state() {
-        RunState::Completed => 0,
+        RunState::Completed if !handle.durability_unconfirmed() => 0,
         RunState::Cancelled => 130,
         _ => 1,
     })

@@ -821,8 +821,10 @@ pub(crate) struct RunHandle {
     events: RwLock<VecDeque<Envelope>>,
     /// True once the replay buffer has dropped events.
     truncated: AtomicBool,
-    /// The full stream until a successful durable commit, including failed saves.
+    /// The full stream until publication, including failed saves.
     record: Mutex<EventRecord>,
+    /// A sync error after publication cannot change a signed outcome.
+    durability_unconfirmed: AtomicBool,
     // Drop the live channel on the terminal event even while the handle
     // remains available for replay. Reconnecting at the final ID gets EOF.
     tx: Mutex<Option<broadcast::Sender<Envelope>>>,
@@ -885,6 +887,7 @@ impl RunHandle {
             events: RwLock::new(VecDeque::new()),
             truncated: AtomicBool::new(false),
             record: Mutex::new(EventRecord::new()),
+            durability_unconfirmed: AtomicBool::new(false),
             tx: Mutex::new(Some(tx)),
             cancel: CancellationToken::new(),
             results: Mutex::new(Vec::new()),
@@ -1053,6 +1056,10 @@ impl RunHandle {
         self.bundle.read().ok().and_then(|b| b.clone())
     }
 
+    pub(crate) fn durability_unconfirmed(&self) -> bool {
+        self.durability_unconfirmed.load(Ordering::Acquire)
+    }
+
     pub(crate) fn summary(&self) -> RunSummary {
         // Results move into the signed bundle at finalisation. Keep live
         // progress stable during that handoff without scanning earlier cycles.
@@ -1083,6 +1090,7 @@ impl RunHandle {
             progress,
             total_score,
             result_state,
+            durability_unconfirmed: self.durability_unconfirmed(),
         }
     }
 
@@ -1225,6 +1233,13 @@ impl RunRegistry {
     }
 }
 
+/// The rename made this identity visible. Only failures *before* that
+/// boundary can cause finalisation to sign an alternative failure record.
+struct PublishedRun {
+    tail: [Envelope; 2],
+    sync_error: Option<std::io::Error>,
+}
+
 /// Owns every run this agent knows about.
 pub(crate) struct RunManager {
     registry: Registry,
@@ -1235,6 +1250,8 @@ pub(crate) struct RunManager {
     /// The run index. An index over the bundles, never a second copy of them -
     /// see [`crate::index`] and ADR-0005.
     index: RunIndex,
+    #[cfg(test)]
+    fail_runs_sync: AtomicBool,
 }
 
 impl std::fmt::Debug for RunManager {
@@ -1274,6 +1291,8 @@ impl RunManager {
             key,
             runs: RwLock::new(RunRegistry::default()),
             index,
+            #[cfg(test)]
+            fail_runs_sync: AtomicBool::new(false),
         }
     }
 
@@ -2191,7 +2210,16 @@ impl RunManager {
             .map_err(|error| RunError::Internal(format!("bundle signing failed: {error}")))
             .and_then(|()| self.persist(handle, &bundle));
         match result {
-            Ok(tail) => {
+            Ok(PublishedRun { tail, sync_error }) => {
+                if let Some(error) = sync_error {
+                    handle.durability_unconfirmed.store(true, Ordering::Release);
+                    tracing::error!(
+                        %error,
+                        run_id = %handle.id,
+                        "run artifacts are visible but the parent directory could not be synced. \
+                         Durability is unconfirmed. Copy the artifacts to reliable storage."
+                    );
+                }
                 *handle
                     .bundle
                     .write()
@@ -2203,7 +2231,7 @@ impl RunManager {
                 for envelope in tail {
                     handle.publish(&mut events, envelope);
                 }
-                // Only the durable record can replace this full copy. Keep the
+                // The visible record now replaces this full copy. Keep the
                 // bounded replay queue for viewers already following the run.
                 handle
                     .record
@@ -2255,7 +2283,7 @@ impl RunManager {
 
     /// The signed prefix includes score.final. The last two log entries
     /// reference the signed bundle and therefore lie outside that prefix.
-    fn persist(&self, handle: &RunHandle, bundle: &Bundle) -> Result<[Envelope; 2], RunError> {
+    fn persist(&self, handle: &RunHandle, bundle: &Bundle) -> Result<PublishedRun, RunError> {
         use crate::artifacts::write_new;
         use std::io::Write;
 
@@ -2337,13 +2365,24 @@ impl RunManager {
         }
         #[cfg(not(target_os = "linux"))]
         std::fs::rename(dir, &final_dir)?;
-        std::fs::File::open(&runs)?.sync_all()?;
+        // No errors may escape after the rename. Another reader could
+        // already have verified this signature and its terminal log.
+        let sync_error = self.sync_runs(&runs).err();
         // The SQLite index is a recoverable cache of the committed bundle.
         if let Err(error) = self.index.record(bundle, &final_dir.join("bundle.json")) {
             tracing::warn!(%error, "the next reconciliation will retry indexing this run");
         }
-        Ok(tail)
+        Ok(PublishedRun { tail, sync_error })
     }
+
+    fn sync_runs(&self, runs: &std::path::Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_runs_sync.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("injected directory sync failure"));
+        }
+        std::fs::File::open(runs)?.sync_all()
+    }
+
     /// Starts a run and waits for it, with nothing in between.
     ///
     /// `darcbench run` no longer takes this path: it needs the run to be
@@ -2629,9 +2668,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn committed_events_must_be_gapless_and_match_the_signed_prefix() {
-        let manager = manager();
+    async fn finalise_rejected_run(manager: &RunManager) -> Arc<RunHandle> {
         let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None);
         handle.emit(Event::RunCreated(RunCreated {
             profile: handle.profile,
@@ -2665,6 +2702,47 @@ mod tests {
                 Vec::new(),
             )
             .await;
+        handle
+    }
+
+    #[tokio::test]
+    async fn a_visible_run_keeps_one_signature_if_parent_sync_fails() {
+        let manager = manager();
+        manager.fail_runs_sync.store(true, Ordering::Relaxed);
+        let handle = finalise_rejected_run(&manager).await;
+        let saved = manager.stored_bundle(&handle.id).unwrap();
+        let live = handle.bundle().unwrap();
+        live.verify_signature().unwrap();
+        assert_eq!(live.digest().unwrap(), saved.digest().unwrap());
+        assert_eq!(live.signature, saved.signature);
+        assert_eq!(handle.state(), saved.run.state);
+        assert!(handle.summary().durability_unconfirmed);
+        assert_eq!(
+            serde_json::to_value(handle.summary()).unwrap()["durability_unconfirmed"],
+            true
+        );
+        let events = manager.stored_events(&handle.id).unwrap();
+        assert_eq!(handle.events_since(None).unwrap(), events);
+        assert_eq!(manager.index().count().unwrap(), 1);
+        let restarted = RunManager::new(manager.state_dir.clone(), manager.key.clone());
+        restarted.reconcile_index();
+        assert_eq!(restarted.index().count().unwrap(), 1);
+        assert_eq!(
+            restarted.stored_bundle(&handle.id).unwrap().signature,
+            saved.signature
+        );
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn committed_events_must_be_gapless_and_match_the_signed_prefix() {
+        let manager = manager();
+        let handle = finalise_rejected_run(&manager).await;
+        assert!(!handle.durability_unconfirmed());
+        assert!(serde_json::to_value(handle.summary())
+            .unwrap()
+            .get("durability_unconfirmed")
+            .is_none());
         let events = manager
             .stored_events(&handle.id)
             .expect("valid recorded failure");
