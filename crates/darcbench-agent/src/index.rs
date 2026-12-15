@@ -1283,6 +1283,8 @@ mod tests {
         Bundle {
             meta,
             run: RunRecord {
+                workload_profile: None,
+                cycle_target_minutes: None,
                 run_id: RunId::try_new().unwrap(),
                 profile: Profile::Quick,
                 state: RunState::Completed,

@@ -1,0 +1,4220 @@
+//! Check the measurements before accepting a score derived from them.
+
+use std::collections::BTreeSet;
+
+use darcbench_protocol::{
+    metrics::ModuleStatus, stats::summary_matches_samples, Metric, ModuleResult, Profile,
+};
+use darcbench_scoring::ScoringModel;
+
+/// Only sampled metrics were independently reconstructed from repetitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvidenceCounts {
+    pub sampled_metrics: usize,
+    pub summary_only_metrics: usize,
+    /// Completed or degraded module results with a known metric contract.
+    /// Each cycle contributes a separate result.
+    pub contract_checked_modules: usize,
+    /// Completed or degraded results checked only for general consistency,
+    /// including historical versions without a complete metric contract.
+    pub unknown_contract_modules: usize,
+    /// Completed or degraded results without a fully bound comparison record.
+    pub missing_comparability_records: usize,
+    /// Failed or cancelled attempts, irrespective of workload version.
+    pub incomplete_modules: usize,
+    /// Explicitly skipped modules and unstarted slots in an interrupted pass.
+    pub unattempted_modules: usize,
+}
+
+impl EvidenceCounts {
+    /// Only full coverage can support a server validation claim.
+    pub fn all_contracts_checked(&self) -> bool {
+        self.contract_checked_modules > 0
+            && self.unknown_contract_modules == 0
+            && self.incomplete_modules == 0
+            && self.unattempted_modules == 0
+    }
+
+    pub fn comparison_facts_checked(&self) -> bool {
+        self.all_contracts_checked() && self.missing_comparability_records == 0
+    }
+}
+
+/// A location in the original bundle, without copying any untrusted label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub struct InconsistentMetric {
+    pub module_index: usize,
+    pub metric_index: usize,
+    pub field: &'static str,
+}
+
+impl std::fmt::Display for InconsistentMetric {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.field.starts_with("run.") || self.field == "telemetry" {
+            return f.write_str(self.field);
+        }
+        write!(f, "modules[{}]", self.module_index)?;
+        if !self.field.starts_with("context.")
+            && !self.field.starts_with("module.")
+            && !matches!(self.field, "metrics" | "duration_ms" | "cycle")
+        {
+            write!(f, ".metrics[{}]", self.metric_index)?;
+        }
+        write!(f, ".{}", self.field)
+    }
+}
+
+pub(crate) fn check_bundle(
+    bundle: &crate::Bundle,
+    model: Option<&ScoringModel>,
+) -> Result<EvidenceCounts, InconsistentMetric> {
+    check_plan(bundle)?;
+    if bundle.run.workload_profile.is_some()
+        && bundle.run.environment_digest != bundle.environment.performance_digest()
+    {
+        return Err(InconsistentMetric {
+            module_index: 0,
+            metric_index: 0,
+            field: "run.environment_digest",
+        });
+    }
+    if !bundle.telemetry_consistent() {
+        return Err(InconsistentMetric {
+            module_index: 0,
+            metric_index: 0,
+            field: "telemetry",
+        });
+    }
+    let mut counts = check(
+        &bundle.modules,
+        model,
+        bundle.run.profile,
+        bundle.run.workload_profile,
+    )?;
+    let environment = bundle.comparison_environment();
+    for (module_index, module) in bundle.modules.iter().enumerate() {
+        if !matches!(
+            module.status,
+            ModuleStatus::Completed | ModuleStatus::Degraded
+        ) {
+            continue;
+        }
+        if comparability_keys(module.module.id.as_str(), &module.module.version).is_none() {
+            counts.missing_comparability_records += 1;
+            continue;
+        }
+        match crate::bundle::bound_comparability_record(module, &bundle.meta, &environment) {
+            Ok(Some(_)) => {}
+            Ok(None) => counts.missing_comparability_records += 1,
+            Err(_) => {
+                return Err(InconsistentMetric {
+                    module_index,
+                    metric_index: 0,
+                    field: "context.darcbench.comparability",
+                })
+            }
+        }
+    }
+    let width = bundle.run.modules.len();
+    if width != 0 {
+        // A cancellation can arrive before the first module or immediately
+        // after opening another telemetry window. Count only evidenced passes.
+        let cycles = bundle
+            .modules
+            .len()
+            .div_ceil(width)
+            .max(1)
+            .max(bundle.telemetry.cycle_windows.len());
+        counts.unattempted_modules += cycles.saturating_mul(width) - bundle.modules.len();
+    }
+    Ok(counts)
+}
+
+/// Immutable fact lists from the first signed workload-profile contract.
+/// Cross-checked against the published manifests in the contract suite.
+/// Older and unrecognised versions have no complete comparison contract.
+pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'static str]> {
+    let keys: &[&str] = match (id, version) {
+        ("cpu.mixed", "1.1.1") => &[
+            "module.version",
+            "platform.architecture",
+            "agent.build_target",
+            "threads",
+        ],
+        ("database.cache", "2.0.0") => &[
+            "valkey_image",
+            "valkey_version",
+            "clients",
+            "value_bytes",
+            "keyspace",
+            "preloaded_keys",
+            "requests_per_command",
+            "pipeline_depth",
+            "appendonly",
+            "save",
+            "io_threads",
+            "data_directory_is_tmpfs",
+        ],
+        ("database.oltp", "1.0.1") => &[
+            "postgres_image",
+            "postgres_version",
+            "pgbench_version",
+            "scale_factor",
+            "fsync",
+            "synchronous_commit",
+            "wal_level",
+            "data_directory_is_tmpfs",
+        ],
+        ("deployment.container", "1.0.1") => &[
+            "runtime",
+            "runtime_version",
+            "storage_driver",
+            "context_bytes",
+            "layers",
+        ],
+        ("memory.bandwidth", "3.0.0") => &[
+            "module.version",
+            "platform.architecture",
+            "agent.build_target",
+            "threads",
+            "plan.single_bytes",
+            "plan.multi_bytes_per_thread",
+            "plan.llc_bytes",
+            "plan.cache_bytes",
+            "plan.llc_assumed",
+            "plan.l2_assumed",
+        ],
+        ("network.transfer", "3.0.0") => &[
+            "module.version",
+            "agent.build_target",
+            "endpoints",
+            "ipv6_available",
+        ],
+        ("storage.mixed", "3.0.0") => &[
+            "module.version",
+            "agent.build_target",
+            "filesystem",
+            "plan.fixture_bytes",
+            "plan.direct_io",
+        ],
+        ("node.runtime", "2.0.0") => &[
+            "module.version",
+            "agent.build_target",
+            "node.version",
+            "node.v8",
+            "node.jitless",
+        ],
+        ("php.runtime", "1.0.1") => &[
+            "module.version",
+            "agent.build_target",
+            "php.version",
+            "php.sapi",
+            "php.opcache_enabled",
+            "php.zts",
+        ],
+        ("web.static", "2.0.0") => &[
+            "module.version",
+            "agent.build_target",
+            "connections",
+            "object_sizes",
+            "protocol",
+            "tls_resumption",
+            "measured_reps",
+            "latency_load_share",
+        ],
+        ("wordpress.site", "1.0.1") => &[
+            "wordpress_image",
+            "wordpress_version",
+            "php_version",
+            "mariadb_image",
+            "mariadb_version",
+            "fixture_version",
+            "fixture_checksum",
+            "object_cache",
+            "page_cache",
+            "opcache",
+            "theme",
+        ],
+        _ => return None,
+    };
+    Some(keys)
+}
+
+fn requires_workload_profile(id: &str, version: &str) -> bool {
+    comparability_keys(id, version).is_some()
+        || matches!((id, version), ("database.cache" | "node.runtime", "1.0.1"))
+}
+/// Each cycle attempts the declared set once, including failed and skipped
+/// attempts. An interruption can leave the last cycle unfinished. Never use
+/// an untrusted cycle number as an allocation size or loop bound.
+fn check_plan(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
+    use darcbench_protocol::{RunState, ENDURANCE_MAX_MINUTES, ENDURANCE_MIN_MINUTES};
+    use std::collections::BTreeMap;
+
+    let run = &bundle.run;
+    let complete = run.state == RunState::Completed;
+    let mismatch = |module_index, field| InconsistentMetric {
+        module_index,
+        metric_index: 0,
+        field,
+    };
+    let mut plan = BTreeMap::new();
+    for m in &run.modules {
+        if plan.insert(m.id.as_str(), &m.version).is_some() {
+            return Err(mismatch(0, "run.modules"));
+        }
+    }
+    if plan.is_empty() {
+        return if complete || !bundle.modules.is_empty() {
+            Err(mismatch(0, "run.modules"))
+        } else {
+            Ok(())
+        };
+    }
+    let workload = run.workload_profile.unwrap_or(run.profile);
+    if run.profile != Profile::Custom && workload != run.profile {
+        return Err(mismatch(0, "run.workload_profile"));
+    }
+    // A legacy custom record does not identify its underlying workload.
+    let legacy_custom = run.profile == Profile::Custom && run.workload_profile.is_none();
+    let cycling = workload == Profile::Endurance;
+    if run.workload_profile.is_some() {
+        let valid_duration = match (workload, run.profile, run.cycle_target_minutes) {
+            (Profile::Endurance, Profile::Custom, Some(minutes)) => {
+                (ENDURANCE_MIN_MINUTES..=ENDURANCE_MAX_MINUTES).contains(&minutes)
+            }
+            _ => run.cycle_target_minutes == workload.cycle_target_minutes(),
+        };
+        if !valid_duration {
+            return Err(mismatch(0, "run.cycle_target_minutes"));
+        }
+        let allowed = workload.module_ids_v1();
+        let mut ids = run.modules.iter().map(|m| m.id.as_str());
+        if run.profile != Profile::Custom {
+            if !ids.eq(allowed.iter().copied()) {
+                return Err(mismatch(0, "run.modules"));
+            }
+        } else if matches!(workload, Profile::ReadOnly | Profile::Endurance)
+            && ids.any(|id| !allowed.contains(&id))
+        {
+            return Err(mismatch(0, "run.modules"));
+        }
+    } else if run.cycle_target_minutes.is_some()
+        || run
+            .modules
+            .iter()
+            .any(|m| requires_workload_profile(m.id.as_str(), &m.version))
+    {
+        return Err(mismatch(0, "run.workload_profile"));
+    }
+    let mut seen = BTreeSet::new();
+    for (index, m) in bundle.modules.iter().enumerate() {
+        let cycle = index / plan.len();
+        if m.cycle as usize != cycle || (cycle > 0 && !cycling && !legacy_custom) {
+            return Err(mismatch(index, "cycle"));
+        }
+        if index % plan.len() == 0 {
+            seen.clear();
+        }
+        let id = m.module.id.as_str();
+        let Some(version) = plan.get(id) else {
+            return Err(mismatch(index, "module.id"));
+        };
+        if !seen.insert(id)
+            || (run.workload_profile.is_some() && m.module.id != run.modules[index % plan.len()].id)
+        {
+            return Err(mismatch(index, "module.id"));
+        }
+        if **version != m.module.version {
+            return Err(mismatch(index, "module.version"));
+        }
+    }
+    let cycles = bundle.modules.len() / plan.len();
+    if complete
+        && (cycles == 0
+            || !bundle.modules.len().is_multiple_of(plan.len())
+            || (cycling && cycles < 2))
+    {
+        return Err(mismatch(0, "run.modules"));
+    }
+    if complete
+        && !bundle.telemetry.cycle_windows.is_empty()
+        && bundle.telemetry.cycle_windows.len() != cycles
+    {
+        return Err(mismatch(0, "telemetry"));
+    }
+    Ok(())
+}
+
+fn check(
+    modules: &[ModuleResult],
+    model: Option<&ScoringModel>,
+    profile: Profile,
+    workload_profile: Option<Profile>,
+) -> Result<EvidenceCounts, InconsistentMetric> {
+    let mut counts = EvidenceCounts::default();
+    for (module_index, module) in modules.iter().enumerate() {
+        let id = module.module.id.as_str();
+        let version = module.module.version.as_str();
+        // The approximate interval and omitted MAD predated the separate
+        // workload profile. A new or unknown producer cannot opt into this
+        // exception simply by leaving the profile off the wire.
+        let legacy_statistics = workload_profile.is_none()
+            && matches!(
+                (id, version),
+                (
+                    "cpu.mixed"
+                        | "memory.bandwidth"
+                        | "storage.mixed"
+                        | "web.static"
+                        | "network.transfer"
+                        | "php.runtime"
+                        | "node.runtime"
+                        | "database.oltp"
+                        | "database.cache"
+                        | "wordpress.site"
+                        | "deployment.container",
+                    "1.0.0"
+                ) | ("cpu.mixed", "1.0.1" | "1.1.0")
+                    | ("memory.bandwidth", "1.1.0")
+                    | ("storage.mixed", "2.0.0")
+            );
+        let mut keys = BTreeSet::new();
+        for (metric_index, metric) in module.metrics.iter().enumerate() {
+            let mismatch = |field| InconsistentMetric {
+                module_index,
+                metric_index,
+                field,
+            };
+            if !keys.insert(&metric.key) {
+                return Err(mismatch("key"));
+            }
+            // Retention uses the declared direction across cycles. Check it
+            // against the same source model that normalises the category.
+            if model
+                .and_then(|model| model.reference.get(id, &metric.key))
+                .is_some_and(|anchor| anchor.direction != metric.direction)
+            {
+                return Err(mismatch("direction"));
+            }
+            let summary = &metric.summary;
+            if summary.n == 0
+                || !summary.min.is_finite()
+                || summary.min < 0.0
+                || !summary.max.is_finite()
+                || !summary.mean.is_finite()
+                || summary.mean < 0.0
+                || !summary.stddev.is_finite()
+                || summary.stddev < 0.0
+                || !metric.value.is_finite()
+                || metric.value != summary.median
+                || !(summary.min..=summary.max).contains(&metric.value)
+            {
+                return Err(mismatch("summary"));
+            }
+            if metric.samples.is_empty() {
+                if !allows_summary_only(module, metric) {
+                    return Err(mismatch("samples"));
+                }
+                counts.summary_only_metrics += 1;
+                continue;
+            }
+
+            // These producers retain unsuccessful attempts as zero. Every
+            // successful measured repetition counts, including outliers.
+            let positive_only = matches!(
+                id,
+                "network.transfer" | "web.static" | "php.runtime" | "node.runtime"
+            );
+            if metric.samples.iter().any(|s| {
+                !s.value.is_finite()
+                    || s.value < 0.0
+                    || !s.duration_ms.is_finite()
+                    || s.duration_ms < 0.0
+            }) {
+                return Err(mismatch("samples"));
+            }
+            let values: Vec<_> = metric
+                .samples
+                .iter()
+                .filter(|s| !s.warmup && (!positive_only || s.value > 0.0))
+                .map(|s| s.value)
+                .collect();
+            // The four producers using failed-attempt markers withhold a
+            // timed metric until three measured attempts have succeeded.
+            let matches = if legacy_statistics {
+                summary_matches_samples(summary, &values)
+            } else {
+                darcbench_protocol::stats::summarize(&values).as_ref() == Some(summary)
+            };
+            if (positive_only && values.len() < 3) || !matches {
+                return Err(mismatch("summary"));
+            }
+            counts.sampled_metrics += 1;
+        }
+        match module.status {
+            ModuleStatus::Failed | ModuleStatus::Cancelled => {
+                counts.incomplete_modules += 1;
+                continue;
+            }
+            ModuleStatus::Skipped => {
+                counts.unattempted_modules += 1;
+                continue;
+            }
+            ModuleStatus::Completed | ModuleStatus::Degraded => {}
+        }
+        let workload = workload_profile.unwrap_or(profile);
+        if requires_workload_profile(id, version)
+            && (module.status == ModuleStatus::Degraded)
+                != module.warnings.iter().any(|w| w.code.degrades_result())
+        {
+            return Err(InconsistentMetric {
+                module_index,
+                metric_index: 0,
+                field: "module.status",
+            });
+        }
+        let io_evidence = match (id, version) {
+            ("cpu.mixed", "1.1.0" | "1.1.1") => {
+                check_sampling(module, module_index, profile, workload_profile)?;
+                check_cpu_work(module, module_index)?;
+                Ok(())
+            }
+            ("memory.bandwidth", "3.0.0") => {
+                check_sampling(module, module_index, profile, workload_profile)?;
+                check_memory_work(module, module_index)?;
+                Ok(())
+            }
+            ("web.static", "2.0.0") | ("storage.mixed", "3.0.0") => {
+                io_validation::check(module, profile, workload_profile)
+            }
+            _ => {
+                let Some(rules) = contracts::rules(id, version) else {
+                    if (id, version) == ("memory.bandwidth", "2.0.1") {
+                        check_sampling(module, module_index, profile, workload_profile)?;
+                    }
+                    counts.unknown_contract_modules += 1;
+                    continue;
+                };
+                contracts::check(module, module_index, workload, rules)?;
+                if (id, version) == ("network.transfer", "3.0.0") {
+                    network_v3::check(module, workload)
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        io_evidence.map_err(|(key, field)| InconsistentMetric {
+            module_index,
+            metric_index: module
+                .metrics
+                .iter()
+                .position(|m| m.key == key)
+                .unwrap_or(0),
+            field,
+        })?;
+        counts.contract_checked_modules += 1;
+    }
+    Ok(counts)
+}
+
+/// Base schedules for the workload versions checked in this file. Do not
+/// read the current agent's defaults when interpreting a signed record.
+fn schedule(profile: Profile) -> (usize, usize, u64) {
+    match profile {
+        Profile::Standard | Profile::WebOnly => (2, 7, 300),
+        Profile::Deep => (3, 11, 500),
+        Profile::Quick | Profile::ReadOnly | Profile::Custom | Profile::Endurance => (1, 5, 200),
+    }
+}
+
+// Below the preferred 2 GiB size, a k MiB fixture requires both
+// 2048 + k <= free_MiB and free_MiB < 8 * (k + 1). The first whole MiB
+// satisfying both inequalities is 292, despite the planner's 64 MiB clamp.
+pub(crate) fn valid_storage_fixture(bytes: u64) -> bool {
+    (292..=2048).contains(&(bytes >> 20)) && bytes.is_multiple_of(1 << 20)
+}
+
+/// Fixed contracts for the service, runtime and transfer modules. The CPU,
+/// memory, storage and local HTTP checks below already bind every metric to
+/// its specific calculation. Keep these rules independent of the mutable
+/// catalogue and of the code producing the evidence.
+mod contracts {
+    use super::{
+        close_positive, schedule, InconsistentMetric, Metric, ModuleResult, ModuleStatus, Profile,
+    };
+    use darcbench_protocol::{
+        metrics::WarningCode,
+        stats::{metric_outlier_indices, outlier_indices},
+        Direction,
+    };
+
+    #[derive(Clone, Copy)]
+    pub(super) enum Observation {
+        Single,
+        Estimated(&'static str),
+        Duration(usize),
+        Runtime,
+        Network,
+        Jitter,
+    }
+    use Observation::*;
+
+    pub(super) type Rule = (&'static str, &'static str, Direction, Observation);
+
+    pub(super) fn rules(id: &str, version: &str) -> Option<&'static [Rule]> {
+        use Direction::{HigherIsBetter as Higher, LowerIsBetter as Lower};
+        let rules: &'static [Rule] = match (id, version) {
+            ("database.cache", "1.0.1" | "2.0.0") => &[
+                ("get.throughput", "ops/s", Higher, Single),
+                ("set.throughput", "ops/s", Higher, Single),
+                ("incr.throughput", "ops/s", Higher, Single),
+                ("pipelined.throughput", "ops/s", Higher, Single),
+                ("roundtrip.unloaded_mean", "ms", Lower, Single),
+                ("roundtrip.unloaded_max", "ms", Lower, Single),
+            ],
+            ("database.oltp", "1.0.1") => &[
+                ("read.tps", "tx/s", Higher, Single),
+                ("write.tps", "tx/s", Higher, Single),
+                ("read.latency_mean", "ms", Lower, Single),
+                (
+                    "read.latency_estimated_p95",
+                    "ms",
+                    Lower,
+                    Estimated("read.latency_mean"),
+                ),
+                ("write.latency_mean", "ms", Lower, Single),
+                (
+                    "write.latency_estimated_p95",
+                    "ms",
+                    Lower,
+                    Estimated("write.latency_mean"),
+                ),
+            ],
+            ("deployment.container", "1.0.1") => &[
+                ("build.uncached", "s", Lower, Single),
+                ("build.cached", "s", Lower, Single),
+                ("cache.speedup", "x", Higher, Single),
+                ("image.save", "MiB/s", Higher, Single),
+                ("image.load", "MiB/s", Higher, Single),
+                ("startup.cold", "ms", Lower, Duration(7)),
+                ("health.to_serving", "ms", Lower, Duration(5)),
+            ],
+            ("network.transfer", "3.0.0") => &[
+                ("dns_resolve.mean", "ms", Lower, Network),
+                ("tcp_connect.mean", "ms", Lower, Network),
+                ("tcp_connect.jitter", "ms", Lower, Jitter),
+                ("tls_handshake.mean", "ms", Lower, Network),
+                ("ttfb.mean", "ms", Lower, Network),
+                ("download.single", "Mbit/s", Higher, Network),
+                ("download.multi", "Mbit/s", Higher, Network),
+            ],
+            ("node.runtime", "1.0.1" | "2.0.0") => &[
+                ("json.stringify", "ops/s", Higher, Runtime),
+                ("json.parse", "ops/s", Higher, Runtime),
+                ("ssr.render", "ops/s", Higher, Runtime),
+                ("crypto.hash", "ops/s", Higher, Runtime),
+                ("async.fileio", "ops/s", Higher, Runtime),
+                ("module.load", "ops/s", Higher, Runtime),
+                ("startup.cold", "ms", Lower, Runtime),
+            ],
+            ("php.runtime", "1.0.1") => &[
+                ("json.encode", "ops/s", Higher, Runtime),
+                ("json.decode", "ops/s", Higher, Runtime),
+                ("array.ops", "ops/s", Higher, Runtime),
+                ("template.render", "ops/s", Higher, Runtime),
+                ("hash.sha256", "ops/s", Higher, Runtime),
+                ("hash.password", "ops/s", Higher, Runtime),
+                ("startup.cold", "ms", Lower, Runtime),
+            ],
+            ("wordpress.site", "1.0.1") => &[
+                ("origin.cold", "ms", Lower, Single),
+                ("origin.warm", "ms", Lower, Duration(9)),
+                ("database.archive", "ms", Lower, Duration(9)),
+                ("origin.capacity", "req/s", Higher, Single),
+                ("admin.dashboard", "ms", Lower, Duration(9)),
+            ],
+            _ => return None,
+        };
+        Some(rules)
+    }
+
+    fn withheld(module: &ModuleResult, key: &str) -> bool {
+        module.status == ModuleStatus::Degraded
+            && module.warnings.iter().any(|w| {
+                w.code == WarningCode::ValidationFailed && w.metric_key.as_deref() == Some(key)
+            })
+    }
+
+    // Some phases produce two observations or fail before the dependent
+    // phase can start. A warning about another metric cannot excuse a gap.
+    fn omission_allowed(module: &ModuleResult, key: &str, kind: Observation) -> bool {
+        let absent = |k| module.metric(k).is_none() && withheld(module, k);
+        match (key, kind) {
+            // network_v3 reconstructs exactly which series can be emitted.
+            (_, Network | Jitter) => true,
+            ("origin.cold", _) => false,
+            ("roundtrip.unloaded_max", _) => absent("roundtrip.unloaded_mean"),
+            ("build.cached", _) => absent("build.uncached"),
+            ("cache.speedup", _) => absent("build.uncached") || withheld(module, key),
+            ("health.to_serving", _) => absent("startup.cold") || withheld(module, key),
+            (_, Estimated(mean)) => absent(mean) || withheld(module, key),
+            _ => withheld(module, key),
+        }
+    }
+
+    /// Check the successes retained by the site and deployment modules.
+    /// Positions in these distributions enumerate successes, not attempts.
+    fn durations(module: &ModuleResult, metric: &Metric, requested: usize) -> bool {
+        let n = metric.samples.len();
+        let values: Vec<_> = metric.samples.iter().map(|s| s.value).collect();
+        (requested.div_ceil(2)..=requested).contains(&n)
+            && (n == requested || withheld(module, &metric.key))
+            && metric
+                .samples
+                .iter()
+                .enumerate()
+                .all(|(i, s)| !s.warmup && s.rep as usize == i && s.value == s.duration_ms)
+            && metric.outliers == outlier_indices(&values, 3.5)
+    }
+
+    /// PHP and Node calibrate an integer operation count once, keep it
+    /// across all repetitions and time cold starts in batches of eight.
+    fn runtime(module: &ModuleResult, metric: &Metric, workload: Profile) -> bool {
+        let (warm, reps, _) = schedule(workload);
+        let samples = &metric.samples;
+        if samples.len() != warm + reps || metric.outliers != metric_outlier_indices(samples, 3.5) {
+            return false;
+        }
+        let warned = withheld(module, &metric.key);
+        let mut iterations = None;
+        for (index, s) in samples.iter().enumerate() {
+            let warmup = index < warm;
+            let rep = if warmup { index } else { index - warm };
+            if s.warmup != warmup
+                || s.rep as usize != rep
+                || (!warmup && (s.value == 0.0 || s.duration_ms < 20.0) && !warned)
+            {
+                return false;
+            }
+            if s.value == 0.0 {
+                continue;
+            }
+            if metric.key == "startup.cold" {
+                if !close_positive(s.value, s.duration_ms / 8.0) {
+                    return false;
+                }
+            } else {
+                let count = s.value * (s.duration_ms / 1000.0);
+                let expected = *iterations.get_or_insert_with(|| count.round());
+                if !(1.0..=16_777_216.0).contains(&expected) || !close_positive(count, expected) {
+                    return false;
+                }
+            }
+        }
+        // The cost and amount of work are testable directly. There is no
+        // universal speed ratio between unrelated interpreter operations.
+        let (shape, size, check, units) =
+            match (metric.key.as_str(), module.module.version.as_str()) {
+                ("hash.password", "1.0.1") => {
+                    ("bcrypt_cost", 8, "bcrypt_check", 60 + 256 * 48 + 56)
+                }
+                ("module.load", "2.0.0") => ("module_tree_size", 64, "module_load_check", 64 * 48),
+                _ => return true,
+            };
+        let Some(n) = iterations.map(|n| n as u64) else {
+            return false;
+        };
+        module
+            .context
+            .get(shape)
+            .and_then(serde_json::Value::as_u64)
+            == Some(size)
+            && module
+                .context
+                .get(check)
+                .is_some_and(|v| v["iterations"] == n && v["checksum"] == n * units)
+    }
+
+    /// Node v2 calibrates file I/O independently of interpreter startup. Replay
+    /// the bounded search from the signed probe timings and account for all
+    /// scheduled attempts, including failed ones. This is a logical payload
+    /// reservation. It cannot establish the physical bytes written by a device.
+    fn node_file_budget(module: &ModuleResult, workload: Profile) -> bool {
+        use serde_json::Value;
+        const CAP: u64 = 8192;
+        const PAYLOAD: u64 = 4096;
+        let (warm, measured, target) = schedule(workload);
+        let Some(plan) = module.context.get("async_fileio") else {
+            return false;
+        };
+        let Some(probes) = plan["calibration"]
+            .as_array()
+            .filter(|p| (1..=14).contains(&p.len()))
+        else {
+            return false;
+        };
+        if plan["payload_bytes"] != PAYLOAD || plan["max_ops_per_invocation"] != CAP {
+            return false;
+        }
+        let mut n = 1_u64;
+        let mut probed = 0_u64;
+        let target = target as f64;
+        for (index, probe) in probes.iter().enumerate() {
+            let Some(ms) = probe
+                .get("elapsed_ms")
+                .and_then(Value::as_f64)
+                .filter(|ms| ms.is_finite() && *ms > 0.0)
+            else {
+                return false;
+            };
+            if probe["iterations"] != n {
+                return false;
+            }
+            probed += n;
+            if ms >= target / 4.0 || n == CAP {
+                if index + 1 != probes.len() {
+                    return false;
+                }
+                let selected = ((n as f64 * (target / ms)).round() as u64).clamp(1, CAP);
+                let expected = PAYLOAD * (probed + selected * (warm + measured) as u64);
+                return plan["iterations_per_rep"] == selected
+                    && plan["planned_payload_bytes"] == expected
+                    && module.metric("async.fileio").is_none_or(|m| {
+                        m.samples.iter().all(|s| {
+                            s.value == 0.0
+                                || close_positive(
+                                    s.value * (s.duration_ms / 1000.0),
+                                    selected as f64,
+                                )
+                        })
+                    });
+            }
+            let growth = (target / 4.0 / ms).clamp(2.0, 16.0);
+            n = ((n as f64 * growth) as u64).min(CAP);
+        }
+        false
+    }
+
+    /// A GET on an empty cache also returns a rate. Require the producer's
+    /// exact phase accounting before accepting either hit-rate measurement.
+    fn cache_reads(module: &ModuleResult) -> bool {
+        use serde_json::Value;
+        let context = &module.context;
+        let text = |key: &str| context.get(key).and_then(Value::as_str);
+        if context.get("preloaded_keys").and_then(Value::as_u64) != Some(10_000)
+            || text("clients") != Some("50")
+            || text("requests_per_command") != Some("100000")
+            || text("value_bytes") != Some("64")
+            || text("keyspace") != Some("10000")
+            || text("pipeline_depth") != Some("16")
+        {
+            return false;
+        }
+        let Some(count) = text("roundtrip_probe_samples").and_then(|n| n.parse::<u64>().ok())
+        else {
+            return false;
+        };
+        if (count > 0) != module.metric("roundtrip.unloaded_mean").is_some() {
+            return false;
+        }
+        let Some(phases) = context.get("read_phases").and_then(Value::as_object) else {
+            return false;
+        };
+        phases.len() == 2
+            && ["get.throughput", "pipelined.throughput"]
+                .into_iter()
+                .all(|key| {
+                    let Some(phase) = phases.get(key) else {
+                        return false;
+                    };
+                    let Some(metric) = module.metric(key) else {
+                        return false;
+                    };
+                    phase["hits"].as_u64() == Some(100_000)
+                        && phase["misses"].as_u64() == Some(0)
+                        && phase["ops_per_second"].as_f64() == Some(metric.value)
+                })
+    }
+
+    fn paired(module: &ModuleResult) -> bool {
+        let value = |k| module.metric(k).map(|m| m.value);
+        match module.module.id.as_str() {
+            "database.cache" => match (
+                value("roundtrip.unloaded_mean"),
+                value("roundtrip.unloaded_max"),
+            ) {
+                (Some(mean), Some(max)) => mean <= max,
+                (None, None) => true,
+                _ => false,
+            },
+            "deployment.container" => {
+                if value("image.load").is_some() && value("image.save").is_none() {
+                    return false;
+                }
+                match (
+                    value("build.uncached"),
+                    value("build.cached"),
+                    value("cache.speedup"),
+                ) {
+                    (Some(cold), Some(warm), Some(ratio)) => {
+                        warm <= cold && close_positive(ratio, cold / warm)
+                    }
+                    (Some(cold), Some(warm), None) => warm > cold,
+                    (None, None, None) => true,
+                    _ => false,
+                }
+            }
+            _ => true,
+        }
+    }
+
+    pub(super) fn check(
+        module: &ModuleResult,
+        module_index: usize,
+        workload: Profile,
+        rules: &[Rule],
+    ) -> Result<(), InconsistentMetric> {
+        let id = module.module.id.as_str();
+        let version = module.module.version.as_str();
+        let issue = |metric_index, field| InconsistentMetric {
+            module_index,
+            metric_index,
+            field,
+        };
+        if matches!(id, "node.runtime" | "php.runtime" | "network.transfer")
+            && module
+                .context
+                .get("workload_version")
+                .and_then(|v| v.as_str())
+                != Some(version)
+        {
+            return Err(issue(0, "context.workload_version"));
+        }
+        for (i, m) in module.metrics.iter().enumerate() {
+            let Some(&(_, unit, direction, kind)) = rules.iter().find(|r| r.0 == m.key) else {
+                return Err(issue(i, "key"));
+            };
+            if m.unit != unit {
+                return Err(issue(i, "unit"));
+            }
+            if m.direction != direction {
+                return Err(issue(i, "direction"));
+            }
+            if m.tail_quantile != matches!(kind, Estimated(_)) {
+                return Err(issue(i, "tail_quantile"));
+            }
+            if m.measures_dispersion != matches!(kind, Jitter) {
+                return Err(issue(i, "measures_dispersion"));
+            }
+            let valid = match kind {
+                Single => {
+                    m.samples.is_empty()
+                        && (m.value > 0.0
+                            || matches!(
+                                m.key.as_str(),
+                                "roundtrip.unloaded_mean"
+                                    | "roundtrip.unloaded_max"
+                                    | "origin.cold"
+                            ))
+                }
+                Estimated(mean) => {
+                    m.samples.is_empty() && module.metric(mean).is_some_and(|p| p.value <= m.value)
+                }
+                Duration(n) => durations(module, m, n),
+                Runtime => runtime(module, m, workload),
+                Network | Jitter => true,
+            };
+            if !valid {
+                return Err(issue(i, "samples"));
+            }
+        }
+        if (id, version) == ("database.cache", "2.0.0") && !cache_reads(module) {
+            return Err(issue(0, "context.read_phases"));
+        }
+        if (id, version) == ("node.runtime", "2.0.0") && !node_file_budget(module, workload) {
+            return Err(issue(0, "context.async_fileio"));
+        }
+        if !paired(module)
+            || rules.iter().any(|&(key, _, _, kind)| {
+                module.metric(key).is_none() && !omission_allowed(module, key, kind)
+            })
+        {
+            return Err(issue(0, "metrics"));
+        }
+        Ok(())
+    }
+}
+
+/// Missing repetitions are meaningful only for producers that never recorded
+/// them. In particular, deleting a CPU metric's samples must fail validation.
+fn allows_summary_only(module: &ModuleResult, metric: &Metric) -> bool {
+    let version = module.module.version.as_str();
+    let summary = &metric.summary;
+    match (module.module.id.as_str(), metric.key.as_str()) {
+        // Jitter summarises one spread per reachable path. A single path or
+        // zero spread is possible, even on a successful network run.
+        ("network.transfer", "tcp_connect.jitter") => {
+            summary.n > 1 || summary_matches_samples(summary, &[metric.value])
+        }
+        ("network.transfer", "dns_resolve.mean" | "tls_handshake.mean" | "ttfb.mean") => {
+            summary.n >= 3 && matches!(version, "1.0.0" | "2.0.0")
+        }
+        ("web.static", "latency.small_p99") => summary.n >= 3 && version == "1.0.0",
+        ("storage.mixed", "latency_read_4k.p99" | "latency_write_4k.p99") => {
+            summary.n > 1 && version == "1.0.0"
+        }
+        // These phases publish a single observation and make no variance claim.
+        ("database.oltp" | "database.cache", _)
+        | ("wordpress.site", "origin.cold" | "origin.capacity")
+        | (
+            "deployment.container",
+            "build.uncached" | "build.cached" | "cache.speedup" | "image.save" | "image.load",
+        ) => {
+            summary.n == 1
+                && summary.min == metric.value
+                && summary.max == metric.value
+                && summary.mean == metric.value
+                && summary.stddev == 0.0
+                && summary.cv.is_none()
+                && summary.mad.is_none()
+                && summary.ci95.is_none()
+                && metric.outliers.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// Replay the schedule for complete CPU and memory results. The publication
+/// profile can be Custom when a subset of a named workload was requested.
+/// These schedules are pinned to their producing versions. The reporting
+/// crate must not silently reinterpret old records if new profiles change.
+fn check_sampling(
+    module: &ModuleResult,
+    module_index: usize,
+    profile: Profile,
+    workload_profile: Option<Profile>,
+) -> Result<(), InconsistentMetric> {
+    use darcbench_protocol::stats::{metric_outlier_indices, summarize};
+    use serde_json::Value;
+
+    let mismatch = |field| InconsistentMetric {
+        module_index,
+        metric_index: 0,
+        field,
+    };
+    if module.context.contains_key("diagnostic") {
+        return Err(mismatch("context.diagnostic"));
+    }
+    let workload = workload_profile.unwrap_or(profile);
+    if profile != Profile::Custom && workload != profile {
+        return Err(mismatch("context.sampling"));
+    }
+    let (warmups, base, target_ms) = schedule(workload);
+    const BOUND: f64 = 0.15;
+    let adaptive = matches!(workload, Profile::Standard | Profile::Deep);
+    let max = if adaptive { 2 * base } else { base };
+    let policy = module
+        .context
+        .get("sampling")
+        .ok_or_else(|| mismatch("context.sampling"))?;
+    if policy.get("base_reps").and_then(Value::as_u64) != Some(base as u64)
+        || policy.get("max_reps").and_then(Value::as_u64) != Some(max as u64)
+        || policy.get("stability_bound") != Some(&serde_json::json!(adaptive.then_some(BOUND)))
+    {
+        return Err(mismatch("context.sampling"));
+    }
+    if matches!(module.module.version.as_str(), "1.1.1" | "3.0.0")
+        && module.context.get("target_rep_ms").and_then(Value::as_u64) != Some(target_ms)
+    {
+        return Err(mismatch("context.target_rep_ms"));
+    }
+    let extended = policy
+        .get("extended")
+        .and_then(Value::as_object)
+        .ok_or_else(|| mismatch("context.sampling.extended"))?;
+    let mut extension_count = 0;
+    let mut sampled_ms = 0.0;
+    for (metric_index, metric) in module.metrics.iter().enumerate() {
+        let mismatch = |field| InconsistentMetric {
+            module_index,
+            metric_index,
+            field,
+        };
+        let samples = &metric.samples;
+        if !(warmups + base..=warmups + max).contains(&samples.len())
+            || samples.iter().enumerate().any(|(i, sample)| {
+                let warmup = i < warmups;
+                sample.duration_ms <= 0.0
+                    || sample.warmup != warmup
+                    || sample.rep as usize != (if warmup { i } else { i - warmups })
+            })
+        {
+            return Err(mismatch("samples"));
+        }
+        sampled_ms += samples.iter().map(|sample| sample.duration_ms).sum::<f64>();
+        let initial: Vec<_> = samples[warmups..warmups + base]
+            .iter()
+            .map(|sample| sample.value)
+            .collect();
+        let summary = summarize(&initial).ok_or_else(|| mismatch("samples"))?;
+        let extend = adaptive && summary.is_unstable(BOUND);
+        if samples.len() != warmups + if extend { max } else { base } {
+            return Err(mismatch("samples"));
+        }
+        if metric.outliers != metric_outlier_indices(samples, 3.5) {
+            return Err(mismatch("outliers"));
+        }
+        if matches!(module.module.version.as_str(), "1.1.1" | "3.0.0") {
+            use darcbench_protocol::metrics::WarningCode;
+            let warned = |code| {
+                module.status == ModuleStatus::Degraded
+                    && module.warnings.iter().any(|w| {
+                        w.code == code && w.metric_key.as_deref() == Some(metric.key.as_str())
+                    })
+            };
+            if (metric.summary.is_unstable(BOUND) && !warned(WarningCode::HighVariance))
+                || (samples[warmups..].iter().any(|s| s.duration_ms < 20.0)
+                    && !warned(WarningCode::ValidationFailed))
+            {
+                return Err(mismatch("warnings"));
+            }
+        }
+        if extend {
+            let record = extended
+                .get(&metric.key)
+                .ok_or_else(|| mismatch("context.sampling.extended"))?;
+            let agrees = |key: &str, expected: Option<f64>| {
+                record
+                    .get(key)
+                    .and_then(Value::as_f64)
+                    .zip(expected)
+                    .is_some_and(|(found, value)| close_positive(found, value))
+            };
+            if record.get("additional_reps").and_then(Value::as_u64) != Some(base as u64)
+                || !agrees("initial_cv", summary.cv)
+                || !agrees("initial_relative_mad", summary.relative_mad())
+            {
+                return Err(mismatch("context.sampling.extended"));
+            }
+            extension_count += 1;
+        }
+    }
+    // CPU and memory repetitions run sequentially, across all shapes.
+    if !module.duration_ms.is_finite() || sampled_ms > module.duration_ms * (1.0 + 1e-12) {
+        return Err(mismatch("duration_ms"));
+    }
+    if extended.len() != extension_count {
+        return Err(mismatch("context.sampling.extended"));
+    }
+    Ok(())
+}
+
+fn close_positive(rate: f64, expected: f64) -> bool {
+    expected.is_finite()
+        && expected > 0.0
+        && rate > 0.0
+        && (rate - expected).abs() <= 1e-12 * expected
+}
+
+/// The v1 CPU workload defines a fixed amount of work per iteration.
+/// Recover each rate independently, including warm-ups, using the measured
+/// common window. This checks arithmetic, not whether the work actually ran.
+fn check_cpu_work(module: &ModuleResult, module_index: usize) -> Result<(), InconsistentMetric> {
+    use darcbench_protocol::metrics::Direction;
+
+    let mismatch = |field| InconsistentMetric {
+        module_index,
+        metric_index: 0,
+        field,
+    };
+    let context = &module.context;
+    let threads = context
+        .get("threads")
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| mismatch("context.threads"))?;
+    if context.get("shape_single_threads").and_then(|v| v.as_u64()) != Some(1) {
+        return Err(mismatch("context.shape_single_threads"));
+    }
+    if context.get("workload_version").and_then(|v| v.as_str())
+        != Some(module.module.version.as_str())
+    {
+        return Err(mismatch("context.workload_version"));
+    }
+    let calibration = context
+        .get("calibration")
+        .and_then(|v| v.as_object())
+        .filter(|v| v.len() == 10)
+        .ok_or_else(|| mismatch("context.calibration"))?;
+    if module.metrics.len() != 10 {
+        return Err(mismatch("metrics"));
+    }
+
+    if module.module.version == "1.1.1"
+        && context.get("timing").and_then(|v| v.as_str())
+            != Some("wall_clock_including_worker_launch_and_join")
+    {
+        return Err(mismatch("context.timing"));
+    }
+    let mut scaling = 0.0;
+    for (metric_index, metric) in module.metrics.iter().enumerate() {
+        let mismatch = |field| InconsistentMetric {
+            module_index,
+            metric_index,
+            field,
+        };
+        let (workload, shape) = metric.key.split_once('.').ok_or_else(|| mismatch("key"))?;
+        let (unit, per_iteration) = match workload {
+            "crypto_sha256" => ("MiB/s", 1.0),
+            "compress_deflate" => ("MiB/s", 0.5),
+            "json_roundtrip" => ("ops/s", 1.0),
+            "integer_sort" => ("Melem/s", 262_144.0 / 1e6),
+            "float_matmul" => ("MFLOP/s", 4_194_304.0 / 1e6),
+            _ => return Err(mismatch("key")),
+        };
+        if metric.unit != unit {
+            return Err(mismatch("unit"));
+        }
+        if metric.direction != Direction::HigherIsBetter
+            || metric.measures_dispersion
+            || metric.tail_quantile
+        {
+            return Err(mismatch("direction"));
+        }
+        let workers = match shape {
+            "single" => 1,
+            "multi" => {
+                let single = module
+                    .metric(&format!("{workload}.single"))
+                    .ok_or_else(|| mismatch("key"))?;
+                scaling += metric.value / (single.value * threads as f64);
+                threads
+            }
+            _ => return Err(mismatch("key")),
+        };
+        let iterations = calibration
+            .get(&format!("{}.iterations", metric.key))
+            .and_then(|v| v.as_u64())
+            .filter(|n| (1..=1 << 24).contains(n))
+            .ok_or_else(|| mismatch("context.calibration"))?;
+        let work = per_iteration * workers as f64 * iterations as f64;
+        for sample in &metric.samples {
+            if sample.duration_ms <= 0.0
+                || !close_positive(sample.value, work * 1000.0 / sample.duration_ms)
+            {
+                return Err(mismatch("samples"));
+            }
+        }
+    }
+    let efficiency = context.get("scaling_efficiency");
+    if (threads == 1 && efficiency.is_some())
+        || (threads > 1
+            && !efficiency
+                .and_then(|v| v.as_f64())
+                .is_some_and(|value| close_positive(value, scaling / 5.0)))
+    {
+        return Err(mismatch("context.scaling_efficiency"));
+    }
+    Ok(())
+}
+
+/// Reconstruct logical memory traffic, including both directions of copy
+/// and all three streams of triad. A dependent load reports time per step.
+fn check_memory_work(module: &ModuleResult, module_index: usize) -> Result<(), InconsistentMetric> {
+    use darcbench_protocol::metrics::Direction;
+    use serde_json::Value;
+
+    const STEPS: u64 = 1 << 16;
+    const SEED: u64 = 0x0DA2_C8E0_C4A1_5EED;
+    let mismatch = |field| InconsistentMetric {
+        module_index,
+        metric_index: 0,
+        field,
+    };
+    let context = &module.context;
+    if context.get("workload_version").and_then(Value::as_str)
+        != Some(module.module.version.as_str())
+    {
+        return Err(mismatch("context.workload_version"));
+    }
+    if context.get("seed").and_then(Value::as_str) != Some(SEED.to_string().as_str())
+        || context.get("worker_seed_step").and_then(Value::as_u64) != Some(0x9E37_79B9)
+    {
+        return Err(mismatch("context.seed"));
+    }
+    if context.get("timing").and_then(Value::as_str)
+        != Some("earliest_worker_start_to_latest_worker_end")
+    {
+        return Err(mismatch("context.timing"));
+    }
+    if context
+        .get("latency_steps_per_pass")
+        .and_then(Value::as_u64)
+        != Some(STEPS)
+    {
+        return Err(mismatch("context.latency_steps_per_pass"));
+    }
+    let threads = context
+        .get("threads")
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| mismatch("context.threads"))?;
+    let plan = context
+        .get("plan")
+        .ok_or_else(|| mismatch("context.plan"))?;
+    let size = |key: &str| {
+        plan.get(key)
+            .and_then(Value::as_u64)
+            .filter(|n| (4096..=512 << 20).contains(n) && n.is_multiple_of(4096))
+            .ok_or_else(|| mismatch("context.plan"))
+    };
+    let single = size("single_bytes")?;
+    let multi = size("multi_bytes_per_thread")?;
+    let cache = size("cache_bytes")?;
+    let aggregate = multi
+        .checked_mul(threads)
+        .ok_or_else(|| mismatch("context.threads"))?;
+    if (threads == 1 && single != multi)
+        || cache > single.min(multi)
+        || plan.get("multi_bytes_aggregate").and_then(Value::as_u64) != Some(aggregate)
+    {
+        return Err(mismatch("context.plan"));
+    }
+    let calibration = context
+        .get("calibration")
+        .and_then(Value::as_object)
+        .filter(|v| v.len() == 13)
+        .ok_or_else(|| mismatch("context.calibration"))?;
+    if module.metrics.len() != 13 {
+        return Err(mismatch("metrics"));
+    }
+    for (metric_index, metric) in module.metrics.iter().enumerate() {
+        let mismatch = |field| InconsistentMetric {
+            module_index,
+            metric_index,
+            field,
+        };
+        let (access, shape) = metric.key.split_once('.').ok_or_else(|| mismatch("key"))?;
+        let latency = access == "latency_random";
+        let (workers, mut bytes) = match shape {
+            "single" => (1, single),
+            "multi" if !latency => (threads, multi),
+            _ => return Err(mismatch("key")),
+        };
+        let streams = match access {
+            "sequential_read" | "sequential_write" | "random_read" | "latency_random" => 1,
+            "sequential_copy" => 2,
+            "triad" => 3,
+            "cache_read" => {
+                bytes = cache;
+                1
+            }
+            _ => return Err(mismatch("key")),
+        };
+        let (unit, direction) = if latency {
+            ("ns", Direction::LowerIsBetter)
+        } else {
+            ("MiB/s", Direction::HigherIsBetter)
+        };
+        if metric.unit != unit {
+            return Err(mismatch("unit"));
+        }
+        if metric.direction != direction || metric.measures_dispersion || metric.tail_quantile {
+            return Err(mismatch("direction"));
+        }
+        let passes = calibration
+            .get(&format!("{}.passes", metric.key))
+            .and_then(Value::as_u64)
+            .filter(|n| (1..=1 << 24).contains(n))
+            .ok_or_else(|| mismatch("context.calibration"))?;
+        let mib = bytes as f64 / 1_048_576.0 * workers as f64 * streams as f64 * passes as f64;
+        for sample in &metric.samples {
+            let expected = if latency {
+                sample.duration_ms * 1e6 / (STEPS * passes) as f64
+            } else {
+                mib * 1000.0 / sample.duration_ms
+            };
+            if sample.duration_ms <= 0.0 || !close_positive(sample.value, expected) {
+                return Err(mismatch("samples"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replay complete I/O modules from bounded phase records. No target, origin
+/// or fixture is opened during verification. The constants are those of the
+/// named workload versions, independent of the current executable catalogue.
+mod io_validation {
+    use super::close_positive;
+    use darcbench_protocol::{
+        metrics::{ModuleStatus, WarningCode},
+        stats::{metric_outlier_indices, outlier_indices, summarize},
+        Direction, MetricSample, ModuleResult, Profile,
+    };
+    use serde::Deserialize;
+    use serde_json::Value;
+
+    type Issue = (&'static str, &'static str);
+    type Result<T> = std::result::Result<T, Issue>;
+    const BAD_PLAN: Issue = ("", "context.plan");
+    const TICK_MS: f64 = 1e-6;
+
+    fn same(a: f64, b: f64) -> bool {
+        (a == 0.0 && b == 0.0) || close_positive(a, b)
+    }
+
+    fn fits(value: f64, limit: f64) -> bool {
+        value.is_finite()
+            && value >= 0.0
+            && limit.is_finite()
+            && (value <= limit || same(value, limit))
+    }
+
+    fn warned(m: &ModuleResult, key: Option<&str>, code: WarningCode) -> bool {
+        m.status == ModuleStatus::Degraded
+            && m.warnings
+                .iter()
+                .any(|w| w.code == code && w.metric_key.as_deref() == key)
+    }
+
+    /// A compact witness for the nearest-rank order statistic. With ties the
+    /// rank can fall anywhere in the equal group. Nonnegative observations
+    /// below or above the candidate constrain the sum in both directions.
+    fn plausible_tail(n: u64, value: f64, less: u64, equal: u64, sum: f64, window: f64) -> bool {
+        if n == 0 {
+            return less == 0 && equal == 0 && value == 0.0 && sum == 0.0;
+        }
+        let rank = (99 * n).div_ceil(100);
+        if less >= rank
+            || equal > n - less
+            || less + equal < rank
+            || !fits(value, window)
+            || ((value > 0.0 || less != 0) && !fits(TICK_MS, value))
+        {
+            return false;
+        }
+        let above = n - less - equal;
+        // Both producers time each operation with Duration. Groups strictly
+        // above and below the observed value differ by at least a nanosecond.
+        // Allow for round-off when summing n converted durations.
+        let slack = 1.0 + 2.0 * n as f64 * f64::EPSILON;
+        (above == 0 || fits(value + TICK_MS, window))
+            && fits(
+                value * (n - less) as f64 + TICK_MS * above as f64,
+                sum * slack,
+            )
+            && fits(
+                sum + TICK_MS * less as f64,
+                (value * (n - above) as f64 + window * above as f64) * slack,
+            )
+    }
+
+    struct Plan<'m> {
+        module: &'m ModuleResult,
+        warmups: usize,
+        measured: usize,
+        target_ms: u64,
+    }
+
+    impl Plan<'_> {
+        fn reps(&self) -> usize {
+            self.warmups + self.measured
+        }
+
+        fn phase(&self, index: usize) -> (u32, bool) {
+            let warmup = index < self.warmups;
+            let rep = if warmup { index } else { index - self.warmups };
+            (rep as u32, warmup)
+        }
+
+        /// Match every stored repetition to its context, including failures.
+        /// A withheld series must carry the producer's validation warning.
+        fn series(
+            &self,
+            key: &'static str,
+            unit: &str,
+            direction: Direction,
+            tail: bool,
+            expected: &[MetricSample],
+            publish: bool,
+        ) -> Result<()> {
+            let metric = self.module.metric(key);
+            if !publish {
+                return if metric.is_none()
+                    && warned(self.module, Some(key), WarningCode::ValidationFailed)
+                {
+                    Ok(())
+                } else {
+                    Err((key, "samples"))
+                };
+            }
+            let metric = metric.ok_or((key, "samples"))?;
+            if metric.direction != direction
+                || metric.measures_dispersion
+                || metric.tail_quantile != tail
+            {
+                return Err((key, "direction"));
+            }
+            if metric.unit != unit {
+                return Err((key, "unit"));
+            }
+            if metric.samples.len() != expected.len()
+                || metric.samples.iter().zip(expected).any(|(found, wanted)| {
+                    found.rep != wanted.rep
+                        || found.warmup != wanted.warmup
+                        || !same(found.duration_ms, wanted.duration_ms)
+                        || !same(found.value, wanted.value)
+                })
+            {
+                return Err((key, "samples"));
+            }
+            let outliers = if tail && self.module.module.id.as_str() == "storage.mixed" {
+                outlier_indices(
+                    &metric.samples.iter().map(|s| s.value).collect::<Vec<_>>(),
+                    3.5,
+                )
+            } else {
+                metric_outlier_indices(&metric.samples, 3.5)
+            };
+            if outliers != metric.outliers {
+                return Err((key, "outliers"));
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn check(
+        module: &ModuleResult,
+        profile: Profile,
+        workload: Option<Profile>,
+    ) -> Result<()> {
+        let workload = workload.unwrap_or(profile);
+        if profile != Profile::Custom && profile != workload {
+            return Err(BAD_PLAN);
+        }
+        if module
+            .context
+            .get("workload_version")
+            .and_then(Value::as_str)
+            != Some(module.module.version.as_str())
+        {
+            return Err(("", "context.workload_version"));
+        }
+        let (warmups, measured, target_ms) = super::schedule(workload);
+        let plan = Plan {
+            module,
+            warmups,
+            measured,
+            target_ms,
+        };
+        let elapsed = if module.module.id.as_str() == "web.static" {
+            web::check(&plan)?
+        } else {
+            storage::check(&plan)?
+        };
+        // Probe and warm-up time counts. Two summaries of the same latency
+        // phase share a single window and must not be charged twice.
+        if !fits(elapsed, module.duration_ms) {
+            return Err(("", "duration_ms"));
+        }
+        Ok(())
+    }
+
+    mod web {
+        use super::*;
+        use std::{collections::BTreeMap, time::Duration};
+
+        const SMALL: &str = "requests.small_keepalive";
+        const MEAN: &str = "latency.small_mean";
+        const TAIL: &str = "latency.small_p99";
+        const SHAPES: [(&str, &str, f64); 5] = [
+            (SMALL, "req/s", 1.0),
+            ("connections.plaintext", "conn/s", 1.0),
+            ("connections.tls", "conn/s", 1.0),
+            ("throughput.medium", "MiB/s", 1.0 / 16.0),
+            ("throughput.large", "MiB/s", 1.0),
+        ];
+        const CAPACITY: Issue = (SMALL, "context.capacity_attempts");
+        const PROBES: Issue = (MEAN, "context.latency_probes");
+        const LATENCY: Issue = (MEAN, "context.latency_attempts");
+
+        #[derive(Deserialize)]
+        struct Capacity {
+            rep: u32,
+            warmup: bool,
+            duration_ms: f64,
+            completed: u64,
+            errors: u64,
+            seconds: f64,
+        }
+
+        #[derive(Deserialize)]
+        struct Schedule {
+            scheduled: u64,
+            completed: u64,
+            errors: u64,
+            saturated: bool,
+            worker_starvation: u64,
+            slip_mean_ms: f64,
+        }
+
+        #[derive(Deserialize)]
+        struct Probe {
+            offered_rate_per_s: f64,
+            #[serde(flatten)]
+            schedule: Schedule,
+        }
+
+        #[derive(Deserialize)]
+        struct Latency {
+            rep: u32,
+            warmup: bool,
+            duration_ms: f64,
+            achieved_rate_per_s: f64,
+            process_cpu_pct: f64,
+            slip_p99_ms: f64,
+            response_sum_ms: f64,
+            response_p99_ms: f64,
+            p99_less: u64,
+            p99_equal: u64,
+            #[serde(flatten)]
+            schedule: Schedule,
+        }
+
+        impl Schedule {
+            /// The open schedule rounds down to whole arrivals. Saturation
+            /// depends on all scheduled arrivals, including failures.
+            fn valid(&self, offered: f64, phase_ms: u64) -> bool {
+                if !offered.is_finite() || offered <= 0.0 {
+                    return false;
+                }
+                let rate = offered.clamp(0.001, 10_000_000.0);
+                let count = (rate * Duration::from_millis(phase_ms).as_secs_f64()).max(1.0) as u64;
+                let period_ms = Duration::from_secs_f64(1.0 / rate).as_secs_f64() * 1000.0;
+                let saturated = self.worker_starvation as f64 > count as f64 * 0.05
+                    || self.slip_mean_ms > (period_ms * 0.5).max(1.0)
+                    || (self.completed as f64) < count as f64 * 0.95;
+                self.scheduled == count
+                    && count <= 1 << 20
+                    && self.completed.checked_add(self.errors) == Some(count)
+                    && self.worker_starvation <= count
+                    // Late dispatches counted as starvation were already
+                    // behind by more than a period and the scheduler floor.
+                    && fits(self.worker_starvation as f64 * period_ms.max(1.0),
+                        self.slip_mean_ms * count as f64 * (1.0 + 2.0 * count as f64 * f64::EPSILON))
+                    && self.slip_mean_ms.is_finite()
+                    && self.slip_mean_ms >= 0.0
+                    && self.saturated == saturated
+            }
+        }
+
+        pub(super) fn check(plan: &Plan<'_>) -> Result<f64> {
+            let m = plan.module;
+            let ctx = &m.context;
+            if ctx.get("tls_resumption").and_then(Value::as_bool) != Some(false) {
+                return Err(("", "context.tls_resumption"));
+            }
+            let connections = ctx
+                .get("connections")
+                .and_then(Value::as_u64)
+                .filter(|n| (2..=64).contains(n))
+                .ok_or(BAD_PLAN)?;
+            let workers = (2 * connections).min(256) as f64;
+            if ctx.get("measured_reps").and_then(Value::as_u64) != Some(plan.measured as u64)
+                || ctx.get("object_sizes") != Some(&serde_json::json!([1024, 65536, 1048576]))
+                || ctx.get("scope").and_then(Value::as_str) != Some("in_process_loopback")
+                || ctx.get("protocol").and_then(Value::as_str) != Some("HTTP/1.1")
+                || ctx.get("latency_load_share_target").and_then(Value::as_f64) != Some(0.25)
+                || m.metrics.iter().any(|metric| {
+                    metric.key != MEAN
+                        && metric.key != TAIL
+                        && !SHAPES.iter().any(|(key, _, _)| *key == metric.key)
+                })
+            {
+                return Err(BAD_PLAN);
+            }
+            let phase_ms = plan.target_ms.max(300);
+            let mut elapsed = 0.0;
+            let capacity = ctx
+                .get("capacity_attempts")
+                .and_then(|v| BTreeMap::<String, Vec<Capacity>>::deserialize(v).ok())
+                .filter(|map| map.len() == SHAPES.len())
+                .ok_or(CAPACITY)?;
+            let mut small = Vec::new();
+            for (key, unit, factor) in SHAPES {
+                let entries = capacity
+                    .get(key)
+                    .filter(|v| v.len() == plan.reps())
+                    .ok_or(CAPACITY)?;
+                let mut series = Vec::new();
+                let mut usable = Vec::new();
+                for (i, entry) in entries.iter().enumerate() {
+                    if (entry.rep, entry.warmup) != plan.phase(i)
+                        || !fits(phase_ms as f64, entry.seconds * 1000.0)
+                        || !fits(entry.seconds * 1000.0, entry.duration_ms)
+                        || entry.completed.checked_add(entry.errors).is_none()
+                        || (!entry.warmup
+                            && entry.errors > 0
+                            && !warned(m, Some(key), WarningCode::ValidationFailed))
+                    {
+                        return Err((key, CAPACITY.1));
+                    }
+                    elapsed += entry.duration_ms;
+                    let value = entry.completed as f64 / entry.seconds * factor;
+                    if !entry.warmup && value > 0.0 {
+                        usable.push(value);
+                    }
+                    series.push(MetricSample {
+                        rep: entry.rep,
+                        warmup: entry.warmup,
+                        duration_ms: entry.duration_ms,
+                        value,
+                    });
+                }
+                plan.series(
+                    key,
+                    unit,
+                    Direction::HigherIsBetter,
+                    false,
+                    &series,
+                    usable.len() >= 3,
+                )?;
+                if key == SMALL {
+                    small = usable;
+                }
+            }
+
+            let probes = ctx
+                .get("latency_probes")
+                .and_then(|v| Vec::<Probe>::deserialize(v).ok())
+                .ok_or(PROBES)?;
+            let attempts = ctx
+                .get("latency_attempts")
+                .and_then(|v| Vec::<Latency>::deserialize(v).ok())
+                .ok_or(LATENCY)?;
+            let share = ctx
+                .get("latency_load_share")
+                .and_then(Value::as_f64)
+                .ok_or(PROBES)?;
+            let offered = ctx
+                .get("latency_offered_rate_per_s")
+                .and_then(Value::as_f64)
+                .ok_or(PROBES)?;
+            let Some(capacity) = summarize(&small)
+                .filter(|_| small.len() >= 3)
+                .map(|s| s.median)
+            else {
+                if !probes.is_empty()
+                    || !attempts.is_empty()
+                    || share != 0.0
+                    || offered != 0.0
+                    || m.metric(MEAN).is_some()
+                    || m.metric(TAIL).is_some()
+                    || !warned(m, None, WarningCode::ValidationFailed)
+                {
+                    return Err(PROBES);
+                }
+                return Ok(elapsed);
+            };
+            if !(1..=5).contains(&probes.len()) || attempts.len() != plan.reps() {
+                return Err(PROBES);
+            }
+            let mut expected = capacity * 0.25;
+            for (i, probe) in probes.iter().enumerate() {
+                let last = i + 1 == probes.len();
+                if !close_positive(probe.offered_rate_per_s, expected)
+                    || !probe.schedule.valid(expected, phase_ms)
+                    || (!last && !probe.schedule.saturated)
+                    || (last && probe.schedule.saturated && probes.len() < 5)
+                {
+                    return Err(PROBES);
+                }
+                elapsed += phase_ms as f64;
+                if !last {
+                    expected /= 2.0;
+                }
+            }
+            if !close_positive(offered, expected) || !close_positive(share, expected / capacity) {
+                return Err(PROBES);
+            }
+            let mut means = Vec::new();
+            let mut tails = Vec::new();
+            for (i, attempt) in attempts.iter().enumerate() {
+                let (rep, warmup) = plan.phase(i);
+                let s = &attempt.schedule;
+                let n = s.completed;
+                let duration_ms = attempt.duration_ms;
+                if (attempt.rep, attempt.warmup) != (rep, warmup)
+                    || !s.valid(expected, phase_ms)
+                    || !fits(phase_ms as f64, duration_ms)
+                    || !attempt.process_cpu_pct.is_finite()
+                    || attempt.process_cpu_pct < 0.0
+                    || !attempt.achieved_rate_per_s.is_finite()
+                    || attempt.achieved_rate_per_s < 0.0
+                    || (n == 0) != (attempt.achieved_rate_per_s == 0.0)
+                {
+                    return Err(LATENCY);
+                }
+                elapsed += duration_ms;
+                // Loadgen's measured window excludes the connection warm-up.
+                let window = if n == 0 {
+                    duration_ms
+                } else {
+                    n as f64 / attempt.achieved_rate_per_s * 1000.0
+                };
+                // Slip is recorded for every request, including errors.
+                // Each successful response includes at least its own slip.
+                let rank = (99 * s.scheduled).div_ceil(100);
+                let slip_sum = s.slip_mean_ms * s.scheduled as f64;
+                let slack = 1.0 + 2.0 * s.scheduled as f64 * f64::EPSILON;
+                let p99 = attempt.slip_p99_ms;
+                if !fits((s.scheduled - rank + 1) as f64 * p99, slip_sum * slack)
+                    || !fits(
+                        slip_sum,
+                        (rank as f64 * p99 + (s.scheduled - rank) as f64 * window) * slack,
+                    )
+                    || !fits(
+                        slip_sum,
+                        (attempt.response_sum_ms + s.errors as f64 * window) * slack,
+                    )
+                    // Service intervals on a single worker cannot overlap.
+                    // Using slip from failed requests too is conservative.
+                    || !fits(attempt.response_sum_ms, (workers * window + slip_sum) * slack)
+                    || (s.errors == 0 && !fits(p99, attempt.response_p99_ms))
+                {
+                    return Err(LATENCY);
+                }
+                if !fits(phase_ms as f64, window)
+                    || !fits(window, duration_ms)
+                    || !fits(attempt.slip_p99_ms, window)
+                    || !fits(s.slip_mean_ms, window)
+                    || !plausible_tail(
+                        n,
+                        attempt.response_p99_ms,
+                        attempt.p99_less,
+                        attempt.p99_equal,
+                        attempt.response_sum_ms,
+                        window,
+                    )
+                    || (!warmup
+                        && s.errors > 0
+                        && !warned(m, Some(MEAN), WarningCode::ValidationFailed))
+                    || (!warmup && n < 100 && !warned(m, Some(TAIL), WarningCode::ValidationFailed))
+                    || (!warmup
+                        && s.saturated
+                        && !warned(m, Some(MEAN), WarningCode::GeneratorSaturated))
+                {
+                    return Err(LATENCY);
+                }
+                means.push(MetricSample {
+                    rep,
+                    warmup,
+                    duration_ms,
+                    value: attempt.response_sum_ms / n.max(1) as f64,
+                });
+                tails.push(MetricSample {
+                    rep,
+                    warmup,
+                    duration_ms,
+                    value: attempt.response_p99_ms,
+                });
+            }
+            for (key, series) in [(MEAN, means), (TAIL, tails)] {
+                let usable = series.iter().filter(|s| !s.warmup && s.value > 0.0).count();
+                plan.series(
+                    key,
+                    "ms",
+                    Direction::LowerIsBetter,
+                    key == TAIL,
+                    &series,
+                    usable >= 3,
+                )?;
+            }
+            Ok(elapsed)
+        }
+    }
+
+    mod storage {
+        use super::*;
+
+        const MIB: u64 = 1 << 20;
+        const BLOCK: u64 = 4096;
+        const COUNTS: &str = "context.io_counts";
+        const WRITES: Issue = ("", "context.logical_write_bytes");
+        const RETENTION: Issue = ("", "context.short_run_retention_ratio");
+        const MIXED: &str = "random_mixed_4k.qd16";
+        const SYNC: &str = "latency_fsync.mean";
+        const KEYS: [&str; 8] = [
+            "sequential_read.qd1",
+            "sequential_write.qd1",
+            "random_read_4k.qd1",
+            "random_read_4k.qd16",
+            "random_write_4k.qd1",
+            "random_write_4k.qd16",
+            MIXED,
+            SYNC,
+        ];
+
+        #[derive(Deserialize)]
+        struct Tail {
+            p99_ms: f64,
+            less: u64,
+            equal: u64,
+            sum_ms: f64,
+        }
+
+        #[derive(Deserialize)]
+        struct Counts {
+            synchronous_jobs: u64,
+            ramp_operations: u64,
+            probe_count: usize,
+            probe_operations: u64,
+            probe_batches: Vec<u64>,
+            operations_per_repetition: u64,
+            phase_operation_limit: u64,
+            budget_limited: bool,
+            operations_all_phases: u64,
+            writes_all_phases: u64,
+            measured_write_counts: Vec<u64>,
+            logical_write_bytes: u64,
+            p99_rank: Option<u64>,
+            tail_observations: Vec<Tail>,
+        }
+
+        struct Shape {
+            key: &'static str,
+            depth: u64,
+            block: u64,
+            limit: u64,
+            writes: bool,
+            tail: Option<&'static str>,
+        }
+
+        impl Shape {
+            fn new(key: &'static str, share: u64) -> Self {
+                let depth = if key.ends_with(".qd16") { 16 } else { 1 };
+                let block = if key.starts_with("sequential_") {
+                    MIB
+                } else {
+                    BLOCK
+                };
+                let tail = match key {
+                    "random_read_4k.qd1" => Some("latency_read_4k.p99"),
+                    "random_write_4k.qd1" => Some("latency_write_4k.p99"),
+                    _ => None,
+                };
+                let quarters = match key {
+                    "sequential_write.qd1" => 8,
+                    "random_write_4k.qd16" => 6,
+                    MIXED => 4,
+                    "random_write_4k.qd1" | SYNC => 1,
+                    _ => 0,
+                };
+                let maximum = if block == MIB { 2048 } else { 1 << 17 };
+                let limit = if quarters == 0 {
+                    maximum
+                } else {
+                    (share * quarters / 4 / block).min(maximum) / depth * depth
+                };
+                Self {
+                    key,
+                    depth,
+                    block,
+                    limit,
+                    writes: quarters != 0,
+                    tail,
+                }
+            }
+
+            fn writes(&self, phase: u64, attempt: usize, ops: u64) -> u64 {
+                if self.key == MIXED {
+                    mixed_writes(phase, attempt, ops)
+                } else if self.writes {
+                    ops
+                } else {
+                    0
+                }
+            }
+
+            /// Validate all bounds before replaying the mixed sequence. Only
+            /// the last probe can be clipped to the remaining phase budget.
+            fn check_counts(&self, c: &Counts, plan: &Plan<'_>) -> Result<f64> {
+                let issue = (self.key, COUNTS);
+                let ops = c.operations_per_repetition;
+                let ramp = self.limit.min(64);
+                if c.synchronous_jobs != self.depth
+                    || c.ramp_operations != ramp
+                    || c.phase_operation_limit != self.limit
+                    || ops == 0
+                    || ops > self.limit
+                    || !ops.is_multiple_of(self.depth)
+                    || c.probe_batches.len() != c.probe_count
+                    || !(1..=25).contains(&c.probe_count)
+                    || c.measured_write_counts.len() != plan.measured
+                {
+                    return Err(issue);
+                }
+                let mut previous = 0;
+                let mut probes = 0;
+                let target = plan.target_ms as f64;
+                let mut minimum_ms = 0.0;
+                for &batch in &c.probe_batches {
+                    let left = self.limit - probes;
+                    let (min, max) = if previous == 0 {
+                        (self.depth, self.depth)
+                    } else {
+                        ((previous * 2).min(left), (previous * 16).min(left))
+                    };
+                    if batch == 0
+                        || !(min..=max).contains(&batch)
+                        || !batch.is_multiple_of(self.depth)
+                    {
+                        return Err(issue);
+                    }
+                    // The next request floors the scaled batch count. Unless
+                    // clipped by the budget or 16x growth ceiling, its size
+                    // bounds the preceding probe's duration from below.
+                    if batch < max {
+                        minimum_ms += target / 4.0 * previous as f64 / (batch + self.depth) as f64;
+                    }
+                    previous = batch;
+                    probes += batch;
+                }
+                if c.probe_operations != probes
+                    || c.budget_limited != (ops == self.limit || probes == self.limit)
+                    || (probes < self.limit && ops > 4 * previous)
+                    || c.operations_all_phases != ramp + probes + ops * plan.reps() as u64
+                    || c.p99_rank != self.tail.map(|_| (99 * ops).div_ceil(100))
+                    || c.tail_observations.len()
+                        != if self.tail.is_some() {
+                            plan.measured
+                        } else {
+                            0
+                        }
+                {
+                    return Err(issue);
+                }
+                let mut writes = self.writes(0, 0, ramp);
+                for (i, &batch) in c.probe_batches.iter().enumerate() {
+                    writes += self.writes(1, i, batch);
+                }
+                for i in 0..plan.reps() {
+                    let count = self.writes(2, i, ops);
+                    if i >= plan.warmups && c.measured_write_counts[i - plan.warmups] != count {
+                        return Err(issue);
+                    }
+                    writes += count;
+                }
+                if c.writes_all_phases != writes || c.logical_write_bytes != writes * self.block {
+                    return Err(issue);
+                }
+                // Only an exhausted probe budget can force the clock up to
+                // target/4. Otherwise the final probe reached it on its own.
+                // A forced reading selects at least four times the actual
+                // last batch, subject to the repetition cap. Below both caps
+                // invert the nearest-integer extrapolation, including the
+                // half-batch rounding interval. A clipped probe's requested
+                // size cancels against its elapsed-time scaling.
+                if ops < self.limit && ops < 4 * previous {
+                    minimum_ms += target * previous as f64 / (ops as f64 + self.depth as f64 / 2.0);
+                } else if probes < self.limit {
+                    minimum_ms += target / 4.0;
+                }
+                Ok(minimum_ms)
+            }
+
+            fn check_samples(&self, c: &Counts, plan: &Plan<'_>) -> Result<f64> {
+                let m = plan.module;
+                let metric = m.metric(self.key).ok_or((self.key, "samples"))?;
+                let ops = c.operations_per_repetition;
+                let sync = self.key == SYNC;
+                let (unit, direction) = if sync {
+                    ("ms", Direction::LowerIsBetter)
+                } else if self.block == MIB {
+                    ("MiB/s", Direction::HigherIsBetter)
+                } else {
+                    ("IOPS", Direction::HigherIsBetter)
+                };
+                if metric.samples.len() != plan.reps() {
+                    return Err((self.key, "samples"));
+                }
+                let mut observed = Vec::new();
+                let mut series = Vec::new();
+                let mut tails = Vec::new();
+                let mut elapsed = 0.0;
+                for (i, sample) in metric.samples.iter().enumerate() {
+                    let duration_ms = sample.duration_ms;
+                    let (rep, warmup) = plan.phase(i);
+                    // Duration's smallest positive observation is one nanosecond.
+                    // Allow binary64 rounding during conversion to milliseconds.
+                    if !fits(TICK_MS, duration_ms)
+                        || (!warmup
+                            && duration_ms < 20.0
+                            && !warned(m, Some(self.key), WarningCode::ValidationFailed))
+                    {
+                        return Err((self.key, "samples"));
+                    }
+                    elapsed += duration_ms;
+                    // A sequential operation transfers exactly one MiB.
+                    let value = if sync {
+                        duration_ms / ops as f64
+                    } else {
+                        1000.0 * ops as f64 / duration_ms
+                    };
+                    series.push(MetricSample {
+                        rep,
+                        warmup,
+                        duration_ms,
+                        value,
+                    });
+                    if warmup {
+                        continue;
+                    }
+                    observed.push(sample.value);
+                    if let Some(key) = self.tail {
+                        let t = &c.tail_observations[rep as usize];
+                        if !fits(t.sum_ms, duration_ms)
+                            || !plausible_tail(
+                                ops,
+                                t.p99_ms,
+                                t.less,
+                                t.equal,
+                                t.sum_ms,
+                                duration_ms,
+                            )
+                        {
+                            return Err((key, COUNTS));
+                        }
+                        tails.push(MetricSample {
+                            rep,
+                            warmup,
+                            duration_ms,
+                            value: t.p99_ms,
+                        });
+                    }
+                }
+                plan.series(self.key, unit, direction, false, &series, true)?;
+                if let Some(key) = self.tail {
+                    plan.series(
+                        key,
+                        "ms",
+                        Direction::LowerIsBetter,
+                        true,
+                        &tails,
+                        ops >= 100,
+                    )?;
+                }
+                if self.writes {
+                    let third = observed.len() / 3;
+                    let first = summarize(&observed[..third]).ok_or(RETENTION)?.median;
+                    let last = summarize(&observed[observed.len() - third..])
+                        .ok_or(RETENTION)?
+                        .median;
+                    let ratio = if sync { first / last } else { last / first };
+                    let found = m
+                        .context
+                        .get("short_run_retention_ratio")
+                        .and_then(|v| v.get(self.key))
+                        .and_then(Value::as_f64)
+                        .ok_or(RETENTION)?;
+                    if !close_positive(found, ratio)
+                        || (ratio < 0.70
+                            && !warned(m, Some(self.key), WarningCode::ValidationFailed))
+                    {
+                        return Err(RETENTION);
+                    }
+                }
+                Ok(elapsed)
+            }
+        }
+
+        /// SplitMix64 output from a known counter value. Each worker consumes
+        /// 512 words to initialize a 4 KiB buffer, then two words per operation
+        /// (offset and write decision). The seventh shape has stream tag six.
+        fn mixed_writes(phase: u64, attempt: usize, ops: u64) -> u64 {
+            const STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+            fn mix(mut word: u64) -> u64 {
+                word = (word ^ (word >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                word = (word ^ (word >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                word ^ (word >> 31)
+            }
+            let mut writes = 0;
+            for worker in 0..16 {
+                let tag = (6 << 56) | (phase << 48) | ((attempt as u64) << 8) | worker;
+                let seed = mix((0x0DA2_C8E0_C4A1_5EED ^ tag).wrapping_add(STEP));
+                let mut state = seed.wrapping_add(STEP.wrapping_mul(512));
+                for _ in 0..ops / 16 {
+                    state = state.wrapping_add(STEP.wrapping_mul(2));
+                    writes += u64::from(mix(state) % 100 >= 70);
+                }
+            }
+            writes
+        }
+
+        pub(super) fn check(plan: &Plan<'_>) -> Result<f64> {
+            let m = plan.module;
+            let ctx = &m.context;
+            let p = ctx.get("plan").ok_or(BAD_PLAN)?;
+            let fixture = p
+                .get("fixture_bytes")
+                .and_then(Value::as_u64)
+                .ok_or(BAD_PLAN)?;
+            let direct = p
+                .get("direct_io")
+                .and_then(Value::as_bool)
+                .ok_or(BAD_PLAN)?;
+            let fs = ctx
+                .get("filesystem")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or(BAD_PLAN)?;
+            if !crate::evidence::valid_storage_fixture(fixture)
+                || p.get("constrained_by_free_space").and_then(Value::as_bool)
+                    != Some(fixture < 2048 * MIB)
+                || ((!direct || matches!(fs, "tmpfs" | "ramfs" | "hugetlbfs" | "unknown"))
+                    && !warned(m, None, WarningCode::ValidationFailed))
+            {
+                return Err(BAD_PLAN);
+            }
+            for (key, value) in [
+                ("small_block_bytes", BLOCK),
+                ("large_block_bytes", MIB),
+                ("deep_queue_depth", 16),
+                ("mixed_read_share_pct", 70),
+                ("minimum_tail_operations", 100),
+                ("target_rep_ms", plan.target_ms),
+                ("warmup_reps", plan.warmups as u64),
+                ("measured_reps", plan.measured as u64),
+            ] {
+                if p.get(key).and_then(Value::as_u64) != Some(value) {
+                    return Err(BAD_PLAN);
+                }
+            }
+            for (key, value) in [
+                ("queue_model", "synchronous_workers"),
+                ("offset_policy", "interleaved_stripes_with_replacement"),
+                ("durability_operation", "random_write_4k_then_fdatasync"),
+                ("tail_statistic", "median_of_repetition_nearest_rank_p99"),
+            ] {
+                if p.get(key).and_then(Value::as_str) != Some(value) {
+                    return Err(BAD_PLAN);
+                }
+            }
+            let map = |key: &str, len| {
+                ctx.get(key)
+                    .and_then(Value::as_object)
+                    .filter(|v| v.len() == len)
+            };
+            let counts = map("io_counts", 8).ok_or(("", COUNTS))?;
+            let calibration = map("calibration", 8).ok_or(("", "context.calibration"))?;
+            map("short_run_retention_ratio", 5).ok_or(RETENTION)?;
+            if m.metrics.iter().any(|metric| {
+                !KEYS.contains(&metric.key.as_str())
+                    && !matches!(
+                        metric.key.as_str(),
+                        "latency_read_4k.p99" | "latency_write_4k.p99"
+                    )
+            }) {
+                return Err(("", "metrics"));
+            }
+
+            let share = 600 * MIB * plan.target_ms / 1000;
+            let limit = fixture + 5 * share * (plan.reps() as u64 + 2);
+            let mut spent = fixture;
+            let mut elapsed = 0.0;
+            for key in KEYS {
+                let shape = Shape::new(key, share);
+                let c = counts
+                    .get(key)
+                    .and_then(|v| Counts::deserialize(v).ok())
+                    .ok_or((key, COUNTS))?;
+                if calibration
+                    .get(&format!("{key}.operations"))
+                    .and_then(Value::as_u64)
+                    != Some(c.operations_per_repetition)
+                {
+                    return Err((key, "context.calibration"));
+                }
+                elapsed += shape.check_counts(&c, plan)?;
+                elapsed += shape.check_samples(&c, plan)?;
+                spent += c.logical_write_bytes;
+            }
+            if ctx.get("logical_write_limit_bytes").and_then(Value::as_u64) != Some(limit)
+                || ctx.get("logical_write_bytes").and_then(Value::as_u64) != Some(spent)
+                || spent > limit
+            {
+                return Err(WRITES);
+            }
+            Ok(elapsed)
+        }
+    }
+}
+
+/// Version 3 stores the path observations and timed stream windows. Keep
+/// this reconstruction independent of the network client. A change to these
+/// bounds or to the meaning of a stream requires a new workload version.
+mod network_v3 {
+    use darcbench_protocol::{
+        metrics::{ModuleStatus, WarningCode},
+        stats::{metric_outlier_indices, summarize},
+        Direction, MetricSample, ModuleResult,
+    };
+    use serde::Deserialize;
+
+    const CEILING: u64 = 512 << 20;
+    const BUFFER: u64 = 64 << 10;
+    const CONNECT: &str = "tcp_connect.mean";
+    const LATENCY: &str = "context.latency_attempts";
+    const DOWNLOAD: &str = "context.download_attempts";
+    const TRANSFER: &str = "context.transfer";
+    type Issue = (&'static str, &'static str);
+
+    #[derive(Deserialize)]
+    struct Transfer {
+        bytes_spent: u64,
+        preparation_bytes: u64,
+        ceiling_bytes: u64,
+        response_overhead_reserve_bytes: u64,
+        download_bytes_per_stream: u64,
+        parallel_streams: u64,
+    }
+
+    #[derive(Deserialize)]
+    struct Probe {
+        sample: MetricSample,
+        response_bytes: u64,
+        paths: [Option<Path>; 4],
+    }
+
+    #[derive(Deserialize)]
+    struct Path {
+        dns_ms: f64,
+        connect_ms: f64,
+        tls_ms: f64,
+        ttfb_ms: f64,
+    }
+
+    #[derive(Deserialize)]
+    struct Attempt {
+        sample: MetricSample,
+        response_bytes: u64,
+        streams: Vec<Option<Stream>>,
+    }
+
+    #[derive(Deserialize)]
+    struct Stream {
+        timed_bytes: u64,
+        received_bytes: u64,
+        start_ns: u64,
+        end_ns: u64,
+        truncated: bool,
+    }
+
+    pub(super) fn check(module: &ModuleResult, workload: super::Profile) -> Result<(), Issue> {
+        let ctx = &module.context;
+        let transfer = ctx
+            .get("transfer")
+            .and_then(|v| Transfer::deserialize(v).ok())
+            .ok_or((CONNECT, TRANSFER))?;
+        let probes = ctx
+            .get("latency_attempts")
+            .and_then(|v| Vec::<Probe>::deserialize(v).ok())
+            .ok_or((CONNECT, LATENCY))?;
+        let n = probes.len() as u64;
+        let (warmups, measured, _) = super::schedule(workload);
+        if probes.len() != warmups + measured
+            || probes.iter().take_while(|p| p.sample.warmup).count() != warmups
+        {
+            return Err((CONNECT, LATENCY));
+        }
+        // One preparation read, then four probes and five download streams
+        // per repetition. Count warm-ups too.
+        let reserve = (1 + 9 * n) * BUFFER;
+        let wanted = (CEILING.saturating_sub(reserve) / (5 * n)).clamp(1 << 20, 8 << 20);
+        if transfer.ceiling_bytes != CEILING
+            || transfer.bytes_spent > CEILING
+            || !(1..=BUFFER).contains(&transfer.preparation_bytes)
+            || transfer.parallel_streams != 4
+            || transfer.download_bytes_per_stream != wanted
+            || transfer.response_overhead_reserve_bytes != reserve
+        {
+            return Err((CONNECT, TRANSFER));
+        }
+        let mut spent = transfer.preparation_bytes + verify_probes(module, &probes)?;
+        let downloads = ctx
+            .get("download_attempts")
+            .and_then(|v| v.as_object())
+            .ok_or(("download.single", DOWNLOAD))?;
+        for (key, count) in [("download.single", 1), ("download.multi", 4)] {
+            let Some(records) = downloads.get(key) else {
+                if spent == CEILING && module.metric(key).is_none() && degraded_for(module, key) {
+                    continue;
+                }
+                return Err((key, DOWNLOAD));
+            };
+            let attempts = Vec::<Attempt>::deserialize(records).map_err(|_| (key, DOWNLOAD))?;
+            if attempts.len() != probes.len() {
+                return Err((key, DOWNLOAD));
+            }
+            let mut samples = Vec::new();
+            for (attempt, probe) in attempts.into_iter().zip(&probes) {
+                let rate = recompute_rate(&attempt, count, wanted).ok_or((key, DOWNLOAD))?;
+                let sample = attempt.sample;
+                if sample.rep != probe.sample.rep
+                    || sample.warmup != probe.sample.warmup
+                    || sample.duration_ms < 0.0
+                    || sample.value != rate
+                    || (rate == 0.0 && !sample.warmup && !degraded_for(module, key))
+                {
+                    return Err((key, DOWNLOAD));
+                }
+                spent = spent
+                    .checked_add(attempt.response_bytes)
+                    .ok_or((key, TRANSFER))?;
+                samples.push(sample);
+            }
+            if !matches_metric(module, key, &samples, Direction::HigherIsBetter) {
+                return Err((key, DOWNLOAD));
+            }
+        }
+        if spent != transfer.bytes_spent {
+            return Err((CONNECT, TRANSFER));
+        }
+        Ok(())
+    }
+
+    fn degraded_for(module: &ModuleResult, key: &str) -> bool {
+        module.status == ModuleStatus::Degraded
+            && module.warnings.iter().any(|w| {
+                w.code == WarningCode::ValidationFailed && w.metric_key.as_deref() == Some(key)
+            })
+    }
+
+    /// None is an inconsistent record. Zero is an honest failed attempt.
+    fn recompute_rate(attempt: &Attempt, count: usize, wanted: u64) -> Option<f64> {
+        if attempt.streams.len() != count
+            || attempt.response_bytes > count as u64 * (wanted + BUFFER)
+        {
+            return None;
+        }
+        let mut timed = 0;
+        let mut received = 0;
+        let mut end = 0;
+        let mut origin = u64::MAX;
+        let mut valid = true;
+        for slot in &attempt.streams {
+            let Some(s) = slot else {
+                valid = false;
+                continue;
+            };
+            let duration = s.end_ns.checked_sub(s.start_ns)?;
+            if s.received_bytes > wanted
+                || s.timed_bytes > s.received_bytes
+                || s.received_bytes - s.timed_bytes > BUFFER
+                || s.truncated != (s.received_bytes < wanted)
+            {
+                return None;
+            }
+            valid &= !s.truncated && s.timed_bytes >= 512 * 1024 && duration >= 5_000_000;
+            origin = origin.min(s.start_ns);
+            end = end.max(s.end_ns);
+            timed += s.timed_bytes;
+            received += s.received_bytes;
+        }
+        if received > attempt.response_bytes || (origin != u64::MAX && origin != 0) {
+            return None;
+        }
+        if !valid {
+            return Some(0.0);
+        }
+        let seconds = std::time::Duration::from_nanos(end).as_secs_f64();
+        Some(timed as f64 * 8.0 / seconds / 1_000_000.0)
+    }
+
+    fn matches_metric(
+        module: &ModuleResult,
+        key: &str,
+        samples: &[MetricSample],
+        direction: Direction,
+    ) -> bool {
+        let usable: Vec<_> = samples
+            .iter()
+            .filter(|s| !s.warmup && s.value > 0.0)
+            .map(|s| s.value)
+            .collect();
+        if usable.len() < 3 {
+            return module.metric(key).is_none();
+        }
+        module.metric(key).is_some_and(|m| {
+            m.samples == samples
+                && !m.measures_dispersion
+                && !m.tail_quantile
+                && m.direction == direction
+                && m.outliers == metric_outlier_indices(samples, 3.5)
+                && summarize(&usable).as_ref() == Some(&m.summary)
+        })
+    }
+
+    fn verify_probes(module: &ModuleResult, probes: &[Probe]) -> Result<u64, Issue> {
+        let mut spent = 0;
+        let mut failed = 0;
+        let warmups = probes.iter().take_while(|p| p.sample.warmup).count();
+        let mut paths: [Vec<f64>; 4] = Default::default();
+        let mut series: [Vec<MetricSample>; 4] = Default::default();
+        for (index, probe) in probes.iter().enumerate() {
+            let warmup = index < warmups;
+            let rep = if warmup { index } else { index - warmups };
+            if probe.sample.warmup != warmup
+                || probe.sample.rep as usize != rep
+                || probe.response_bytes > 4 * BUFFER
+            {
+                return Err((CONNECT, LATENCY));
+            }
+            spent += probe.response_bytes;
+            for (path, answer) in paths.iter_mut().zip(&probe.paths) {
+                let Some(p) = answer else {
+                    failed += 1;
+                    continue;
+                };
+                if [p.dns_ms, p.connect_ms, p.tls_ms, p.ttfb_ms]
+                    .iter()
+                    .any(|v| *v < 0.0)
+                {
+                    return Err((CONNECT, LATENCY));
+                }
+                if !warmup && p.connect_ms > 0.0 {
+                    path.push(p.connect_ms);
+                }
+            }
+            let median = |phase: fn(&Path) -> f64| {
+                let values: Vec<_> = probe
+                    .paths
+                    .iter()
+                    .flatten()
+                    .map(phase)
+                    .filter(|v| *v > 0.0)
+                    .collect();
+                summarize(&values).map_or(0.0, |s| s.median)
+            };
+            let primary = probe.paths[0].as_ref();
+            let values = [
+                median(|p| p.connect_ms),
+                median(|p| p.dns_ms),
+                primary.map_or(0.0, |p| p.tls_ms),
+                primary.map_or(0.0, |p| p.ttfb_ms),
+            ];
+            if probe.sample.value != values[0] {
+                return Err((CONNECT, LATENCY));
+            }
+            for (samples, value) in series.iter_mut().zip(values) {
+                samples.push(MetricSample {
+                    value,
+                    ..probe.sample.clone()
+                });
+            }
+        }
+        if module
+            .context
+            .get("probe_failures")
+            .and_then(|v| v.as_u64())
+            != Some(failed)
+            || module.metric(CONNECT).is_none()
+        {
+            return Err((CONNECT, LATENCY));
+        }
+        for (key, samples) in [
+            CONNECT,
+            "dns_resolve.mean",
+            "tls_handshake.mean",
+            "ttfb.mean",
+        ]
+        .into_iter()
+        .zip(series)
+        {
+            if !matches_metric(module, key, &samples, Direction::LowerIsBetter) {
+                return Err((key, LATENCY));
+            }
+        }
+        let spreads: Vec<_> = paths
+            .iter()
+            .filter(|p| p.len() >= 3)
+            .filter_map(|p| summarize(p).map(|s| s.stddev))
+            .collect();
+        let jitter = module.metric("tcp_connect.jitter");
+        if jitter.map(|m| &m.summary) != summarize(&spreads).as_ref()
+            || jitter.is_some_and(|m| {
+                !m.measures_dispersion
+                    || !m.samples.is_empty()
+                    || m.direction != Direction::LowerIsBetter
+            })
+        {
+            return Err(("tcp_connect.jitter", LATENCY));
+        }
+        Ok(spent)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod contract_tests {
+    use super::{
+        contracts::{rules, Observation::*},
+        io_tests::{constant, inspect, result, storage_fixture, warn, web_fixture},
+        tests::quick_fixture,
+        *,
+    };
+    use darcbench_protocol::{metrics::WarningCode, stats::summarize, Direction};
+    use serde_json::{json, Value};
+
+    const CATALOGUES: [&str; 11] = [
+        include_str!("../../../benchmarks/cpu/cpu.mixed.json"),
+        include_str!("../../../benchmarks/database/database.cache.json"),
+        include_str!("../../../benchmarks/database/database.oltp.json"),
+        include_str!("../../../benchmarks/deployment/deployment.container.json"),
+        include_str!("../../../benchmarks/memory/memory.bandwidth.json"),
+        include_str!("../../../benchmarks/network/network.transfer.json"),
+        include_str!("../../../benchmarks/storage/storage.mixed.json"),
+        include_str!("../../../benchmarks/web/node.runtime.json"),
+        include_str!("../../../benchmarks/web/php.runtime.json"),
+        include_str!("../../../benchmarks/web/web.static.json"),
+        include_str!("../../../benchmarks/wordpress/wordpress.site.json"),
+    ];
+
+    fn set_single(metric: &mut Metric, value: f64) {
+        metric.samples.clear();
+        metric.value = value;
+        metric.summary = summarize(&[value]).unwrap();
+        metric.summary.cv = None;
+    }
+
+    fn fixture(id: &str) -> ModuleResult {
+        match id {
+            "cpu.mixed" | "memory.bandwidth" => return quick_fixture(id),
+            "web.static" => return web_fixture(),
+            "storage.mixed" => return storage_fixture(100),
+            _ => {}
+        }
+        let mut module = result(
+            id,
+            if matches!(id, "database.cache" | "node.runtime") {
+                "2.0.0"
+            } else {
+                "1.0.1"
+            },
+        );
+        if id == "node.runtime" {
+            module.context.insert("module_tree_size".into(), json!(64));
+            module.context.insert(
+                "module_load_check".into(),
+                json!({"iterations":2,"checksum":2 * 64 * 48}),
+            );
+            module.context.insert("async_fileio".into(), json!({
+                "payload_bytes":4096, "max_ops_per_invocation":8192, "iterations_per_rep":2,
+                "calibration":[{"iterations":1,"elapsed_ms":100.0}], "planned_payload_bytes":13 * 4096
+            }));
+        }
+        if id == "php.runtime" {
+            module.context.insert("bcrypt_cost".into(), json!(8));
+            module.context.insert(
+                "bcrypt_check".into(),
+                json!({"iterations":2,"checksum":2 * 12404}),
+            );
+        }
+        if id == "database.cache" {
+            module.context = json!({
+                "clients":"50", "requests_per_command":"100000", "keyspace":"10000",
+                "preloaded_keys":10000, "value_bytes":"64", "pipeline_depth":"16",
+                "roundtrip_probe_samples":"471", "read_phases":{
+                    "get.throughput":{"hits":100000,"misses":0,"ops_per_second":10.0},
+                    "pipelined.throughput":{"hits":100000,"misses":0,"ops_per_second":10.0}
+                }
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+        }
+        module
+            .context
+            .insert("workload_version".into(), json!(module.module.version));
+        for &(key, unit, direction, kind) in rules(id, &module.module.version).unwrap() {
+            let mut metric = constant(key, unit, 10.0, 200.0, true);
+            metric.direction = direction;
+            match kind {
+                Single | Estimated(_) => {
+                    set_single(&mut metric, if key == "cache.speedup" { 1.0 } else { 10.0 });
+                    metric.tail_quantile = matches!(kind, Estimated(_));
+                }
+                Duration(n) => {
+                    metric = constant(key, unit, 10.0, 10.0, false);
+                    metric.samples.resize(n, metric.samples[0].clone());
+                    for (i, s) in metric.samples.iter_mut().enumerate() {
+                        s.rep = i as u32;
+                    }
+                    metric.summary = summarize(&vec![10.0; n]).unwrap();
+                }
+                Runtime if key == "startup.cold" => metric = constant(key, unit, 25.0, 200.0, true),
+                Runtime => {}
+                Network | Jitter => {
+                    unreachable!("network uses a simulated transport in darcbench-modules")
+                }
+            }
+            module.metrics.push(metric);
+        }
+        module
+    }
+
+    #[test]
+    fn every_current_manifest_agrees_with_its_versioned_verification_contract() {
+        let mut checked = BTreeSet::new();
+        let mut total = 0;
+        for text in CATALOGUES {
+            let doc: Value = serde_json::from_str(text).unwrap();
+            let id = doc["id"].as_str().unwrap();
+            let version = doc["version"].as_str().unwrap();
+            assert_eq!(
+                json!(comparability_keys(id, version).unwrap()),
+                doc["comparability"],
+                "{id}"
+            );
+            assert!(checked.insert(id.to_owned()));
+            let mut description = vec![];
+            if let Some(rules) = rules(id, version) {
+                description.extend(rules.iter().map(|&(key, unit, direction, _)| {
+                    (key.to_owned(), unit.to_owned(), direction)
+                }));
+            } else {
+                let module = fixture(id);
+                assert_eq!(module.module.version, version);
+                inspect(&module).unwrap();
+                description.extend(
+                    module
+                        .metrics
+                        .iter()
+                        .map(|m| (m.key.clone(), m.unit.clone(), m.direction)),
+                );
+            }
+            let keys: BTreeSet<_> = doc["metrics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|k| k.as_str().unwrap())
+                .collect();
+            assert_eq!(keys.len(), doc["metrics"].as_array().unwrap().len());
+            assert_eq!(keys.len(), description.len(), "{id}");
+            assert_eq!(
+                keys,
+                description.iter().map(|t| t.0.as_str()).collect(),
+                "{id}"
+            );
+            for (key, unit, dir) in description {
+                let base = if matches!(id, "cpu.mixed" | "memory.bandwidth") {
+                    key.split_once('.').unwrap().0
+                } else {
+                    &key
+                };
+                let work = doc["workloads"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|w| w["key"] == base)
+                    .unwrap();
+                assert_eq!(work["direction"], json!(dir), "{id}/{key}");
+                assert_eq!(work["unit"], unit, "{id}/{key}");
+                total += 1;
+            }
+        }
+        assert_eq!(total, 85);
+    }
+
+    #[test]
+    fn an_unchanged_value_cannot_justify_a_different_metric_or_an_unexplained_omission() {
+        for text in CATALOGUES {
+            let doc: Value = serde_json::from_str(text).unwrap();
+            let id = doc["id"].as_str().unwrap();
+            if id == "network.transfer" {
+                continue;
+            }
+            let module = fixture(id);
+            assert!(inspect(&module).unwrap().all_contracts_checked(), "{id}");
+            for (index, metric) in module.metrics.iter().enumerate() {
+                for change in [
+                    "key",
+                    "unit",
+                    "direction",
+                    "tail",
+                    "dispersion",
+                    "omit",
+                    "repeat",
+                ] {
+                    let mut bad = module.clone();
+                    let m = &mut bad.metrics[index];
+                    match change {
+                        "key" => m.key.push_str(".extra"),
+                        "unit" => m.unit.push_str("/s"),
+                        "direction" => {
+                            m.direction = match m.direction {
+                                Direction::HigherIsBetter => Direction::LowerIsBetter,
+                                Direction::LowerIsBetter => Direction::HigherIsBetter,
+                            }
+                        }
+                        "tail" => m.tail_quantile = !m.tail_quantile,
+                        "dispersion" => m.measures_dispersion = !m.measures_dispersion,
+                        "omit" => {
+                            bad.metrics.remove(index);
+                        }
+                        _ => bad.metrics.push(metric.clone()),
+                    }
+                    assert!(inspect(&bad).is_err(), "{id}/{}: {change}", metric.key);
+                }
+            }
+        }
+    }
+
+    fn omit(m: &mut ModuleResult, key: &str) {
+        m.metrics.retain(|metric| metric.key != key);
+    }
+
+    #[test]
+    fn degradation_must_explain_the_specific_missing_phase_and_dependents() {
+        for (id, missing, related) in [
+            (
+                "database.cache",
+                "roundtrip.unloaded_mean",
+                &["roundtrip.unloaded_max"][..],
+            ),
+            (
+                "database.oltp",
+                "write.latency_mean",
+                &["write.latency_estimated_p95"],
+            ),
+            ("database.oltp", "read.latency_estimated_p95", &[]),
+            (
+                "deployment.container",
+                "build.uncached",
+                &["build.cached", "cache.speedup"],
+            ),
+            (
+                "deployment.container",
+                "startup.cold",
+                &["health.to_serving"],
+            ),
+            ("deployment.container", "image.load", &[]),
+            ("wordpress.site", "origin.capacity", &[]),
+            ("wordpress.site", "admin.dashboard", &[]),
+            ("php.runtime", "array.ops", &[]),
+            ("node.runtime", "module.load", &[]),
+        ] {
+            let mut module = fixture(id);
+            omit(&mut module, missing);
+            if id == "database.cache" {
+                module
+                    .context
+                    .insert("roundtrip_probe_samples".into(), json!("0"));
+            }
+            for key in related {
+                omit(&mut module, key);
+            }
+            warn(
+                &mut module,
+                Some("unrelated"),
+                WarningCode::ValidationFailed,
+            );
+            warn(&mut module, Some(missing), WarningCode::HighVariance);
+            assert!(inspect(&module).is_err(), "{id}/{missing}");
+            warn(&mut module, Some(missing), WarningCode::ValidationFailed);
+            inspect(&module).unwrap();
+            module.status = ModuleStatus::Completed;
+            assert!(inspect(&module).is_err());
+            module.metrics.clear();
+            module.status = ModuleStatus::Failed;
+            inspect(&module).unwrap();
+        }
+    }
+
+    #[test]
+    fn valkey_reads_must_serve_the_declared_population_in_both_phases() {
+        let original = fixture("database.cache");
+        inspect(&original).unwrap();
+        for (key, value) in [
+            ("preloaded_keys", json!(9999)),
+            ("keyspace", json!("9999")),
+            ("clients", json!("1")),
+            ("pipeline_depth", json!("1")),
+            ("value_bytes", json!("1")),
+            ("requests_per_command", json!("200")),
+            ("roundtrip_probe_samples", json!("0")),
+            ("read_phases", Value::Null),
+        ] {
+            let mut m = original.clone();
+            m.context.insert(key.into(), value);
+            assert!(inspect(&m).is_err(), "{key}");
+        }
+        for key in ["get.throughput", "pipelined.throughput"] {
+            for (field, bad) in [
+                ("hits", json!(99999)),
+                ("misses", json!(1)),
+                ("ops_per_second", json!(11.0)),
+            ] {
+                let mut m = original.clone();
+                m.context.get_mut("read_phases").unwrap()[key][field] = bad;
+                assert_eq!(inspect(&m).unwrap_err().field, "context.read_phases");
+            }
+            let mut m = original.clone();
+            omit(&mut m, key);
+            warn(&mut m, Some(key), WarningCode::ValidationFailed);
+            assert!(inspect(&m).is_err());
+        }
+        let mut old = original;
+        old.module.version = "1.0.1".into();
+        old.context.clear();
+        inspect(&old).unwrap();
+    }
+
+    #[test]
+    fn paired_summaries_have_to_agree_even_if_individually_valid() {
+        for (id, key, bad_value) in [
+            ("database.cache", "roundtrip.unloaded_max", 9.0),
+            ("database.oltp", "read.latency_estimated_p95", 9.0),
+            ("deployment.container", "cache.speedup", 2.0),
+        ] {
+            let mut module = fixture(id);
+            set_single(
+                module.metrics.iter_mut().find(|m| m.key == key).unwrap(),
+                bad_value,
+            );
+            assert!(inspect(&module).is_err());
+        }
+        let mut m = fixture("deployment.container");
+        omit(&mut m, "cache.speedup");
+        warn(&mut m, Some("cache.speedup"), WarningCode::ValidationFailed);
+        assert!(inspect(&m).is_err());
+        set_single(
+            m.metrics
+                .iter_mut()
+                .find(|m| m.key == "build.cached")
+                .unwrap(),
+            11.0,
+        );
+        inspect(&m).unwrap();
+    }
+
+    #[test]
+    fn a_partial_duration_series_reports_the_loss_and_preserves_rep_numbers() {
+        for (id, key) in [
+            ("wordpress.site", "origin.warm"),
+            ("deployment.container", "health.to_serving"),
+        ] {
+            let mut m = fixture(id);
+            let index = m.metrics.iter().position(|v| v.key == key).unwrap();
+            while m.metrics[index].samples.len() > 1 {
+                let metric = &mut m.metrics[index];
+                metric.samples.pop();
+                let n = metric.samples.len();
+                metric.summary = summarize(&vec![10.0; n]).unwrap();
+                let needed = if id == "wordpress.site" { 5 } else { 3 };
+                assert!(inspect(&m).is_err());
+                let mut degraded = m.clone();
+                warn(&mut degraded, Some(key), WarningCode::ValidationFailed);
+                assert_eq!(inspect(&degraded).is_ok(), n >= needed);
+                degraded.metrics[index].samples[0].duration_ms += 1.0;
+                assert!(inspect(&degraded).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn only_archived_workloads_may_use_the_approximate_interval_or_omit_mad() {
+        let mut module = fixture("php.runtime");
+        let values: Vec<_> = (101..=111).map(f64::from).collect();
+        for metric in &mut module.metrics {
+            metric.samples = (0usize..14)
+                .map(|i| {
+                    let value = values[i.saturating_sub(3usize)];
+                    darcbench_protocol::MetricSample {
+                        warmup: i < 3,
+                        rep: if i < 3 { i } else { i - 3 } as u32,
+                        value,
+                        duration_ms: if metric.key == "startup.cold" {
+                            value * 8.0
+                        } else {
+                            100_000.0 / value
+                        },
+                    }
+                })
+                .collect();
+            metric.summary = summarize(&values).unwrap();
+            metric.value = metric.summary.median;
+        }
+        module.duration_ms = 120_000.0;
+        module.context.insert(
+            "bcrypt_check".into(),
+            json!({"iterations":100,"checksum":100 * 12404}),
+        );
+        let replay = |m: &ModuleResult, workload| {
+            super::check(std::slice::from_ref(m), None, Profile::Deep, workload)
+        };
+        let current = Some(Profile::Deep);
+        replay(&module, current).unwrap();
+        assert_eq!(module.metrics[0].summary.ci95, Some((102.0, 110.0)));
+        for missing_mad in [false, true] {
+            let mut m = module.clone();
+            if missing_mad {
+                m.metrics[0].summary.mad = None;
+            } else {
+                m.metrics[0].summary.ci95 = Some((103.0, 109.0));
+            }
+            for workload in [None, current] {
+                assert_eq!(replay(&m, workload).unwrap_err().field, "summary");
+            }
+            m.module.version = "1.0.0".into();
+            m.context.insert("workload_version".into(), json!("1.0.0"));
+            assert_eq!(replay(&m, current).unwrap_err().field, "summary");
+            replay(&m, None).unwrap();
+            m.module.id = darcbench_protocol::ModuleId::new("future.example").unwrap();
+            assert_eq!(replay(&m, None).unwrap_err().field, "summary");
+        }
+    }
+
+    #[test]
+    fn stable_but_incorrect_interpreter_work_is_not_evidence() {
+        for (id, property, check) in [
+            ("php.runtime", "bcrypt_cost", "bcrypt_check"),
+            ("node.runtime", "module_tree_size", "module_load_check"),
+        ] {
+            let m = fixture(id);
+            inspect(&m).unwrap();
+            for field in ["iterations", "checksum"] {
+                let mut wrong = m.clone();
+                wrong.context.get_mut(check).unwrap()[field] = json!(1);
+                assert_eq!(inspect(&wrong).unwrap_err().field, "samples");
+            }
+            let mut wrong = m;
+            wrong.context.insert(property.into(), json!(7));
+            assert!(inspect(&wrong).is_err());
+        }
+    }
+
+    #[test]
+    fn node_file_budget_checks_probes_cap_and_warmup_payload() {
+        let mut m = fixture("node.runtime");
+        inspect(&m).unwrap();
+        for (pointer, value) in [
+            ("/payload_bytes", json!(4095)),
+            ("/max_ops_per_invocation", json!(8193)),
+            ("/iterations_per_rep", json!(8193)),
+            ("/planned_payload_bytes", json!(11 * 4096)),
+            ("/calibration/0/iterations", json!(2)),
+            ("/calibration/0/elapsed_ms", json!(25.0)),
+            ("/calibration/0/elapsed_ms", json!(75.0)),
+            ("/calibration", json!([])),
+            (
+                "/calibration",
+                json!([{"iterations":1,"elapsed_ms":100},{"iterations":2,"elapsed_ms":100}]),
+            ),
+        ] {
+            let mut bad = m.clone();
+            *bad.context
+                .get_mut("async_fileio")
+                .unwrap()
+                .pointer_mut(pointer)
+                .unwrap() = value;
+            assert_eq!(inspect(&bad).unwrap_err().field, "context.async_fileio");
+        }
+        let plan = m.context.get_mut("async_fileio").unwrap();
+        plan["calibration"] =
+            json!([1, 16, 256, 4096, 8192].map(|n| json!({"iterations":n,"elapsed_ms":1.0})));
+        plan["iterations_per_rep"] = json!(8192);
+        plan["planned_payload_bytes"] = json!((1 + 16 + 256 + 4096 + 8192 + 6 * 8192) * 4096);
+        assert!(
+            inspect(&m).is_err(),
+            "payload must correspond to the samples"
+        );
+        let metric = m
+            .metrics
+            .iter_mut()
+            .find(|m| m.key == "async.fileio")
+            .unwrap();
+        for sample in &mut metric.samples {
+            sample.value = 40_960.0;
+        }
+        metric.value = 40_960.0;
+        metric.summary = summarize(&[40_960.; 5]).unwrap();
+        inspect(&m).unwrap();
+    }
+
+    #[test]
+    fn runtime_attempts_preserve_work_counts_batches_and_failed_measurements() {
+        for id in ["node.runtime", "php.runtime"] {
+            let mut m = fixture(id);
+            for i in 0..m.metrics.len() {
+                let mut bad = m.clone();
+                bad.metrics[i].samples[1].duration_ms += 100.0;
+                assert!(inspect(&bad).is_err());
+                let mut bad = m.clone();
+                bad.metrics[i].samples[0].rep = 1;
+                assert!(inspect(&bad).is_err());
+            }
+            let key = m.metrics[0].key.clone();
+            m.metrics[0].samples[1].value = 0.0;
+            m.metrics[0].summary = summarize(&[10.0; 4]).unwrap();
+            assert!(inspect(&m).is_err());
+            warn(&mut m, Some(&key), WarningCode::ValidationFailed);
+            inspect(&m).unwrap();
+            m.metrics[0].samples.remove(1);
+            assert!(inspect(&m).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+pub(crate) mod io_tests {
+    use super::*;
+    use darcbench_protocol::{
+        metrics::{Warning, WarningCode},
+        stats::summarize,
+        Direction, MetricSample, ModuleId, ModuleRef,
+    };
+    use serde_json::{json, Value};
+
+    pub(super) fn inspect(module: &ModuleResult) -> Result<EvidenceCounts, InconsistentMetric> {
+        check(std::slice::from_ref(module), None, Profile::Quick, None)
+    }
+
+    fn quick_bundle(module: ModuleResult) -> crate::Bundle {
+        let mut b: crate::Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        b.run.profile = Profile::Custom;
+        b.run.workload_profile = Some(Profile::Quick);
+        b.run.environment_digest = b.environment.performance_digest();
+        b.run.modules = vec![module.module.clone()];
+        b.modules = vec![module];
+        b.telemetry = crate::TelemetrySummary::from_samples(&[]);
+        b.signature = None;
+        b
+    }
+
+    pub(crate) fn endurance_bundle(cycles: u32) -> crate::Bundle {
+        let mut b = quick_bundle(storage_fixture(100));
+        b.run.workload_profile = Some(Profile::Endurance);
+        b.run.cycle_target_minutes = Some(2);
+        b.modules.push(super::tests::quick_fixture("cpu.mixed"));
+        b.modules
+            .push(super::tests::quick_fixture("memory.bandwidth"));
+        let pass = std::mem::take(&mut b.modules);
+        b.run.modules = pass.iter().map(|m| m.module.clone()).collect();
+        for cycle in 0..cycles {
+            b.telemetry.cycle_windows.push(crate::bundle::CycleWindow {
+                cycle,
+                start: 0,
+                end: 0,
+            });
+            for mut m in pass.iter().cloned() {
+                m.cycle = cycle;
+                b.modules.push(m);
+            }
+        }
+        if let Some(storage) = b.modules.first_mut() {
+            storage.context.get_mut("plan").unwrap()["direct_io"] = json!(false);
+            warn(storage, None, WarningCode::ValidationFailed);
+        }
+        b
+    }
+
+    fn rejected_after_signing(module: ModuleResult, field: &str) {
+        let mut b = quick_bundle(module);
+        b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+        b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+        let outcome = crate::verify_offline(&b);
+        assert_eq!(outcome.signature_valid, Some(true));
+        assert_eq!(outcome.recomputation_matched, Some(false));
+        assert_eq!(outcome.evidence.unwrap_err().field, field);
+    }
+
+    pub(super) fn result(id: &str, version: &str) -> ModuleResult {
+        ModuleResult {
+            module: ModuleRef {
+                id: ModuleId::new(id).unwrap(),
+                version: version.into(),
+            },
+            status: ModuleStatus::Completed,
+            cycle: 0,
+            started_at: "2026-12-15T00:00:00Z".parse().unwrap(),
+            finished_at: "2026-12-15T00:00:20Z".parse().unwrap(),
+            duration_ms: 20_000.0,
+            context: serde_json::Map::new(),
+            warnings: vec![],
+            metrics: vec![],
+            error: None,
+        }
+    }
+
+    pub(super) fn warn(m: &mut ModuleResult, key: Option<&str>, code: WarningCode) {
+        m.status = ModuleStatus::Degraded;
+        m.warnings.push(Warning {
+            code,
+            metric_key: key.map(str::to_owned),
+            message: String::new(),
+        });
+    }
+
+    pub(super) fn constant(
+        key: &str,
+        unit: &str,
+        value: f64,
+        duration_ms: f64,
+        warmup: bool,
+    ) -> Metric {
+        let samples = (0..5 + u32::from(warmup))
+            .map(|index| MetricSample {
+                rep: index.saturating_sub(u32::from(warmup)),
+                warmup: warmup && index == 0,
+                duration_ms,
+                value,
+            })
+            .collect();
+        Metric {
+            key: key.into(),
+            unit: unit.into(),
+            value,
+            label: key.into(),
+            direction: if unit == "ms" {
+                Direction::LowerIsBetter
+            } else {
+                Direction::HigherIsBetter
+            },
+            samples,
+            outliers: vec![],
+            summary: summarize(&[value; 5]).unwrap(),
+            measures_dispersion: false,
+            tail_quantile: key.ends_with("p99"),
+        }
+    }
+
+    pub(super) fn web_fixture() -> ModuleResult {
+        let mut m = result("web.static", "2.0.0");
+        let mut capacity = json!({});
+        for (key, unit, value) in [
+            ("requests.small_keepalive", "req/s", 4000.0),
+            ("connections.plaintext", "conn/s", 4000.0),
+            ("connections.tls", "conn/s", 4000.0),
+            ("throughput.medium", "MiB/s", 250.0),
+            ("throughput.large", "MiB/s", 4000.0),
+        ] {
+            m.metrics.push(constant(key, unit, value, 501.0, true));
+            capacity[key] = Value::Array(
+                (0u32..6)
+                    .map(|i| {
+                        json!({
+                            "rep":i.saturating_sub(1), "warmup":i==0, "completed":2000,
+                            "errors":0, "seconds":0.5, "duration_ms":501.0,
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        for key in ["latency.small_mean", "latency.small_p99"] {
+            m.metrics.push(constant(key, "ms", 1.0, 320.0, true));
+        }
+        let attempts: Vec<_> = (0u32..6)
+            .map(|i| {
+                json!({
+                    "rep":i.saturating_sub(1), "warmup":i==0, "duration_ms":320.0,
+                    "scheduled":150, "completed":150, "errors":0, "saturated":false,
+                    "slip_mean_ms":0.1, "worker_starvation":0, "slip_p99_ms":0.1,
+                    "response_sum_ms":150.0, "response_p99_ms":1.0, "p99_less":0, "p99_equal":150,
+                    "achieved_rate_per_s":500.0, "process_cpu_pct":135.0,
+                })
+            })
+            .collect();
+        m.context = json!({
+            "workload_version":"2.0.0", "connections":4, "object_sizes":[1024,65536,1048576],
+            "scope":"in_process_loopback", "protocol":"HTTP/1.1", "measured_reps":5,
+            "tls_resumption":false,
+            "latency_load_share_target":0.25, "latency_load_share":0.125, "latency_offered_rate_per_s":500.0,
+            "capacity_attempts":capacity, "latency_attempts":attempts,
+            "latency_probes":[
+                {"offered_rate_per_s":1000.0, "scheduled":300, "completed":300, "errors":0,
+                  "worker_starvation":16, "slip_mean_ms":0.2, "saturated":true},
+                {"offered_rate_per_s":500.0, "scheduled":150, "completed":150, "errors":0,
+                 "worker_starvation":0, "slip_mean_ms":0.1, "saturated":false}
+            ],
+        }).as_object().unwrap().clone();
+        m
+    }
+
+    #[test]
+    fn signed_comparison_facts_must_match_sources_and_cover_the_exact_contract() {
+        use crate::bundle::{attach_comparability_records, COMPARABILITY_CONTEXT_KEY};
+        let mut b = quick_bundle(web_fixture());
+        let env = b.comparison_environment();
+        let keys = super::comparability_keys("web.static", "2.0.0").unwrap();
+        let attach = |b: &mut crate::Bundle, keys: &[&str]| {
+            b.modules[0].context.remove(COMPARABILITY_CONTEXT_KEY);
+            let missing = attach_comparability_records(&mut b.modules, &b.meta, &env, &|_| {
+                keys.iter().map(|&k| k.to_owned()).collect()
+            });
+            assert!(missing.is_empty());
+        };
+        let verify = |b: &mut crate::Bundle| {
+            b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+            b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+            let outcome = crate::verify_offline(b);
+            assert_eq!(outcome.signature_valid, Some(true));
+            outcome.evidence
+        };
+        assert_eq!(verify(&mut b).unwrap().missing_comparability_records, 1);
+        attach(&mut b, &["module.version"]);
+        assert!(!verify(&mut b).unwrap().comparison_facts_checked());
+        attach(&mut b, keys);
+        assert!(verify(&mut b).unwrap().comparison_facts_checked());
+        let mut bad = b.clone();
+        bad.run.environment_digest = "sha256:invented".into();
+        assert_eq!(
+            verify(&mut bad).unwrap_err().field,
+            "run.environment_digest"
+        );
+        let mut bad = b.clone();
+        bad.meta.build_target.push_str("-other");
+        assert_eq!(
+            verify(&mut bad).unwrap_err().field,
+            "context.darcbench.comparability"
+        );
+        // A self-consistent hash of a stale fact is still false.
+        b.modules[0].context.insert("connections".into(), json!(8));
+        assert!(crate::bundle::verified_comparability_record(&b.modules[0]).is_ok());
+        assert_eq!(
+            verify(&mut b).unwrap_err().field,
+            "context.darcbench.comparability"
+        );
+    }
+
+    #[test]
+    fn web_response_time_cannot_exceed_available_worker_time_plus_slip() {
+        let mut m = web_fixture();
+        // 150 successful requests, 300 ms, 8 workers, 15 ms total slip.
+        // Each duration is plausible on its own. Their sum is impossible.
+        let warmup = &mut m.context.get_mut("latency_attempts").unwrap()[0];
+        warmup["response_sum_ms"] = json!(3000.0);
+        warmup["response_p99_ms"] = json!(20.0);
+        for metric in m
+            .metrics
+            .iter_mut()
+            .filter(|m| m.key.starts_with("latency."))
+        {
+            metric.samples[0].value = 20.0;
+        }
+        rejected_after_signing(m, "context.latency_attempts");
+    }
+
+    #[test]
+    fn web_requires_boolean_false_for_tls_resumption() {
+        let mut m = web_fixture();
+        inspect(&m).unwrap();
+        m.context.remove("tls_resumption");
+        rejected_after_signing(m.clone(), "context.tls_resumption");
+        for value in [json!(true), json!("false"), json!(0), Value::Null] {
+            m.context.insert("tls_resumption".into(), value);
+            assert_eq!(inspect(&m).unwrap_err().field, "context.tls_resumption");
+        }
+    }
+
+    #[test]
+    fn web_checks_counts_time_retry_selection_and_percentile_ties() {
+        let m = web_fixture();
+        assert_eq!(inspect(&m).unwrap().sampled_metrics, 7);
+        for (attempts, pointer, value) in [
+            (
+                "capacity_attempts",
+                "/throughput.medium/0/completed",
+                json!(1999),
+            ),
+            (
+                "capacity_attempts",
+                "/connections.tls/2/seconds",
+                json!(0.1),
+            ),
+            ("latency_probes", "/0/worker_starvation", json!(15)),
+            ("latency_probes", "/0/slip_mean_ms", json!(0.0)),
+            ("latency_attempts", "/3/slip_p99_ms", json!(1.1)),
+            ("latency_attempts", "/3/slip_mean_ms", json!(0.0)),
+            ("latency_probes", "/1/offered_rate_per_s", json!(499.0)),
+            ("latency_attempts", "/3/rep", json!(3)),
+            ("latency_attempts", "/3/scheduled", json!(151)),
+            ("latency_attempts", "/3/completed", json!(149)),
+            ("latency_attempts", "/3/response_sum_ms", json!(149.0)),
+            ("latency_attempts", "/3/p99_equal", json!(148)),
+            ("latency_attempts", "/3/achieved_rate_per_s", json!(620.0)),
+        ] {
+            let mut invalid = m.clone();
+            *invalid
+                .context
+                .get_mut(attempts)
+                .unwrap()
+                .pointer_mut(pointer)
+                .unwrap() = value;
+            assert!(inspect(&invalid).is_err(), "{pointer}");
+        }
+        let mut bad = m.clone();
+        let attempt = &mut bad.context.get_mut("latency_attempts").unwrap()[0];
+        attempt["p99_less"] = json!(148);
+        attempt["p99_equal"] = json!(2);
+        assert_eq!(inspect(&bad).unwrap_err().field, "context.latency_attempts");
+        let mut bad = m.clone();
+        bad.metrics.last_mut().unwrap().samples[1].duration_ms += 0.1;
+        assert_eq!(inspect(&bad).unwrap_err().field, "samples");
+        // 15,030 ms capacity + 600 ms probes + 1,920 ms latency.
+        let mut short = m;
+        short.duration_ms = 17_550.0;
+        inspect(&short).unwrap();
+        short.duration_ms -= 1.0;
+        assert_eq!(inspect(&short).unwrap_err().field, "duration_ms");
+    }
+
+    #[test]
+    fn web_requires_warnings_for_errors_and_a_missing_capacity_series() {
+        let mut m = web_fixture();
+        m.context.get_mut("capacity_attempts").unwrap()["connections.tls"][1]["errors"] = json!(2);
+        assert!(inspect(&m).is_err());
+        warn(
+            &mut m,
+            Some("connections.tls"),
+            WarningCode::ValidationFailed,
+        );
+        inspect(&m).unwrap();
+
+        for i in 3..6 {
+            m.context.get_mut("capacity_attempts").unwrap()["requests.small_keepalive"][i]
+                ["completed"] = json!(0);
+        }
+        m.metrics
+            .retain(|s| s.key != "requests.small_keepalive" && !s.key.starts_with("latency."));
+        warn(
+            &mut m,
+            Some("requests.small_keepalive"),
+            WarningCode::ValidationFailed,
+        );
+        warn(&mut m, None, WarningCode::ValidationFailed);
+        assert!(inspect(&m).is_err());
+        for key in ["latency_attempts", "latency_probes"] {
+            m.context.insert(key.into(), json!([]));
+        }
+        for key in ["latency_load_share", "latency_offered_rate_per_s"] {
+            m.context.insert(key.into(), json!(0.0));
+        }
+        assert_eq!(inspect(&m).unwrap().sampled_metrics, 4);
+    }
+
+    #[test]
+    fn saturated_web_repetitions_retain_errors_and_zero_successes() {
+        let mut m = web_fixture();
+        let failed = &mut m.context.get_mut("latency_attempts").unwrap()[1];
+        for key in [
+            "completed",
+            "p99_equal",
+            "achieved_rate_per_s",
+            "response_sum_ms",
+            "response_p99_ms",
+        ] {
+            failed[key] = json!(0);
+        }
+        failed["errors"] = json!(150);
+        failed["saturated"] = json!(true);
+        for metric in m
+            .metrics
+            .iter_mut()
+            .filter(|s| s.key.starts_with("latency."))
+        {
+            metric.samples[1].value = 0.0;
+            metric.summary = summarize(&[1.0; 4]).unwrap();
+        }
+        warn(
+            &mut m,
+            Some("latency.small_mean"),
+            WarningCode::ValidationFailed,
+        );
+        warn(
+            &mut m,
+            Some("latency.small_p99"),
+            WarningCode::ValidationFailed,
+        );
+        assert!(inspect(&m).is_err());
+        warn(
+            &mut m,
+            Some("latency.small_mean"),
+            WarningCode::GeneratorSaturated,
+        );
+        inspect(&m).unwrap();
+        m.context.get_mut("latency_attempts").unwrap()[1]["saturated"] = json!(false);
+        assert!(inspect(&m).is_err());
+    }
+
+    /// Small synthetic plan with a fixed mixed stream vector, independently
+    /// generated by stepping SplitMix64 through fill, offset and write words.
+    pub(super) fn storage_fixture(tail_ops: u64) -> ModuleResult {
+        let mut m = result("storage.mixed", "3.0.0");
+        let fixture = 512_u64 << 20;
+        let mut spent = fixture;
+        let mut calibration = json!({});
+        let mut counts = json!({});
+        let mut retention = json!({});
+        for (key, limit, depth, write, tail) in [
+            ("sequential_read.qd1", 2048, 1_u64, false, None),
+            ("sequential_write.qd1", 240, 1, true, None),
+            (
+                "random_read_4k.qd1",
+                131072,
+                1,
+                false,
+                Some("latency_read_4k.p99"),
+            ),
+            ("random_read_4k.qd16", 131072, 16, false, None),
+            (
+                "random_write_4k.qd1",
+                7680,
+                1,
+                true,
+                Some("latency_write_4k.p99"),
+            ),
+            ("random_write_4k.qd16", 46080, 16, true, None),
+            ("random_mixed_4k.qd16", 30720, 16, true, None),
+            ("latency_fsync.mean", 7680, 1, true, None),
+        ] {
+            let ops = if tail.is_some() { tail_ops } else { depth };
+            let probes = if tail.is_some() {
+                vec![1, 16, 64]
+            } else {
+                vec![depth]
+            };
+            let probe_ops = probes.iter().sum::<u64>();
+            let total = 64 + probe_ops + 6 * ops;
+            let (writes, measured) = if key == "random_mixed_4k.qd16" {
+                // Ramp 16, probe 6, warm-up 5, then 21 measured writes.
+                (48, vec![1, 4, 5, 4, 7])
+            } else if write {
+                (total, vec![ops; 5])
+            } else {
+                (0, vec![0; 5])
+            };
+            let sequential = key.starts_with("sequential");
+            let bytes = writes * if sequential { 1 << 20 } else { 4096 };
+            spent += bytes;
+            if write {
+                retention[key] = json!(1.0);
+            }
+            let unit = if sequential {
+                "MiB/s"
+            } else if key == "latency_fsync.mean" {
+                "ms"
+            } else {
+                "IOPS"
+            };
+            m.metrics.push(constant(
+                key,
+                unit,
+                if unit == "ms" {
+                    100.0
+                } else {
+                    10.0 * ops as f64
+                },
+                100.0,
+                true,
+            ));
+            let mut observations = vec![];
+            if let Some(tail_key) = tail {
+                observations = vec![
+                    json!({"p99_ms":0.75, "less":ops-2, "equal":2, "sum_ms":0.5 * (ops+1) as f64});
+                    5
+                ];
+                if tail_ops >= 100 {
+                    m.metrics.push(constant(tail_key, "ms", 0.75, 100.0, false));
+                } else {
+                    warn(&mut m, Some(tail_key), WarningCode::ValidationFailed);
+                }
+            }
+            calibration[format!("{key}.operations")] = json!(ops);
+            counts[key] = json!({
+                "synchronous_jobs":depth,"ramp_operations":64,"probe_count":probes.len(),
+                "probe_operations":probe_ops,"probe_batches":probes,"operations_per_repetition":ops,
+                "phase_operation_limit":limit,"budget_limited":false,"operations_all_phases":total,
+                "writes_all_phases":writes,"measured_write_counts":measured,"logical_write_bytes":bytes,
+                "p99_rank": tail.map(|_| (99*ops).div_ceil(100)), "tail_observations":observations,
+            });
+        }
+        m.context = json!({
+            "workload_version":"3.0.0", "filesystem":"ext4", "logical_write_bytes":spent,
+            "logical_write_limit_bytes":fixture + (4800_u64 << 20),
+            "plan":{
+                "fixture_bytes":fixture,"constrained_by_free_space":true,"direct_io":true,
+                "small_block_bytes":4096,"large_block_bytes":1048576,"deep_queue_depth":16,
+                "mixed_read_share_pct":70,"queue_model":"synchronous_workers",
+                "offset_policy":"interleaved_stripes_with_replacement",
+                "durability_operation":"random_write_4k_then_fdatasync",
+                "tail_statistic":"median_of_repetition_nearest_rank_p99","minimum_tail_operations":100,
+                "target_rep_ms":200,"warmup_reps":1,"measured_reps":5,
+            },
+            "calibration":calibration,"io_counts":counts,"short_run_retention_ratio":retention,
+        }).as_object().unwrap().clone();
+        m
+    }
+
+    #[test]
+    fn storage_requires_a_size_the_planner_can_select_and_admit() {
+        for (mib, valid) in [
+            (64, false),
+            (291, false),
+            (292, true),
+            (2048, true),
+            (2049, false),
+        ] {
+            let mut m = storage_fixture(100);
+            let bytes = (mib as u64) << 20;
+            let plan = m.context.get_mut("plan").unwrap();
+            plan["fixture_bytes"] = json!(bytes);
+            plan["constrained_by_free_space"] = json!(mib < 2048);
+            for key in ["logical_write_limit_bytes", "logical_write_bytes"] {
+                let adjusted = m.context[key].as_u64().unwrap() - (512 << 20) + bytes;
+                m.context.insert(key.into(), json!(adjusted));
+            }
+            if valid {
+                inspect(&m).unwrap();
+            } else {
+                rejected_after_signing(m, "context.plan");
+            }
+        }
+    }
+
+    #[test]
+    fn storage_duration_accounts_for_calibration_and_clipped_probes() {
+        let mut m = storage_fixture(100);
+        // 4,800 ms of repetitions plus six single probes of at least
+        // 200/1.5 ms, and two series with growth 16 -> 64 and final count 100.
+        m.duration_ms = 5_880.0;
+        inspect(&m).unwrap();
+        m.duration_ms = 5_879.0;
+        rejected_after_signing(m.clone(), "duration_ms");
+
+        // The repetition limit alone still needs a trusted final probe.
+        let key = "sequential_read.qd1";
+        m.metrics[0] = constant(key, "MiB/s", 20_480.0, 100.0, true);
+        m.context.get_mut("calibration").unwrap()["sequential_read.qd1.operations"] = json!(2048);
+        let counts = &mut m.context.get_mut("io_counts").unwrap()[key];
+        counts["operations_per_repetition"] = json!(2048);
+        counts["budget_limited"] = json!(true);
+        counts["probe_count"] = json!(4);
+        counts["probe_batches"] = json!([1, 16, 256, 512]);
+        counts["probe_operations"] = json!(785);
+        counts["operations_all_phases"] = json!(64 + 785 + 6 * 2048);
+        m.duration_ms = 5_750.0;
+        assert_eq!(inspect(&m).unwrap_err().field, "duration_ms");
+
+        // Exhausting the probe allowance forces extrapolation, even at 0 ms.
+        let counts = &mut m.context.get_mut("io_counts").unwrap()[key];
+        counts["probe_batches"] = json!([1, 16, 256, 1775]);
+        counts["probe_operations"] = json!(2048);
+        counts["operations_all_phases"] = json!(64 + 2048 + 6 * 2048);
+        inspect(&m).unwrap();
+    }
+
+    #[test]
+    fn storage_tail_groups_must_leave_room_for_strict_inequalities() {
+        for (equal, sum, valid) in [
+            (2, 75.0, false),
+            (2, 74.999_902, true),
+            (1, 1.5, false),
+            (1, 1.500_001, true),
+        ] {
+            let mut m = storage_fixture(100);
+            let tail = &mut m.context.get_mut("io_counts").unwrap()["random_read_4k.qd1"]
+                ["tail_observations"][0];
+            tail["equal"] = json!(equal);
+            tail["sum_ms"] = json!(sum);
+            assert_eq!(inspect(&m).is_ok(), valid, "equal={equal}, sum={sum}");
+        }
+    }
+
+    #[test]
+    fn storage_requires_degradation_on_memory_filesystems() {
+        for fs in ["tmpfs", "ramfs", "hugetlbfs"] {
+            let mut m = storage_fixture(100);
+            m.context.insert("filesystem".into(), json!(fs));
+            assert_eq!(inspect(&m).unwrap_err().field, "context.plan");
+            warn(&mut m, None, WarningCode::ValidationFailed);
+            inspect(&m).unwrap();
+        }
+    }
+
+    #[test]
+    fn storage_replays_counts_tails_and_byte_envelope() {
+        let m = storage_fixture(100);
+        assert_eq!(inspect(&m).unwrap().sampled_metrics, 10);
+        for (pointer, value) in [
+            ("/random_mixed_4k.qd16/measured_write_counts/0", json!(2)),
+            ("/random_mixed_4k.qd16/writes_all_phases", json!(49)),
+            ("/sequential_read.qd1/writes_all_phases", json!(1)),
+            ("/sequential_write.qd1/logical_write_bytes", json!(0)),
+            ("/latency_fsync.mean/operations_all_phases", json!(1)),
+            ("/random_read_4k.qd1/tail_observations/2/less", json!(99)),
+            (
+                "/random_read_4k.qd1/tail_observations/0/sum_ms",
+                json!(101.0),
+            ),
+            ("/random_write_4k.qd1/p99_rank", json!(100)),
+            ("/random_write_4k.qd16/probe_batches/0", json!(u64::MAX)),
+            ("/random_read_4k.qd16/budget_limited", json!(true)),
+        ] {
+            let mut bad = m.clone();
+            *bad.context
+                .get_mut("io_counts")
+                .unwrap()
+                .pointer_mut(pointer)
+                .unwrap() = value;
+            assert!(inspect(&bad).is_err(), "{pointer}");
+        }
+        for key in ["logical_write_limit_bytes", "logical_write_bytes"] {
+            let mut bad = m.clone();
+            bad.context.insert(key.into(), json!(u64::MAX));
+            assert!(inspect(&bad).is_err());
+        }
+        for i in 0..m.metrics.len() {
+            let mut bad = m.clone();
+            bad.metrics[i].samples[0].duration_ms += 1.0;
+            assert!(inspect(&bad).is_err(), "{}", bad.metrics[i].key);
+        }
+    }
+
+    #[test]
+    fn storage_requires_a_real_timer_tick_even_for_the_warmup() {
+        let mut m = storage_fixture(100);
+        for (duration, valid) in [
+            (1e-6 * (1.0 - f64::EPSILON), true),
+            (f64::EPSILON * 1000.0, false),
+        ] {
+            let sample = &mut m.metrics[0].samples[0];
+            sample.duration_ms = duration;
+            sample.value = 1000.0 / duration;
+            assert_eq!(inspect(&m).is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn storage_withholds_thin_tails_and_requires_buffered_io_warning() {
+        let mut m = storage_fixture(99);
+        assert_eq!(inspect(&m).unwrap().sampled_metrics, 8);
+        m.context.get_mut("plan").unwrap()["direct_io"] = json!(false);
+        assert!(inspect(&m).is_err());
+        warn(&mut m, None, WarningCode::ValidationFailed);
+        inspect(&m).unwrap();
+        m.metrics
+            .push(constant("latency_read_4k.p99", "ms", 0.75, 100.0, false));
+        assert!(inspect(&m).is_err());
+    }
+
+    #[test]
+    fn storage_retention_is_inverted_for_write_and_sync_pairs() {
+        let mut m = storage_fixture(100);
+        let metric = m
+            .metrics
+            .iter_mut()
+            .find(|s| s.key == "latency_fsync.mean")
+            .unwrap();
+        metric.samples[5].value = 200.0;
+        metric.samples[5].duration_ms = 200.0;
+        metric.summary = summarize(&[100., 100., 100., 100., 200.]).unwrap();
+        metric.outliers = darcbench_protocol::stats::metric_outlier_indices(&metric.samples, 3.5);
+        warn(
+            &mut m,
+            Some("latency_fsync.mean"),
+            WarningCode::ValidationFailed,
+        );
+        m.context.get_mut("short_run_retention_ratio").unwrap()["latency_fsync.mean"] = json!(2.0);
+        assert!(inspect(&m).is_err());
+        m.context.get_mut("short_run_retention_ratio").unwrap()["latency_fsync.mean"] = json!(0.5);
+        inspect(&m).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use darcbench_protocol::{stats::summarize, ModuleId};
+
+    fn check(
+        modules: &[ModuleResult],
+        model: Option<&ScoringModel>,
+    ) -> Result<EvidenceCounts, InconsistentMetric> {
+        super::check(modules, model, Profile::Quick, None)
+    }
+
+    fn module(id: &str, key: &str) -> ModuleResult {
+        let bundle: crate::Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        let mut module = bundle
+            .modules
+            .into_iter()
+            .find(|m| m.module.id.as_str() == id)
+            .unwrap();
+        module.metrics.retain(|metric| metric.key == key);
+        assert_eq!(module.metrics.len(), 1);
+        module
+    }
+
+    const CORPUS: [&str; 6] = [
+        include_str!("../../../corpus/2026-08/run_091150b5bd82f17a78f8b500771d65c8.json"),
+        include_str!("../../../corpus/2026-08/run_50437d01997f7a2810a44842f0376235.json"),
+        include_str!("../../../corpus/2026-08/run_74bbe75ac71300e484bfb5516d334761.json"),
+        include_str!("../../../corpus/2026-08/run_80a1e5d06694a48bf4f64fa406993fd6.json"),
+        include_str!("../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"),
+        include_str!("../../../corpus/2026-08/run_f63fb2c08a39402f8b0cafd8c24491b9.json"),
+    ];
+
+    #[test]
+    fn all_six_signed_cpu_records_reproduce_their_work_including_warmups() {
+        let mut samples = 0;
+        for json in CORPUS {
+            let bundle: crate::Bundle = serde_json::from_str(json).unwrap();
+            bundle.verify_signature().unwrap();
+            let module = bundle
+                .modules
+                .iter()
+                .find(|m| m.module.id.as_str() == "cpu.mixed")
+                .unwrap();
+            assert_eq!(module.module.version, "1.0.1");
+            check_cpu_work(module, 0).unwrap();
+            samples += module
+                .metrics
+                .iter()
+                .map(|m| m.samples.len())
+                .sum::<usize>();
+        }
+        assert_eq!(samples, 600);
+    }
+
+    // Build an unsigned, in-memory fixture with real durations and work counts.
+    // The historical samples predate phase-local numbering and sampling metadata.
+    pub(super) fn quick_fixture(id: &str) -> ModuleResult {
+        use serde_json::json;
+        let bundle: crate::Bundle = serde_json::from_str(CORPUS[1]).unwrap();
+        let mut m = bundle
+            .modules
+            .into_iter()
+            .find(|m| m.module.id.as_str() == id)
+            .unwrap();
+        for metric in &mut m.metrics {
+            for s in &mut metric.samples {
+                if !s.warmup {
+                    s.rep -= 1;
+                }
+            }
+            metric.outliers =
+                darcbench_protocol::stats::metric_outlier_indices(&metric.samples, 3.5);
+        }
+        // Re-summarise the historical samples under the current contract.
+        for metric in &mut m.metrics {
+            let measured: Vec<_> = metric
+                .samples
+                .iter()
+                .filter(|s| !s.warmup)
+                .map(|s| s.value)
+                .collect();
+            metric.summary = summarize(&measured).unwrap();
+        }
+        let ctx = &mut m.context;
+        if id == "cpu.mixed" {
+            m.module.version = "1.1.1".into();
+            ctx.insert(
+                "timing".into(),
+                json!("wall_clock_including_worker_launch_and_join"),
+            );
+        } else {
+            m.module.version = "3.0.0".into();
+            ctx.insert(
+                "timing".into(),
+                json!("earliest_worker_start_to_latest_worker_end"),
+            );
+            ctx.insert("seed".into(), json!(0x0DA2_C8E0_C4A1_5EEDu64.to_string()));
+            ctx.insert("worker_seed_step".into(), json!(0x9E37_79B9u64));
+            ctx.insert("latency_steps_per_pass".into(), json!(65_536));
+        }
+        ctx.insert("workload_version".into(), json!(m.module.version));
+        ctx.insert("target_rep_ms".into(), json!(200));
+        ctx.insert(
+            "sampling".into(),
+            json!({
+                "base_reps":5, "max_reps":5, "stability_bound":null, "extended":{}
+            }),
+        );
+        m
+    }
+
+    #[test]
+    fn reject_inconsistent_cpu_and_memory_work_even_if_medians_are_unchanged() {
+        use serde_json::json;
+        let inspect = |m: &ModuleResult| check(std::slice::from_ref(m), None);
+        for id in ["cpu.mixed", "memory.bandwidth"] {
+            let fixture = quick_fixture(id);
+            inspect(&fixture).unwrap();
+            for i in 0..fixture.metrics.len() {
+                let mut bad = fixture.clone();
+                bad.metrics[i].samples[0].duration_ms *= 0.9;
+                let issue = inspect(&bad).unwrap_err();
+                assert_eq!(issue.field, "samples");
+                assert_eq!(issue.metric_index, i);
+            }
+            let mut bad = fixture.clone();
+            bad.metrics[0].samples[1].rep += 1;
+            assert_eq!(inspect(&bad).unwrap_err().field, "samples");
+            let mut bad = fixture.clone();
+            bad.metrics[0].samples[1].duration_ms = 0.0;
+            assert_eq!(inspect(&bad).unwrap_err().field, "samples");
+            let mut bad = fixture.clone();
+            bad.duration_ms = 1.0;
+            assert_eq!(inspect(&bad).unwrap_err().field, "duration_ms");
+            let mut bad = fixture.clone();
+            *bad.context
+                .get_mut("calibration")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+                .next()
+                .unwrap() = json!((1 << 24) + 1);
+            assert_eq!(inspect(&bad).unwrap_err().field, "context.calibration");
+            let mut bad = fixture.clone();
+            bad.context.insert("threads".into(), json!(0));
+            assert_eq!(inspect(&bad).unwrap_err().field, "context.threads");
+            let mut bad = fixture.clone();
+            bad.metrics.pop();
+            assert_eq!(inspect(&bad).unwrap_err().field, "metrics");
+            let mut bad = fixture;
+            if id == "cpu.mixed" {
+                bad.context.insert("scaling_efficiency".into(), json!(0.0));
+                assert_eq!(
+                    inspect(&bad).unwrap_err().field,
+                    "context.scaling_efficiency"
+                );
+            } else {
+                bad.context
+                    .insert("diagnostic".into(), json!({"threads":1}));
+                assert_eq!(inspect(&bad).unwrap_err().field, "context.diagnostic");
+                bad.context.remove("diagnostic");
+                bad.context.get_mut("plan").unwrap()["cache_bytes"] = json!(1);
+                assert_eq!(inspect(&bad).unwrap_err().field, "context.plan");
+            }
+        }
+    }
+
+    #[test]
+    fn signed_workload_plans_enforce_order_membership_and_duration() {
+        use crate::evidence::io_tests::endurance_bundle;
+        use darcbench_protocol::ModuleRef;
+        let mut b = endurance_bundle(2);
+        check_plan(&b).unwrap();
+        let mut tampered = b.clone();
+        tampered.run.modules.swap(0, 1);
+        tampered.scores =
+            ScoringModel::current().score_run(tampered.run.profile, &tampered.modules);
+        tampered
+            .sign(&crate::AgentKey::generate().unwrap())
+            .unwrap();
+        let rejected = crate::verify_offline(&tampered);
+        assert_eq!(rejected.signature_valid, Some(true));
+        assert_eq!(rejected.evidence.unwrap_err().field, "module.id");
+        tampered = b.clone();
+        tampered.modules.swap(3, 4);
+        assert_eq!(check_plan(&tampered).unwrap_err().module_index, 3);
+        for minutes in [None, Some(0), Some(1), Some(1441)] {
+            b.run.cycle_target_minutes = minutes;
+            assert_eq!(
+                check_plan(&b).unwrap_err().field,
+                "run.cycle_target_minutes"
+            );
+        }
+        b.run.cycle_target_minutes = Some(1440);
+        check_plan(&b).unwrap();
+        b.run.modules.rotate_left(1);
+        for pass in b.modules.chunks_exact_mut(3) {
+            pass.rotate_left(1);
+        }
+        b.run.profile = Profile::Endurance;
+        for minutes in [2, 59, 61, 1440] {
+            b.run.cycle_target_minutes = Some(minutes);
+            assert_eq!(
+                check_plan(&b).unwrap_err().field,
+                "run.cycle_target_minutes"
+            );
+        }
+        b.run.cycle_target_minutes = Some(60);
+        check_plan(&b).unwrap();
+        b.run.workload_profile = None;
+        b.run.cycle_target_minutes = None;
+        assert_eq!(check_plan(&b).unwrap_err().field, "run.workload_profile");
+
+        b.run.profile = Profile::Standard;
+        b.run.workload_profile = Some(Profile::Standard);
+        b.modules.truncate(3);
+        b.telemetry.cycle_windows.clear();
+        for (id, version) in [("network.transfer", "3.0.0"), ("php.runtime", "1.0.1")] {
+            let replacement = ModuleRef {
+                id: ModuleId::new(id).unwrap(),
+                version: version.into(),
+            };
+            let mut m = b.modules[0].clone();
+            m.module = replacement.clone();
+            b.run.modules.push(replacement);
+            b.modules.push(m);
+        }
+        // Same five categories, wrong workload for the Web category.
+        assert_eq!(check_plan(&b).unwrap_err().field, "run.modules");
+        b.run.profile = Profile::Custom;
+        check_plan(&b).unwrap();
+        b.run.workload_profile = Some(Profile::ReadOnly);
+        assert_eq!(check_plan(&b).unwrap_err().field, "run.modules");
+        b.run.workload_profile = Some(Profile::Endurance);
+        b.run.cycle_target_minutes = Some(2);
+        assert_eq!(check_plan(&b).unwrap_err().field, "run.modules");
+    }
+
+    #[test]
+    fn cpu_and_memory_require_the_right_warning_for_each_short_measurement() {
+        use super::io_tests::warn;
+        use darcbench_protocol::metrics::WarningCode;
+        for id in ["cpu.mixed", "memory.bandwidth"] {
+            let mut m = quick_fixture(id);
+            let metric = &mut m.metrics[0];
+            let key = metric.key.clone();
+            let sample = metric
+                .samples
+                .iter_mut()
+                .filter(|s| !s.warmup)
+                .max_by(|a, b| a.value.total_cmp(&b.value))
+                .unwrap();
+            sample.value *= sample.duration_ms / 19.0;
+            sample.duration_ms = 19.0;
+            let measured: Vec<_> = metric.samples.iter().skip(1).map(|s| s.value).collect();
+            metric.summary = summarize(&measured).unwrap();
+            metric.outliers =
+                darcbench_protocol::stats::metric_outlier_indices(&metric.samples, 3.5);
+            assert_eq!(metric.summary.median, metric.value);
+            let inspect = |m: &ModuleResult| check(std::slice::from_ref(m), None);
+            m.warnings.retain(|w| {
+                w.metric_key.as_ref() != Some(&key) || w.code != WarningCode::ValidationFailed
+            });
+            warn(&mut m, Some("other"), WarningCode::ValidationFailed);
+            assert_eq!(inspect(&m).unwrap_err().field, "warnings");
+            warn(&mut m, Some(&key), WarningCode::ValidationFailed);
+            inspect(&m).unwrap();
+            m.status = ModuleStatus::Completed;
+            assert_eq!(inspect(&m).unwrap_err().field, "module.status");
+        }
+    }
+
+    #[test]
+    fn adaptive_sampling_requires_exactly_one_extension_only_for_a_wide_initial_batch() {
+        use serde_json::json;
+        let mut m = quick_fixture("cpu.mixed");
+        m.metrics.truncate(1);
+        m.context.insert("target_rep_ms".into(), json!(300));
+        m.context.insert(
+            "sampling".into(),
+            json!({
+                "base_reps":7, "max_reps":14, "stability_bound":0.15, "extended":{}
+            }),
+        );
+        let inspect =
+            |m: &ModuleResult| check_sampling(m, 0, Profile::Custom, Some(Profile::Standard));
+        let key = m.metrics[0].key.clone();
+        let first = [1., 2., 3., 4., 5., 6., 7.];
+        let summary = summarize(&first).unwrap();
+        assert!(summary.is_unstable(0.15));
+        let fill = |m: &mut ModuleResult, measured: &[f64]| {
+            let metric = &mut m.metrics[0];
+            metric.summary = summarize(measured).unwrap();
+            metric.value = metric.summary.median;
+            metric.samples = [4., 4.]
+                .iter()
+                .chain(measured)
+                .enumerate()
+                .map(|(i, value)| darcbench_protocol::MetricSample {
+                    warmup: i < 2,
+                    value: *value,
+                    duration_ms: 100.0,
+                    rep: (if i < 2 { i } else { i - 2 }) as u32,
+                })
+                .collect();
+            metric.outliers =
+                darcbench_protocol::stats::metric_outlier_indices(&metric.samples, 3.5);
+        };
+        fill(&mut m, &first);
+        assert_eq!(inspect(&m).unwrap_err().field, "samples");
+        fill(&mut m, &[first, [4.; 7]].concat());
+        assert_eq!(inspect(&m).unwrap_err().field, "context.sampling.extended");
+        m.context.get_mut("sampling").unwrap()["extended"][&key] = json!({
+            "initial_cv": summary.cv,
+            "initial_relative_mad": summary.relative_mad(),
+            "additional_reps":7
+        });
+        inspect(&m).unwrap();
+        assert!(check_sampling(&m, 0, Profile::Quick, Some(Profile::Standard)).is_err());
+        m.context.get_mut("sampling").unwrap()["extended"][&key]["initial_cv"] = json!(0.0);
+        assert!(inspect(&m).is_err());
+        m.context.get_mut("sampling").unwrap()["extended"] = json!({});
+        fill(&mut m, &[4.; 14]);
+        assert_eq!(inspect(&m).unwrap_err().field, "samples");
+        // CV alone can exceed the bound with a single outlier.
+        fill(&mut m, &[4., 4., 4., 4., 4., 4., 100.]);
+        inspect(&m).unwrap();
+
+        // A full extension can remain above the workload's 15% bound
+        // without reaching the independent 25% validation threshold.
+        let wide = [80., 80., 80., 100., 120., 120., 120.];
+        let initial = summarize(&wide).unwrap();
+        fill(&mut m, &[wide, wide].concat());
+        assert!(m.metrics[0].summary.is_unstable(0.15));
+        assert!(!m.metrics[0].summary.is_unstable(0.25));
+        m.context.get_mut("sampling").unwrap()["extended"][&key] = json!({
+            "initial_cv": initial.cv, "initial_relative_mad": initial.relative_mad(), "additional_reps": 7
+        });
+        use darcbench_protocol::metrics::WarningCode;
+        m.warnings.clear();
+        m.status = ModuleStatus::Completed;
+        assert_eq!(inspect(&m).unwrap_err().field, "warnings");
+        super::io_tests::warn(&mut m, Some("other"), WarningCode::HighVariance);
+        assert_eq!(inspect(&m).unwrap_err().field, "warnings");
+        super::io_tests::warn(&mut m, Some(&key), WarningCode::HighVariance);
+        inspect(&m).unwrap();
+    }
+
+    #[test]
+    fn deep_can_extend_once_and_endurance_stays_at_five_per_cycle() {
+        use serde_json::json;
+        let mut m = quick_fixture("memory.bandwidth");
+        m.cycle = 3;
+        super::check(
+            std::slice::from_ref(&m),
+            None,
+            Profile::Custom,
+            Some(Profile::Endurance),
+        )
+        .unwrap();
+        m.context.get_mut("sampling").unwrap()["max_reps"] = json!(10);
+        assert!(check_sampling(&m, 0, Profile::Endurance, None).is_err());
+
+        m.metrics.truncate(1);
+        let metric = &mut m.metrics[0];
+        let first: Vec<_> = (1..=11).map(f64::from).collect();
+        let initial = summarize(&first).unwrap();
+        metric.samples = (0..25)
+            .map(|i| darcbench_protocol::MetricSample {
+                warmup: i < 3,
+                rep: if i < 3 { i } else { i - 3 },
+                value: if (3..14).contains(&i) {
+                    f64::from(i - 2)
+                } else {
+                    6.0
+                },
+                duration_ms: 80.0,
+            })
+            .collect();
+        metric.outliers = darcbench_protocol::stats::metric_outlier_indices(&metric.samples, 3.5);
+        m.context.insert("target_rep_ms".into(), json!(500));
+        m.context.insert("sampling".into(), json!({
+            "base_reps":11, "max_reps":22, "stability_bound":0.15,
+            "extended":{ (&metric.key): {
+                "initial_cv":initial.cv, "initial_relative_mad":initial.relative_mad(), "additional_reps":11
+            }}
+        }));
+        check_sampling(&m, 0, Profile::Deep, None).unwrap();
+        m.metrics[0].samples.pop();
+        assert!(check_sampling(&m, 0, Profile::Deep, None).is_err());
+    }
+
+    #[test]
+    fn cancelled_modules_do_not_require_an_adaptive_batch_or_completed_plan() {
+        let mut m = quick_fixture("cpu.mixed");
+        let inspect =
+            |m: &ModuleResult| super::check(std::slice::from_ref(m), None, Profile::Deep, None);
+        assert!(inspect(&m).is_err());
+        m.status = ModuleStatus::Cancelled;
+        m.metrics.truncate(1);
+        inspect(&m).unwrap();
+        m.metrics.clear();
+        m.context.clear();
+        inspect(&m).unwrap();
+        m.status = ModuleStatus::Failed;
+        inspect(&m).unwrap();
+        m.status = ModuleStatus::Degraded;
+        assert!(inspect(&m).is_err());
+    }
+
+    #[test]
+    fn summary_only_exceptions_are_bound_to_the_producing_workload() {
+        for (id, key, new_version) in [
+            ("storage.mixed", "latency_read_4k.p99", "2.0.0"),
+            ("network.transfer", "ttfb.mean", "2.1.0"),
+            ("web.static", "latency.small_p99", "1.1.0"),
+        ] {
+            let mut result = module(id, key);
+            assert_eq!(
+                check(std::slice::from_ref(&result), None)
+                    .unwrap()
+                    .summary_only_metrics,
+                1
+            );
+            result.module.version = new_version.into();
+            assert_eq!(check(&[result], None).unwrap_err().field, "samples");
+        }
+    }
+
+    #[test]
+    fn an_empty_summary_and_a_single_observation_have_different_meanings() {
+        let mut result = module("network.transfer", "tcp_connect.jitter");
+        let check_one = |result: &ModuleResult| check(std::slice::from_ref(result), None);
+        result.metrics[0].summary = summarize(&[0.0]).unwrap();
+        result.metrics[0].value = 0.0;
+        assert_eq!(check_one(&result).unwrap().summary_only_metrics, 1);
+        result.metrics[0].summary.stddev = 10.0;
+        assert!(check_one(&result).is_err());
+        result.metrics[0].summary.n = 0;
+        assert_eq!(check_one(&result).unwrap_err().field, "summary");
+
+        result.module.id = ModuleId::new("database.oltp").unwrap();
+        let metric = &mut result.metrics[0];
+        metric.key = "read.tps".into();
+        metric.value = 100.0;
+        metric.summary = summarize(&[100.0]).unwrap();
+        metric.summary.cv = None;
+        assert_eq!(check_one(&result).unwrap().summary_only_metrics, 1);
+        result.metrics[0].summary.cv = Some(0.0);
+        assert!(check_one(&result).is_err());
+    }
+
+    #[test]
+    fn a_measurement_needs_samples_beyond_warmups_or_failed_attempts() {
+        let mut result = module("network.transfer", "download.multi");
+        for sample in &mut result.metrics[0].samples {
+            if !sample.warmup {
+                sample.value = 0.0;
+            }
+        }
+        assert_eq!(check(&[result], None).unwrap_err().field, "summary");
+    }
+
+    #[test]
+    fn one_success_cannot_stand_in_for_a_timed_series() {
+        let mut result = module("network.transfer", "download.single");
+        let metric = &mut result.metrics[0];
+        metric.samples.retain(|sample| !sample.warmup);
+        metric.samples.truncate(1);
+        metric.value = metric.samples[0].value;
+        metric.summary = summarize(&[metric.value]).unwrap();
+        assert_eq!(check(&[result], None).unwrap_err().field, "summary");
+    }
+}

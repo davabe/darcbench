@@ -110,6 +110,14 @@ impl BundleMeta {
 pub struct RunRecord {
     pub run_id: RunId,
     pub profile: Profile,
+    /// Repetition policy selected by the operator. An explicit subset or a
+    /// duration override still has a Custom publication profile. Older bundles
+    /// did not record this distinction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_profile: Option<Profile>,
+    /// Requested duration for cycling workloads, including the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle_target_minutes: Option<u32>,
     pub state: RunState,
     pub started_at: darcbench_protocol::Timestamp,
     pub finished_at: darcbench_protocol::Timestamp,
@@ -117,8 +125,9 @@ pub struct RunRecord {
     pub modules: Vec<ModuleRef>,
     /// Digest of the environment snapshot at run start.
     pub environment_digest: String,
-    /// Digest over the full ordered event stream, so a consumer can prove the
-    /// events they were shown match the bundle they were given.
+    /// SHA-256 over the first event_count canonical envelopes, each followed
+    /// by LF. The last signed event is score.final. The following report and
+    /// terminal notifications are outside this digest.
     pub events_digest: String,
     pub event_count: u64,
     /// Why the watchdog stopped the run early, if it did.
@@ -260,8 +269,18 @@ pub fn comparability_value(
             _ => None,
         };
     }
-    let context = serde_json::Value::Object(module.context.clone().into_iter().collect());
-    walk(&context, key)
+    // Only the inventory can supply a platform fact. In particular, a module
+    // must not override the architecture by adding a dotted context key.
+    if key.starts_with("platform.") {
+        return walk(environment, key).cloned();
+    }
+    module
+        .context
+        .get(key)
+        .or_else(|| {
+            let (head, rest) = key.split_once('.')?;
+            walk(module.context.get(head)?, rest)
+        })
         .or_else(|| walk(environment, key))
         .cloned()
 }
@@ -347,7 +366,8 @@ pub fn attach_comparability_records(
     missing
 }
 
-/// Reads and cryptographically checks a record without trusting its digest.
+/// Check a record's own digest. This alone says nothing about whether the
+/// facts match the bundle. Use [bound_comparability_record] for comparisons.
 pub fn verified_comparability_record(
     module: &darcbench_protocol::ModuleResult,
 ) -> Result<Option<ComparabilityRecord>, ComparabilityRecordError> {
@@ -369,6 +389,41 @@ pub fn verified_comparability_record(
     ))?;
     if expected != record.fingerprint {
         return Err(ComparabilityRecordError::FingerprintMismatch);
+    }
+    Ok(Some(record))
+}
+
+/// Verify the facts against the source fields covered by the signature.
+/// Missing data gives no comparison. A conflicting assertion is an error.
+/// Historical facts can still be inspected, but the reader must establish
+/// coverage of the versioned contract before claiming comparability.
+pub fn bound_comparability_record(
+    module: &darcbench_protocol::ModuleResult,
+    meta: &BundleMeta,
+    environment: &serde_json::Value,
+) -> Result<Option<ComparabilityRecord>, ComparabilityRecordError> {
+    let Some(record) = verified_comparability_record(module)? else {
+        return Ok(None);
+    };
+    if let Some(required) =
+        crate::evidence::comparability_keys(module.module.id.as_str(), &module.module.version)
+    {
+        let expected = required.len() + usize::from(!required.contains(&"module.version"));
+        if record.facts.len() != expected
+            || required.iter().any(|key| !record.facts.contains_key(*key))
+        {
+            return Ok(None);
+        }
+    }
+    if !record.facts.contains_key("module.version") {
+        return Ok(None);
+    }
+    for (key, value) in &record.facts {
+        if key.starts_with("darcbench.")
+            || comparability_value(key, module, meta, environment).as_ref() != Some(value)
+        {
+            return Err(ComparabilityRecordError::FingerprintMismatch);
+        }
     }
     Ok(Some(record))
 }
@@ -442,6 +497,16 @@ pub fn comparability_not_recorded(
     missing
 }
 
+/// Zero-based indices into the ordered module telemetry events in a run.
+/// The half-open interval covers ticks recorded during this cycle, including
+/// an interrupted attempt. Its first delta can cross the start boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CycleWindow {
+    pub cycle: u32,
+    pub start: usize,
+    pub end: usize,
+}
+
 /// Aggregated telemetry over the measured window.
 ///
 /// Summarised rather than shipped raw: a 60-minute endurance run at 1 Hz is
@@ -450,6 +515,16 @@ pub fn comparability_not_recorded(
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySummary {
     pub samples: usize,
+    /// Absent from single-pass and historical runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cycle_windows: Vec<CycleWindow>,
+    /// Coverage counters distinguish historical unknowns from measured zeroes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_samples: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_external_samples: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_cpu: Option<CgroupCpuSummary>,
     pub cpu_busy_pct_mean: f64,
     /// Peak CPU use by work that was not this benchmark, as a percentage of the
     /// machine.
@@ -469,7 +544,51 @@ pub struct TelemetrySummary {
     pub cpu_freq_mhz_first: Option<f64>,
     pub cpu_freq_mhz_last: Option<f64>,
     pub cpu_temp_c_max: Option<f64>,
+    /// Lowest observed distance to a critical threshold on the same sensor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_critical_margin_c_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_critical_margin_samples: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_critical_margin_partial: bool,
     pub psi_cpu_some_avg10_max: Option<f64>,
+}
+
+/// Observed cgroup v2 subtree deltas. An unreadable optional counter in any
+/// included interval leaves its aggregate absent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CgroupCpuSummary {
+    pub intervals: usize,
+    pub elapsed_usec: u64,
+    pub usage_usec: u64,
+    pub periods: Option<u64>,
+    pub throttled_periods: Option<u64>,
+    pub throttled_usec: Option<u64>,
+}
+
+impl CgroupCpuSummary {
+    fn collect(samples: &[darcbench_inventory::TelemetrySnapshot]) -> Option<Self> {
+        let mut intervals = samples.iter().filter_map(|s| s.cgroup_cpu);
+        let first = intervals.next()?;
+        let mut total = Self {
+            intervals: 1,
+            elapsed_usec: first.elapsed_usec,
+            usage_usec: first.usage_usec,
+            periods: first.periods,
+            throttled_periods: first.throttled_periods,
+            throttled_usec: first.throttled_usec,
+        };
+        let add = |a: Option<u64>, b: Option<u64>| a?.checked_add(b?);
+        for interval in intervals {
+            total.intervals += 1;
+            total.elapsed_usec = total.elapsed_usec.checked_add(interval.elapsed_usec)?;
+            total.usage_usec = total.usage_usec.checked_add(interval.usage_usec)?;
+            total.periods = add(total.periods, interval.periods);
+            total.throttled_periods = add(total.throttled_periods, interval.throttled_periods);
+            total.throttled_usec = add(total.throttled_usec, interval.throttled_usec);
+        }
+        (total.elapsed_usec > 0).then_some(total)
+    }
 }
 
 impl TelemetrySummary {
@@ -507,8 +626,18 @@ impl TelemetrySummary {
 
         Self {
             samples: samples.len(),
+            cycle_windows: Vec::new(),
+            cpu_samples: Some(cpu.len()),
+            cpu_external_samples: Some(cpu.iter().filter(|s| !s.cpu_external_unavailable).count()),
+            cgroup_cpu: CgroupCpuSummary::collect(samples),
             cpu_busy_pct_mean: cpu_mean(|s| s.cpu_busy_pct),
-            cpu_external_busy_pct_max: cpu_max(|s| s.cpu_external_busy_pct),
+            cpu_external_busy_pct_max: cpu_max(|s| {
+                if s.cpu_external_unavailable {
+                    0.0
+                } else {
+                    s.cpu_external_busy_pct
+                }
+            }),
             cpu_steal_pct_max: cpu_max(|s| s.cpu_steal_pct),
             cpu_steal_pct_mean: cpu_mean(|s| s.cpu_steal_pct),
             cpu_iowait_pct_mean: cpu_mean(|s| s.cpu_iowait_pct),
@@ -523,6 +652,17 @@ impl TelemetrySummary {
                 .fold(None, |acc: Option<f64>, v| {
                     Some(acc.map_or(v, |a| a.max(v)))
                 }),
+            cpu_critical_margin_c_min: samples
+                .iter()
+                .filter_map(|s| s.cpu_critical_margin_c)
+                .reduce(f64::min),
+            cpu_critical_margin_samples: Some(
+                samples
+                    .iter()
+                    .filter(|s| s.cpu_critical_margin_c.is_some())
+                    .count(),
+            ),
+            cpu_critical_margin_partial: samples.iter().any(|s| s.cpu_critical_margin_partial),
             psi_cpu_some_avg10_max: samples
                 .iter()
                 .filter_map(|s| s.psi_cpu_some_avg10)
@@ -534,8 +674,8 @@ impl TelemetrySummary {
 
     /// Fractional clock drop between the first and last observation.
     ///
-    /// A sustained drop over a long run is the signature of thermal or power
-    /// throttling on bare metal, and of burst-credit exhaustion on cloud VMs.
+    /// This describes two readings. Frequency alone cannot identify a power
+    /// limit, throttling, a change in the mix of work or the use of credits.
     pub fn frequency_drop(&self) -> Option<f64> {
         match (self.cpu_freq_mhz_first, self.cpu_freq_mhz_last) {
             (Some(first), Some(last)) if first > 0.0 => Some(1.0 - (last / first)),
@@ -561,7 +701,7 @@ pub struct Bundle {
     pub scores: ScoreCard,
     pub verdict: Verdict,
     pub telemetry: TelemetrySummary,
-    /// Why a cycling run slowed down, if it did.
+    /// Observations that accompanied the retention comparison.
     ///
     /// Derived from `scores.sustained` and the telemetry series together, and
     /// recorded rather than recomputed on read because the full series does not
@@ -575,6 +715,49 @@ pub struct Bundle {
 }
 
 impl Bundle {
+    /// Resolve comparison facts with the same redaction used when signing.
+    pub fn comparison_environment(&self) -> serde_json::Value {
+        use darcbench_inventory::redact::{with_policy, RedactionPolicy};
+        with_policy(RedactionPolicy::Redact, || {
+            serde_json::to_value(&self.environment).unwrap_or(serde_json::Value::Null)
+        })
+    }
+
+    /// Structural checks that do not require access to the local event log.
+    /// Older runs have no per-cycle coordinates or CPU coverage counters.
+    pub fn telemetry_consistent(&self) -> bool {
+        let t = &self.telemetry;
+        if t.cpu_samples.is_some_and(|n| n > t.samples)
+            || t.cpu_external_samples
+                .is_some_and(|n| n > t.cpu_samples.unwrap_or(t.samples))
+            || t.cpu_critical_margin_samples
+                .is_some_and(|n| n > t.samples || (n > 0) != t.cpu_critical_margin_c_min.is_some())
+            || t.cgroup_cpu
+                .as_ref()
+                .is_some_and(|c| c.intervals == 0 || c.intervals > t.samples || c.elapsed_usec == 0)
+            || self
+                .sustained_diagnosis
+                .as_ref()
+                .is_some_and(|d| d.evidence.samples != t.samples)
+        {
+            return false;
+        }
+        if t.cycle_windows.is_empty() {
+            return self.run.cycle_target_minutes.is_none() || self.modules.is_empty();
+        }
+        self.run.cycle_target_minutes.is_some()
+            && t.cycle_windows.iter().enumerate().all(|(index, w)| {
+                w.cycle as usize == index && w.start <= w.end && w.end <= t.samples
+            })
+            && t.cycle_windows
+                .windows(2)
+                .all(|pair| pair[0].end <= pair[1].start)
+            && self
+                .modules
+                .iter()
+                .all(|m| (m.cycle as usize) < t.cycle_windows.len())
+    }
+
     /// The subset of the bundle a signature covers: everything except the
     /// signature itself.
     ///
@@ -615,6 +798,10 @@ impl Bundle {
 
     /// Signs the bundle in place.
     pub fn sign(&mut self, key: &AgentKey) -> Result<(), SigningError> {
+        // New signatures must survive ordinary serialization even when the
+        // caller explicitly re-signs a historical inventory. Remove private
+        // mount details from the object itself before constructing the payload.
+        self.environment.redact_for_signing();
         let signature = key.sign(&self.signable())?;
         self.signature = Some(signature);
         Ok(())
@@ -625,14 +812,20 @@ impl Bundle {
         let Some(signature) = &self.signature else {
             return Err(SigningError::BadSignature);
         };
-        crate::signing::verify(&self.signable(), signature)
+        // Older agents signed raw mount fields. Verify exactly those fields,
+        // including on new bundles, so inserting private data into a redacted
+        // mount after signing cannot pass verification through normalization.
+        darcbench_inventory::redact::with_legacy_mounts(|| {
+            crate::signing::verify(&self.signable_under_current_policy(), signature)
+        })
     }
 
     /// SHA-256 over the canonical form of the *whole* bundle, signature
     /// included. This is the identifier used for deduplication and replay
     /// detection.
     pub fn digest(&self) -> Result<String, crate::canonical::CanonicalError> {
-        crate::canonical::canonical_digest(self)
+        // Preserve the identity of historical evidence without exporting it.
+        darcbench_inventory::redact::with_legacy_mounts(|| crate::canonical::canonical_digest(self))
     }
 
     /// Result state a purely local bundle is entitled to claim.
@@ -946,6 +1139,58 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_usage_uses_observed_microseconds_and_preserves_partial_evidence() {
+        use darcbench_inventory::TelemetrySnapshot;
+        use darcbench_protocol::events::CgroupCpuInterval;
+        let first = TelemetrySnapshot {
+            cgroup_cpu: Some(CgroupCpuInterval {
+                elapsed_usec: 1_000,
+                usage_usec: 3_000,
+                periods: Some(10),
+                throttled_periods: Some(3),
+                throttled_usec: Some(600),
+            }),
+            ..Default::default()
+        };
+        let second = TelemetrySnapshot {
+            cgroup_cpu: Some(CgroupCpuInterval {
+                elapsed_usec: 2_000,
+                usage_usec: 2_000,
+                periods: Some(20),
+                throttled_periods: Some(4),
+                throttled_usec: None,
+            }),
+            cpu_external_unavailable: true,
+            cpu_external_busy_pct: 90.0,
+            ..Default::default()
+        };
+        let summary = TelemetrySummary::from_samples(&[
+            first,
+            second,
+            TelemetrySnapshot {
+                cpu_unavailable: true,
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(summary.samples, 3);
+        assert_eq!(summary.cpu_samples, Some(2));
+        assert_eq!(summary.cpu_external_samples, Some(1));
+        assert_eq!(summary.cpu_external_busy_pct_max, 0.0);
+        let counters = summary.cgroup_cpu.unwrap();
+        assert_eq!(
+            (
+                counters.intervals,
+                counters.elapsed_usec,
+                counters.usage_usec
+            ),
+            (2, 3000, 5000)
+        );
+        assert_eq!(counters.throttled_periods, Some(7));
+        assert_eq!(counters.periods, Some(30));
+        assert_eq!(counters.throttled_usec, None);
+    }
+
+    #[test]
     fn a_run_with_no_readable_cpu_tick_still_canonicalises() {
         use darcbench_inventory::TelemetrySnapshot;
         let summary = TelemetrySummary::from_samples(&[TelemetrySnapshot {
@@ -970,6 +1215,8 @@ mod tests {
         Bundle {
             meta: BundleMeta::new("0.1.0-test"),
             run: RunRecord {
+                workload_profile: None,
+                cycle_target_minutes: None,
                 run_id: RunId::try_new().expect("id"),
                 profile: Profile::Quick,
                 state: RunState::Completed,
@@ -996,6 +1243,68 @@ mod tests {
             sustained_diagnosis: None,
             signature: None,
         }
+    }
+
+    #[test]
+    fn cycle_coordinates_must_follow_the_observed_series() {
+        let mut b = sample_bundle();
+        b.run.cycle_target_minutes = Some(2);
+        b.telemetry.samples = 10;
+        b.telemetry.cycle_windows = vec![
+            CycleWindow {
+                cycle: 0,
+                start: 0,
+                end: 4,
+            },
+            CycleWindow {
+                cycle: 1,
+                start: 4,
+                end: 10,
+            },
+        ];
+        assert!(b.telemetry_consistent());
+        for invalid in [
+            CycleWindow {
+                cycle: 1,
+                start: 3,
+                end: 9,
+            },
+            CycleWindow {
+                cycle: 1,
+                start: 6,
+                end: 5,
+            },
+            CycleWindow {
+                cycle: 1,
+                start: 4,
+                end: 11,
+            },
+            CycleWindow {
+                cycle: 0,
+                start: 4,
+                end: 10,
+            },
+            CycleWindow {
+                cycle: 2,
+                start: 4,
+                end: 10,
+            },
+        ] {
+            let mut other = b.clone();
+            other.telemetry.cycle_windows[1] = invalid;
+            assert!(!other.telemetry_consistent());
+        }
+        b.telemetry.cpu_samples = Some(8);
+        b.telemetry.cpu_external_samples = Some(9);
+        assert!(!b.telemetry_consistent());
+        b.telemetry.cpu_external_samples = Some(6);
+        assert!(b.telemetry_consistent());
+        b.telemetry.cpu_critical_margin_samples = Some(4);
+        assert!(!b.telemetry_consistent());
+        b.telemetry.cpu_critical_margin_c_min = Some(2.0);
+        assert!(b.telemetry_consistent());
+        b.run.cycle_target_minutes = None;
+        assert!(!b.telemetry_consistent());
     }
 
     #[test]
@@ -1062,6 +1371,88 @@ mod tests {
     }
 
     #[test]
+    fn new_signatures_are_private_under_every_output_policy_and_detect_mount_tampering() {
+        use darcbench_inventory::redact::{with_legacy_mounts, with_policy, RedactionPolicy};
+        let key = AgentKey::generate().expect("keygen");
+        let mut bundle = sample_bundle();
+        assert!(!bundle.environment.has_private_mount_data());
+        bundle
+            .environment
+            .storage
+            .mounts
+            .push(darcbench_inventory::storage::Mount {
+                source: "//alice@example.com/secret".into(),
+                target: "/home/alice/test".into(),
+                fstype: "cifs".into(),
+                options: vec!["ro".into(), "username=alice".into()],
+                network_backed: true,
+            });
+        assert!(bundle.environment.has_private_mount_data());
+        with_legacy_mounts(|| bundle.sign(&key)).expect("sign");
+        assert!(!bundle.environment.has_private_mount_data());
+        let safe = serde_json::to_string(&bundle).expect("serialize");
+        assert!(!safe.contains("alice"));
+        assert_eq!(
+            with_legacy_mounts(|| serde_json::to_string(&bundle)).expect("legacy"),
+            safe
+        );
+        with_policy(RedactionPolicy::Reveal, || {
+            assert_eq!(serde_json::to_string(&bundle).expect("local"), safe);
+            bundle.verify_signature().expect("verify");
+        });
+        let mut reloaded: Bundle = serde_json::from_str(&safe).expect("read");
+        reloaded.verify_signature().expect("round trip");
+        reloaded
+            .environment
+            .storage
+            .mounts
+            .last_mut()
+            .expect("mount")
+            .options
+            .push("username=bob".into());
+        assert!(reloaded.verify_signature().is_err());
+        assert_ne!(
+            reloaded.digest().expect("digest"),
+            bundle.digest().expect("digest")
+        );
+    }
+
+    #[test]
+    fn historical_mounts_reconstruct_original_signed_bytes_only_for_local_verification() {
+        use darcbench_inventory::redact::with_legacy_mounts;
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/2026-08");
+        let mut count = 0;
+        for entry in std::fs::read_dir(corpus).expect("corpus") {
+            let path = entry.expect("entry").path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let bytes = std::fs::read(path).expect("read");
+            let original: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+            let bundle: Bundle = serde_json::from_slice(&bytes).expect("bundle");
+            assert!(bundle.environment.has_private_mount_data());
+            bundle.verify_signature().expect("signature");
+            let rebuilt = with_legacy_mounts(|| serde_json::to_value(&bundle)).expect("historical");
+            assert_eq!(rebuilt, original);
+            assert_eq!(
+                bundle.digest().expect("digest"),
+                crate::canonical::canonical_digest(&original).expect("original digest")
+            );
+            let restored: Bundle = serde_json::from_value(rebuilt).expect("restored");
+            restored.verify_signature().expect("restored signature");
+            let public: Bundle =
+                serde_json::from_value(serde_json::to_value(&bundle).expect("redacted"))
+                    .expect("public");
+            assert!(!public.environment.has_private_mount_data());
+            // A redacted copy is no longer the original evidence. Upload and
+            // download paths must refuse it instead of advertising its signature.
+            assert!(public.verify_signature().is_err());
+            count += 1;
+        }
+        assert_eq!(count, 6);
+    }
+
+    #[test]
     fn local_state_never_exceeds_self_reported() {
         let mut bundle = sample_bundle();
         assert_eq!(bundle.local_result_state(), ResultState::Local);
@@ -1104,6 +1495,8 @@ mod tests {
                 mem_used_bytes: 100,
                 cpu_freq_mhz: Some(3800.0),
                 cpu_temp_c: Some(50.0),
+                cpu_critical_margin_c: Some(3.0),
+                cpu_critical_margin_partial: true,
                 ..Default::default()
             },
             TelemetrySnapshot {
@@ -1113,6 +1506,7 @@ mod tests {
                 mem_used_bytes: 300,
                 cpu_freq_mhz: Some(2850.0),
                 cpu_temp_c: Some(72.0),
+                cpu_critical_margin_c: Some(16.0),
                 ..Default::default()
             },
         ];
@@ -1123,6 +1517,9 @@ mod tests {
         assert_eq!(s.load1_max, 4.0);
         assert_eq!(s.mem_used_bytes_max, 300);
         assert_eq!(s.cpu_temp_c_max, Some(72.0));
+        assert_eq!(s.cpu_critical_margin_c_min, Some(3.0));
+        assert_eq!(s.cpu_critical_margin_samples, Some(2));
+        assert!(s.cpu_critical_margin_partial);
         // 3800 -> 2850 MHz is a 25% drop: the classic throttling signature.
         let drop = s.frequency_drop().expect("drop");
         assert!((drop - 0.25).abs() < 1e-9, "expected 25% drop, got {drop}");

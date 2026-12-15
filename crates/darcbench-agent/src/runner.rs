@@ -1580,6 +1580,12 @@ impl RunManager {
         let mut bundle = Bundle {
             meta,
             run: RunRecord {
+                workload_profile: Some(if handle.cycle_target.is_some() {
+                    Profile::Endurance
+                } else {
+                    handle.profile
+                }),
+                cycle_target_minutes: handle.cycle_target.map(|d| (d.as_secs() / 60) as u32),
                 run_id: handle.id.clone(),
                 profile: handle.profile,
                 state,

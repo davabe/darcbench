@@ -16,9 +16,10 @@ use darcbench_protocol::{ResultState, RunState, Verdict, VerdictReason};
 use darcbench_scoring::{CategoryKey, ScoringModel};
 
 use crate::bundle::Bundle;
+use crate::{evidence, EvidenceCounts, InconsistentMetric};
 
 /// Version of this ruleset. Bundles record which validator judged them.
-pub const VALIDATOR_VERSION: &str = "dbv/0.2.0";
+pub const VALIDATOR_VERSION: &str = "dbv/0.3.0";
 
 /// Maximum coefficient of variation tolerated before a module's contribution
 /// is considered too noisy for a comparable score.
@@ -30,12 +31,12 @@ pub struct ValidationOutcome {
     /// Only strict checks verify the signature. Consumers must require
     /// `Some(true)` before accepting signed evidence.
     pub signature_valid: Option<bool>,
-    /// True when scores recomputed from the raw metrics matched the ones in
-    /// the bundle. `None` when recomputation was not attempted - which, on the
-    /// server path, only happens for a scoring model this build does not
-    /// implement, and is itself fatal.
+    /// Repetitions and summaries checked on both the local and strict paths.
+    pub evidence: Result<EvidenceCounts, InconsistentMetric>,
+    /// True when the samples back the recorded summaries and the source
+    /// model reproduces the card. `None` for a local check or unknown model.
     pub recomputation_matched: Option<bool>,
-    /// Name of the first score field that disagreed with recomputation, so a
+    /// Name of the first metric or score field that disagreed, so a
     /// rejection can say *what* did not add up.
     pub mismatch_field: Option<String>,
 }
@@ -82,6 +83,14 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
         fatal = true;
     }
 
+    if bundle.meta.protocol != darcbench_protocol::PROTOCOL_VERSION {
+        reasons.push(VerdictReason::IncompatibleBenchmarkVersion {
+            found: bundle.meta.protocol.clone(),
+            expected: darcbench_protocol::PROTOCOL_VERSION.to_string(),
+        });
+        fatal = true;
+    }
+
     // --- build profile ----------------------------------------------------
     // A debug build runs several times slower than a release build. Comparing
     // the two would be meaningless, so a debug bundle is never comparable.
@@ -90,6 +99,15 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
             found: format!("build_profile={}", bundle.meta.build_profile),
             expected: "build_profile=release".to_string(),
         });
+    }
+
+    // The model that produced the signed card also decides which network
+    // latencies were scored. A rescore target must never change this verdict.
+    let source_model = ScoringModel::for_version(&bundle.scores.scoring_model);
+    let evidence = evidence::check_bundle(bundle, source_model.as_ref());
+    if evidence.is_err() {
+        reasons.push(VerdictReason::ScoreRecomputationMismatch);
+        fatal = true;
     }
 
     // --- module outcomes --------------------------------------------------
@@ -121,7 +139,11 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
         }
 
         for metric in &module.metrics {
-            if !cv_is_evidence_of_instability(metric) {
+            if !cv_is_evidence_of_instability(
+                source_model.as_ref(),
+                module.module.id.as_str(),
+                metric,
+            ) {
                 continue;
             }
             // `Summary::is_unstable` and not a bare `cv > bound`, so the
@@ -176,7 +198,7 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
     // path the recomputed score card - not the one in the bundle - is what
     // those checks must be based on.
     let mut recomputation_matched = None;
-    let mut mismatch_field = None;
+    let mut mismatch_field = evidence.err().map(|issue| issue.to_string());
     let mut recomputed_scores = None;
 
     let signature_valid = server_side.then(|| bundle.verify_signature().is_ok());
@@ -190,13 +212,13 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
         // only be recomputed by the model that produced it, so verifying
         // against `current()` alone would have made every bundle ever signed
         // unverifiable the first time the model moved.
-        if let Some(model) = ScoringModel::for_version(&bundle.scores.scoring_model) {
+        if let Some(model) = source_model {
             let recomputed = model.score_run(bundle.run.profile, &bundle.modules);
             match scores_match(&recomputed, &bundle.scores) {
-                Ok(()) => recomputation_matched = Some(true),
+                Ok(()) => recomputation_matched = Some(evidence.is_ok()),
                 Err(field) => {
                     reasons.push(VerdictReason::ScoreRecomputationMismatch);
-                    mismatch_field = Some(field.to_string());
+                    mismatch_field.get_or_insert_with(|| field.to_string());
                     recomputation_matched = Some(false);
                     fatal = true;
                 }
@@ -257,9 +279,11 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
     } else if missing_required || reasons.iter().any(is_partial_reason) {
         ResultState::Partial
     } else if server_side {
-        // A matching calculation can still use provisional anchors. Only
-        // the server's recomputed card may establish eligibility.
+        // A matching calculation can still use provisional anchors or a
+        // workload version whose complete metric contract is unknown.
         if !authoritative_scores.uncalibrated
+            && evidence.is_ok_and(|counts| counts.comparison_facts_checked())
+            && bundle.run.comparability_not_recorded.is_empty()
             && authoritative_scores.total_is_standard
             && authoritative_scores.total.is_some()
             && bundle.run.profile == darcbench_protocol::Profile::Standard
@@ -279,6 +303,7 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
             validator_version: VALIDATOR_VERSION.to_string(),
         },
         signature_valid,
+        evidence,
         recomputation_matched,
         mismatch_field,
     }
@@ -309,14 +334,24 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
 /// unrankable on the strength of the one metric whose job is to describe an
 /// erratic tail. `docs/FIELD-EVIDENCE.md` records that corpus.
 ///
-/// One function rather than a chain of `||` at the call site, so that the next
-/// exempt kind is added with its reasoning next to the others instead of as
-/// another clause nobody can date. Properties of the metric rather than a list
-/// of keys here, for the reason [`Metric::measures_dispersion`] gives: only the
-/// module knows what it measured, and a second list is a second thing to keep
-/// in step.
-fn cv_is_evidence_of_instability(metric: &darcbench_protocol::metrics::Metric) -> bool {
-    !metric.measures_dispersion && !metric.tail_quantile
+/// Since dbs/0.2.0-dev, latency to a third party is diagnostic. Use the
+/// source model's anchors to retain the former policy on historical runs.
+fn cv_is_evidence_of_instability(
+    model: Option<&ScoringModel>,
+    module: &str,
+    metric: &darcbench_protocol::Metric,
+) -> bool {
+    let diagnostic_path = module == "network.transfer"
+        && matches!(
+            metric.key.as_str(),
+            "dns_resolve.mean"
+                | "tcp_connect.mean"
+                | "tcp_connect.jitter"
+                | "tls_handshake.mean"
+                | "ttfb.mean"
+        )
+        && model.is_some_and(|model| model.reference.get(module, &metric.key).is_none());
+    !metric.measures_dispersion && !metric.tail_quantile && !diagnostic_path
 }
 
 /// Reasons that make a run unrankable.
@@ -512,6 +547,7 @@ fn scores_match(
     )?;
     for (a, b) in recomputed.categories.iter().zip(&claimed.categories) {
         check(a.key == b.key, "categories.key")?;
+        check(a.label == b.label, "categories.label")?;
         check(close(Some(a.score), Some(b.score)), "categories.score")?;
         check(close(Some(a.weight), Some(b.weight)), "categories.weight")?;
         check(a.metric_count == b.metric_count, "categories.metric_count")?;
@@ -538,6 +574,7 @@ fn scores_match(
     )?;
     for (a, b) in recomputed.composites.iter().zip(&claimed.composites) {
         check(a.key == b.key, "composites.key")?;
+        check(a.label == b.label, "composites.label")?;
         check(close(Some(a.score), Some(b.score)), "composites.score")?;
         check(
             close(Some(a.weight_coverage), Some(b.weight_coverage)),
@@ -604,9 +641,7 @@ fn scores_match(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
-    use crate::bundle::{BundleMeta, RunRecord, TelemetrySummary};
-    use darcbench_inventory::Inventory;
-    use darcbench_protocol::{Profile, RunId};
+    use darcbench_protocol::Profile;
 
     /// A metric whose variation is not evidence about the machine must not be
     /// judged for varying - for either reason it can have.
@@ -631,10 +666,23 @@ mod tests {
                 key: key.to_string(),
                 label: key.to_string(),
                 unit: "ms".into(),
-                direction: Direction::LowerIsBetter,
+                direction: if key.starts_with("download.") {
+                    Direction::HigherIsBetter
+                } else {
+                    Direction::LowerIsBetter
+                },
                 value: 3.0,
                 summary: summarize(&samples).expect("summary"),
-                samples: vec![],
+                samples: samples
+                    .into_iter()
+                    .enumerate()
+                    .map(|(rep, value)| darcbench_protocol::MetricSample {
+                        rep: rep as u32,
+                        warmup: false,
+                        duration_ms: 100.0,
+                        value,
+                    })
+                    .collect(),
                 outliers: vec![],
                 measures_dispersion,
                 tail_quantile,
@@ -659,7 +707,8 @@ mod tests {
         };
 
         let mut flagged = bundle_with(RunState::Completed, Profile::Standard);
-        flagged.modules = vec![module(noisy("ttfb.mean", false, false))];
+        flagged.modules = vec![module(noisy("download.single", false, false))];
+        flagged.run.modules = vec![flagged.modules[0].module.clone()];
         let reasons = validate_bundle(&flagged, false).verdict.reasons;
         assert!(
             reasons
@@ -669,7 +718,9 @@ mod tests {
         );
 
         let mut exempt = bundle_with(RunState::Completed, Profile::Standard);
+        exempt.scores.scoring_model = "dbs/0.1.0-dev".into();
         exempt.modules = vec![module(noisy("tcp_connect.jitter", true, false))];
+        exempt.run.modules = vec![exempt.modules[0].module.clone()];
         let reasons = validate_bundle(&exempt, false).verdict.reasons;
         assert!(
             !reasons
@@ -690,6 +741,7 @@ mod tests {
         // in `Partial` through the other door.
         let mut tail = bundle_with(RunState::Completed, Profile::Standard);
         tail.modules = vec![module(noisy("latency_write_4k.p99", false, true))];
+        tail.run.modules = vec![tail.modules[0].module.clone()];
         let reasons = validate_bundle(&tail, false).verdict.reasons;
         assert!(
             !reasons
@@ -704,6 +756,7 @@ mod tests {
         // is a second thing to keep in step with the modules.
         let mut lookalike = bundle_with(RunState::Completed, Profile::Standard);
         lookalike.modules = vec![module(noisy("latency_write_4k.p99", false, false))];
+        lookalike.run.modules = vec![lookalike.modules[0].module.clone()];
         let reasons = validate_bundle(&lookalike, false).verdict.reasons;
         assert!(
             reasons
@@ -713,43 +766,47 @@ mod tests {
         );
     }
 
-    fn bundle_with(state: RunState, profile: Profile) -> Bundle {
-        let now = darcbench_protocol::Timestamp::now();
-        let inventory = Inventory::collect();
-        let mut meta = BundleMeta::new("0.1.0-test");
-        // Tests run under `cargo test`, which is a debug build unless
-        // --release is used; pin it so the assertions are about the rules
-        // under test rather than about how the suite was invoked.
-        meta.build_profile = "release".into();
-        Bundle {
-            meta,
-            run: RunRecord {
-                run_id: RunId::try_new().expect("id"),
-                profile,
-                state,
-                started_at: now,
-                finished_at: now,
-                duration_ms: 1000,
-                modules: vec![],
-                environment_digest: inventory.performance_digest(),
-                events_digest: "sha256:abc".into(),
-                event_count: 10,
-                stopped_because: None,
-                guards_not_enforced: vec![],
-                comparability_not_recorded: vec![],
-            },
-            environment: inventory,
-            modules: vec![],
-            scores: ScoringModel::current().score_run(profile, &[]),
-            verdict: Verdict {
-                state: ResultState::Local,
-                reasons: vec![],
-                validator_version: VALIDATOR_VERSION.into(),
-            },
-            telemetry: TelemetrySummary::default(),
-            sustained_diagnosis: None,
-            signature: None,
+    #[test]
+    fn noisy_path_latency_only_counts_under_the_model_that_scored_it() {
+        let mut bundle = field_bundle();
+        let key = crate::AgentKey::generate().expect("key");
+        let network = &mut bundle.modules[3];
+        network.status = ModuleStatus::Completed;
+        network.warnings.clear();
+        network.metrics.retain(|metric| metric.key == "ttfb.mean");
+        let latency = &mut network.metrics[0];
+        latency.summary = darcbench_protocol::stats::summarize(&[1.0, 9.0, 2.0, 8.0, 3.0]).unwrap();
+        latency.value = latency.summary.median;
+        let reason = VerdictReason::ExcessiveVariance {
+            module: network.module.id.clone(),
+        };
+        for (version, expected) in [("dbs/0.1.0-dev", true), ("dbs/0.2.0-dev", false)] {
+            let model = ScoringModel::for_version(version).unwrap();
+            bundle.scores = model.score_run(bundle.run.profile, &bundle.modules);
+            bundle.sign(&key).expect("sign");
+            let strict = verify_offline(&bundle);
+            assert_eq!(strict.recomputation_matched, Some(true));
+            assert_eq!(strict.verdict.reasons.contains(&reason), expected);
+            assert_eq!(
+                validate_bundle(&bundle, false)
+                    .verdict
+                    .reasons
+                    .contains(&reason),
+                expected
+            );
         }
+    }
+
+    fn bundle_with(state: RunState, profile: Profile) -> Bundle {
+        // A compute-only run with a real plan, independent of the test host.
+        let mut bundle = field_bundle();
+        bundle.signature = None;
+        bundle.run.state = state;
+        bundle.run.profile = profile;
+        bundle.run.modules.truncate(1);
+        bundle.modules.truncate(1);
+        bundle.scores = ScoringModel::current().score_run(profile, &bundle.modules);
+        bundle
     }
 
     /// The same fact must appear once, however many checks reached it.
@@ -760,22 +817,26 @@ mod tests {
     #[test]
     fn verdict_reasons_are_deduplicated() {
         use darcbench_protocol::metrics::{Metric, ModuleResult, Warning, WarningCode};
-        use darcbench_protocol::stats::Summary;
-
         let mut bundle = bundle_with(RunState::Completed, Profile::Standard);
+        let values = [1.0, 9.0, 2.0, 8.0, 3.0];
         let noisy = Metric {
             key: "demo.metric".into(),
             label: "Demo".into(),
             unit: "IOPS".into(),
             direction: darcbench_protocol::Direction::HigherIsBetter,
-            value: 100.0,
+            value: 3.0,
             // Well above MAX_ACCEPTABLE_CV, so the per-metric check also fires.
-            summary: Summary {
-                n: 5,
-                cv: Some(0.9),
-                ..Default::default()
-            },
-            samples: vec![],
+            summary: darcbench_protocol::stats::summarize(&values).unwrap(),
+            samples: values
+                .into_iter()
+                .enumerate()
+                .map(|(rep, value)| darcbench_protocol::MetricSample {
+                    rep: rep as u32,
+                    warmup: false,
+                    duration_ms: 100.0,
+                    value,
+                })
+                .collect(),
             outliers: vec![],
             measures_dispersion: false,
             tail_quantile: false,
@@ -784,7 +845,8 @@ mod tests {
             id: darcbench_protocol::ModuleId::new("cpu.mixed").expect("id"),
             version: "1.0.0".into(),
         };
-        bundle.modules.push(ModuleResult {
+        bundle.run.modules[0] = module_ref.clone();
+        bundle.modules[0] = ModuleResult {
             module: module_ref.clone(),
             status: darcbench_protocol::metrics::ModuleStatus::Degraded,
             cycle: 0,
@@ -799,7 +861,7 @@ mod tests {
             }],
             error: None,
             context: Default::default(),
-        });
+        };
 
         let reasons = validate_bundle(&bundle, false).verdict.reasons;
         let variance = reasons
@@ -852,9 +914,8 @@ mod tests {
     #[test]
     fn a_saturated_load_generator_makes_the_run_unrankable() {
         let mut bundle = bundle_with(RunState::Completed, Profile::Standard);
-        bundle
-            .modules
-            .push(degraded_module(WarningCode::GeneratorSaturated));
+        bundle.modules[0] = degraded_module(WarningCode::GeneratorSaturated);
+        bundle.run.modules[0] = bundle.modules[0].module.clone();
         // Everything a rankable run needs, so the verdict below can only come
         // from the saturation itself.
         bundle.scores.missing_required_categories.clear();
@@ -993,6 +1054,189 @@ mod tests {
             let outcome = validate_bundle(&bundle, true);
             assert_eq!(outcome.signature_valid, Some(true));
             assert_eq!(outcome.recomputation_matched, Some(true));
+            assert_eq!(outcome.verdict.state, bundle.verdict.state);
+            assert_eq!(outcome.verdict.reasons, bundle.verdict.reasons);
+            let counts = outcome.evidence.unwrap();
+            assert!(!counts.all_contracts_checked());
+            assert_eq!(counts.contract_checked_modules, 0);
+            assert_eq!(counts.unattempted_modules, 0);
+            let expected = if bundle.run.profile == Profile::Quick {
+                assert_eq!(counts.unknown_contract_modules, 3);
+                assert_eq!(counts.incomplete_modules, 0);
+                (31, 2)
+            } else {
+                assert_eq!(counts.unknown_contract_modules, 5);
+                assert_eq!(counts.incomplete_modules, 6);
+                (40, 7)
+            };
+            assert_eq!(
+                (counts.sampled_metrics, counts.summary_only_metrics),
+                expected
+            );
+        }
+    }
+
+    fn field_bundle() -> Bundle {
+        serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .expect("field bundle")
+    }
+
+    #[test]
+    fn omitted_duplicate_or_unplanned_modules_fail_even_after_rescoring_and_signing() {
+        let key = crate::AgentKey::generate().unwrap();
+        for (change, mismatch) in [
+            ("absent", "run.modules"),
+            ("no_plan", "run.modules"),
+            ("repeated_plan", "run.modules"),
+            ("duplicate", "modules[1].module.id"),
+            ("undeclared", "modules[0].module.id"),
+            ("version", "modules[0].module.version"),
+            ("cycle", "modules[0].cycle"),
+            ("telemetry", "telemetry"),
+        ] {
+            let mut b = field_bundle();
+            match change {
+                "absent" => {
+                    b.modules.pop();
+                }
+                "no_plan" => b.run.modules.clear(),
+                "repeated_plan" => b.run.modules.push(b.run.modules[0].clone()),
+                "duplicate" => b.modules[1] = b.modules[0].clone(),
+                "undeclared" => {
+                    b.run.modules.remove(0);
+                }
+                "version" => b.run.modules[0].version = "99.0.0".into(),
+                "cycle" => b.modules[0].cycle = u32::MAX,
+                _ => b.telemetry.cpu_samples = Some(b.telemetry.samples + 1),
+            }
+            b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+            b.sign(&key).unwrap();
+            let verified = verify_offline(&b);
+            assert_eq!(verified.signature_valid, Some(true));
+            assert_eq!(verified.verdict.state, ResultState::Invalid, "{change}");
+            assert_eq!(verified.recomputation_matched, Some(false));
+            assert_eq!(
+                verified.mismatch_field.as_deref(),
+                Some(mismatch),
+                "{change}"
+            );
+            assert_eq!(validate_bundle(&b, false).evidence, verified.evidence);
+        }
+    }
+
+    #[test]
+    fn only_an_interrupted_run_can_leave_the_last_cycle_incomplete() {
+        use crate::bundle::CycleWindow;
+        let mut b = crate::evidence::io_tests::endurance_bundle(1);
+        b.run.modules.truncate(2);
+        b.modules.truncate(2);
+        b.telemetry.cycle_windows = vec![CycleWindow {
+            cycle: 0,
+            start: 0,
+            end: 0,
+        }];
+        let evidence = |b: &Bundle| validate_bundle(b, false).evidence;
+        assert_eq!(evidence(&b).unwrap_err().field, "run.modules");
+        b.telemetry.cycle_windows.push(CycleWindow {
+            cycle: 1,
+            start: 0,
+            end: b.telemetry.samples,
+        });
+        let mut second = b.modules.clone();
+        for m in &mut second {
+            m.cycle = 1;
+        }
+        b.modules.extend(second);
+        evidence(&b).unwrap();
+        b.modules[3] = b.modules[2].clone();
+        assert_eq!(evidence(&b).unwrap_err().field, "module.id");
+        b.modules.pop();
+        assert_eq!(evidence(&b).unwrap_err().field, "run.modules");
+        b.run.state = RunState::Cancelled;
+        assert_eq!(evidence(&b).unwrap().unattempted_modules, 1);
+        assert_eq!(
+            validate_bundle(&b, false).verdict.state,
+            ResultState::Invalid
+        );
+    }
+
+    #[test]
+    fn general_checks_of_a_future_module_are_distinct_from_missing_attempts() {
+        let mut b = field_bundle();
+        b.run.modules.truncate(3);
+        b.modules.truncate(3);
+        b.modules[0].module.version = "99.0.0".into();
+        // The fabricated future producer does not qualify for the signed
+        // historical corpus's pre-MAD summary representation.
+        for metric in &mut b.modules[0].metrics {
+            let values: Vec<_> = metric
+                .samples
+                .iter()
+                .filter(|s| !s.warmup)
+                .map(|s| s.value)
+                .collect();
+            metric.summary = darcbench_protocol::stats::summarize(&values).unwrap();
+        }
+        b.run.modules[0] = b.modules[0].module.clone();
+        b.modules[1].status = ModuleStatus::Skipped;
+        b.modules[1].metrics.clear();
+        b.modules[2].status = ModuleStatus::Failed;
+        b.modules[2].metrics.clear();
+        b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+        b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+        let checked = validate_bundle(&b, true);
+        let counts = checked.evidence.unwrap();
+        assert_eq!(counts.unknown_contract_modules, 1);
+        assert_eq!(counts.unattempted_modules, 1);
+        assert_eq!(counts.incomplete_modules, 1);
+        assert!(!counts.all_contracts_checked());
+        assert_eq!(checked.signature_valid, Some(true));
+        assert_eq!(checked.recomputation_matched, Some(true));
+        assert!(!checked.verdict.state.is_rankable());
+    }
+
+    #[test]
+    fn an_incompatible_event_protocol_is_invalid_despite_a_valid_schema_and_signature() {
+        let mut b = field_bundle();
+        b.meta.protocol = "darcbench.events/99".into();
+        b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+        let verified = verify_offline(&b);
+        assert_eq!(verified.signature_valid, Some(true));
+        assert_eq!(verified.verdict.state, ResultState::Invalid);
+        assert!(verified
+            .verdict
+            .reasons
+            .contains(&VerdictReason::IncompatibleBenchmarkVersion {
+                found: b.meta.protocol.clone(),
+                expected: darcbench_protocol::PROTOCOL_VERSION.to_owned(),
+            }));
+    }
+
+    #[test]
+    fn a_valid_signature_does_not_make_inconsistent_repetitions_acceptable() {
+        let key = crate::AgentKey::generate().expect("key");
+        for field in ["summary", "samples", "direction"] {
+            let mut bundle = field_bundle();
+            let metric = &mut bundle.modules[0].metrics[0];
+            match field {
+                "summary" => metric.samples.last_mut().unwrap().value *= 2.0,
+                "samples" => metric.samples.clear(),
+                _ => metric.direction = darcbench_protocol::Direction::LowerIsBetter,
+            }
+            bundle.sign(&key).expect("sign");
+            let strict = verify_offline(&bundle);
+            assert_eq!(strict.signature_valid, Some(true));
+            assert_eq!(strict.recomputation_matched, Some(false));
+            assert_eq!(strict.verdict.state, ResultState::Invalid);
+            assert_eq!(
+                strict.mismatch_field,
+                Some(format!("modules[0].metrics[0].{field}"))
+            );
+            let local = validate_bundle(&bundle, false);
+            assert_eq!(local.evidence, strict.evidence);
+            assert_eq!(local.verdict.state, ResultState::Invalid);
         }
     }
 
@@ -1000,10 +1244,7 @@ mod tests {
     /// simulate a quiet standard run so no other rule can downgrade it.
     #[test]
     fn a_clean_signed_dev_run_is_not_rankable() {
-        let mut bundle: Bundle = serde_json::from_str(include_str!(
-            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
-        ))
-        .expect("field bundle");
+        let mut bundle = field_bundle();
         bundle.run.profile = Profile::Standard;
         bundle.run.modules.truncate(5);
         bundle.modules.truncate(5);
@@ -1128,6 +1369,24 @@ mod tests {
             .reasons
             .iter()
             .any(|r| matches!(r, VerdictReason::RequiredModuleMissing { .. })));
+    }
+
+    #[test]
+    fn a_new_signature_cannot_relabel_a_checked_category_or_composite() {
+        let key = crate::AgentKey::generate().unwrap();
+        for field in ["categories.label", "composites.label"] {
+            let mut b = field_bundle();
+            if field == "categories.label" {
+                b.scores.categories[0].label = "Different category".into();
+            } else {
+                b.scores.composites[0].label = "Different use case".into();
+            }
+            b.sign(&key).unwrap();
+            let checked = verify_offline(&b);
+            assert_eq!(checked.signature_valid, Some(true));
+            assert_eq!(checked.recomputation_matched, Some(false));
+            assert_eq!(checked.mismatch_field.as_deref(), Some(field));
+        }
     }
 
     #[test]

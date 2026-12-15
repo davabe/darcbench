@@ -580,6 +580,8 @@ mod tests {
         Bundle {
             meta: BundleMeta::new("0.1.0-test"),
             run: RunRecord {
+                workload_profile: None,
+                cycle_target_minutes: None,
                 run_id: RunId::try_new().expect("id"),
                 profile: Profile::Quick,
                 state: RunState::Completed,
@@ -674,6 +676,8 @@ mod tests {
             cause: crate::diagnosis::SustainedCause::BurstCreditExhaustion,
             explanation: "Steal rose while the clock held steady.".into(),
             evidence: crate::diagnosis::SustainedEvidence {
+                signals: vec![],
+                steal_windows_available: Some(true),
                 steal_pct_opening: 0.2,
                 steal_pct_closing: 61.0,
                 steal_pct_stddev: 28.0,

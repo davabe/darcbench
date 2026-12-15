@@ -2320,6 +2320,159 @@ mod tests {
         assert_eq!(high_variance, [Some("download.single")]);
     }
 
+    fn simulated_bundle(failed_reps: u64) -> darcbench_report::Bundle {
+        use darcbench_protocol::metrics::ModuleStatus;
+
+        // Borrow an envelope only. No stored measurement is passed off as a
+        // v3 sample and no signing identity is needed for local validation.
+        let mut bundle: darcbench_report::Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .expect("bundle");
+        bundle.signature = None;
+        bundle.modules.retain(|m| m.module.id.as_str() == MODULE_ID);
+        let module = &mut bundle.modules[0];
+        let output = simulated_run(failed_reps);
+        module.module.version = VERSION.into();
+        bundle.run.modules = vec![module.module.clone()];
+        bundle.run.profile = darcbench_protocol::Profile::Custom;
+        bundle.run.workload_profile = Some(darcbench_protocol::Profile::Quick);
+        bundle.run.environment_digest = bundle.environment.performance_digest();
+        module.metrics = output.metrics;
+        module.context = output.context;
+        module.warnings = output.warnings;
+        module.status = if module.warnings.iter().any(|w| w.code.degrades_result()) {
+            ModuleStatus::Degraded
+        } else {
+            ModuleStatus::Completed
+        };
+        // Include the real JSON round trip. Timers and rates must survive it.
+        serde_json::from_slice(&serde_json::to_vec(&bundle).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn offline_verification_reconstructs_simulated_paths_and_download_groups() {
+        for failed in [0, 1, 3] {
+            let bundle = simulated_bundle(failed);
+            let counts = darcbench_report::validate_bundle(&bundle, false)
+                .evidence
+                .expect("verified");
+            assert_eq!(counts.sampled_metrics, if failed == 3 { 5 } else { 6 });
+            assert_eq!(counts.summary_only_metrics, 1);
+            assert!(counts.all_contracts_checked());
+        }
+    }
+
+    #[test]
+    fn simulated_network_rejects_wrong_units_missing_and_unexpected_metrics() {
+        let original = simulated_bundle(0);
+        assert_eq!(original.modules[0].metrics.len(), 7);
+        for (index, metric) in original.modules[0].metrics.iter().enumerate() {
+            for change in [
+                "key",
+                "unit",
+                "direction",
+                "tail",
+                "dispersion",
+                "omit",
+                "repeat",
+            ] {
+                let mut b = original.clone();
+                let metrics = &mut b.modules[0].metrics;
+                let m = &mut metrics[index];
+                match change {
+                    "key" => m.key.push_str(".extra"),
+                    "unit" => m.unit.push_str("/s"),
+                    "direction" => {
+                        m.direction = match m.direction {
+                            darcbench_protocol::Direction::HigherIsBetter => {
+                                darcbench_protocol::Direction::LowerIsBetter
+                            }
+                            darcbench_protocol::Direction::LowerIsBetter => {
+                                darcbench_protocol::Direction::HigherIsBetter
+                            }
+                        }
+                    }
+                    "tail" => m.tail_quantile = !m.tail_quantile,
+                    "dispersion" => m.measures_dispersion = !m.measures_dispersion,
+                    "omit" => {
+                        metrics.remove(index);
+                    }
+                    _ => metrics.push(metric.clone()),
+                }
+                assert!(
+                    darcbench_report::validate_bundle(&b, false)
+                        .evidence
+                        .is_err(),
+                    "{}: {change}",
+                    metric.key
+                );
+            }
+        }
+        let mut wrong_profile = original;
+        wrong_profile.run.profile = darcbench_protocol::Profile::Deep;
+        assert!(darcbench_report::validate_bundle(&wrong_profile, false)
+            .evidence
+            .is_err());
+    }
+
+    #[test]
+    fn unchanged_summaries_cannot_hide_altered_network_evidence() {
+        let original = simulated_bundle(1);
+        let invalid = |bundle: &darcbench_report::Bundle| {
+            let result = darcbench_report::validate_bundle(bundle, false);
+            assert_eq!(
+                result.verdict.state,
+                darcbench_protocol::ResultState::Invalid
+            );
+            assert!(result.evidence.unwrap_err().field.starts_with("context."));
+        };
+        for (field, value) in [
+            ("ceiling_bytes", TRANSFER_CEILING_BYTES + 1),
+            ("bytes_spent", 0),
+            ("download_bytes_per_stream", 1),
+        ] {
+            let mut bundle = original.clone();
+            bundle.modules[0].context.get_mut("transfer").unwrap()[field] = value.into();
+            invalid(&bundle);
+        }
+        for (field, value) in [
+            ("timed_bytes", 1_u64),
+            ("received_bytes", 1),
+            ("end_ns", 2_000_000_000),
+            ("start_ns", 2_000_000_000),
+        ] {
+            let mut bundle = original.clone();
+            bundle.modules[0]
+                .context
+                .get_mut("download_attempts")
+                .unwrap()["download.multi"][2]["streams"][0][field] = value.into();
+            invalid(&bundle);
+        }
+        let mut bundle = original.clone();
+        bundle.modules[0]
+            .context
+            .get_mut("latency_attempts")
+            .unwrap()[2]["paths"][0]["connect_ms"] = 1000.into();
+        invalid(&bundle);
+        let mut bundle = original.clone();
+        bundle.modules[0].warnings.clear();
+        let missing = darcbench_report::validate_bundle(&bundle, false);
+        assert_eq!(missing.evidence.unwrap_err().field, "module.status");
+        bundle.modules[0].status = darcbench_protocol::metrics::ModuleStatus::Completed;
+        invalid(&bundle);
+        let mut bundle = original;
+        let streams = bundle.modules[0]
+            .context
+            .get_mut("download_attempts")
+            .unwrap()["download.multi"][1]["streams"]
+            .as_array_mut()
+            .unwrap();
+        let incomplete = streams.iter_mut().find(|v| v["truncated"] == true).unwrap();
+        incomplete["truncated"] = false.into();
+        invalid(&bundle);
+    }
+
     #[test]
     fn partial_attempts_stay_aligned_and_degrade_the_download() {
         let output = simulated_run(1);

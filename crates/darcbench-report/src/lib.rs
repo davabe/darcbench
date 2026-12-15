@@ -17,6 +17,8 @@
 pub mod bundle;
 pub mod canonical;
 pub mod diagnosis;
+pub mod event_log;
+mod evidence;
 pub mod html;
 pub mod signing;
 pub mod transfer;
@@ -25,5 +27,6 @@ pub mod validate;
 pub use bundle::{Bundle, BundleMeta, RunRecord, TelemetrySummary};
 pub use canonical::{canonical_json, CANONICALIZATION};
 pub use diagnosis::{diagnose, SustainedCause, SustainedDiagnosis};
+pub use evidence::{EvidenceCounts, InconsistentMetric};
 pub use signing::{AgentKey, Signature, SigningError};
 pub use validate::{validate_bundle, verify_offline, ValidationOutcome};

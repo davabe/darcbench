@@ -77,28 +77,61 @@ impl AgentKey {
         })
     }
 
-    /// Loads the key at `path`, creating it with mode `0600` if absent.
-    pub fn load_or_create(path: &std::path::Path) -> Result<Self, SigningError> {
+    /// Load a single, private key. Inspect the opened descriptor so a changed
+    /// path cannot invalidate the ownership, size or file type checks.
+    pub fn load(path: &std::path::Path) -> Result<Self, SigningError> {
+        use std::io::Read;
+
         let io_err = |source: std::io::Error| SigningError::KeyIo {
             path: path.display().to_string(),
             source,
         };
-
-        if path.exists() {
-            let raw = std::fs::read(path).map_err(io_err)?;
-            if raw.len() != 32 {
-                return Err(SigningError::MalformedKey {
-                    expected: 32,
-                    found: raw.len(),
-                });
-            }
-            let mut seed = [0u8; 32];
-            seed.copy_from_slice(&raw);
-            return Ok(Self {
-                signing: SigningKey::from_bytes(&seed),
+        #[cfg(unix)]
+        let mut file = {
+            use rustix::fs::{open, Mode, OFlags};
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            std::fs::File::from(open(path, flags, Mode::empty()).map_err(|e| io_err(e.into()))?)
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::File::open(path).map_err(io_err)?;
+        let metadata = file.metadata().map_err(io_err)?;
+        if !metadata.is_file() || metadata.len() != 32 {
+            return Err(SigningError::MalformedKey {
+                expected: 32,
+                found: usize::try_from(metadata.len()).unwrap_or(usize::MAX),
             });
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.uid() != rustix::process::geteuid().as_raw()
+                || metadata.nlink() != 1
+                || metadata.mode() & 0o077 != 0
+            {
+                return Err(io_err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "the signing key must be private, owned by this user and have exactly one link",
+                )));
+            }
+        }
+        let mut seed = [0u8; 32];
+        file.read_exact(&mut seed).map_err(io_err)?;
+        Ok(Self {
+            signing: SigningKey::from_bytes(&seed),
+        })
+    }
 
+    /// Loads the key at `path`, creating it with mode `0600` only if absent.
+    pub fn load_or_create(path: &std::path::Path) -> Result<Self, SigningError> {
+        match Self::load(path) {
+            Err(SigningError::KeyIo { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound => {}
+            other => return other,
+        }
+        let io_err = |source: std::io::Error| SigningError::KeyIo {
+            path: path.display().to_string(),
+            source,
+        };
         let key = Self::generate()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(io_err)?;
@@ -339,6 +372,28 @@ mod tests {
         verify(&payload(), &sig).expect("verify across reload");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_loading_rejects_shared_files_links_and_special_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir =
+            std::env::temp_dir().join(format!("darcbench-private-key-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("agent.key");
+        let link = dir.join("alias");
+        AgentKey::load_or_create(&path).unwrap();
+        symlink(&path, &link).unwrap();
+        assert!(AgentKey::load_or_create(&link).is_err());
+        std::fs::remove_file(&link).unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+        assert!(AgentKey::load_or_create(&path).is_err());
+        std::fs::remove_file(&link).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(AgentKey::load_or_create(&path).is_err());
+        assert!(AgentKey::load_or_create(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

@@ -1,0 +1,578 @@
+//! Verify a local event stream against its signed bundle.
+//!
+//! A bundle commits to the ordered DCJ/1 envelopes through score.final.
+//! The two following notifications contain information about the signed
+//! result itself. They can be cross-checked but their clocks are unsigned.
+
+use darcbench_inventory::TelemetrySnapshot;
+use darcbench_protocol::events::{Envelope, Event, RunCompleted};
+use darcbench_protocol::metrics::ModuleStatus;
+use darcbench_protocol::Profile;
+use sha2::{Digest, Sha256};
+
+use crate::{bundle::COMPARABILITY_CONTEXT_KEY, Bundle, TelemetrySummary};
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum LogError {
+    #[error("bundle signature is invalid")]
+    Signature,
+    #[error("invalid event at line {0}")]
+    Event(usize),
+    #[error("event count differs from the declared prefix and two notifications")]
+    Count,
+    #[error("event digest differs from the signed prefix")]
+    Digest,
+    #[error("the prefix does not finish with the signed score")]
+    Score,
+    #[error("inconsistent report or terminal notification")]
+    Terminal,
+    #[error("attempts differ from the signed module results")]
+    Attempts,
+    #[error("Endurance storage reservations disagree with the signed preflight")]
+    StorageBudget,
+    #[error("telemetry differs from the signed summary")]
+    Telemetry,
+    #[error("cycle observations differ from the signed diagnosis")]
+    Diagnosis,
+}
+
+/// A verified stream for replay. Historical agents lacked the coverage
+/// counters used to reconstruct a current telemetry summary.
+#[derive(Debug)]
+pub struct VerifiedLog {
+    pub events: Vec<Envelope>,
+    pub telemetry_recomputed: bool,
+}
+
+/// Verify the stream independently of the run's performance verdict. A
+/// cancelled run, for example, can have a complete and authentic log.
+pub fn verify(bundle: &Bundle, raw: &str) -> Result<VerifiedLog, LogError> {
+    bundle.verify_signature().map_err(|_| LogError::Signature)?;
+    let prefix = usize::try_from(bundle.run.event_count).map_err(|_| LogError::Count)?;
+    let expected = prefix.checked_add(2).ok_or(LogError::Count)?;
+    let mut digest = Sha256::new();
+    let mut events = Vec::new();
+    let mut samples = Vec::new();
+    let mut previous = 0;
+    for (i, line) in raw.lines().enumerate() {
+        if i >= expected {
+            return Err(LogError::Count);
+        }
+        let invalid = |_| LogError::Event(i + 1);
+        // Hash every field on the wire before projecting into today's typed
+        // event. Unknown or historically omitted fields matter to the digest.
+        let value: serde_json::Value = serde_json::from_str(line).map_err(invalid)?;
+        if i < prefix {
+            digest.update(serde_json::to_vec(&value).map_err(invalid)?);
+            digest.update(b"\n");
+        }
+        let event: Envelope = serde_json::from_value(value).map_err(invalid)?;
+        if event.run_id != bundle.run.run_id
+            || event.protocol != bundle.meta.protocol
+            || event.seq != i as u64
+            || event.mono_ms < previous
+        {
+            return Err(LogError::Event(i + 1));
+        }
+        previous = event.mono_ms;
+        if let Event::ModuleTelemetry(_) = &event.event {
+            // The wire format flattens all fields of a TelemetrySnapshot.
+            samples.push(serde_json::from_str::<TelemetrySnapshot>(line).map_err(invalid)?);
+        }
+        events.push(event);
+    }
+    if events.len() != expected || prefix == 0 {
+        return Err(LogError::Count);
+    }
+    if format!("sha256:{}", hex::encode(digest.finalize())) != bundle.run.events_digest {
+        return Err(LogError::Digest);
+    }
+    let Event::ScoreFinal(score) = &events[prefix - 1].event else {
+        return Err(LogError::Score);
+    };
+    if *score != bundle.scores.to_event(false) {
+        return Err(LogError::Score);
+    }
+    let Event::ReportGenerated(report) = &events[prefix].event else {
+        return Err(LogError::Terminal);
+    };
+    let Event::RunCompleted(end) = &events[prefix + 1].event else {
+        return Err(LogError::Terminal);
+    };
+    if report.bundle_sha256 != bundle.digest().map_err(|_| LogError::Terminal)?
+        || !matches_terminal(bundle, end, prefix + 1, events[prefix + 1].mono_ms)
+    {
+        return Err(LogError::Terminal);
+    }
+    if samples.len() != bundle.telemetry.samples || !bundle.telemetry_consistent() {
+        return Err(LogError::Telemetry);
+    }
+    let current = bundle.run.workload_profile.is_some();
+    if current {
+        if report.formats != ["json", "html"]
+            || report.bytes
+                != serde_json::to_vec_pretty(bundle)
+                    .map_err(|_| LogError::Terminal)?
+                    .len() as u64
+        {
+            return Err(LogError::Terminal);
+        }
+        check_attempts(bundle, &events[..prefix])?;
+        check_storage_budget(bundle, &events[..prefix])?;
+        let mut summary = TelemetrySummary::from_samples(&samples);
+        summary
+            .cycle_windows
+            .clone_from(&bundle.telemetry.cycle_windows);
+        if summary != bundle.telemetry {
+            return Err(LogError::Telemetry);
+        }
+        let diagnosis = crate::diagnosis::diagnose_cycles(
+            bundle.scores.sustained.as_ref(),
+            &bundle.modules,
+            &samples,
+            &summary.cycle_windows,
+        );
+        if diagnosis != bundle.sustained_diagnosis {
+            return Err(LogError::Diagnosis);
+        }
+    }
+    Ok(VerifiedLog {
+        events,
+        telemetry_recomputed: current,
+    })
+}
+
+fn duration_matches(recorded: u64, notified: u64, emitted: u64, legacy: bool) -> bool {
+    // In 0.2 the agent read the monotonic clock a second time after signing
+    // and writing the result, immediately before emitting run.completed.
+    // Both deadlines must bracket that second reading. Current agents copy
+    // the exact signed measurement duration into the notification.
+    (recorded..=emitted).contains(&notified) && (legacy || notified == recorded)
+}
+
+fn matches_terminal(bundle: &Bundle, end: &RunCompleted, seq: usize, emitted_ms: u64) -> bool {
+    let completed = bundle
+        .modules
+        .iter()
+        .filter(|m| matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded))
+        .count();
+    let failed = bundle
+        .modules
+        .iter()
+        .filter(|m| m.status == ModuleStatus::Failed)
+        .count();
+    end.final_seq == seq as u64
+        && end.state == bundle.run.state
+        && end.verdict == bundle.verdict
+        && duration_matches(
+            bundle.run.duration_ms,
+            end.duration_ms,
+            emitted_ms,
+            bundle.run.workload_profile.is_none(),
+        )
+        && end.modules_completed as usize == completed
+        && end.modules_failed as usize == failed
+}
+
+fn check_attempts(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> {
+    if !matches!(events.first().map(|e| &e.event), Some(Event::RunCreated(_))) {
+        return Err(LogError::Attempts);
+    }
+    let mut results = bundle.modules.iter();
+    let mut started = None;
+    for event in events {
+        let matches = match &event.event {
+            Event::RunCreated(info) => {
+                event.seq == 0
+                    && info.profile == bundle.run.profile
+                    && info.modules == bundle.run.modules
+                    && info.environment_digest == bundle.run.environment_digest
+                    && info.agent_version == bundle.meta.agent_version
+                    && info.scoring_model == bundle.scores.scoring_model
+            }
+            Event::ModuleStarted(info) => started.replace(&info.module).is_none(),
+            Event::ModuleCompleted(info) => {
+                let Some(result) = results.next() else {
+                    return Err(LogError::Attempts);
+                };
+                // The agent attaches the fingerprint at finalisation after
+                // emitting the module result. No measurements may change.
+                let mut expected = result.clone();
+                expected.context.remove(COMPARABILITY_CONTEXT_KEY);
+                started.take() == Some(&info.result.module) && info.result == expected
+            }
+            Event::ModuleFailed(info) => {
+                started.take() == Some(&info.module)
+                    && results.next().is_some_and(|r| {
+                        r.module == info.module
+                            && r.status == ModuleStatus::Failed
+                            && r.error.as_ref() == Some(&info.error)
+                    })
+            }
+            Event::ModuleCancelled(info) => {
+                started.take() == Some(&info.module)
+                    && results.next().is_some_and(|r| {
+                        r.module == info.module && r.status == ModuleStatus::Cancelled
+                    })
+            }
+            Event::ScoreFinal(_) => event.seq.checked_add(1) == Some(bundle.run.event_count),
+            Event::RunCompleted(_) | Event::ReportGenerated(_) | Event::RunInvalidated(_) => false,
+            _ => true,
+        };
+        if !matches {
+            return Err(LogError::Attempts);
+        }
+    }
+    if started.is_some() || results.next().is_some() {
+        return Err(LogError::Attempts);
+    }
+    Ok(())
+}
+
+/// Storage v3 is the sole writer in the current Endurance catalogue. The
+/// signed preflight records the fixture footprint once and the logical write
+/// budget across all projected passes. A bundle alone lacks this prefix.
+fn check_storage_budget(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> {
+    let windows = &bundle.telemetry.cycle_windows;
+    let run = &bundle.run;
+    if windows.is_empty() || run.workload_profile != Some(Profile::Endurance) {
+        return Ok(());
+    }
+    let Some(storage) = run
+        .modules
+        .iter()
+        .find(|m| m.id.as_str() == "storage.mixed" && m.version == "3.0.0")
+    else {
+        return Ok(());
+    };
+    let mut checks = events.iter().filter_map(|e| match &e.event {
+        Event::PreflightCompleted(p) => Some((e.seq, p)),
+        _ => None,
+    });
+    let (seq, preflight) = checks.next().ok_or(LogError::StorageBudget)?;
+    let fixture = preflight.estimated_bytes_written;
+    if !preflight.passed
+        || checks.next().is_some()
+        || events
+            .iter()
+            .any(|e| e.seq < seq && matches!(e.event, Event::ModuleStarted(_)))
+        || !crate::evidence::valid_storage_fixture(fixture)
+    {
+        return Err(LogError::StorageBudget);
+    }
+
+    // Five 120 MiB shares in each of eight phases. A forecast pays for
+    // at least two passes. Only replay time estimates for known versions.
+    let reserve = fixture + ((5 * 120 * 8) << 20);
+    let mut remaining = preflight.estimated_write_volume_bytes;
+    if !remaining.is_multiple_of(reserve) || remaining / reserve < 2 {
+        return Err(LogError::StorageBudget);
+    }
+    let pass_seconds = run.modules.iter().try_fold(0_u64, |total, m| {
+        let seconds = match (m.id.as_str(), m.version.as_str()) {
+            // Each shape budgets eight 200 ms phases. Memory adds a
+            // second per shape, storage adds fixture fill at 600 MiB/s.
+            ("cpu.mixed", "1.1.1") => 16,
+            ("memory.bandwidth", "3.0.0") => 34,
+            ("storage.mixed", "3.0.0") => 13 + (fixture >> 20).div_ceil(600),
+            _ => return None,
+        };
+        total.checked_add(seconds)
+    });
+    if let Some(seconds) = pass_seconds {
+        let minutes = run.cycle_target_minutes.ok_or(LogError::StorageBudget)?;
+        let projected = (u64::from(minutes) * 60 / seconds).max(2);
+        if remaining / reserve != projected
+            || seconds.checked_mul(projected) != Some(preflight.estimated_duration_s)
+        {
+            return Err(LogError::StorageBudget);
+        }
+    }
+
+    // The runner reserves before opening the window, even if interrupted
+    // before the first module. Never loop over an unchecked cycle number.
+    let mut attempts = bundle
+        .modules
+        .iter()
+        .filter(|m| m.module.id == storage.id)
+        .peekable();
+    for window in windows {
+        remaining = remaining
+            .checked_sub(reserve)
+            .ok_or(LogError::StorageBudget)?;
+        let Some(m) = attempts.next_if(|m| m.cycle == window.cycle) else {
+            continue;
+        };
+        if !matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded) {
+            continue;
+        }
+        if m.context
+            .get("plan")
+            .and_then(|p| p.get("fixture_bytes"))
+            .and_then(|v| v.as_u64())
+            != Some(fixture)
+        {
+            return Err(LogError::StorageBudget);
+        }
+        // Missing or inconsistent counters earn no refund. The independent
+        // metric contract also checks the figures against the actual work.
+        let counter = |key: &str| m.context.get(key).and_then(|v| v.as_u64());
+        if counter("logical_write_limit_bytes") == Some(reserve) {
+            if let Some(spent) =
+                counter("logical_write_bytes").filter(|n| (1..=reserve).contains(n))
+            {
+                remaining += reserve - spent;
+            }
+        }
+    }
+    if attempts.next().is_some() {
+        return Err(LogError::StorageBudget);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic_in_result_fn)]
+mod tests {
+    use super::*;
+    use crate::evidence::io_tests::endurance_bundle;
+    use darcbench_protocol::{
+        events::{
+            ModuleCompletedEvent, ModuleFailedEvent, ModuleLifecycle, PreflightCompleted,
+            ReportGenerated, RiskClass, RunCreated,
+        },
+        RunState,
+    };
+    use darcbench_scoring::ScoringModel;
+
+    #[test]
+    fn only_legacy_notifications_allow_time_spent_persisting_the_bundle() {
+        for legacy in [false, true] {
+            assert!(duration_matches(100, 100, 100, legacy));
+            assert!(duration_matches(100, 100, 105, legacy));
+            assert!(!duration_matches(100, 99, 105, legacy));
+            assert!(!duration_matches(100, 106, 105, legacy));
+            assert!(!duration_matches(100, 100, 99, legacy));
+        }
+        assert!(duration_matches(100, 103, 105, true));
+        assert!(duration_matches(100, 105, 105, true));
+        assert!(!duration_matches(100, 103, 105, false));
+    }
+
+    fn preflight() -> PreflightCompleted {
+        // Two minutes at 64 s per pass gives the mandatory two reservations.
+        PreflightCompleted {
+            risk: RiskClass::HeavyLoad,
+            passed: true,
+            findings: vec![],
+            estimated_duration_s: 128,
+            estimated_bytes_written: 512 << 20,
+            estimated_network_bytes: 0,
+            estimated_peak_memory_bytes: 0,
+            estimated_write_volume_bytes: (2 * (512 + 4800)) << 20,
+        }
+    }
+
+    // Recompute the score, digest and signature after each mutation. This
+    // leaves a self-consistent bundle even when the event budget is wrong.
+    fn signed_replay(
+        mut b: Bundle,
+        checks: &[PreflightCompleted],
+    ) -> Result<VerifiedLog, LogError> {
+        b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+        b.sustained_diagnosis = crate::diagnosis::diagnose_cycles(
+            b.scores.sustained.as_ref(),
+            &b.modules,
+            &[],
+            &b.telemetry.cycle_windows,
+        );
+        let mut events = vec![Event::RunCreated(RunCreated {
+            profile: b.run.profile,
+            modules: b.run.modules.clone(),
+            agent_version: b.meta.agent_version.clone(),
+            scoring_model: b.scores.scoring_model.clone(),
+            environment_digest: b.run.environment_digest.clone(),
+        })];
+        events.extend(checks.iter().cloned().map(Event::PreflightCompleted));
+        let mut modules_failed = 0;
+        for (i, m) in b.modules.iter().enumerate() {
+            events.push(Event::ModuleStarted(ModuleLifecycle {
+                module: m.module.clone(),
+                index: (i % b.run.modules.len()) as u32,
+                total: b.run.modules.len() as u32,
+                phase: None,
+            }));
+            events.push(if m.status == ModuleStatus::Failed {
+                modules_failed += 1;
+                Event::ModuleFailed(ModuleFailedEvent {
+                    module: m.module.clone(),
+                    error: m.error.clone().unwrap(),
+                    fatal: false,
+                })
+            } else {
+                Event::ModuleCompleted(Box::new(ModuleCompletedEvent { result: m.clone() }))
+            });
+        }
+        events.push(Event::ScoreFinal(b.scores.to_event(false)));
+        fn line(b: &Bundle, seq: u64, event: Event) -> String {
+            let bytes = crate::canonical_json(&Envelope {
+                protocol: b.meta.protocol.clone(),
+                run_id: b.run.run_id.clone(),
+                seq,
+                ts: b.run.finished_at,
+                mono_ms: b.run.duration_ms,
+                event,
+            })
+            .unwrap();
+            String::from_utf8(bytes).unwrap() + "\n"
+        }
+        b.run.event_count = events.len() as u64;
+        let mut raw: String = events
+            .into_iter()
+            .enumerate()
+            .map(|(i, event)| line(&b, i as u64, event))
+            .collect();
+        b.run.events_digest = format!("sha256:{}", hex::encode(Sha256::digest(raw.as_bytes())));
+        b.verdict = crate::validate_bundle(&b, false).verdict;
+        b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+        let outcome = crate::verify_offline(&b);
+        assert_eq!(outcome.signature_valid, Some(true));
+        assert_eq!(outcome.recomputation_matched, Some(true), "{outcome:?}");
+        raw += &line(
+            &b,
+            b.run.event_count,
+            Event::ReportGenerated(ReportGenerated {
+                formats: vec!["json".into(), "html".into()],
+                bytes: serde_json::to_vec_pretty(&b).unwrap().len() as u64,
+                bundle_sha256: b.digest().unwrap(),
+            }),
+        );
+        let final_seq = b.run.event_count + 1;
+        raw += &line(
+            &b,
+            final_seq,
+            Event::RunCompleted(RunCompleted {
+                final_seq,
+                state: b.run.state,
+                duration_ms: b.run.duration_ms,
+                verdict: b.verdict.clone(),
+                modules_completed: b.modules.len() as u32 - modules_failed,
+                modules_failed,
+            }),
+        );
+        verify(&b, &raw)
+    }
+
+    #[test]
+    fn endurance_reserves_before_each_cycle_and_refunds_only_accounted_passes() {
+        let mut b = endurance_bundle(3);
+        assert_eq!(b.modules[0].status, ModuleStatus::Degraded);
+        signed_replay(b.clone(), &[preflight()]).unwrap();
+        // Charging just the written bytes would allow a third pass. A failed
+        // storage attempt in cycle 1 consumes a full reservation instead.
+        let failed = &mut b.modules[3];
+        failed.status = ModuleStatus::Failed;
+        failed.metrics.clear();
+        failed.context.clear();
+        failed.error = Some("write error".into());
+        assert_eq!(
+            signed_replay(b.clone(), &[preflight()]).unwrap_err(),
+            LogError::StorageBudget
+        );
+
+        // Cancellation can open a window without starting a module.
+        b.run.state = RunState::Cancelled;
+        b.modules.truncate(6);
+        assert_eq!(
+            signed_replay(b.clone(), &[preflight()]).unwrap_err(),
+            LogError::StorageBudget
+        );
+        b.telemetry.cycle_windows.pop();
+        signed_replay(b, &[preflight()]).unwrap();
+    }
+
+    #[test]
+    fn endurance_estimates_follow_the_workload_for_default_and_custom_plans() {
+        let mut full = endurance_bundle(2);
+        full.run.profile = Profile::Endurance;
+        full.run.cycle_target_minutes = Some(60);
+        // The custom fixture visits storage first. The named profile has
+        // a fixed CPU, memory, storage order in every pass.
+        full.run.modules.rotate_left(1);
+        for pass in full.modules.chunks_exact_mut(3) {
+            pass.rotate_left(1);
+        }
+        // 3600 / 64 rounds down to 56 passes.
+        signed_replay(
+            full,
+            &[PreflightCompleted {
+                estimated_duration_s: 56 * 64,
+                estimated_write_volume_bytes: (56 * 5312) << 20,
+                ..preflight()
+            }],
+        )
+        .unwrap();
+
+        let mut storage = endurance_bundle(2);
+        storage.run.modules.truncate(1);
+        storage
+            .modules
+            .retain(|m| m.module.id.as_str() == "storage.mixed");
+        // The storage-only two-minute plan forecasts eight 14 s passes.
+        signed_replay(
+            storage,
+            &[PreflightCompleted {
+                estimated_duration_s: 8 * 14,
+                estimated_write_volume_bytes: (8 * 5312) << 20,
+                ..preflight()
+            }],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn endurance_requires_one_matching_signed_preflight_for_storage() {
+        let b = endurance_bundle(2);
+        for checks in [
+            vec![],
+            vec![preflight(), preflight()],
+            vec![PreflightCompleted {
+                passed: false,
+                ..preflight()
+            }],
+            vec![PreflightCompleted {
+                estimated_duration_s: 127,
+                ..preflight()
+            }],
+            vec![PreflightCompleted {
+                estimated_write_volume_bytes: u64::MAX,
+                ..preflight()
+            }],
+            vec![PreflightCompleted {
+                estimated_write_volume_bytes: preflight().estimated_write_volume_bytes * 2,
+                ..preflight()
+            }],
+            vec![PreflightCompleted {
+                estimated_bytes_written: 513 << 20,
+                estimated_write_volume_bytes: (2 * (513 + 4800)) << 20,
+                ..preflight()
+            }],
+        ] {
+            assert_eq!(
+                signed_replay(b.clone(), &checks).unwrap_err(),
+                LogError::StorageBudget,
+                "{checks:?}"
+            );
+        }
+        let mut blocked = endurance_bundle(0);
+        blocked.run.state = RunState::Failed;
+        signed_replay(
+            blocked,
+            &[PreflightCompleted {
+                passed: false,
+                ..preflight()
+            }],
+        )
+        .unwrap();
+    }
+}
