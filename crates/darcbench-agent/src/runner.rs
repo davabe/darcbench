@@ -458,7 +458,7 @@ impl Watchdog {
             self.consecutive_heavily_contended = 0;
         }
         if self.consecutive_heavily_contended >= EXTERNAL_LOAD_ABORT_SAMPLES {
-            return Some(WatchdogVerdict::Abort(Warning {
+            let warning = Warning {
                 code: WarningCode::ExternalLoad,
                 message: format!(
                     "The watchdog stopped the run at the load ceiling. Residual CPU was at least \
@@ -466,7 +466,12 @@ impl Watchdog {
                      The latest estimate was {external:.0}%. Kernel work or child processes can contribute."
                 ),
                 metric_key: None,
-            }));
+            };
+            // The threshold can be reached on the first tick of a new
+            // module. Preserve the abort on that attempt even if all
+            // preceding warnings belonged to a different module.
+            handle.note_contention(&warning);
+            return Some(WatchdogVerdict::Abort(warning));
         }
 
         if external >= EXTERNAL_LOAD_WARN_PCT {
@@ -3880,6 +3885,39 @@ mod tests {
         };
         assert!(!watchdog.observe(&handle, critical, Some(handle.load_epoch()), None));
         assert!(handle.is_cancelled());
+    }
+
+    #[test]
+    fn the_load_abort_is_retained_if_a_new_attempt_crosses_the_threshold() {
+        let handle = watchdog_handle();
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        let poll = |watchdog: &mut Watchdog| {
+            watchdog.observe(
+                &handle,
+                external(EXTERNAL_LOAD_ABORT_PCT),
+                Some(handle.load_epoch()),
+                None,
+            )
+        };
+        handle.begin_module(ModuleId::new("cpu.mixed").unwrap(), false);
+        for _ in 1..EXTERNAL_LOAD_ABORT_SAMPLES {
+            assert!(poll(&mut watchdog));
+        }
+        let first = handle.finish_module();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].code, WarningCode::ExternalLoad);
+        let second = ModuleId::new("memory.bandwidth").unwrap();
+        handle.begin_module(second.clone(), false);
+        assert!(!poll(&mut watchdog));
+        assert!(handle.is_cancelled());
+        let stopped = handle.finish_module();
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].code, WarningCode::ExternalLoad);
+        assert!(stopped[0].message.contains("stopped"));
+        assert!(matches!(
+            &handle.events_since(None).unwrap().last().unwrap().event,
+            Event::ModuleWarning(w) if w.module == second && w.warning == stopped[0]
+        ));
     }
 
     #[test]
