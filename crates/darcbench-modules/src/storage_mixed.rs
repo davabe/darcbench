@@ -64,6 +64,7 @@ use crate::module::{
     RepetitionPolicy, SafetyClass,
 };
 use crate::workloads::{SplitMix64, CORPUS_SEED};
+use darcbench_inventory::storage::{memory_filesystem, StorageInfo};
 
 /// Workload-definition version. Major bump = results are not comparable.
 pub const VERSION: &str = "3.1.0";
@@ -567,17 +568,6 @@ impl Plan {
 
 fn fits_space(bytes: u64, free: Option<u64>) -> bool {
     free.is_some_and(|n| bytes <= n / 8 && bytes <= n.saturating_sub(FREE_MARGIN))
-}
-
-// Linux UAPI magic.h. Use the statfs type from the file descriptor for
-// enforcement even if the mount table is absent, stale or ambiguous.
-fn memory_filesystem(magic: u32) -> Option<&'static str> {
-    match magic {
-        0x0102_1994 => Some("tmpfs"),
-        0x8584_58f6 => Some("ramfs"),
-        0x9584_58f6 => Some("hugetlbfs"),
-        _ => None,
-    }
 }
 
 fn peak_memory_bytes(fixture_bytes: u64, memory_backed: bool) -> u64 {
@@ -1096,17 +1086,14 @@ impl BenchmarkModule for StorageMixed {
 
     fn estimated_peak_memory_bytes(&self, params: &ModuleParams) -> u64 {
         let bytes = Plan::for_free_space(params.facts.free_scratch_bytes).fixture_bytes;
-        let filesystem = params
-            .scratch_dir
-            .as_deref()
-            .and_then(darcbench_inventory::storage::StorageInfo::existing_directory_or_ancestor)
-            .and_then(|dir| rustix::fs::statfs(dir).ok());
         // Unknown backing is budgeted conservatively. The descriptor check
         // sees the actual mount even if the directory changes after preview.
-        peak_memory_bytes(
-            bytes,
-            filesystem.is_none_or(|fs| memory_filesystem(fs.f_type as u32).is_some()),
-        )
+        let memory_backed = params
+            .scratch_dir
+            .as_deref()
+            .and_then(StorageInfo::memory_backed_for_or_ancestor)
+            .unwrap_or(true);
+        peak_memory_bytes(bytes, memory_backed)
     }
 
     fn estimated_write_volume_bytes(&self, params: &ModuleParams) -> u64 {

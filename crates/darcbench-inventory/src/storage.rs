@@ -221,6 +221,17 @@ const PSEUDO_FILESYSTEMS: &[&str] = &[
     "selinuxfs",
 ];
 
+/// Linux UAPI magic.h. Use the statfs type from the file descriptor for
+/// enforcement even if the mount table is absent, stale or ambiguous.
+pub fn memory_filesystem(magic: u32) -> Option<&'static str> {
+    match magic {
+        0x0102_1994 => Some("tmpfs"),
+        0x8584_58f6 => Some("ramfs"),
+        0x9584_58f6 => Some("hugetlbfs"),
+        _ => None,
+    }
+}
+
 impl StorageInfo {
     pub fn collect(gaps: &mut Vec<Gap>) -> Self {
         let devices = collect_devices();
@@ -287,6 +298,14 @@ impl StorageInfo {
     /// dangling links and failed queries on an existing mount are inconclusive.
     pub fn available_bytes_for_or_ancestor(path: &std::path::Path) -> Option<u64> {
         Self::available_bytes_for(Self::existing_directory_or_ancestor(path)?)
+    }
+
+    /// A tmpfs limit is independent of the cgroup's available memory.
+    /// Check the destination itself, including a separately mounted runs/
+    /// or scratch/ directory. Unknown backing must be budgeted as resident.
+    pub fn memory_backed_for_or_ancestor(path: &std::path::Path) -> Option<bool> {
+        let stat = rustix::fs::statfs(Self::existing_directory_or_ancestor(path)?).ok()?;
+        Some(memory_filesystem(stat.f_type as u32).is_some())
     }
 
     /// Find the existing directory where the next path component would be created.

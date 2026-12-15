@@ -1656,9 +1656,7 @@ impl RunManager {
                     logged,
                     initial_memory,
                     darcbench_inventory::platform::available_memory_now(),
-                    darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(
-                        &results,
-                    ),
+                    crate::evidence_cost::ResultsSpace::at(&results),
                 ) {
                     handle.stop_with_reason(reason);
                     break;

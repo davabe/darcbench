@@ -11,7 +11,7 @@
 //! Nothing here is advisory-only: a [`PreflightFinding`] with `blocking = true`
 //! stops the run. `--force` can override a *warning*, never a blocker.
 
-use crate::evidence_cost::{pass_count, EvidencePlan};
+use crate::evidence_cost::{pass_count, EvidencePlan, ResultsSpace};
 use darcbench_inventory::software::ProductionLikelihood;
 use darcbench_inventory::telemetry::CpuThermals;
 use darcbench_inventory::{cpu::CpuQuota, platform::Scope, Inventory};
@@ -147,7 +147,14 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
         .and(input.params.facts.free_scratch_bytes);
     let mut storage = None;
     let mut estimated_network_bytes = 0u64;
-    let estimated_peak_memory_bytes = plan.working_bytes.saturating_add(evidence.memory);
+    let results = input
+        .state_dir
+        .map(|dir| ResultsSpace::at(&dir.join("runs")))
+        .unwrap_or(ResultsSpace {
+            free: None,
+            memory_backed: true,
+        });
+    let estimated_peak_memory_bytes = plan.peak(evidence, results);
     let mut estimated_write_volume_bytes = 0u64;
     let mut max_safety = SafetyClass::Observational;
 
@@ -242,10 +249,11 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             severity: Severity::Info,
             message: format!(
                 "Planning for about {cycles} passes, including {} MiB of memory for retained \
-                 evidence and {} MiB on disk for results. Actual sizes depend on run length, \
+                 evidence and {} MiB of filesystem space for results. {}Actual sizes depend on run length, \
                  pass rate and diagnostics.",
                 evidence.memory.div_ceil(1 << 20),
-                evidence.output.div_ceil(1 << 20)
+                evidence.output.div_ceil(1 << 20),
+                if results.memory_backed { "Output is also budgeted as resident memory. " } else { "" }
             ),
             blocking: false,
         });
@@ -289,9 +297,7 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
         check_space(
             &mut findings,
             darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(dir),
-            darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(
-                &dir.join("runs"),
-            ),
+            results.free,
             evidence.output,
             scratch_free,
             estimated_bytes_written,

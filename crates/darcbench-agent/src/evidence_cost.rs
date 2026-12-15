@@ -6,6 +6,7 @@
 //! See docs/experiments/2026-12-15-endurance-memory.md.
 
 use crate::runner::{MIN_ENDURANCE_CYCLES, REPLAY_BUFFER};
+use darcbench_inventory::storage::StorageInfo;
 use darcbench_modules::{cpu_mixed, memory_bandwidth, storage_mixed, ModuleParams, Registry};
 use darcbench_protocol::ModuleId;
 use std::time::Duration;
@@ -24,7 +25,8 @@ pub(crate) fn pass_count(target: Duration, seconds: u64) -> u64 {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct EvidencePlan {
     pub(crate) pass_seconds: u64,
-    pub(crate) working_bytes: u64,
+    working_bytes: u64,
+    memory_workload_bytes: u64,
     stream_kib: u64,
     compact_kib: u64,
     events: u64,
@@ -39,6 +41,31 @@ pub(crate) struct EvidenceCost {
     pub(crate) local_json: u64,
 }
 
+/// The results, state and scratch directories may live on separate mounts.
+/// On a RAM filesystem the output coexists with the in-process evidence.
+#[derive(Clone, Copy)]
+pub(crate) struct ResultsSpace {
+    pub(crate) free: Option<u64>,
+    pub(crate) memory_backed: bool,
+}
+
+impl ResultsSpace {
+    pub(crate) fn at(runs: &std::path::Path) -> Self {
+        Self {
+            free: StorageInfo::available_bytes_for_or_ancestor(runs),
+            memory_backed: StorageInfo::memory_backed_for_or_ancestor(runs).unwrap_or(true),
+        }
+    }
+
+    fn resident_bytes(self, output: u64) -> u64 {
+        if self.memory_backed {
+            output
+        } else {
+            0
+        }
+    }
+}
+
 impl EvidencePlan {
     pub(crate) fn new(ids: &[ModuleId], registry: &Registry, params: &ModuleParams) -> Self {
         let mut plan = Self::default();
@@ -47,9 +74,11 @@ impl EvidencePlan {
                 plan.pass_seconds = plan
                     .pass_seconds
                     .saturating_add(module.estimated_duration_s(params));
-                plan.working_bytes = plan
-                    .working_bytes
-                    .max(module.estimated_peak_memory_bytes(params));
+                let bytes = module.estimated_peak_memory_bytes(params);
+                plan.working_bytes = plan.working_bytes.max(bytes);
+                if id.as_str() == memory_bandwidth::MODULE_ID {
+                    plan.memory_workload_bytes = bytes;
+                }
             }
             // KiB for non-telemetry events and compact module results, then
             // event slots. Endurance uses one warm-up and five repetitions.
@@ -118,6 +147,12 @@ impl EvidencePlan {
         }
     }
 
+    /// The work buffers have been released by the time files are written.
+    pub(crate) fn peak(self, cost: EvidenceCost, results: ResultsSpace) -> u64 {
+        cost.memory
+            .saturating_add(self.working_bytes.max(results.resident_bytes(cost.output)))
+    }
+
     /// Reserve for the next pass against both original headroom and live
     /// availability. A live cgroup reading already accounts for prior passes.
     pub(crate) fn check_next(
@@ -127,18 +162,18 @@ impl EvidencePlan {
         logged_bytes: u64,
         initial_memory: u64,
         live_memory: u64,
-        free_results: Option<u64>,
+        results: ResultsSpace,
     ) -> Result<(), &'static str> {
         let completed = u64::from(completed);
         let current = self.cost(completed, elapsed.as_secs());
-        let next = self.cost(
+        let mut next = self.cost(
             completed + 1,
             elapsed.as_secs().saturating_add(self.pass_seconds),
         );
         let overflow = logged_bytes.saturating_sub(current.stream);
-        let total = next
-            .memory
-            .saturating_add(self.working_bytes)
+        next.output = next.output.saturating_add(overflow);
+        let total = self
+            .peak(next, results)
             .saturating_add(overflow.saturating_mul(2));
         let exceeds = |bytes: u64, available: u64| {
             available == 0
@@ -149,17 +184,23 @@ impl EvidencePlan {
         }
         // Work and finalisation run sequentially. Keep space for the larger
         // of the two and the additional evidence from this pass.
-        let additional = next
-            .memory
-            .saturating_sub(current.memory)
-            .saturating_add(self.working_bytes.max(next.local_json));
+        let growth = next.memory.saturating_sub(current.memory);
+        // Check the smaller RAM-module ceiling before any earlier workload
+        // can reserve storage or write a fixture. Recheck it at dispatch too.
+        if self.memory_workload_bytes as f64
+            > live_memory.saturating_sub(growth) as f64 * memory_bandwidth::MEMORY_BUDGET_FRACTION
+        {
+            return Err("Another cycle would exceed the 25% memory workload budget after allowing for evidence growth.");
+        }
+        let commit = next
+            .local_json
+            .saturating_add(results.resident_bytes(next.output));
+        let additional = growth.saturating_add(self.working_bytes.max(commit));
         if exceeds(additional, live_memory) {
             return Err("Insufficient live memory to run another cycle and save the evidence.");
         }
-        let required = crate::preflight::MIN_FREE_BYTES
-            .saturating_add(next.output)
-            .saturating_add(overflow);
-        if free_results.is_none_or(|available| available < required) {
+        let required = crate::preflight::MIN_FREE_BYTES.saturating_add(next.output);
+        if results.free.is_none_or(|available| available < required) {
             return Err(
                 "Cannot confirm space for another cycle and the results filesystem reserve.",
             );
@@ -207,10 +248,22 @@ mod tests {
             stream_kib: 40,
             compact_kib: 16,
             events: 80,
+            memory_workload_bytes: 0,
         };
         let free = crate::preflight::MIN_FREE_BYTES + plan.cost(3, 48).output;
         let check = |cycles, logged, now, free| {
-            plan.check_next(cycles, Duration::from_secs(32), logged, 64 * MIB, now, free)
+            let results = ResultsSpace {
+                free,
+                memory_backed: false,
+            };
+            plan.check_next(
+                cycles,
+                Duration::from_secs(32),
+                logged,
+                64 * MIB,
+                now,
+                results,
+            )
         };
         assert!(check(2, 0, 40 * MIB, Some(free)).is_ok());
         assert!(check(2, 0, 40 * MIB, Some(free - 1)).is_err());
@@ -222,6 +275,66 @@ mod tests {
         assert!(check(2, 12 * MIB, 256 * MIB, Some(u64::MAX)).is_err());
         assert!(check(100, 0, 256 * MIB, Some(u64::MAX)).is_err());
         assert!(check(2, 0, 256 * MIB, Some(u64::MAX)).is_ok());
+    }
+
+    #[test]
+    fn memory_backed_results_charge_the_whole_stream_at_commit() {
+        let plan = EvidencePlan {
+            pass_seconds: 16,
+            working_bytes: 20 * MIB,
+            memory_workload_bytes: 0,
+            stream_kib: 40,
+            compact_kib: 16,
+            events: 80,
+        };
+        let disk = ResultsSpace {
+            free: Some(5 << 30),
+            memory_backed: false,
+        };
+        let ram = ResultsSpace {
+            memory_backed: true,
+            ..disk
+        };
+        let cost = plan.cost(512, 30_016);
+        assert!(cost.output > plan.working_bytes);
+        assert_eq!(plan.peak(cost, disk), cost.memory + plan.working_bytes);
+        assert_eq!(plan.peak(cost, ram), cost.memory + cost.output);
+        let short = plan.project(Duration::from_secs(120));
+        assert_eq!(plan.peak(short, ram), plan.peak(short, disk));
+        let check = |results, live| {
+            plan.check_next(
+                511,
+                Duration::from_secs(30_000),
+                40 * MIB,
+                1024 * MIB,
+                live,
+                results,
+            )
+        };
+        assert!(check(disk, 34 * MIB).is_ok());
+        assert!(check(ram, 34 * MIB).is_err_and(|why| why.contains("live memory")));
+        assert!(check(ram, 256 * MIB).is_ok());
+    }
+
+    #[test]
+    fn the_memory_module_budget_applies_before_any_part_of_a_pass() {
+        let plan = EvidencePlan {
+            pass_seconds: 48,
+            working_bytes: 120 * MIB,
+            memory_workload_bytes: 120 * MIB,
+            stream_kib: 128,
+            compact_kib: 64,
+            events: 208,
+        };
+        let disk = ResultsSpace {
+            free: Some(16 << 30),
+            memory_backed: false,
+        };
+        let check = |live| plan.check_next(0, Duration::ZERO, 0, 512 * MIB, live, disk);
+        assert!(check(256 * MIB).is_err_and(|why| why.contains("25%")));
+        let growth = plan.cost(1, 48).memory - plan.cost(0, 0).memory;
+        assert!(check(480 * MIB + growth).is_ok());
+        assert!(check(480 * MIB + growth - 1).is_err());
     }
 
     #[test]
