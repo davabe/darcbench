@@ -342,6 +342,7 @@ export interface Inventory {
     distribution_version: string | null;
     architecture: string;
     cgroup_cpu_limit: number | null;
+    cgroup_cpu_budgets?: { quota_us: number; period_us: number; burst_us?: number | null }[];
     load1: number | null;
     running_as_root: boolean;
     cloud_hint: string | null;
@@ -350,6 +351,8 @@ export interface Inventory {
     model: string | null;
     vendor: string | null;
     logical_cpus: number;
+    affinity_cpu_count?: number;
+    proc_stat_cpu_count?: number;
     physical_cores: number | null;
     sockets: number | null;
     governor: string | null;

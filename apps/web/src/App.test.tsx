@@ -28,7 +28,8 @@ function json(body: unknown, status = 200) {
 }
 
 /** The agent, as far as the dashboard's startup can see it. */
-function agent({ sessionStatus = 200, active = false, preview = preflightCompleted(0) as PreflightCompleted,
+function agent({ sessionStatus = 200, active = false, inventory = null as object | null,
+  preview = preflightCompleted(0) as PreflightCompleted,
   startStatus = 202, previewStatus = 200 } = {}) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(String(input), window.location.href).pathname.replace(/^\/darcbench\//, '/');
@@ -42,7 +43,7 @@ function agent({ sessionStatus = 200, active = false, preview = preflightComplet
       case '/api/v1/profiles':
         return json({ profiles: PROFILES });
       case '/api/v1/inventory':
-        return json({ inventory: null, redacted: true, performance_digest: '' });
+        return json({ inventory, redacted: true, performance_digest: '' });
       case '/api/v1/preflight':
         return previewStatus === 200 ? json(preview) : json({ message: 'Plan rejected' }, previewStatus);
       case '/api/v1/runs':
@@ -69,6 +70,28 @@ beforeEach(() => {
 });
 
 describe('startup', () => {
+  it.each([
+    [0.001, [{ quota_us: 1000, period_us: 1000000 }], false, '0.001 CPU'],
+    [null, [], false, 'No visible limit'],
+    [null, undefined, true, 'Unresolved'],
+    [null, undefined, false, 'Not recorded'],
+  ] as const)('separates CPU workers, placement, counter scope and quota (%s, %j, %s)', async (quota, budgets, gap, label) => {
+    vi.stubGlobal('fetch', agent({ inventory: {
+      platform: { scope: 'container', cgroup_cpu_limit: quota, cgroup_cpu_budgets: budgets },
+      cpu: { logical_cpus: 1, affinity_cpu_count: 8, proc_stat_cpu_count: 64, physical_cores: 4 },
+      memory: { total_bytes: 2 ** 30 }, software: { production_signals: [] },
+      gaps: gap ? [{ field: 'platform.cgroup_cpu_limit' }] : [],
+    } }));
+    await renderApp();
+    await screen.findByText('This machine');
+    const fact = (name: string) => screen.getByText(name).nextElementSibling?.textContent;
+    expect(fact('Worker limit')).toBe('1');
+    expect(fact('Allowed logical CPUs')).toBe('8');
+    expect(fact('System CPU counters')).toBe('64');
+    expect(fact('Physical cores')).toBe('4');
+    expect(fact('cgroup CPU limit')).toBe(label);
+  });
+
   it('exchanges the token for a session before anything else, then scrubs it from the URL', async () => {
     window.history.replaceState({}, '', '/#token=s3cret');
     const fetchMock = agent();

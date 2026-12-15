@@ -16,6 +16,12 @@ import { useRunStream } from './useRunStream';
 
 type Phase = 'connecting' | 'ready' | 'error';
 
+function quotaDescription({ platform, gaps }: Inventory): string {
+  if (gaps.some((gap) => gap.field === 'platform.cgroup_cpu_limit')) return 'Unresolved';
+  if (platform.cgroup_cpu_limit != null) return `${platform.cgroup_cpu_limit} CPU`;
+  return platform.cgroup_cpu_budgets?.length === 0 ? 'No visible limit' : 'Not recorded';
+}
+
 export default function App() {
   const [phase, setPhase] = useState<Phase>('connecting');
   const [error, setError] = useState<string | null>(null);
@@ -162,11 +168,24 @@ export default function App() {
               <dd>{inventory.cpu.model ?? 'unknown'}</dd>
             </div>
             <div>
-              <dt>Topology</dt>
-              <dd>
-                {inventory.cpu.logical_cpus} logical
-                {inventory.cpu.physical_cores ? ` / ${inventory.cpu.physical_cores} physical` : ''}
-              </dd>
+              <dt>Worker limit</dt>
+              <dd>{inventory.cpu.logical_cpus}</dd>
+            </div>
+            <div>
+              <dt>Allowed logical CPUs</dt>
+              <dd>{inventory.cpu.affinity_cpu_count ?? 'unknown'}</dd>
+            </div>
+            <div>
+              <dt>System CPU counters</dt>
+              <dd>{inventory.cpu.proc_stat_cpu_count ?? 'unknown'}</dd>
+            </div>
+            <div>
+              <dt>Physical cores</dt>
+              <dd>{inventory.cpu.physical_cores ?? 'unknown'}</dd>
+            </div>
+            <div>
+              <dt>cgroup CPU limit</dt>
+              <dd>{quotaDescription(inventory)}</dd>
             </div>
             <div>
               <dt>Memory</dt>
@@ -195,7 +214,7 @@ export default function App() {
           )}
           {inventory.software.production_signals.length > 0 && (
             <p className="muted">
-              Production signals: {inventory.software.production_signals.join('; ')}
+              Production signals include {inventory.software.production_signals.join(', ')}.
             </p>
           )}
         </section>
