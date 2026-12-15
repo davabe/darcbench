@@ -5,6 +5,7 @@
 //! through a generic JSON tree first would also lose duplicate object keys.
 
 use std::fmt;
+use std::io::{self, Write};
 
 use darcbench_protocol::ModuleResult;
 use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
@@ -22,6 +23,11 @@ impl Bundle {
         // Keep historical mount data only inside this local comparison. Other
         // private fields must match the redacted values that were signed.
         darcbench_inventory::redact::with_legacy_mounts(|| {
+            // Most inputs came directly from the agent. An exact match to
+            // what the typed serializer produces proves no field was lost.
+            if matches_agent_encoding(&bundle, bytes.trim_ascii()) {
+                return Ok(());
+            }
             // As in the canonical writer, avoid a second JSON tree containing
             // every repetition from every cycle of an Endurance run.
             let modules = std::mem::take(&mut bundle.modules);
@@ -33,6 +39,31 @@ impl Bundle {
         })?;
         Ok(bundle)
     }
+}
+
+/// Compare in place without allocating another potentially large document.
+/// A different spelling falls through to the order-independent check below.
+fn matches_agent_encoding(bundle: &Bundle, bytes: &[u8]) -> bool {
+    struct Compare<'a>(&'a [u8]);
+
+    impl Write for Compare<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.strip_prefix(buf).ok_or(io::ErrorKind::InvalidData)?;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut output = Compare(bytes);
+    let result = if bytes.starts_with(b"{\n") {
+        serde_json::to_writer_pretty(&mut output, bundle)
+    } else {
+        serde_json::to_writer(&mut output, bundle)
+    };
+    result.is_ok() && output.0.is_empty()
 }
 
 enum Expected<'a> {
@@ -178,6 +209,24 @@ mod tests {
             let bundle = Bundle::from_json(&bytes).expect("lossless");
             bundle.verify_signature().expect("signature");
         }
+    }
+
+    #[test]
+    fn exact_encoding_requires_the_entire_document_and_current_redaction() {
+        let mut bundle = Bundle::from_json(ORIGINAL.as_bytes()).expect("historical input");
+        bundle.environment.redact_for_signing();
+        for mut bytes in [
+            serde_json::to_vec(&bundle).expect("compact"),
+            serde_json::to_vec_pretty(&bundle).expect("pretty"),
+        ] {
+            assert!(matches_agent_encoding(&bundle, &bytes));
+            assert!(!matches_agent_encoding(&bundle, &bytes[..bytes.len() - 1]));
+            bytes.push(b'}');
+            assert!(!matches_agent_encoding(&bundle, &bytes));
+        }
+        let mut different = serde_json::to_vec(&bundle).expect("compact");
+        different[1] = b' ';
+        assert!(!matches_agent_encoding(&bundle, &different));
     }
 
     #[test]
