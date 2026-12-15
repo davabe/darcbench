@@ -190,7 +190,8 @@ impl ComparabilityStatus {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PruneOutcome {
     pub(crate) removed: Vec<String>,
-    /// Runs the policy selected but that could not be removed, with the reason.
+    /// Runs for which cleanup failed. An index failure after successful
+    /// removal also appears in `removed`, reflecting the filesystem outcome.
     ///
     /// Collected rather than raised, because a prune that stops on the first
     /// failure has already deleted everything before it and then reports only
@@ -1348,8 +1349,9 @@ impl RunIndex {
                 // The row goes only once the directory is actually gone, so a
                 // failure leaves the run listed rather than invisible-but-present.
                 if let Err(error) = self.forget(&run.run_id) {
-                    outcome.failed.push((run.run_id.clone(), error.to_string()));
-                    continue;
+                    outcome.failed.push((run.run_id.clone(), format!(
+                        "Artifacts removed but the index update failed. Reconcile the index before pruning again. {error}"
+                    )));
                 }
             }
             outcome.bytes_freed += bytes;
@@ -2767,6 +2769,58 @@ mod tests {
 
     /// Retention never deletes evidence of a failure, and never deletes
     /// anything at all without being told what to select.
+    #[test]
+    fn a_failed_index_delete_keeps_the_filesystem_outcome_visible() {
+        let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&root).unwrap();
+        let key = AgentKey::load_or_create(&root.join("agent.key")).unwrap();
+        let manager = crate::runner::RunManager::new(root.clone(), std::sync::Arc::new(key));
+        let old = manager.publish_test_run(60);
+        let newest = manager.publish_test_run(0);
+        let index = manager.index();
+        index
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON runs
+             BEGIN SELECT RAISE(ABORT, 'test index failure'); END;",
+            )
+            .unwrap();
+        let outcome = index
+            .prune(
+                &root.join("runs"),
+                RetentionPolicy {
+                    keep_last: Some(1),
+                    older_than_days: None,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!manager.run_dir(&old).exists());
+        assert!(manager.run_dir(&newest).exists());
+        assert!(index.get(old.as_str()).unwrap().is_some());
+        drop(manager);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].0, old.to_string());
+        assert!(outcome.failed[0].1.contains("test index failure"));
+        assert_eq!(outcome.removed, [old.to_string()]);
+        assert!(outcome.bytes_freed > 0);
+        for json in [false, true] {
+            let mut output = Vec::new();
+            let status =
+                crate::report_prune(&crate::Style::new(false), &outcome, true, json, &mut output)
+                    .unwrap();
+            assert_eq!(status, 1);
+            if json {
+                let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(document["removed"][0], old.as_str());
+                assert_eq!(document["failed"][0]["run_id"], old.as_str());
+                assert_eq!(document["bytes_freed"], outcome.bytes_freed);
+            }
+        }
+    }
+
     #[test]
     fn pruning_keeps_invalid_runs_and_refuses_an_empty_policy() {
         let root = std::env::temp_dir().join(format!(

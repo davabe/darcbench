@@ -1228,11 +1228,21 @@ fn prune(
     }
     let runs_dir = state_dir.join("runs");
     let outcome = index.prune(&runs_dir, policy, !confirm)?;
+    report_prune(style, &outcome, confirm, cli.json, io::stdout().lock())
+}
 
-    if cli.json {
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
+fn report_prune(
+    style: &Style,
+    outcome: &index::PruneOutcome,
+    confirm: bool,
+    json: bool,
+    mut out: impl Write,
+) -> Result<i32> {
+    let exit = i32::from(!outcome.failed.is_empty());
+    if json {
+        serde_json::to_writer(
+            &mut out,
+            &serde_json::json!({
                 "applied": confirm,
                 "removed": outcome.removed,
                 "retained_as_evidence": outcome.retained_as_evidence,
@@ -1240,56 +1250,46 @@ fn prune(
                     "run_id": run_id, "error": error,
                 })).collect::<Vec<_>>(),
                 "bytes_freed": outcome.bytes_freed,
-            }))?
-        );
-        return Ok(0);
+            }),
+        )?;
+        writeln!(out)?;
+        return Ok(exit);
     }
 
     let verb = if confirm { "Removed" } else { "Would remove" };
-    println!(
+    writeln!(
+        out,
         "{} {} run(s), freeing {:.1} MiB.",
         verb,
         outcome.removed.len(),
         outcome.bytes_freed as f64 / (1024.0 * 1024.0),
-    );
+    )?;
     for run_id in &outcome.removed {
-        println!("  {run_id}");
+        writeln!(out, "  {run_id}")?;
     }
     if !outcome.retained_as_evidence.is_empty() {
-        println!();
-        println!(
-            "{}",
-            style.dim(
-                "Kept despite the policy, because an invalid result is evidence of why a run \
-                 failed:"
-            )
-        );
+        writeln!(out, "\n{}", style.dim("Kept as evidence of invalid runs"))?;
         for run_id in &outcome.retained_as_evidence {
-            println!("  {run_id}");
+            writeln!(out, "  {run_id}")?;
         }
     }
     if !outcome.failed.is_empty() {
-        println!();
         eprintln!(
             "{}",
             style.yellow(&format!(
-                "{} run(s) selected by the policy could not be removed:",
+                "Cleanup was incomplete for {} run(s).",
                 outcome.failed.len()
             ))
         );
         for (run_id, error) in &outcome.failed {
-            eprintln!("  {run_id}: {error}");
+            eprintln!("  {run_id}  {error}");
         }
     }
     if !confirm && !outcome.removed.is_empty() {
-        println!();
-        println!("{}", style.dim("Re-run with --confirm to apply."));
+        writeln!(out, "\n{}", style.dim("Re-run with --confirm to apply."))?;
     }
-    // Non-zero when the policy did not fully apply: a script that prunes on a
-    // schedule has to be able to tell.
-    Ok(if outcome.failed.is_empty() { 0 } else { 1 })
+    Ok(exit)
 }
-
 fn report(
     cli: &Cli,
     state_dir: &std::path::Path,
