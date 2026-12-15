@@ -32,11 +32,8 @@ pub struct Summary {
     pub ci95: Option<(f64, f64)>,
     /// Median absolute deviation: the median of `|value - median|`.
     ///
-    /// The robust counterpart to [`Summary::stddev`], and the one
-    /// [`Summary::is_unstable`] asks. A standard deviation is moved a long way
-    /// by one distant sample; a MAD is not moved at all until half of them
-    /// move, which is the property that matters when the number being judged is
-    /// a median.
+    /// The robust counterpart to [`Summary::stddev`]. A tight majority can
+    /// keep this small even when a second performance band is far away.
     ///
     /// `None` for fewer than three samples, where a median of deviations says
     /// nothing. Skipped when absent so that adding it left the canonical form -
@@ -80,35 +77,15 @@ impl Summary {
         Some((1.4826 * mad / self.median).abs())
     }
 
-    /// Whether these repetitions were too unsteady for the value to be compared
-    /// against another machine's.
+    /// Whether dispersion crosses the module's stability threshold.
     ///
-    /// The coefficient of variation alone was answering a different question.
-    /// It is `stddev / mean`, so a single slow repetition out of eleven moves it
-    /// enormously - while the median the metric actually reports does not move
-    /// at all. Measured on the published corpus: `latency_read_4k.p99` came back
-    /// with a CV of 137% and a median determined to within 5.3%, and that run
-    /// was downgraded to `Partial` on the strength of the 137%.
+    /// A high CV must be corroborated by scaled relative MAD (n >= 3), or
+    /// by the relative median interval for older records without MAD. Use
+    /// CV alone when neither is available. Missing CV cannot trip the rule.
     ///
-    /// So a metric is unstable only when *both* say so: the spread is wide and
-    /// the median is genuinely poorly determined. A wide spread around a
-    /// well-determined median is a distribution with a tail, which is a fact
-    /// about the device or the network and not a reason to refuse the
-    /// measurement.
-    ///
-    /// This is deliberately a narrowing: every metric it clears was already
-    /// being flagged, and each is cleared for the stated reason that the
-    /// reported value is solid. It never flags anything the CV bound did not.
-    ///
-    /// The interval needs `n >= 6`, so short profiles fall back to the CV
-    /// alone: the old behaviour, applied where there is not enough evidence to
-    /// do better rather than everywhere.
-    ///
-    /// Checked against the corpus in `docs/FIELD-EVIDENCE.md`: it clears
-    /// `latency_read_4k.p99` (CV 137%, CI 5.3%) and `throughput.medium`
-    /// (CV 23%, CI 1.7%), and still flags `ttfb.mean` on a host where the whole
-    /// distribution is wide (CV 53%, CI 56%) rather than one repetition being
-    /// slow.
+    /// A negative result does not establish stationarity or precision.
+    /// A tightly clustered majority can mask another band of observations.
+    /// See [`separated_band_switches`] for a separate descriptive screen.
     pub fn is_unstable(&self, bound: f64) -> bool {
         let Some(cv) = self.cv else {
             return false;
@@ -135,6 +112,42 @@ impl Summary {
             None => true,
         }
     }
+}
+
+/// Minimum series length for the exploratory spread screens.
+pub const MIN_SPREAD_SAMPLES: usize = 5;
+/// Lower bound on the gap between two bands, also used to flag wide middles.
+pub const WIDE_RATIO: f64 = 1.25;
+
+/// Count transitions between two separated bands in consecutive observations.
+///
+/// Each band needs at least two values and a quarter of the series. Its
+/// maximum may exceed its minimum by at most 15%. The high band must start
+/// at least 25% above the top of the low band. These exploratory thresholds
+/// describe the observed sequence only. They do not change the score or
+/// establish a population model. Callers must exclude warm-ups and withhold
+/// the label across failed attempts or missing observations.
+pub fn separated_band_switches(values: &[f64]) -> Option<usize> {
+    let n = values.len();
+    if n < MIN_SPREAD_SAMPLES || values.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let support = n.div_ceil(4).max(2);
+    for split in support..=n - support {
+        let low = sorted[split - 1];
+        let high = sorted[split];
+        if high / low >= WIDE_RATIO && low / sorted[0] <= 1.15 && sorted[n - 1] / high <= 1.15 {
+            return Some(
+                values
+                    .windows(2)
+                    .filter(|w| (w[0] >= high) != (w[1] >= high))
+                    .count(),
+            );
+        }
+    }
+    None
 }
 
 pub fn summarize(samples: &[f64]) -> Option<Summary> {
@@ -613,6 +626,31 @@ mod tests {
         assert!(checked > 100, "the sweep must actually cover something");
     }
     use super::*;
+
+    #[test]
+    fn separated_bands_keep_order_and_require_support_on_both_sides() {
+        let copy = [18.108, 17.797, 37.929, 18.597, 39.722, 18.755, 18.963];
+        assert!(!summarize(&copy).unwrap().is_unstable(0.15));
+        assert_eq!(separated_band_switches(&copy), Some(4));
+        assert_eq!(
+            separated_band_switches(&[125., 125., 100., 100., 100.]),
+            Some(1)
+        );
+        assert_eq!(separated_band_switches(&[10., 20., 10., 20.]), None);
+        assert_eq!(separated_band_switches(&[10., 20., 10., 10., 10.]), None);
+        assert_eq!(separated_band_switches(&[10., 20., 10., 20., 12.]), None);
+        assert_eq!(separated_band_switches(&[10., 12., 10., 12., 10.]), None);
+        assert_eq!(
+            separated_band_switches(&[10., 20., 10., 20., 10., 10., 10., 10., 10.]),
+            None
+        );
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                separated_band_switches(&[10., 20., 10., 20., invalid]),
+                None
+            );
+        }
+    }
 
     fn approx(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-9, "{a} != {b}");

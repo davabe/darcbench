@@ -4,12 +4,9 @@
 //!
 //! Five workloads (see [`crate::workloads`]) run in two shapes:
 //!
-//! * **single** - one thread. Measures per-core performance, which is what
-//!   determines PHP request latency, single-query database work and the
-//!   critical path of almost every web request.
-//! * **multi** - one independent copy of the workload per logical CPU,
-//!   throughput style. Measures aggregate capacity, which is what determines
-//!   how many concurrent requests a machine can absorb.
+//! * **single** runs on one unpinned thread.
+//! * **multi** runs independent copies on the effective number of workers.
+//!   It measures aggregate throughput including launch and join costs.
 //!
 //! Reporting both, separately, is deliberate: a 32-vCPU shared-CPU instance and
 //! a 4-core high-frequency machine can have identical multi-core throughput and
@@ -37,7 +34,7 @@ use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
 use darcbench_protocol::stats::{metric_outlier_indices, summarize};
 use darcbench_protocol::ModuleId;
 
-use crate::harness::{calibrate_with, Repetitions};
+use crate::harness::{try_calibrate_with, Repetitions};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
     RepetitionPolicy, SafetyClass,
@@ -53,7 +50,15 @@ use crate::workloads::{cpu_workloads, Workload};
 /// `docs/BENCHMARK-MODULE-SPEC.md`.
 /// Version 1.1 records bounded repeat sampling. The kernel, units, corpus,
 /// per-repetition sizing and score anchors are unchanged.
-pub const VERSION: &str = "1.1.0";
+/// Version 1.1.1 requires complete work and matching worker checksums.
+/// The operations, work per iteration and scoring units remain unchanged.
+pub const VERSION: &str = "1.1.1";
+
+const DIRECTION: Direction = Direction::HigherIsBetter;
+
+fn shapes(threads: usize) -> [(&'static str, usize); 2] {
+    [("single", 1), ("multi", threads)]
+}
 
 #[derive(Debug)]
 pub struct CpuMixed {
@@ -72,6 +77,17 @@ impl Default for CpuMixed {
 pub const MODULE_ID: &str = "cpu.mixed";
 
 impl CpuMixed {
+    /// Inspect the producer's metric alphabet without timing any kernels.
+    pub fn metric_specs() -> Vec<(String, &'static str, Direction)> {
+        let mut specs = Vec::new();
+        for work in cpu_workloads() {
+            for (shape, _) in shapes(1) {
+                specs.push((format!("{}.{shape}", work.key()), work.unit(), DIRECTION));
+            }
+        }
+        specs
+    }
+
     pub fn new() -> Self {
         // Justified `expect`: `MODULE_ID` is a compile-time constant whose
         // validity under the ModuleId grammar is asserted by a unit test in
@@ -96,24 +112,14 @@ impl CpuMixed {
                           released when it returns."
                     .to_string(),
                 validation: vec![
-                    "Every workload must produce at least 5 measured repetitions.".to_string(),
-                    "Repetitions shorter than 20 ms are rejected as timer-noise dominated."
-                        .to_string(),
-                    "Coefficient of variation above 0.15 raises a high-variance warning and \
-                     downgrades the result to Degraded."
-                        .to_string(),
+                    "Every worker must complete all calibrated iterations and return the same checksum.".to_string(),
+                    "Measured repetitions under 20 ms are retained with a validation warning.".to_string(),
+                    "A high-variance warning requires both CV and relative MAD above 0.15.".to_string(),
                 ],
                 limitations: vec![
-                    "Measures the CPU as the operating system presents it. Inside a container \
-                     or a cgroup-limited VM the result describes that sandbox, not the host."
-                        .to_string(),
-                    "Does not use hand-written SIMD; it measures what a normal optimised \
-                     program achieves, including whatever the compiler auto-vectorises."
-                        .to_string(),
-                    "Multi-threaded shapes measure throughput, not parallel speed-up of a \
-                     single problem, so they do not capture inter-core latency or lock \
-                     contention."
-                        .to_string(),
+                    "Results describe the process under its current affinity, quota and scheduler constraints.".to_string(),
+                    "The SHA-256 library can dispatch to hardware acceleration. Instruction availability alone does not establish the executed path.".to_string(),
+                    "Multi-threaded rates include launch skew, worker creation and joins. Independent jobs share one wall-clock window.".to_string(),
                 ],
                 comparability: vec![
                     "module.version".to_string(),
@@ -146,14 +152,26 @@ impl BenchmarkModule for CpuMixed {
         (reps_total * params.target_rep_ms).div_ceil(1000)
     }
 
+    fn estimated_peak_memory_bytes(&self, params: &ModuleParams) -> u64 {
+        // The input corpora stay resident together. Each worker privately
+        // sorts a 2 MiB copy. Allow that much again per worker for stack,
+        // codec buffers and allocator retention across sequential shapes.
+        let sort_bytes = (crate::workloads::IntegerSort::ELEMENTS * size_of::<u64>()) as u64;
+        (16_u64 << 20)
+            .saturating_add((params.effective_threads() as u64).saturating_mul(2 * sort_bytes))
+    }
+
     fn run(
         &self,
         params: &ModuleParams,
         reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
+        if reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
         let workloads = cpu_workloads();
         let threads = params.effective_threads();
-        let shapes: [(&str, usize); 2] = [("single", 1), ("multi", threads)];
+        let shapes = shapes(threads);
 
         let total_units = (workloads.len() * shapes.len()) as f64;
         let mut completed_units = 0.0f64;
@@ -181,13 +199,13 @@ impl BenchmarkModule for CpuMixed {
                     serde_json::Value::from(iterations),
                 );
 
-                let outcome = repetitions.measure(
+                let outcome = repetitions.try_measure(
                     reporter,
                     &metric_key,
                     workload.unit(),
                     completed_units,
                     total_units,
-                    |_| time_shape(workload.as_ref(), shape_threads, iterations),
+                    |_| time_shape(workload.as_ref(), shape_threads, iterations, reporter),
                 )?;
                 warnings.extend(outcome.warnings);
 
@@ -199,9 +217,7 @@ impl BenchmarkModule for CpuMixed {
                         let warning = Warning {
                             code: WarningCode::HighVariance,
                             message: format!(
-                                "`{metric_key}` varied by {:.1}% between repetitions (bound {:.0}%). \
-                                 On shared infrastructure this usually means CPU steal or a noisy \
-                                 neighbour rather than a measurement fault.",
+                                "`{metric_key}` had a CV of {:.1}%. Both CV and relative MAD exceeded {:.0}%.",
                                 cv * 100.0,
                                 self.manifest.stability_cv_bound * 100.0
                             ),
@@ -215,7 +231,7 @@ impl BenchmarkModule for CpuMixed {
                 metrics.push(Metric {
                     label: format!("{} ({shape_name})", workload.label()),
                     unit: workload.unit().to_string(),
-                    direction: Direction::HigherIsBetter,
+                    direction: DIRECTION,
                     value: summary.median,
                     outliers: metric_outlier_indices(&outcome.samples, 3.5),
                     summary,
@@ -229,9 +245,6 @@ impl BenchmarkModule for CpuMixed {
             }
         }
 
-        // Scaling efficiency: how much of the theoretical N-thread throughput
-        // the machine actually delivers. Below ~0.5 on a dedicated-vCPU plan
-        // is a strong hint of SMT saturation, thermal limits or oversubscription.
         let mut context = serde_json::Map::new();
         context.insert("threads".into(), serde_json::Value::from(threads));
         context.insert("shape_single_threads".into(), serde_json::Value::from(1));
@@ -245,23 +258,22 @@ impl BenchmarkModule for CpuMixed {
             )),
         );
         context.insert("sampling".into(), repetitions.evidence());
+        context.insert("target_rep_ms".into(), params.target_rep_ms.into());
+        context.insert(
+            "timing".into(),
+            "wall_clock_including_worker_launch_and_join".into(),
+        );
         context.insert("calibration".into(), serde_json::Value::Object(calibration));
 
-        // Which hardware paths this CPU offered the workloads, and a warning
-        // for the one that moves a metric by more than the machine does.
         let dispatch = isa_dispatch();
         if dispatch
-            .get("sha")
-            .is_some_and(|v| v == &serde_json::Value::Bool(false))
+            .get("sha256_acceleration_eligible")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
         {
             let warning = Warning {
                 code: WarningCode::Informational,
-                message: "This CPU has no SHA extensions, so `crypto_sha256` ran in software. \
-                          Measured across three hosts without them, that is roughly a sevenfold \
-                          difference on this metric alone - larger than the gap between the \
-                          hosts themselves. It is a real property of the silicon and it is \
-                          scored as measured, but a Compute score compared against a machine \
-                          that has them is being compared partly on one instruction."
+                message: "The default SHA-256 backend lacks a prerequisite for hardware acceleration here. Compare the recorded instruction features when interpreting Compute scores."
                     .to_string(),
                 metric_key: Some("crypto_sha256.single".to_string()),
             };
@@ -276,9 +288,7 @@ impl BenchmarkModule for CpuMixed {
                 let warning = Warning {
                     code: WarningCode::Informational,
                     message: format!(
-                        "Multi-threaded throughput reached only {:.0}% of {threads}x the \
-                         single-thread result. Expected on SMT and on shared-vCPU plans; \
-                         unexpected on dedicated cores.",
+                        "Mean multi-thread throughput relative to {threads} times single-thread throughput was {:.0}%. This ratio alone cannot identify the cause.",
                         efficiency * 100.0
                     ),
                     metric_key: None,
@@ -296,101 +306,147 @@ impl BenchmarkModule for CpuMixed {
     }
 }
 
-/// Instruction-set extensions the running process can actually dispatch to,
-/// as reported by the CPU rather than by `/proc`.
-///
-/// Queried here and not taken from [`MachineFacts`] deliberately. The inventory
-/// records the flags the *kernel* advertises; what decides which code path a
-/// workload takes is what the CPU answers when the process asks, and on a
-/// machine where those differ - a hypervisor masking a feature, a kernel
-/// command line disabling one - the second is the one that explains the number.
-/// It is a question about this CPU, not a read of the host, so it keeps this
-/// crate's promise to touch nothing outside the workload.
-///
-/// Recorded because two of these move a metric further than the hardware does.
-/// `sha` is the sharpest: `sha2` dispatches to the SHA extensions when they are
-/// present, and three hosts without them measured 192-289 MiB/s single-threaded
-/// where the DARC-REF-1 anchor - set on a CPU that has them - is 1900. That is a
-/// ~7x step on one instruction, inside a metric weighted like any other in
-/// Compute. `docs/FIELD-EVIDENCE.md` has the corpus and the arithmetic.
-///
-/// Disclosed, not corrected. A CPU with SHA extensions really does hash seven
-/// times faster, and normalising that away would be inventing a machine nobody
-/// owns. What was wrong was that nothing in the bundle said which path had run,
-/// so a reader could not tell a slow CPU from a CPU missing one instruction.
+/// Report feature eligibility for the locked sha2 0.10.9 dependency.
+/// These observations are not a trace of the path selected at run time.
 fn isa_dispatch() -> serde_json::Map<String, serde_json::Value> {
-    // `mut` is needed on x86_64 and unused everywhere else, because the only
-    // writer is the `cfg`-gated block below. Without the allow, `-D warnings`
-    // fails the build on every non-x86_64 target - including linux/arm64, which
-    // `docs/RELEASE-STRATEGY.md` ships. That went unnoticed until the
-    // cross-platform CI job started building on an arm64 runner: every job
-    // before it was `ubuntu-latest`, so nothing had ever linted this code on
-    // ARM at all.
     #[allow(unused_mut)]
     let mut map = serde_json::Map::new();
     #[cfg(target_arch = "x86_64")]
     {
-        for feature in ["sha", "aes", "avx2", "avx512f", "vaes", "pclmulqdq", "bmi2"] {
-            // `is_x86_feature_detected!` needs a literal, so the arms are
-            // written out rather than looped over the string.
-            let present = match feature {
-                "sha" => std::arch::is_x86_feature_detected!("sha"),
-                "aes" => std::arch::is_x86_feature_detected!("aes"),
-                "avx2" => std::arch::is_x86_feature_detected!("avx2"),
-                "avx512f" => std::arch::is_x86_feature_detected!("avx512f"),
-                "vaes" => std::arch::is_x86_feature_detected!("vaes"),
-                "pclmulqdq" => std::arch::is_x86_feature_detected!("pclmulqdq"),
-                "bmi2" => std::arch::is_x86_feature_detected!("bmi2"),
-                _ => continue,
-            };
-            map.insert(feature.to_string(), serde_json::Value::Bool(present));
+        let sha = std::arch::is_x86_feature_detected!("sha");
+        let sse2 = std::arch::is_x86_feature_detected!("sse2");
+        let ssse3 = std::arch::is_x86_feature_detected!("ssse3");
+        let sse41 = std::arch::is_x86_feature_detected!("sse4.1");
+        for (feature, present) in [
+            ("sha", sha),
+            ("sse2", sse2),
+            ("ssse3", ssse3),
+            ("sse4.1", sse41),
+            (
+                "sha256_acceleration_eligible",
+                sha && sse2 && ssse3 && sse41,
+            ),
+            ("aes", std::arch::is_x86_feature_detected!("aes")),
+            ("avx2", std::arch::is_x86_feature_detected!("avx2")),
+            ("avx512f", std::arch::is_x86_feature_detected!("avx512f")),
+            ("vaes", std::arch::is_x86_feature_detected!("vaes")),
+            (
+                "pclmulqdq",
+                std::arch::is_x86_feature_detected!("pclmulqdq"),
+            ),
+            ("bmi2", std::arch::is_x86_feature_detected!("bmi2")),
+        ] {
+            map.insert(feature.into(), present.into());
         }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        map.insert(
+            "sha2".into(),
+            std::arch::is_aarch64_feature_detected!("sha2").into(),
+        );
+        // On AArch64 this sha2 release gates acceleration on its optional
+        // `asm` feature. The workspace builds with the default feature set.
+        map.insert("sha256_acceleration_eligible".into(), false.into());
     }
     map
 }
 
 /// Finds an iteration count whose single-shape execution takes approximately
-/// `target_ms`. See [`calibrate_with`] for the search itself.
+/// `target_ms`. See [`try_calibrate_with`] for the search itself.
 fn calibrate(
     workload: &dyn Workload,
     threads: usize,
     target_ms: u64,
     reporter: &dyn ModuleReporter,
 ) -> Result<u64, ModuleError> {
-    calibrate_with(target_ms, reporter, |iterations| {
-        time_shape(workload, threads, iterations).1
+    try_calibrate_with(target_ms, reporter, |iterations| {
+        time_shape(workload, threads, iterations, reporter).map(|(_, ms)| ms)
     })
 }
 
-/// Executes one repetition of a shape and returns
-/// `(throughput_in_workload_units, wall_clock_ms)`.
-///
-/// Multi-threaded shapes run `threads` independent copies concurrently and sum
-/// their work. Wall-clock time is measured across the whole scope, so thread
-/// spawn cost and stragglers are charged to the result rather than hidden -
-/// which is what a server actually experiences.
-fn time_shape(workload: &dyn Workload, threads: usize, iterations: u64) -> (f64, f64) {
+/// Include worker creation, start skew and the slowest worker in the window.
+/// Independent copies share deterministic inputs and must agree on a checksum.
+fn time_shape(
+    workload: &dyn Workload,
+    threads: usize,
+    iterations: u64,
+    reporter: &dyn ModuleReporter,
+) -> Result<(f64, f64), ModuleError> {
+    if threads == 0 || iterations == 0 {
+        return Err(ModuleError::Precondition("empty CPU repetition".into()));
+    }
     let start = Instant::now();
-    if threads <= 1 {
-        workload.execute(iterations);
+    if threads == 1 {
+        workload.execute_checked(iterations, reporter)?;
     } else {
         std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..threads)
-                .map(|_| scope.spawn(|| workload.execute(iterations)))
-                .collect();
-            for handle in handles {
-                // A panicking workload thread is a bug, not a slow machine.
-                // Joining and ignoring the payload keeps the harness total; the
-                // resulting duration will be flagged by the MIN_REP_MS check.
-                let _ = handle.join();
-            }
-        });
+            run_workers(
+                threads,
+                reporter,
+                || {
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, || workload.execute_checked(iterations, reporter))
+                },
+                |handle| handle.join(),
+            )
+        })?;
     }
-    let elapsed = start.elapsed();
-    let seconds = elapsed.as_secs_f64().max(f64::EPSILON);
-    let units = workload.units_per_iteration() * iterations as f64 * threads.max(1) as f64;
+    let seconds = start.elapsed().as_secs_f64();
+    if reporter.is_cancelled() {
+        return Err(ModuleError::Cancelled);
+    }
+    if seconds <= 0.0 {
+        return Err(ModuleError::Workload("CPU timer did not advance".into()));
+    }
+    let units = workload.units_per_iteration() * iterations as f64 * threads as f64;
     let throughput = units / workload.unit_scale() / seconds;
-    (throughput, elapsed.as_secs_f64() * 1000.0)
+    Ok((throughput, seconds * 1000.0))
+}
+
+/// Join every started worker, including after a failed spawn or join. A
+/// partial group can never support the rate for all requested workers.
+fn run_workers<T>(
+    threads: usize,
+    reporter: &dyn ModuleReporter,
+    mut spawn: impl FnMut() -> std::io::Result<T>,
+    mut join: impl FnMut(T) -> std::thread::Result<Result<u64, ModuleError>>,
+) -> Result<(), ModuleError> {
+    let mut handles = Vec::new();
+    let mut failure = None;
+    for _ in 0..threads {
+        if reporter.is_cancelled() {
+            failure = Some(ModuleError::Cancelled);
+            break;
+        }
+        match spawn() {
+            Ok(handle) => handles.push(handle),
+            Err(error) => {
+                failure = Some(ModuleError::Workload(format!(
+                    "CPU worker creation failed: {error}"
+                )));
+                break;
+            }
+        }
+    }
+
+    let mut checksum = None;
+    for handle in handles {
+        let result = join(handle)
+            .unwrap_or_else(|_| Err(ModuleError::Workload("CPU worker panicked".into())));
+        match result {
+            Ok(value) if checksum.is_some_and(|expected| expected != value) => {
+                failure.get_or_insert_with(|| {
+                    ModuleError::Workload("CPU worker checksums disagree".into())
+                });
+            }
+            Ok(value) => checksum = Some(value),
+            Err(error) => {
+                failure.get_or_insert(error);
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 /// `multi / (single * threads)`, averaged over the workloads that reported both
@@ -485,6 +541,74 @@ mod tests {
             self.cancel_after
                 .is_some_and(|n| self.seen.load(Ordering::SeqCst) >= n)
         }
+    }
+
+    #[test]
+    fn worker_creation_failure_still_joins_every_started_worker() {
+        let mut spawned = 0;
+        let mut joined = Vec::new();
+        let result = run_workers(
+            4,
+            &NullReporter::default(),
+            || {
+                spawned += 1;
+                if spawned == 3 {
+                    Err(std::io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(spawned)
+                }
+            },
+            |index| {
+                joined.push(index);
+                Ok(Ok(42))
+            },
+        );
+        assert!(matches!(result, Err(ModuleError::Workload(_))));
+        assert_eq!(spawned, 3);
+        assert_eq!(joined, [1, 2]);
+    }
+
+    #[test]
+    fn worker_join_error_or_disagreement_invalidates_the_entire_group() {
+        for mode in ["panic", "cancelled", "different", "ok"] {
+            let mut joined = 0;
+            let result = run_workers(
+                3,
+                &NullReporter::default(),
+                || Ok(()),
+                |_| {
+                    joined += 1;
+                    match (joined, mode) {
+                        (2, "panic") => Err(Box::new("simulated join failure")),
+                        (2, "cancelled") => Ok(Err(ModuleError::Cancelled)),
+                        (2, "different") => Ok(Ok(7)),
+                        _ => Ok(Ok(42)),
+                    }
+                },
+            );
+            assert_eq!(joined, 3);
+            match mode {
+                "ok" => assert!(result.is_ok()),
+                "cancelled" => assert!(matches!(result, Err(ModuleError::Cancelled))),
+                _ => assert!(matches!(result, Err(ModuleError::Workload(_)))),
+            }
+        }
+    }
+
+    #[test]
+    fn worker_errors_interrupt_calibration_and_never_emit_a_false_sample() {
+        let reporter = RecordingReporter::default();
+        let calibration = try_calibrate_with(200, &reporter, |_| {
+            Err(ModuleError::Workload("simulated failure".into()))
+        });
+        assert!(matches!(calibration, Err(ModuleError::Workload(_))));
+        let params = fast_params();
+        let mut repetitions = Repetitions::cpu_memory(&params, 0.15);
+        let outcome = repetitions.try_measure(&reporter, "example", "ops/s", 0.0, 1.0, |_| {
+            Err(ModuleError::Cancelled)
+        });
+        assert!(matches!(outcome, Err(ModuleError::Cancelled)));
+        assert_eq!(reporter.seen.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -611,7 +735,7 @@ mod tests {
         let reporter = NullReporter::default();
         let iterations = calibrate(&workload, 1, 120, &reporter).expect("calibrate");
         assert!(iterations >= 1);
-        let (_, ms) = time_shape(&workload, 1, iterations);
+        let (_, ms) = time_shape(&workload, 1, iterations, &reporter).expect("timed shape");
         // Wide bounds: this runs on shared CI hardware. The point is that
         // calibration lands in the right order of magnitude, not that it is
         // precise.
@@ -635,7 +759,11 @@ mod tests {
         repeats: usize,
     ) -> Vec<f64> {
         let mut samples: Vec<f64> = (0..repeats)
-            .map(|_| time_shape(workload, threads, iterations).0)
+            .map(|_| {
+                time_shape(workload, threads, iterations, &NullReporter::default())
+                    .expect("timed shape")
+                    .0
+            })
             .collect();
         samples.sort_by(|a, b| b.total_cmp(a));
         samples

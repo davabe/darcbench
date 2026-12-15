@@ -20,7 +20,7 @@
 //! consumer should be able to branch on.
 
 use darcbench_protocol::metrics::{MetricSample, Warning, WarningCode};
-use darcbench_protocol::stats::summarize;
+use darcbench_protocol::stats::{separated_band_switches, summarize};
 use serde_json::{json, Map, Value};
 
 use crate::module::{ModuleError, ModuleParams, ModuleReporter};
@@ -67,6 +67,34 @@ pub fn calibrate_with(
     reporter: &dyn ModuleReporter,
     mut probe: impl FnMut(u64) -> f64,
 ) -> Result<u64, ModuleError> {
+    try_calibrate_with(target_ms, reporter, |iterations| Ok(probe(iterations)))
+}
+
+/// A failed probe supplies neither an elapsed time nor an iteration count.
+pub fn try_calibrate_with(
+    target_ms: u64,
+    reporter: &dyn ModuleReporter,
+    probe: impl FnMut(u64) -> Result<f64, ModuleError>,
+) -> Result<u64, ModuleError> {
+    try_calibrate_with_limit(target_ms, reporter, MAX_CALIBRATION_ITERATIONS, probe)
+}
+
+/// Apply a workload-specific ceiling to every probe and to the selected
+/// repetition. With at least doubling growth, all probes before the final
+/// clamp sum to less than twice the ceiling. Including the last probe keeps
+/// total calibration work below three full repetitions at the limit.
+pub fn try_calibrate_with_limit(
+    target_ms: u64,
+    reporter: &dyn ModuleReporter,
+    limit: u64,
+    mut probe: impl FnMut(u64) -> Result<f64, ModuleError>,
+) -> Result<u64, ModuleError> {
+    if limit == 0 {
+        return Err(ModuleError::Precondition(
+            "calibration needs a positive iteration budget".into(),
+        ));
+    }
+    let limit = limit.min(MAX_CALIBRATION_ITERATIONS);
     let target = target_ms as f64;
     // Below this the reading is scheduler noise rather than a measurement.
     let trustworthy = target / 4.0;
@@ -76,14 +104,14 @@ pub fn calibrate_with(
         if reporter.is_cancelled() {
             return Err(ModuleError::Cancelled);
         }
-        let elapsed_ms = probe(iterations);
+        let elapsed_ms = probe(iterations)?;
         if elapsed_ms >= trustworthy {
             let scale = target / elapsed_ms.max(0.001);
             let scaled = (iterations as f64 * scale).round() as u64;
-            return Ok(scaled.clamp(1, MAX_CALIBRATION_ITERATIONS));
+            return Ok(scaled.clamp(1, limit));
         }
-        if iterations >= MAX_CALIBRATION_ITERATIONS {
-            return Ok(MAX_CALIBRATION_ITERATIONS);
+        if iterations >= limit {
+            return Ok(limit);
         }
         let growth = if elapsed_ms > 0.0 {
             (trustworthy / elapsed_ms).clamp(2.0, MAX_CALIBRATION_GROWTH)
@@ -94,9 +122,7 @@ pub fn calibrate_with(
         // `max` guards against the search stalling should rounding ever
         // conspire to return the current value.
         let next = ((iterations as f64) * growth) as u64;
-        iterations = next
-            .max(iterations.saturating_add(1))
-            .min(MAX_CALIBRATION_ITERATIONS);
+        iterations = next.max(iterations.saturating_add(1)).min(limit);
     }
 }
 
@@ -140,11 +166,33 @@ pub fn time_reps(
     )
 }
 
+/// Like time_reps, with a fallible worker or allocation step. Fixed I/O
+/// schedules stop at the failed repetition without inventing a zero sample.
+pub fn try_time_reps(
+    params: &ModuleParams,
+    reporter: &dyn ModuleReporter,
+    metric_key: &str,
+    unit: &str,
+    completed_units: f64,
+    total_units: f64,
+    run_rep: impl FnMut(u32) -> Result<(f64, f64), ModuleError>,
+) -> Result<RepOutcome, ModuleError> {
+    Repetitions::fixed(params).try_measure(
+        reporter,
+        metric_key,
+        unit,
+        completed_units,
+        total_units,
+        run_rep,
+    )
+}
+
 /// One policy per module run. A metric gets exactly one stability check at
 /// its planned sample count. No repeated peeking or best-of-two selection.
 pub(crate) struct Repetitions<'a> {
     params: &'a ModuleParams,
     bound: Option<f64>,
+    screen_bands: bool,
     extended: Map<String, Value>,
 }
 
@@ -153,6 +201,7 @@ impl<'a> Repetitions<'a> {
         Self {
             params,
             bound: None,
+            screen_bands: false,
             extended: Map::new(),
         }
     }
@@ -160,6 +209,7 @@ impl<'a> Repetitions<'a> {
     pub(crate) fn cpu_memory(params: &'a ModuleParams, bound: f64) -> Self {
         Self {
             bound: params.adaptive_cpu_memory.then_some(bound),
+            screen_bands: true,
             ..Self::fixed(params)
         }
     }
@@ -209,6 +259,26 @@ impl<'a> Repetitions<'a> {
         total_units: f64,
         mut run_rep: impl FnMut(u32) -> (f64, f64),
     ) -> Result<RepOutcome, ModuleError> {
+        self.try_measure(
+            reporter,
+            metric_key,
+            unit,
+            completed_units,
+            total_units,
+            |rep| Ok(run_rep(rep)),
+        )
+    }
+
+    /// Propagate worker failures before retaining or streaming a repetition.
+    pub(crate) fn try_measure(
+        &mut self,
+        reporter: &dyn ModuleReporter,
+        metric_key: &str,
+        unit: &str,
+        completed_units: f64,
+        total_units: f64,
+        mut run_rep: impl FnMut(u32) -> Result<(f64, f64), ModuleError>,
+    ) -> Result<RepOutcome, ModuleError> {
         let params = self.params;
         let total_reps = u64::from(params.warmup_reps) + u64::from(params.measured_reps);
         let budget = if self.bound.is_some() {
@@ -228,7 +298,7 @@ impl<'a> Repetitions<'a> {
                 return Err(ModuleError::Cancelled);
             }
             let warmup = rep < params.warmup_reps;
-            let (value, duration_ms) = run_rep(rep);
+            let (value, duration_ms) = run_rep(rep)?;
 
             // A warm-up that came in short is expected - caches are still cold.
             // A *measured* repetition that did is a calibration failure, and the
@@ -285,6 +355,27 @@ impl<'a> Repetitions<'a> {
             rep += 1;
         }
 
+        // A stop inside the final repetition has no next iteration to catch
+        // it. Keep its streamed observation and withhold the completed result.
+        if reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        // Classify the complete sequence once, after the repetition decision.
+        // A low MAD can coexist with a recurring second performance level.
+        if self.screen_bands {
+            if let Some(switches) = separated_band_switches(&measured) {
+                let warning = Warning {
+                    code: WarningCode::Informational,
+                    metric_key: Some(metric_key.to_string()),
+                    message: format!(
+                        "Measured two separated bands for `{metric_key}` ({} observations, transition count {switches}). Review the sequence alongside the median.",
+                        measured.len()
+                    ),
+                };
+                reporter.warn(warning.clone());
+                warnings.push(warning);
+            }
+        }
         Ok(RepOutcome {
             samples,
             measured,
@@ -388,6 +479,30 @@ mod tests {
     }
 
     #[test]
+    fn an_iteration_budget_bounds_all_calibration_work_including_rounding() {
+        let reporter = NullReporter::default();
+        assert!(try_calibrate_with_limit(200, &reporter, 0, |_| unreachable!()).is_err());
+        for limit in [1, 2, 3, 7, 17, 63, 1025, 8192, 8193, u64::MAX] {
+            for ms in [0.0, 0.001, 3.9, 17.0, 31.0, 49.999, 50.0, 500.0] {
+                let mut probes = vec![];
+                let selected = try_calibrate_with_limit(200, &reporter, limit, |n| {
+                    probes.push(n);
+                    Ok(ms)
+                })
+                .expect("bounded calibration");
+                let bound = limit.min(MAX_CALIBRATION_ITERATIONS);
+                assert!((1..=bound).contains(&selected));
+                assert!(probes.iter().all(|&n| (1..=bound).contains(&n)));
+                assert!(probes.len() <= 25);
+                assert!(probes.iter().sum::<u64>() < 3 * bound);
+            }
+        }
+        let selected = try_calibrate_with_limit(200, &reporter, 8192, |n| Ok(n as f64 * 0.01))
+            .expect("scaled iteration count");
+        assert_eq!(selected, 8192);
+    }
+
+    #[test]
     fn calibration_is_cancellable() {
         let reporter = NullReporter::default();
         reporter.cancel();
@@ -423,6 +538,37 @@ mod tests {
         ] {
             let p = ModuleParams::for_profile(profile);
             assert_eq!(p.cpu_memory_rep_budget(), budget, "{profile:?}");
+        }
+    }
+
+    #[test]
+    fn band_screen_preserves_the_repetition_budget_and_all_observations() {
+        use darcbench_protocol::Profile;
+        for profile in [Profile::Quick, Profile::Standard, Profile::Endurance] {
+            let params = ModuleParams::for_profile(profile);
+            let mut policy = Repetitions::cpu_memory(&params, 0.15);
+            let run = |i: u32| {
+                let rate = match i.checked_sub(params.warmup_reps) {
+                    None => 1.0,
+                    Some(1 | 3) => 40.0,
+                    _ => 20.0,
+                };
+                (rate, 50.0)
+            };
+            let reporter = NullReporter::default();
+            let outcome = policy
+                .measure(&reporter, "copy", "MiB/s", 0.0, 1.0, run)
+                .unwrap();
+            assert_eq!(outcome.measured.len(), params.measured_reps as usize);
+            assert_eq!(outcome.warnings.len(), 1);
+            let warning = &outcome.warnings[0];
+            assert_eq!(warning.metric_key.as_deref(), Some("copy"));
+            assert_eq!(warning.code, WarningCode::Informational);
+            assert!(warning.message.contains("transition count 4"));
+            assert_eq!(policy.evidence()["extended"], json!({}));
+            let io = time_reps(&params, &reporter, "io", "MiB/s", 0.0, 1.0, run).unwrap();
+            assert_eq!(io.samples, outcome.samples);
+            assert!(io.warnings.is_empty());
         }
     }
 
@@ -608,6 +754,18 @@ mod tests {
         assert_eq!(seen[15], 0.5);
         assert_eq!(seen[24], 1.0);
         assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn cancellation_in_the_last_repetition_cannot_complete_the_metric() {
+        let reporter = NullReporter::default();
+        let outcome = time_reps(&params(1, 5), &reporter, "test", "u", 0.0, 1.0, |i| {
+            if i == 5 {
+                reporter.cancel();
+            }
+            (1.0, 24.0)
+        });
+        assert!(matches!(outcome, Err(ModuleError::Cancelled)));
     }
 
     #[test]

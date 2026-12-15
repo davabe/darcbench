@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "cpu.mixed",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "title": "Mixed CPU workloads",
   "purpose": "Measure per-core and aggregate CPU performance across hashing, compression, serialisation, integer and floating-point work representative of web server duty.",
   "category": "compute",
@@ -63,12 +63,12 @@
     {
       "key": "single",
       "threads": 1,
-      "measures": "per-core performance"
+      "measures": "single-thread throughput without pinning"
     },
     {
       "key": "multi",
-      "threads": "logical_cpus",
-      "measures": "aggregate throughput, SPECrate style"
+      "threads": "effective_threads",
+      "measures": "aggregate throughput over the full worker lifetime"
     }
   ],
   "metrics": [
@@ -87,7 +87,7 @@
     {
       "key": "scaling_efficiency",
       "formula": "mean(multi / (single * threads))",
-      "note": "Below 0.5 on a dedicated-vCPU plan suggests SMT saturation, thermal limits or oversubscription."
+      "note": "An observed ratio, sensitive to worker count and timing overhead. It cannot identify a cause."
     }
   ],
   "adaptive_sampling": "In standard and deep, append one equal batch when both CV and relative MAD exceed the stability bound. Retain both batches.",
@@ -117,12 +117,14 @@
     }
   },
   "validation": [
-    "Every workload must produce at least 5 measured repetitions.",
-    "Repetitions shorter than 20 ms are rejected as timer-noise dominated.",
-    "Coefficient of variation above 0.15 raises a high-variance warning and downgrades the result to Degraded."
+    "Every worker must complete all calibrated iterations and return the same checksum.",
+    "Measured repetitions under 20 ms are retained with a validation warning.",
+    "A high-variance warning requires both CV and relative MAD above 0.15."
   ],
   "abort_conditions": [
     "operator cancellation",
+    "worker creation, completion or checksum failure",
+    "nonpositive elapsed time",
     "measurement produced no usable samples"
   ],
   "cleanup": "None required: the module allocates only heap memory, which is released when it returns.",
@@ -134,9 +136,9 @@
     "threads"
   ],
   "limitations": [
-    "Measures the CPU as the operating system presents it. Inside a container or a cgroup-limited VM the result describes that sandbox, not the host.",
-    "Does not use hand-written SIMD; it measures what a normal optimised program achieves, including whatever the compiler auto-vectorises.",
-    "Multi-threaded shapes measure throughput, not parallel speed-up of a single problem, so they do not capture inter-core latency or lock contention."
+    "Results describe the process under its current affinity, quota and scheduler constraints.",
+    "The SHA-256 library can dispatch to hardware acceleration. Instruction availability alone does not establish the executed path.",
+    "Multi-threaded rates include launch skew, worker creation and joins. Independent jobs share one wall-clock window."
   ],
   "scoring": {
     "category": "compute",

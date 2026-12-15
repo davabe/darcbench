@@ -260,7 +260,12 @@ pub trait ModuleReporter: Send + Sync {
 
     fn warn(&self, warning: Warning);
 
-    /// True once the operator has asked for the run to stop.
+    /// A failed safety check can make later work unsafe, even when the
+    /// operator did not request cancellation. A multi-module runner should
+    /// persist the reason and close admission for the rest of this run.
+    fn request_stop(&self, _reason: &str) {}
+
+    /// True once the operator or a safety check has asked the run to stop.
     fn is_cancelled(&self) -> bool;
 }
 
@@ -331,12 +336,12 @@ pub trait BenchmarkModule: Send + Sync {
     /// Used by preflight; does not have to be exact, but must not be optimistic.
     fn estimated_duration_s(&self, params: &ModuleParams) -> u64;
 
-    /// Peak heap this module expects to hold at once, in bytes.
+    /// Estimated peak memory reservation in bytes, including child workloads.
     ///
     /// Unlike `max_bytes_written`, this cannot be a manifest constant: how much
     /// memory a module needs depends on the machine it is sizing itself
-    /// against. Preflight sums it across the selected modules and shows the
-    /// operator the total before anything runs.
+    /// against. Modules run sequentially. Preflight shows the largest
+    /// estimated peak before anything runs.
     ///
     /// Defaults to zero, which is the honest answer for a module whose
     /// allocations are negligible next to the machine it is measuring. A module
@@ -355,9 +360,10 @@ pub trait BenchmarkModule: Send + Sync {
     /// what the disk guard checks; volume is what an operator deciding whether
     /// to run this on a production SSD needs to see.
     ///
-    /// Defaults to zero, which is correct for any module that writes nothing.
+    /// Reserve at least one footprint for unmodelled scratch writes. Modules
+    /// rewriting a file repeatedly must override this with their full budget.
     fn estimated_write_volume_bytes(&self, _params: &ModuleParams) -> u64 {
-        0
+        self.manifest().max_bytes_written
     }
 
     /// Whether this module's work happens where the agent's own CPU accounting

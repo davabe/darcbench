@@ -6,11 +6,9 @@
 //!   generator, so the same DARCBench version measures the same bytes on every
 //!   machine. Random inputs would add run-to-run variance that has nothing to
 //!   do with the hardware.
-//! * **Work is reported, not time.** Each workload returns the number of *work
-//!   units* it completed (bytes hashed, elements sorted, floating point
-//!   operations). The caller divides by elapsed time. This is what lets the
-//!   harness calibrate iteration counts per machine while keeping results
-//!   comparable.
+//! * **Work accounting.** Each workload reports its work units per iteration.
+//!   The driver credits all requested units only if every worker completes.
+//!   The execution result is a deterministic checksum, never a unit count.
 //! * **Nothing may be optimised away.** Every result is passed through
 //!   `std::hint::black_box`. Without it, LLVM is entitled to delete an entire
 //!   workload whose output is unused, and the "benchmark" would measure an
@@ -21,6 +19,8 @@
 use std::hint::black_box;
 
 use sha2::{Digest, Sha256};
+
+use crate::module::{ModuleError, ModuleReporter, NullReporter};
 
 /// SplitMix64. Chosen because it is a handful of instructions, has no
 /// dependency, and produces the identical stream on every platform and
@@ -64,6 +64,38 @@ pub trait Workload: Send + Sync {
     /// Runs `iterations` iterations. Returns a value derived from the work so
     /// the optimiser cannot elide it.
     fn execute(&self, iterations: u64) -> u64;
+
+    /// Fallible interface used by calibration and measurement. In-tree kernels
+    /// also poll within the repetition and propagate library errors.
+    fn execute_checked(
+        &self,
+        iterations: u64,
+        reporter: &dyn ModuleReporter,
+    ) -> Result<u64, ModuleError> {
+        if reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        Ok(self.execute(iterations))
+    }
+}
+
+/// Poll at most eight times per worker. Some reporters lock on each check.
+/// This bounds the iteration gap, never the wall time of a single iteration.
+fn checked_iterations(
+    iterations: u64,
+    reporter: &dyn ModuleReporter,
+) -> impl Iterator<Item = Result<(), ModuleError>> + '_ {
+    let stride = iterations.div_ceil(8);
+    let mut next = 0_u64;
+    (0..iterations).map(move |index| {
+        if index == next {
+            if reporter.is_cancelled() {
+                return Err(ModuleError::Cancelled);
+            }
+            next = next.saturating_add(stride);
+        }
+        Ok(())
+    })
 }
 
 // --------------------------------------------------------------------------
@@ -116,15 +148,25 @@ impl Workload for CryptoSha256 {
     }
 
     fn execute(&self, iterations: u64) -> u64 {
+        self.execute_checked(iterations, &NullReporter::default())
+            .unwrap_or_default()
+    }
+
+    fn execute_checked(
+        &self,
+        iterations: u64,
+        reporter: &dyn ModuleReporter,
+    ) -> Result<u64, ModuleError> {
         let mut acc = 0u64;
-        for _ in 0..iterations {
+        for step in checked_iterations(iterations, reporter) {
+            step?;
             let digest = Sha256::digest(black_box(&self.buffer));
             acc = acc.wrapping_add(u64::from_le_bytes([
                 digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
                 digest[7],
             ]));
         }
-        black_box(acc)
+        Ok(black_box(acc))
     }
 }
 
@@ -215,27 +257,35 @@ impl Workload for CompressDeflate {
     }
 
     fn execute(&self, iterations: u64) -> u64 {
+        self.execute_checked(iterations, &NullReporter::default())
+            .unwrap_or_default()
+    }
+
+    fn execute_checked(
+        &self,
+        iterations: u64,
+        reporter: &dyn ModuleReporter,
+    ) -> Result<u64, ModuleError> {
         use flate2::write::DeflateEncoder;
         use flate2::Compression;
         use std::io::Write;
 
         let mut acc = 0u64;
-        for _ in 0..iterations {
+        for step in checked_iterations(iterations, reporter) {
+            step?;
             let mut encoder = DeflateEncoder::new(
                 Vec::with_capacity(Self::CORPUS_BYTES / 2),
                 Compression::new(Self::LEVEL),
             );
-            // A write failure to an in-memory Vec is not a benchmark result;
-            // the accumulator simply records that nothing was produced.
-            if encoder.write_all(black_box(&self.corpus)).is_err() {
-                continue;
-            }
-            match encoder.finish() {
-                Ok(out) => acc = acc.wrapping_add(out.len() as u64),
-                Err(_) => continue,
-            }
+            encoder
+                .write_all(black_box(&self.corpus))
+                .map_err(|e| ModuleError::Workload(format!("DEFLATE write failed: {e}")))?;
+            let out = encoder
+                .finish()
+                .map_err(|e| ModuleError::Workload(format!("DEFLATE finish failed: {e}")))?;
+            acc = acc.wrapping_add(black_box(&out).len() as u64);
         }
-        black_box(acc)
+        Ok(black_box(acc))
     }
 }
 
@@ -307,18 +357,30 @@ impl Workload for JsonRoundtrip {
     }
 
     fn execute(&self, iterations: u64) -> u64 {
+        self.execute_checked(iterations, &NullReporter::default())
+            .unwrap_or_default()
+    }
+
+    fn execute_checked(
+        &self,
+        iterations: u64,
+        reporter: &dyn ModuleReporter,
+    ) -> Result<u64, ModuleError> {
         let mut acc = 0u64;
-        for _ in 0..iterations {
-            let text = serde_json::to_string(black_box(&self.document)).unwrap_or_default();
-            acc = acc.wrapping_add(text.len() as u64);
-            match serde_json::from_str::<serde_json::Value>(black_box(&self.serialized)) {
-                Ok(value) => {
-                    acc = acc.wrapping_add(value["total"].as_u64().unwrap_or(0));
-                }
-                Err(_) => continue,
+        for step in checked_iterations(iterations, reporter) {
+            step?;
+            let text = serde_json::to_string(black_box(&self.document))
+                .map_err(|e| ModuleError::Workload(format!("JSON encoding failed: {e}")))?;
+            let value = serde_json::from_str::<serde_json::Value>(black_box(&self.serialized))
+                .map_err(|e| ModuleError::Workload(format!("JSON parsing failed: {e}")))?;
+            if black_box(&value)["total"].as_u64() != Some(Self::RECORDS as u64) {
+                return Err(ModuleError::Workload("unexpected JSON record count".into()));
             }
+            acc = acc
+                .wrapping_add(black_box(&text).len() as u64)
+                .wrapping_add(Self::RECORDS as u64);
         }
-        black_box(acc)
+        Ok(black_box(acc))
     }
 }
 
@@ -369,17 +431,26 @@ impl Workload for IntegerSort {
     }
 
     fn execute(&self, iterations: u64) -> u64 {
-        // Allocated once, outside the per-iteration work: sorting requires
-        // unsorted input, so the refill is genuinely part of the workload, but
-        // the allocation is not.
+        self.execute_checked(iterations, &NullReporter::default())
+            .unwrap_or_default()
+    }
+
+    fn execute_checked(
+        &self,
+        iterations: u64,
+        reporter: &dyn ModuleReporter,
+    ) -> Result<u64, ModuleError> {
+        // Allocation is timed once per repetition. Every iteration pays for
+        // the refill so it always starts with the same unsorted input.
         let mut scratch = vec![0u64; Self::ELEMENTS];
         let mut acc = 0u64;
-        for _ in 0..iterations {
+        for step in checked_iterations(iterations, reporter) {
+            step?;
             scratch.copy_from_slice(black_box(&self.master));
             scratch.sort_unstable();
-            acc = acc.wrapping_add(scratch[Self::ELEMENTS / 2]);
+            acc = acc.wrapping_add(black_box(scratch.as_slice())[Self::ELEMENTS / 2]);
         }
-        black_box(acc)
+        Ok(black_box(acc))
     }
 }
 
@@ -411,6 +482,27 @@ impl FloatMatmul {
             b: (0..Self::N * Self::N).map(|_| gen()).collect(),
         }
     }
+
+    // Keep the output borrow local to one matrix product. Letting the whole
+    // slice escape through black_box inside the same function can prevent
+    // LLVM from proving independence and vectorising the inner loop.
+    #[inline(never)]
+    fn multiply(&self, c: &mut [f64]) {
+        const N: usize = FloatMatmul::N;
+        c.fill(0.0);
+        // i-k-j ordering: `b` is walked contiguously in the inner loop,
+        // which is the layout a real BLAS-free implementation would use.
+        for i in 0..N {
+            for k in 0..N {
+                let aik = self.a[i * N + k];
+                let brow = &self.b[k * N..k * N + N];
+                let crow = &mut c[i * N..i * N + N];
+                for j in 0..N {
+                    crow[j] += aik * brow[j];
+                }
+            }
+        }
+    }
 }
 
 impl Default for FloatMatmul {
@@ -438,26 +530,24 @@ impl Workload for FloatMatmul {
     }
 
     fn execute(&self, iterations: u64) -> u64 {
+        self.execute_checked(iterations, &NullReporter::default())
+            .unwrap_or_default()
+    }
+
+    fn execute_checked(
+        &self,
+        iterations: u64,
+        reporter: &dyn ModuleReporter,
+    ) -> Result<u64, ModuleError> {
         const N: usize = FloatMatmul::N;
         let mut c = vec![0.0f64; N * N];
         let mut acc = 0u64;
-        for _ in 0..iterations {
-            c.fill(0.0);
-            // i-k-j ordering: `b` is walked contiguously in the inner loop,
-            // which is the layout a real BLAS-free implementation would use.
-            for i in 0..N {
-                for k in 0..N {
-                    let aik = self.a[i * N + k];
-                    let brow = &self.b[k * N..k * N + N];
-                    let crow = &mut c[i * N..i * N + N];
-                    for j in 0..N {
-                        crow[j] += aik * brow[j];
-                    }
-                }
-            }
-            acc = acc.wrapping_add(black_box(c[N / 2 * N + N / 2]).to_bits());
+        for step in checked_iterations(iterations, reporter) {
+            step?;
+            self.multiply(&mut c);
+            acc = acc.wrapping_add(black_box(c.as_slice())[N / 2 * N + N / 2].to_bits());
         }
-        black_box(acc)
+        Ok(black_box(acc))
     }
 }
 
@@ -477,6 +567,17 @@ pub fn cpu_workloads() -> Vec<Box<dyn Workload>> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cooperative_cancellation_also_interrupts_a_partial_repetition() {
+        let reporter = NullReporter::default();
+        let mut steps = checked_iterations(25, &reporter);
+        assert!(steps.next().unwrap().is_ok());
+        reporter.cancel();
+        // The next check is at iteration four.
+        assert!(matches!(steps.nth(3), Some(Err(ModuleError::Cancelled))));
+        assert_eq!(checked_iterations(0, &reporter).count(), 0);
+    }
 
     #[test]
     fn splitmix_is_deterministic_and_platform_stable() {
