@@ -29,11 +29,10 @@
 //!
 //! So, concretely:
 //!
-//! * The working set a shape streams is [`LLC_MULTIPLE`] times the last-level
-//!   cache the host reports, so even a perfect LRU can retain only a fraction
-//!   of it. For the single-threaded shape that is one thread's buffer; for the
-//!   multi-threaded shape it is the aggregate across threads, because the
-//!   threads share that cache and evict each other. See [`Plan`].
+//! * Target [`LLC_MULTIPLE`] times one reported last-level cache for a
+//!   single worker or for the aggregate of a team, subject to the budget.
+//!   Multiple caches can hold more. The agent checks the allowed cache
+//!   domains separately without resizing the v3 kernels. See [`Plan`].
 //! * Every buffer is written once before any timing, so page faults, zero-page
 //!   sharing and NUMA first-touch placement are paid for outside the
 //!   measurement.
@@ -76,17 +75,15 @@ use crate::workloads::{SplitMix64, CORPUS_SEED};
 /// Version 3.0.1 records the worker policy and the buffer budget used for sizing.
 /// Version 3.1.0 records every probe and confirms threshold crossings.
 /// Version 3.1.1 rechecks live headroom before each buffer preparation.
-pub const VERSION: &str = "3.1.1";
+/// Version 3.1.2 records and checks the allowed cache domains in the agent.
+pub const VERSION: &str = "3.1.2";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
 pub const MODULE_ID: &str = "memory.bandwidth";
 
-/// Multiple of last-level cache that a DRAM working set must exceed.
-///
-/// Four is the documented multiple required by the methodology: large enough
-/// that a perfectly-behaved LRU cache can retain at most a quarter of the
-/// stream, small enough to stay affordable on a modest instance.
+/// Target multiple of the representative last-level cache. A machine
+/// may have several independent caches within the permitted CPU set.
 pub const LLC_MULTIPLE: u64 = 4;
 
 /// Working set assumed when the host reports no cache topology at all - common
@@ -304,19 +301,12 @@ impl Access {
 ///
 /// # Why the two shapes get different sizes
 ///
-/// The requirement is that the working set a shape streams exceeds last-level
-/// cache by [`LLC_MULTIPLE`]. For the single-threaded shape that is one thread's
-/// buffer. For the multi-threaded shape the threads share the last-level cache
-/// and evict each other, so it is the *aggregate* across threads - which is the
-/// same accounting STREAM uses when it splits one array across OpenMP threads.
-///
-/// Sizing the multi shape per-thread instead is not merely wasteful, it is
-/// wrong in a way that matters: a 64-core server with a 256 MiB L3 would need
-/// 64 GiB of buffers to satisfy the rule per thread, the memory budget would
-/// cut that down, and the run would then be flagged cache-contaminated even
-/// though its 20 GiB aggregate stream obviously never fit in cache. Exactly the
-/// large dedicated servers DARCBench exists to measure would be the ones
-/// reported as unmeasurable.
+/// Single uses one buffer per stream. Multi splits its target across
+/// workers, with a second target based on the representative L2. Scaling
+/// by a full LLC per worker could request 64 GiB for just one stream on a
+/// 64-core machine with one 256 MiB LLC. The converse is also possible.
+/// Several LLCs can fit the entire aggregate. The agent records both the
+/// original v3 sizing decision and a separate check across those domains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
     /// Threads the multi-threaded shape will use.
@@ -1140,14 +1130,12 @@ impl MemoryBandwidth {
                     "An aggregate below twice LLC or a worker slice below twice L2 raises a \
                      memory pressure warning."
                         .to_string(),
+                    "Agent runs flag incomplete cache coverage, a working set below twice the eligible cache capacity or a cache probe larger than its shared L2 allowance.".to_string(),
                     "High variance requires both CV and scaled relative MAD above 0.15."
                         .to_string(),
                 ],
                 limitations: vec![
-                    "Cache sizes may be assumed. Aggregate sizing uses the reported LLC and \
-                     cannot establish cache sharing across sockets or DRAM residency. Working \
-                     buffer estimates exclude worker stacks and allocator overhead."
-                        .to_string(),
+                    "The plan uses one representative cache. The agent checks the largest simultaneous capacity under the allowed affinity. Scheduling, migration, other users and DRAM residency remain uncertain. Working buffer estimates exclude worker stacks and allocator overhead.".to_string(),
                     "Single-thread buffers are prepared by the measuring thread. Multi-thread \
                      preparation and measurement use separate unpinned teams. NUMA locality and \
                      thread migration depend on the operating system."
@@ -1181,6 +1169,7 @@ impl MemoryBandwidth {
                     "plan.l2_assumed".to_string(),
                     "plan.l2_bytes".to_string(),
                     "calibration_policy".to_string(),
+                    "cache_domains".to_string(),
                 ],
                 // Memory bandwidth is physically steadier than mixed CPU work,
                 // so the bound is tighter. `docs/BENCHMARK-METHODOLOGY.md`

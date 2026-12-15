@@ -9,6 +9,8 @@ use serde_json::Value;
 
 use super::{close_positive, InconsistentMetric};
 
+mod domains;
+
 const GRANULE: u64 = 4096;
 const MAX_BYTES: u64 = 512 << 20;
 const DEFAULT_LLC: u64 = 32 << 20;
@@ -123,7 +125,11 @@ impl Plan<'_> {
         let warnings = |code| {
             m.warnings
                 .iter()
-                .filter(|w| w.metric_key.is_none() && w.code == code)
+                .filter(|w| {
+                    w.metric_key.is_none()
+                        && w.code == code
+                        && (m.module.version != "3.1.2" || !domains::domain_warning(&w.message))
+                })
                 .count()
         };
         if ((self.l2_assumed || self.llc_assumed) && warnings(WarningCode::ValidationFailed) == 0)
@@ -212,9 +218,15 @@ pub(super) fn check(
         .and_then(|p| Plan::deserialize(p).ok())
         .ok_or_else(|| mismatch(PLAN))?;
     plan.verify(module, threads, inventory).map_err(mismatch)?;
-    if matches!(module.module.version.as_str(), "3.0.1" | "3.1.0" | "3.1.1") {
+    if matches!(
+        module.module.version.as_str(),
+        "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2"
+    ) {
         plan.check_sizing(threads, inventory, workload)
             .map_err(mismatch)?;
+    }
+    if module.module.version == "3.1.2" {
+        domains::check(module, &plan, threads, inventory).map_err(mismatch)?;
     }
     let single = plan.single_bytes;
     let multi = plan.multi_bytes_per_thread;

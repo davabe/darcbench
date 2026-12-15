@@ -388,7 +388,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 &KEYS[..5]
             }
         }
-        ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1") => {
+        ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2") => {
             const KEYS: &[&str] = &[
                 "module.version",
                 "platform.architecture",
@@ -402,10 +402,12 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 "plan.l2_assumed",
                 "plan.l2_bytes",
                 "calibration_policy",
+                "cache_domains",
             ];
             match version {
                 "3.0.0" => &KEYS[..10],
                 "3.0.1" => &KEYS[..11],
+                "3.1.0" | "3.1.1" => &KEYS[..12],
                 _ => KEYS,
             }
         }
@@ -805,7 +807,7 @@ fn check(
                 check_cpu_work(module, module_index)?;
                 Ok(())
             }
-            ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1") => {
+            ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2") => {
                 check_sampling(module, module_index, profile, workload_profile)?;
                 memory::check(module, module_index, inventory, workload)?;
                 Ok(())
@@ -1546,7 +1548,7 @@ fn check_sampling(
     }
     if matches!(
         module.module.version.as_str(),
-        "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1"
+        "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2"
     ) && module.context.get("target_rep_ms").and_then(Value::as_u64) != Some(target_ms)
     {
         return Err(mismatch("context.target_rep_ms"));
@@ -1609,7 +1611,7 @@ fn check_sampling(
         }
         if matches!(
             module.module.version.as_str(),
-            "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1"
+            "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2"
         ) {
             use darcbench_protocol::metrics::WarningCode;
             let warned = |code| {
@@ -2549,7 +2551,17 @@ pub(crate) mod contract_tests {
 
     pub(crate) fn fixture(id: &str) -> ModuleResult {
         match id {
-            "cpu.mixed" | "memory.bandwidth" => return confirmed_fixture(id),
+            "cpu.mixed" => return confirmed_fixture(id),
+            "memory.bandwidth" => {
+                let mut m = confirmed_fixture(id);
+                m.module.version = "3.1.2".into();
+                m.context.insert("workload_version".into(), json!("3.1.2"));
+                m.context.insert("cache_domains".into(), Value::Null);
+                m.context.insert("cache_review".into(), Value::Null);
+                warn(&mut m, None, WarningCode::ValidationFailed);
+                m.warnings.last_mut().unwrap().message = "Cache domain coverage is incomplete. The agent cannot establish the available cache capacity.".into();
+                return m;
+            }
             "web.static" => {
                 let mut m = clock_web_fixture();
                 m.module.version = "2.1.1".into();

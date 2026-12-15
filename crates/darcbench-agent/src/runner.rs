@@ -20,8 +20,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::index::RunIndex;
+use crate::memory_scope::MemoryScope;
 use crate::preflight::LoadGuard;
-use darcbench_inventory::cpu::{CpuAllocation, CpuQuota};
+use darcbench_inventory::cpu::{CpuAllocation, CpuInfo, CpuQuota};
 #[cfg(test)]
 use darcbench_inventory::platform::Scope;
 use darcbench_inventory::{Inventory, TelemetrySampler, TelemetrySnapshot};
@@ -1719,7 +1720,14 @@ impl RunManager {
             }
             let window_start = handle.cycle_target.map(|_| handle.telemetry_count());
             let progress = self
-                .run_cycle(&handle, &plan.modules, &params, cycle, allocation.as_ref())
+                .run_cycle(
+                    &handle,
+                    &plan.modules,
+                    &params,
+                    cycle,
+                    allocation.as_ref(),
+                    &inventory.cpu,
+                )
                 .await;
             if let Some(warning) = allocation
                 .as_ref()
@@ -1826,6 +1834,7 @@ impl RunManager {
         params: &ModuleParams,
         cycle: u32,
         allocation: Option<&CpuAllocation>,
+        cpu: &CpuInfo,
     ) -> bool {
         let mut progress = false;
         handle.completed_in_cycle.store(0, Ordering::Relaxed);
@@ -1863,15 +1872,24 @@ impl RunManager {
             let module_for_task = module.clone();
             let params_for_task = params.clone();
             let expected = allocation.cloned();
+            let memory_cpu = (module_id.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID)
+                .then(|| cpu.clone());
 
             // Benchmarks are CPU-bound and must never run on the async
             // runtime's worker threads: they would starve the HTTP server and
             // the telemetry sampler, and the run would appear frozen in the UI.
             let outcome = tokio::task::spawn_blocking(move || {
                 reporter.run_on_coordinator(expected.as_ref(), CpuAllocation::current, || {
+                    let scope = memory_cpu
+                        .as_ref()
+                        .map(|cpu| (cpu, MemoryScope::observe(cpu, &params_for_task)));
                     let peak = module_for_task.estimated_peak_memory_bytes(&params_for_task);
                     reporter.check_memory(peak)?;
-                    module_for_task.run(&params_for_task, &reporter)
+                    let mut output = module_for_task.run(&params_for_task, &reporter)?;
+                    if let Some((cpu, scope)) = scope {
+                        scope.record(cpu, &mut output, &reporter);
+                    }
+                    Ok(output)
                 })
             })
             .await;

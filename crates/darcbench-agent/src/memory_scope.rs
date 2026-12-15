@@ -2,8 +2,12 @@
 //! Only the coordinator observes sysfs. The timed kernels remain portable.
 
 use darcbench_inventory::cpu::{domains::CacheDomains, CpuInfo};
-use darcbench_modules::{memory_bandwidth::Plan, ModuleParams};
+use darcbench_modules::{
+    memory_bandwidth::Plan, module::ModuleReporter, ModuleOutput, ModuleParams,
+};
+use darcbench_protocol::metrics::{Warning, WarningCode};
 use serde::Serialize;
+use serde_json::json;
 
 #[derive(Debug, Serialize)]
 pub(crate) struct MemoryScope {
@@ -36,6 +40,43 @@ impl MemoryScope {
         Self::from_plan(plan, cpu.cache_domains())
     }
 
+    pub(crate) fn record(
+        mut self,
+        cpu: &CpuInfo,
+        output: &mut ModuleOutput,
+        reporter: &dyn ModuleReporter,
+    ) {
+        // The snapshot must still cover the allowed CPUs on return. A
+        // transient change between observations can escape detection.
+        if !cpu.coordinator_affinity_matches() {
+            self.cache_domains = None;
+            self.cache_review = None;
+        }
+        self.attach(output, reporter);
+    }
+
+    fn attach(self, output: &mut ModuleOutput, reporter: &dyn ModuleReporter) {
+        output
+            .context
+            .insert("cache_domains".into(), json!(self.cache_domains));
+        output
+            .context
+            .insert("cache_review".into(), json!(self.cache_review));
+        let message = match self.cache_review {
+            None => "Cache domain coverage is incomplete. The agent cannot establish the available cache capacity.",
+            Some(r) if r.single_small || r.multi_small || r.cache_may_spill =>
+                "Cache domain check failed. A streaming buffer may be too small or the cache probe may exceed its L2 share. See cache_review.",
+            Some(_) => return,
+        };
+        let warning = Warning {
+            code: WarningCode::ValidationFailed,
+            message: message.into(),
+            metric_key: None,
+        };
+        reporter.warn(warning.clone());
+        output.warnings.push(warning);
+    }
+
     fn from_plan(plan: Plan, domains: Option<CacheDomains>) -> Self {
         Self {
             threads: plan.threads,
@@ -61,7 +102,7 @@ impl CacheReview {
             .flat_map(|c| std::iter::repeat_n(c.size_bytes, c.domains))
             .collect();
         capacities.sort_unstable_by(|a, b| b.cmp(a));
-        let largest_llc_bytes = capacities[0];
+        let largest_llc_bytes = capacities.first().copied().unwrap_or_default();
         let concurrent_llc_bytes = capacities.iter().take(plan.threads as usize).sum::<u64>();
         let largest_l2_bytes = domains.l2.iter().map(|c| c.size_bytes).max().unwrap_or(0);
         // At most one worker per logical CPU at an instant. This is an
@@ -121,6 +162,48 @@ mod tests {
         CacheDomains {
             l2: vec![l2],
             last_level: vec![last],
+        }
+    }
+
+    #[test]
+    fn at_most_one_domain_warning_and_bounded_evidence_per_cycle() {
+        let mut large = domains(32, 1);
+        let rows = |base: CacheClass| {
+            (0..16)
+                .map(|n| CacheClass {
+                    size_bytes: u64::MAX / 8192 - 16 + n,
+                    allowed_cpus: 128,
+                    shared_by: 256,
+                    domains: 2,
+                    ..base
+                })
+                .collect()
+        };
+        large.l2 = rows(large.l2[0]);
+        large.last_level = rows(large.last_level[0]);
+        for (observed, invalid) in [
+            (Some(large), true),
+            (Some(domains(32, 2)), false),
+            (Some(domains(32, 4)), true),
+            (None, true),
+        ] {
+            let scope = MemoryScope::from_plan(plan(32, 4), observed);
+            let mut output = ModuleOutput {
+                metrics: vec![],
+                warnings: vec![],
+                context: Default::default(),
+            };
+            scope.attach(
+                &mut output,
+                &darcbench_modules::module::NullReporter::default(),
+            );
+            assert_eq!(output.warnings.len(), usize::from(invalid));
+            assert!(output.warnings.iter().all(|w| w.code.degrades_result()));
+            let context = json!(output.context).to_string().len();
+            let warning = json!(output.warnings).to_string().len();
+            let facts = output.context["cache_domains"].to_string().len();
+            assert!(context + 2 * warning + 512 <= 6 * 1024);
+            assert!(context + warning + facts + 128 <= 10 * 1024);
         }
     }
 

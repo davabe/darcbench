@@ -118,7 +118,9 @@ impl EvidencePlan {
                 // Each calibration can retain 25 batches of up to three
                 // timers. Reserve another 3 KiB per shape, rounded up.
                 cpu_mixed::MODULE_ID => (40, 48, 80),
-                memory_bandwidth::MODULE_ID => (56, 64, 112),
+                // Up to 32 cache classes, repeated in the compact comparison
+                // record, plus a review and at most one new warning.
+                memory_bandwidth::MODULE_ID => (62, 74, 113),
                 storage_mixed::MODULE_ID => (72, 40, 96),
                 // Unknown selections fail preflight. Reserve space even in
                 // their preview until a new cycling workload has its own rate.

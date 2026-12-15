@@ -31,7 +31,7 @@ pub(super) fn check(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
         let fixed = matches!(
             workload,
             ("cpu.mixed", "1.1.2" | "1.2.0" | "1.2.1")
-                | ("memory.bandwidth", "3.0.1" | "3.1.0" | "3.1.1")
+                | ("memory.bandwidth", "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2")
         );
         // A blocked preflight may record missing readings. A successful cycle
         // with the fixed allocation guard could not have started without them.

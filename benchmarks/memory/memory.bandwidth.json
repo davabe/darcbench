@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "memory.bandwidth",
-  "version": "3.1.1",
+  "version": "3.1.2",
   "title": "Memory bandwidth and latency",
   "purpose": "Measure streaming throughput, random gathers and dependent-load latency using working sets sized from reported cache capacity and constrained by available memory.",
   "category": "memory",
@@ -26,7 +26,7 @@
     "max_working_set_bytes": 536870912,
     "memory_budget_fraction": 0.25,
     "min_credible_multiple": 2,
-    "note": "Aim for 4x reported LLC in aggregate and 4x L2 per multi-thread worker. One worker uses the single-thread size. The 32 MiB floor applies to the single-thread target before the budget is enforced. Lengths use 4 KiB granularity. Working buffers are capped at 25% of effective available memory when known. An unknown budget allows 96 MiB per worker up to 384 MiB total. Abort if even the minimum buffers cannot fit.",
+    "note": "Aim for 4x the representative LLC in aggregate and 4x L2 per multi-thread worker. One worker uses the single-thread size. The 32 MiB floor applies to the single-thread target before the budget is enforced. Lengths use 4 KiB granularity. Working buffers are capped at 25% of effective available memory when known. An unknown budget allows 96 MiB per worker up to 384 MiB total. Abort if even the minimum buffers cannot fit.",
     "l2_multiple": 4
   },
   "preparation": "One worker uses the coordinator for preparation and measurement. Larger teams prepare and measure on separate unpinned threads. Before each allocation the agent checks headroom for all buffers and any temporary index arrays. Timing spans the earliest kernel start through the last finish after all workers launch. A worker can be joined while another still runs. Repetitions reuse prepared buffers.",
@@ -149,6 +149,7 @@
     "Agent runs fix workers from the signed inventory and report the buffer budget used to size all shapes.",
     "Measured repetitions below 20 ms are retained and flagged.",
     "An aggregate below twice LLC or a worker slice below twice L2 raises a memory pressure warning.",
+    "Agent runs flag incomplete cache coverage, a working set below twice the eligible cache capacity or a cache probe larger than its shared L2 allowance.",
     "High variance requires both CV and scaled relative MAD above 0.15."
   ],
   "abort_conditions": [
@@ -172,10 +173,11 @@
     "plan.llc_assumed",
     "plan.l2_assumed",
     "plan.l2_bytes",
-    "calibration_policy"
+    "calibration_policy",
+    "cache_domains"
   ],
   "limitations": [
-    "Cache sizes may be assumed. Aggregate sizing uses the reported LLC and cannot establish cache sharing across sockets or DRAM residency. Working buffer estimates exclude worker stacks and allocator overhead.",
+    "The plan uses one representative cache. The agent checks the largest simultaneous capacity under the allowed affinity. Scheduling, migration, other users and DRAM residency remain uncertain. Working buffer estimates exclude worker stacks and allocator overhead.",
     "Single-thread buffers are prepared by the measuring thread. Multi-thread preparation and measurement use separate unpinned teams. NUMA locality and thread migration depend on the operating system.",
     "Compiler vectorisation and the implementation of slice copying depend on the build and platform. The kernels use no explicit SIMD or non-temporal stores.",
     "Throughput counts logical payload bytes. Copy counts two streams and Triad three. Gathers exclude index traffic. No hardware counters measure physical bus traffic.",

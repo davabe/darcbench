@@ -156,11 +156,34 @@ for mod in b['modules']:
         elif arch=='aarch64':
             assert isinstance(flags['sha2'],bool) and not flags['sha256_acceleration_eligible']
     else:
-        assert mod['module']['version']=='3.1.1'
+        assert mod['module']['version']=='3.1.2'
         p=c['plan']
         assert p['multi_bytes_per_thread']*workers==p['multi_bytes_aggregate']
         assert 3*max(p['single_bytes'],p['multi_bytes_aggregate'])==p['peak_alloc_bytes']<=p['budget_bytes']
-        assert c['darcbench.comparability']['facts']['plan.l2_bytes']==p['l2_bytes']
+        preview=json.load(open('$STATE/doctor.json'))['memory_plan']
+        domains=c['cache_domains']
+        review=c['cache_review']
+        assert preview['threads']==workers and preview['cache_domains']==domains
+        if domains is None:
+            assert review is None and 'darcbench.comparability' not in c
+            assert b['run']['comparability_not_recorded']==['memory.bandwidth/cache_domains']
+            risk=True
+        else:
+            facts=c['darcbench.comparability']['facts']
+            assert facts['plan.l2_bytes']==p['l2_bytes'] and facts['cache_domains']==domains
+            for level in ['l2','last_level']:
+                assert sum(row['domains']*row['allowed_cpus'] for row in domains[level])==len(b['environment']['cpu']['affinity_cpu_ids'])
+            sizes=sorted([row['size_bytes'] for row in domains['last_level'] for i in range(row['domains'])],reverse=True)
+            limit=sum(sizes[:workers])
+            l2=max(row['size_bytes'] for row in domains['l2'])
+            share=min(row['size_bytes']//min(workers,row['allowed_cpus']) for row in domains['l2'])
+            assert review==dict(last_level_domains=len(sizes),largest_llc_bytes=sizes[0],concurrent_llc_bytes=limit,
+                largest_l2_bytes=l2,shared_l2_bytes_per_worker=share,single_small=p['single_bytes']<2*max(sizes[0],l2),
+                multi_small=p['multi_bytes_per_thread']<2*l2 or p['multi_bytes_aggregate']<2*limit,
+                cache_may_spill=p['cache_bytes']>share)
+            risk=any(review[k] for k in ('multi_small','single_small','cache_may_spill'))
+        signals=[w for w in mod['warnings'] if w['code']=='validation_failed' and w['message'].startswith('Cache domain ')]
+        assert len(signals)==int(risk) and (not risk or mod['status']=='degraded')
 cats={c['key'] for c in b['scores']['categories']}
 assert {'compute','memory','storage'} <= cats, f'expected compute, memory and storage, got {cats}'
 # The storage module writes; the run must leave nothing behind.
@@ -257,8 +280,9 @@ pycheck "independent evidence agrees with all quick metrics" "
 import json
 checked=json.load(open('$STATE/audit.json'))
 assert checked['signature_valid'] and checked['scores_recomputed_match']
+unobserved=json.load(open('$STATE/doctor.json'))['memory_plan']['cache_domains'] is None
 assert checked['evidence']==dict(consistent=True, sampled_metrics=33, summary_only_metrics=0,
-    contract_checked_modules=3, unknown_contract_modules=0, missing_comparability_records=0,
+    contract_checked_modules=3, unknown_contract_modules=0, missing_comparability_records=int(unobserved),
     changed_comparability_modules=0, unresolved_storage_tails=0, unresolved_cache_latencies=0,
     unresolved_network_paths=0, empty_web_capacity_windows=0, unresolved_web_latencies=0, incomplete_modules=0,
     unattempted_modules=0), checked['evidence']
