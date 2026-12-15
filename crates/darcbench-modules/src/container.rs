@@ -255,6 +255,10 @@ pub enum Pin {
     },
 }
 
+/// The official PostgreSQL 17 image stores the cluster and the temporary
+/// pgbench logs on this private tmpfs.
+pub(crate) const POSTGRES_DATA_DIR: &str = "/var/lib/postgresql/data";
+
 /// Every image DARCBench may run.
 ///
 /// Two entries, both resolved against Docker Hub on 2026-08-14 on the first
@@ -286,7 +290,7 @@ pub const ALLOWED_IMAGES: &[Image] = &[
         service_port: 0,
         // The official image's `PGDATA`. Mounted tmpfs, so the database is created
         // fresh for every run and nothing it writes reaches a host disk.
-        data_dir: "/var/lib/postgresql/data",
+        data_dir: POSTGRES_DATA_DIR,
         // `postgres:postgres` in the official image, both 999.
         run_as: (999, 999),
         // `-h 127.0.0.1` rather than the default socket, and it is the whole

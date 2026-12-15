@@ -101,6 +101,36 @@ fn at_reference(
 }
 
 #[test]
+fn observed_pgbench_percentiles_are_diagnostic_in_both_frozen_models() {
+    for input in FROZEN {
+        let model = ScoringModel::for_version(&frozen(input).version).unwrap();
+        let mut modules = at_reference(&model, Profile::Deep, |_| 1.0);
+        let mut expected = model.score_run(Profile::Deep, &modules);
+        let db = modules
+            .iter_mut()
+            .find(|m| m.module.id.as_str() == "database.oltp")
+            .unwrap();
+        assert_eq!(db.metrics.len(), 6);
+        db.module.version = "2.0.0".into();
+        for phase in ["read", "write"] {
+            for (quantile, value) in [(50, 0.001), (95, 100.0), (99, 10_000.0)] {
+                let key = format!("{phase}.latency_p{quantile}");
+                let mut metric = db.metric(&format!("{phase}.latency_mean")).unwrap().clone();
+                metric.key = key.clone();
+                metric.value = value;
+                metric.summary = summarize(&[value]).unwrap();
+                metric.tail_quantile = quantile != 50;
+                db.metrics.push(metric);
+                expected
+                    .unreferenced_metrics
+                    .push(format!("database.oltp/{key}"));
+            }
+        }
+        assert_eq!(model.score_run(Profile::Deep, &modules), expected);
+    }
+}
+
+#[test]
 fn every_anchor_has_its_expected_local_effect_in_both_models() {
     for input in FROZEN {
         let reference = frozen(input);

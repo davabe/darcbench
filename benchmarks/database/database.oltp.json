@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "database.oltp",
-  "version": "1.0.1",
+  "version": "2.0.0",
   "title": "Transactional database",
   "purpose": "Measure transactional throughput and latency against a PostgreSQL instance this agent creates in a container and destroys when the module ends - never against a database already on this machine.",
   "category": "database",
@@ -42,7 +42,7 @@
     "lifetime": "The module removes its container, including on failure. After a crash or daemon outage, check the per-run label com.getdarc.darcbench.run and confirm the run has stopped before removing leftovers."
   },
   "preparation": "pgbench -i -q -s 10 builds the dataset before anything is measured. A build that fails is a Precondition error naming the cause, not a run full of zeroes.",
-  "calibration": "Phases are fixed-duration rather than calibrated to a work size: a repetition count that varied with the profile would make two runs of the same machine incomparable. Throughput phases run unlimited; latency phases run rate-limited below capacity.",
+  "calibration": "Every phase requests 20 seconds. Throughput phases run at an unlimited rate. Latency phases offer 200 tx/s with a Poisson schedule. The server may fall behind.",
   "warmup": "None beyond the dataset build and its vacuum. pgbench's own connection establishment is excluded from the reported tps, which is the figure taken.",
   "workloads": [
     {
@@ -78,7 +78,7 @@
       "unit": "ms",
       "direction": "lower_is_better",
       "description": "Mean read-write latency at an offered 200 tx/s across 4 clients",
-      "represents": "Commit path latency, which is where durability shows up"
+      "represents": "Commit latency including WAL work on tmpfs"
     },
     {
       "key": "write.latency_estimated_p95",
@@ -86,6 +86,48 @@
       "direction": "lower_is_better",
       "description": "The tail on the commit path, ESTIMATED the same way",
       "represents": "A normal approximation to the write tail"
+    },
+    {
+      "key": "read.latency_p50",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "description": "Observed p50 of scheduled select-only latency at 200 offered tx/s. Nearest rank over at least 2 transactions.",
+      "represents": "Typical read latency including any scheduler backlog"
+    },
+    {
+      "key": "read.latency_p95",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "description": "Observed p95 of scheduled select-only latency at 200 offered tx/s. Nearest rank over at least 20 transactions.",
+      "represents": "Slow read latency including any scheduler backlog"
+    },
+    {
+      "key": "read.latency_p99",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "description": "Observed p99 of scheduled select-only latency at 200 offered tx/s. Nearest rank over at least 100 transactions.",
+      "represents": "Slow read latency including any scheduler backlog"
+    },
+    {
+      "key": "write.latency_p50",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "description": "Observed p50 of scheduled read-write latency at 200 offered tx/s. Nearest rank over at least 2 transactions.",
+      "represents": "Typical write latency including any scheduler backlog"
+    },
+    {
+      "key": "write.latency_p95",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "description": "Observed p95 of scheduled read-write latency at 200 offered tx/s. Nearest rank over at least 20 transactions.",
+      "represents": "Slow write latency including any scheduler backlog"
+    },
+    {
+      "key": "write.latency_p99",
+      "unit": "ms",
+      "direction": "lower_is_better",
+      "description": "Observed p99 of scheduled read-write latency at 200 offered tx/s. Nearest rank over at least 100 transactions.",
+      "represents": "Slow write latency including any scheduler backlog"
     }
   ],
   "metrics": [
@@ -94,7 +136,13 @@
     "read.latency_mean",
     "read.latency_estimated_p95",
     "write.latency_mean",
-    "write.latency_estimated_p95"
+    "write.latency_estimated_p95",
+    "read.latency_p50",
+    "read.latency_p95",
+    "read.latency_p99",
+    "write.latency_p50",
+    "write.latency_p95",
+    "write.latency_p99"
   ],
   "derived_metrics": ["read.latency_estimated_p95", "write.latency_estimated_p95"],
   "repetitions": {
@@ -103,6 +151,8 @@
   },
   "validation": [
     "A phase with failed transactions is withheld even if pgbench reports a positive rate.",
+    "The pgbench summary must match the requested script, scale, clients, threads, duration and query mode.",
+    "Every latency phase requires complete transaction logs matching its count, mean, population standard deviation and schedule lag. Use nearest ranks with at least 2, 20 and 100 observations for p50, p95 and p99.",
     "A latency phase whose schedule lag exceeded the tolerance is reported GeneratorSaturated and degrades the result: transactions issued late do not describe the load the phase claims to have offered.",
     "A phase that processed no transactions is withheld rather than reported as a throughput of zero, which would read as a very slow machine instead of a phase that did not run.",
     "A phase that lost clients part-way through is withheld. pgbench still reports a rate for one, computed over the whole window it was asked for including the part after the clients were gone, so the figure looks ordinary and is not a measurement of anything.",
@@ -124,11 +174,12 @@
     "fsync",
     "synchronous_commit",
     "wal_level",
-    "data_directory_is_tmpfs"
+    "data_directory_is_tmpfs",
+    "latency_sampling"
   ],
   "limitations": [
     "pgbench shares the container with PostgreSQL, so the client competes with the server for CPU time.",
-    "The 95th percentile is ESTIMATED as mean + 1.645 times standard deviation. This normal approximation can be above or below the observed p95.",
+    "The estimated p95 uses mean + 1.645 times standard deviation. The separate observed percentiles include scheduling delay. Transaction logging on tmpfs adds overhead.",
     "The data directory is a tmpfs. The WAL is written and fsynced, but to RAM, so these figures describe the server and the CPU rather than the disk. storage.mixed is where the disk is measured.",
     "The workload is pgbench's built-in one, which its own documentation calls loosely based on TPC-B. This is not TPC-B, it is not a TPC result, and no figure here may be compared to a published TPC number.",
     "MariaDB and MySQL are not measured. No open-model load tool ships in their official images, and a closed-loop one would report latencies of a server that was politely never overloaded.",
@@ -146,7 +197,7 @@
       "read.latency_estimated_p95": 0.5
     },
     "reference_profile": "DARC-REF-1",
-    "note": "The write path carries the most weight because it is the one that cannot be cached away and the one a commit waits on. Both estimated percentiles carry half the weight of the means they are derived from: they are a normal approximation, not an observed percentile, and a tail estimate should not move a category score as much as a measurement does. Reference anchors are declared targets, not measurements. See docs/SCORING-SYSTEM.md."
+    "note": "dbs/0.2.0-dev keeps six reference targets. Each estimated p95 carries half the weight of its mean. Observed p50, p95 and p99 are diagnostic and have no score weight. The reference has yet to be measured on DARC-REF-1. See docs/SCORING-SYSTEM.md."
   },
   "licence": "Apache-2.0"
 }

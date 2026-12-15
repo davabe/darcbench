@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+mod oltp;
 pub(crate) mod stream;
 
 use darcbench_protocol::{
@@ -184,16 +185,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "io_threads",
             "data_directory_is_tmpfs",
         ],
-        ("database.oltp", "1.0.1") => &[
-            "postgres_image",
-            "postgres_version",
-            "pgbench_version",
-            "scale_factor",
-            "fsync",
-            "synchronous_commit",
-            "wal_level",
-            "data_directory_is_tmpfs",
-        ],
+        ("database.oltp", _) => oltp::comparability(version)?,
         ("deployment.container", "1.0.1") => &[
             "runtime",
             "runtime_version",
@@ -554,10 +546,10 @@ fn check(
                     continue;
                 };
                 contracts::check(module, module_index, workload, rules)?;
-                if (id, version) == ("network.transfer", "3.0.0") {
-                    network_v3::check(module, workload)
-                } else {
-                    Ok(())
+                match (id, version) {
+                    ("network.transfer", "3.0.0") => network_v3::check(module, workload),
+                    ("database.oltp", "2.0.0") => oltp::check(module),
+                    _ => Ok(()),
                 }
             }
         };
@@ -624,6 +616,7 @@ mod contracts {
     pub(super) enum Observation {
         Single,
         Estimated(&'static str),
+        Observed(u8),
         Duration(usize),
         Runtime,
         Network,
@@ -644,24 +637,7 @@ mod contracts {
                 ("roundtrip.unloaded_mean", "ms", Lower, Single),
                 ("roundtrip.unloaded_max", "ms", Lower, Single),
             ],
-            ("database.oltp", "1.0.1") => &[
-                ("read.tps", "tx/s", Higher, Single),
-                ("write.tps", "tx/s", Higher, Single),
-                ("read.latency_mean", "ms", Lower, Single),
-                (
-                    "read.latency_estimated_p95",
-                    "ms",
-                    Lower,
-                    Estimated("read.latency_mean"),
-                ),
-                ("write.latency_mean", "ms", Lower, Single),
-                (
-                    "write.latency_estimated_p95",
-                    "ms",
-                    Lower,
-                    Estimated("write.latency_mean"),
-                ),
-            ],
+            ("database.oltp", _) => super::oltp::rules(version)?,
             ("deployment.container", "1.0.1") => &[
                 ("build.uncached", "s", Lower, Single),
                 ("build.cached", "s", Lower, Single),
@@ -722,8 +698,8 @@ mod contracts {
     fn omission_allowed(module: &ModuleResult, key: &str, kind: Observation) -> bool {
         let absent = |k| module.metric(k).is_none() && withheld(module, k);
         match (key, kind) {
-            // network_v3 reconstructs exactly which series can be emitted.
-            (_, Network | Jitter) => true,
+            // Each verifier reconstructs exactly which series can be emitted.
+            (_, Network | Jitter | Observed(_)) => true,
             ("origin.cold", _) => false,
             ("roundtrip.unloaded_max", _) => absent("roundtrip.unloaded_mean"),
             ("build.cached", _) => absent("build.uncached"),
@@ -1070,14 +1046,14 @@ mod contracts {
             if m.direction != direction {
                 return Err(issue(i, "direction"));
             }
-            if m.tail_quantile != matches!(kind, Estimated(_)) {
+            if m.tail_quantile != matches!(kind, Estimated(_) | Observed(95 | 99)) {
                 return Err(issue(i, "tail_quantile"));
             }
             if m.measures_dispersion != matches!(kind, Jitter) {
                 return Err(issue(i, "measures_dispersion"));
             }
             let valid = match kind {
-                Single => {
+                Single | Observed(_) => {
                     m.samples.is_empty()
                         && (m.value > 0.0
                             || matches!(
@@ -2959,9 +2935,9 @@ pub(crate) mod contract_tests {
             let mut metric = constant(key, unit, 10.0, 200.0, true);
             metric.direction = direction;
             match kind {
-                Single | Estimated(_) => {
+                Single | Estimated(_) | Observed(_) => {
                     set_single(&mut metric, if key == "cache.speedup" { 1.0 } else { 10.0 });
-                    metric.tail_quantile = matches!(kind, Estimated(_));
+                    metric.tail_quantile = matches!(kind, Estimated(_) | Observed(95 | 99));
                 }
                 Duration(n) => {
                     metric = constant(key, unit, 10.0, 10.0, false);
@@ -3042,7 +3018,7 @@ pub(crate) mod contract_tests {
                 total += 1;
             }
         }
-        assert_eq!(total, 85);
+        assert_eq!(total, 91);
     }
 
     #[test]

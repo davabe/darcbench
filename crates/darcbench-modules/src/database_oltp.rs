@@ -8,14 +8,14 @@
 //! | `read.latency_mean` | ms | What a page waits on a read query, at a load the machine sustains |
 //! | `read.latency_estimated_p95` | ms | The slow 5%, *estimated* - see the note below |
 //! | `write.tps` | tx/s | Read-write transactions: checkout, publish, anything that commits |
-//! | `write.latency_mean` | ms | Commit path latency, which is where storage and durability show up |
+//! | `write.latency_mean` | ms | Commit latency including WAL work on tmpfs |
 //! | `write.latency_estimated_p95` | ms | The tail on the commit path, *estimated* |
 //!
-//! The two `estimated_p95` keys say so in their own names on purpose. They are
-//! computed from the mean and standard deviation assuming a normal
-//! distribution, because real percentiles need `pgbench --log`, which writes a
-//! line per transaction and would put megabytes of I/O inside the measurement.
-//! The approximation may overestimate or underestimate the actual p95.
+//! The two scheduled phases log per-transaction latency and lag on the
+//! service's private tmpfs. Observed p50, p95 and p99 use nearest ranks.
+//! The separate `estimated_p95` keys preserve the normal approximation
+//! consumed by existing scoring models. Logging changes the measured work,
+//! so comparisons across workload majors are invalid.
 //!
 //! # It never touches a database on this machine
 //!
@@ -97,19 +97,23 @@
 
 use std::time::Duration;
 
+mod latency;
+#[cfg(test)]
+mod verification_tests;
+
 use crate::registry::MetricSpec;
 use darcbench_protocol::metrics::{Metric, Warning, WarningCode};
 use darcbench_protocol::stats::Summary;
 use darcbench_protocol::ModuleId;
 
-use crate::container::{ContainerError, Image, Runtime, Sandbox};
+use crate::container::{ContainerError, Image, Runtime, Sandbox, POSTGRES_DATA_DIR};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
     RepetitionPolicy, SafetyClass,
 };
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.1";
+pub const VERSION: &str = "2.0.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -121,6 +125,7 @@ struct PhaseMetrics {
     tps: MetricSpec,
     mean: MetricSpec,
     estimate: MetricSpec,
+    observed: [MetricSpec; 3],
 }
 
 const PHASES: [PhaseMetrics; 2] = [
@@ -130,6 +135,11 @@ const PHASES: [PhaseMetrics; 2] = [
         tps: MetricSpec::higher("read.tps", "tx/s"),
         mean: MetricSpec::lower("read.latency_mean", "ms"),
         estimate: MetricSpec::lower("read.latency_estimated_p95", "ms"),
+        observed: [
+            MetricSpec::lower("read.latency_p50", "ms"),
+            MetricSpec::lower("read.latency_p95", "ms"),
+            MetricSpec::lower("read.latency_p99", "ms"),
+        ],
     },
     PhaseMetrics {
         select_only: false,
@@ -137,6 +147,11 @@ const PHASES: [PhaseMetrics; 2] = [
         tps: MetricSpec::higher("write.tps", "tx/s"),
         mean: MetricSpec::lower("write.latency_mean", "ms"),
         estimate: MetricSpec::lower("write.latency_estimated_p95", "ms"),
+        observed: [
+            MetricSpec::lower("write.latency_p50", "ms"),
+            MetricSpec::lower("write.latency_p95", "ms"),
+            MetricSpec::lower("write.latency_p99", "ms"),
+        ],
     },
 ];
 
@@ -144,7 +159,7 @@ const PHASES: [PhaseMetrics; 2] = [
 pub(crate) fn metric_specs() -> Vec<MetricSpec> {
     PHASES
         .iter()
-        .flat_map(|p| [p.tps, p.mean, p.estimate])
+        .flat_map(|p| [p.tps, p.mean, p.estimate].into_iter().chain(p.observed))
         .collect()
 }
 
@@ -170,27 +185,23 @@ const DB_PASSWORD: &str = "darcbench";
 /// Ten satisfies both with room to spare. A scale factor an operator could
 /// choose would make two runs incomparable while looking like the same
 /// benchmark, so there is not one.
-const SCALE: &str = "10";
+const SCALE: u64 = 10;
 
 /// Clients for the throughput phases.
-const THROUGHPUT_CLIENTS: &str = "8";
+const THROUGHPUT_CLIENTS: u64 = 8;
 
 /// Clients for the latency phases.
 ///
 /// Fewer, because the question is what a request waits when the machine is not
 /// saturated, and more clients answer a different question.
-const LATENCY_CLIENTS: &str = "4";
+const LATENCY_CLIENTS: u64 = 4;
 
 /// Transactions per second the latency phases offer.
 ///
-/// A fixed, deliberately modest rate rather than a share of measured capacity.
-/// `web.static` derives its latency rate from a capacity probe because HTTP
-/// capacity spans four orders of magnitude across the machines this runs on;
-/// OLTP capacity does not, and a rate low enough that a small VPS holds the
-/// schedule is a rate that answers "what does a query cost when the server is
-/// not busy" on every machine. `pgbench` reports the schedule lag, and a run
-/// that could not hold this rate says so - see [`LATENCY_LAG_TOLERANCE_MS`].
-const LATENCY_RATE: &str = "200";
+/// The offered rate stays fixed across systems. A small or contended
+/// machine can fall behind even at this rate. Retain its schedule lag
+/// and mark the result degraded when it exceeds the tolerance.
+const LATENCY_RATE: u64 = 200;
 
 /// Seconds each phase runs.
 const PHASE_SECONDS: u64 = 20;
@@ -218,8 +229,18 @@ const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 // ---------------------------------------------------------------------------
 
 /// What one `pgbench` run reported.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub(crate) struct BenchResult {
+    select_only: Option<bool>,
+    scale: Option<u64>,
+    simple_protocol: bool,
+    clients: Option<u64>,
+    threads: Option<u64>,
+    max_tries: Option<u64>,
+    duration_s: Option<u64>,
+    truncated: bool,
+    scheduled: bool,
+    max_lag_ms: Option<f64>,
     pub(crate) tps: f64,
     pub(crate) latency_mean_ms: f64,
     pub(crate) latency_stddev_ms: Option<f64>,
@@ -257,16 +278,33 @@ fn parse_pgbench(stdout: &str, stderr: &str) -> BenchResult {
         let percentage = decimal(percentage)?;
         (percentage <= 100.0 && (count != 0 || percentage == 0.0)).then_some(count)
     });
-    let schedule_lag_ms = field("rate limit schedule lag:").and_then(|text| {
+    let lag = field("rate limit schedule lag:").and_then(|text| {
         let (mean, max) = text
             .strip_prefix("avg ")?
             .strip_suffix(") ms")?
             .split_once(" (max ")?;
-        let mean = decimal(mean)?;
-        (mean <= decimal(max)?).then_some(mean)
+        let (mean, max) = (decimal(mean)?, decimal(max)?);
+        (mean <= max).then_some((mean, max))
     });
     let millis = |prefix| decimal(field(prefix)?.strip_suffix(" ms")?);
     BenchResult {
+        select_only: match field("transaction type:") {
+            Some("<builtin: select only>") => Some(true),
+            Some("<builtin: TPC-B (sort of)>") => Some(false),
+            _ => None,
+        },
+        scale: field("scaling factor:").and_then(counter),
+        simple_protocol: field("query mode:") == Some("simple"),
+        clients: field("number of clients:").and_then(counter),
+        threads: field("number of threads:").and_then(counter),
+        max_tries: field("maximum number of tries:").and_then(counter),
+        duration_s: field("duration:").and_then(|s| counter(s.strip_suffix(" s")?)),
+        truncated: stdout.contains("[darcbench: stdout truncated")
+            || stderr.contains("[darcbench: stderr truncated"),
+        scheduled: stdout
+            .lines()
+            .any(|s| s.trim_start().starts_with("rate limit schedule lag:")),
+        max_lag_ms: lag.map(|(_, max)| max),
         // -T reports just the completed count. A fraction belongs to -t.
         transactions: field("number of transactions actually processed:")
             .and_then(counter)
@@ -277,7 +315,7 @@ fn parse_pgbench(stdout: &str, stderr: &str) -> BenchResult {
             .unwrap_or(0.0),
         latency_mean_ms: millis("latency average =").unwrap_or(0.0),
         latency_stddev_ms: millis("latency stddev ="),
-        schedule_lag_ms,
+        schedule_lag_ms: lag.map(|(mean, _)| mean),
         // Error lines from several clients can be interleaved. Keep matching
         // the stable fragment even if the client ID was split across lines.
         aborted_clients: stderr
@@ -336,6 +374,27 @@ impl BenchResult {
             && self.failed == Some(0)
     }
 
+    /// The same counters can describe a different experiment. Require
+    /// pgbench's own description of the requested timed, single-script phase.
+    fn matches_phase(&self, select_only: bool, limited: bool) -> bool {
+        let clients = if limited {
+            LATENCY_CLIENTS
+        } else {
+            THROUGHPUT_CLIENTS
+        };
+        self.is_credible()
+            && !self.truncated
+            && self.select_only == Some(select_only)
+            && self.scale == Some(SCALE)
+            && self.simple_protocol
+            && self.clients == Some(clients)
+            && self.threads == self.clients
+            && self.max_tries == Some(1)
+            && self.duration_s == Some(PHASE_SECONDS)
+            && self.scheduled == limited
+            && (!limited || self.latency_lag_ms().is_some())
+    }
+
     /// A latency observation needs evidence that pgbench used its scheduler.
     /// Zero lag is a valid observation. A missing lag cannot establish that
     /// the offered rate was held.
@@ -347,16 +406,8 @@ impl BenchResult {
 
     /// The 95th percentile, estimated from the mean and standard deviation.
     ///
-    /// `pgbench` does not publish percentiles without `--log`, which writes a
-    /// line per transaction and would put megabytes of I/O inside the
-    /// measurement. A normal approximation is used instead, and it is named
-    /// as an estimate everywhere it appears - `estimated_p95` in the metric
-    /// key, and a `context` note in the bundle - because a latency
-    /// distribution is not normal and its tail is exactly where that matters
-    /// most. The approximation can err in either direction.
-    ///
-    /// `None` when `pgbench` reported no standard deviation, rather than a
-    /// number that pretends the distribution had no spread.
+    /// Kept for the existing scoring model. The logged, observed tail has
+    /// a different key. A missing standard deviation yields no estimate.
     pub(crate) fn estimated_p95_ms(&self) -> Option<f64> {
         // 1.645 standard deviations is the 95th percentile of a normal.
         if !self.latency_mean_ms.is_finite() || self.latency_mean_ms <= 0.0 {
@@ -370,18 +421,184 @@ impl BenchResult {
 
     fn estimated_p95_metric(&self, spec: MetricSpec, label: &str) -> Option<Metric> {
         let p95 = self.estimated_p95_ms()?;
-        Some(Metric {
-            key: spec.key.into(),
-            label: format!("{label} latency, estimated 95th percentile"),
-            unit: spec.unit.into(),
-            value: p95,
-            direction: spec.direction,
-            summary: single(p95),
-            samples: Vec::new(),
-            outliers: Vec::new(),
-            measures_dispersion: false,
-            tail_quantile: true,
-        })
+        Some(phase_metric(
+            spec,
+            format!("{label} latency, estimated 95th percentile"),
+            p95,
+            true,
+        ))
+    }
+}
+
+fn phase_metric(spec: MetricSpec, label: String, value: f64, tail_quantile: bool) -> Metric {
+    Metric {
+        key: spec.key.into(),
+        label,
+        unit: spec.unit.into(),
+        direction: spec.direction,
+        value,
+        summary: single(value),
+        samples: Vec::new(),
+        outliers: Vec::new(),
+        measures_dispersion: false,
+        tail_quantile,
+    }
+}
+
+fn log_prefix(select_only: bool) -> &'static str {
+    if select_only {
+        "darcbench-read"
+    } else {
+        "darcbench-write"
+    }
+}
+
+fn new_output() -> ModuleOutput {
+    let mut context = serde_json::Map::new();
+    context.insert("workload_version".into(), VERSION.into());
+    context.insert("latency_sampling".into(), latency::SAMPLING.into());
+    context.insert("scale_factor".into(), SCALE.to_string().into());
+    ModuleOutput {
+        metrics: Vec::new(),
+        warnings: Vec::new(),
+        context,
+    }
+}
+
+impl PhaseMetrics {
+    fn read_trace(&self, sandbox: &Sandbox<'_>) -> Result<latency::Trace, ModuleError> {
+        // Each pgbench thread writes one file. Restrict collection to the
+        // unique phase prefix and regular files at the top of this sandbox's
+        // tmpfs. The runtime limits stdout to one MiB and marks truncation.
+        let pattern = format!("{}.*", log_prefix(self.select_only));
+        let files = sandbox
+            .exec(
+                &[
+                    "find",
+                    POSTGRES_DATA_DIR,
+                    "-maxdepth",
+                    "1",
+                    "-type",
+                    "f",
+                    "-name",
+                    &pattern,
+                    "-exec",
+                    "cat",
+                    "--",
+                    "{}",
+                    "+",
+                ],
+                Duration::from_secs(30),
+            )
+            .map_err(not_measured)?;
+        Ok(latency::Trace::parse(
+            &files.stdout,
+            files.succeeded() && files.stderr.trim().is_empty(),
+        ))
+    }
+
+    fn record_throughput(&self, output: &mut ModuleOutput, result: &BenchResult) {
+        let label = self.label;
+        let key = self.tps.key;
+        output
+            .context
+            .insert(format!("{key}.phase"), serde_json::json!(result));
+        if !result.matches_phase(self.select_only, false) {
+            output.warnings.push(Warning {
+                code: WarningCode::ValidationFailed,
+                message: format!(
+                    "The {label} throughput summary did not confirm the requested workload with all clients and zero failures. See {key}.phase for counters."
+                ),
+                metric_key: Some(key.into()),
+            });
+            return;
+        }
+        output.metrics.push(phase_metric(
+            self.tps,
+            format!("{label} transactions, throughput"),
+            result.tps,
+            false,
+        ));
+        output.context.insert(
+            format!("{key}.note"),
+            format!(
+            "{} transactions in {PHASE_SECONDS}s across {THROUGHPUT_CLIENTS} clients, 0 failed.",
+            result.transactions
+        )
+            .into(),
+        );
+    }
+
+    fn record_latency(
+        &self,
+        output: &mut ModuleOutput,
+        result: &BenchResult,
+        trace: &latency::Trace,
+    ) {
+        let key = self.mean.key;
+        let label = self.label;
+        output.context.insert(
+            format!("{key}.phase"),
+            serde_json::json!({
+                "summary":result, "offered_tps": LATENCY_RATE, "trace":trace,
+            }),
+        );
+        let valid = result.matches_phase(self.select_only, true);
+        let (true, Some(lag), Some(observed)) =
+            (valid, result.latency_lag_ms(), trace.percentiles(result))
+        else {
+            output.warnings.push(Warning {
+                code: WarningCode::ValidationFailed,
+                message: format!(
+                    "The {label} latency summary and transaction log could not establish a complete phase. See {key}.phase."
+                ),
+                metric_key: Some(key.into()),
+            });
+            return;
+        };
+        if lag > LATENCY_LAG_TOLERANCE_MS {
+            output.warnings.push(Warning {
+                code: WarningCode::GeneratorSaturated,
+                message: format!(
+                    "The {label} phase ran {lag:.3} ms behind schedule on average, over the {LATENCY_LAG_TOLERANCE_MS} ms tolerance. Latencies include this backlog. The generator and server share CPU."
+                ),
+                metric_key: Some(key.into()),
+            });
+        }
+        output.metrics.push(phase_metric(
+            self.mean,
+            format!("{label} latency, mean"),
+            result.latency_mean_ms,
+            false,
+        ));
+        output.context.insert(format!("{key}.note"),format!(
+            "Offered {LATENCY_RATE} tx/s across {LATENCY_CLIENTS} clients. Latency starts at the scheduled time. Mean lag {lag:.3} ms."
+        ).into());
+        if let Some(estimate) = result.estimated_p95_metric(self.estimate, label) {
+            output.metrics.push(estimate);
+            output.context.insert(format!("{}.note", self.estimate.key),
+                "ESTIMATED as mean + 1.645 times standard deviation. A normal approximation can miss the observed p95 in either direction.".into());
+        }
+        for ((spec, value), percentile) in self.observed.iter().zip(observed).zip([50, 95, 99]) {
+            if let Some(value) = value {
+                output.metrics.push(phase_metric(
+                    *spec,
+                    format!("{label} latency, observed p{percentile}"),
+                    value,
+                    percentile > 50,
+                ));
+            } else {
+                output.warnings.push(Warning {
+                    code: WarningCode::ValidationFailed,
+                    message: format!(
+                        "Only {} transactions for observed p{percentile}. At least {} are needed.",
+                        result.transactions,
+                        100 / (100 - percentile)
+                    ),
+                    metric_key: Some(spec.key.into()),
+                });
+            }
+        }
     }
 }
 
@@ -437,6 +654,8 @@ impl DatabaseOltp {
                 cleanup: "The module removes its container, including on failure. After a crash or daemon outage, check the per-run label com.getdarc.darcbench.run and confirm the run has stopped before removing leftovers.".into(),
                 validation: vec![
                     "A phase with failed transactions is withheld even if pgbench reports a positive rate.".into(),
+                    "The pgbench summary must match the requested script, scale, clients, threads, duration and query mode.".into(),
+                    "Every latency phase requires complete transaction logs matching its count, mean, population standard deviation and schedule lag. Use nearest ranks with at least 2, 20 and 100 observations for p50, p95 and p99.".into(),
                     "A latency phase whose schedule lag exceeded the tolerance is reported \
                      GeneratorSaturated and degrades the result: transactions issued late do not \
                      describe the load the phase claims to have offered."
@@ -454,7 +673,7 @@ impl DatabaseOltp {
                 ],
                 limitations: vec![
                     "pgbench shares the container with PostgreSQL, so the client competes with the server for CPU time.".into(),
-                    "The 95th percentile is ESTIMATED as mean + 1.645 times standard deviation. This normal approximation can be above or below the observed p95.".into(),
+                    "The estimated p95 uses mean + 1.645 times standard deviation. The separate observed percentiles include scheduling delay. Transaction logging on tmpfs adds overhead.".into(),
                     "The data directory is a tmpfs. The WAL is written and fsynced, but to RAM, \
                      so these figures describe the server and the CPU rather than the disk. \
                      storage.mixed is where the disk is measured."
@@ -483,6 +702,7 @@ impl DatabaseOltp {
                     "synchronous_commit".into(),
                     "wal_level".into(),
                     "data_directory_is_tmpfs".into(),
+                    "latency_sampling".into(),
                 ],
                 stability_cv_bound: 0.15,
             },
@@ -542,6 +762,9 @@ impl DatabaseOltp {
             // belong to a server that was politely never overloaded.
             args.push("--rate".into());
             args.push(rate.into());
+            args.push("-l".into());
+            args.push("--log-prefix".into());
+            args.push(format!("{POSTGRES_DATA_DIR}/{}", log_prefix(select_only)));
         }
         args.push(DB_NAME.into());
         args
@@ -634,7 +857,7 @@ impl DatabaseOltp {
                     "-i",
                     "-q",
                     "-s",
-                    SCALE,
+                    &SCALE.to_string(),
                     "-U",
                     DB_USER,
                     "-h",
@@ -651,147 +874,31 @@ impl DatabaseOltp {
             )));
         }
 
-        let mut metrics = Vec::new();
-        let mut warnings = Vec::new();
-        // `Metric` has no per-metric note field, so what a figure was measured
-        // under lands in the module context keyed by the metric it describes.
-        // It belongs in the bundle either way: a latency without the load it
-        // was taken at is a number nobody can act on.
-        let mut notes: Vec<(String, String)> = Vec::new();
-
-        // Throughput: no rate limit, because "how many can this machine do" is
-        // a saturation question with no schedule to slip against.
+        let mut output = new_output();
         for phase in &PHASES {
-            let key = phase.tps.key;
-            let select_only = phase.select_only;
-            let label = format!("{} transactions", phase.label);
-            let args = self.phase_args(select_only, THROUGHPUT_CLIENTS, &seconds, None);
+            let args = self.phase_args(
+                phase.select_only,
+                &THROUGHPUT_CLIENTS.to_string(),
+                &seconds,
+                None,
+            );
             let result = self.run_phase(sandbox, &args)?;
-            if !result.is_credible() {
-                let message = if result.aborted_clients > 0 {
-                    format!(
-                        "the {label} phase lost {} of its {THROUGHPUT_CLIENTS} clients part-way \
-                         through - the server stopped answering them - so its result is \
-                         withheld. pgbench still reported a rate, computed over the whole \
-                         requested window including the part with no clients left in it, which \
-                         is why this is refused rather than published with a caveat",
-                        result.aborted_clients
-                    )
-                } else if let Some(failed) = result.failed.filter(|&count| count > 0) {
-                    format!("The {label} phase had {failed} failed transactions, so its throughput is withheld.")
-                } else {
-                    format!(
-                        "The {label} phase lacked a positive rate, a completed transaction count \
-                         or an unambiguous zero failure count. Throughput is withheld."
-                    )
-                };
-                warnings.push(Warning {
-                    code: WarningCode::ValidationFailed,
-                    message,
-                    metric_key: Some(key.to_string()),
-                });
-                continue;
-            }
-            metrics.push(Metric {
-                key: key.to_string(),
-                label: format!("{label}, throughput"),
-                unit: phase.tps.unit.into(),
-                value: result.tps,
-                direction: phase.tps.direction,
-                // One phase, one figure: pgbench reports a summary rather than
-                // per-transaction samples, so there is nothing to build a
-                // distribution from and a fabricated one-element `samples`
-                // list would let the report draw a spread that was never
-                // measured.
-                summary: single(result.tps),
-                samples: Vec::new(),
-                outliers: Vec::new(),
-                measures_dispersion: false,
-                tail_quantile: false,
-            });
-            notes.push((
-                format!("{key}.note"),
-                format!(
-                    "{} transactions in {PHASE_SECONDS}s across {THROUGHPUT_CLIENTS} clients, \
-                     0 failed. pgbench's built-in workload, which its own documentation calls \
-                     loosely based on TPC-B; this is not a TPC result.",
-                    result.transactions
-                ),
-            ));
+            phase.record_throughput(&mut output, &result);
+        }
+        for phase in &PHASES {
+            let args = self.phase_args(
+                phase.select_only,
+                &LATENCY_CLIENTS.to_string(),
+                &seconds,
+                Some(&LATENCY_RATE.to_string()),
+            );
+            let result = self.run_phase(sandbox, &args)?;
+            let trace = phase.read_trace(sandbox)?;
+            phase.record_latency(&mut output, &result, &trace);
         }
 
-        // Latency: rate-limited, so each transaction is measured from when it
-        // was due rather than when it was sent.
-        for phase in &PHASES {
-            let select_only = phase.select_only;
-            let label = phase.label;
-            let args = self.phase_args(select_only, LATENCY_CLIENTS, &seconds, Some(LATENCY_RATE));
-            let result = self.run_phase(sandbox, &args)?;
-            let Some(lag) = result.latency_lag_ms() else {
-                warnings.push(Warning {
-                    code: WarningCode::ValidationFailed,
-                    message: format!(
-                        "The {label} latency phase requires an intact run with a valid mean and schedule lag."
-                    ),
-                    metric_key: Some(phase.mean.key.into()),
-                });
-                continue;
-            };
-
-            if lag > LATENCY_LAG_TOLERANCE_MS {
-                warnings.push(Warning {
-                    code: WarningCode::GeneratorSaturated,
-                    message: format!(
-                        "the {label} latency phase fell {lag:.1} ms behind its schedule on \
-                             average, past the {LATENCY_LAG_TOLERANCE_MS} ms tolerance. \
-                             Transactions after the backlog began were issued late, so the \
-                             latencies recorded are not the latencies of the load this phase \
-                             claims to have offered. pgbench shares the container with the \
-                             server, so its own CPU is CPU the server did not get."
-                    ),
-                    metric_key: Some(phase.mean.key.into()),
-                });
-            }
-
-            metrics.push(Metric {
-                key: phase.mean.key.into(),
-                label: format!("{label} latency, mean"),
-                unit: phase.mean.unit.into(),
-                value: result.latency_mean_ms,
-                direction: phase.mean.direction,
-                summary: single(result.latency_mean_ms),
-                samples: Vec::new(),
-                outliers: Vec::new(),
-                measures_dispersion: false,
-                tail_quantile: false,
-            });
-            notes.push((
-                format!("{}.note", phase.mean.key),
-                format!(
-                    "At an offered {LATENCY_RATE} tx/s across {LATENCY_CLIENTS} clients. \
-                     Rate-limited, so each transaction is measured from when it was due rather \
-                     than when it was sent - the coordinated-omission correction. Schedule lag \
-                     {lag:.2} ms."
-                ),
-            ));
-
-            if let Some(metric) = result.estimated_p95_metric(phase.estimate, label) {
-                metrics.push(metric);
-                notes.push((
-                    format!("{}.note", phase.estimate.key),
-                    "ESTIMATED as mean + 1.645 times standard deviation. This normal approximation can be above or below the observed p95."
-                        .to_string(),
-                ));
-            } else {
-                warnings.push(Warning {
-                    code: WarningCode::ValidationFailed,
-                    message: format!("The {label} phase lacked a usable standard deviation for the p95 estimate."),
-                    metric_key: Some(phase.estimate.key.into()),
-                });
-            }
-        }
-
-        let mut context = self.disclosure(sandbox);
+        let context = &mut output.context;
+        context.extend(self.disclosure(sandbox));
         // The digest, not just the version. Two runs of the same server version
         // from two different images are not the same measurement, and this key
         // was declared in `comparability` and recorded nowhere.
@@ -808,16 +915,8 @@ impl DatabaseOltp {
             "image_fetched_during_this_run".to_string(),
             serde_json::Value::Bool(false),
         );
-        for (key, value) in notes {
-            context.insert(key, serde_json::Value::String(value));
-        }
-        Ok(ModuleOutput {
-            metrics,
-            warnings,
-            context,
-        })
+        Ok(output)
     }
-
     fn run_phase(
         &self,
         sandbox: &Sandbox<'_>,
@@ -872,7 +971,6 @@ impl DatabaseOltp {
                 "pgbench_version".to_string(),
                 ask(&["pgbench", "--version"]),
             ),
-            ("scale_factor".to_string(), SCALE.to_string()),
             // The three settings that decide whether a commit survives a power
             // cut. Recorded, never changed.
             ("fsync".to_string(), setting("fsync")),
@@ -921,11 +1019,8 @@ fn not_measured(error: ContainerError) -> ModuleError {
 
 /// A [`Summary`] for a figure that has exactly one observation.
 ///
-/// pgbench reports a summary rather than per-transaction timings, so there is
-/// no distribution to describe. Every field is the value itself and the spread
-/// is zero - which is honest, because no spread was measured. Inventing a
-/// one-element `samples` list instead would let the report draw a distribution
-/// that never existed.
+/// A phase yields one estimate per metric. The transaction population
+/// belongs in the signed context, separate from repeated phase samples.
 fn single(value: f64) -> Summary {
     Summary {
         n: 1,
@@ -990,10 +1085,18 @@ mod tests {
             .position(|a| a == "--rate")
             .expect("no --rate");
         assert_eq!(latency[at + 1], "200");
+        for (read, name) in [(true, "darcbench-read"), (false, "darcbench-write")] {
+            let args = module.phase_args(read, "4", "20", Some("200"));
+            assert!(args.iter().any(|a| a == "-l"));
+            let prefix = args.iter().position(|a| a == "--log-prefix").unwrap();
+            assert_eq!(args[prefix + 1], format!("{POSTGRES_DATA_DIR}/{name}"));
+        }
 
         let throughput = module.phase_args(true, "8", "20", None);
         assert!(
-            !throughput.iter().any(|a| a == "--rate"),
+            !throughput
+                .iter()
+                .any(|a| matches!(a.as_str(), "--rate" | "--log-prefix" | "-l")),
             "the throughput phase must saturate: {throughput:?}"
         );
     }
@@ -1146,6 +1249,52 @@ rate limit schedule lag: avg 0.812 (max 41.203) ms
 initial connection time = 12.345 ms
 tps = 1234.567890 (without initial connection time)
 ";
+
+    #[test]
+    fn timed_summaries_must_describe_the_requested_phase() {
+        let read = SAMPLE
+            .replace("TPC-B (sort of)", "select only")
+            .replace("number of clients: 8", "number of clients: 4")
+            .replace("number of threads: 8", "number of threads: 4")
+            .replace("duration:", "maximum number of tries: 1\nduration:");
+        let parsed = parse_pgbench(&read, "");
+        assert!(parsed.matches_phase(true, true));
+        assert_eq!(parsed.max_lag_ms, Some(41.203));
+        assert!(!parsed.matches_phase(false, true));
+        assert!(!parsed.matches_phase(true, false));
+        for (field, replacement) in [
+            (
+                "transaction type: <builtin: select only>",
+                "transaction type: custom",
+            ),
+            ("scaling factor: 10", "scaling factor: 1"),
+            ("query mode: simple", "query mode: extended"),
+            ("number of clients: 4", "number of clients: 3"),
+            ("number of threads: 4", "number of threads: 2"),
+            ("maximum number of tries: 1", "maximum number of tries: 5"),
+            ("duration: 20 s", "duration: 2 s"),
+        ] {
+            for damaged in [
+                read.replace(field, replacement),
+                read.replace(field, ""),
+                format!("{read}{field}\n"),
+            ] {
+                assert!(
+                    !parse_pgbench(&damaged, "").matches_phase(true, true),
+                    "{field}"
+                );
+            }
+        }
+        assert!(!parse_pgbench(&read, "[darcbench: stderr truncated]").matches_phase(true, true));
+        let throughput = SAMPLE
+            .lines()
+            .filter(|line| !line.starts_with("rate limit schedule lag:"))
+            .chain(["maximum number of tries: 1"])
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(parse_pgbench(&throughput, "").matches_phase(false, false));
+        assert!(!parse_pgbench(&throughput, "").matches_phase(false, true));
+    }
 
     #[test]
     fn a_pgbench_summary_is_read_field_by_field() {
