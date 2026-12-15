@@ -15,7 +15,7 @@
 //! than a clearly-labelled incomplete result.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -25,16 +25,16 @@ use darcbench_inventory::{Inventory, TelemetrySampler, TelemetrySnapshot};
 use darcbench_modules::module::ModuleReporter;
 use darcbench_modules::{MachineFacts, ModuleError, ModuleParams, Registry};
 use darcbench_protocol::events::{
-    CategoryScore, Envelope, Event, Heartbeat, ModuleCompletedEvent, ModuleFailedEvent,
-    ModuleLifecycle, ModuleSampleEvent, ModuleWarningEvent, PreflightStarted, ReportGenerated,
-    RunCompleted, RunCreated, ScoreEvent, TelemetryEvent,
+    Envelope, Event, Heartbeat, ModuleCompletedEvent, ModuleFailedEvent, ModuleLifecycle,
+    ModuleSampleEvent, ModuleWarningEvent, PreflightStarted, ReportGenerated, RunCompleted,
+    RunCreated, TelemetryEvent,
 };
 use darcbench_protocol::metrics::{ModuleResult, ModuleStatus, Warning, WarningCode};
 use darcbench_protocol::{
     ModuleId, ModuleRef, Profile, ResultState, RunId, RunState, RunSummary, ENDURANCE_MAX_MINUTES,
-    PROTOCOL_VERSION,
+    ENDURANCE_MIN_MINUTES, PROTOCOL_VERSION,
 };
-use darcbench_report::bundle::{Bundle, BundleMeta, RunRecord, TelemetrySummary};
+use darcbench_report::bundle::{Bundle, BundleMeta, CycleWindow, RunRecord, TelemetrySummary};
 use darcbench_report::{validate_bundle, AgentKey};
 use darcbench_scoring::{ScoreCard, ScoringModel};
 use tokio::sync::{broadcast, watch};
@@ -73,6 +73,7 @@ const TELEMETRY_INTERVAL_MS: u64 = 1000;
 struct EventRecord {
     ndjson: Vec<u8>,
     digest: sha2::Sha256,
+    failed: bool,
 }
 
 impl EventRecord {
@@ -81,6 +82,7 @@ impl EventRecord {
         Self {
             ndjson: Vec::new(),
             digest: sha2::Sha256::new(),
+            failed: false,
         }
     }
 
@@ -96,7 +98,8 @@ impl EventRecord {
                 self.ndjson.push(b'\n');
             }
             Err(error) => {
-                tracing::warn!(%error, seq = envelope.seq, "event could not be encoded");
+                self.failed = true;
+                tracing::error!(%error, seq = envelope.seq, "event could not be encoded");
             }
         }
         match darcbench_report::canonical_json(envelope) {
@@ -105,7 +108,8 @@ impl EventRecord {
                 self.digest.update(b"\n");
             }
             Err(error) => {
-                tracing::warn!(%error, seq = envelope.seq, "event could not be canonicalised");
+                self.failed = true;
+                tracing::error!(%error, seq = envelope.seq, "event could not be canonicalised");
             }
         }
     }
@@ -138,22 +142,35 @@ const RETAINED_RUNS_IN_MEMORY: usize = 8;
 /// declining to answer.
 pub(crate) const MIN_ENDURANCE_CYCLES: u32 = 2;
 
-/// Package temperature at which the watchdog stops the run.
-///
-/// **Throttling is measured, never prevented.** A machine that pulls its clocks
-/// back at 95 C is doing exactly what it is designed to do, and that behaviour
-/// is the endurance profile's most valuable finding on bare metal - guarding
-/// against it would destroy the measurement the profile exists to take.
-///
-/// This threshold is above the point where any sane platform has already
-/// engaged its own protection, so reaching it *continuously* says the silicon's
-/// own limiter is no longer keeping up. At that point the CPU is still safe
-/// (it will halt itself long before damage) but the components around it are
-/// less protected and less monitored: VRMs, the NVMe drive a few centimetres
-/// away, and whatever else shares the chassis. Fifty more minutes of that on a
-/// machine belonging to somebody else is not a risk this tool gets to take on
-/// their behalf.
-const THERMAL_ABORT_C: f64 = 100.0;
+/// Reserve the entire storage pass before starting another endurance cycle.
+/// Only an accounted, completed fixture can return unused allowance. Failed
+/// passes and missing or inconsistent counters use their whole reservation.
+struct StorageBudget {
+    remaining: u64,
+    per_pass: u64,
+}
+
+impl StorageBudget {
+    fn reserve(&mut self) -> bool {
+        let Some(remaining) = self.remaining.checked_sub(self.per_pass) else {
+            return false;
+        };
+        self.remaining = remaining;
+        true
+    }
+
+    fn settle(&mut self, declared_limit: Option<u64>, written: Option<u64>) {
+        if declared_limit == Some(self.per_pass) {
+            if let Some(bytes) = written.filter(|n| *n > 0 && *n <= self.per_pass) {
+                self.remaining += self.per_pass - bytes;
+            }
+        }
+    }
+}
+
+/// Absolute fallback for sustained high readings even if a sensor has no
+/// critical limit. A valid sensor-specific limit applies immediately.
+pub(crate) const THERMAL_ABORT_C: f64 = 100.0;
 
 /// Consecutive seconds at [`THERMAL_ABORT_C`] before the run is stopped.
 ///
@@ -220,7 +237,8 @@ struct HostView {
     scope: Scope,
     /// Effective cgroup CPU quota in whole CPUs, when one is set.
     cgroup_cpu_limit: Option<f64>,
-    logical_cpus: usize,
+    proc_stat_cpus: usize,
+    affinity_cpus: Option<usize>,
 }
 
 impl HostView {
@@ -250,8 +268,10 @@ impl HostView {
         if self.scope == Scope::Container {
             return true;
         }
-        self.cgroup_cpu_limit
-            .is_some_and(|limit| limit > 0.0 && limit < self.logical_cpus as f64)
+        self.affinity_cpus.is_some_and(|n| n < self.proc_stat_cpus)
+            || self
+                .cgroup_cpu_limit
+                .is_some_and(|limit| limit > 0.0 && limit < self.proc_stat_cpus as f64)
     }
 }
 
@@ -304,7 +324,8 @@ impl Watchdog {
         Self::new(HostView {
             scope,
             cgroup_cpu_limit: None,
-            logical_cpus: 8,
+            proc_stat_cpus: 8,
+            affinity_cpus: Some(8),
         })
     }
 
@@ -313,10 +334,8 @@ impl Watchdog {
             return Vec::new();
         }
         vec![
-            "The runtime load ceiling was not enforced: this run is confined to a fraction of the \
-             machine `/proc/stat` describes - a container, or a cgroup CPU quota below the host's \
-             CPU count - so work by other tenants cannot be told apart from work competing with \
-             this run. Nothing here reports on whether the measurement had the CPU to itself."
+            "The external load ceiling was unavailable. Container scope, CPU affinity or a \
+             cgroup quota can make host-wide CPU activity an unreliable indicator of contention."
                 .to_string(),
         ]
     }
@@ -347,6 +366,15 @@ impl Watchdog {
             }));
         }
 
+        if let Some(margin) = snapshot.cpu_critical_margin_c.filter(|value| *value <= 0.0) {
+            return Some(WatchdogVerdict::Abort(Warning {
+                code: WarningCode::ThermalThrottle,
+                message: format!(
+                    "The watchdog stopped the run at the critical limit reported by a CPU sensor. Minimum remaining thermal margin {margin:.2} °C."
+                ),
+                metric_key: None,
+            }));
+        }
         match snapshot.cpu_temp_c {
             Some(temp) if temp >= THERMAL_ABORT_C => {
                 self.consecutive_hot += 1;
@@ -354,13 +382,9 @@ impl Watchdog {
                     return Some(WatchdogVerdict::Abort(Warning {
                         code: WarningCode::ThermalThrottle,
                         message: format!(
-                            "Stopped by the watchdog: package temperature held at {temp:.0} C for \
-                             {THERMAL_ABORT_SAMPLES} seconds, at or above the \
-                             {THERMAL_ABORT_C:.0} C abort threshold. Throttling itself is \
-                             measured rather than prevented - it is the finding - but a machine \
-                             that stays at this temperature is one whose own limiter is no longer \
-                             keeping up, and continuing would put the components around the CPU \
-                             at risk on a machine this tool does not own."
+                            "The watchdog stopped the run after {THERMAL_ABORT_SAMPLES} consecutive readings at or \
+                             above the absolute CPU temperature limit of {THERMAL_ABORT_C:.0} °C. \
+                             Latest reading {temp:.1} °C."
                         ),
                         metric_key: None,
                     }));
@@ -407,7 +431,7 @@ impl Watchdog {
         // and never reach the consecutive count that fires. Hold the counters
         // instead: a missing observation is neither evidence of contention nor
         // evidence of its absence, and this is a guard that stops runs.
-        if snapshot.cpu_unavailable {
+        if snapshot.cpu_unavailable || snapshot.cpu_external_unavailable {
             return None;
         }
         let external = snapshot.cpu_external_busy_pct;
@@ -469,14 +493,263 @@ impl Watchdog {
 pub(crate) enum RunError {
     #[error("a run is already in progress: {0}")]
     AlreadyRunning(RunId),
+    #[error("the agent is shutting down")]
+    ShuttingDown,
+    #[error("the agent state is busy: {0}")]
+    Busy(String),
     #[error("no modules resolved for profile `{0}`")]
     NoModules(Profile),
     #[error("unknown module(s): {0}")]
     UnknownModules(String),
+    #[error("{message}")]
+    InvalidPlan { code: &'static str, message: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Internal(String),
+}
+
+/// A named preset expands before any event or signed record is produced.
+/// Existing v1 readers see a Custom result with an explicit module set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanProfile {
+    Builtin(Profile),
+    StandardLocal,
+}
+
+impl std::str::FromStr for PlanProfile {
+    type Err = darcbench_protocol::ProtocolError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.eq_ignore_ascii_case("standard-local") || raw.eq_ignore_ascii_case("standard_local")
+        {
+            Ok(Self::StandardLocal)
+        } else {
+            raw.parse().map(Self::Builtin)
+        }
+    }
+}
+
+pub(crate) const STANDARD_LOCAL_MODULES: [&str; 4] = [
+    "cpu.mixed",
+    "memory.bandwidth",
+    "storage.mixed",
+    "web.static",
+];
+
+/// Resolve the requested workload once, before acquiring a run slot. Both the
+/// preview and the execution path use this type. The publication profile can be
+/// Custom without losing the workload's repetition policy or duration.
+#[derive(Debug)]
+pub(crate) struct RunPlan {
+    profile: Profile,
+    workload: Profile,
+    modules: Vec<ModuleId>,
+    cycle_target: Option<Duration>,
+}
+
+impl RunPlan {
+    pub(crate) fn from_cli(args: crate::cli::PlanArgs) -> Result<Self, RunError> {
+        Self::from_selection(
+            &Registry::builtin(),
+            args.profile,
+            args.modules,
+            args.duration_minutes,
+        )
+    }
+
+    pub(crate) fn from_selection(
+        registry: &Registry,
+        choice: PlanProfile,
+        modules: Option<Vec<ModuleId>>,
+        duration_minutes: Option<u32>,
+    ) -> Result<Self, RunError> {
+        match choice {
+            PlanProfile::Builtin(profile) => {
+                Self::resolve(registry, profile, modules, duration_minutes)
+            }
+            PlanProfile::StandardLocal => {
+                if modules.is_some() {
+                    return Err(RunError::InvalidPlan {
+                        code: "fixed_preset",
+                        message: "The standard-local preset uses a fixed set of local modules."
+                            .into(),
+                    });
+                }
+                let ids = STANDARD_LOCAL_MODULES
+                    .iter()
+                    .map(|id| ModuleId::new(id))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| RunError::Internal(error.to_string()))?;
+                if ids.iter().any(|id| {
+                    registry
+                        .get(id)
+                        .is_none_or(|module| module.manifest().max_network_bytes != 0)
+                }) {
+                    return Err(RunError::InvalidPlan {
+                        code: "local_preset_unavailable",
+                        message: "The local preset requires four available modules with zero external transfers.".into(),
+                    });
+                }
+                Self::resolve(registry, Profile::Standard, Some(ids), duration_minutes)
+            }
+        }
+    }
+
+    pub(crate) fn modules(&self) -> &[ModuleId] {
+        &self.modules
+    }
+
+    pub(crate) fn workload(&self) -> Profile {
+        self.workload
+    }
+
+    pub(crate) fn profile(&self) -> Profile {
+        self.profile
+    }
+
+    fn parameters(&self, state_dir: &std::path::Path, inventory: &Inventory) -> ModuleParams {
+        let scratch = StatePath::join(state_dir, &["scratch"]).ok();
+        let mut facts = machine_facts(inventory, scratch.as_ref());
+        if self
+            .modules
+            .iter()
+            .any(|id| id.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID)
+        {
+            // When memory is the binding constraint, avoid planning right at
+            // the refusal boundary. Allow for agent growth and preceding
+            // modules. Freeze the working sets once, including for Endurance.
+            facts.available_bytes = facts.available_bytes.map(memory_planning_bytes);
+        }
+        let params = ModuleParams::for_profile(self.workload).with_facts(facts);
+        match scratch {
+            Some(dir) => params.with_scratch_dir(dir.as_path().to_path_buf()),
+            None => params,
+        }
+    }
+
+    fn preflight(
+        &self,
+        registry: &Registry,
+        state_dir: &std::path::Path,
+        inventory: &Inventory,
+        params: &ModuleParams,
+        force: bool,
+        thermals: darcbench_inventory::telemetry::CpuThermals,
+    ) -> darcbench_protocol::events::PreflightCompleted {
+        crate::preflight::run(&crate::preflight::PreflightInput {
+            inventory,
+            thermals,
+            registry,
+            modules: &self.modules,
+            profile: self.profile,
+            params,
+            state_dir,
+            force,
+            cycle_target: self.cycle_target,
+        })
+    }
+
+    pub(crate) fn preview(
+        &self,
+        registry: &Registry,
+        state_dir: &std::path::Path,
+        inventory: &Inventory,
+        thermals: darcbench_inventory::telemetry::CpuThermals,
+    ) -> darcbench_protocol::events::PreflightCompleted {
+        self.preflight(
+            registry,
+            state_dir,
+            inventory,
+            &self.parameters(state_dir, inventory),
+            false,
+            thermals,
+        )
+    }
+
+    pub(crate) fn resolve(
+        registry: &Registry,
+        workload: Profile,
+        requested: Option<Vec<ModuleId>>,
+        duration_minutes: Option<u32>,
+    ) -> Result<Self, RunError> {
+        let default_minutes = workload.cycle_target_minutes();
+        if let Some(minutes) = duration_minutes {
+            if default_minutes.is_none() {
+                return Err(RunError::InvalidPlan {
+                    code: "duration_not_supported",
+                    message: format!(
+                        "Only a cycling profile supports a duration. `{workload}` runs once."
+                    ),
+                });
+            }
+            if !(ENDURANCE_MIN_MINUTES..=ENDURANCE_MAX_MINUTES).contains(&minutes) {
+                return Err(RunError::InvalidPlan {
+                    code: "invalid_duration",
+                    message: format!("The duration must be between {ENDURANCE_MIN_MINUTES} and {ENDURANCE_MAX_MINUTES} minutes."),
+                });
+            }
+        }
+
+        if workload == Profile::Custom && requested.is_none() {
+            return Err(RunError::InvalidPlan {
+                code: "custom_modules_required",
+                message: "A custom run requires an explicit list of modules.".into(),
+            });
+        }
+        let custom = requested.is_some() || duration_minutes.is_some();
+        let allowed = registry.modules_for_profile(workload);
+        let modules = requested.unwrap_or_else(|| allowed.clone());
+        if modules.is_empty() {
+            return Err(RunError::NoModules(workload));
+        }
+        registry.validate(&modules).map_err(|unknown| {
+            RunError::UnknownModules(
+                unknown
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        })?;
+        // A transfer budget applies to the whole run. Never instantiate a
+        // module twice, even in a one-shot plan, or cycle an unapproved one.
+        let mut seen = std::collections::HashSet::new();
+        for id in &modules {
+            if workload == Profile::ReadOnly && !allowed.contains(id) {
+                return Err(RunError::InvalidPlan {
+                    code: "module_not_read_only",
+                    message: format!("Module `{id}` is outside the read-only workload."),
+                });
+            }
+            if !seen.insert(id) {
+                return Err(RunError::InvalidPlan {
+                    code: "duplicate_module",
+                    message: format!("Module `{id}` was requested more than once."),
+                });
+            }
+            if default_minutes.is_some()
+                && (!allowed.contains(id)
+                    || registry
+                        .get(id)
+                        .is_some_and(|m| m.manifest().max_network_bytes != 0))
+            {
+                return Err(RunError::InvalidPlan {
+                    code: "module_not_cycle_safe",
+                    message: format!("Module `{id}` cannot be repeated by `{workload}`."),
+                });
+            }
+        }
+
+        Ok(Self {
+            profile: if custom { Profile::Custom } else { workload },
+            workload,
+            modules,
+            cycle_target: duration_minutes
+                .or(default_minutes)
+                .map(|m| Duration::from_secs(u64::from(m) * 60)),
+        })
+    }
 }
 
 /// Live state of one run.
@@ -505,9 +778,12 @@ pub(crate) struct RunHandle {
     truncated: AtomicBool,
     /// The complete stream, for `events.ndjson` and the digest. Never evicted.
     record: Mutex<EventRecord>,
-    tx: broadcast::Sender<Envelope>,
+    // Drop the live channel on the terminal event even while the handle
+    // remains available for replay. Reconnecting at the final ID gets EOF.
+    tx: Mutex<Option<broadcast::Sender<Envelope>>>,
     cancel: CancellationToken,
     results: Mutex<Vec<ModuleResult>>,
+    cycle: AtomicU32,
     telemetry: Mutex<Vec<TelemetrySnapshot>>,
     bundle: RwLock<Option<Bundle>>,
     current_module: RwLock<Option<ModuleId>>,
@@ -516,10 +792,8 @@ pub(crate) struct RunHandle {
     /// External-load contamination seen since the module in flight started.
     ///
     /// Written by the telemetry task, cleared by the module loop when a module
-    /// starts and read when it finishes. Contention detected in the gap between
-    /// two modules is therefore charged to the one that runs next, which is the
-    /// conservative direction: the alternative is charging it to a module whose
-    /// measured window had already closed.
+    /// starts and read when it finishes. Ticks between modules stay in the
+    /// event log, outside the results of both measured intervals.
     contention: RwLock<Option<Warning>>,
     /// Guards that could not be armed on this host, recorded into the bundle.
     guards_not_enforced: RwLock<Vec<String>>,
@@ -566,9 +840,10 @@ impl RunHandle {
             events: RwLock::new(VecDeque::new()),
             truncated: AtomicBool::new(false),
             record: Mutex::new(EventRecord::new()),
-            tx,
+            tx: Mutex::new(Some(tx)),
             cancel: CancellationToken::new(),
             results: Mutex::new(Vec::new()),
+            cycle: AtomicU32::new(0),
             telemetry: Mutex::new(Vec::new()),
             bundle: RwLock::new(None),
             current_module: RwLock::new(None),
@@ -625,6 +900,13 @@ impl RunHandle {
         guards
     }
 
+    fn telemetry_count(&self) -> usize {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     /// Records that external work competed with the measurement in flight.
     fn note_contention(&self, warning: &Warning) {
         if let Ok(mut slot) = self.contention.write() {
@@ -675,12 +957,23 @@ impl RunHandle {
         self.cancel.cancel();
     }
 
+    fn stop_with_reason(&self, reason: &str) {
+        if let Ok(mut stopped) = self.stopped_because.write() {
+            stopped.get_or_insert_with(|| reason.to_owned());
+        }
+        self.cancel();
+    }
+
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel.is_cancelled()
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Envelope> {
-        self.tx.subscribe()
+        self.tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or_else(|| broadcast::channel(1).1, broadcast::Sender::subscribe)
     }
 
     /// Events with `seq > after`, for replay after a reconnect.
@@ -716,8 +1009,13 @@ impl RunHandle {
     }
 
     pub(crate) fn summary(&self) -> RunSummary {
-        let results = self.results.lock().map(|r| r.len()).unwrap_or(0);
-        let total = self.modules.len().max(1);
+        let progress = self.results.lock().map_or(0.0, |results| {
+            cycle_progress(
+                &results,
+                self.modules.len(),
+                self.cycle.load(Ordering::Relaxed),
+            )
+        });
         // Read the three fields that are needed straight out of the stored
         // bundle rather than cloning it. A bundle carries the full inventory,
         // every metric and every per-repetition sample, and `list()` calls this
@@ -738,7 +1036,7 @@ impl RunHandle {
             created_at: self.created_at,
             finished_at,
             modules: self.modules.iter().map(|m| m.id.clone()).collect(),
-            progress: (results as f64 / total as f64).clamp(0.0, 1.0),
+            progress,
             total_score,
             result_state,
         }
@@ -762,15 +1060,23 @@ impl RunHandle {
             .events
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let envelope = Envelope {
+        let envelope = self.envelope(self.seq.load(Ordering::Relaxed), event);
+        self.publish(&mut events, envelope);
+    }
+
+    fn envelope(&self, seq: u64, event: Event) -> Envelope {
+        Envelope {
             protocol: PROTOCOL_VERSION.to_string(),
             run_id: self.id.clone(),
-            seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            seq,
             ts: darcbench_protocol::Timestamp::now(),
             mono_ms: self.started.elapsed().as_millis() as u64,
             event,
-        };
+        }
+    }
 
+    fn publish(&self, events: &mut VecDeque<Envelope>, envelope: Envelope) {
+        self.seq.store(envelope.seq + 1, Ordering::Relaxed);
         // The permanent record is appended to here, inside the same critical
         // section that allocates `seq`, so the file on disk and the digest carry
         // events in exactly the order the sequence numbers claim.
@@ -799,7 +1105,17 @@ impl RunHandle {
         events.push_back(envelope.clone());
         // A send error only means nobody is listening right now, which is
         // normal: the event is already in the replay buffer.
-        let _ = self.tx.send(envelope);
+        let mut sender = self
+            .tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tx) = sender.as_ref() {
+            let terminal = envelope.event.is_stream_terminal();
+            let _ = tx.send(envelope);
+            if terminal {
+                *sender = None;
+            }
+        }
     }
 
     pub(crate) fn last_seq(&self) -> u64 {
@@ -843,8 +1159,25 @@ impl ModuleReporter for RunReporter {
         }));
     }
 
+    fn request_stop(&self, reason: &str) {
+        self.handle.stop_with_reason(reason);
+    }
+
     fn is_cancelled(&self) -> bool {
         self.handle.is_cancelled()
+    }
+}
+
+/// Admission and the active handle must change under the same lock.
+#[derive(Default)]
+struct RunRegistry {
+    shutting_down: bool,
+    handles: Vec<Arc<RunHandle>>,
+}
+
+impl RunRegistry {
+    fn active(&self) -> Option<&Arc<RunHandle>> {
+        self.handles.iter().find(|run| !run.state().is_terminal())
     }
 }
 
@@ -854,7 +1187,7 @@ pub(crate) struct RunManager {
     model: ScoringModel,
     state_dir: std::path::PathBuf,
     key: Arc<AgentKey>,
-    runs: RwLock<Vec<Arc<RunHandle>>>,
+    runs: RwLock<RunRegistry>,
     /// The run index. An index over the bundles, never a second copy of them -
     /// see [`crate::index`] and ADR-0005.
     index: RunIndex,
@@ -895,13 +1228,21 @@ impl RunManager {
             model: ScoringModel::current(),
             state_dir,
             key,
-            runs: RwLock::new(Vec::new()),
+            runs: RwLock::new(RunRegistry::default()),
             index,
         }
     }
 
     pub(crate) fn index(&self) -> &RunIndex {
         &self.index
+    }
+
+    pub(crate) fn compare_saved(
+        &self,
+        baseline: &RunId,
+        candidate: &RunId,
+    ) -> Result<Option<crate::index::Comparison>, crate::index::IndexError> {
+        RunIndex::compare_saved(&self.state_dir.join("runs"), baseline, candidate)
     }
 
     /// Drops finished runs from the registry once disk can answer for them.
@@ -966,8 +1307,9 @@ impl RunManager {
     /// it is the hierarchy ADR-0005 sets: the bundles are the source of truth,
     /// the index is a cache over them, and memory is a cache over that.
     pub(crate) fn stored_bundle(&self, id: &RunId) -> Option<Bundle> {
-        let raw = std::fs::read(self.run_dir(id).join("bundle.json")).ok()?;
-        serde_json::from_slice(&raw).ok()
+        let bundle = crate::artifacts::read_bundle(&self.state_dir.join("runs"), id).ok()?;
+        bundle.verify_signature().ok()?;
+        Some(bundle)
     }
 
     /// The recorded event log for a run this process did not execute.
@@ -978,11 +1320,17 @@ impl RunManager {
     /// would break exactly that - the caller reports the log as unreadable
     /// instead.
     pub(crate) fn stored_events(&self, id: &RunId) -> Option<Vec<Envelope>> {
-        let raw = std::fs::read_to_string(self.run_dir(id).join("events.ndjson")).ok()?;
-        raw.lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| serde_json::from_str::<Envelope>(line).ok())
-            .collect()
+        let runs = self.state_dir.join("runs");
+        let bundle = crate::artifacts::read_bundle(&runs, id).ok()?;
+        let bytes = crate::artifacts::read_file(&runs, id, "events.ndjson").ok()?;
+        let raw = std::str::from_utf8(&bytes).ok()?;
+        match darcbench_report::event_log::verify(&bundle, raw) {
+            Ok(log) => Some(log.events),
+            Err(error) => {
+                tracing::warn!(%id, %error, "stored event log rejected");
+                None
+            }
+        }
     }
 
     /// Brings the index back into agreement with the bundles on disk.
@@ -1014,126 +1362,100 @@ impl RunManager {
     }
 
     pub(crate) fn get(&self, id: &RunId) -> Option<Arc<RunHandle>> {
-        self.runs.read().ok()?.iter().find(|r| &r.id == id).cloned()
+        self.runs
+            .read()
+            .ok()?
+            .handles
+            .iter()
+            .find(|r| &r.id == id)
+            .cloned()
     }
 
     pub(crate) fn list(&self) -> Vec<RunSummary> {
         self.runs
             .read()
-            .map(|runs| runs.iter().rev().map(|r| r.summary()).collect())
+            .map(|runs| runs.handles.iter().rev().map(|r| r.summary()).collect())
             .unwrap_or_default()
     }
 
-    /// The run currently in flight, if any.
-    ///
-    /// Test-only: `start` deliberately does **not** use this, because a
-    /// read-then-write sequence is exactly the race that let two concurrent
-    /// requests both claim the single-run slot. The real check happens inside
-    /// the same write lock that inserts the handle.
-    #[cfg(test)]
-    fn active(&self) -> Option<Arc<RunHandle>> {
-        self.runs
-            .read()
-            .ok()?
-            .iter()
-            .find(|r| !r.state().is_terminal())
-            .cloned()
+    /// Close admission before cancelling the active run. A start racing with
+    /// shutdown either registered its handle first or will see the closed gate.
+    /// Retain no lock while the worker cleans up and seals its evidence.
+    pub(crate) async fn shutdown(&self) {
+        let active = {
+            let mut runs = self
+                .runs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            runs.shutting_down = true;
+            runs.active().cloned()
+        };
+        if let Some(handle) = active {
+            handle.cancel();
+            handle.wait_for_terminal().await;
+        }
     }
 
-    /// Creates a run and spawns its execution task.
-    /// Starts a run.
-    ///
-    /// `cycle_target` overrides how long a cycling profile keeps repeating its
-    /// module set. `None` takes the profile's own target, which is the only way
-    /// to get a comparable endurance result - a run of a different length
-    /// measures a different amount of decline, so the caller that supplies one
-    /// is expected to have marked the run `Custom` already, exactly as it does
-    /// for an explicit module list.
+    /// A preview reserves nothing. Starting a run rechecks the machine.
+    pub(crate) fn preview(&self, plan: &RunPlan) -> darcbench_protocol::events::PreflightCompleted {
+        let inventory = Inventory::collect();
+        plan.preview(
+            &self.registry,
+            &self.state_dir,
+            &inventory,
+            TelemetrySampler::new().cpu_thermals(),
+        )
+    }
+
     pub(crate) fn start(
         self: &Arc<Self>,
-        profile: Profile,
-        requested_modules: Option<Vec<ModuleId>>,
+        plan: RunPlan,
         force: bool,
-        cycle_target: Option<Duration>,
     ) -> Result<Arc<RunHandle>, RunError> {
-        let modules = match requested_modules {
-            Some(ids) => {
-                self.registry.validate(&ids).map_err(|unknown| {
-                    RunError::UnknownModules(
-                        unknown
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    )
-                })?;
-                ids
-            }
-            None => self.registry.modules_for_profile(profile),
-        };
-        if modules.is_empty() {
-            return Err(RunError::NoModules(profile));
-        }
-
-        let refs: Vec<ModuleRef> = modules
+        let refs: Vec<ModuleRef> = plan
+            .modules
             .iter()
             .filter_map(|id| self.registry.get(id).map(|m| m.manifest().module_ref()))
             .collect();
-
-        // An override still cannot exceed the absolute ceiling. That bound is
-        // not about comparability: this software runs on servers belonging to
-        // other people, and a mistyped duration must not be able to hold a
-        // production machine at full load for a week.
-        let cycle_target = cycle_target
-            .or_else(|| {
-                profile
-                    .cycle_target_minutes()
-                    .map(|m| Duration::from_secs(u64::from(m) * 60))
-            })
-            .map(|target| target.min(Duration::from_secs(u64::from(ENDURANCE_MAX_MINUTES) * 60)));
-
         let id = RunId::try_new().map_err(|e| RunError::Internal(e.to_string()))?;
-        let handle = RunHandle::new(id, profile, refs, cycle_target);
+        let handle = RunHandle::new(id, plan.profile, refs, plan.cycle_target);
 
         // Claim the single-run slot atomically. Checking `active()` under a read
         // lock and inserting under a later write lock would let two concurrent
         // requests both observe an idle agent and both start a CPU-saturating
         // benchmark - which would then measure each other.
-        {
+        let lease = {
             let mut runs = self
                 .runs
                 .write()
                 .map_err(|_| RunError::Internal("run registry lock poisoned".into()))?;
-            if let Some(active) = runs.iter().find(|r| !r.state().is_terminal()) {
+            if runs.shutting_down {
+                return Err(RunError::ShuttingDown);
+            }
+            if let Some(active) = runs.active() {
                 return Err(RunError::AlreadyRunning(active.id.clone()));
             }
-            runs.push(handle.clone());
-            self.evict_replayable(&mut runs);
-        }
+            let lease = crate::artifacts::operation_lock(&self.state_dir)
+                .map_err(|error| RunError::Busy(error.to_string()))?;
+            runs.handles.push(handle.clone());
+            self.evict_replayable(&mut runs.handles);
+            lease
+        };
 
         let manager = self.clone();
         let task_handle = handle.clone();
         tokio::spawn(async move {
-            manager.execute(task_handle, modules, force).await;
+            let _lease = lease;
+            manager.execute(task_handle, plan, force).await;
         });
 
         Ok(handle)
     }
 
-    async fn execute(&self, handle: Arc<RunHandle>, modules: Vec<ModuleId>, force: bool) {
+    async fn execute(&self, handle: Arc<RunHandle>, plan: RunPlan, force: bool) {
         let inventory = Inventory::collect();
         let environment_digest = inventory.performance_digest();
-        // The scratch directory is composed here, by `StatePath`, and handed to
-        // modules already validated. A module never joins a path itself, so
-        // there is no path a caller can influence anywhere in the run.
-        let scratch = StatePath::join(&self.state_dir, &["scratch"]).ok();
-        let params = ModuleParams::for_profile(handle.profile)
-            .with_facts(machine_facts(&inventory, scratch.as_ref()));
-        let params = match &scratch {
-            Some(dir) => params.with_scratch_dir(dir.as_path().to_path_buf()),
-            None => params,
-        };
-
+        let mut params = plan.parameters(&self.state_dir, &inventory);
         handle.emit(Event::RunCreated(RunCreated {
             profile: handle.profile,
             modules: handle.modules.clone(),
@@ -1149,35 +1471,78 @@ impl RunManager {
                 "modules.selected".into(),
                 "modules.known".into(),
                 "storage.free_space".into(),
+                "storage.scratch_space".into(),
                 "system.load".into(),
                 "system.production".into(),
                 "memory.swap".into(),
                 "memory.allocation".into(),
                 "storage.wear".into(),
+                "cpu.thermal".into(),
+                "cpu.thermal_coverage".into(),
+                "memory.worker_budget".into(),
                 "environment.scope".into(),
                 "environment.cgroup_cpu".into(),
                 "process.privileges".into(),
             ],
         }));
 
-        let preflight = crate::preflight::run(&crate::preflight::PreflightInput {
-            inventory: &inventory,
-            registry: &self.registry,
-            modules: &modules,
-            profile: handle.profile,
-            params: &params,
-            state_dir: &self.state_dir,
+        let preflight = plan.preflight(
+            &self.registry,
+            &self.state_dir,
+            &inventory,
+            &params,
             force,
-            cycle_target: handle.cycle_target,
-        });
+            TelemetrySampler::new().cpu_thermals(),
+        );
         let passed = preflight.passed;
+        let mut write_budget = plan.cycle_target.and_then(|_| {
+            let storage = plan
+                .modules
+                .iter()
+                .find(|id| id.as_str() == "storage.mixed")?;
+            let per_pass = self
+                .registry
+                .get(storage)?
+                .estimated_write_volume_bytes(&params);
+            Some(StorageBudget {
+                remaining: preflight.estimated_write_volume_bytes,
+                per_pass,
+            })
+        });
         handle.emit(Event::PreflightCompleted(preflight));
 
         if !passed {
-            self.finalise(&handle, inventory, environment_digest, RunState::Failed)
-                .await;
+            self.finalise(
+                &handle,
+                plan.workload,
+                inventory,
+                environment_digest,
+                RunState::Failed,
+                Vec::new(),
+            )
+            .await;
             return;
         }
+
+        // Never reuse a fixture or an abandoned build from another run.
+        let scratch = self.state_dir.join("scratch");
+        let working = scratch.join(handle.id.as_str());
+        if let Err(error) = crate::config::ensure_private_directory(&scratch)
+            .and_then(|()| crate::config::create_private_directory(&working))
+        {
+            tracing::error!(%error, "could not prepare isolated scratch directory");
+            self.finalise(
+                &handle,
+                plan.workload,
+                inventory,
+                environment_digest,
+                RunState::Failed,
+                Vec::new(),
+            )
+            .await;
+            return;
+        }
+        params.scratch_dir = Some(working.clone());
 
         // --- telemetry ------------------------------------------------------
         handle.set_state(RunState::Running);
@@ -1186,7 +1551,12 @@ impl RunManager {
             HostView {
                 scope: inventory.platform.scope,
                 cgroup_cpu_limit: inventory.platform.cgroup_cpu_limit,
-                logical_cpus: inventory.cpu.logical_cpus,
+                proc_stat_cpus: inventory
+                    .cpu
+                    .proc_stat_cpu_count
+                    .or(inventory.cpu.affinity_cpu_count)
+                    .unwrap_or(inventory.cpu.logical_cpus),
+                affinity_cpus: inventory.cpu.affinity_cpu_count,
             },
         );
 
@@ -1200,10 +1570,58 @@ impl RunManager {
         // instance measures the credit balance, not the instance."*
         let started = Instant::now();
         let mut cycle: u32 = 0;
+        let mut cycle_windows = Vec::new();
+        let mut failed = false;
         loop {
-            self.run_cycle(&handle, &modules, &params, cycle).await;
+            if write_budget
+                .as_mut()
+                .is_some_and(|budget| !budget.reserve())
+            {
+                failed = true;
+                if let Ok(mut reason) = handle.stopped_because.write() {
+                    *reason = Some("Endurance stopped before the next storage cycle to keep logical writes within the preflight budget.".into());
+                }
+                break;
+            }
+            let window_start = handle.cycle_target.map(|_| handle.telemetry_count());
+            let progress = self.run_cycle(&handle, &plan.modules, &params, cycle).await;
+            if let Some(start) = window_start {
+                cycle_windows.push(CycleWindow {
+                    cycle,
+                    start,
+                    end: handle.telemetry_count(),
+                });
+            }
+            if let Some(budget) = &mut write_budget {
+                if let Ok(results) = handle.results.lock() {
+                    if let Some(result) = results
+                        .iter()
+                        .rev()
+                        .take_while(|r| r.cycle == cycle)
+                        .find(|r| {
+                            r.module.id.as_str() == "storage.mixed"
+                                && matches!(
+                                    r.status,
+                                    ModuleStatus::Completed | ModuleStatus::Degraded
+                                )
+                        })
+                    {
+                        let counter =
+                            |key: &str| result.context.get(key).and_then(serde_json::Value::as_u64);
+                        budget.settle(
+                            counter("logical_write_limit_bytes"),
+                            counter("logical_write_bytes"),
+                        );
+                    }
+                }
+            }
             cycle += 1;
-
+            if !progress {
+                // Replaying an entirely failed cycle can fill the run's
+                // evidence buffers in seconds. Keep the failed attempts.
+                failed = true;
+                break;
+            }
             let Some(target) = handle.cycle_target else {
                 break;
             };
@@ -1230,17 +1648,31 @@ impl RunManager {
         }
 
         telemetry_task.abort();
+        // No new event can race with the signed event-prefix digest.
+        let _ = telemetry_task.await;
+        if let Err(error) = std::fs::remove_dir(&working) {
+            tracing::warn!(%error, "retaining non-empty or inaccessible run scratch");
+        }
         if let Ok(mut current) = handle.current_module.write() {
             *current = None;
         }
 
         let final_state = if handle.is_cancelled() {
             RunState::Cancelled
+        } else if failed {
+            RunState::Failed
         } else {
             RunState::Completed
         };
-        self.finalise(&handle, inventory, environment_digest, final_state)
-            .await;
+        self.finalise(
+            &handle,
+            plan.workload,
+            inventory,
+            environment_digest,
+            final_state,
+            cycle_windows,
+        )
+        .await;
     }
 
     /// Runs the module set once, appending each result tagged with `cycle`.
@@ -1250,7 +1682,9 @@ impl RunManager {
         modules: &[ModuleId],
         params: &ModuleParams,
         cycle: u32,
-    ) {
+    ) -> bool {
+        let mut progress = false;
+        handle.cycle.store(cycle, Ordering::Relaxed);
         let total = modules.len() as u32;
         for (index, module_id) in modules.iter().enumerate() {
             if handle.is_cancelled() {
@@ -1271,19 +1705,13 @@ impl RunManager {
                 *current = Some(module_id.clone());
             }
 
+            // Clear the preceding interval before advertising this attempt.
+            let _ = handle.take_contention();
+            handle.set_load_ceiling_suspended(module.workload_runs_outside_this_process());
             handle.emit(Event::ModuleQueued(lifecycle(None)));
             handle.emit(Event::ModulePreparing(lifecycle(Some("calibration"))));
             handle.emit(Event::ModuleWarmup(lifecycle(Some("warmup"))));
             handle.emit(Event::ModuleStarted(lifecycle(Some("measure"))));
-
-            // Anything the watchdog saw before this module started belongs to
-            // the previous one, which has already collected it.
-            let _ = handle.take_contention();
-
-            // Before the workload starts, not after: the container is up and
-            // busy within a second of the module beginning, and the sampler
-            // ticks at 1 Hz.
-            handle.set_load_ceiling_suspended(module.workload_runs_outside_this_process());
 
             let started_at = darcbench_protocol::Timestamp::now();
             let module_start = Instant::now();
@@ -1298,6 +1726,11 @@ impl RunManager {
             // runtime's worker threads: they would starve the HTTP server and
             // the telemetry sampler, and the run would appear frozen in the UI.
             let outcome = tokio::task::spawn_blocking(move || {
+                let peak = module_for_task.estimated_peak_memory_bytes(&params_for_task);
+                if peak > 0 {
+                    let available = darcbench_inventory::platform::available_memory_now();
+                    reporter.check_live_memory(peak, available)?;
+                }
                 module_for_task.run(&params_for_task, &reporter)
             })
             .await;
@@ -1311,9 +1744,31 @@ impl RunManager {
             // The load ceiling's verdict on the window that just closed. Taken
             // once, so it lands on exactly one result.
             let contention = handle.take_contention();
+            // An interrupted module is still an observed attempt. Keep the
+            // timing and any contention even when it produced no final metrics.
+            // In-flight samples remain in the signed event prefix.
+            let incomplete = |status, error, warning: Option<Warning>| {
+                let mut results = handle
+                    .results
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                results.push(ModuleResult {
+                    module: module_ref.clone(),
+                    status,
+                    cycle,
+                    started_at,
+                    finished_at,
+                    duration_ms,
+                    metrics: Vec::new(),
+                    warnings: warning.into_iter().collect(),
+                    error,
+                    context: Default::default(),
+                });
+            };
 
             match outcome {
                 Ok(Ok(mut output)) => {
+                    progress |= !output.metrics.is_empty();
                     // Appended before the degradation check below, so external
                     // load degrades the result by the same rule every other
                     // measurement-invalidating warning does rather than by a
@@ -1351,42 +1806,36 @@ impl RunManager {
                     self.emit_provisional_score(handle);
                 }
                 Ok(Err(ModuleError::Cancelled)) => {
+                    incomplete(ModuleStatus::Cancelled, None, contention);
+                    handle.cancel();
                     handle.emit(Event::ModuleCancelled(lifecycle(None)));
                     break;
                 }
                 Ok(Err(error)) => {
+                    let message = error.to_string();
+                    incomplete(ModuleStatus::Failed, Some(message.clone()), contention);
                     handle.emit(Event::ModuleFailed(ModuleFailedEvent {
                         module: module_ref.clone(),
-                        error: error.to_string(),
-                        fatal: false,
+                        error: message,
+                        fatal: handle.is_cancelled(),
                     }));
-                    if let Ok(mut results) = handle.results.lock() {
-                        results.push(ModuleResult {
-                            module: module_ref,
-                            status: ModuleStatus::Failed,
-                            cycle,
-                            started_at,
-                            finished_at,
-                            duration_ms,
-                            metrics: vec![],
-                            // Kept even on a failure: a module that fell over
-                            // while something else was using the machine failed
-                            // for a reason worth recording.
-                            warnings: contention.into_iter().collect(),
-                            error: Some(error.to_string()),
-                            context: Default::default(),
-                        });
-                    }
                 }
                 Err(join_error) => {
+                    // A worker panic invalidates the cycle even if some of its
+                    // earlier modules produced usable results. Do not repeat it.
+                    tracing::error!(%join_error, "module worker did not complete");
+                    let message = "The module worker did not complete.";
+                    incomplete(ModuleStatus::Failed, Some(message.into()), contention);
                     handle.emit(Event::ModuleFailed(ModuleFailedEvent {
-                        module: module_ref,
-                        error: format!("module task did not complete: {join_error}"),
+                        module: module_ref.clone(),
+                        error: message.into(),
                         fatal: true,
                     }));
+                    return false;
                 }
             }
         }
+        progress
     }
 
     fn spawn_telemetry(
@@ -1406,8 +1855,11 @@ impl RunManager {
             // Discard the first sample: with no previous reading it carries no
             // rate information.
             let _ = tokio::task::block_in_place(|| sampler.sample());
+            // Tokio intervals tick immediately. A near-zero first delta
+            // distorts peaks, especially when comparing a burst to steady load.
+            let cadence = std::time::Duration::from_millis(TELEMETRY_INTERVAL_MS);
             let mut ticker =
-                tokio::time::interval(std::time::Duration::from_millis(TELEMETRY_INTERVAL_MS));
+                tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut ticks: u64 = 0;
             let mut watchdog = Watchdog::new(host);
@@ -1422,6 +1874,35 @@ impl RunManager {
                     series.push(snapshot.clone());
                 }
 
+                let verdict = watchdog.check(&handle, &snapshot);
+                // Include the sample that caused a stop in the signed event prefix.
+                let module = handle.current_module.read().ok().and_then(|m| m.clone());
+                handle.emit(Event::ModuleTelemetry(TelemetryEvent {
+                    module,
+                    cpu_busy_pct: snapshot.cpu_busy_pct,
+                    cpu_external_busy_pct: snapshot.cpu_external_busy_pct,
+                    cpu_unavailable: snapshot.cpu_unavailable,
+                    cpu_external_unavailable: snapshot.cpu_external_unavailable,
+                    cgroup_cpu: snapshot.cgroup_cpu,
+                    cpu_steal_pct: snapshot.cpu_steal_pct,
+                    cpu_iowait_pct: snapshot.cpu_iowait_pct,
+                    load1: snapshot.load1,
+                    mem_used_bytes: snapshot.mem_used_bytes,
+                    mem_total_bytes: snapshot.mem_total_bytes,
+                    swap_used_bytes: snapshot.swap_used_bytes,
+                    cpu_freq_mhz: snapshot.cpu_freq_mhz,
+                    cpu_temp_c: snapshot.cpu_temp_c,
+                    cpu_critical_margin_c: snapshot.cpu_critical_margin_c,
+                    cpu_critical_margin_partial: snapshot.cpu_critical_margin_partial,
+                    psi_cpu_some_avg10: snapshot.psi_cpu_some_avg10,
+                    psi_io_some_avg10: snapshot.psi_io_some_avg10,
+                    psi_mem_some_avg10: snapshot.psi_mem_some_avg10,
+                    disk_read_bytes_per_s: snapshot.disk_read_bytes_per_s,
+                    disk_write_bytes_per_s: snapshot.disk_write_bytes_per_s,
+                    net_rx_bytes_per_s: snapshot.net_rx_bytes_per_s,
+                    net_tx_bytes_per_s: snapshot.net_tx_bytes_per_s,
+                }));
+
                 // --- watchdog -----------------------------------------------
                 //
                 // The sampler is already awake once a second holding the only
@@ -1429,22 +1910,19 @@ impl RunManager {
                 // guard below matters because of one fact: this software runs
                 // for an hour at full load on a server that belongs to somebody
                 // else.
-                match watchdog.check(&handle, &snapshot) {
+                match verdict {
                     Some(WatchdogVerdict::Abort(warning)) => {
                         // Recorded on the handle first, so the reason reaches
                         // the signed bundle rather than living only in the
                         // event log. A run that stops early and cannot say why
                         // is indistinguishable from one the operator cancelled.
-                        if let Ok(mut stopped) = handle.stopped_because.write() {
-                            *stopped = Some(warning.message.clone());
-                        }
+                        handle.stop_with_reason(&warning.message);
                         if let Some(module) =
                             handle.current_module.read().ok().and_then(|m| m.clone())
                         {
                             handle
                                 .emit(Event::ModuleWarning(ModuleWarningEvent { module, warning }));
                         }
-                        handle.cancel();
                         return;
                     }
                     Some(WatchdogVerdict::Degrade(warning)) => {
@@ -1461,33 +1939,6 @@ impl RunManager {
                     }
                     None => {}
                 }
-                let module = handle.current_module.read().ok().and_then(|m| m.clone());
-                handle.emit(Event::ModuleTelemetry(TelemetryEvent {
-                    module,
-                    cpu_unavailable: snapshot.cpu_unavailable,
-                    cpu_external_unavailable: snapshot.cpu_external_unavailable,
-                    cpu_critical_margin_c: snapshot.cpu_critical_margin_c,
-                    cpu_critical_margin_partial: snapshot.cpu_critical_margin_partial,
-                    cgroup_cpu: snapshot.cgroup_cpu,
-                    cpu_busy_pct: snapshot.cpu_busy_pct,
-                    cpu_external_busy_pct: snapshot.cpu_external_busy_pct,
-                    cpu_steal_pct: snapshot.cpu_steal_pct,
-                    cpu_iowait_pct: snapshot.cpu_iowait_pct,
-                    load1: snapshot.load1,
-                    mem_used_bytes: snapshot.mem_used_bytes,
-                    mem_total_bytes: snapshot.mem_total_bytes,
-                    swap_used_bytes: snapshot.swap_used_bytes,
-                    cpu_freq_mhz: snapshot.cpu_freq_mhz,
-                    cpu_temp_c: snapshot.cpu_temp_c,
-                    psi_cpu_some_avg10: snapshot.psi_cpu_some_avg10,
-                    psi_io_some_avg10: snapshot.psi_io_some_avg10,
-                    psi_mem_some_avg10: snapshot.psi_mem_some_avg10,
-                    disk_read_bytes_per_s: snapshot.disk_read_bytes_per_s,
-                    disk_write_bytes_per_s: snapshot.disk_write_bytes_per_s,
-                    net_rx_bytes_per_s: snapshot.net_rx_bytes_per_s,
-                    net_tx_bytes_per_s: snapshot.net_tx_bytes_per_s,
-                }));
-
                 // A heartbeat every 10 s lets a client distinguish "nothing is
                 // happening" from "the connection died".
                 ticks += 1;
@@ -1512,16 +1963,18 @@ impl RunManager {
 
     fn emit_provisional_score(&self, handle: &Arc<RunHandle>) {
         if let Some(card) = self.score(handle) {
-            handle.emit(Event::ScoreProvisional(score_event(&card, true)));
+            handle.emit(Event::ScoreProvisional(card.to_event(true)));
         }
     }
 
     async fn finalise(
         &self,
         handle: &Arc<RunHandle>,
+        workload: Profile,
         inventory: Inventory,
         environment_digest: String,
         state: RunState,
+        cycle_windows: Vec<CycleWindow>,
     ) {
         handle.set_state(RunState::Finalizing);
 
@@ -1538,21 +1991,26 @@ impl RunManager {
             .telemetry
             .lock()
             .map(|t| {
-                (
-                    TelemetrySummary::from_samples(&t),
-                    darcbench_report::diagnose(
-                        card.sustained.as_ref().map(|s| s.retention),
-                        card.sustained.as_ref().is_some_and(|s| s.declined()),
-                        &t,
-                    ),
-                )
+                let mut summary = TelemetrySummary::from_samples(&t);
+                summary.cycle_windows = cycle_windows;
+                let diagnosis = darcbench_report::diagnosis::diagnose_cycles(
+                    card.sustained.as_ref(),
+                    &results,
+                    &t,
+                    &summary.cycle_windows,
+                );
+                (summary, diagnosis)
             })
             .unwrap_or_default();
 
-        handle.emit(Event::ScoreFinal(score_event(&card, false)));
+        handle.emit(Event::ScoreFinal(card.to_event(false)));
 
         let finished_at = darcbench_protocol::Timestamp::now();
-        let events_digest = self.events_digest(handle);
+        let events_digest = handle
+            .record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .digest_so_far();
         let event_count = handle.last_seq() + 1;
 
         // Checked here rather than trusted, because a manifest's comparability
@@ -1580,12 +2038,10 @@ impl RunManager {
         let mut bundle = Bundle {
             meta,
             run: RunRecord {
-                workload_profile: Some(if handle.cycle_target.is_some() {
-                    Profile::Endurance
-                } else {
-                    handle.profile
-                }),
-                cycle_target_minutes: handle.cycle_target.map(|d| (d.as_secs() / 60) as u32),
+                workload_profile: Some(workload),
+                cycle_target_minutes: handle
+                    .cycle_target
+                    .map(|target| (target.as_secs() / 60) as u32),
                 run_id: handle.id.clone(),
                 profile: handle.profile,
                 state,
@@ -1617,155 +2073,135 @@ impl RunManager {
             signature: None,
         };
 
-        // Validate, then sign. Signing last means the signature covers the
-        // verdict too, so a downgraded verdict cannot be quietly upgraded.
+        // No emitter remains at this point. Prepare the final two events
+        // once, serialize them into the log and publish them only when all
+        // three artifacts are visible under the final run id.
         bundle.verdict = validate_bundle(&bundle, false).verdict;
-        if let Err(error) = bundle.sign(&self.key) {
-            tracing::warn!(%error, "could not sign the result bundle");
-        }
-
-        match self.persist(handle, &bundle) {
-            Ok((bytes, digest)) => {
-                handle.emit(Event::ReportGenerated(ReportGenerated {
-                    formats: vec!["json".into(), "html".into()],
-                    bundle_sha256: digest,
-                    bytes,
-                }));
+        let result = bundle
+            .sign(&self.key)
+            .map_err(|error| RunError::Internal(format!("bundle signing failed: {error}")))
+            .and_then(|()| self.persist(handle, &bundle));
+        match result {
+            Ok(tail) => {
+                *handle
+                    .bundle
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bundle);
+                let mut events = handle
+                    .events
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for envelope in tail {
+                    handle.publish(&mut events, envelope);
+                }
+                handle.set_state(state);
             }
             Err(error) => {
-                tracing::warn!(%error, "could not persist the result bundle");
+                tracing::error!(%error, "run evidence was not committed");
+                // Preserve the measurements in memory without claiming the
+                // original run succeeded or announcing a nonexistent report.
+                bundle.run.state = RunState::Failed;
+                bundle.run.stopped_because =
+                    Some("The signed run artifacts could not be saved.".into());
+                bundle.signature = None;
+                bundle.verdict = validate_bundle(&bundle, false).verdict;
+                let failed = Self::completed(&bundle, event_count);
+                if bundle.sign(&self.key).is_ok() {
+                    *handle
+                        .bundle
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bundle);
+                }
+                handle.emit(failed);
+                handle.set_state(RunState::Failed);
             }
         }
-
-        let verdict = bundle.verdict.clone();
-        let modules_completed = bundle
-            .modules
-            .iter()
-            .filter(|m| matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded))
-            .count() as u32;
-        let modules_failed = bundle
-            .modules
-            .iter()
-            .filter(|m| m.status == ModuleStatus::Failed)
-            .count() as u32;
-
-        if let Ok(mut slot) = handle.bundle.write() {
-            *slot = Some(bundle);
-        }
-
-        handle.emit(Event::RunCompleted(RunCompleted {
-            state,
-            verdict,
-            duration_ms: handle.started.elapsed().as_millis() as u64,
-            modules_completed,
-            modules_failed,
-            final_seq: handle.last_seq() + 1,
-        }));
-
-        // The event log is written *after* the terminal event, so the file on
-        // disk is the complete stream. `persist` deliberately cannot do this:
-        // it runs before `run.completed` exists, and the bundle it writes
-        // contains a digest that by definition cannot cover the event
-        // announcing that very bundle. See `events_digest` for what the digest
-        // does cover.
-        if let Err(error) = self.write_event_log(handle) {
-            tracing::warn!(%error, "could not write the event log");
-        }
-
-        // The terminal state is published last, once every artifact is on
-        // disk. Anything watching this run - `darcbench run`, and in Phase 5 an
-        // uploader - treats "terminal" as "the results are readable now", so
-        // flipping the state before `events.ndjson` exists hands them a run
-        // that is finished but whose event log is missing.
-        handle.set_state(state);
     }
 
-    /// Writes the complete ordered event stream as NDJSON.
-    ///
-    /// From the append-only record, never from the replay buffer. The buffer is
-    /// bounded and evicts its oldest entries once a run is long enough, so
-    /// writing the audit log from it produced a file that silently began
-    /// part-way through the run while `run.event_count` went on reporting the
-    /// full total. No profile was long enough to reach that until `endurance`.
-    fn write_event_log(&self, handle: &RunHandle) -> Result<(), RunError> {
-        let dir = StatePath::join(&self.state_dir, &["runs", handle.id.as_str()])
-            .map_err(|e| RunError::Internal(e.to_string()))?;
-        std::fs::create_dir_all(dir.as_path())?;
-
-        // Already serialised, one event at a time, as they were emitted. This
-        // is a single borrow and a single write.
-        let record = handle
-            .record
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::fs::write(dir.as_path().join("events.ndjson"), &record.ndjson)?;
-        Ok(())
+    fn completed(bundle: &Bundle, final_seq: u64) -> Event {
+        Event::RunCompleted(RunCompleted {
+            state: bundle.run.state,
+            verdict: bundle.verdict.clone(),
+            duration_ms: bundle.run.duration_ms,
+            modules_completed: bundle
+                .modules
+                .iter()
+                .filter(|m| matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded))
+                .count() as u32,
+            modules_failed: bundle
+                .modules
+                .iter()
+                .filter(|m| m.status == ModuleStatus::Failed)
+                .count() as u32,
+            final_seq,
+        })
     }
 
-    /// SHA-256 over the canonical form of the ordered event stream.
-    ///
-    /// Covers every event emitted **before** finalisation - that is, everything
-    /// up to and including the last `module.completed`. It cannot cover
-    /// `report.generated` or `run.completed`, because those announce the bundle
-    /// that carries this digest. The complete stream, terminal events included,
-    /// is written to `events.ndjson`; `run.final_seq` states how many events
-    /// there were in total, so a consumer can tell whether it saw them all.
-    fn events_digest(&self, handle: &RunHandle) -> String {
-        handle
-            .record
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .digest_so_far()
-    }
+    /// The signed prefix includes score.final. The last two log entries
+    /// reference the signed bundle and therefore lie outside that prefix.
+    fn persist(&self, handle: &RunHandle, bundle: &Bundle) -> Result<[Envelope; 2], RunError> {
+        use crate::artifacts::write_new;
+        use std::io::Write;
 
-    /// Writes `bundle.json` and `report.html`. The event log is written
-    /// separately by [`Self::write_event_log`] after the terminal event.
-    fn persist(&self, handle: &RunHandle, bundle: &Bundle) -> Result<(u64, String), RunError> {
-        let dir = StatePath::join(&self.state_dir, &["runs", handle.id.as_str()])
-            .map_err(|e| RunError::Internal(e.to_string()))?;
-        std::fs::create_dir_all(dir.as_path())?;
-
+        let runs = self.state_dir.join("runs");
+        crate::config::ensure_private_directory(&runs)?;
+        let dir = runs.join(format!(".{}.partial", handle.id));
+        let final_dir = self.run_dir(&handle.id);
+        crate::config::create_private_directory(&dir)?;
         let json = serde_json::to_vec_pretty(bundle)
-            .map_err(|e| RunError::Internal(format!("bundle serialisation failed: {e}")))?;
-        // Written to a temporary file and renamed, never truncated in place.
-        // `rename` is atomic within a directory, so a reader - the report
-        // endpoint, `verify`, another process reconciling the index - sees
-        // either the previous bundle or the new one and never a half-written
-        // file, and a crash part-way through cannot leave a run's evidence
-        // permanently unparseable.
-        let final_path = dir.as_path().join("bundle.json");
-        let temporary = dir.as_path().join("bundle.json.partial");
-        std::fs::write(&temporary, &json)?;
-        std::fs::rename(&temporary, &final_path)?;
-        std::fs::write(
-            dir.as_path().join("report.html"),
-            darcbench_report::html::render(bundle),
-        )?;
-
-        // Indexed after the files are on disk, in that order and never the
-        // reverse: the index points at bundles, so a row that exists before the
-        // file it names would be a dangling reference for as long as the write
-        // took. An index write that fails is logged and dropped - the run is
-        // complete, and `reconcile_index` will pick it up on the next start.
-        // Stamped with the identity of the file that was just renamed into
-        // place, so a later reconciliation can tell whether the row still
-        // describes it. A row with no identity is one that claims to be
-        // current forever.
-        if let Err(error) = self.index.record(bundle, &final_path) {
-            tracing::warn!(
-                %error,
-                run = bundle.run.run_id.as_str(),
-                "the run was written to disk but could not be indexed; it will be picked up the \
-                 next time the index is reconciled"
-            );
-        }
-
+            .map_err(|error| RunError::Internal(format!("bundle serialisation failed: {error}")))?;
         let digest = bundle
             .digest()
-            .map_err(|e| RunError::Internal(format!("digest failed: {e}")))?;
-        Ok((json.len() as u64, digest))
+            .map_err(|error| RunError::Internal(format!("digest failed: {error}")))?;
+        let first = bundle.run.event_count;
+        let tail = [
+            handle.envelope(
+                first,
+                Event::ReportGenerated(ReportGenerated {
+                    formats: vec!["json".into(), "html".into()],
+                    bundle_sha256: digest,
+                    bytes: json.len() as u64,
+                }),
+            ),
+            handle.envelope(first + 1, Self::completed(bundle, first + 1)),
+        ];
+        write_new(&dir.join("bundle.json"), &json)?;
+        write_new(
+            &dir.join("report.html"),
+            darcbench_report::html::render(bundle).as_bytes(),
+        )?;
+        {
+            let record = handle
+                .record
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if record.failed || handle.seq.load(Ordering::Relaxed) != first {
+                return Err(RunError::Internal("event stream is incomplete".into()));
+            }
+            let mut file = crate::config::new_private_file(&dir.join("events.ndjson"))?;
+            file.write_all(&record.ndjson)?;
+            for event in &tail {
+                serde_json::to_writer(&mut file, event).map_err(std::io::Error::other)?;
+                file.write_all(b"\n")?;
+            }
+            file.sync_all()?;
+        }
+        std::fs::File::open(&dir)?.sync_all()?;
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            renameat_with(CWD, &dir, CWD, &final_dir, RenameFlags::NOREPLACE)
+                .map_err(std::io::Error::from)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        std::fs::rename(dir, &final_dir)?;
+        std::fs::File::open(&runs)?.sync_all()?;
+        // The SQLite index is a recoverable cache of the committed bundle.
+        if let Err(error) = self.index.record(bundle, &final_dir.join("bundle.json")) {
+            tracing::warn!(%error, "the next reconciliation will retry indexing this run");
+        }
+        Ok(tail)
     }
-
     /// Starts a run and waits for it, with nothing in between.
     ///
     /// `darcbench run` no longer takes this path: it needs the run to be
@@ -1779,10 +2215,10 @@ impl RunManager {
         self: &Arc<Self>,
         profile: Profile,
         modules: Option<Vec<ModuleId>>,
-        force: bool,
-        cycle_target: Option<Duration>,
+        duration_minutes: Option<u32>,
     ) -> Result<Arc<RunHandle>, RunError> {
-        let handle = self.start(profile, modules, force, cycle_target)?;
+        let plan = RunPlan::resolve(&self.registry, profile, modules, duration_minutes)?;
+        let handle = self.start(plan, false)?;
         handle.wait_for_terminal().await;
         Ok(handle)
     }
@@ -1838,29 +2274,46 @@ fn machine_facts(inventory: &Inventory, scratch: Option<&StatePath>) -> MachineF
     }
 }
 
-fn score_event(card: &ScoreCard, provisional: bool) -> ScoreEvent {
-    ScoreEvent {
-        scoring_model: card.scoring_model.clone(),
-        provisional,
-        total: card.total,
-        categories: card
-            .categories
-            .iter()
-            .map(|c| CategoryScore {
-                key: c.key.key().to_string(),
-                label: c.label.clone(),
-                score: c.score,
-                weight: c.weight,
-            })
-            .chain(card.facets.iter().map(|(key, score)| CategoryScore {
-                key: key.clone(),
-                label: key.replace('_', " "),
-                score: *score,
-                weight: 0.0,
-            }))
-            .collect(),
-        uncalibrated: card.uncalibrated,
+/// Leave up to 32 MiB for changes between inventory collection and allocation.
+/// On small instances the reserve is limited to 1/16 of available capacity.
+fn memory_planning_bytes(available: u64) -> u64 {
+    available - (available / 16).min(32 << 20)
+}
+
+impl RunReporter {
+    fn check_live_memory(&self, peak: u64, available: u64) -> Result<(), ModuleError> {
+        let ceiling = if self.module.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID {
+            darcbench_modules::memory_bandwidth::MEMORY_BUDGET_FRACTION
+        } else {
+            darcbench_modules::MEMORY_BLOCK_SHARE
+        };
+        if peak > 0 && (available == 0 || peak as f64 > available as f64 * ceiling) {
+            let reason = format!(
+                "Stopped before {}. Its planned {peak} bytes would exceed the {:.0}% limit with {available} bytes currently available.",
+                self.module, ceiling * 100.0
+            );
+            self.request_stop(&reason);
+            self.warn(Warning {
+                code: WarningCode::MemoryPressure,
+                message: reason.clone(),
+                metric_key: None,
+            });
+            return Err(ModuleError::Precondition(reason));
+        }
+        Ok(())
     }
+}
+
+/// Both the running process and its SQLite projection use completion in the
+/// latest pass. Starting a second pass must not leave the display at 100%.
+pub(crate) fn cycle_progress(results: &[ModuleResult], planned: usize, cycle: u32) -> f64 {
+    let completed = results
+        .iter()
+        .filter(|r| {
+            r.cycle == cycle && matches!(r.status, ModuleStatus::Completed | ModuleStatus::Degraded)
+        })
+        .count();
+    completed.min(planned) as f64 / planned.max(1) as f64
 }
 
 #[cfg(test)]
@@ -1877,7 +2330,9 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let key = Arc::new(AgentKey::generate().expect("keygen"));
+        crate::config::prepare_state_dir(&dir).unwrap();
+        let key = Arc::new(AgentKey::load_or_create(&dir.join("agent.key")).expect("keygen"));
+        crate::config::mark_state_dir(&dir).unwrap();
         Arc::new(RunManager::new(dir, key))
     }
 
@@ -1886,10 +2341,298 @@ mod tests {
     /// Tests about the *orchestrator* - event ordering, artifacts, replay -
     /// do not need every registered module to run, and running them all would
     /// make the suite scale with the module catalogue rather than with what is
-    /// under test. `a_full_quick_run_produces_a_signed_bundle` is the one test
-    /// that deliberately runs the real profile.
+    /// under test. The E2E script exercises the entire Quick profile.
     fn one_module() -> Option<Vec<ModuleId>> {
         Some(vec![ModuleId::new("cpu.mixed").expect("id")])
+    }
+
+    fn quick_plan(manager: &RunManager) -> RunPlan {
+        RunPlan::resolve(manager.registry(), Profile::Quick, None, None).expect("quick")
+    }
+
+    #[tokio::test]
+    async fn failed_commit_never_announces_an_artifact_or_success() {
+        let manager = manager();
+        let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Quick, vec![], None);
+        let runs = manager.state_dir.join("runs");
+        crate::config::create_private_directory(&runs).unwrap();
+        let reserved = runs.join(format!(".{}.partial", handle.id));
+        crate::artifacts::write_new(&reserved, b"sentinel").unwrap();
+        manager
+            .finalise(
+                &handle,
+                Profile::Quick,
+                Inventory::collect(),
+                "test".into(),
+                RunState::Completed,
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(handle.state(), RunState::Failed);
+        let failed = handle.bundle().expect("recoverable failure evidence");
+        assert_eq!(failed.run.state, RunState::Failed);
+        assert_eq!(failed.verdict.state, ResultState::Invalid);
+        failed.verify_signature().unwrap();
+        assert_eq!(std::fs::read(&reserved).unwrap(), b"sentinel");
+        assert!(!manager.run_dir(&handle.id).exists());
+        let events = handle.events_since(None).unwrap();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e.event, Event::ReportGenerated(_))));
+        assert!(matches!(&events.last().unwrap().event,
+            Event::RunCompleted(end) if end.state == RunState::Failed));
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[test]
+    fn later_cycles_stop_on_lost_headroom_without_resizing_the_workload() {
+        assert_eq!(memory_planning_bytes(128 << 20), 120 << 20);
+        assert_eq!(memory_planning_bytes(1 << 30), (1024 - 32) << 20);
+        for (id, peak) in [
+            ("memory.bandwidth", 25),
+            ("cpu.mixed", 60),
+            ("node.runtime", 60),
+        ] {
+            let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None);
+            let reporter = RunReporter {
+                handle: handle.clone(),
+                module: ModuleId::new(id).unwrap(),
+            };
+            reporter.check_live_memory(peak, 100).unwrap();
+            assert!(!handle.is_cancelled());
+            assert!(reporter.check_live_memory(peak, 99).is_err());
+            assert!(handle.is_cancelled());
+            reporter.request_stop("another cleanup event");
+            let reason = handle.stopped_because.read().unwrap().clone().unwrap();
+            assert!(reason.contains(id) && reason.contains("99 bytes"));
+            assert!(reporter.check_live_memory(1, 0).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn committed_events_must_be_gapless_and_match_the_signed_prefix() {
+        let manager = manager();
+        let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None);
+        handle.emit(Event::RunCreated(RunCreated {
+            profile: handle.profile,
+            modules: handle.modules.clone(),
+            agent_version: AGENT_VERSION.into(),
+            scoring_model: manager.model.version.clone(),
+            environment_digest: "test".into(),
+        }));
+        manager
+            .finalise(
+                &handle,
+                Profile::Deep,
+                Inventory::collect(),
+                "test".into(),
+                RunState::Failed,
+                Vec::new(),
+            )
+            .await;
+        let events = manager
+            .stored_events(&handle.id)
+            .expect("valid recorded failure");
+        assert_eq!(handle.events_since(None).unwrap(), events);
+        let bundle = manager.stored_bundle(&handle.id).unwrap();
+        assert_eq!(bundle.run.workload_profile, Some(Profile::Deep));
+        assert_eq!(bundle.run.event_count + 2, events.len() as u64);
+        let path = manager.run_dir(&handle.id).join("events.ndjson");
+        for field in [
+            "mono_ms",
+            "seq",
+            "final_seq",
+            "duration",
+            "bytes",
+            "formats",
+            "counts",
+        ] {
+            let mut altered = events.clone();
+            match field {
+                "mono_ms" => altered[0].mono_ms += 1,
+                "seq" => altered[1].seq += 1,
+                "bytes" | "formats" => {
+                    if let Event::ReportGenerated(report) =
+                        &mut altered[bundle.run.event_count as usize].event
+                    {
+                        if field == "bytes" {
+                            report.bytes += 1;
+                        } else {
+                            report.formats.clear();
+                        }
+                    }
+                }
+                _ => {
+                    let last = altered.last_mut().unwrap();
+                    if let Event::RunCompleted(end) = &mut last.event {
+                        match field {
+                            "duration" => {
+                                end.duration_ms += 1;
+                                last.mono_ms += 1;
+                            }
+                            "counts" => end.modules_failed += 1,
+                            _ => end.final_seq += 1,
+                        }
+                    }
+                }
+            }
+            let log = altered
+                .iter()
+                .map(|event| serde_json::to_string(event).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&path, log).unwrap();
+            assert!(
+                manager.stored_events(&handle.id).is_none(),
+                "changed {field}"
+            );
+        }
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[test]
+    fn endurance_reserves_a_full_storage_pass_and_only_refunds_known_writes() {
+        let mut budget = StorageBudget {
+            remaining: 200,
+            per_pass: 100,
+        };
+        for _ in 0..3 {
+            assert!(budget.reserve());
+            budget.settle(Some(100), Some(50));
+        }
+        assert!(!budget.reserve());
+        assert_eq!(budget.remaining, 50);
+        for (declared, written) in [
+            (None, None),
+            (Some(100), None),
+            (Some(100), Some(0)),
+            (Some(99), Some(1)),
+            (Some(100), Some(101)),
+        ] {
+            let mut budget = StorageBudget {
+                remaining: 100,
+                per_pass: 100,
+            };
+            assert!(budget.reserve());
+            budget.settle(declared, written);
+            assert!(!budget.reserve());
+        }
+    }
+
+    #[test]
+    fn plan_local_preset_keeps_standard_sampling_and_never_accepts_egress() {
+        let registry = Registry::builtin();
+        for name in ["standard-local", "standard_local"] {
+            let choice = name.parse::<PlanProfile>().unwrap();
+            let plan = RunPlan::from_selection(&registry, choice, None, None).unwrap();
+            assert_eq!(
+                plan.modules
+                    .iter()
+                    .map(ModuleId::as_str)
+                    .collect::<Vec<_>>(),
+                STANDARD_LOCAL_MODULES
+            );
+            assert_eq!(plan.workload, Profile::Standard);
+            assert_eq!(plan.profile, Profile::Custom);
+            let params = ModuleParams::for_profile(plan.workload);
+            assert!(params.adaptive_cpu_memory);
+            assert_eq!(params.measured_reps, 7);
+            for id in &plan.modules {
+                assert_eq!(registry.get(id).unwrap().manifest().max_network_bytes, 0);
+            }
+            let network = Some(vec![ModuleId::new("network.transfer").unwrap()]);
+            assert!(RunPlan::from_selection(&registry, choice, network, None).is_err());
+            assert!(RunPlan::from_selection(&registry, choice, None, Some(2)).is_err());
+        }
+        assert!(RunPlan::resolve(&registry, Profile::Custom, None, None).is_err());
+        for name in ["network.transfer", "storage.mixed", "database.oltp"] {
+            assert!(RunPlan::resolve(
+                &registry,
+                Profile::ReadOnly,
+                Some(vec![ModuleId::new(name).unwrap()]),
+                None
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn plan_rejects_duplicate_and_non_cycling_work_before_execution() {
+        let registry = Registry::builtin();
+        let network = ModuleId::new("network.transfer").unwrap();
+        for duration in [None, Some(ENDURANCE_MIN_MINUTES)] {
+            for name in [
+                "network.transfer",
+                "web.static",
+                "database.oltp",
+                "deployment.container",
+            ] {
+                let ids = vec![ModuleId::new(name).unwrap()];
+                assert!(matches!(
+                    RunPlan::resolve(&registry, Profile::Endurance, Some(ids), duration),
+                    Err(RunError::InvalidPlan {
+                        code: "module_not_cycle_safe",
+                        ..
+                    })
+                ));
+            }
+        }
+        for workload in [Profile::Quick, Profile::Standard, Profile::Custom] {
+            assert!(matches!(
+                RunPlan::resolve(&registry, workload, Some(vec![network.clone(); 2]), None),
+                Err(RunError::InvalidPlan {
+                    code: "duplicate_module",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                RunPlan::resolve(&registry, workload, one_module(), Some(2)),
+                Err(RunError::InvalidPlan {
+                    code: "duration_not_supported",
+                    ..
+                })
+            ));
+        }
+        for duration in [
+            0,
+            ENDURANCE_MIN_MINUTES - 1,
+            ENDURANCE_MAX_MINUTES + 1,
+            u32::MAX,
+        ] {
+            assert!(matches!(
+                RunPlan::resolve(&registry, Profile::Endurance, one_module(), Some(duration)),
+                Err(RunError::InvalidPlan {
+                    code: "invalid_duration",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn plan_keeps_the_requested_workload_when_publishing_a_custom_result() {
+        let registry = Registry::builtin();
+        for duration in [
+            None,
+            Some(ENDURANCE_MIN_MINUTES),
+            Some(ENDURANCE_MAX_MINUTES),
+        ] {
+            let plan =
+                RunPlan::resolve(&registry, Profile::Endurance, one_module(), duration).unwrap();
+            assert_eq!(plan.profile, Profile::Custom);
+            assert_eq!(plan.workload, Profile::Endurance);
+            let minutes = duration.unwrap_or(darcbench_protocol::ENDURANCE_DEFAULT_MINUTES);
+            assert_eq!(
+                plan.cycle_target,
+                Some(Duration::from_secs(u64::from(minutes) * 60))
+            );
+        }
+        let plan = RunPlan::resolve(&registry, Profile::Deep, one_module(), None).unwrap();
+        assert_eq!(plan.profile, Profile::Custom);
+        assert!(ModuleParams::for_profile(plan.workload).adaptive_cpu_memory);
+        assert_eq!(plan.cycle_target, None);
+        let plan = RunPlan::resolve(&registry, Profile::Endurance, None, None).unwrap();
+        assert_eq!(plan.profile, Profile::Endurance);
     }
 
     /// The profile's module set is asserted without running it.
@@ -1919,10 +2662,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_full_quick_run_produces_a_signed_bundle() {
+    async fn a_quick_cpu_subset_produces_a_signed_custom_bundle() {
         let manager = manager();
         let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), true, None)
+            .run_to_completion(Profile::Quick, one_module(), None)
             .await
             .expect("run should start");
 
@@ -1952,7 +2695,9 @@ mod tests {
             bundle.scores.uncalibrated,
             "the shipped model is not calibrated"
         );
-        assert_eq!(bundle.verdict.state, ResultState::Partial);
+        assert_eq!(bundle.run.profile, Profile::Custom);
+        assert_eq!(bundle.run.workload_profile, Some(Profile::Quick));
+        assert_eq!(bundle.verdict.state, ResultState::Custom);
         assert!(!bundle.verdict.state.is_rankable());
 
         let _ = std::fs::remove_dir_all(&manager.state_dir);
@@ -1974,8 +2719,7 @@ mod tests {
             .run_to_completion(
                 Profile::Endurance,
                 one_module(),
-                true,
-                Some(Duration::from_secs(60)),
+                Some(ENDURANCE_MIN_MINUTES),
             )
             .await
             .expect("run should start");
@@ -2019,6 +2763,23 @@ mod tests {
             .as_ref()
             .expect("a cycling run must explain its retention, including when nothing went wrong");
         assert!(!diagnosis.explanation.is_empty());
+        let windows = &bundle.telemetry.cycle_windows;
+        assert_eq!(windows.len(), cycles.len());
+        let mut end = 0;
+        for (cycle, window) in cycles.iter().zip(windows) {
+            assert_eq!(*cycle, window.cycle);
+            assert!(end <= window.start && window.start <= window.end);
+            assert!(window.end <= bundle.telemetry.samples);
+            end = window.end;
+        }
+        let history = manager
+            .stored_events(&handle.id)
+            .expect("signed event stream");
+        let ticks = history
+            .iter()
+            .filter(|event| matches!(event.event, Event::ModuleTelemetry(_)))
+            .count();
+        assert_eq!(ticks, bundle.telemetry.samples);
 
         let _ = std::fs::remove_dir_all(&manager.state_dir);
     }
@@ -2029,7 +2790,7 @@ mod tests {
     async fn a_non_cycling_run_stays_a_single_pass_with_no_retention_claim() {
         let manager = manager();
         let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), true, None)
+            .run_to_completion(Profile::Quick, one_module(), None)
             .await
             .expect("run should start");
 
@@ -2041,6 +2802,7 @@ mod tests {
             "a run that was never given time to decline has not shown that it would not"
         );
         assert!(bundle.sustained_diagnosis.is_none());
+        assert!(bundle.telemetry.cycle_windows.is_empty());
         assert!(bundle.run.stopped_because.is_none());
 
         let _ = std::fs::remove_dir_all(&manager.state_dir);
@@ -2067,7 +2829,25 @@ mod tests {
         );
     }
 
-    /// The thermal guard must not fire on a spike, and must not fire at the
+    #[test]
+    fn a_sensor_at_its_critical_limit_stops_on_the_first_sample() {
+        let handle = RunHandle::new(RunId::try_new().expect("id"), Profile::Quick, vec![], None);
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        let mut snapshot = TelemetrySnapshot {
+            cpu_temp_c: Some(88.0),
+            cpu_critical_margin_c: Some(0.1),
+            cpu_critical_margin_partial: true,
+            ..Default::default()
+        };
+        assert!(watchdog.check(&handle, &snapshot).is_none());
+        snapshot.cpu_critical_margin_c = Some(0.0);
+        assert!(matches!(
+            watchdog.check(&handle, &snapshot),
+            Some(WatchdogVerdict::Abort(_))
+        ));
+    }
+
+    /// The fallback guard must not fire on a spike, and must not fire at the
     /// temperature where a healthy machine throttles - throttling is the
     /// measurement, not a fault.
     #[test]
@@ -2347,7 +3127,8 @@ mod tests {
         let quota_bound = Watchdog::new(HostView {
             scope: Scope::BareMetal,
             cgroup_cpu_limit: Some(2.0),
-            logical_cpus: 64,
+            proc_stat_cpus: 64,
+            affinity_cpus: Some(64),
         });
         assert_eq!(
             quota_bound.disclosures().len(),
@@ -2358,15 +3139,23 @@ mod tests {
             Watchdog::new(HostView {
                 scope: Scope::BareMetal,
                 cgroup_cpu_limit: Some(64.0),
-                logical_cpus: 64,
+                proc_stat_cpus: 64,
+                affinity_cpus: Some(64),
             })
             .disclosures()
             .is_empty(),
             "a quota equal to the machine confines nothing"
         );
+        assert!(HostView {
+            scope: Scope::BareMetal,
+            cgroup_cpu_limit: None,
+            proc_stat_cpus: 64,
+            affinity_cpus: Some(2)
+        }
+        .proc_stat_may_describe_the_host());
         assert_eq!(absent.len(), 1, "{absent:?}");
         assert!(
-            absent[0].contains("load ceiling") && absent[0].contains("container"),
+            absent[0].contains("load ceiling") && absent[0].to_lowercase().contains("container"),
             "the disclosure must name the guard and the reason: {}",
             absent[0]
         );
@@ -2400,7 +3189,7 @@ mod tests {
     async fn event_stream_is_gapless_and_terminates() {
         let manager = manager();
         let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), true, None)
+            .run_to_completion(Profile::Quick, one_module(), None)
             .await
             .expect("run");
 
@@ -2436,13 +3225,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&manager.state_dir);
     }
 
+    /// Exercise both interruption paths with an in-memory worker. Holding
+    /// the operation lock also prevents a real start if admission regresses.
+    async fn interrupted_run(
+        signal: impl std::future::Future<Output = ()>,
+        observer: impl std::future::Future<Output = Result<(), &'static str>>,
+    ) -> Option<Result<(), &'static str>> {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let manager = manager();
+        let lease = crate::artifacts::operation_lock(&manager.state_dir).unwrap();
+        let handle = watchdog_handle();
+        handle.set_state(RunState::Running);
+        manager.runs.write().unwrap().handles.push(handle.clone());
+
+        let mut shutdown = std::pin::pin!(crate::supervise(&manager, signal, observer));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(shutdown.as_mut().poll(&mut context).is_pending());
+        assert!(handle.is_cancelled());
+        assert!(matches!(
+            manager.start(quick_plan(&manager), true),
+            Err(RunError::ShuttingDown)
+        ));
+        handle.set_state(RunState::Finalizing);
+        assert!(shutdown.as_mut().poll(&mut context).is_pending());
+        handle.set_state(RunState::Cancelled);
+        let result = shutdown.await;
+        assert!(matches!(
+            manager.start(quick_plan(&manager), false),
+            Err(RunError::ShuttingDown)
+        ));
+        assert_eq!(manager.list().len(), 1);
+        drop(lease);
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_stops_admission_and_waits_for_finalization() {
+        let result = interrupted_run(std::future::ready(()), std::future::pending()).await;
+        assert_eq!(result, None);
+    }
+
+    #[tokio::test]
+    async fn observer_failure_is_returned_after_the_worker_stops() {
+        let error = Err("terminal unavailable");
+        let result = interrupted_run(std::future::pending(), std::future::ready(error)).await;
+        assert_eq!(result, Some(error));
+    }
+
+    #[tokio::test]
+    async fn idle_shutdown_keeps_finished_runs_and_refuses_new_ones() {
+        let manager = manager();
+        let lease = crate::artifacts::operation_lock(&manager.state_dir).unwrap();
+        let handle = watchdog_handle();
+        handle.set_state(RunState::Completed);
+        manager.runs.write().unwrap().handles.push(handle.clone());
+        assert_eq!(
+            crate::supervise(&manager, std::future::pending(), std::future::ready(())).await,
+            Some(())
+        );
+        manager.shutdown().await;
+        assert!(!handle.is_cancelled());
+        assert!(matches!(
+            manager.start(quick_plan(&manager), false),
+            Err(RunError::ShuttingDown)
+        ));
+        drop(lease);
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn only_one_run_may_be_active_at_a_time() {
         let manager = manager();
         let first = manager
-            .start(Profile::Quick, None, true, None)
+            .start(quick_plan(&manager), false)
             .expect("first run");
-        let second = manager.start(Profile::Quick, None, true, None);
+        let second = manager.start(quick_plan(&manager), false);
         assert!(matches!(second, Err(RunError::AlreadyRunning(_))));
 
         first.cancel();
@@ -2450,7 +3310,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         // Once the first is terminal, a new run is allowed again.
-        let third = manager.start(Profile::Quick, None, true, None);
+        let third = manager.start(quick_plan(&manager), false);
         assert!(third.is_ok());
         if let Ok(handle) = third {
             handle.cancel();
@@ -2465,9 +3325,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cancellation_produces_a_terminal_invalid_bundle() {
         let manager = manager();
-        let handle = manager
-            .start(Profile::Quick, None, true, None)
-            .expect("run");
+        let handle = manager.start(quick_plan(&manager), false).expect("run");
 
         // Wait for the run to actually reach `Running` rather than sleeping a
         // fixed interval and hoping. The fixed 400 ms this replaces was enough
@@ -2480,14 +3338,28 @@ mod tests {
         // different path; this test is about cancelling work in progress, so it
         // says so instead of timing it.
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
-        while handle.state() != RunState::Running && Instant::now() < deadline {
+        let started = || {
+            handle
+                .events
+                .read()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e.event, Event::ModuleStarted(_)))
+        };
+        while !started() && !handle.state().is_terminal() && Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        assert!(started(), "cancellation requires a module in progress");
         assert_eq!(
             handle.state(),
             RunState::Running,
             "run never reached Running, so this would not be testing cancellation of work"
         );
+        handle.note_contention(&Warning {
+            code: WarningCode::ExternalLoad,
+            message: "Controlled contention during a cancelled attempt".into(),
+            metric_key: None,
+        });
         handle.cancel();
 
         // A liveness bound, not a performance assertion: it exists so a run
@@ -2510,6 +3382,18 @@ mod tests {
             .bundle()
             .expect("a cancelled run still produces a bundle");
         assert_eq!(bundle.verdict.state, ResultState::Invalid);
+        bundle.verify_signature().expect("signed cancellation");
+        let attempt = bundle.modules.last().expect("cancelled attempt");
+        assert_eq!(attempt.status, ModuleStatus::Cancelled);
+        assert_eq!(attempt.cycle, 0);
+        assert_eq!(handle.summary().progress, 0.0);
+        assert!(attempt.metrics.is_empty());
+        assert!(attempt.error.is_none());
+        assert!(attempt
+            .warnings
+            .iter()
+            .any(|w| w.code == WarningCode::ExternalLoad));
+        assert!(darcbench_report::verify_offline(&bundle).evidence.is_ok());
         assert!(bundle
             .verdict
             .reasons
@@ -2532,7 +3416,7 @@ mod tests {
     async fn artifacts_are_written_under_the_run_directory() {
         let manager = manager();
         let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), true, None)
+            .run_to_completion(Profile::Quick, one_module(), None)
             .await
             .expect("run");
 
@@ -2561,7 +3445,7 @@ mod tests {
     async fn a_completed_run_is_indexed_and_survives_a_new_manager() {
         let manager = manager();
         let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), true, None)
+            .run_to_completion(Profile::Quick, one_module(), None)
             .await
             .expect("run");
 
@@ -2570,7 +3454,7 @@ mod tests {
             .get(handle.id.as_str())
             .expect("index query")
             .expect("the run that just finished must be in the index");
-        assert_eq!(indexed.profile, Profile::Quick.as_str());
+        assert_eq!(indexed.profile, Profile::Custom.as_str());
         assert_eq!(
             indexed.bundle_digest,
             handle.bundle().and_then(|b| b.digest().ok()).unwrap(),
@@ -2610,7 +3494,7 @@ mod tests {
         // never tell the run had finished.
         let manager = manager();
         let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), true, None)
+            .run_to_completion(Profile::Quick, one_module(), None)
             .await
             .expect("run");
         let path = manager
@@ -2651,7 +3535,7 @@ mod tests {
     async fn replay_returns_only_newer_events() {
         let manager = manager();
         let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), true, None)
+            .run_to_completion(Profile::Quick, one_module(), None)
             .await
             .expect("run");
         let all = handle.events_since(None).expect("all");
@@ -2682,7 +3566,12 @@ mod tests {
                 std::fs::create_dir_all(&dir).expect("run dir");
                 std::fs::write(dir.join("bundle.json"), b"{}").expect("bundle");
             }
-            manager.runs.write().expect("registry").push(handle.clone());
+            manager
+                .runs
+                .write()
+                .expect("registry")
+                .handles
+                .push(handle.clone());
             handle.id.clone()
         };
 
@@ -2698,7 +3587,7 @@ mod tests {
 
         {
             let mut runs = manager.runs.write().expect("registry");
-            manager.evict_replayable(&mut runs);
+            manager.evict_replayable(&mut runs.handles);
         }
 
         assert!(
@@ -2738,7 +3627,7 @@ mod tests {
         for _ in 0..16 {
             let manager = manager.clone();
             tasks.push(tokio::task::spawn_blocking(move || {
-                manager.start(Profile::Quick, None, true, None).is_ok()
+                manager.start(quick_plan(&manager), false).is_ok()
             }));
         }
 
@@ -2758,12 +3647,7 @@ mod tests {
             "a rejected start must not leave a run behind"
         );
 
-        if let Some(active) = manager.active() {
-            active.cancel();
-            while !active.state().is_terminal() {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
+        manager.shutdown().await;
         let _ = std::fs::remove_dir_all(&manager.state_dir);
     }
 
@@ -2771,7 +3655,7 @@ mod tests {
     fn unknown_modules_are_rejected_before_a_run_is_created() {
         let manager = manager();
         let bogus = vec![ModuleId::new("nope.nope").expect("id")];
-        let result = manager.start(Profile::Custom, Some(bogus), true, None);
+        let result = RunPlan::resolve(manager.registry(), Profile::Custom, Some(bogus), None);
         assert!(matches!(result, Err(RunError::UnknownModules(_))));
         assert!(
             manager.list().is_empty(),
@@ -2832,6 +3716,16 @@ mod tests {
         }));
 
         let mut seen = collect(&backlog, &mut live);
+        assert!(matches!(
+            live.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+        let mut resumed = handle.subscribe();
+        assert_eq!(handle.events_since(Some(handle.last_seq())), Some(vec![]));
+        assert!(matches!(
+            resumed.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
         seen.sort_unstable();
         assert_eq!(
             seen,
@@ -3021,7 +3915,7 @@ mod tests {
     fn a_run_with_no_modules_is_rejected() {
         let manager = manager();
         assert!(matches!(
-            manager.start(Profile::Custom, Some(vec![]), true, None),
+            RunPlan::resolve(manager.registry(), Profile::Custom, Some(vec![]), None),
             Err(RunError::NoModules(Profile::Custom))
         ));
     }
