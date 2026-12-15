@@ -1382,20 +1382,11 @@ fn verify(
     };
     let signature_ok = outcome.signature_valid == Some(true);
     let evidence = match outcome.evidence {
-        Ok(counts) => serde_json::json!({
-            "consistent": true,
-            "sampled_metrics": counts.sampled_metrics,
-            "summary_only_metrics": counts.summary_only_metrics,
-            "contract_checked_modules": counts.contract_checked_modules,
-            "unknown_contract_modules": counts.unknown_contract_modules,
-            "missing_comparability_records": counts.missing_comparability_records,
-            "changed_comparability_modules": counts.changed_comparability_modules,
-            "unresolved_storage_tails": counts.unresolved_storage_tails,
-            "unresolved_cache_latencies": counts.unresolved_cache_latencies,
-            "unresolved_network_paths": counts.unresolved_network_paths,
-            "incomplete_modules": counts.incomplete_modules,
-            "unattempted_modules": counts.unattempted_modules,
-        }),
+        Ok(counts) => {
+            let mut fields = serde_json::to_value(counts)?;
+            fields["consistent"] = true.into();
+            fields
+        }
         Err(error) => serde_json::json!({"consistent": false, "first_mismatch": error.to_string()}),
     };
 

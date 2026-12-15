@@ -63,6 +63,21 @@ fn all_six_signatures_survive_and_the_two_models_stay_separate() {
         };
         assert_eq!(row["sampled_metrics"], sampled);
         assert_eq!(row["summary_only_metrics"], summary_only);
+        let evidence = darcbench_report::verify_offline(&bundle)
+            .evidence
+            .expect("evidence");
+        assert_eq!(
+            row["unresolved_storage_tails"],
+            evidence.unresolved_storage_tails
+        );
+        assert_eq!(
+            row["unresolved_cache_latencies"],
+            evidence.unresolved_cache_latencies
+        );
+        assert_eq!(
+            row["unresolved_network_paths"],
+            evidence.unresolved_network_paths
+        );
         assert!(row.get("environment").is_none());
     }
 }

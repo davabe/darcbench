@@ -57,16 +57,31 @@ test('one usable record still prints and missing totals stay unranked', t => {
 });
 
 test('module coverage distinguishes missing checks from zero and follows both records', t => {
-  const a = { ...run('a'), checked: 0, unknown: 5, incomplete: 6, unattempted: 0, unverified: 5, changed: 2 };
+  const a = { ...run('a'), checked: 0, unknown: 5, incomplete: 6, unattempted: 0, unverified: 5,
+    changed: 2, storageTails: 0, cacheLatencies: 1, networkPaths: 4 };
   const b = { ...run('b'), checked: null };
   const { get } = page(t, [a, b]);
   const evidence = () => get('evidence').textContent;
   assert.match(evidence(), /0 checked, 5 unknown contract, 6 incomplete, 0 unattempted/);
   assert.match(evidence(), /without verified comparison facts · 5/);
   assert.match(evidence(), /changed settings across cycles · 2/);
+  assert.match(evidence(), /Storage tails 0, cache latencies 1, network paths 4/);
   assert.doesNotMatch(evidence(), /unavailable/);
   get('pair').click();
   assert.match(evidence(), /5 unknown contract.*B · PARTIAL.*contract coverage unavailable/);
+  assert.match(evidence(), /B · PARTIAL.*Storage tails —, cache latencies —, network paths —/);
+  assert.match(evidence(), /A dash means the check is unavailable/);
+  assert.doesNotMatch(evidence(), /null|undefined/);
+});
+
+test('older jobs preserve each available count without treating missing checks as zero', t => {
+  const { get } = page(t, [{ ...run('a'), sampled: null, summaries: 7, storageTails: 2,
+    cacheLatencies: -1, networkPaths: null, unverified: 4 }]);
+  const text = get('evidence').textContent;
+  assert.match(text, /— metrics with samples, 7 summary only/);
+  assert.match(text, /without verified comparison facts · 4/);
+  assert.match(text, /Storage tails 2, cache latencies —, network paths —/);
+  assert.doesNotMatch(text, /null|undefined/);
 });
 
 test('no processed rows leaves the index visible without a print action', t => {

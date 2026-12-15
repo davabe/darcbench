@@ -17,7 +17,17 @@ SELECT jsonb_build_object(
             'started_at', left(result->>'started_at', 64),
             'source_state', left(result->>'source_state', 32),
             'sampled_metrics', (result->>'sampled_metrics')::bigint,
-            'summary_only_metrics', (result->>'summary_only_metrics')::bigint
+            'summary_only_metrics', (result->>'summary_only_metrics')::bigint,
+            -- Preserve SQL NULL for checks absent in older job records.
+            'contract_checked_modules', (result->>'contract_checked_modules')::bigint,
+            'unknown_contract_modules', (result->>'unknown_contract_modules')::bigint,
+            'missing_comparability_records', (result->>'missing_comparability_records')::bigint,
+            'changed_comparability_modules', (result->>'changed_comparability_modules')::bigint,
+            'incomplete_modules', (result->>'incomplete_modules')::bigint,
+            'unattempted_modules', (result->>'unattempted_modules')::bigint,
+            'unresolved_storage_tails', (result->>'unresolved_storage_tails')::bigint,
+            'unresolved_cache_latencies', (result->>'unresolved_cache_latencies')::bigint,
+            'unresolved_network_paths', (result->>'unresolved_network_paths')::bigint
         ) || (
             SELECT jsonb_object_agg(kind, jsonb_build_object(
                 'scoring_model', left(card->>'scoring_model', 64),

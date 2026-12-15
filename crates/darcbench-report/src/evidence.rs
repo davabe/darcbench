@@ -22,7 +22,9 @@ use darcbench_protocol::{
 use darcbench_scoring::ScoringModel;
 
 /// Only sampled metrics were independently reconstructed from repetitions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// These public counters also form the common JSON projection used by
+/// offline verification and private rescoring jobs. Keep them aggregate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct EvidenceCounts {
     pub sampled_metrics: usize,
     pub summary_only_metrics: usize,

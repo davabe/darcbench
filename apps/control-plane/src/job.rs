@@ -1,7 +1,7 @@
 //! One batch job. No filesystem or network access, no authority to publish.
 
 use darcbench_protocol::{ResultState, RunId};
-use darcbench_report::{verify_offline, Bundle};
+use darcbench_report::{verify_offline, Bundle, EvidenceCounts};
 use darcbench_scoring::{ScoreCard, ScoringModel};
 use serde::Serialize;
 
@@ -36,14 +36,8 @@ pub struct Rescored {
     bundle_digest: String,
     validator_version: String,
     source_state: ResultState,
-    sampled_metrics: usize,
-    summary_only_metrics: usize,
-    contract_checked_modules: usize,
-    unknown_contract_modules: usize,
-    missing_comparability_records: usize,
-    changed_comparability_modules: usize,
-    incomplete_modules: usize,
-    unattempted_modules: usize,
+    #[serde(flatten)]
+    evidence: EvidenceCounts,
     original: ScoreCard,
     rescored: ScoreCard,
 }
@@ -85,14 +79,7 @@ pub fn rescore(bundle: Bundle, target: &ScoringModel) -> Result<Rescored, Reject
         started_at: bundle.run.started_at.to_rfc3339(),
         source_state: checked.verdict.state,
         validator_version: checked.verdict.validator_version,
-        sampled_metrics: evidence.sampled_metrics,
-        summary_only_metrics: evidence.summary_only_metrics,
-        contract_checked_modules: evidence.contract_checked_modules,
-        unknown_contract_modules: evidence.unknown_contract_modules,
-        missing_comparability_records: evidence.missing_comparability_records,
-        changed_comparability_modules: evidence.changed_comparability_modules,
-        incomplete_modules: evidence.incomplete_modules,
-        unattempted_modules: evidence.unattempted_modules,
+        evidence,
         original: bundle.scores,
         rescored: target.score_run(bundle.run.profile, &bundle.modules),
     })

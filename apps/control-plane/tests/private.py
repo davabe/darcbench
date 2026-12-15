@@ -59,7 +59,21 @@ def snapshot_rows(report):
 def check_snapshot(row, job):
     assert row["status"] == "processed" and row["id"] == job["run_id"]
     assert row["state"] == job["source_state"] and row["started"] == job["started_at"]
-    assert row["sampled"] == job["sampled_metrics"] and row["summaries"] == job["summary_only_metrics"]
+    for displayed, stored in {
+        "sampled": "sampled_metrics",
+        "summaries": "summary_only_metrics",
+        "checked": "contract_checked_modules",
+        "unknown": "unknown_contract_modules",
+        "unverified": "missing_comparability_records",
+        "changed": "changed_comparability_modules",
+        "incomplete": "incomplete_modules",
+        "unattempted": "unattempted_modules",
+        "storageTails": "unresolved_storage_tails",
+        "cacheLatencies": "unresolved_cache_latencies",
+        "networkPaths": "unresolved_network_paths",
+    }.items():
+        assert type(job[stored]) is int and job[stored] >= 0, stored
+        assert row.get(displayed) == job[stored], (displayed, row.get(displayed), job[stored])
     for display, detail in ((row["a"], job["original"]), (row["b"], job["rescored"])):
         assert display["model"] == detail["scoring_model"] and display["profile"] == detail["profile"]
         assert display["uncalibrated"] == detail["uncalibrated"]
@@ -228,6 +242,7 @@ try:
     assert len(small_jobs) == 2
     current = next(r["model"] for r in rows if r["run_id"] == small)
     check_snapshot(snapshot[small], next(j["result"] for j in small_jobs if j["model"] == current))
+    check_snapshot(snapshot[large], request(owner, "runs/" + large)[0]["result"])
     bad = request(owner, "runs/" + invalid)[0]
     assert bad["error"]["code"] == "score_mismatch" and not bad["result"]
     pair = request(reader["token"], f"compare/{large}/{small}")

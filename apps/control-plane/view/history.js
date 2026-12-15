@@ -47,20 +47,25 @@ function dial(a, b) {
 }
 let compare = false;
 function evidence(row) {
-  const metrics = row.state.toUpperCase() + ' · ' + row.sampled + ' metrics with samples, ' +
-    row.summaries + ' summary only.';
+  const known = n => Number.isSafeInteger(n) && n >= 0;
+  const count = n => known(n) ? n : '—';
+  const metrics = row.state.toUpperCase() + ' · ' + count(row.sampled) + ' metrics with samples, ' +
+    count(row.summaries) + ' summary only.';
   const counts = [row.checked, row.unknown, row.incomplete, row.unattempted];
-  if (!counts.every(n => Number.isSafeInteger(n) && n >= 0)) {
-    return metrics + ' Module contract coverage unavailable.';
-  }
-  const facts = Number.isSafeInteger(row.unverified) && row.unverified >= 0
+  const slots = counts.every(n => !known(n))
+    ? ' Module contract coverage unavailable.'
+    : ' Module slots · ' + count(row.checked) + ' checked, ' + count(row.unknown) +
+      ' unknown contract, ' + count(row.incomplete) + ' incomplete, ' +
+      count(row.unattempted) + ' unattempted.';
+  const facts = known(row.unverified)
     ? ' Modules without verified comparison facts · ' + row.unverified + '.'
     : ' Comparison coverage unavailable.';
-  const changed = Number.isSafeInteger(row.changed) && row.changed >= 0
+  const changed = known(row.changed)
     ? ' Modules with changed settings across cycles · ' + row.changed + '.'
     : ' Changes across cycles unchecked.';
-  return metrics + ' Module slots · ' + row.checked + ' checked, ' + row.unknown +
-    ' unknown contract, ' + row.incomplete + ' incomplete, ' + row.unattempted + ' unattempted.' + facts + changed;
+  const unresolved = ' Unresolved metrics · Storage tails ' + count(row.storageTails) +
+    ', cache latencies ' + count(row.cacheLatencies) + ', network paths ' + count(row.networkPaths) + '.';
+  return metrics + slots + facts + changed + unresolved;
 }
 function paper(left, right) {
   const selected = compare ? [left, right] : [left];
@@ -124,8 +129,9 @@ function render() {
   }
   dial(a,b);
   paper(left, right);
-  get('evidence').textContent = 'Bars scale within each category. ' +
-    (compare ? 'A · ' + evidence(left) + ' B · ' + evidence(right) : evidence(left));
+  const coverage = compare ? 'A · ' + evidence(left) + ' B · ' + evidence(right) : evidence(left);
+  get('evidence').textContent = 'Bars scale within each category. ' + coverage +
+    (coverage.includes('—') ? ' A dash means the check is unavailable.' : '');
 }
 get('count').textContent = runs.length + ' / ' + rows.length + ' PROCESSED';
 get('summary').textContent = runs.length ? 'Select a run to see the signed score and the recalculation. The last column shows the recalculated total.' : 'No processed runs in this snapshot.';

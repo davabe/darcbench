@@ -30,6 +30,9 @@ pub fn snapshot(rows: &[Value]) -> String {
             "checked":result["contract_checked_modules"],"unknown":result["unknown_contract_modules"],
             "unverified":result["missing_comparability_records"],
             "changed":result["changed_comparability_modules"],
+            "storageTails":result["unresolved_storage_tails"],
+            "cacheLatencies":result["unresolved_cache_latencies"],
+            "networkPaths":result["unresolved_network_paths"],
             "incomplete":result["incomplete_modules"],"unattempted":result["unattempted_modules"]})
         })
         .collect();
@@ -61,6 +64,7 @@ mod tests {
     fn project_contract_coverage_without_assuming_older_jobs_checked_every_module() {
         let html = snapshot(&[
             json!({"result":{"contract_checked_modules":4, "unknown_contract_modules":1,
+                "unresolved_storage_tails":0, "unresolved_cache_latencies":2, "unresolved_network_paths":7,
                 "changed_comparability_modules":1, "incomplete_modules":2, "unattempted_modules":3, "environment":"SECRET"}}),
             json!({"result":{"sampled_metrics":5}}),
         ]);
@@ -68,6 +72,9 @@ mod tests {
             ("checked", 4),
             ("unknown", 1),
             ("changed", 1),
+            ("storageTails", 0),
+            ("cacheLatencies", 2),
+            ("networkPaths", 7),
             ("incomplete", 2),
             ("unattempted", 3),
         ] {
