@@ -45,6 +45,8 @@ pub struct EvidenceCounts {
     /// Distinct CPU allocation reads explicitly marked unavailable.
     /// Older inventories may lack evidence of a read in either direction.
     pub cpu_allocation_gaps: usize,
+    /// Storage results without a verified binding to a visible block extent.
+    pub unresolved_storage_targets: usize,
     /// Distinct QD1 p99 series with an unresolved measured rank.
     pub unresolved_storage_tails: usize,
     /// Distinct Valkey PING metric keys reported as zero.
@@ -75,6 +77,7 @@ impl EvidenceCounts {
             && self.missing_comparability_records == 0
             && self.changed_comparability_modules == 0
             && self.cpu_allocation_gaps == 0
+            && self.unresolved_storage_targets == 0
             && self.unresolved_storage_tails == 0
             && self.unresolved_cache_latencies == 0
             && self.unresolved_network_paths == 0
@@ -143,6 +146,7 @@ pub(crate) fn check_bundle(
     counts.missing_comparability_records = coverage.missing_records;
     counts.changed_comparability_modules = coverage.changed.len();
     counts.cpu_allocation_gaps = coverage.cpu_allocation_gaps;
+    counts.unresolved_storage_targets = coverage.unresolved_storage_targets;
     counts.unresolved_storage_tails = coverage.unresolved_tails.len();
     counts.unresolved_cache_latencies = coverage.unresolved_cache.len();
     counts.unresolved_network_paths = coverage.unresolved_network.len();
@@ -167,6 +171,7 @@ pub(crate) fn check_bundle(
 pub(crate) struct ComparisonCoverage<'a> {
     pub missing_records: usize,
     pub cpu_allocation_gaps: usize,
+    pub unresolved_storage_targets: usize,
     pub incomplete: BTreeSet<&'a str>,
     pub changed: BTreeSet<&'a str>,
     pub unresolved_tails: BTreeSet<&'static str>,
@@ -190,7 +195,10 @@ pub(crate) fn unresolved_storage_tails(
         .into_iter()
         .filter_map(move |(shape, key)| {
             if m.module.id.as_str() != "storage.mixed"
-                || !matches!(m.module.version.as_str(), "3.0.0" | "3.1.0" | "3.1.1")
+                || !matches!(
+                    m.module.version.as_str(),
+                    "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2"
+                )
             {
                 return None;
             }
@@ -273,6 +281,19 @@ pub fn effective_comparability_record(
     crate::bundle::build_comparability_record(module, meta, environment, &keys).map(Some)
 }
 
+/// Split the optional backing extent from the observed mount policy.
+/// An absent extent is a coverage gap. It cannot contradict a known disk.
+pub fn comparison_fields(
+    mut facts: std::collections::BTreeMap<String, serde_json::Value>,
+) -> std::collections::BTreeMap<String, serde_json::Value> {
+    if let Some(serde_json::Value::Object(mount)) = facts.get_mut("scratch_mount") {
+        if let Some(device) = mount.remove("device").filter(|v| !v.is_null()) {
+            facts.insert("scratch_mount.device".into(), device);
+        }
+    }
+    facts
+}
+
 /// A changing configuration can faithfully describe a signed run. Keep its
 /// historical arithmetic reproducible and withhold comparison eligibility.
 pub(crate) fn comparison_coverage(
@@ -290,7 +311,7 @@ pub(crate) fn comparison_coverage(
         cpu_allocation_gaps,
         ..Default::default()
     };
-    let mut fingerprints = std::collections::BTreeMap::new();
+    let mut observed = std::collections::BTreeMap::new();
     for (module_index, module) in bundle.modules.iter().enumerate() {
         if !matches!(
             module.status,
@@ -301,6 +322,22 @@ pub(crate) fn comparison_coverage(
         let id = module.module.id.as_str();
         if cpu_allocation_gaps != 0 {
             coverage.incomplete.insert(id);
+        }
+        if id == "storage.mixed" {
+            let invalid = || InconsistentMetric {
+                module_index,
+                metric_index: 0,
+                field: "context.scratch_mount",
+            };
+            let target = io_validation::storage::scratch_mount(module).map_err(|_| invalid())?;
+            if let Some(mount) = target.filter(|m| m.has_device()) {
+                if !mount.matches_inventory(&bundle.environment.storage.devices) {
+                    return Err(invalid());
+                }
+            } else {
+                coverage.unresolved_storage_targets += 1;
+                coverage.incomplete.insert(id);
+            }
         }
         for key in idle_web_windows(module) {
             *coverage.idle_web.entry(key).or_default() += 1;
@@ -326,12 +363,12 @@ pub(crate) fn comparison_coverage(
         };
         match binding {
             Ok(Some(record)) => {
-                if fingerprints
-                    .entry(id)
-                    .or_insert_with(|| record.fingerprint.clone())
-                    != &record.fingerprint
-                {
-                    coverage.changed.insert(id);
+                // Remember each field across gaps. A missing extent between
+                // two different disks must never hide the observed change.
+                for (key, value) in comparison_fields(record.facts) {
+                    if observed.entry((id, key)).or_insert_with(|| value.clone()) != &value {
+                        coverage.changed.insert(id);
+                    }
                 }
             }
             Ok(None) => {
@@ -437,13 +474,21 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "endpoints",
             "ipv6_available",
         ],
-        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => &[
-            "module.version",
-            "agent.build_target",
-            "filesystem",
-            "plan.fixture_bytes",
-            "plan.direct_io",
-        ],
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2") => {
+            const KEYS: &[&str] = &[
+                "module.version",
+                "agent.build_target",
+                "filesystem",
+                "plan.fixture_bytes",
+                "plan.direct_io",
+                "scratch_mount",
+            ];
+            if version == "3.1.2" {
+                KEYS
+            } else {
+                &KEYS[..5]
+            }
+        }
         ("node.runtime", "2.0.0") => &[
             "module.version",
             "agent.build_target",
@@ -836,7 +881,7 @@ fn check(
                 Ok(())
             }
             ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1")
-            | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => {
+            | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2") => {
                 io_validation::check(module, profile, workload_profile)
             }
             _ => {
@@ -2011,7 +2056,7 @@ mod io_validation {
 pub(crate) mod contract_tests {
     use super::{
         contracts::{rules, Observation::*},
-        io_tests::{clock_web_fixture, constant, inspect, quantile_fixture, result, warn},
+        io_tests::{clock_web_fixture, constant, inspect, result, warn},
         tests::frozen_fixture,
         *,
     };
@@ -2092,7 +2137,7 @@ pub(crate) mod contract_tests {
                 m.context.insert("workload_version".into(), json!("2.1.1"));
                 return m;
             }
-            "storage.mixed" => return quantile_fixture(100),
+            "storage.mixed" => return io_tests::bound_storage(100),
             _ => {}
         }
         let mut module = result(
@@ -3436,6 +3481,50 @@ pub(crate) mod io_tests {
         );
     }
 
+    #[test]
+    fn legacy_storage_fingerprints_cannot_identify_the_tested_disk() {
+        let mut b = quick_bundle(quantile_fixture(100));
+        let env = b.comparison_environment();
+        let missing =
+            crate::bundle::attach_comparability_records(&mut b.modules, &b.meta, &env, &|_| {
+                comparability_keys("storage.mixed", "3.1.1")
+                    .unwrap()
+                    .iter()
+                    .map(|key| key.to_string())
+                    .collect()
+            });
+        assert!(missing.is_empty());
+        b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+        b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+        let checked = crate::verify_offline(&b);
+        assert_eq!(checked.signature_valid, Some(true));
+        assert_eq!(checked.recomputation_matched, Some(true));
+        let evidence = checked.evidence.unwrap();
+        assert!(evidence.all_contracts_checked());
+        assert_eq!(evidence.missing_comparability_records, 0);
+        assert!(!evidence.comparison_facts_checked());
+        assert!(comparison_coverage(&b)
+            .unwrap()
+            .incomplete
+            .contains("storage.mixed"));
+    }
+
+    pub(crate) fn bound_storage(n: u64) -> ModuleResult {
+        let mut m = quantile_fixture(n);
+        m.module.version = "3.1.2".into();
+        m.context.insert("workload_version".into(), json!("3.1.2"));
+        // Both NVMe namespaces in the fixture inventory have the same size.
+        m.context.insert(
+            "scratch_mount".into(),
+            json!({
+                "filesystem":"ext4", "mount_options":["relatime","rw"], "super_options":["rw"],
+                "device":{"name":"nvme0n1", "disk_bytes":960197124096_u64, "partition":null,
+                          "start_bytes":0, "size_bytes":960197124096_u64}
+            }),
+        );
+        m
+    }
+
     pub(crate) fn comparable_cycles() -> crate::Bundle {
         let mut b = endurance_bundle(4);
         b.modules
@@ -3443,9 +3532,17 @@ pub(crate) mod io_tests {
         b.run
             .modules
             .retain(|m| m.id.as_str() != "memory.bandwidth");
-        b.modules[0].context.get_mut("plan").unwrap()["direct_io"] = json!(true);
-        b.modules[0].status = ModuleStatus::Completed;
-        b.modules[0].warnings.clear();
+        let disk = bound_storage(100);
+        b.run.modules[0] = disk.module.clone();
+        for m in b.modules.iter_mut().step_by(2) {
+            let cycle = m.cycle;
+            *m = disk.clone();
+            m.cycle = cycle;
+        }
+        let cpu = &mut b.environment.cpu;
+        cpu.affinity_cpu_ids = Some((0..cpu.logical_cpus).collect());
+        cpu.affinity_cpu_count = Some(cpu.logical_cpus);
+        b.run.environment_digest = b.environment.performance_digest();
         bind_cycles(&mut b);
         b
     }
@@ -3457,11 +3554,7 @@ pub(crate) mod io_tests {
         let env = b.comparison_environment();
         let missing =
             crate::bundle::attach_comparability_records(&mut b.modules, &b.meta, &env, &|id| {
-                let version = if id.as_str() == "cpu.mixed" {
-                    "1.1.1"
-                } else {
-                    "3.0.0"
-                };
+                let version = &b.run.modules.iter().find(|m| m.id == *id).unwrap().version;
                 comparability_keys(id.as_str(), version)
                     .unwrap()
                     .iter()
@@ -3469,6 +3562,104 @@ pub(crate) mod io_tests {
                     .collect()
             });
         assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn storage_requires_canonical_policy_and_a_consistent_inventory_binding() {
+        let b = quick_bundle(bound_storage(100));
+        check_bundle(&b, None).unwrap();
+        for (path, value) in [
+            ("/filesystem", json!("xfs")),
+            ("/mount_options", json!(["rw", "username=private"])),
+            ("/super_options", json!(["rw", "rw"])),
+            ("/mount_options", json!(["rw", "relatime"])),
+            ("/device/name", json!("nvme9n1")),
+            ("/device/name", json!("../private")),
+            ("/device/size_bytes", json!(511)),
+            ("/device/partition", json!(0)),
+            ("/device/start_bytes", json!(512)),
+        ] {
+            let mut bad = b.clone();
+            *bad.modules[0]
+                .context
+                .get_mut("scratch_mount")
+                .unwrap()
+                .pointer_mut(path)
+                .unwrap() = value;
+            assert_eq!(
+                check_bundle(&bad, None).unwrap_err().field,
+                "context.scratch_mount",
+                "{path}"
+            );
+        }
+        for remove in ["device", "partition"] {
+            let mut bad = b.clone();
+            let mount = bad.modules[0].context.get_mut("scratch_mount").unwrap();
+            let section = if remove == "device" {
+                mount
+            } else {
+                &mut mount["device"]
+            };
+            section.as_object_mut().unwrap().remove(remove);
+            assert_eq!(
+                check_bundle(&bad, None).unwrap_err().field,
+                "context.scratch_mount"
+            );
+        }
+        let mut bad = b.clone();
+        bad.modules[0]
+            .context
+            .insert("scratch_mount".into(), Value::Null);
+        assert_eq!(
+            check_bundle(&bad, None).unwrap_err().field,
+            "context.scratch_mount"
+        );
+        let mut bad = b;
+        let disks = &mut bad.environment.storage.devices;
+        disks.push(disks.iter().find(|d| d.name == "nvme0n1").unwrap().clone());
+        bad.run.environment_digest = bad.environment.performance_digest();
+        assert_eq!(
+            check_bundle(&bad, None).unwrap_err().field,
+            "context.scratch_mount"
+        );
+    }
+
+    #[test]
+    fn storage_policy_and_device_evidence_survive_missing_intermediate_reads() {
+        let mut b = comparable_cycles();
+        assert!(check_bundle(&b, None).unwrap().comparison_facts_checked());
+        for index in [0, 4] {
+            b.modules[index].context.get_mut("scratch_mount").unwrap()["device"] = Value::Null;
+        }
+        bind_cycles(&mut b);
+        let partial = check_bundle(&b, None).unwrap();
+        assert_eq!(partial.unresolved_storage_targets, 2);
+        assert_eq!(partial.changed_comparability_modules, 0);
+        assert_eq!(partial.missing_comparability_records, 0);
+        assert!(!partial.comparison_facts_checked());
+        let diagnostics = crate::performance_diagnostics(&b);
+        assert!(diagnostics.aggregate_retention.is_none());
+        for m in diagnostics.metrics {
+            assert_eq!(m.retention.is_some(), m.key.starts_with("cpu.mixed/"));
+        }
+        for (path, value) in [
+            ("/device/name", json!("nvme1n1")),
+            ("/mount_options", json!(["noatime", "rw"])),
+            ("/super_options", json!(["data=journal", "rw"])),
+        ] {
+            let mut changed = b.clone();
+            *changed.modules[6]
+                .context
+                .get_mut("scratch_mount")
+                .unwrap()
+                .pointer_mut(path)
+                .unwrap() = value;
+            assert!(check_bundle(&changed, None).is_err());
+            bind_cycles(&mut changed);
+            let counts = check_bundle(&changed, None).unwrap();
+            assert_eq!(counts.changed_comparability_modules, 1);
+            assert_eq!(counts.unresolved_storage_targets, 2);
+        }
     }
 
     fn buffered_first_cycle(b: &mut crate::Bundle) {
@@ -3480,6 +3671,10 @@ pub(crate) mod io_tests {
     #[test]
     fn matching_fingerprints_cannot_establish_an_explicitly_unknown_cpu_allocation() {
         let mut b = comparable_cycles();
+        // The historical CPU guard permits this case. A current storage
+        // cycle would independently fail the fixed-allocation guard.
+        b.run.modules.retain(|m| m.id.as_str() == "cpu.mixed");
+        b.modules.retain(|m| m.module.id.as_str() == "cpu.mixed");
         let key = crate::AgentKey::generate().unwrap();
         b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
         b.sign(&key).unwrap();
@@ -3542,6 +3737,7 @@ pub(crate) mod io_tests {
             m.context.remove(crate::bundle::COMPARABILITY_CONTEXT_KEY);
             if unknown {
                 m.context.insert("filesystem".into(), json!("unknown"));
+                m.context.insert("scratch_mount".into(), Value::Null);
                 warn(m, None, WarningCode::ValidationFailed);
             }
             b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);

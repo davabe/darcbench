@@ -415,7 +415,10 @@ fn storage_tails(module: &ModuleResult) -> impl Iterator<Item = StorageTail> + '
         .into_iter()
         .filter_map(move |(shape, key)| {
             if module.module.id.as_str() != "storage.mixed"
-                || !matches!(module.module.version.as_str(), "3.0.0" | "3.1.0" | "3.1.1")
+                || !matches!(
+                    module.module.version.as_str(),
+                    "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2"
+                )
             {
                 return None;
             }
@@ -438,7 +441,7 @@ fn storage_tails(module: &ModuleResult) -> impl Iterator<Item = StorageTail> + '
                 .filter(|_| !crate::evidence::unresolved_storage_tails(module).any(|k| k == key))
                 .map(|metric| metric.value);
             let diagnostic = |level: u64, minimum| {
-                if !matches!(module.module.version.as_str(), "3.1.0" | "3.1.1")
+                if !matches!(module.module.version.as_str(), "3.1.0" | "3.1.1" | "3.1.2")
                     || operations_per_repetition < minimum
                 {
                     return None;
@@ -1109,13 +1112,13 @@ mod tests {
 
     #[test]
     fn an_incomplete_tail_window_does_not_turn_the_surviving_rank_into_stable_retention() {
-        use crate::evidence::io_tests::{quantile_fixture, quick_bundle};
-        let mut b = quick_bundle(quantile_fixture(100));
+        use crate::evidence::io_tests::{bound_storage, quick_bundle};
+        let mut b = quick_bundle(bound_storage(100));
         b.run.profile = Profile::Endurance;
         b.run.workload_profile = Some(Profile::Endurance);
         b.modules = (0..6)
             .map(|cycle| {
-                let mut m = quantile_fixture(if cycle == 5 { 99 } else { 100 });
+                let mut m = bound_storage(if cycle == 5 { 99 } else { 100 });
                 m.cycle = cycle;
                 m
             })
@@ -1126,7 +1129,7 @@ mod tests {
             &b.meta,
             &env,
             &|_| {
-                crate::evidence::comparability_keys("storage.mixed", "3.1.1")
+                crate::evidence::comparability_keys("storage.mixed", "3.1.2")
                     .unwrap()
                     .iter()
                     .map(|k| (*k).to_owned())

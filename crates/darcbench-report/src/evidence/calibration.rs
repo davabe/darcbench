@@ -94,7 +94,7 @@ pub(crate) fn calibration_floor_ms(m: &ModuleResult, key: &str, workload: Profil
                 .contains(&probes)
                 .then_some(phase as f64 * probes as f64);
         }
-        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => {
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2") => {
             return super::io_validation::storage::calibration_floor_ms(m, key, workload);
         }
         ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1") => "iterations",

@@ -174,7 +174,6 @@ for mod in b['modules']:
         assert preview['threads']==workers and preview['cache_domains']==domains
         if domains is None:
             assert review is None and 'darcbench.comparability' not in c
-            assert b['run']['comparability_not_recorded']==['memory.bandwidth/cache_domains']
             risk=True
         else:
             facts=c['darcbench.comparability']['facts']
@@ -192,6 +191,18 @@ for mod in b['modules']:
             risk=any(review[k] for k in ('multi_small','single_small','cache_may_spill'))
         signals=[w for w in mod['warnings'] if w['code']=='validation_failed' and w['message'].startswith('Cache domain ')]
         assert len(signals)==int(risk) and (not risk or mod['status']=='degraded')
+contexts={m['module']['id']:m['context'] for m in b['modules']}
+storage=contexts['storage.mixed']
+missing=[]
+if contexts['memory.bandwidth']['cache_domains'] is None:
+    missing.append('memory.bandwidth/cache_domains')
+if storage['filesystem']=='unknown':
+    missing.append('storage.mixed/filesystem')
+if storage['scratch_mount'] is None:
+    missing.append('storage.mixed/scratch_mount')
+else:
+    assert storage['darcbench.comparability']['facts']['scratch_mount']==storage['scratch_mount']
+assert b['run'].get('comparability_not_recorded',[])==missing
 cats={c['key'] for c in b['scores']['categories']}
 assert {'compute','memory','storage'} <= cats, f'expected compute, memory and storage, got {cats}'
 # The storage module writes; the run must leave nothing behind.
@@ -206,8 +217,20 @@ pycheck "QD1 latency ranks match the observed counts and reported p99" "
 import json
 b=json.load(open('$RUN_DIR/bundle.json'))
 storage=next(m for m in b['modules'] if m['module']['id']=='storage.mixed')
-assert storage['module']['version']=='3.1.1'
+assert storage['module']['version']=='3.1.2'
 c=storage['context']
+mount=c['scratch_mount']
+if mount is not None:
+    assert set(mount)=={'filesystem','mount_options','super_options','device'}
+    assert mount['filesystem']==c['filesystem']
+    for key in ('mount_options','super_options'):
+        assert mount[key]==sorted(set(mount[key])) and 'rw' in mount[key]
+    if mount['device'] is not None:
+        device=mount['device']
+        assert [d['size_bytes'] for d in b['environment']['storage']['devices'] if d['name']==device['name']]==[device['disk_bytes']]
+        assert device['start_bytes']+device['size_bytes']<=device['disk_bytes']
+else:
+    assert c['filesystem'] in ('unknown','tmpfs','ramfs','hugetlbfs')
 for op in ('read','write'):
     row=c['io_counts'][f'random_{op}_4k.qd1']
     n=row['operations_per_repetition']
@@ -289,8 +312,11 @@ import json
 checked=json.load(open('$STATE/audit.json'))
 assert checked['signature_valid'] and checked['scores_recomputed_match']
 unobserved=json.load(open('$STATE/doctor.json'))['memory_plan']['cache_domains'] is None
+storage=next(m for m in json.load(open('$RUN_DIR/bundle.json'))['modules'] if m['module']['id']=='storage.mixed')
+mount=storage['context']['scratch_mount']
 assert checked['evidence']==dict(consistent=True, sampled_metrics=33, summary_only_metrics=0,
-    contract_checked_modules=3, unknown_contract_modules=0, missing_comparability_records=int(unobserved),
+    contract_checked_modules=3, unknown_contract_modules=0, missing_comparability_records=int(unobserved)+int(mount is None),
+    unresolved_storage_targets=int(mount is None or mount['device'] is None),
     changed_comparability_modules=0, cpu_allocation_gaps=0, unresolved_storage_tails=0, unresolved_cache_latencies=0,
     unresolved_network_paths=0, empty_web_capacity_windows=0, unresolved_web_latencies=0, incomplete_modules=0,
     unattempted_modules=0), checked['evidence']

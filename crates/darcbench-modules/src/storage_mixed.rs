@@ -64,10 +64,10 @@ use crate::module::{
     RepetitionPolicy, SafetyClass,
 };
 use crate::workloads::{SplitMix64, CORPUS_SEED};
-use darcbench_inventory::storage::{memory_filesystem, StorageInfo};
+use darcbench_inventory::storage::{memory_filesystem, target::ScratchMount, StorageInfo};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "3.1.1";
+pub const VERSION: &str = "3.1.2";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -327,6 +327,7 @@ struct Fixture {
     bytes: u64,
     direct: bool,
     memory_filesystem: Option<&'static str>,
+    mount: Option<ScratchMount>,
 }
 
 fn interrupted() -> io::Error {
@@ -405,6 +406,7 @@ impl Fixture {
         if memory_filesystem.is_some() {
             require_fixture_memory(bytes, darcbench_inventory::platform::available_memory_now())?;
         }
+        let mount = ScratchMount::observe(&file);
         let expected = fill(&file, bytes, reporter)?;
         check_cancelled(reporter)?;
         if file.metadata()?.len() != bytes {
@@ -417,8 +419,25 @@ impl Fixture {
             bytes,
             direct,
             memory_filesystem,
+            mount,
         })
     }
+
+    fn stable_mount(&self) -> Option<&ScratchMount> {
+        let initial = self.mount.as_ref()?;
+        let current = ScratchMount::observe(&self.file)?;
+        stable_mount(initial, &current, self.memory_filesystem)
+    }
+}
+
+fn stable_mount<'a>(
+    initial: &'a ScratchMount,
+    current: &ScratchMount,
+    memory: Option<&str>,
+) -> Option<&'a ScratchMount> {
+    let fs = initial.filesystem.as_str();
+    let ram = matches!(fs, "tmpfs" | "ramfs" | "hugetlbfs");
+    (initial == current && memory == ram.then_some(fs)).then_some(initial)
 }
 
 /// Only unsupported direct I/O can trigger a buffered fallback. A failed
@@ -1088,12 +1107,11 @@ impl StorageMixed {
                 comparability: vec![
                     "module.version".to_string(),
                     "agent.build_target".to_string(),
-                    // Recorded by this module rather than read from the inventory: the
-                    // inventory lists devices, and what decides whether two storage results
-                    // mean the same thing is the filesystem the fixture was written *on*.
+                    // Bind the file actually used, even on a non-root mount.
                     "filesystem".to_string(),
                     "plan.fixture_bytes".to_string(),
                     "plan.direct_io".to_string(),
+                    "scratch_mount".to_string(),
                 ],
                 // Storage is physically noisier than CPU or memory: background
                 // writeback, garbage collection and neighbouring tenants all
@@ -1181,10 +1199,6 @@ impl BenchmarkModule for StorageMixed {
                 ModuleError::Precondition(format!("could not create the fixture: {e}"))
             }
         })?;
-        let filesystem = fixture
-            .memory_filesystem
-            .map(str::to_owned)
-            .unwrap_or_else(|| filesystem_of(scratch));
         let mut writes = plan.fixture_bytes;
         let mut counts = serde_json::Map::new();
 
@@ -1192,11 +1206,6 @@ impl BenchmarkModule for StorageMixed {
         let mut warnings = Vec::new();
         let mut calibration = serde_json::Map::new();
         let mut short_run_retention = serde_json::Map::new();
-
-        if let Some(warning) = storage_warning(fixture.direct, &filesystem) {
-            reporter.warn(warning.clone());
-            warnings.push(warning);
-        }
 
         let total_units = WORKLOADS.len() as f64;
         let mut completed_units = 0.0f64;
@@ -1480,14 +1489,23 @@ impl BenchmarkModule for StorageMixed {
                 "measured_reps": params.measured_reps,
             }),
         );
-        // The single most important comparability fact this module has, and it
-        // was declared and never recorded. ROADMAP.md names the hazard - "storage
-        // behaviour varies across kernel versions, filesystems and whether
-        // O_DIRECT is honoured at all" - and says it is mitigated by recording
-        // the storage stack. The inventory records *devices*; what decides
-        // whether two of these results mean the same thing is the filesystem
-        // the fixture was written on, and nothing was recording that.
-        context.insert("filesystem".into(), serde_json::Value::from(filesystem));
+        let mount = fixture.stable_mount();
+        // Always trust fstatfs for the memory guard, including when procfs is
+        // unavailable. Withhold a device claim after an observed mount change.
+        let filesystem = fixture
+            .memory_filesystem
+            .or_else(|| mount.map(|m| m.filesystem.as_str()))
+            .unwrap_or("unknown");
+        if let Some(warning) = storage_warning(fixture.direct, filesystem) {
+            reporter.warn(warning.clone());
+            warnings.push(warning);
+        }
+        context.insert("filesystem".into(), filesystem.into());
+        context.insert(
+            "scratch_mount".into(),
+            serde_json::to_value(mount)
+                .map_err(|_| ModuleError::Workload("could not encode the scratch mount".into()))?,
+        );
         context.insert("io_counts".into(), serde_json::Value::Object(counts));
         context.insert("logical_write_bytes".into(), writes.into());
         context.insert(
@@ -1505,39 +1523,6 @@ impl BenchmarkModule for StorageMixed {
             warnings,
             context,
         })
-    }
-}
-
-/// Longest whole-component match. Mountinfo escapes whitespace and
-/// backslashes. A FUSE subtype can include private user-chosen text.
-fn filesystem_of(path: &Path) -> String {
-    std::fs::read_to_string("/proc/self/mountinfo")
-        .ok()
-        .and_then(|table| filesystem_from(path, &table).map(str::to_owned))
-        .unwrap_or_else(|| "unknown".into())
-}
-
-fn filesystem_from<'a>(path: &Path, table: &'a str) -> Option<&'a str> {
-    let (_, kind) = table
-        .lines()
-        .filter_map(|line| {
-            let (before, after) = line.split_once(" - ")?;
-            let mount = before
-                .split_whitespace()
-                .nth(4)?
-                .replace("\\040", " ")
-                .replace("\\011", "\t")
-                .replace("\\012", "\n")
-                .replace("\\134", "\\");
-            let kind = after.split_whitespace().next()?;
-            path.starts_with(&mount).then_some((mount.len(), kind))
-        })
-        .max_by_key(|(len, _)| *len)?;
-    match kind {
-        "ext2" | "ext3" | "ext4" | "xfs" | "btrfs" | "zfs" | "overlay" | "tmpfs" | "ramfs"
-        | "vfat" | "exfat" | "ntfs" | "ntfs3" | "f2fs" | "fuseblk" | "bcachefs" | "jfs"
-        | "reiserfs" | "nfs" | "nfs4" | "cifs" | "smb3" | "ceph" | "9p" => Some(kind),
-        _ => None,
     }
 }
 
@@ -2019,16 +2004,21 @@ mod tests {
     }
 
     #[test]
-    fn filesystem_matching_handles_escaped_paths_and_hides_private_subtypes() {
-        let table = "1 2 3 / / rw - ext4 dev rw\n2 3 4 / /a\\040b rw - xfs dev rw\n3 4 5 / /private rw - fuse.secret dev rw";
-        assert_eq!(filesystem_from(Path::new("/a b/state"), table), Some("xfs"));
-        assert_eq!(
-            filesystem_from(Path::new("/a b2/state"), table),
-            Some("ext4")
-        );
-        assert_eq!(filesystem_from(Path::new("/private/state"), table), None);
+    fn a_changed_policy_or_a_conflicting_memory_probe_cannot_be_bound() {
+        let mount = |name: &str, atime: &str| {
+            serde_json::from_value::<ScratchMount>(serde_json::json!({
+            "filesystem":name, "mount_options":[atime,"rw"], "super_options":["rw"], "device":null
+        })).unwrap()
+        };
+        let original = mount("ext4", "relatime");
+        let changed = mount("ext4", "noatime");
+        let tmp = mount("tmpfs", "noatime");
+        assert_eq!(stable_mount(&original, &original, None), Some(&original));
+        assert!(stable_mount(&original, &changed, None).is_none());
+        assert!(stable_mount(&original, &original, Some("tmpfs")).is_none());
+        assert!(stable_mount(&tmp, &tmp, None).is_none());
+        assert_eq!(stable_mount(&tmp, &tmp, Some("tmpfs")), Some(&tmp));
     }
-
     #[test]
     fn seven_repetitions_use_the_midpoint_of_each_outer_pair() {
         let samples = [2.0, 8.0, 5.0, 5.0, 5.0, 1.0, 3.0];
@@ -2335,6 +2325,13 @@ mod tests {
         }
         assert!(output.context.contains_key("calibration"));
         assert!(output.context.contains_key("short_run_retention_ratio"));
+        assert!(output.context.contains_key("scratch_mount"));
+        if !output.context["scratch_mount"].is_null() {
+            let mount: ScratchMount =
+                serde_json::from_value(output.context["scratch_mount"].clone()).unwrap();
+            assert!(mount.is_canonical());
+            assert_eq!(output.context["filesystem"], mount.filesystem);
+        }
 
         // And the disk is left as it was found.
         assert!(!scratch.0.join(FIXTURE_NAME).exists());

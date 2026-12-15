@@ -40,7 +40,7 @@ pub(super) fn check(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
         // A blocked preflight may record missing readings. A successful cycle
         // with the fixed allocation guard could not have started without them.
         let guarded = bundle.run.cycle_target_minutes.is_some()
-            && (fixed || workload == ("storage.mixed", "3.1.1"));
+            && (fixed || matches!(workload, ("storage.mixed", "3.1.1" | "3.1.2")));
         if !fixed && !guarded {
             continue;
         }

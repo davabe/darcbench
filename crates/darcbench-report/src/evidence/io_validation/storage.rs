@@ -356,7 +356,7 @@ impl Shape {
             if let Some(key) = self.tail {
                 let t = &c.tail_observations[rep as usize];
                 if !fits(t.sum_ms, duration_ms)
-                    || (matches!(m.module.version.as_str(), "3.1.0" | "3.1.1")
+                    || (matches!(m.module.version.as_str(), "3.1.0" | "3.1.1" | "3.1.2")
                         && !t.consistent_quantiles(ops, duration_ms))
                     || !plausible_tail(ops, t.p99_ms, t.less, t.equal, t.sum_ms, duration_ms)
                 {
@@ -378,7 +378,9 @@ impl Shape {
                 Direction::LowerIsBetter,
                 true,
                 &tails,
-                ops >= 100 && (m.module.version != "3.1.1" || tails.iter().all(|p| p.value > 0.0)),
+                ops >= 100
+                    && (!matches!(m.module.version.as_str(), "3.1.1" | "3.1.2")
+                        || tails.iter().all(|p| p.value > 0.0)),
             )?;
         }
         if self.writes {
@@ -474,8 +476,41 @@ pub(in crate::evidence) fn calibration_floor_ms(
         .ok()
 }
 
+pub(in crate::evidence) fn scratch_mount(
+    module: &darcbench_protocol::ModuleResult,
+) -> Result<Option<darcbench_inventory::storage::target::ScratchMount>> {
+    use darcbench_inventory::storage::target::ScratchMount;
+
+    if module.module.version != "3.1.2" {
+        return Ok(None);
+    }
+    let invalid = ("", "context.scratch_mount");
+    let raw = module.context.get("scratch_mount").ok_or(invalid)?;
+    let fs = module
+        .context
+        .get("filesystem")
+        .and_then(Value::as_str)
+        .ok_or(invalid)?;
+    if raw.is_null() {
+        return matches!(fs, "unknown" | "tmpfs" | "ramfs" | "hugetlbfs")
+            .then_some(None)
+            .ok_or(invalid);
+    }
+    let mount = ScratchMount::deserialize(raw).map_err(|_| invalid)?;
+    // Explicit nulls distinguish a probe without a device from a malformed
+    // producer that failed to record the field at all.
+    if mount.filesystem != fs
+        || !mount.is_canonical()
+        || serde_json::to_value(&mount).as_ref().ok() != Some(raw)
+    {
+        return Err(invalid);
+    }
+    Ok(Some(mount))
+}
+
 pub(super) fn check(plan: &Plan<'_>) -> Result<f64> {
     let m = plan.module;
+    scratch_mount(m)?;
     let ctx = &m.context;
     let p = ctx.get("plan").ok_or(BAD_PLAN)?;
     let fixture = p

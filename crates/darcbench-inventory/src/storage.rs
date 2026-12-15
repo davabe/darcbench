@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::redact::{legacy_mounts, REDACTED};
 use crate::{read_file, read_parse, Gap};
 
+pub mod target;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageInfo {
     pub devices: Vec<BlockDevice>,
