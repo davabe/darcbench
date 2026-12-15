@@ -2516,9 +2516,20 @@ mod tests {
         b.modules[0].context.clear();
         assert!(!accepts(&b));
         b.modules[0].metrics.clear();
-        for state in [ModuleStatus::Failed, ModuleStatus::Cancelled] {
+        for (state, outcome) in [
+            (ModuleStatus::Failed, darcbench_protocol::RunState::Failed),
+            (
+                ModuleStatus::Cancelled,
+                darcbench_protocol::RunState::Cancelled,
+            ),
+        ] {
             b.modules[0].status = state;
             b.modules[0].context.clear();
+            // The only attempt produced no measurements. A coherent
+            // partial transfer cannot turn this into a completed pass.
+            b.run.state = darcbench_protocol::RunState::Completed;
+            assert!(!accepts(&b));
+            b.run.state = outcome;
             assert!(accepts(&b));
             for (n, status, valid) in [
                 (0, None, true),

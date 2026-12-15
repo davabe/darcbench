@@ -604,7 +604,10 @@ fn check_plan(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
         }
         progress |= matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
             && !m.metrics.is_empty();
-        if run.cycle_target_minutes.is_some()
+        // The producer stops after any pass with no measurements, even
+        // on a single-pass custom selection. Older records did not sign
+        // the underlying profile and retain their original contract.
+        if run.workload_profile.is_some()
             && !progress
             && (index + 1).is_multiple_of(plan.len())
             && (complete || index + 1 < bundle.modules.len())
@@ -3626,6 +3629,27 @@ pub(crate) mod io_tests {
         }
         b.run.duration_ms = b.modules.iter().map(|m| m.duration_ms.ceil() as u64).sum();
         b
+    }
+
+    #[test]
+    fn a_complete_single_pass_must_report_some_work_even_on_a_custom_plan() {
+        use darcbench_protocol::RunState;
+        let mut m = quantile_fixture(100);
+        m.status = ModuleStatus::Failed;
+        m.error = Some("fixture could not be created".into());
+        m.metrics.clear();
+        m.context.clear();
+        m.warnings.clear();
+        let mut b = quick_bundle(m);
+        assert_eq!(b.run.state, RunState::Completed);
+        assert_eq!(check_plan(&b).unwrap_err().field, "run.modules");
+        b.run.state = RunState::Failed;
+        check_bundle(&b, None).unwrap();
+        let cpu = super::tests::quick_fixture("cpu.mixed");
+        b.run.modules.push(cpu.module.clone());
+        b.modules.push(cpu);
+        b.run.state = RunState::Completed;
+        check_bundle(&b, None).unwrap();
     }
 
     #[test]

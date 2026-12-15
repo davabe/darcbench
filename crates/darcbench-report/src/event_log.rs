@@ -1023,7 +1023,8 @@ mod tests {
                 "ceiling_bytes":536870912, "bytes_spent":43,"refused_status":429
             }),
         );
-        let b = crate::evidence::io_tests::quick_bundle(m);
+        let mut b = crate::evidence::io_tests::quick_bundle(m);
+        b.run.state = RunState::Failed;
         let mut check = preflight();
         check.estimated_network_bytes = 512 << 20;
         check.findings.push(PreflightFinding {
