@@ -194,14 +194,23 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             let available = inventory
                 .platform
                 .effective_available_memory(inventory.memory.checked_available_bytes());
-            let minimum = minimum.saturating_add(evidence.memory);
-            if available < minimum {
+            // RunPlan freezes the smaller of the headroom after retaining
+            // evidence and the headroom after its allocation reserve. Do
+            // not subtract either reserve a second time.
+            let after_evidence = available.saturating_sub(evidence.memory);
+            let planned = input
+                .params
+                .facts
+                .available_bytes
+                .map_or(after_evidence, |bytes| bytes.min(after_evidence));
+            if planned < minimum {
                 findings.push(PreflightFinding {
                     check: "memory.worker_budget".into(),
                     severity: Severity::Error,
                     message: format!(
-                        "The minimum buffers for {threads} workers exceed the 25% budget after \
-                         reserving space for evidence. At least {minimum} bytes must be available, found {available}."
+                        "The minimum buffers for {threads} workers exceed the 25% budget. \
+                         Planning needs at least {minimum} bytes after reserves. \
+                         Found {planned} bytes from {available} currently available."
                     ),
                     blocking: true,
                 });
@@ -842,6 +851,42 @@ mod tests {
             if critical {
                 assert!(!result.passed);
             }
+        }
+    }
+
+    #[test]
+    fn worker_floor_includes_the_reserve_frozen_by_the_real_run_plan() {
+        let registry = Registry::builtin();
+        let plan = crate::runner::RunPlan::resolve(
+            &registry,
+            Profile::Quick,
+            Some(vec![ModuleId::new("memory.bandwidth").unwrap()]),
+            None,
+        )
+        .unwrap();
+        let mut inv = quiet_inventory();
+        inv.cpu.logical_cpus = 256;
+        inv.memory.total_bytes = 8 << 30;
+        inv.memory.available_bytes = 4 << 30;
+        inv.platform.cgroup_mem_limit_bytes = Some(256 << 20);
+        inv.platform.cgroup_mem_unresolved = false;
+        let minimum = darcbench_modules::memory_bandwidth::Plan::minimum_available_bytes(256);
+        // For headroom below 512 MiB the planner reserves floor(n/16).
+        // Find the first integer n for which ceil(15n/16) >= minimum.
+        let boundary = (minimum - 1) * 16 / 15 + 1;
+        for available in [minimum, boundary - 1, boundary, boundary + 1] {
+            inv.platform.cgroup_mem_available_bytes = Some(available).into();
+            let preview = plan.preview(
+                &registry,
+                &std::env::temp_dir(),
+                &inv,
+                CpuThermals::default(),
+            );
+            let blocked = preview
+                .findings
+                .iter()
+                .any(|f| f.check == "memory.worker_budget" && f.blocking);
+            assert_eq!(blocked, available < boundary, "available {available}");
         }
     }
 

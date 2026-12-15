@@ -212,7 +212,7 @@ pub(super) fn check(
         .and_then(|p| Plan::deserialize(p).ok())
         .ok_or_else(|| mismatch(PLAN))?;
     plan.verify(module, threads, inventory).map_err(mismatch)?;
-    if matches!(module.module.version.as_str(), "3.0.1" | "3.1.0") {
+    if matches!(module.module.version.as_str(), "3.0.1" | "3.1.0" | "3.1.1") {
         plan.check_sizing(threads, inventory, workload)
             .map_err(mismatch)?;
     }

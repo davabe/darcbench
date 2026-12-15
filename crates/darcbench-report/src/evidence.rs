@@ -310,7 +310,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 &KEYS[..5]
             }
         }
-        ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0") => {
+        ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1") => {
             const KEYS: &[&str] = &[
                 "module.version",
                 "platform.architecture",
@@ -724,7 +724,7 @@ fn check(
                 check_cpu_work(module, module_index)?;
                 Ok(())
             }
-            ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0") => {
+            ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1") => {
                 check_sampling(module, module_index, profile, workload_profile)?;
                 memory::check(module, module_index, inventory, workload)?;
                 Ok(())
@@ -1464,7 +1464,7 @@ fn check_sampling(
     }
     if matches!(
         module.module.version.as_str(),
-        "1.1.1" | "1.1.2" | "1.2.0" | "3.0.0" | "3.0.1" | "3.1.0"
+        "1.1.1" | "1.1.2" | "1.2.0" | "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1"
     ) && module.context.get("target_rep_ms").and_then(Value::as_u64) != Some(target_ms)
     {
         return Err(mismatch("context.target_rep_ms"));
@@ -1527,7 +1527,7 @@ fn check_sampling(
         }
         if matches!(
             module.module.version.as_str(),
-            "1.1.1" | "1.1.2" | "1.2.0" | "3.0.0" | "3.0.1" | "3.1.0"
+            "1.1.1" | "1.1.2" | "1.2.0" | "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1"
         ) {
             use darcbench_protocol::metrics::WarningCode;
             let warned = |code| {
@@ -2749,7 +2749,7 @@ pub(crate) mod contract_tests {
         let (version, suffix) = if id == "cpu.mixed" {
             ("1.2.0", "iterations")
         } else {
-            ("3.1.0", "passes")
+            ("3.1.1", "passes")
         };
         m.module.version = version.into();
         m.context.insert("workload_version".into(), json!(version));

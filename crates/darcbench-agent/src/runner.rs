@@ -1221,6 +1221,16 @@ impl ModuleReporter for RunReporter {
         self.handle.stop_with_reason(reason);
     }
 
+    fn check_memory(&self, peak_bytes: u64) -> Result<(), ModuleError> {
+        if peak_bytes == 0 {
+            return Ok(());
+        }
+        self.check_live_memory(
+            peak_bytes,
+            darcbench_inventory::platform::available_memory_now(),
+        )
+    }
+
     fn is_cancelled(&self) -> bool {
         self.handle.is_cancelled()
     }
@@ -1865,10 +1875,7 @@ impl RunManager {
             let outcome = tokio::task::spawn_blocking(move || {
                 reporter.run_on_coordinator(expected.as_ref(), CpuAllocation::current, || {
                     let peak = module_for_task.estimated_peak_memory_bytes(&params_for_task);
-                    if peak > 0 {
-                        let available = darcbench_inventory::platform::available_memory_now();
-                        reporter.check_live_memory(peak, available)?;
-                    }
+                    reporter.check_memory(peak)?;
                     module_for_task.run(&params_for_task, &reporter)
                 })
             })
@@ -2554,7 +2561,7 @@ impl RunReporter {
         };
         if peak > 0 && (available == 0 || peak as f64 > available as f64 * ceiling) {
             let reason = format!(
-                "Stopped before {}. Its planned {peak} bytes would exceed the {:.0}% limit with {available} bytes currently available.",
+                "Stopped before allocating {peak} bytes for {}. That would exceed the {:.0}% limit with {available} bytes currently available.",
                 self.module, ceiling * 100.0
             );
             self.request_stop(&reason);

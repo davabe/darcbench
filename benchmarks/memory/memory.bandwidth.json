@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "memory.bandwidth",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "title": "Memory bandwidth and latency",
   "purpose": "Measure streaming throughput, random gathers and dependent-load latency using working sets sized from reported cache capacity and constrained by available memory.",
   "category": "memory",
@@ -29,7 +29,7 @@
     "note": "Aim for 4x reported LLC in aggregate and 4x L2 per multi-thread worker. One worker uses the single-thread size. The 32 MiB floor applies to the single-thread target before the budget is enforced. Lengths use 4 KiB granularity. Working buffers are capped at 25% of effective available memory when known. An unknown budget allows 96 MiB per worker up to 384 MiB total. Abort if even the minimum buffers cannot fit.",
     "l2_multiple": 4
   },
-  "preparation": "The coordinator prepares and executes single-thread shapes. For multi-thread shapes a separate unpinned team prepares one buffer set per worker. Each timed team waits for all workers to launch before starting. The interval spans the earliest worker start to the latest worker finish, excluding launch and joins. Buffers are reused across repetitions.",
+  "preparation": "One worker uses the coordinator for preparation and measurement. Larger teams prepare and measure on separate unpinned threads. Before each allocation the agent checks headroom for all buffers and any temporary index arrays. Timing spans the earliest kernel start through the last finish after all workers launch. A worker can be joined while another still runs. Repetitions reuse prepared buffers.",
   "calibration": "Grow a probe from one iteration by a factor of 2 to 16. At or above one quarter of the target, repeat the same count. Use a third timer and the median if the second is below the threshold or the ratio exceeds two, otherwise average the pair. Extrapolate at the threshold and cap at 2^24. Retain every timer.",
   "warmup": "warmup_reps repetitions per metric, streamed and retained but excluded from statistics.",
   "workloads": [
@@ -154,6 +154,7 @@
   "abort_conditions": [
     "operator cancellation",
     "insufficient memory budget",
+    "lost effective headroom before a shape allocation in the agent",
     "worker launch or allocation failure",
     "measurement produced no usable samples"
   ],

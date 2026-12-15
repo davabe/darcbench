@@ -262,6 +262,13 @@ pub trait ModuleReporter: Send + Sync {
 
     fn warn(&self, warning: Warning);
 
+    /// Give the hosting agent an opportunity to reject a planned peak
+    /// before allocating large buffers. The workload must still enforce
+    /// its frozen plan. Call only on the coordinator, outside timing.
+    fn check_memory(&self, _peak_bytes: u64) -> Result<(), ModuleError> {
+        Ok(())
+    }
+
     /// A failed safety check can make later work unsafe, even when the
     /// operator did not request cancellation. A multi-module runner should
     /// persist the reason and close admission for the rest of this run.
@@ -271,7 +278,7 @@ pub trait ModuleReporter: Send + Sync {
     fn is_cancelled(&self) -> bool;
 }
 
-/// A reporter that discards everything. Used by tests and `--dry-run`.
+/// A reporter that discards events. Used by tests and offline diagnostics.
 #[derive(Debug, Default)]
 pub struct NullReporter {
     cancelled: std::sync::atomic::AtomicBool,

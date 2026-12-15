@@ -155,7 +155,7 @@ for mod in b['modules']:
         elif arch=='aarch64':
             assert isinstance(flags['sha2'],bool) and not flags['sha256_acceleration_eligible']
     else:
-        assert mod['module']['version']=='3.1.0'
+        assert mod['module']['version']=='3.1.1'
         p=c['plan']
         assert p['multi_bytes_per_thread']*workers==p['multi_bytes_aggregate']
         assert 3*max(p['single_bytes'],p['multi_bytes_aggregate'])==p['peak_alloc_bytes']<=p['budget_bytes']

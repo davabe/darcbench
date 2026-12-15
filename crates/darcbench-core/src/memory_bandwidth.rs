@@ -75,7 +75,8 @@ use crate::workloads::{SplitMix64, CORPUS_SEED};
 /// observes the full output of every write pass and checks private cache fit.
 /// Version 3.0.1 records the worker policy and the buffer budget used for sizing.
 /// Version 3.1.0 records every probe and confirms threshold crossings.
-pub const VERSION: &str = "3.1.0";
+/// Version 3.1.1 rechecks live headroom before each buffer preparation.
+pub const VERSION: &str = "3.1.1";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -259,6 +260,17 @@ impl Access {
             Self::RandomRead => (bytes / ELEM).max(1) as usize,
             _ => 0,
         }
+    }
+
+    /// Peak live kernel buffers at first touch. The shuffle order and
+    /// successor mapping coexist until the permutation is complete.
+    /// Worker stacks and allocator overhead are outside this budget.
+    fn preparation_bytes(self, bytes: u64, threads: usize) -> u64 {
+        let indexes = (self.permutation_entries(bytes) as u64).saturating_mul(2 * INDEX_BYTES);
+        bytes
+            .saturating_mul(self.buffers())
+            .saturating_add(indexes)
+            .saturating_mul(threads as u64)
     }
 
     /// True when the pattern deliberately fits inside cache.
@@ -1319,6 +1331,11 @@ impl MemoryBandwidth {
                         },
                     )
                 };
+                // Earlier shapes have released their buffers. Check again
+                // before opening a team, never during calibration or timing.
+                // Losing headroom must not silently change the working set.
+                reporter.check_memory(access.preparation_bytes(working_set, shape_threads))?;
+                control.check()?;
                 let outcome = if diagnostic.is_some_and(|d| d.persistent_workers) {
                     persistent_pair(access, working_set, seed, &control, measure)?
                 } else {
@@ -1432,23 +1449,25 @@ impl MemoryBandwidth {
             context.insert("cache_cliff".into(), serde_json::json!(ratio));
         }
 
-        if params.facts.numa_nodes.is_some_and(|nodes| nodes > 1) {
+        if let Some(nodes) = params.facts.numa_nodes.filter(|&nodes| nodes > 1) {
+            let placement = if threads == 1 {
+                "The coordinator prepared and measured all buffers."
+            } else if diagnostic.is_some_and(|d| d.persistent_workers) {
+                "The diagnostic reused the workers that prepared the buffers."
+            } else {
+                "Multi-worker shapes used separate preparation and measurement teams."
+            };
             let warning = Warning {
                 code: WarningCode::Informational,
                 message: format!(
-                    "This machine has {} NUMA nodes. Single-thread buffers were first-touched by \
-                     the thread that measured them. Separate unpinned teams prepared and \
-                     measured multi-thread buffers. The scheduler controlled placement, so the \
-                     multi-threaded figures describe default NUMA policy, not a pinned or \
-                     explicitly interleaved hardware best case.",
-                    params.facts.numa_nodes.unwrap_or_default()
+                    "The inventory reported {nodes} NUMA nodes. {placement} The workload did not \
+                     pin workers or bind memory to nodes. Locality is unknown."
                 ),
                 metric_key: None,
             };
             reporter.warn(warning.clone());
             warnings.push(warning);
         }
-
         Ok(ModuleOutput {
             metrics,
             warnings,
@@ -1517,6 +1536,70 @@ mod tests {
             ModuleId::new(MODULE_ID).is_ok(),
             "MODULE_ID `{MODULE_ID}` violates the ModuleId grammar; the constructor would panic"
         );
+    }
+
+    #[test]
+    fn preparation_peak_includes_both_maps_and_every_worker() {
+        let bytes = 8 << 20;
+        for (access, buffers) in [
+            (Access::SequentialRead, 1),
+            (Access::SequentialWrite, 1),
+            (Access::SequentialCopy, 2),
+            (Access::Triad, 3),
+            (Access::RandomRead, 2),
+            (Access::CacheRead, 1),
+            (Access::LatencyRandom, 2),
+        ] {
+            for threads in [1, 2, 72] {
+                assert_eq!(
+                    access.preparation_bytes(bytes, threads),
+                    bytes * buffers * threads as u64,
+                    "{access:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_next_shape_needs_a_fresh_memory_check_before_first_touch() {
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct Pressure {
+            peaks: Mutex<Vec<u64>>,
+            samples: Mutex<Vec<String>>,
+        }
+        impl ModuleReporter for Pressure {
+            fn sample(&self, key: &str, _: &str, _: u32, _: bool, _: f64, _: f64, _: f64) {
+                self.samples.lock().unwrap().push(key.to_owned());
+            }
+            fn warn(&self, _: Warning) {}
+            fn is_cancelled(&self) -> bool {
+                false
+            }
+            fn check_memory(&self, peak_bytes: u64) -> Result<(), ModuleError> {
+                let mut peaks = self.peaks.lock().unwrap();
+                peaks.push(peak_bytes);
+                if peaks.len() > 1 {
+                    return Err(ModuleError::Precondition("lost headroom".into()));
+                }
+                Ok(())
+            }
+        }
+        let mut params = fast_params();
+        params.facts.available_bytes = Some(16 << 20);
+        let plan = Plan::for_machine(&params.facts, params.effective_threads());
+        let reporter = Pressure::default();
+        let result = MemoryBandwidth::new().run(&params, &reporter);
+        assert!(
+            matches!(result, Err(ModuleError::Precondition(reason)) if reason == "lost headroom")
+        );
+        assert_eq!(
+            *reporter.peaks.lock().unwrap(),
+            [plan.single_bytes, plan.multi_bytes * 2]
+        );
+        let samples = reporter.samples.lock().unwrap();
+        assert_eq!(samples.len(), 6);
+        assert!(samples.iter().all(|key| key == "sequential_read.single"));
     }
 
     #[test]
