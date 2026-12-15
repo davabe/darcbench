@@ -127,6 +127,14 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
                 reason: "A Valkey PING latency was zero at the client timer resolution.".into(),
             });
         }
+        if module.status == ModuleStatus::Completed
+            && evidence::unresolved_web_latencies(module).next().is_some()
+        {
+            reasons.push(VerdictReason::ModuleDegraded {
+                module: module.module.id.clone(),
+                reason: "A measured Web latency was zero despite successful responses.".into(),
+            });
+        }
         // Earlier storage workloads could publish a zero p99. Retain their
         // original arithmetic while exposing the lost timing information.
         if module.status == ModuleStatus::Completed

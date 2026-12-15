@@ -347,6 +347,13 @@ pub fn render(bundle: &Bundle) -> String {
                 counts.empty_web_capacity_windows,
             ));
         }
+        if counts.unresolved_web_latencies != 0 {
+            html.push_str(&format!(
+                "<li>Web latency series with a zero timing despite successful responses &middot; {}.
+                The clock did not resolve these observations. The affected series cannot support a comparison.</li>",
+                counts.unresolved_web_latencies,
+            ));
+        }
         if counts.unresolved_network_paths != 0 {
             html.push_str(&format!(
                 "<li>Network metrics with changing endpoints or IP families &middot; {}.
@@ -720,9 +727,14 @@ fn render_web_latency(html: &mut String, report: &crate::PerformanceDiagnostics)
                 window.slip_p99_ms,
             ));
             if let Some(tail) = &window.p99 {
+                let value = if tail.value_ms == 0.0 {
+                    "unresolved".to_owned()
+                } else {
+                    format!("{:.6}", tail.value_ms)
+                };
                 html.push_str(&format!(
-                    "<td>{:.6}</td><td>{}</td><td>{}</td><td>{}</td>",
-                    tail.value_ms, tail.rank, tail.positions_above_rank, tail.strictly_slower,
+                    "<td>{value}</td><td>{}</td><td>{}</td><td>{}</td>",
+                    tail.rank, tail.positions_above_rank, tail.strictly_slower,
                 ));
             } else {
                 html.push_str("<td>—</td><td>—</td><td>—</td><td>—</td>");

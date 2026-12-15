@@ -6,6 +6,7 @@ mod cache;
 mod calibration;
 pub(crate) use calibration::calibration_floor_ms;
 use calibration::{confirmed_batch, confirmed_kernel};
+pub(crate) use io_validation::web::unresolved_web_latencies;
 pub use io_validation::web::{latency_diagnostics, WebLatency, WebTail, WebWindow};
 mod deployment;
 mod memory;
@@ -48,6 +49,8 @@ pub struct EvidenceCounts {
     pub unresolved_network_paths: usize,
     /// Measured Web capacity windows with neither a success nor an error.
     pub empty_web_capacity_windows: usize,
+    /// Distinct Web latency metrics with zero timings despite successful requests.
+    pub unresolved_web_latencies: usize,
     /// Failed or cancelled attempts, irrespective of workload version.
     pub incomplete_modules: usize,
     /// Explicitly skipped modules and unstarted slots in an interrupted pass.
@@ -71,6 +74,7 @@ impl EvidenceCounts {
             && self.unresolved_cache_latencies == 0
             && self.unresolved_network_paths == 0
             && self.empty_web_capacity_windows == 0
+            && self.unresolved_web_latencies == 0
     }
 }
 
@@ -137,6 +141,7 @@ pub(crate) fn check_bundle(
     counts.unresolved_cache_latencies = coverage.unresolved_cache.len();
     counts.unresolved_network_paths = coverage.unresolved_network.len();
     counts.empty_web_capacity_windows = coverage.idle_web.values().sum();
+    counts.unresolved_web_latencies = coverage.unresolved_web.len();
     let width = bundle.run.modules.len();
     if width != 0 {
         // A cancellation can arrive before the first module or immediately
@@ -161,6 +166,7 @@ pub(crate) struct ComparisonCoverage<'a> {
     pub unresolved_cache: BTreeSet<&'static str>,
     pub unresolved_network: BTreeSet<&'static str>,
     pub idle_web: std::collections::BTreeMap<&'a str, usize>,
+    pub unresolved_web: BTreeSet<&'static str>,
 }
 
 pub(crate) const STORAGE_TAIL_KEYS: [(&str, &str); 2] = [
@@ -209,10 +215,7 @@ pub(crate) fn idle_web_windows(module: &ModuleResult) -> impl Iterator<Item = &s
     module
         .context
         .get("capacity_attempts")
-        .filter(|_| {
-            module.module.id.as_str() == "web.static"
-                && matches!(module.module.version.as_str(), "2.0.0" | "2.0.1" | "2.1.0")
-        })
+        .filter(|_| io_validation::web::supported(module))
         .and_then(|a| a.as_object())
         .into_iter()
         .flatten()
@@ -282,6 +285,9 @@ pub(crate) fn comparison_coverage(
         for key in idle_web_windows(module) {
             *coverage.idle_web.entry(key).or_default() += 1;
         }
+        coverage
+            .unresolved_web
+            .extend(unresolved_web_latencies(module));
         coverage
             .unresolved_tails
             .extend(unresolved_storage_tails(module));
@@ -448,7 +454,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "php.zts",
             "startup_wait_method",
         ],
-        ("web.static", "2.0.0" | "2.0.1" | "2.1.0") => &[
+        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1") => &[
             "module.version",
             "agent.build_target",
             "connections",
@@ -804,7 +810,7 @@ fn check(
                 memory::check(module, module_index, inventory, workload)?;
                 Ok(())
             }
-            ("web.static", "2.0.0" | "2.0.1" | "2.1.0")
+            ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1")
             | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => {
                 io_validation::check(module, profile, workload_profile)
             }
@@ -2544,7 +2550,12 @@ pub(crate) mod contract_tests {
     pub(crate) fn fixture(id: &str) -> ModuleResult {
         match id {
             "cpu.mixed" | "memory.bandwidth" => return confirmed_fixture(id),
-            "web.static" => return clock_web_fixture(),
+            "web.static" => {
+                let mut m = clock_web_fixture();
+                m.module.version = "2.1.1".into();
+                m.context.insert("workload_version".into(), json!("2.1.1"));
+                return m;
+            }
             "storage.mixed" => return quantile_fixture(100),
             _ => {}
         }
@@ -4184,6 +4195,122 @@ pub(crate) mod io_tests {
             row["process_cpu_ns"] = json!(405_000_000_u64);
         }
         m
+    }
+
+    #[test]
+    fn unresolved_successful_web_timings_cannot_look_stable_after_filtering() {
+        for missing_mean in [false, true] {
+            let mut m = clock_web_fixture();
+            let row = &mut m.context.get_mut("latency_attempts").unwrap()[2];
+            // Either one 150 ms success and 149 zero timers, or all zeros.
+            // The first case still has an observed mean of 1 ms.
+            row["slip_mean_ms"] = json!(0.);
+            row["slip_p99_ms"] = json!(0.);
+            row["response_p99_ms"] = json!(0.);
+            row["p99_equal"] = json!(if missing_mean { 150 } else { 149 });
+            if missing_mean {
+                row["response_sum_ms"] = json!(0.);
+            }
+            for metric in &mut m.metrics {
+                if metric.key == "latency.small_p99"
+                    || (missing_mean && metric.key == "latency.small_mean")
+                {
+                    metric.samples[2].value = 0.;
+                    metric.summary = summarize(&[1.; 4]).unwrap();
+                    assert_eq!(metric.summary.cv, Some(0.));
+                }
+            }
+            let mut b = quick_bundle(m);
+            b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+            b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+            let checked = crate::verify_offline(&b);
+            assert_eq!(checked.signature_valid, Some(true));
+            assert_eq!(checked.recomputation_matched, Some(true));
+            let counts = checked.evidence.unwrap();
+            assert_eq!(counts.sampled_metrics, 7);
+            assert_eq!(
+                counts.unresolved_web_latencies,
+                1 + usize::from(missing_mean)
+            );
+            assert!(!counts.comparison_facts_checked());
+            let report = crate::performance_diagnostics(&b);
+            for metric in &report.metrics {
+                let unresolved = metric.key.ends_with("latency.small_p99")
+                    || (missing_mean && metric.key.ends_with("latency.small_mean"));
+                assert_eq!(metric.consistent_series, !unresolved, "{}", metric.key);
+                if unresolved {
+                    assert_eq!(metric.failed_samples, 1);
+                    assert!(metric.spread.is_none());
+                }
+            }
+            assert!(checked.verdict.reasons.iter().any(|reason| matches!(
+                reason,
+                darcbench_protocol::VerdictReason::ModuleDegraded { module, .. }
+                    if module.as_str() == "web.static"
+            )));
+        }
+    }
+
+    #[test]
+    fn current_web_contract_withholds_only_the_unresolved_latency_series() {
+        let mut m = clock_web_fixture();
+        m.module.version = "2.1.1".into();
+        m.context.insert("workload_version".into(), json!("2.1.1"));
+        inspect(&m).unwrap();
+        for i in 0..2 {
+            let row = &mut m.context.get_mut("latency_attempts").unwrap()[i];
+            row["slip_mean_ms"] = json!(0.);
+            row["slip_p99_ms"] = json!(0.);
+            row["response_p99_ms"] = json!(0.);
+            row["p99_equal"] = json!(149);
+            m.metrics[6].samples[i].value = 0.;
+            if i == 0 {
+                inspect(&m).unwrap();
+            }
+        }
+        let tail = "latency.small_p99";
+        m.metrics[6].summary = summarize(&[1.; 4]).unwrap();
+        assert!(inspect(&m).is_err());
+        warn(&mut m, Some(tail), WarningCode::ValidationFailed);
+        assert!(
+            inspect(&m).is_err(),
+            "a warning cannot make this rank usable"
+        );
+        m.metrics.retain(|metric| metric.key != tail);
+        m.warnings.clear();
+        warn(
+            &mut m,
+            Some("latency.small_mean"),
+            WarningCode::ValidationFailed,
+        );
+        assert!(inspect(&m).is_err());
+        warn(&mut m, Some(tail), WarningCode::ValidationFailed);
+        inspect(&m).unwrap();
+        assert_eq!(
+            super::unresolved_web_latencies(&m).collect::<Vec<_>>(),
+            [tail]
+        );
+        let mut b = quick_bundle(m);
+        b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+        b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+        let checked = crate::verify_offline(&b);
+        assert_eq!(checked.recomputation_matched, Some(true));
+        assert_eq!(checked.evidence.unwrap().unresolved_web_latencies, 1);
+        assert!(crate::html::render(&b).contains("<td>unresolved</td>"));
+    }
+
+    #[test]
+    fn zero_web_warmups_and_empty_latency_windows_are_not_timer_failures() {
+        let mut m = clock_web_fixture();
+        for i in 0..2 {
+            let row = &mut m.context.get_mut("latency_attempts").unwrap()[i];
+            row["response_sum_ms"] = json!(0.);
+            row["response_p99_ms"] = json!(0.);
+            if i == 1 {
+                row["completed"] = json!(0);
+            }
+        }
+        assert_eq!(super::unresolved_web_latencies(&m).count(), 0);
     }
 
     #[test]

@@ -817,6 +817,13 @@ impl RunIndex {
                 ));
             } else if validation
                 .evidence
+                .is_ok_and(|counts| counts.unresolved_web_latencies != 0)
+            {
+                problems.push(format!(
+                    "The {side} contains a zero Web latency despite successful responses."
+                ));
+            } else if validation
+                .evidence
                 .is_ok_and(|counts| counts.unresolved_storage_tails != 0)
             {
                 problems.push(format!(

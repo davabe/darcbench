@@ -1497,6 +1497,12 @@ fn verify(
                         counts.empty_web_capacity_windows
                     );
                 }
+                if counts.unresolved_web_latencies > 0 {
+                    println!(
+                        "  web              {} latency series with zero timings despite successful responses",
+                        counts.unresolved_web_latencies
+                    );
+                }
                 if counts.unresolved_network_paths > 0 {
                     println!(
                         "  network          {} series mix responding endpoints or IP families",

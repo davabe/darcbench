@@ -64,7 +64,8 @@ function evidence(row) {
     ? ' Modules with changed settings across cycles · ' + row.changed + '.'
     : ' Changes across cycles unchecked.';
   const unresolved = ' Unresolved metrics · Storage tails ' + count(row.storageTails) +
-    ', cache latencies ' + count(row.cacheLatencies) + ', network paths ' + count(row.networkPaths) + '.';
+    ', cache latencies ' + count(row.cacheLatencies) + ', network paths ' + count(row.networkPaths) +
+    ', Web latencies ' + count(row.webLatencies) + '.';
   const idle = ' Web capacity windows with no requests dispatched · ' + count(row.idleWebWindows) + '.';
   return metrics + slots + facts + changed + unresolved + idle;
 }

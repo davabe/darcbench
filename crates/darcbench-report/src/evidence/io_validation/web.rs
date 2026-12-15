@@ -135,7 +135,7 @@ impl Latency {
     /// the drain. Its duration is independent of the reported rate.
     fn window_ms(&self, module: &ModuleResult, row: &Value) -> Option<f64> {
         let n = self.schedule.completed;
-        if module.module.version != "2.1.0" {
+        if matches!(module.module.version.as_str(), "2.0.0" | "2.0.1") {
             self.process_cpu_pct
                 .as_f64()
                 .filter(|p| p.is_finite() && *p >= 0.0)?;
@@ -169,12 +169,42 @@ impl Latency {
     }
 }
 
+pub(in crate::evidence) fn supported(module: &ModuleResult) -> bool {
+    module.module.id.as_str() == "web.static"
+        && matches!(
+            module.module.version.as_str(),
+            "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1"
+        )
+}
+
+/// A zero timer for a successful request is distinct from an empty window.
+/// Check context even when a producer omitted the corresponding metric.
+pub(crate) fn unresolved_web_latencies(
+    module: &ModuleResult,
+) -> impl Iterator<Item = &'static str> + '_ {
+    let rows = module
+        .context
+        .get("latency_attempts")
+        .filter(|_| supported(module))
+        .and_then(Value::as_array);
+    [(MEAN, "response_sum_ms"), (TAIL, "response_p99_ms")]
+        .into_iter()
+        .filter_map(move |(key, field)| {
+            rows?
+                .iter()
+                .any(|row| {
+                    row["warmup"] == false
+                        && row["completed"].as_u64().is_some_and(|n| n > 0)
+                        && row[field].as_f64() == Some(0.0)
+                })
+                .then_some(key)
+        })
+}
+
 /// Keep every measured window, including failures and saturated schedules.
 /// The caller reports evidence verification separately.
 pub fn latency_diagnostics(module: &ModuleResult) -> Option<WebLatency> {
-    if module.module.id.as_str() != "web.static"
-        || !matches!(module.module.version.as_str(), "2.0.0" | "2.0.1" | "2.1.0")
-    {
+    if !supported(module) {
         return None;
     }
     let context = &module.context;
@@ -228,7 +258,7 @@ pub(super) fn check(plan: &Plan<'_>) -> Result<f64> {
     if ctx.get("tls_resumption").and_then(Value::as_bool) != Some(false) {
         return Err(("", "context.tls_resumption"));
     }
-    if m.module.version == "2.1.0"
+    if matches!(m.module.version.as_str(), "2.1.0" | "2.1.1")
         && ctx.get("process_cpu_clock").and_then(Value::as_str) != Some("CLOCK_PROCESS_CPUTIME_ID")
     {
         return Err(("", "context.process_cpu_clock"));
@@ -435,13 +465,15 @@ pub(super) fn check(plan: &Plan<'_>) -> Result<f64> {
     }
     for (key, series) in [(MEAN, means), (TAIL, tails)] {
         let usable = series.iter().filter(|s| !s.warmup && s.value > 0.0).count();
+        let unresolved = m.module.version == "2.1.1"
+            && unresolved_web_latencies(m).any(|affected| affected == key);
         plan.series(
             key,
             "ms",
             Direction::LowerIsBetter,
             key == TAIL,
             &series,
-            usable >= 3,
+            usable >= 3 && !unresolved,
         )?;
     }
     Ok(elapsed)

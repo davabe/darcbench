@@ -447,6 +447,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             && c.unresolved_cache.is_empty()
             && c.unresolved_network.is_empty()
             && c.idle_web.is_empty()
+            && c.unresolved_web.is_empty()
     });
     // One sum in the scorer's stable key order keeps this linear in the
     // number of metrics. Hold the observed module basket and windows fixed.
@@ -474,6 +475,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 && !(id == "network.transfer" && c.unresolved_network.contains(metric.key.as_str()))
                 && !(id == "web.static"
                     && (c.idle_web.contains_key(metric.key.as_str())
+                        || c.unresolved_web.contains(metric.key.as_str())
                         || (metric.key.starts_with("latency.")
                             && c.idle_web.contains_key("requests.small_keepalive"))))
         }) && anchor.is_none_or(|a| a.direction == metric.direction)

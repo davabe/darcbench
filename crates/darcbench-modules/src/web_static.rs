@@ -67,7 +67,7 @@ use crate::module::{
 use crate::web_origin::{Origin, OriginConfig};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "2.1.0";
+pub const VERSION: &str = "2.1.1";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -507,6 +507,8 @@ impl WebStatic {
                         .into(),
                     "Every metric needs at least three successful repetitions."
                         .into(),
+                    "A zero mean or p99 with successful responses in a measured window withholds the affected latency series."
+                        .into(),
                     "A response shorter than the origin's declared Content-Length is an error, \
                      never a fast request."
                         .into(),
@@ -823,6 +825,8 @@ impl BenchmarkModule for WebStatic {
         let mut saturated = None;
         let mut errors = 0;
         let mut cpu_unavailable = false;
+        let mut unresolved_mean = false;
+        let mut unresolved_p99 = false;
         let mut min_observations = u64::MAX;
         let outcome = try_time_reps(
             params,
@@ -872,6 +876,10 @@ impl BenchmarkModule for WebStatic {
                 }));
                 if !warmup {
                     errors += load.errors;
+                    if load.completed > 0 {
+                        unresolved_mean |= response_sum_ms == 0.0;
+                        unresolved_p99 |= p99 == 0.0;
+                    }
                     min_observations = min_observations.min(load.completed);
                     if let Some(warning) = load.warning(Some(LATENCY_MEAN.key.into())) {
                         saturated = Some(warning);
@@ -911,12 +919,14 @@ impl BenchmarkModule for WebStatic {
             warnings.push(warning);
         }
 
+        let before = warnings.len();
         push_latency(
             &mut metrics,
             &mut warnings,
             LATENCY_MEAN,
             "Mean response time under load",
             outcome.samples,
+            unresolved_mean,
         );
         push_latency(
             &mut metrics,
@@ -924,7 +934,11 @@ impl BenchmarkModule for WebStatic {
             LATENCY_P99,
             "99th percentile response time under load",
             p99_samples,
+            unresolved_p99,
         );
+        for warning in &warnings[before..] {
+            reporter.warn(warning.clone());
+        }
 
         // The saturation warning is raised once for the phase rather than once
         // per repetition, and it goes to both channels: the reporter so the
@@ -1072,8 +1086,19 @@ fn push_latency(
     spec: MetricSpec,
     label: &str,
     raw: Vec<MetricSample>,
+    unresolved: bool,
 ) {
     let key = spec.key;
+    if unresolved {
+        warnings.push(Warning {
+            code: WarningCode::ValidationFailed,
+            message: format!(
+                "Withheld `{key}`. A measured window reported zero latency despite successful responses."
+            ),
+            metric_key: Some(key.to_string()),
+        });
+        return;
+    }
     let usable: Vec<f64> = raw
         .iter()
         .filter(|s| !s.warmup && s.value > 0.0)
@@ -1313,7 +1338,14 @@ mod tests {
             .collect();
         let mut metrics = Vec::new();
         let mut warnings = Vec::new();
-        push_latency(&mut metrics, &mut warnings, LATENCY_P99, "p99", raw.clone());
+        push_latency(
+            &mut metrics,
+            &mut warnings,
+            LATENCY_P99,
+            "p99",
+            raw.clone(),
+            false,
+        );
         assert!(warnings.is_empty());
         let metric = &metrics[0];
         assert_eq!(metric.summary.n, 5);
@@ -1321,6 +1353,25 @@ mod tests {
         assert!(metric.tail_quantile);
         assert_eq!(metric.samples, raw);
         assert_eq!(metric.outliers, vec![6]);
+
+        // The same numeric zero with responses is a timing gap. A summary
+        // of the remaining five measurements would conceal it.
+        for spec in [LATENCY_MEAN, LATENCY_P99] {
+            metrics.clear();
+            warnings.clear();
+            push_latency(
+                &mut metrics,
+                &mut warnings,
+                spec,
+                "latency",
+                raw.clone(),
+                true,
+            );
+            assert!(metrics.is_empty());
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].code, WarningCode::ValidationFailed);
+            assert_eq!(warnings[0].metric_key.as_deref(), Some(spec.key));
+        }
     }
 
     #[test]

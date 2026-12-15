@@ -79,6 +79,10 @@ fn all_six_signatures_survive_and_the_two_models_stay_separate() {
             evidence.unresolved_network_paths
         );
         assert_eq!(
+            row["unresolved_web_latencies"],
+            evidence.unresolved_web_latencies
+        );
+        assert_eq!(
             row["empty_web_capacity_windows"],
             evidence.empty_web_capacity_windows
         );

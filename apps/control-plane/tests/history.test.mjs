@@ -58,7 +58,7 @@ test('one usable record still prints and missing totals stay unranked', t => {
 
 test('module coverage distinguishes missing checks from zero and follows both records', t => {
   const a = { ...run('a'), checked: 0, unknown: 5, incomplete: 6, unattempted: 0, unverified: 5,
-    changed: 2, storageTails: 0, cacheLatencies: 1, networkPaths: 4, idleWebWindows: 5 };
+    changed: 2, storageTails: 0, cacheLatencies: 1, networkPaths: 4, idleWebWindows: 5, webLatencies: 2 };
   const b = { ...run('b'), checked: null };
   const { get } = page(t, [a, b]);
   const evidence = () => get('evidence').textContent;
@@ -67,10 +67,12 @@ test('module coverage distinguishes missing checks from zero and follows both re
   assert.match(evidence(), /changed settings across cycles · 2/);
   assert.match(evidence(), /Storage tails 0, cache latencies 1, network paths 4/);
   assert.match(evidence(), /Web capacity windows with no requests dispatched · 5/);
+  assert.match(evidence(), /Web latencies 2/);
   assert.doesNotMatch(evidence(), /unavailable/);
   get('pair').click();
   assert.match(evidence(), /5 unknown contract.*B · PARTIAL.*contract coverage unavailable/);
   assert.match(evidence(), /B · PARTIAL.*Storage tails —, cache latencies —, network paths —/);
+  assert.match(evidence(), /B · PARTIAL.*Web latencies —/);
   assert.match(evidence(), /A dash means the check is unavailable/);
   assert.doesNotMatch(evidence(), /null|undefined/);
 });

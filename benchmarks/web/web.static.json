@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "web.static",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "title": "Static object serving",
   "purpose": "Measure how many HTTP requests this machine serves per second, at three object sizes, with and without connection reuse, over plaintext and TLS - against an origin the agent starts on loopback and destroys when the run ends.",
   "category": "web",
@@ -121,6 +121,7 @@
   "validation": [
     "GeneratorSaturated degrades the result if a measured capacity window has no dispatches or the latency generator falls behind schedule.",
     "Every metric needs at least three successful repetitions.",
+    "A zero mean or p99 with successful responses in a measured window withholds the affected latency series.",
     "A response shorter than the origin's declared Content-Length is an error, never a fast request."
   ],
   "abort_conditions": [
