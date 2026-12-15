@@ -1,6 +1,7 @@
 //! Independent checks for the closed-loop capacity and open-loop latency phases.
 
 use super::*;
+use serde::Serialize;
 use std::{collections::BTreeMap, time::Duration};
 
 const SMALL: &str = "requests.small_keepalive";
@@ -60,7 +61,76 @@ struct Latency {
     schedule: Schedule,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WebLatency {
+    pub offered_rate_per_s: f64,
+    /// A fraction of measured small-object capacity, after probe backoff.
+    pub load_share: f64,
+    pub repetitions: Vec<WebWindow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WebWindow {
+    pub rep: u32,
+    pub scheduled: u64,
+    pub completed: u64,
+    pub errors: u64,
+    pub achieved_rate_per_s: f64,
+    pub saturated: bool,
+    pub late_pickups: u64,
+    pub process_cpu_pct: Option<f64>,
+    /// All scheduled requests contribute to slip, including failures.
+    pub slip_p99_ms: f64,
+    /// Successful responses only. None when no request succeeded.
+    pub p99: Option<WebTail>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WebTail {
+    pub value_ms: f64,
+    /// One-based index among successful responses.
+    pub rank: u64,
+    pub positions_above_rank: u64,
+    /// Can be lower than the number of positions above the rank due to ties.
+    pub strictly_slower: u64,
+}
+
 impl Latency {
+    fn diagnostic(&self) -> Option<WebWindow> {
+        let s = &self.schedule;
+        let n = s.completed;
+        if n.checked_add(s.errors)? != s.scheduled {
+            return None;
+        }
+        let p99 = if n > 0 {
+            let rank = n - n / 100;
+            let last_equal = self.p99_less.checked_add(self.p99_equal)?;
+            if self.p99_less >= rank || last_equal < rank {
+                return None;
+            }
+            Some(WebTail {
+                value_ms: self.response_p99_ms,
+                rank,
+                positions_above_rank: n - rank,
+                strictly_slower: n.checked_sub(last_equal)?,
+            })
+        } else {
+            None
+        };
+        Some(WebWindow {
+            rep: self.rep,
+            scheduled: s.scheduled,
+            completed: n,
+            errors: s.errors,
+            achieved_rate_per_s: self.achieved_rate_per_s,
+            saturated: s.saturated,
+            late_pickups: s.worker_starvation,
+            process_cpu_pct: self.process_cpu_pct.as_f64(),
+            slip_p99_ms: self.slip_p99_ms,
+            p99,
+        })
+    }
+
     /// The clock window excludes connection warm-up but includes
     /// the drain. Its duration is independent of the reported rate.
     fn window_ms(&self, module: &ModuleResult, row: &Value) -> Option<f64> {
@@ -97,6 +167,32 @@ impl Latency {
         }
         Some(window * 1000.0)
     }
+}
+
+/// Keep every measured window, including failures and saturated schedules.
+/// The caller reports evidence verification separately.
+pub(crate) fn latency_diagnostics(module: &ModuleResult) -> Option<WebLatency> {
+    if module.module.id.as_str() != "web.static"
+        || !matches!(module.module.version.as_str(), "2.0.0" | "2.0.1" | "2.1.0")
+    {
+        return None;
+    }
+    let context = &module.context;
+    let mut repetitions = Vec::new();
+    for row in context.get("latency_attempts")?.as_array()? {
+        let attempt = Latency::deserialize(row).ok()?;
+        if !attempt.warmup {
+            repetitions.push(attempt.diagnostic()?);
+        }
+    }
+    if repetitions.is_empty() {
+        return None;
+    }
+    Some(WebLatency {
+        offered_rate_per_s: context.get("latency_offered_rate_per_s")?.as_f64()?,
+        load_share: context.get("latency_load_share")?.as_f64()?,
+        repetitions,
+    })
 }
 
 impl Schedule {

@@ -6,6 +6,8 @@ mod cache;
 mod calibration;
 pub(crate) use calibration::calibration_floor_ms;
 use calibration::{confirmed_batch, confirmed_kernel};
+pub(crate) use io_validation::web::latency_diagnostics;
+pub use io_validation::web::{WebLatency, WebTail, WebWindow};
 mod deployment;
 mod memory;
 mod network;

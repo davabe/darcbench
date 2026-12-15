@@ -30,7 +30,7 @@ pub use canonical::{canonical_json, CANONICALIZATION};
 pub use diagnosis::{diagnose, SustainedCause, SustainedDiagnosis};
 pub use evidence::{
     effective_comparability_record, measured_network_paths, EvidenceCounts, InconsistentMetric,
-    NetworkPath,
+    NetworkPath, WebLatency, WebTail, WebWindow,
 };
 pub use reliability::{
     performance_diagnostics, CategoryDiagnostics, CycleDiagnostics, MetricDiagnostics,

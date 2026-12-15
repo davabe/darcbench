@@ -658,6 +658,87 @@ pub fn render(bundle: &Bundle) -> String {
     html
 }
 
+fn render_web_latency(html: &mut String, report: &crate::PerformanceDiagnostics) {
+    let mut cycles = report
+        .cycles
+        .iter()
+        .filter_map(|row| Some((row.cycle, row.web_latency.as_ref()?)))
+        .peekable();
+    if cycles.peek().is_none() {
+        return;
+    }
+    html.push_str(
+        "<h3>Web latency under load</h3>
+        <p>The client and origin share this machine. Matching percentages of capacity
+        can produce different request rates. Compare the offered load before interpreting
+        a latency change. Dispatch delay covers all requests. Response p99 includes
+        dispatch delay and covers successful requests only.</p>
+        <p>Ranks start at one. Ties can leave fewer strictly slower responses than
+        positions above the rank. A dash means no success or no clock reading.</p>",
+    );
+    for (cycle, web) in cycles {
+        let thin = web
+            .repetitions
+            .iter()
+            .filter(|w| (100..200).contains(&w.completed))
+            .count();
+        let maxima = web
+            .repetitions
+            .iter()
+            .filter(|w| (1..100).contains(&w.completed))
+            .count();
+        html.push_str(&format!(
+            "<details open><summary>Cycle {cycle} &middot; offered {:.2} requests/s &middot; {:.2}% of small-object capacity</summary>",
+            web.offered_rate_per_s, 100.0 * web.load_share,
+        ));
+        if thin > 0 {
+            html.push_str(&format!(
+                "<p>Only one position lies above the p99 rank in {thin} of {} repetitions.</p>",
+                web.repetitions.len(),
+            ));
+        }
+        if maxima > 0 {
+            html.push_str(&format!(
+                "<p>The p99 equals the maximum by construction in {maxima} of {} repetitions.</p>",
+                web.repetitions.len(),
+            ));
+        }
+        html.push_str(
+            r#"<div class="scroll"><table class="metrics"><thead><tr>
+            <th>Rep</th><th>Successes</th><th>Errors</th><th>Achieved/s</th>
+            <th>Delay p99 (ms)</th><th>Response p99 (ms)</th><th>Rank</th>
+            <th>Above</th><th>Slower</th><th>Process CPU</th><th>Saturated</th>
+            </tr></thead><tbody>"#,
+        );
+        for window in &web.repetitions {
+            html.push_str(&format!(
+                "<tr><th>{}</th><td>{}</td><td>{}</td><td>{:.2}</td><td>{:.6}</td>",
+                window.rep,
+                window.completed,
+                window.errors,
+                window.achieved_rate_per_s,
+                window.slip_p99_ms,
+            ));
+            if let Some(tail) = &window.p99 {
+                html.push_str(&format!(
+                    "<td>{:.6}</td><td>{}</td><td>{}</td><td>{}</td>",
+                    tail.value_ms, tail.rank, tail.positions_above_rank, tail.strictly_slower,
+                ));
+            } else {
+                html.push_str("<td>—</td><td>—</td><td>—</td><td>—</td>");
+            }
+            html.push_str(&format!(
+                "<td>{}</td><td>{}</td></tr>",
+                window
+                    .process_cpu_pct
+                    .map_or_else(|| "—".to_string(), |value| format!("{value:.1}%")),
+                if window.saturated { "Yes" } else { "No" },
+            ));
+        }
+        html.push_str("</tbody></table></div></details>");
+    }
+}
+
 fn render_tail_depth(html: &mut String, report: &crate::PerformanceDiagnostics) {
     let mut sizes = std::collections::BTreeMap::new();
     let mut changed = false;
@@ -785,6 +866,7 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
     }
     render_sensitivity(html, report);
     render_tail_depth(html, report);
+    render_web_latency(html, report);
     for module in &report.missing_modules {
         html.push_str(&format!(
             "<p>No measurements available for <code>{}</code>.</p>",
@@ -1187,6 +1269,21 @@ mod tests {
     }
 
     #[test]
+    fn web_tail_shows_offered_load_successes_and_ties_per_measured_repetition() {
+        use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
+        let b = quick_bundle(fixture("web.static"));
+        let report = crate::performance_diagnostics(&b);
+        let mut html = String::new();
+        render_diagnostics(&mut html, &report);
+        assert!(html.contains("Web latency under load"));
+        assert!(html.contains("500.00 requests/s"));
+        assert!(html.contains("12.50% of small-object capacity"));
+        assert!(html.contains("Only one position"));
+        assert_eq!(html.matches("<td>149</td><td>1</td><td>0</td>").count(), 5);
+        assert!(!render(&historical()).contains("Web latency under load"));
+    }
+
+    #[test]
     fn interrupted_attempt_and_later_observation_are_visible() {
         let mut report = crate::performance_diagnostics(&historical());
         report.cycles.push(crate::reliability::CycleDiagnostics {
@@ -1197,6 +1294,7 @@ mod tests {
             failed_modules: Vec::new(),
             external_load_modules: vec!["<test>".into()],
             storage_tails: Vec::new(),
+            web_latency: None,
         });
         report.metrics[0].after_scored_cycle = Some((2, 0.41));
         let mut html = String::new();

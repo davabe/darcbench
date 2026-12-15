@@ -47,6 +47,8 @@ pub struct CycleDiagnostics {
     pub external_load_modules: Vec<String>,
     /// The nearest-rank sample sizes, including shapes below the reporting floor.
     pub storage_tails: Vec<StorageTail>,
+    /// Open-loop load and order statistics, only when recorded.
+    pub web_latency: Option<crate::WebLatency>,
 }
 
 /// Ranks refer to positions in the sorted sample. Ties can make the number
@@ -364,12 +366,16 @@ fn cycle_diagnostics(
     let mut failed = BTreeSet::new();
     let mut load = BTreeSet::new();
     let mut tails = Vec::new();
+    let mut web_latency = None;
     for module in modules {
         let id = module.module.id.as_str();
         match module.status {
             ModuleStatus::Completed | ModuleStatus::Degraded => {
                 missing.remove(id);
                 tails.extend(storage_tails(module));
+                if id == "web.static" {
+                    web_latency = crate::evidence::latency_diagnostics(module);
+                }
             }
             ModuleStatus::Cancelled => {
                 cancelled.insert(id.to_owned());
@@ -395,6 +401,7 @@ fn cycle_diagnostics(
         failed_modules: failed.into_iter().collect(),
         external_load_modules: load.into_iter().collect(),
         storage_tails: tails,
+        web_latency,
     }
 }
 
@@ -853,6 +860,49 @@ mod tests {
         let d = performance_diagnostics(&b);
         assert_eq!(d.missing_modules, ["cpu.mixed"]);
         assert!(d.metrics.is_empty() && d.categories.is_empty());
+    }
+
+    #[test]
+    fn web_ranks_count_successes_and_keep_failed_and_saturated_windows() {
+        use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
+        use serde_json::json;
+        let mut b = quick_bundle(fixture("web.static"));
+        let series = &mut b.modules[0].context.get_mut("latency_attempts").unwrap();
+        for (rep, n) in [0_u64, 99, 100, 199, 200].into_iter().enumerate() {
+            let row = &mut series[rep + 1];
+            row["scheduled"] = json!(200);
+            row["completed"] = json!(n);
+            row["errors"] = json!(200 - n);
+            row["saturated"] = json!(n < 190);
+            row["p99_less"] = json!(n.saturating_sub(3));
+            row["p99_equal"] = json!(n.min(if n == 200 { 1 } else { 3 }));
+        }
+        let report = performance_diagnostics(&b);
+        let web = report.cycles[0].web_latency.as_ref().unwrap();
+        assert_eq!((web.offered_rate_per_s, web.load_share), (500.0, 0.125));
+        let windows = &web.repetitions;
+        assert_eq!(windows.len(), 5);
+        assert!(windows[0].p99.is_none() && windows[0].saturated);
+        assert_eq!((windows[0].rep, windows[0].errors), (0, 200));
+        for (i, (rank, above, slower)) in [(99, 0, 0), (99, 1, 0), (198, 1, 0), (198, 2, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            let tail = windows[i + 1].p99.as_ref().unwrap();
+            assert_eq!(
+                (tail.rank, tail.positions_above_rank, tail.strictly_slower),
+                (rank, above, slower)
+            );
+        }
+        b.modules[0].context.get_mut("latency_attempts").unwrap()[2]["p99_equal"] = json!(u64::MAX);
+        assert!(performance_diagnostics(&b).cycles[0].web_latency.is_none());
+        for input in CORPUS {
+            let historical: Bundle = serde_json::from_str(input).unwrap();
+            assert!(performance_diagnostics(&historical)
+                .cycles
+                .iter()
+                .all(|c| c.web_latency.is_none()));
+        }
     }
 
     #[test]

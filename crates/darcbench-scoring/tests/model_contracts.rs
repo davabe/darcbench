@@ -186,6 +186,35 @@ fn sha_sensitivity_depends_on_category_coverage_and_efficiency_repeats_compute()
 }
 
 #[test]
+fn one_extra_success_can_move_the_web_p99_past_two_slow_responses() {
+    let model = frozen(FROZEN[1]);
+    let p = Profile::Standard;
+    let card = |n: usize| {
+        // Preserve two 50 ms responses. Add a single fast response.
+        let mut ms = vec![0.5; n - 2];
+        ms.extend([50.0, 50.0]);
+        let tail = ms[(99 * n).div_ceil(100) - 1];
+        let modules = at_reference(&model, p, |name| {
+            if name == "web.static/latency.small_p99" {
+                2.0 / tail
+            } else {
+                1.0
+            }
+        });
+        // Hold the other anchors, including mean latency, fixed to isolate
+        // the p99 contribution. This is a sensitivity calculation.
+        model.score_run(p, &modules)
+    };
+    let (a, b) = (card(199), card(200));
+    assert!(!a.weak_link_applied && !b.weak_link_applied);
+    assert_eq!((a.stability_multiplier, b.stability_multiplier), (1.0, 1.0));
+    let web = b.category(CategoryKey::Web).unwrap() / a.category(CategoryKey::Web).unwrap();
+    let total = b.total.unwrap() / a.total.unwrap();
+    assert!((web - 100_f64.powf(1.25 / 7.25)).abs() < 1e-12);
+    assert!((total - web.powf(0.18 / 0.84)).abs() < 1e-12);
+}
+
+#[test]
 fn network_can_set_the_entire_cap_despite_its_small_nominal_weight() {
     let model = frozen(FROZEN[1]);
     for (factor, capped) in [(2.0_f64, false), (0.1, true)] {
