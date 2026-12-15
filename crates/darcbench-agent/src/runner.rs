@@ -1464,6 +1464,11 @@ impl RunManager {
                 let module = handle.current_module.read().ok().and_then(|m| m.clone());
                 handle.emit(Event::ModuleTelemetry(TelemetryEvent {
                     module,
+                    cpu_unavailable: snapshot.cpu_unavailable,
+                    cpu_external_unavailable: snapshot.cpu_external_unavailable,
+                    cpu_critical_margin_c: snapshot.cpu_critical_margin_c,
+                    cpu_critical_margin_partial: snapshot.cpu_critical_margin_partial,
+                    cgroup_cpu: snapshot.cgroup_cpu,
                     cpu_busy_pct: snapshot.cpu_busy_pct,
                     cpu_external_busy_pct: snapshot.cpu_external_busy_pct,
                     cpu_steal_pct: snapshot.cpu_steal_pct,

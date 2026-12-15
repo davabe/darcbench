@@ -13,8 +13,9 @@
 //! stateful: `/proc/stat` and the per-device counters are monotonic totals, and
 //! reporting them raw would be meaningless.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use darcbench_protocol::events::CgroupCpuInterval;
 use serde::{Deserialize, Serialize};
 
 use crate::read_into;
@@ -56,6 +57,13 @@ pub struct TelemetrySnapshot {
     pub swap_used_bytes: u64,
     pub cpu_freq_mhz: Option<f64>,
     pub cpu_temp_c: Option<f64>,
+    /// Smallest critical limit minus input among matched CPU channels.
+    /// The channel with least headroom can differ from the hottest channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_critical_margin_c: Option<f64>,
+    /// At least one discovered package or die channel lacks a usable pair.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_critical_margin_partial: bool,
     pub psi_cpu_some_avg10: Option<f64>,
     pub psi_io_some_avg10: Option<f64>,
     pub psi_mem_some_avg10: Option<f64>,
@@ -79,6 +87,12 @@ pub struct TelemetrySnapshot {
     /// means "sampled", which is what they were.
     #[serde(default)]
     pub cpu_unavailable: bool,
+    /// The process counter was missing in one endpoint of the CPU interval.
+    #[serde(default)]
+    pub cpu_external_unavailable: bool,
+    /// Delta for this cgroup subtree, including other members of the group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_cpu: Option<CgroupCpuInterval>,
     pub disk_read_bytes_per_s: u64,
     pub disk_write_bytes_per_s: u64,
     pub net_rx_bytes_per_s: u64,
@@ -93,6 +107,48 @@ struct CpuTotals {
     total: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CgroupTotals {
+    usage: u64,
+    periods: Option<u64>,
+    throttled: Option<u64>,
+    throttled_usec: Option<u64>,
+}
+
+impl CgroupTotals {
+    fn parse(raw: &str) -> Option<Self> {
+        let field = |name: &str| {
+            let mut rows = raw
+                .lines()
+                .map(str::split_whitespace)
+                .filter_map(|mut row| (row.next()? == name).then_some(row));
+            let mut row = rows.next()?;
+            let value = row.next()?.parse::<u64>().ok()?;
+            (row.next().is_none() && rows.next().is_none()).then_some(value)
+        };
+        Some(Self {
+            usage: field("usage_usec")?,
+            periods: field("nr_periods"),
+            throttled: field("nr_throttled"),
+            throttled_usec: field("throttled_usec"),
+        })
+    }
+
+    fn delta(self, before: Self, elapsed_usec: u64) -> Option<CgroupCpuInterval> {
+        if elapsed_usec == 0 {
+            return None;
+        }
+        let diff = |end: Option<u64>, start: Option<u64>| end?.checked_sub(start?);
+        Some(CgroupCpuInterval {
+            elapsed_usec,
+            usage_usec: self.usage.checked_sub(before.usage)?,
+            periods: diff(self.periods, before.periods),
+            throttled_periods: diff(self.throttled, before.throttled),
+            throttled_usec: diff(self.throttled_usec, before.throttled_usec),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct IoTotals {
     disk_read_bytes: u64,
@@ -102,15 +158,41 @@ struct IoTotals {
 }
 
 /// Where this host's CPU frequency can be read from, resolved once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum FrequencySource {
-    /// `scaling_cur_freq`: a few bytes, and the accurate answer.
-    Cpufreq,
-    /// The first block of `/proc/cpuinfo`. Usual case inside a VM.
-    CpuInfo,
+    /// The scaling driver's reported frequency for an allowed CPU.
+    Cpufreq(String),
+    CpuInfo(usize),
     /// Neither exists. Frequency is genuinely not observable here, which is
     /// reported as `None` rather than as a fabricated 0 MHz.
     Unavailable,
+}
+
+/// Absolute temperatures and paired headroom require no baseline interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CpuThermals {
+    /// Hottest valid package, die or CPU-related thermal-zone input.
+    pub cpu_temp_c: Option<f64>,
+    /// Minimum signed margin in degrees Celsius among usable hwmon pairs.
+    pub cpu_critical_margin_c: Option<f64>,
+    /// At least one discovered hwmon package or die lacks a usable pair.
+    /// With no identified channels the margin is absent and this is false.
+    pub cpu_critical_margin_partial: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ThermalSource {
+    Zone(PathBuf),
+    Package {
+        input: PathBuf,
+        critical: PathBuf,
+        label: PathBuf,
+        expected_label: String,
+        driver: PathBuf,
+        expected_driver: String,
+        fault: PathBuf,
+        enabled: PathBuf,
+    },
 }
 
 /// Stateful sampler. Call [`TelemetrySampler::sample`] on a fixed interval.
@@ -129,13 +211,14 @@ pub struct TelemetrySampler {
     /// Cumulative user+system jiffies of *this* process, for the external-load
     /// subtraction. Same unit as [`CpuTotals`], which is the point.
     previous_self_cpu: Option<u64>,
+    previous_cgroup: Option<(PathBuf, CgroupTotals, std::time::Instant)>,
     previous_io: Option<(IoTotals, std::time::Instant)>,
     /// Sector size assumed for `/proc/diskstats`, which always counts in
     /// 512-byte units regardless of the device's physical block size.
     sector_bytes: u64,
     frequency: FrequencySource,
-    /// `temp` files of the CPU-ish thermal zones present at construction.
-    thermal_zones: Vec<PathBuf>,
+    /// Channel identities and paths are discovered once. Values are live.
+    thermal_zones: Vec<ThermalSource>,
     /// Reused across samples so a run does not allocate a fresh buffer per
     /// `/proc` file per second.
     buffer: String,
@@ -157,6 +240,7 @@ impl TelemetrySampler {
         Self {
             previous_cpu: None,
             previous_self_cpu: None,
+            previous_cgroup: None,
             previous_io: None,
             sector_bytes: 512,
             frequency: resolve_frequency_source(),
@@ -168,40 +252,74 @@ impl TelemetrySampler {
 
     /// Current CPU frequency in MHz, from the source resolved at construction.
     fn current_mhz(&self) -> Option<f64> {
-        match self.frequency {
-            FrequencySource::Cpufreq => {
-                crate::read_parse::<f64>(crate::cpu::SCALING_CUR_FREQ).map(|khz| khz / 1000.0)
-            }
-            FrequencySource::CpuInfo => crate::cpu::cpuinfo_mhz(),
+        match &self.frequency {
+            FrequencySource::Cpufreq(path) => crate::read_parse::<f64>(path)
+                .filter(|khz| khz.is_finite() && *khz > 0.0)
+                .map(|khz| khz / 1000.0),
+            FrequencySource::CpuInfo(cpu) => crate::cpu::cpuinfo_mhz(*cpu),
             FrequencySource::Unavailable => None,
         }
     }
 
-    /// Highest temperature across the CPU-ish thermal zones, in Celsius.
-    fn cpu_temperature(&self) -> Option<f64> {
-        let mut best: Option<f64> = None;
-        for zone in &self.thermal_zones {
-            let Ok(raw) = std::fs::read_to_string(zone) else {
-                continue;
-            };
-            let Ok(millidegrees) = raw.trim().parse::<f64>() else {
-                continue;
-            };
-            let celsius = millidegrees / 1000.0;
-            // Reject implausible readings rather than reporting a 0 C CPU.
-            if (0.0..=150.0).contains(&celsius) {
-                best = Some(best.map_or(celsius, |b: f64| b.max(celsius)));
+    /// Highest temperature across the CPU-related sources, in Celsius.
+    pub fn cpu_temperature(&self) -> Option<f64> {
+        self.cpu_thermals().cpu_temp_c
+    }
+
+    /// Read current thermals before loading the host or during a sample,
+    /// without advancing CPU, disk or network delta baselines.
+    pub fn cpu_thermals(&self) -> CpuThermals {
+        let mut hottest: Option<i32> = None;
+        let mut minimum: Option<i32> = None;
+        let mut partial = false;
+        for source in &self.thermal_zones {
+            let (input, critical) = source.read();
+            if let Some(value) = input {
+                hottest = Some(hottest.map_or(value, |old| old.max(value)));
+            }
+            if let Some((value, limit)) = input.zip(critical) {
+                let margin = limit - value;
+                minimum = Some(minimum.map_or(margin, |old| old.min(margin)));
+            } else if matches!(source, ThermalSource::Package { .. }) {
+                partial = true;
             }
         }
-        best
+        let celsius = |raw: i32| f64::from(raw) / 1000.0;
+        CpuThermals {
+            cpu_temp_c: hottest.map(celsius),
+            cpu_critical_margin_c: minimum.map(celsius),
+            cpu_critical_margin_partial: partial,
+        }
+    }
+
+    fn sample_cgroup(&mut self) -> Option<CgroupCpuInterval> {
+        // Resolve membership on every tick so migration cannot splice the
+        // counter histories of two different groups. No path is published.
+        let previous = self.previous_cgroup.take();
+        let leaf = crate::platform::cgroup_v2_dirs().into_iter().next()?;
+        let path = leaf.join("cpu.stat");
+        if !read_into(path.to_str()?, &mut self.buffer) {
+            return None;
+        }
+        let current = CgroupTotals::parse(&self.buffer)?;
+        let now = std::time::Instant::now();
+        let interval = previous.and_then(|(old_path, before, time)| {
+            if old_path != path {
+                return None;
+            }
+            current.delta(
+                before,
+                now.duration_since(time).as_micros().try_into().ok()?,
+            )
+        });
+        self.previous_cgroup = Some((path, current, now));
+        interval
     }
 
     /// Takes one observation.
     ///
     /// The first call after construction cannot produce rates (there is no
-    /// previous reading to subtract), so rate fields are zero and CPU
-    /// percentages fall back to cumulative-since-boot values. Callers should
-    /// discard the first sample; the run loop does.
+    /// previous reading to subtract). CPU percentages are marked unavailable.
     pub fn sample(&mut self) -> TelemetrySnapshot {
         let mut snapshot = TelemetrySnapshot::default();
 
@@ -215,11 +333,13 @@ impl TelemetrySampler {
         let totals = read_cpu_totals(&mut self.buffer);
         // Declared before the percentages are computed, so every early exit
         // below still leaves the snapshot describing itself honestly.
-        snapshot.cpu_unavailable = totals.is_none();
+        snapshot.cpu_unavailable = true;
+        snapshot.cpu_external_unavailable = true;
         if let Some(current) = totals {
             if let Some(previous) = self.previous_cpu {
                 let total = current.total.saturating_sub(previous.total);
                 if total > 0 {
+                    snapshot.cpu_unavailable = false;
                     let idle = current.idle.saturating_sub(previous.idle);
                     let iowait = current.iowait.saturating_sub(previous.iowait);
                     let steal = current.steal.saturating_sub(previous.steal);
@@ -244,9 +364,11 @@ impl TelemetrySampler {
                     if let (Some(current_self), Some(previous_self)) =
                         (current_self_cpu, self.previous_self_cpu)
                     {
-                        let ours = current_self.saturating_sub(previous_self);
-                        snapshot.cpu_external_busy_pct =
-                            pct(busy.saturating_sub(ours)).clamp(0.0, 100.0);
+                        if let Some(ours) = current_self.checked_sub(previous_self) {
+                            snapshot.cpu_external_unavailable = false;
+                            snapshot.cpu_external_busy_pct =
+                                pct(busy.saturating_sub(ours)).clamp(0.0, 100.0);
+                        }
                     }
                 }
             }
@@ -256,10 +378,9 @@ impl TelemetrySampler {
             // that a single failed `/proc/stat` read left a two-interval
             // machine delta facing a one-interval self delta, overstating
             // external load for that sample - on a signal that stops runs.
-            if let Some(current_self) = current_self_cpu {
-                self.previous_self_cpu = Some(current_self);
-            }
+            self.previous_self_cpu = current_self_cpu;
         }
+        snapshot.cgroup_cpu = self.sample_cgroup();
 
         // --- load / memory ------------------------------------------------
         snapshot.load1 = if read_into("/proc/loadavg", &mut self.buffer) {
@@ -285,7 +406,10 @@ impl TelemetrySampler {
 
         // --- frequency / thermals ------------------------------------------
         snapshot.cpu_freq_mhz = self.current_mhz();
-        snapshot.cpu_temp_c = self.cpu_temperature();
+        let thermals = self.cpu_thermals();
+        snapshot.cpu_temp_c = thermals.cpu_temp_c;
+        snapshot.cpu_critical_margin_c = thermals.cpu_critical_margin_c;
+        snapshot.cpu_critical_margin_partial = thermals.cpu_critical_margin_partial;
 
         // --- pressure stall information -------------------------------------
         snapshot.psi_cpu_some_avg10 = read_psi("/proc/pressure/cpu", &mut self.buffer);
@@ -317,10 +441,14 @@ impl TelemetrySampler {
 
 /// Resolves the cheapest working frequency source for this host.
 fn resolve_frequency_source() -> FrequencySource {
-    if crate::read_parse::<f64>(crate::cpu::SCALING_CUR_FREQ).is_some() {
-        FrequencySource::Cpufreq
-    } else if crate::cpu::cpuinfo_mhz().is_some() {
-        FrequencySource::CpuInfo
+    let Some(cpu) = crate::cpu::frequency_cpu() else {
+        return FrequencySource::Unavailable;
+    };
+    let path = crate::cpu::scaling_cur_freq(cpu);
+    if crate::read_parse::<f64>(&path).is_some_and(|v| v.is_finite() && v > 0.0) {
+        FrequencySource::Cpufreq(path)
+    } else if crate::cpu::cpuinfo_mhz(cpu).is_some() {
+        FrequencySource::CpuInfo(cpu)
     } else {
         FrequencySource::Unavailable
     }
@@ -331,11 +459,11 @@ fn resolve_frequency_source() -> FrequencySource {
 /// Many virtualised hosts expose no thermal zone at all, so an empty list is
 /// the correct and common answer - and must be reported as "not observable",
 /// never as 0 degrees.
-fn resolve_thermal_zones() -> Vec<PathBuf> {
+fn resolve_thermal_zones() -> Vec<ThermalSource> {
+    let mut zones = package_sensors(std::path::Path::new("/sys/class/hwmon"));
     let Ok(entries) = std::fs::read_dir("/sys/class/thermal") else {
-        return Vec::new();
+        return zones;
     };
-    let mut zones = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         if !entry
             .file_name()
@@ -353,10 +481,127 @@ fn resolve_thermal_zones() -> Vec<PathBuf> {
             || zone_type.contains("x86")
             || zone_type.contains("soc")
         {
-            zones.push(entry.path().join("temp"));
+            zones.push(ThermalSource::Zone(entry.path().join("temp")));
         }
     }
     zones
+}
+
+fn valid_millicelsius(path: &Path, minimum: i32) -> Option<i32> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|v| (minimum..=150_000).contains(v))
+}
+
+fn optional_flag(path: &Path, expected: &str) -> bool {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => raw.trim() == expected,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+impl ThermalSource {
+    fn read(&self) -> (Option<i32>, Option<i32>) {
+        match self {
+            Self::Zone(path) => (valid_millicelsius(path, 1), None),
+            Self::Package {
+                input,
+                critical,
+                driver,
+                expected_driver,
+                label,
+                expected_label,
+                fault,
+                enabled,
+            } => {
+                // hwmon numbers can be reused after a device disappears.
+                let unchanged = |path: &Path, expected: &str| {
+                    std::fs::read_to_string(path).is_ok_and(|v| v.trim() == expected)
+                };
+                if !unchanged(driver, expected_driver)
+                    || !unchanged(label, expected_label)
+                    || !optional_flag(fault, "0")
+                    || !optional_flag(enabled, "1")
+                {
+                    return (None, None);
+                }
+                // Keep a negative margin when the input exceeds the limit.
+                // Reject sentinel and whole-degree limits on this millidegree ABI.
+                (
+                    valid_millicelsius(input, 1),
+                    valid_millicelsius(critical, 40_000),
+                )
+            }
+        }
+    }
+}
+
+/// Resolve both paths from a single device and channel stem. A Tctl
+/// threshold is not a Tdie threshold, even when both belong to one die.
+fn package_sensors(root: &Path) -> Vec<ThermalSource> {
+    let mut inputs = Vec::new();
+    let Ok(devices) = std::fs::read_dir(root) else {
+        return inputs;
+    };
+    for device in devices.flatten() {
+        let dir = device.path();
+        let driver = dir.join("name");
+        let Ok(name) = std::fs::read_to_string(&driver) else {
+            continue;
+        };
+        let name = name.trim();
+        if !matches!(name, "coretemp" | "k10temp" | "zenpower") {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in files.flatten() {
+            let file = entry.file_name();
+            let Some(stem) = file.to_str().and_then(|s| s.strip_suffix("_label")) else {
+                continue;
+            };
+            let Some(index) = stem.strip_prefix("temp") else {
+                continue;
+            };
+            if index.starts_with('0')
+                || !index.bytes().all(|b| b.is_ascii_digit())
+                || index.parse::<u16>().is_err()
+            {
+                continue;
+            }
+            let Ok(label) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let label = label.trim();
+            let selected = match name {
+                "coretemp" => {
+                    index == "1"
+                        && label.strip_prefix("Package id ").is_some_and(|n| {
+                            n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok()
+                        })
+                }
+                "k10temp" => index == "2" && label == "Tdie",
+                _ => label == "Tdie",
+            };
+            if selected {
+                inputs.push(ThermalSource::Package {
+                    input: dir.join(format!("{stem}_input")),
+                    critical: dir.join(format!("{stem}_crit")),
+                    label: entry.path(),
+                    expected_label: label.to_string(),
+                    driver: driver.clone(),
+                    expected_driver: name.to_string(),
+                    fault: dir.join(format!("{stem}_fault")),
+                    enabled: dir.join(format!("{stem}_enable")),
+                });
+            }
+        }
+    }
+    inputs
 }
 
 fn read_cpu_totals(buffer: &mut String) -> Option<CpuTotals> {
@@ -510,9 +755,164 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cgroup_cpu_deltas_keep_missing_quota_counters_distinct_from_zero() {
+        let before = CgroupTotals::parse(
+            "usage_usec 100\nnr_periods 4\nnr_throttled 3\nthrottled_usec 30\n",
+        )
+        .unwrap();
+        let after = CgroupTotals::parse(
+            "usage_usec 3100\nnr_periods 8\nnr_throttled 5\nthrottled_usec 3030\n",
+        )
+        .unwrap();
+        let delta = after.delta(before, 1000).unwrap();
+        assert_eq!(delta.usage_usec, 3000);
+        assert_eq!(delta.periods, Some(4));
+        assert_eq!(delta.throttled_periods, Some(2));
+        assert_eq!(delta.throttled_usec, Some(3000));
+        assert!(before.delta(after, 1000).is_none());
+        assert!(after.delta(before, 0).is_none());
+        let partial = CgroupTotals::parse("usage_usec 200\nuser_usec 120\n").unwrap();
+        assert_eq!(partial.delta(before, 200).unwrap().throttled_usec, None);
+        assert!(CgroupTotals::parse("usage_usec broken").is_none());
+        assert!(CgroupTotals::parse("usage_usec 1\nusage_usec 2").is_none());
+    }
+
+    #[test]
+    fn hwmon_margins_match_channels_and_refresh_before_sampling() {
+        use std::fs::{create_dir, remove_file, write};
+        let root =
+            std::env::temp_dir().join(darcbench_protocol::RunId::try_new().unwrap().as_str());
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&root).unwrap();
+        for (id, input, critical) in [(0, "85000", "100000"), (1, "84000", "88000")] {
+            let dir = root.join(format!("hwmon{id}"));
+            create_dir(&dir).unwrap();
+            write(dir.join("name"), "coretemp").unwrap();
+            write(dir.join("temp1_label"), format!("Package id {id}")).unwrap();
+            write(dir.join("temp1_input"), input).unwrap();
+            write(dir.join("temp1_crit"), critical).unwrap();
+        }
+        let amd = root.join("hwmon2");
+        create_dir(&amd).unwrap();
+        for (name, raw) in [
+            ("name", "k10temp"),
+            ("temp1_label", "Tctl"),
+            ("temp1_input", "101000"),
+            ("temp1_crit", "80000"),
+            ("temp2_label", "Tdie"),
+            ("temp2_input", "81000"),
+            ("temp2_max", "82000"),
+            ("temp2_crit_hyst", "83000"),
+            ("temp2_crit", "90000"),
+        ] {
+            write(amd.join(name), raw).unwrap();
+        }
+        let sampler = TelemetrySampler {
+            previous_cpu: None,
+            previous_self_cpu: None,
+            previous_cgroup: None,
+            previous_io: None,
+            sector_bytes: 512,
+            frequency: FrequencySource::Unavailable,
+            thermal_zones: package_sensors(&root),
+            buffer: String::new(),
+        };
+        assert_eq!(sampler.thermal_zones.len(), 3);
+        assert_eq!(
+            sampler.cpu_thermals(),
+            CpuThermals {
+                cpu_temp_c: Some(85.0),
+                cpu_critical_margin_c: Some(4.0),
+                cpu_critical_margin_partial: false,
+            }
+        );
+        remove_file(amd.join("temp2_crit")).unwrap();
+        let status = sampler.cpu_thermals();
+        assert_eq!(status.cpu_critical_margin_c, Some(4.0));
+        assert!(status.cpu_critical_margin_partial);
+        let package = root.join("hwmon1");
+        write(package.join("temp1_input"), "88500").unwrap();
+        assert_eq!(sampler.cpu_thermals().cpu_critical_margin_c, Some(-0.5));
+        write(package.join("temp1_fault"), "1").unwrap();
+        assert_eq!(sampler.cpu_thermals().cpu_critical_margin_c, Some(15.0));
+        write(package.join("temp1_fault"), "0").unwrap();
+        for value in ["88", "0", "-88000", "NaN", "150001", "88000.0"] {
+            write(package.join("temp1_crit"), value).unwrap();
+            assert_eq!(sampler.cpu_thermals().cpu_critical_margin_c, Some(15.0));
+        }
+        write(package.join("temp1_crit"), "88500").unwrap();
+        assert_eq!(sampler.cpu_thermals().cpu_critical_margin_c, Some(0.0));
+        write(package.join("temp1_enable"), "0").unwrap();
+        write(root.join("hwmon0/temp1_label"), "Core 0").unwrap();
+        assert_eq!(sampler.cpu_thermals().cpu_critical_margin_c, None);
+        assert_eq!(sampler.cpu_temperature(), Some(81.0));
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(sampler.cpu_thermals().cpu_critical_margin_partial);
+        assert_eq!(sampler.cpu_temperature(), None);
+    }
+
+    #[test]
+    fn hwmon_missing_fields_are_omitted_when_reserializing_older_snapshots() {
+        let baseline = serde_json::to_value(TelemetrySnapshot::default()).unwrap();
+        for field in ["cpu_critical_margin_c", "cpu_critical_margin_partial"] {
+            assert!(baseline.get(field).is_none());
+        }
+        let mut restored: TelemetrySnapshot = serde_json::from_value(baseline.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&restored).unwrap(), baseline);
+        restored.cpu_critical_margin_c = Some(-1.5);
+        restored.cpu_critical_margin_partial = true;
+        let value = serde_json::to_value(&restored).unwrap();
+        assert_eq!(value["cpu_critical_margin_c"], -1.5);
+        assert_eq!(value["cpu_critical_margin_partial"], true);
+    }
+
+    #[test]
+    fn hwmon_selects_the_hottest_package_and_excludes_unrelated_sensors() {
+        let root =
+            std::env::temp_dir().join(darcbench_protocol::RunId::try_new().unwrap().as_str());
+        std::fs::create_dir(&root).unwrap();
+        for (i, (driver, label, value)) in [
+            ("coretemp", "Package id 0", "37500"),
+            ("coretemp", "Package id 1", "43500"),
+            ("coretemp", "Core 12", "50000"),
+            ("k10temp", "Tdie", "38500"),
+            ("k10temp", "Tctl", "80000"),
+            ("nvme", "Package id 0", "89000"),
+            ("coretemp", "Package id 2", "999000"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let device = root.join(format!("hwmon{i}"));
+            std::fs::create_dir(&device).unwrap();
+            let (label_path, input_path) = if label == "Tdie" {
+                ("temp2_label", "temp2_input")
+            } else {
+                ("temp1_label", "temp1_input")
+            };
+            for (name, raw) in [("name", driver), (label_path, label), (input_path, value)] {
+                std::fs::write(device.join(name), raw).unwrap();
+            }
+        }
+        let mut sampler = TelemetrySampler::new();
+        sampler.thermal_zones = package_sensors(&root);
+        assert_eq!(sampler.thermal_zones.len(), 4);
+        assert_eq!(sampler.cpu_temperature(), Some(43.5));
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(sampler.cpu_temperature(), None);
+    }
+
+    #[test]
     fn first_sample_has_no_rates_second_sample_does() {
         let mut sampler = TelemetrySampler::new();
         let first = sampler.sample();
+        assert!(first.cpu_unavailable && first.cpu_external_unavailable);
+        assert!(first.cgroup_cpu.is_none());
         assert_eq!(
             first.disk_read_bytes_per_s, 0,
             "no previous reading to diff against"
@@ -558,7 +958,7 @@ mod tests {
     #[test]
     fn host_capabilities_are_resolved_once_not_per_sample() {
         let sampler = TelemetrySampler::new();
-        let resolved = sampler.frequency;
+        let resolved = sampler.frequency.clone();
         let zones = sampler.thermal_zones.clone();
 
         let mut sampler = sampler;

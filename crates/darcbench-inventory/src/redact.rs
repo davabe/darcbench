@@ -22,9 +22,29 @@ pub enum RedactionPolicy {
     Reveal,
 }
 
+#[derive(Clone, Copy)]
+struct Scope {
+    policy: RedactionPolicy,
+    legacy_mounts: bool,
+}
+
 thread_local! {
-    static POLICY: std::cell::Cell<RedactionPolicy> =
-        const { std::cell::Cell::new(RedactionPolicy::Redact) };
+    static SCOPE: std::cell::Cell<Scope> = const { std::cell::Cell::new(Scope {
+        policy: RedactionPolicy::Redact,
+        legacy_mounts: false,
+    }) };
+}
+
+fn scoped<T>(scope: Scope, f: impl FnOnce() -> T) -> T {
+    // Also restore the previous scope if a serializer unwinds.
+    struct Restore(Scope);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCOPE.set(self.0);
+        }
+    }
+    let _restore = Restore(SCOPE.replace(scope));
+    f()
 }
 
 /// Runs `f` with the given redaction policy in effect for this thread.
@@ -32,14 +52,35 @@ thread_local! {
 /// Scoped rather than global: a process can serve a local operator view and a
 /// public share page concurrently without one contaminating the other.
 pub fn with_policy<T>(policy: RedactionPolicy, f: impl FnOnce() -> T) -> T {
-    let previous = POLICY.with(|p| p.replace(policy));
-    let out = f();
-    POLICY.with(|p| p.set(previous));
-    out
+    scoped(
+        Scope {
+            policy,
+            legacy_mounts: false,
+        },
+        f,
+    )
 }
 
 pub fn current_policy() -> RedactionPolicy {
-    POLICY.with(|p| p.get())
+    SCOPE.get().policy
+}
+
+/// Reconstruct the exact mount fields of an older signed artifact for local
+/// signature checks, digest calculation or cancellation by transfer ID only.
+/// These bytes can contain private data. Never use for output or upload.
+/// Hostnames and MAC addresses remain redacted, as in the original signature.
+pub fn with_legacy_mounts<T>(f: impl FnOnce() -> T) -> T {
+    scoped(
+        Scope {
+            policy: RedactionPolicy::Redact,
+            legacy_mounts: true,
+        },
+        f,
+    )
+}
+
+pub(crate) fn legacy_mounts() -> bool {
+    SCOPE.get().legacy_mounts
 }
 
 /// A value that identifies a machine, an account or a person.
@@ -169,6 +210,23 @@ mod tests {
             assert_eq!(current_policy(), RedactionPolicy::Reveal);
         });
         assert_eq!(current_policy(), RedactionPolicy::Redact);
+    }
+
+    #[test]
+    fn private_scopes_are_isolated_even_when_a_serializer_unwinds() {
+        let result = std::panic::catch_unwind(|| {
+            with_policy(RedactionPolicy::Reveal, || {
+                with_legacy_mounts(|| {
+                    assert_eq!(current_policy(), RedactionPolicy::Redact);
+                    assert!(legacy_mounts());
+                    with_policy(RedactionPolicy::Redact, || assert!(!legacy_mounts()));
+                    panic!("serializer failed");
+                });
+            });
+        });
+        assert!(result.is_err());
+        assert_eq!(current_policy(), RedactionPolicy::Redact);
+        assert!(!legacy_mounts());
     }
 
     #[test]

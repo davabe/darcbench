@@ -53,6 +53,25 @@ pub struct Gap {
 }
 
 impl Inventory {
+    /// Older signed inventories can contain mount paths, network identities
+    /// and options that cannot be removed without changing signed bytes.
+    /// Refuse export of these artifacts instead of sending a broken signature.
+    pub fn has_private_mount_data(&self) -> bool {
+        self.storage.mounts.iter().any(storage::Mount::is_private)
+    }
+
+    /// Minimize a new artifact before signing, including one built by hand
+    /// or explicitly re-signed from an older inventory.
+    pub fn redact_for_signing(&mut self) {
+        self.platform.hostname = Sensitive::new(redact::REDACTED.into());
+        for interface in &mut self.network.interfaces {
+            interface.mac = Sensitive::new(redact::REDACTED.into());
+        }
+        for mount in &mut self.storage.mounts {
+            mount.redact();
+        }
+    }
+
     /// Collects the full inventory. Never fails as a whole: individual
     /// collectors degrade into [`Inventory::gaps`] entries.
     pub fn collect() -> Self {
@@ -142,7 +161,7 @@ impl Inventory {
             .find(|m| m.target == "/")
             .map(|m| m.fstype.clone());
 
-        let material = serde_json::json!({
+        let mut material = serde_json::json!({
             "cpu_model": self.cpu.model,
             "physical_cores": self.cpu.physical_cores,
             "logical_cpus": self.cpu.logical_cpus,
@@ -155,11 +174,16 @@ impl Inventory {
             "scope": self.platform.scope,
             "cgroup_cpu_limit": self.platform.cgroup_cpu_limit,
             "cgroup_mem_limit_bytes": self.platform.cgroup_mem_limit_bytes,
-            "cgroup_mem_available_bytes": self.platform.cgroup_mem_available_bytes.value(),
             "link_speed_mbps": link_speed_mbps,
             "storage_devices": devices,
             "root_fstype": root_fstype,
         });
+        // Preserve the historical digest when the inventory predates affinity
+        // collection. Equal counts can describe entirely different core sets.
+        if let Some(ids) = &self.cpu.affinity_cpu_ids {
+            material["affinity_cpu_ids"] = serde_json::json!(ids);
+            material["cpu_governor"] = serde_json::json!(self.cpu.governor);
+        }
         let bytes = serde_json::to_vec(&material).unwrap_or_default();
         format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
     }
@@ -243,6 +267,19 @@ mod tests {
     }
 
     #[test]
+    fn equal_counts_do_not_hide_different_affinity_or_governor_choices() {
+        let mut inv = Inventory::collect();
+        inv.cpu.affinity_cpu_ids = Some(vec![1, 4]);
+        inv.cpu.governor = Some("schedutil".into());
+        let initial = inv.performance_digest();
+        inv.cpu.affinity_cpu_ids = Some(vec![2, 5]);
+        assert_ne!(initial, inv.performance_digest());
+        inv.cpu.affinity_cpu_ids = Some(vec![1, 4]);
+        inv.cpu.governor = Some("performance".into());
+        assert_ne!(initial, inv.performance_digest());
+    }
+
+    #[test]
     fn performance_digest_is_stable_and_prefixed() {
         let inv = Inventory::collect();
         let a = inv.performance_digest();
@@ -254,10 +291,25 @@ mod tests {
     #[test]
     fn performance_digest_ignores_volatile_and_identifying_values() {
         let mut inv = Inventory::collect();
+        inv.platform.cgroup_mem_limit_bytes = Some(1 << 30);
+        inv.platform.cgroup_mem_available_bytes = Some(512 << 20).into();
         let before = inv.performance_digest();
         inv.memory.available_bytes = inv.memory.available_bytes.saturating_sub(1_000_000);
+        inv.platform.cgroup_mem_available_bytes = Some(128 << 20).into();
+        inv.platform.load1 = Some(12.75);
+        inv.platform.uptime_seconds = Some(20_000);
         inv.platform.hostname = Sensitive::new("a-totally-different-host".to_string());
         assert_eq!(before, inv.performance_digest());
+        let recorded = serde_json::to_value(&inv).expect("inventory");
+        assert_eq!(
+            recorded["platform"]["cgroup_mem_available_bytes"],
+            128 << 20
+        );
+        inv.platform.cgroup_mem_available_bytes = platform::PresenceTracked::Missing;
+        assert_eq!(before, inv.performance_digest());
+        inv.platform.cgroup_mem_limit_bytes = Some(2 << 30);
+        assert_ne!(before, inv.performance_digest());
+        inv.platform.cgroup_mem_limit_bytes = Some(1 << 30);
 
         // A real hardware change must move it.
         inv.cpu.logical_cpus += 1;

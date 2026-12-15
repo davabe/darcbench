@@ -312,6 +312,10 @@ mod tests {
 
     fn sample(steal: f64, freq: Option<f64>, temp: Option<f64>) -> TelemetrySnapshot {
         TelemetrySnapshot {
+            cpu_external_unavailable: false,
+            cpu_critical_margin_c: None,
+            cpu_critical_margin_partial: false,
+            cgroup_cpu: None,
             cpu_busy_pct: 100.0,
             cpu_external_busy_pct: 0.0,
             cpu_steal_pct: steal,

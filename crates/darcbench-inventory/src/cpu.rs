@@ -42,14 +42,27 @@ pub struct CpuInfo {
     pub family: Option<String>,
     pub stepping: Option<String>,
     pub microcode: Option<String>,
-    /// Logical CPUs visible to this process.
+    /// Effective worker count from available_parallelism, potentially quota-limited.
     pub logical_cpus: usize,
+    /// Linux scheduling affinity, independent of the cgroup's CPU time budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_cpu_ids: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity_cpu_count: Option<usize>,
+    /// Representative logical CPU for instantaneous frequency and frequency policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_cpu: Option<usize>,
+    /// CPUs contributing to aggregate /proc/stat counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_stat_cpu_count: Option<usize>,
     /// Distinct physical cores, derived from `core_id`/`physical_package_id`.
     pub physical_cores: Option<usize>,
     pub sockets: Option<usize>,
     pub numa_nodes: Option<usize>,
-    /// True when logical CPUs outnumber physical cores.
+    /// Whether the affinity set includes hardware siblings on any core.
     pub smt_enabled: Option<bool>,
+    /// Nominal cpufreq base frequency when available. Earlier agents reported
+    /// an instantaneous reading here.
     pub base_mhz: Option<f64>,
     pub max_mhz: Option<f64>,
     pub min_mhz: Option<f64>,
@@ -67,15 +80,29 @@ pub struct CpuInfo {
 pub struct CacheLevel {
     pub level: String,
     pub size_bytes: u64,
-    /// Number of logical CPUs sharing this cache instance.
+    /// Hardware sharers may include CPUs outside the calling thread's affinity.
     pub shared_by: Option<usize>,
 }
 
 impl CpuInfo {
     pub fn collect(gaps: &mut Vec<Gap>) -> Self {
+        let affinity_cpu_ids = affinity();
+        if affinity_cpu_ids.is_none() {
+            gaps.push(Gap {
+                field: "cpu.affinity_cpu_ids".into(),
+                reason: "Cannot read scheduling affinity. CPU topology and clock source are unavailable.".into(),
+            });
+        }
+        let affinity_cpu_count = affinity_cpu_ids.as_ref().map(Vec::len);
+        let frequency_cpu = affinity_cpu_ids
+            .as_ref()
+            .and_then(|ids| ids.first().copied());
+        let proc_stat_cpu_count = read_file("/proc/stat").and_then(|s| proc_stat_count(&s));
         let cpuinfo = read_file("/proc/cpuinfo").unwrap_or_default();
-        let first_block: Vec<(String, String)> =
-            crate::parse_kv(cpuinfo.split("\n\n").next().unwrap_or_default(), ':');
+        let first_block = frequency_cpu
+            .and_then(|cpu| processor_block(&cpuinfo, cpu))
+            .map(|block| crate::parse_kv(block, ':'))
+            .unwrap_or_default();
         let field = |key: &str| -> Option<String> {
             first_block
                 .iter()
@@ -88,18 +115,34 @@ impl CpuInfo {
             .unwrap_or_else(|_| {
                 gaps.push(Gap {
                     field: "cpu.logical_cpus".into(),
-                    reason: "available_parallelism unavailable, falling back to /proc/cpuinfo"
-                        .into(),
+                    reason:
+                        "available_parallelism unavailable, using the module's one-worker fallback"
+                            .into(),
                 });
-                cpuinfo
-                    .lines()
-                    .filter(|l| l.starts_with("processor"))
-                    .count()
-                    .max(1)
+                1
             });
 
-        let (physical_cores, sockets) = topology(logical_cpus);
-        let numa_nodes = count_numa_nodes();
+        let ids = affinity_cpu_ids.as_deref().unwrap_or_default();
+        let (physical_cores, sockets) = topology(ids, |cpu| {
+            let base = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
+            Some((
+                read_parse(&format!("{base}/physical_package_id"))?,
+                read_parse(&format!("{base}/core_id"))?,
+            ))
+        });
+        let numa_nodes = count_numa_nodes(ids);
+        let policy = |name: &str| {
+            let cpu = frequency_cpu?;
+            read_file(&format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/{name}"))
+                .map(|s| s.trim().to_string())
+        };
+        let mhz = |name: &str| {
+            policy(name)?
+                .parse::<u64>()
+                .ok()
+                .filter(|v| *v > 0)
+                .map(|v| v as f64 / 1000.0)
+        };
 
         let model = field("model name")
             .or_else(|| field("Model"))
@@ -115,97 +158,170 @@ impl CpuInfo {
             stepping: field("stepping"),
             microcode: field("microcode"),
             logical_cpus,
+            affinity_cpu_ids,
+            affinity_cpu_count,
+            frequency_cpu,
+            proc_stat_cpu_count,
             physical_cores,
             sockets,
             numa_nodes,
-            smt_enabled: physical_cores.map(|c| logical_cpus > c),
-            base_mhz: field("cpu MHz").and_then(|v| v.parse().ok()),
-            max_mhz: read_parse::<f64>("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
-                .map(|khz| khz / 1000.0),
-            min_mhz: read_parse::<f64>("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq")
-                .map(|khz| khz / 1000.0),
-            governor: read_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
-                .map(|s| s.trim().to_string()),
-            scaling_driver: read_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver")
-                .map(|s| s.trim().to_string()),
-            caches: collect_caches(),
+            smt_enabled: physical_cores
+                .zip(affinity_cpu_count)
+                .map(|(cores, allowed)| allowed > cores),
+            base_mhz: mhz("base_frequency"),
+            max_mhz: mhz("cpuinfo_max_freq"),
+            min_mhz: mhz("cpuinfo_min_freq"),
+            governor: policy("scaling_governor"),
+            scaling_driver: policy("scaling_driver"),
+            caches: frequency_cpu.map(collect_caches).unwrap_or_default(),
             instruction_sets,
             mitigations: collect_mitigations(),
         }
     }
 
-    /// Reads the current frequency of CPU 0, in MHz.
-    ///
-    /// Used during a run to detect a machine dropping clocks under sustained
-    /// load. Returns `None` on platforms that do not expose cpufreq (common
-    /// inside VMs, where the guest cannot see the real clock at all).
-    ///
-    /// Callers that sample this repeatedly should resolve the source once
-    /// instead - see [`crate::telemetry::TelemetrySampler`].
+    /// A representative instantaneous clock, not an average across workers.
     pub fn current_mhz() -> Option<f64> {
-        if let Some(khz) = read_parse::<f64>(SCALING_CUR_FREQ) {
-            return Some(khz / 1000.0);
-        }
-        cpuinfo_mhz()
+        let cpu = frequency_cpu()?;
+        read_parse::<u64>(&scaling_cur_freq(cpu))
+            .filter(|v| *v > 0)
+            .map(|khz| khz as f64 / 1000.0)
+            .or_else(|| cpuinfo_mhz(cpu))
     }
 }
 
-/// Per-CPU current frequency, in kHz. Cheap: a handful of bytes.
-pub(crate) const SCALING_CUR_FREQ: &str = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq";
-
-/// Enough of `/proc/cpuinfo` to cover CPU 0's block on any realistic host.
-const CPUINFO_FIRST_BLOCK: usize = 4096;
-
-/// The `cpu MHz` value from CPU 0's `/proc/cpuinfo` block.
-///
-/// Reads only the first block: the value is per-CPU and the caller wants CPU 0,
-/// so rendering every core's block to find it is wasted kernel work.
-pub(crate) fn cpuinfo_mhz() -> Option<f64> {
-    parse_cpuinfo_mhz(&crate::read_file_prefix(
-        "/proc/cpuinfo",
-        CPUINFO_FIRST_BLOCK,
-    )?)
+fn affinity() -> Option<Vec<usize>> {
+    affinity_from_status(read_file("/proc/thread-self/status").as_deref())
 }
 
-fn parse_cpuinfo_mhz(cpuinfo: &str) -> Option<f64> {
-    cpuinfo
+pub(crate) fn frequency_cpu() -> Option<usize> {
+    affinity()?.first().copied()
+}
+
+pub(crate) fn scaling_cur_freq(cpu: usize) -> String {
+    format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq")
+}
+
+fn affinity_from_status(status: Option<&str>) -> Option<Vec<usize>> {
+    let list = status?
         .lines()
-        .find(|l| l.starts_with("cpu MHz"))
-        .and_then(|l| l.split(':').nth(1)?.trim().parse().ok())
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
+    cpu_ids(list)
 }
 
-/// Derives physical core and socket counts from sysfs topology.
-fn topology(logical_cpus: usize) -> (Option<usize>, Option<usize>) {
+/// Parse the kernel's ascending ranges. Reject a partial or overlapping list
+/// instead of guessing which CPUs it meant.
+fn cpu_ids(list: &str) -> Option<Vec<usize>> {
+    let mut ids = Vec::new();
+    for range in list.trim().split(',') {
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        let first: u32 = first.parse().ok()?;
+        let last: u32 = last.parse().ok()?;
+        if first > last
+            || ids
+                .last()
+                .is_some_and(|previous| *previous >= first as usize)
+        {
+            return None;
+        }
+        // Bound expansion if a malformed mount supplies a huge range.
+        if u64::from(last) - u64::from(first) + 1 + ids.len() as u64 > 1 << 20 {
+            return None;
+        }
+        ids.extend((first..=last).map(|cpu| cpu as usize));
+    }
+    Some(ids)
+}
+
+fn proc_stat_count(stat: &str) -> Option<usize> {
+    let count = stat
+        .lines()
+        .filter_map(|line| line.split_whitespace().next()?.strip_prefix("cpu"))
+        .filter(|suffix| !suffix.is_empty() && suffix.bytes().all(|ch| ch.is_ascii_digit()))
+        .count();
+    (count > 0).then_some(count)
+}
+
+fn processor_block(cpuinfo: &str, cpu: usize) -> Option<&str> {
+    cpuinfo.split("\n\n").find(|block| {
+        block.lines().any(|line| {
+            line.split_once(':').is_some_and(|(name, id)| {
+                name.trim() == "processor" && id.trim().parse() == Ok(cpu)
+            })
+        })
+    })
+}
+
+pub(crate) fn cpuinfo_mhz(cpu: usize) -> Option<f64> {
+    // Preserve the cheap first-block read on hosts that allow CPU 0.
+    if cpu == 0 {
+        if let Some(mhz) = crate::read_file_prefix("/proc/cpuinfo", 4096)
+            .and_then(|prefix| parse_cpuinfo_mhz(&prefix, cpu))
+        {
+            return Some(mhz);
+        }
+    }
+    parse_cpuinfo_mhz(&read_file("/proc/cpuinfo")?, cpu)
+}
+
+fn parse_cpuinfo_mhz(cpuinfo: &str, cpu: usize) -> Option<f64> {
+    processor_block(cpuinfo, cpu)?
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key.trim() == "cpu MHz").then_some(value.trim())
+        })?
+        .parse::<f64>()
+        .ok()
+        .filter(|mhz| mhz.is_finite() && *mhz > 0.0)
+}
+
+/// A partial topology cannot establish the number of physical cores or SMT.
+fn topology(
+    ids: &[usize],
+    mut read: impl FnMut(usize) -> Option<(u32, u32)>,
+) -> (Option<usize>, Option<usize>) {
     let mut cores = BTreeSet::new();
     let mut packages = BTreeSet::new();
-    for cpu in 0..logical_cpus {
-        let base = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
-        let package: Option<i32> = read_parse(&format!("{base}/physical_package_id"));
-        let core: Option<i32> = read_parse(&format!("{base}/core_id"));
-        if let (Some(package), Some(core)) = (package, core) {
-            cores.insert((package, core));
-            packages.insert(package);
-        }
+    for &cpu in ids {
+        let Some((package, core)) = read(cpu) else {
+            return (None, None);
+        };
+        cores.insert((package, core));
+        packages.insert(package);
     }
     if cores.is_empty() {
-        // Common in containers and some hypervisors: topology is not exported.
         return (None, None);
     }
     (Some(cores.len()), Some(packages.len()))
 }
 
-fn count_numa_nodes() -> Option<usize> {
+fn count_numa_nodes(ids: &[usize]) -> Option<usize> {
     let entries = std::fs::read_dir("/sys/devices/system/node").ok()?;
-    let count = entries
-        .filter_map(Result::ok)
-        .filter(|e| {
-            e.file_name().to_string_lossy().starts_with("node")
-                && e.file_name().to_string_lossy()[4..]
-                    .chars()
-                    .all(|c| c.is_ascii_digit())
-        })
-        .count();
-    (count > 0).then_some(count)
+    let mut covered = BTreeSet::new();
+    let mut nodes = 0;
+    for entry in entries {
+        let entry = entry.ok()?;
+        if !entry
+            .file_name()
+            .to_str()?
+            .strip_prefix("node")
+            .is_some_and(|v| v.parse::<usize>().is_ok())
+        {
+            continue;
+        }
+        let list = std::fs::read_to_string(entry.path().join("cpulist")).ok()?;
+        if list.trim().is_empty() {
+            continue;
+        }
+        let before = covered.len();
+        covered.extend(
+            cpu_ids(&list)?
+                .into_iter()
+                .filter(|cpu| ids.binary_search(cpu).is_ok()),
+        );
+        nodes += usize::from(covered.len() > before);
+    }
+    (nodes > 0 && covered.len() == ids.len()).then_some(nodes)
 }
 
 fn collect_flags(block: &[(String, String)]) -> Vec<String> {
@@ -224,11 +340,11 @@ fn collect_flags(block: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
-fn collect_caches() -> Vec<CacheLevel> {
+fn collect_caches(cpu: usize) -> Vec<CacheLevel> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for index in 0..8u32 {
-        let base = format!("/sys/devices/system/cpu/cpu0/cache/index{index}");
+        let base = format!("/sys/devices/system/cpu/cpu{cpu}/cache/index{index}");
         let Some(level) = read_file(&format!("{base}/level")).map(|s| s.trim().to_string()) else {
             continue;
         };
@@ -250,8 +366,9 @@ fn collect_caches() -> Vec<CacheLevel> {
         if !seen.insert(label.clone()) {
             continue;
         }
-        let shared_by =
-            read_file(&format!("{base}/shared_cpu_list")).map(|s| count_cpu_list(s.trim()));
+        let shared_by = read_file(&format!("{base}/shared_cpu_list"))
+            .and_then(|s| cpu_ids(&s))
+            .map(|ids| ids.len());
         out.push(CacheLevel {
             level: label,
             size_bytes: bytes,
@@ -265,32 +382,14 @@ fn collect_caches() -> Vec<CacheLevel> {
 fn parse_size_kib(s: &str) -> Option<u64> {
     let (digits, suffix) = s.split_at(s.find(|c: char| !c.is_ascii_digit())?);
     let value: u64 = digits.parse().ok()?;
-    Some(match suffix {
-        "K" | "KiB" | "k" => value * 1024,
-        "M" | "MiB" | "m" => value * 1024 * 1024,
-        "G" | "GiB" | "g" => value * 1024 * 1024 * 1024,
-        _ => value,
-    })
-}
-
-/// Counts CPUs in a sysfs list like `0-3,8,10-11`.
-fn count_cpu_list(list: &str) -> usize {
-    list.split(',')
-        .filter_map(|part| {
-            let part = part.trim();
-            if part.is_empty() {
-                return None;
-            }
-            match part.split_once('-') {
-                Some((a, b)) => {
-                    let a: usize = a.parse().ok()?;
-                    let b: usize = b.parse().ok()?;
-                    Some(b.saturating_sub(a) + 1)
-                }
-                None => part.parse::<usize>().ok().map(|_| 1),
-            }
-        })
-        .sum()
+    let scale = match suffix {
+        "K" | "KiB" | "k" => 1024,
+        "M" | "MiB" | "m" => 1024 * 1024,
+        "G" | "GiB" | "g" => 1024 * 1024 * 1024,
+        "B" => 1,
+        _ => return None,
+    };
+    value.checked_mul(scale).filter(|bytes| *bytes > 0)
 }
 
 fn collect_mitigations() -> Vec<String> {
@@ -321,11 +420,54 @@ mod tests {
         assert!(cpu.logical_cpus >= 1);
         if let Some(cores) = cpu.physical_cores {
             assert!(
-                cores <= cpu.logical_cpus,
-                "physical cores cannot exceed logical CPUs"
+                cores <= cpu.affinity_cpu_count.expect("affinity"),
+                "physical cores cannot exceed the number of CPUs in the affinity set"
             );
             assert!(cores >= 1);
         }
+    }
+
+    #[test]
+    fn sparse_affinity_and_quota_are_independent() {
+        let ids = affinity_from_status(Some("Cpus_allowed_list:\t8-9,24,40\n")).unwrap();
+        assert_eq!(ids, [8, 9, 24, 40]);
+        let observed = topology(&ids, |cpu| match cpu {
+            8 | 24 => Some((0, 4)),
+            9 => Some((0, 5)),
+            40 => Some((1, 4)),
+            _ => None,
+        });
+        assert_eq!(observed, (Some(3), Some(2)));
+        assert_eq!(
+            proc_stat_count("cpu 1\ncpu0 1\ncpu3 1\ncpu42 2\ncpuMHz 1\n"),
+            Some(3)
+        );
+        assert_eq!(proc_stat_count("cpu 1\n"), None);
+    }
+
+    #[test]
+    fn an_unreadable_or_partial_topology_does_not_claim_smt() {
+        assert!(affinity_from_status(None).is_none());
+        assert!(affinity_from_status(Some("Name:\ttest\n")).is_none());
+        for invalid in ["", "9-8", "0-4,4", "3,bad", "0-4294967295"] {
+            assert!(cpu_ids(invalid).is_none());
+        }
+        assert_eq!(
+            topology(&[8, 24], |cpu| (cpu == 8).then_some((0, 4))),
+            (None, None)
+        );
+        assert_eq!(topology(&[], |_| None), (None, None));
+    }
+
+    #[test]
+    fn frequency_follows_the_selected_processor() {
+        let data = "processor : 0\ncpu MHz : 3300\n\nprocessor : 17\ncpu MHz : 1550\n";
+        assert_eq!(parse_cpuinfo_mhz(data, 17), Some(1550.0));
+        assert!(parse_cpuinfo_mhz(data, 8).is_none());
+        assert!(
+            parse_cpuinfo_mhz("processor : 17\n\nprocessor : 24\ncpu MHz : 800\n", 17).is_none()
+        );
+        assert!(scaling_cur_freq(17).contains("/cpu17/"));
     }
 
     #[test]
@@ -334,14 +476,17 @@ mod tests {
         assert_eq!(parse_size_kib("1280K"), Some(1280 * 1024));
         assert_eq!(parse_size_kib("16M"), Some(16 * 1024 * 1024));
         assert_eq!(parse_size_kib("garbage"), None);
+        assert_eq!(parse_size_kib("32unknown"), None);
+        assert_eq!(parse_size_kib("18446744073709551615K"), None);
+        assert_eq!(parse_size_kib("0M"), None);
     }
 
     #[test]
     fn cpu_list_counting() {
-        assert_eq!(count_cpu_list("0-3"), 4);
-        assert_eq!(count_cpu_list("0-3,8,10-11"), 7);
-        assert_eq!(count_cpu_list("0"), 1);
-        assert_eq!(count_cpu_list(""), 0);
+        assert_eq!(cpu_ids("0-3").unwrap().len(), 4);
+        assert_eq!(cpu_ids("0-3,8,10-11").unwrap().len(), 7);
+        assert_eq!(cpu_ids("0").unwrap().len(), 1);
+        assert!(cpu_ids("0-3,invalid").is_none());
     }
 
     #[test]

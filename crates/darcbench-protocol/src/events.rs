@@ -142,8 +142,10 @@ pub struct PreflightCompleted {
     pub findings: Vec<PreflightFinding>,
     pub estimated_duration_s: u64,
     pub estimated_bytes_written: u64,
+    /// Ceiling for HTTP response bytes read by the measurement client.
+    /// DNS, request bytes, TLS, buffering and transport overhead are extra.
     pub estimated_network_bytes: u64,
-    /// Peak heap the selected modules expect to hold at once.
+    /// Estimated peak working memory, including known memory-backed storage.
     ///
     /// Disclosed for the same reason as bytes written: preflight exists to show
     /// an operator what a run costs on a machine that may already be serving
@@ -232,6 +234,13 @@ pub struct TelemetryEvent {
     /// this field and not the load average.
     #[serde(default)]
     pub cpu_external_busy_pct: f64,
+    /// Missing counter deltas leave numerical placeholders for v1 consumers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_unavailable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_external_unavailable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_cpu: Option<CgroupCpuInterval>,
     /// Percentage of CPU time stolen by the hypervisor, `[0, 100]`.
     pub cpu_steal_pct: f64,
     pub cpu_iowait_pct: f64,
@@ -243,6 +252,10 @@ pub struct TelemetryEvent {
     pub cpu_freq_mhz: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_critical_margin_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_critical_margin_partial: bool,
     /// PSI "some" CPU pressure over 10s, when the kernel exposes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psi_cpu_some_avg10: Option<f64>,
@@ -254,6 +267,20 @@ pub struct TelemetryEvent {
     pub disk_write_bytes_per_s: u64,
     pub net_rx_bytes_per_s: u64,
     pub net_tx_bytes_per_s: u64,
+}
+
+/// CPU consumption of this cgroup v2 subtree during a measured time interval.
+/// Throttling is aggregate kernel accounting and may exceed elapsed wall time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CgroupCpuInterval {
+    pub elapsed_usec: u64,
+    pub usage_usec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periods: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttled_periods: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttled_usec: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -194,19 +194,31 @@ impl Platform {
 
     /// Host `MemAvailable` constrained by the process's effective cgroup.
     pub fn effective_available_memory(&self, host_available: u64) -> u64 {
-        match (
-            self.cgroup_mem_available_bytes.value(),
+        memory_within_limits(
+            host_available,
             self.cgroup_mem_limit_bytes,
-        ) {
-            (Some(available), _) => host_available.min(available),
-            // A known finite limit with unknown usage is not evidence of free
-            // memory. Returning zero makes preflight fail closed.
-            (None, Some(_)) => 0,
-            (None, None) => host_available,
-        }
+            self.cgroup_mem_available_bytes.value(),
+        )
     }
 }
 
+/// Re-read host and cgroup headroom immediately before a large allocation.
+/// A failed host read or unreadable usage under a known limit yields zero.
+pub fn available_memory_now() -> u64 {
+    let host = read_file("/proc/meminfo")
+        .map(|raw| crate::memory::MemoryUsage::parse(&raw).available_bytes)
+        .unwrap_or(0);
+    let (limit, remaining) = cgroup_memory_bounds();
+    memory_within_limits(host, limit, remaining)
+}
+
+fn memory_within_limits(host: u64, limit: Option<u64>, remaining: Option<u64>) -> u64 {
+    match (remaining, limit) {
+        (Some(bytes), _) => host.min(bytes),
+        (None, Some(_)) => 0,
+        (None, None) => host,
+    }
+}
 /// Detects execution scope without shelling out.
 ///
 /// Evidence is collected and returned rather than reduced to a bare verdict,
@@ -365,28 +377,30 @@ fn cgroup_cpu_limit() -> Option<f64> {
     (quota > 0 && period > 0).then(|| quota as f64 / period as f64)
 }
 
+fn v2_memory_bounds(
+    scopes: impl Iterator<Item = (u64, Option<u64>)>,
+) -> (Option<u64>, Option<u64>) {
+    let mut limit: Option<u64> = None;
+    let mut available = Some(u64::MAX);
+    for (maximum, current) in scopes {
+        limit = Some(limit.map_or(maximum, |value| value.min(maximum)));
+        // A readable parent cannot stand in for a child of unknown usage
+        // or vice versa. Propagate missing evidence in either order.
+        available = available
+            .zip(current)
+            .map(|(value, used)| value.min(maximum.saturating_sub(used)));
+    }
+    (limit, limit.and(available))
+}
+
 fn cgroup_memory_bounds() -> (Option<u64>, Option<u64>) {
-    let dirs = cgroup_v2_dirs();
-    if !dirs.is_empty() {
-        let mut limit: Option<u64> = None;
-        let mut available: Option<u64> = None;
-        for dir in dirs {
-            let Some(maximum) = read_file(&dir.join("memory.max").to_string_lossy())
-                .as_deref()
-                .and_then(parse_memory_max)
-            else {
-                continue;
-            };
-            limit = Some(limit.map_or(maximum, |current| current.min(maximum)));
-            if let Some(current) = read_parse::<u64>(&dir.join("memory.current").to_string_lossy())
-            {
-                let remaining = maximum.saturating_sub(current);
-                available = Some(available.map_or(remaining, |value| value.min(remaining)));
-            }
-        }
-        if limit.is_some() {
-            return (limit, available);
-        }
+    let v2 = v2_memory_bounds(cgroup_v2_dirs().into_iter().filter_map(|dir| {
+        let maximum = parse_memory_max(&read_file(&dir.join("memory.max").to_string_lossy())?)?;
+        let usage = read_parse(&dir.join("memory.current").to_string_lossy());
+        Some((maximum, usage))
+    }));
+    if v2.0.is_some() {
+        return v2;
     }
     let Some(v1) = read_parse::<u64>("/sys/fs/cgroup/memory/memory.limit_in_bytes") else {
         return (None, None);
@@ -417,7 +431,7 @@ fn parse_memory_max(value: &str) -> Option<u64> {
 }
 
 /// Leaf-to-root cgroup v2 directories for this process.
-fn cgroup_v2_dirs() -> Vec<PathBuf> {
+pub(crate) fn cgroup_v2_dirs() -> Vec<PathBuf> {
     const ROOT: &str = "/sys/fs/cgroup";
     let Some(relative) = read_file("/proc/self/cgroup").and_then(|contents| {
         contents
@@ -607,6 +621,24 @@ mod tests {
             Some("digitalocean")
         );
         assert_eq!(cloud_hint_from_dmi(Some("Supermicro"), Some("X11")), None);
+    }
+
+    #[test]
+    fn a_finite_cgroup_with_missing_usage_invalidates_the_whole_headroom_estimate() {
+        for scopes in [
+            [(1024, Some(1)), (256, None)],
+            [(256, None), (1024, Some(1))],
+            [(1024, None), (256, Some(1))],
+        ] {
+            let (limit, remaining) = v2_memory_bounds(scopes.into_iter());
+            assert_eq!((limit, remaining), (Some(256), None));
+            assert_eq!(memory_within_limits(2048, limit, remaining), 0);
+        }
+        assert_eq!(v2_memory_bounds(std::iter::empty()), (None, None));
+        assert_eq!(
+            v2_memory_bounds([(1024, Some(980)), (256, Some(1))].into_iter()),
+            (Some(256), Some(44))
+        );
     }
 
     #[test]
