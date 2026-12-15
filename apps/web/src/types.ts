@@ -344,6 +344,14 @@ export interface ProfileInfo {
   available: boolean;
 }
 
+export interface MemoryCapacity {
+  visible_total_bytes: number | null;
+  cgroup_status: 'limited' | 'no_visible_limit' | 'unresolved' | 'not_recorded';
+  cgroup_limit_bytes: number | null;
+  cgroup_remaining_bytes: number | null;
+  headroom_bytes: number | null;
+}
+
 export interface Inventory {
   platform: {
     scope: string;

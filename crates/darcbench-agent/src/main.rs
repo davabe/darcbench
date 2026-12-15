@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use darcbench_inventory::{Inventory, RedactionPolicy};
+use darcbench_inventory::{memory::format_bytes as human_bytes, Inventory, RedactionPolicy};
 use darcbench_protocol::RunState;
 use darcbench_report::{verify_offline, AgentKey};
 use tokio_util::sync::CancellationToken;
@@ -309,20 +309,6 @@ fn print_welcome(style: &Style, state_dir: &std::path::Path) {
     println!();
 }
 
-/// Bytes in the largest unit that keeps the number readable.
-///
-/// An operator deciding whether to let a benchmark write to their production
-/// disk should not have to count digits in `2147483648`.
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: [(&str, u64); 3] = [("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)];
-    for (label, scale) in UNITS {
-        if bytes >= scale {
-            return format!("{:.1} {label}", bytes as f64 / scale as f64);
-        }
-    }
-    format!("{bytes} bytes")
-}
-
 fn doctor(
     cli: &Cli,
     style: &Style,
@@ -359,6 +345,7 @@ fn doctor(
                 "proc_stat_cpus": inventory.cpu.proc_stat_cpu_count,
                 "cgroup_cpu_quota": inventory.platform.cgroup_cpu_limit,
                 "cgroup_cpu_budgets": inventory.platform.cgroup_cpu_budgets,
+                "memory_capacity": inventory.memory_capacity(),
                 "memory_plan": memory_plan,
                 "modules": plan.modules(),
                 "preflight": result,
@@ -420,13 +407,9 @@ fn doctor(
             &format!("{margin:.1} °C (lowest paired sensor)"),
         );
     }
-    row(
-        "memory",
-        &format!(
-            "{:.1} GiB",
-            inventory.memory.total_bytes as f64 / 1024.0_f64.powi(3)
-        ),
-    );
+    for (label, value) in inventory.memory_capacity().labels() {
+        row(label, &value);
+    }
     println!();
 
     println!(
@@ -587,6 +570,7 @@ fn inspect(cli: &Cli, include_sensitive: bool) -> Result<i32> {
         darcbench_inventory::redact::with_policy(policy, || serde_json::to_value(&inventory))?;
     let payload = serde_json::json!({
         "inventory": value,
+        "memory_capacity": inventory.memory_capacity(),
         "redacted": !include_sensitive,
         "performance_digest": inventory.performance_digest(),
     });

@@ -11,7 +11,7 @@ import {
 } from './components';
 import { RunComparisonPanel } from './comparison';
 import { CategoryBalancePanel } from './radar';
-import type { AgentMeta, Inventory, PreflightCompleted, ProfileInfo } from './types';
+import type { AgentMeta, Inventory, MemoryCapacity, PreflightCompleted, ProfileInfo } from './types';
 import { useRunStream } from './useRunStream';
 
 type Phase = 'connecting' | 'ready' | 'error';
@@ -22,11 +22,29 @@ function quotaDescription({ platform, gaps }: Inventory): string {
   return platform.cgroup_cpu_budgets?.length === 0 ? 'No visible limit' : 'Not recorded';
 }
 
+function amount(bytes?: number | null): string {
+  if (bytes == null || bytes < 0) return 'Unavailable';
+  for (const [unit, power] of [['GiB', 3], ['MiB', 2], ['KiB', 1]] as const) {
+    if (bytes >= 1024 ** power) return `${(bytes / 1024 ** power).toFixed(1)} ${unit}`;
+  }
+  return `${bytes} bytes`;
+}
+
+function memoryLimit(capacity?: MemoryCapacity): string {
+  switch (capacity?.cgroup_status) {
+    case 'limited': return amount(capacity.cgroup_limit_bytes);
+    case 'no_visible_limit': return 'No visible limit';
+    case 'unresolved': return 'Unresolved';
+    default: return 'Not recorded';
+  }
+}
+
 export default function App() {
   const [phase, setPhase] = useState<Phase>('connecting');
   const [error, setError] = useState<string | null>(null);
   const [meta, setMeta] = useState<AgentMeta | null>(null);
   const [inventory, setInventory] = useState<Inventory | null>(null);
+  const [capacity, setCapacity] = useState<MemoryCapacity>();
   const [profiles, setProfiles] = useState<ProfileInfo[]>([]);
   const [selected, setSelected] = useState<string>('quick');
   const [canControl, setCanControl] = useState(false);
@@ -58,6 +76,7 @@ export default function App() {
         setMeta(agentMeta);
         setProfiles(profileList);
         setInventory(inv.inventory);
+        setCapacity(inv.memory_capacity);
         const active = runs.find((run) => ['created', 'preflight', 'running', 'finalizing'].includes(run.state));
         const firstAvailable = profileList.find((p) => p.available);
         setCanControl(Boolean(token));
@@ -188,8 +207,16 @@ export default function App() {
               <dd>{quotaDescription(inventory)}</dd>
             </div>
             <div>
-              <dt>Memory</dt>
-              <dd>{(inventory.memory.total_bytes / 1024 ** 3).toFixed(1)} GiB</dd>
+              <dt>Visible RAM</dt>
+              <dd>{amount(capacity ? capacity.visible_total_bytes : inventory.memory.total_bytes || null)}</dd>
+            </div>
+            <div>
+              <dt>cgroup RAM cap</dt>
+              <dd>{memoryLimit(capacity)}</dd>
+            </div>
+            <div>
+              <dt>RAM headroom</dt>
+              <dd>{amount(capacity?.headroom_bytes)}</dd>
             </div>
             <div>
               <dt>Scope</dt>
@@ -207,11 +234,10 @@ export default function App() {
               <dd>{inventory.cpu.governor ?? 'not exposed'}</dd>
             </div>
           </dl>
-          {inventory.platform.scope === 'container' && (
-            <p className="muted">
-              Measurements describe the resources available inside this container.
-            </p>
-          )}
+          <p className="muted">
+            System counters can include work outside the benchmark’s cgroup. RAM headroom reflects
+            available memory and visible cgroup limits at inventory time, before benchmark reserves.
+          </p>
           {inventory.software.production_signals.length > 0 && (
             <p className="muted">
               Production signals include {inventory.software.production_signals.join(', ')}.

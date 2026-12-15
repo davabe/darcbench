@@ -116,6 +116,16 @@ assert d['affinity_cpus']==c.get('affinity_cpu_count')
 assert d['proc_stat_cpus']==c.get('proc_stat_cpu_count')
 assert d['cgroup_cpu_budgets']==p.get('cgroup_cpu_budgets')
 assert d['cgroup_cpu_quota']==p['cgroup_cpu_limit']
+capacity=i['memory_capacity']
+assert capacity['visible_total_bytes']==i['inventory']['memory']['total_bytes']
+assert d['memory_capacity']['cgroup_status']==capacity['cgroup_status']
+assert d['memory_capacity']['cgroup_limit_bytes']==capacity['cgroup_limit_bytes']==p['cgroup_mem_limit_bytes']
+if capacity['cgroup_status']=='limited' and capacity['cgroup_remaining_bytes'] is not None:
+    assert capacity['headroom_bytes']==min(i['inventory']['memory']['available_bytes'],p['cgroup_mem_available_bytes'])
+elif capacity['cgroup_status']=='no_visible_limit':
+    assert capacity['headroom_bytes']==i['inventory']['memory']['available_bytes']
+else:
+    assert capacity['headroom_bytes'] is None
 "
 
 # --- full run --------------------------------------------------------------

@@ -364,6 +364,7 @@ async fn inventory(
 
     Ok(Json(serde_json::json!({
         "inventory": value,
+        "memory_capacity": inventory.memory_capacity(),
         "redacted": policy == RedactionPolicy::Redact,
         "performance_digest": inventory.performance_digest(),
     })))

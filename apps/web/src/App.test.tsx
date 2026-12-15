@@ -29,6 +29,7 @@ function json(body: unknown, status = 200) {
 
 /** The agent, as far as the dashboard's startup can see it. */
 function agent({ sessionStatus = 200, active = false, inventory = null as object | null,
+  capacity = undefined as object | undefined,
   preview = preflightCompleted(0) as PreflightCompleted,
   startStatus = 202, previewStatus = 200 } = {}) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -43,7 +44,7 @@ function agent({ sessionStatus = 200, active = false, inventory = null as object
       case '/api/v1/profiles':
         return json({ profiles: PROFILES });
       case '/api/v1/inventory':
-        return json({ inventory, redacted: true, performance_digest: '' });
+        return json({ inventory, memory_capacity: capacity, redacted: true, performance_digest: '' });
       case '/api/v1/preflight':
         return previewStatus === 200 ? json(preview) : json({ message: 'Plan rejected' }, previewStatus);
       case '/api/v1/runs':
@@ -90,6 +91,30 @@ describe('startup', () => {
     expect(fact('System CPU counters')).toBe('64');
     expect(fact('Physical cores')).toBe('4');
     expect(fact('cgroup CPU limit')).toBe(label);
+    expect(fact('Visible RAM')).toBe('1.0 GiB');
+    expect(fact('cgroup RAM cap')).toBe('Not recorded');
+    expect(fact('RAM headroom')).toBe('Unavailable');
+  });
+
+  it.each([
+    ['limited', 256 * 2 ** 20, 127 * 2 ** 20, '256.0 MiB', '127.0 MiB'],
+    ['limited', 0, 0, '0 bytes', '0 bytes'],
+    ['limited', 2 ** 20, null, '1.0 MiB', 'Unavailable'],
+    ['unresolved', null, null, 'Unresolved', 'Unavailable'],
+    ['no_visible_limit', null, 4 * 2 ** 30, 'No visible limit', '4.0 GiB'],
+  ] as const)('separates visible RAM, cap and snapshot headroom (%s, %s)', async (status, cap, remaining, label, free) => {
+    vi.stubGlobal('fetch', agent({
+      inventory: { platform: { scope: 'container' }, cpu: { logical_cpus: 1 },
+        memory: { total_bytes: 8 * 2 ** 30 }, software: { production_signals: [] }, gaps: [] },
+      capacity: { visible_total_bytes: 8 * 2 ** 30, cgroup_status: status, cgroup_limit_bytes: cap, headroom_bytes: remaining },
+    }));
+    await renderApp();
+    await screen.findByText('This machine');
+    const fact = (name: string) => screen.getByText(name).nextElementSibling?.textContent;
+    expect(fact('Visible RAM')).toBe('8.0 GiB');
+    expect(fact('cgroup RAM cap')).toBe(label);
+    expect(fact('RAM headroom')).toBe(free);
+    expect(screen.getByText(/before benchmark reserves/)).toBeTruthy();
   });
 
   it('exchanges the token for a session before anything else, then scrubs it from the URL', async () => {

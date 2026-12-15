@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{parse_kv, read_file, Gap};
+use crate::{parse_kv, platform::PresenceTracked, read_file, Gap, Inventory};
 
 fn kib_bytes(value: &str) -> Option<u64> {
     let mut fields = value.split_whitespace();
@@ -49,6 +49,13 @@ impl MemoryInfo {
             String::new()
         });
         let fields = parse_kv(&raw, ':');
+        let usage = MemoryUsage::parse(&raw);
+        if !usage.memory_observed && !gaps.iter().any(|g| g.field == "memory") {
+            gaps.push(Gap {
+                field: "memory.available_bytes".into(),
+                reason: "missing or inconsistent MemTotal and MemAvailable pair".into(),
+            });
+        }
         let get = |key: &str| -> u64 {
             fields
                 .iter()
@@ -65,8 +72,8 @@ impl MemoryInfo {
         };
 
         Self {
-            total_bytes: get("MemTotal"),
-            available_bytes: get("MemAvailable"),
+            total_bytes: usage.total_bytes,
+            available_bytes: usage.available_bytes,
             free_bytes: get("MemFree"),
             buffers_bytes: get("Buffers"),
             cached_bytes: get("Cached"),
@@ -91,6 +98,94 @@ impl MemoryInfo {
     pub fn swap_used_bytes(&self) -> u64 {
         self.swap_total_bytes.saturating_sub(self.swap_free_bytes)
     }
+}
+
+/// A point-in-time explanation of the memory bound before workload and
+/// evidence reserves. Keep it separate from the signed inventory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct MemoryCapacity {
+    pub visible_total_bytes: Option<u64>,
+    pub cgroup_status: CgroupStatus,
+    pub cgroup_limit_bytes: Option<u64>,
+    pub cgroup_remaining_bytes: Option<u64>,
+    pub headroom_bytes: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CgroupStatus {
+    Limited,
+    NoVisibleLimit,
+    Unresolved,
+    NotRecorded,
+}
+
+impl Inventory {
+    pub fn memory_capacity(&self) -> MemoryCapacity {
+        use CgroupStatus::*;
+        let p = &self.platform;
+        let limit = p.cgroup_mem_limit_bytes;
+        let remaining = p.cgroup_mem_available_bytes.value();
+        let group_gap = self
+            .gaps
+            .iter()
+            .any(|g| g.field == "platform.cgroup_mem_available_bytes");
+        let status = match (limit, &p.cgroup_mem_available_bytes) {
+            _ if p.cgroup_mem_unresolved => Unresolved,
+            (Some(cap), PresenceTracked::Present(Some(n))) if *n > cap => Unresolved,
+            (Some(_), _) => Limited,
+            (None, PresenceTracked::Present(Some(_))) => Unresolved,
+            (None, _) if group_gap => Unresolved,
+            (None, PresenceTracked::Missing) => NotRecorded,
+            (None, PresenceTracked::Present(None)) => NoVisibleLimit,
+        };
+        let visible = (self.memory.total_bytes > 0).then_some(self.memory.total_bytes);
+        let host_known = visible.is_some()
+            && self.memory.available_bytes <= self.memory.total_bytes
+            && !self
+                .gaps
+                .iter()
+                .any(|g| matches!(g.field.as_str(), "memory" | "memory.available_bytes"));
+        let usage = (status == Limited && !group_gap)
+            .then_some(remaining)
+            .flatten();
+        let known = host_known && (status == NoVisibleLimit || usage.is_some());
+        MemoryCapacity {
+            visible_total_bytes: visible,
+            cgroup_status: status,
+            cgroup_limit_bytes: (status == Limited).then_some(limit).flatten(),
+            cgroup_remaining_bytes: usage,
+            headroom_bytes: known
+                .then(|| p.effective_available_memory(self.memory.checked_available_bytes())),
+        }
+    }
+}
+
+impl MemoryCapacity {
+    /// Shared labels for the local CLI and the offline HTML report.
+    pub fn labels(&self) -> [(&'static str, String); 3] {
+        let amount = |n: Option<u64>| n.map(format_bytes).unwrap_or_else(|| "unavailable".into());
+        let limit = match self.cgroup_status {
+            CgroupStatus::Limited => amount(self.cgroup_limit_bytes),
+            CgroupStatus::NoVisibleLimit => "no visible limit".into(),
+            CgroupStatus::Unresolved => "unresolved".into(),
+            CgroupStatus::NotRecorded => "not recorded".into(),
+        };
+        [
+            ("visible RAM", amount(self.visible_total_bytes)),
+            ("cgroup RAM cap", limit),
+            ("RAM headroom", amount(self.headroom_bytes)),
+        ]
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    for (label, scale) in [("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)] {
+        if bytes >= scale {
+            return format!("{:.1} {label}", bytes as f64 / scale as f64);
+        }
+    }
+    format!("{bytes} bytes")
 }
 
 /// Just the memory fields telemetry reports, parsed without allocating.
@@ -195,6 +290,52 @@ mod tests {
         assert_eq!(usage.available_bytes, 8_000_000 * 1024);
         assert_eq!(usage.used_bytes(), (16_266_152 - 8_000_000) * 1024);
         assert_eq!(usage.swap_used_bytes(), 0);
+    }
+
+    #[test]
+    fn observed_headroom_is_bounded_and_unknown_limits_stay_unknown() {
+        let mut inv = Inventory::collect();
+        inv.gaps.clear();
+        inv.memory.total_bytes = 8 << 30;
+        inv.memory.available_bytes = 128 << 20;
+        inv.platform.cgroup_mem_unresolved = false;
+        inv.platform.cgroup_mem_limit_bytes = None;
+        inv.platform.cgroup_mem_available_bytes = PresenceTracked::Missing;
+        assert_eq!(
+            inv.memory_capacity().cgroup_status,
+            CgroupStatus::NotRecorded
+        );
+        assert_eq!(inv.memory_capacity().headroom_bytes, None);
+        inv.platform.cgroup_mem_available_bytes = None.into();
+        assert_eq!(
+            inv.memory_capacity().cgroup_status,
+            CgroupStatus::NoVisibleLimit
+        );
+        assert_eq!(inv.memory_capacity().headroom_bytes, Some(128 << 20));
+        inv.platform.cgroup_mem_limit_bytes = Some(256 << 20);
+        assert_eq!(inv.memory_capacity().cgroup_status, CgroupStatus::Limited);
+        assert_eq!(inv.memory_capacity().headroom_bytes, None);
+        for bytes in [0, 4096, 256 << 20] {
+            inv.platform.cgroup_mem_available_bytes = Some(bytes).into();
+            let capacity = inv.memory_capacity();
+            assert_eq!(capacity.cgroup_remaining_bytes, Some(bytes));
+            assert_eq!(capacity.headroom_bytes, Some(bytes.min(128 << 20)));
+        }
+        inv.platform.cgroup_mem_available_bytes = Some(257 << 20).into();
+        assert_eq!(
+            inv.memory_capacity().cgroup_status,
+            CgroupStatus::Unresolved
+        );
+        assert_eq!(inv.memory_capacity().headroom_bytes, None);
+        inv.platform.cgroup_mem_available_bytes = Some(256 << 20).into();
+        inv.platform.cgroup_mem_unresolved = true;
+        assert_eq!(inv.memory_capacity().headroom_bytes, None);
+        inv.platform.cgroup_mem_unresolved = false;
+        inv.gaps.push(Gap {
+            field: "memory.available_bytes".into(),
+            reason: "fixture".into(),
+        });
+        assert_eq!(inv.memory_capacity().headroom_bytes, None);
     }
 
     #[test]

@@ -14,7 +14,7 @@
  * 4. `EventSource` cannot set headers, so the SSE stream rides the cookie.
  */
 
-import type { AgentMeta, Inventory, PreflightCompleted, ProfileInfo, RunComparison, RunListEntry } from './types';
+import type { AgentMeta, Inventory, MemoryCapacity, PreflightCompleted, ProfileInfo, RunComparison, RunListEntry } from './types';
 
 // The proxy strips its mount path upstream. Resolve every endpoint, including
 // SSE and downloads, relative to the page so it stays inside that mount.
@@ -76,7 +76,7 @@ export const api = {
     return request<AgentMeta>(`${API}/meta`);
   },
 
-  async inventory(): Promise<{ inventory: Inventory; redacted: boolean; performance_digest: string }> {
+  async inventory(): Promise<{ inventory: Inventory; memory_capacity?: MemoryCapacity; redacted: boolean; performance_digest: string }> {
     return request(`${API}/inventory`);
   },
 

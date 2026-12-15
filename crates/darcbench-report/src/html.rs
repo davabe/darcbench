@@ -426,6 +426,7 @@ pub fn render(bundle: &Bundle) -> String {
 
     // --- environment --------------------------------------------------------
     let env = &bundle.environment;
+    let [visible_ram, cgroup_cap, ram_headroom] = env.memory_capacity().labels();
     html.push_str("<section><h2>Environment</h2><table><tbody>");
     let rows: Vec<(&str, String)> = vec![
         ("Scope", format!("{:?}", env.platform.scope)),
@@ -471,13 +472,9 @@ pub fn render(bundle: &Bundle) -> String {
             "Governor",
             env.cpu.governor.clone().unwrap_or_else(|| "unknown".into()),
         ),
-        (
-            "Memory",
-            format!(
-                "{:.1} GiB",
-                env.memory.total_bytes as f64 / 1024.0_f64.powi(3)
-            ),
-        ),
+        visible_ram,
+        cgroup_cap,
+        ram_headroom,
         (
             "Kernel",
             env.platform
@@ -513,7 +510,7 @@ pub fn render(bundle: &Bundle) -> String {
             escape(value.trim())
         ));
     }
-    html.push_str("</tbody></table>");
+    html.push_str("</tbody></table><p class=\"note\">Visible RAM and system telemetry can span a larger scope than the benchmark. RAM headroom uses MemAvailable and the remaining capacity of each visible cgroup at inventory time, before benchmark reserves.</p>");
     if !env.gaps.is_empty() {
         html.push_str("<p class=\"note\">Undetermined: ");
         html.push_str(
@@ -1358,6 +1355,27 @@ mod tests {
         assert_eq!(escape(r#"" onload="x"#), "&quot; onload=&quot;x");
         assert_eq!(escape("a & b"), "a &amp; b");
         assert_eq!(escape("it's"), "it&#x27;s");
+    }
+
+    #[test]
+    fn memory_visibility_does_not_override_the_tightest_constraint() {
+        let mut b = bundle();
+        b.environment.gaps.clear();
+        b.environment.memory.total_bytes = 8 << 30;
+        b.environment.memory.available_bytes = 6 << 30;
+        b.environment.platform.cgroup_mem_unresolved = false;
+        b.environment.platform.cgroup_mem_limit_bytes = Some(256 << 20);
+        b.environment.platform.cgroup_mem_available_bytes = Some(128 << 20).into();
+        let html = render(&b);
+        for fact in [
+            "visible RAM</th><td>8.0 GiB",
+            "cgroup RAM cap</th><td>256.0 MiB",
+            "RAM headroom</th><td>128.0 MiB",
+        ] {
+            assert!(html.contains(fact), "{fact}");
+        }
+        b.environment.platform.cgroup_mem_available_bytes = None.into();
+        assert!(render(&b).contains("RAM headroom</th><td>unavailable"));
     }
 
     #[test]
