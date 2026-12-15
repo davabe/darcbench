@@ -71,3 +71,17 @@ and replay decisions. It cannot estimate a cancellation rate, establish
 the optimal margin or quantify physical performance. Host pressure and
 a change to a guest limit can have different causes. Keep v3 and v4
 field series separate. The provisional score model is unchanged.
+
+## Partial-run replay
+
+A separate signed fixture cancels after CPU and memory, before storage.
+Quick with a 512 MiB file projects 64 seconds and 4,122,624 bytes of
+resident evidence. With a 2 GiB file these become 67 seconds and
+4,141,056 bytes. The initial v4 reader accepted either pair when the
+file was never created, even with a signed preview of 512 MiB and a
+logical write budget of 5,312 MiB. The updated reader derives the
+fixture from the preview after subtracting any fixed allowances for
+other modules. It rejects the second pair for that preview. Both
+streaming and in-memory replay exercise the same signed cases in
+[`v4_cancelled_before_storage`](../../crates/darcbench-report/src/event_log.rs).
+Without the event log a cancelled bundle can still lack the footprint.

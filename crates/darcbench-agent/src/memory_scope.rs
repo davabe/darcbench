@@ -1,4 +1,4 @@
-//! Interpret the frozen v3 working sets against the allowed data caches.
+//! Interpret the frozen working sets against the allowed data caches.
 //! Only the coordinator observes sysfs. The timed kernels remain portable.
 
 use darcbench_inventory::cpu::{domains::CacheDomains, CpuInfo};

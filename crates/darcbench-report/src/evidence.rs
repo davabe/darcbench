@@ -2222,6 +2222,31 @@ pub(crate) mod contract_tests {
             {
                 let mut storage = fixture("storage.mixed");
                 storage.context["plan"]["fixture_bytes"] = (n(1) << 20).into();
+                let footprint = catalogue
+                    .iter()
+                    .filter(|entry| {
+                        entry["id"] != "storage.mixed"
+                            && b.run.modules.iter().any(|m| entry["id"] == m.id.as_str())
+                    })
+                    .map(|entry| entry["max_bytes_written"].as_u64().unwrap())
+                    .sum::<u64>();
+                // The 64 MiB planning floor cannot pass admission. Use a
+                // 512 MiB fixture in the same one-second fill band here.
+                let mut preview = darcbench_protocol::events::PreflightCompleted {
+                    risk: darcbench_protocol::events::RiskClass::HeavyLoad,
+                    passed: true,
+                    findings: vec![],
+                    estimated_duration_s: n(3) * n(4),
+                    estimated_bytes_written: footprint + (n(1).max(512) << 20),
+                    estimated_network_bytes: 0,
+                    estimated_peak_memory_bytes: 16 << 30,
+                    estimated_write_volume_bytes: 0,
+                };
+                check_reservation(&b, Some(&preview)).unwrap();
+                preview.estimated_bytes_written -= 1;
+                assert!(check_reservation(&b, Some(&preview)).is_err(), "{line}");
+                preview.estimated_bytes_written = 0;
+                assert!(check_reservation(&b, Some(&preview)).is_err(), "{line}");
                 b.modules.push(storage);
                 check_reservation(&b, None).unwrap();
                 b.modules[1].context["plan"]["fixture_bytes"] = if n(1) == 64 {

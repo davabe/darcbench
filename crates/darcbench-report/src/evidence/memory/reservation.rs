@@ -13,6 +13,7 @@ struct Forecast {
     results_kib: u64,
     slots: u64,
     storage: bool,
+    other_scratch_bytes: u64,
 }
 
 impl Forecast {
@@ -54,12 +55,21 @@ impl Forecast {
             plan.stream_kib += scaled(costs[0]);
             plan.results_kib += scaled(costs[1]);
             plan.slots += scaled(costs[2]);
+            // The signed footprint sums the fixture and these fixed
+            // manifest allowances once, even for a repeated plan.
+            plan.other_scratch_bytes += match m.id.as_str() {
+                "php.runtime" => 64 << 10,
+                "node.runtime" => 1 << 20,
+                "deployment.container" => 176 << 20,
+                "wordpress.site" => 350 << 20,
+                _ => 0,
+            };
         }
         Some(plan)
     }
 
     fn matches(&self, bundle: &Bundle, bytes: u64, preflight: Option<&PreflightCompleted>) -> bool {
-        let fixture = bundle
+        let mut fixture = bundle
             .modules
             .iter()
             .find(|m| {
@@ -67,6 +77,18 @@ impl Forecast {
                     && matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
             })
             .and_then(|m| m.context.get("plan")?.get("fixture_bytes")?.as_u64());
+        if let Some(p) = preflight.filter(|_| self.storage) {
+            let Some(size) = p
+                .estimated_bytes_written
+                .checked_sub(self.other_scratch_bytes)
+            else {
+                return false;
+            };
+            if !crate::evidence::valid_storage_fixture(size) || fixture.is_some_and(|n| n != size) {
+                return false;
+            }
+            fixture = Some(size);
+        }
         let mut fill = match (self.storage, fixture) {
             (false, _) => 0..=0,
             (true, Some(size)) => {
@@ -76,8 +98,8 @@ impl Forecast {
                 }
                 seconds..=seconds
             }
-            // A cancelled run can end before storage. The signed preflight
-            // duration disambiguates the four possible fill estimates.
+            // A bundle without the event log can end before storage and
+            // lack both the fixture and the aggregate preflight footprint.
             (true, None) => 1..=4,
         };
         let target = bundle.run.cycle_target_minutes.map(|m| u64::from(m) * 60);

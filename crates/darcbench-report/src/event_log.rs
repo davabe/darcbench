@@ -1495,8 +1495,19 @@ mod tests {
                     continue;
                 }
                 if matches!(m.module.id.as_str(), "cpu.mixed" | "memory.bandwidth") {
-                    // These fixtures use Quick-sized targets, including in Endurance.
-                    work_ms += 50.0;
+                    // Include every confirmed probe in the fixture clock.
+                    // Older kernels use the Quick threshold, including in Endurance.
+                    work_ms += if let Some(probes) = m.context.get("calibration_probes") {
+                        probes[&metric.key]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .flat_map(|p| p["elapsed_ms"].as_array().unwrap())
+                            .map(|ms| ms.as_f64().unwrap())
+                            .sum::<f64>()
+                    } else {
+                        50.0
+                    };
                 } else if m.module.id.as_str() == "php.runtime" && metric.key != "startup.cold" {
                     // Two 100 ms calibration probes.
                     work_ms += 200.0;
@@ -1645,6 +1656,34 @@ mod tests {
             check_disclosed_resources(&b, &estimate),
             Err(LogError::Preflight)
         );
+    }
+
+    #[test]
+    fn v4_cancelled_before_storage_still_binds_the_fill_time_to_the_signed_footprint() {
+        use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
+        let mut b = quick_bundle(fixture("cpu.mixed"));
+        b.modules.push(fixture("memory.bandwidth"));
+        b.run.modules.push(b.modules[1].module.clone());
+        b.run.modules.push(fixture("storage.mixed").module);
+        b.run.state = RunState::Cancelled;
+        b.run.duration_ms = b.modules.iter().map(|m| m.duration_ms.ceil() as u64).sum();
+        let mut estimate = preflight();
+        estimate.estimated_write_volume_bytes /= 2;
+        // One second of storage fill at 512 MiB. A coherent pair for
+        // 2 GiB must still fail when the signed footprint is unchanged.
+        for (seconds, bytes, valid) in [(64, 4_122_624_u64, true), (67, 4_141_056, false)] {
+            estimate.estimated_duration_s = seconds;
+            b.modules[1].context["plan"]["evidence_reserve_bytes"] = bytes.into();
+            let result = signed_replay(b.clone(), &[estimate.clone()]).map(|_| ());
+            assert_eq!(
+                result,
+                if valid {
+                    Ok(())
+                } else {
+                    Err(LogError::Preflight)
+                }
+            );
+        }
     }
 
     #[test]

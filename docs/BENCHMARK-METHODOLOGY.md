@@ -418,8 +418,11 @@ The signed plan records `evidence_reserve_bytes` and `budget_bytes`.
 The verifier reconstructs the forecast from the requested module versions,
 repetition schedules, pass duration and cycle target. It checks the actual
 storage fixture when available. If a run ends before storage, a bundle
-alone permits one to four seconds for the initial fill. Event replay also
-checks the preflight duration and peak. The [forecast cases](../benchmarks/memory/reservation-v4.csv)
+alone permits one to four seconds for the initial fill. Event replay
+subtracts the other selected modules' fixed scratch allowances from the
+signed footprint. It checks the resulting fixture size, fill time, plan
+duration and peak even when the storage attempt never starts.
+The [forecast cases](../benchmarks/memory/reservation-v4.csv)
 cover all eleven modules, including single-pass and Endurance estimates.
 The forecast is an allowance and cannot predict other activity. The
 independent live checks remain in force.
