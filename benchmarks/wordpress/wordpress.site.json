@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "wordpress.site",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "title": "WordPress site",
   "purpose": "Measure what a WordPress page costs on this machine - cold, warm, an archive and the admin dashboard - against a WordPress and MariaDB this agent creates in containers and destroys when the module ends.",
   "category": "web",
@@ -17,7 +17,7 @@
     "Local process and cgroup visibility, with memory, swap and PID controls available for container launches",
     "Docker on /var/run/docker.sock (Engine 28+ for published ports) or local Podman, with MariaDB, WordPress and WP-CLI preloaded by digest",
     "3 GiB of free memory for MariaDB, WordPress and one simultaneous WP-CLI container",
-    "About 350 MB in the container runtime's storage for the WordPress volume"
+    "350 MiB in the local container store for the WordPress volume plus a 2 GiB reserve"
   ],
   "max_bytes_written": 367001600,
   "max_network_bytes": 0,

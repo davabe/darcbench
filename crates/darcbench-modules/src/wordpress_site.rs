@@ -95,7 +95,7 @@ use crate::module::{
 use crate::wordpress_fixture::{Fixture, FixtureSize, FIXTURE_VERSION};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "2.0.1";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -292,7 +292,7 @@ impl WordpressSite {
                     "Docker on /var/run/docker.sock (Engine 28+ for published ports) or local Podman, with MariaDB, WordPress and WP-CLI preloaded by digest".into(),
                     "3 GiB of free memory for MariaDB, WordPress and one simultaneous WP-CLI container"
                         .into(),
-                    "About 350 MB in the container runtime's storage for the WordPress volume"
+                    "350 MiB in the local container store for the WordPress volume plus a 2 GiB reserve"
                         .into(),
                 ],
                 // WordPress is the one entry in the image allow-list that is
@@ -300,7 +300,7 @@ impl WordpressSite {
                 // serving, and a tmpfs is visible to exactly one container. So
                 // this writes to the daemon's storage, like
                 // `deployment.container` and for a different reason.
-                max_bytes_written: 350 * 1024 * 1024,
+                max_bytes_written: crate::container::space::WORDPRESS.total(),
                 max_network_bytes: 0,
                 cleanup: "The module removes its containers, anonymous volume and network, including on failure. After a crash or daemon outage, check the per-run label com.getdarc.darcbench.run and confirm the run has stopped before removing leftovers.".into(),
                 validation: vec![
@@ -407,6 +407,7 @@ impl BenchmarkModule for WordpressSite {
         let runtime = Runtime::discover(reporter).map_err(not_measured)?;
         runtime.require_loopback().map_err(not_measured)?;
         images.ensure_present(&runtime)?;
+        runtime.check_storage(crate::container::space::WORDPRESS, None)?;
         runtime.probe_limits(images.database)?;
         let run_id = runtime.id();
         let network = runtime.create_network().map_err(not_measured)?;
@@ -503,6 +504,9 @@ impl WordpressSite {
         // the image's entrypoint is still writing `wp-config.php` fails with
         // `Strange wp-config.php file`, which is a true statement about a file
         // that was about to be finished.
+        // Database bootstrap can take minutes. Refresh the volume budget
+        // immediately before the web image populates its shared directory.
+        runtime.check_storage(crate::container::space::WORDPRESS, None)?;
         let web = Sandbox::launch_with(
             runtime,
             images.web,

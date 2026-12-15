@@ -71,8 +71,10 @@ use crate::runtime_exec::{self, ContainerClient, ExecError, Interpreter};
 mod credentials;
 mod limits;
 mod podman;
+pub(crate) mod space;
 use credentials::Credentials;
 use darcbench_inventory::ContainerLimits;
+pub use space::StoragePlan;
 
 /// Container runtimes this agent will execute, in preference order.
 ///
@@ -607,6 +609,13 @@ pub enum ContainerError {
     PodmanStore(&'static str),
     #[error("could not verify the container's memory, swap and PID limits in local cgroups. Check controller delegation and process visibility before benchmarking")]
     UnverifiedLimits,
+    #[error("cannot confirm writable capacity on the local container store. Check the engine data root, temporary directories, storage driver and mounts before retrying")]
+    StorageUnknown,
+    #[error("a workload filesystem needs {required_mib} MiB plus a 2 GiB reserve. Only {available_mib} MiB are available")]
+    StorageSpace {
+        required_mib: u64,
+        available_mib: u64,
+    },
     #[error("the container started but published no loopback port for {port}/tcp")]
     NoPort { port: u16 },
     #[error(

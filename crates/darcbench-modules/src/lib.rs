@@ -83,6 +83,9 @@ pub use registry::Registry;
 /// Individual modules can impose tighter budgets.
 pub const MEMORY_BLOCK_SHARE: f64 = 0.60;
 
+/// Minimum free space to leave on each filesystem used for workload data.
+pub const MIN_FREE_BYTES: u64 = 2 << 30;
+
 /// ADR-0011 and ADR-0012 select ring for both sides of the TLS workload.
 /// Rustls 0.23.48 deprecated this provider because it lacks post-quantum
 /// algorithms. Changing the provider changes the handshake being measured

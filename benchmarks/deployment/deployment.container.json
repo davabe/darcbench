@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "deployment.container",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "title": "Container deployment",
   "purpose": "Measure what a deploy costs on this machine: building an image with a cold and a warm layer cache, writing it out and reading it back, and starting a container until it answers.",
   "category": "deployment",
@@ -17,9 +17,9 @@
     "Local process and cgroup visibility, with memory, swap and PID controls available for container launches",
     "Docker on /var/run/docker.sock (Engine 28+ for published ports) or local Podman, with BusyBox for the startup and health phases preloaded by digest",
     "1 GiB of free memory for the startup and health containers, run one at a time",
-    "About 72 MiB of free space in the daemon's storage and the scratch directory"
+    "96 MiB for the image store, 48 MiB for scratch and up to 32 MiB for staging, plus a 2 GiB reserve per filesystem"
   ],
-  "max_bytes_written": 75497472,
+  "max_bytes_written": 184549376,
   "max_network_bytes": 0,
   "required_capabilities": [],
   "safety": {

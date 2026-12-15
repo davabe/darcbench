@@ -116,7 +116,7 @@ const MIXED_READ_SHARE: u64 = 70;
 
 /// Keep the v2 preflight envelope and enforce it per module pass.
 const ASSUMED_WRITE_MIB_S: u64 = 600;
-const FREE_MARGIN: u64 = 2 << 30;
+const FREE_MARGIN: u64 = crate::MIN_FREE_BYTES;
 
 // ---------------------------------------------------------------------------
 // Access patterns

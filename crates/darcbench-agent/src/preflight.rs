@@ -20,7 +20,7 @@ use darcbench_protocol::events::{PreflightCompleted, PreflightFinding, RiskClass
 use darcbench_protocol::{ModuleId, Profile};
 
 /// Free space below which no write-capable module may start.
-pub(crate) const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) use darcbench_modules::MIN_FREE_BYTES;
 
 /// Load average per CPU above which the machine is considered already busy.
 const BUSY_LOAD_PER_CPU: f64 = 0.70;
@@ -140,6 +140,11 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
         .map(|target| plan.project(target))
         .unwrap_or_default();
     let mut estimated_bytes_written = 0u64;
+    // The unlinked fixture and private deployment workspace disappear at
+    // their respective module boundaries. A failed deployment cleanup stops
+    // the run. Other scratch data can stay until run cleanup.
+    let mut retained_scratch = 0u64;
+    let mut transient_scratch = 0u64;
     let scratch_free = input
         .params
         .scratch_dir
@@ -202,13 +207,30 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
                 });
             }
         }
-        estimated_bytes_written += if id.as_str() == storage_mixed::MODULE_ID {
+        let footprint = if id.as_str() == storage_mixed::MODULE_ID {
             let plan = storage_mixed::Plan::for_free_space(scratch_free);
             storage = Some(plan);
             plan.fixture_bytes
         } else {
             manifest.max_bytes_written
         };
+        estimated_bytes_written += footprint;
+        if let Some(plan) = darcbench_modules::container::StoragePlan::for_module(id.as_str()) {
+            transient_scratch = transient_scratch.max(plan.scratch);
+            findings.push(PreflightFinding {
+                check: "container.storage".into(),
+                severity: Severity::Info,
+                message: format!(
+                    "`{id}` plans {} MiB in engine storage, {} MiB of scratch and up to {} MiB of image staging. The run checks the local engine paths before the workload. Shared filesystems need the combined budget plus a 2 GiB reserve.",
+                    plan.store >> 20, plan.scratch >> 20, plan.image_copy >> 20
+                ),
+                blocking: false,
+            });
+        } else if id.as_str() == storage_mixed::MODULE_ID {
+            transient_scratch = transient_scratch.max(footprint);
+        } else {
+            retained_scratch += footprint;
+        }
         estimated_network_bytes += manifest.max_network_bytes;
         // Volume *is* summed, unlike the memory peak: every byte a module writes
         // is a byte of flash endurance spent, and they accumulate across
@@ -300,7 +322,7 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             results.free,
             evidence.output,
             scratch_free,
-            estimated_bytes_written,
+            retained_scratch.saturating_add(transient_scratch),
             storage,
         );
     } else {
@@ -1041,6 +1063,61 @@ mod tests {
                 .findings
                 .iter()
                 .any(|f| f.check == "memory.allocation" && f.blocking));
+        }
+    }
+
+    #[test]
+    fn sequential_storage_and_deployment_need_the_larger_temporary_workspace() {
+        let registry = Registry::builtin();
+        let dir = std::env::temp_dir();
+        let mut params = quick_params(&dir);
+        let inv = quiet_inventory();
+        params.facts.free_scratch_bytes = Some(2352 << 20);
+        let mut modules = [
+            ModuleId::new("storage.mixed").unwrap(),
+            ModuleId::new("deployment.container").unwrap(),
+        ];
+        for _ in 0..2 {
+            let result = run(&input(&inv, &registry, &modules, &dir, &params));
+            assert_eq!(result.estimated_bytes_written, (294 + 176) << 20);
+            assert!(!result
+                .findings
+                .iter()
+                .any(|f| f.blocking && f.check == "storage.scratch_space"));
+            modules.reverse();
+        }
+    }
+
+    #[test]
+    fn engine_storage_is_disclosed_separately_from_scratch() {
+        let registry = Registry::builtin();
+        let dir = std::env::temp_dir();
+        let mut params = quick_params(&dir);
+        let inv = quiet_inventory();
+        for (id, free_mib, blocked) in [
+            ("wordpress.site", 1024, false),
+            ("deployment.container", 2048 + 47, true),
+            ("deployment.container", 2048 + 48, false),
+        ] {
+            let modules = [ModuleId::new(id).unwrap()];
+            params.facts.free_scratch_bytes = Some(free_mib << 20);
+            let outcome = run(&input(&inv, &registry, &modules, &dir, &params));
+            let requires_scratch = outcome
+                .findings
+                .iter()
+                .any(|f| f.check == "storage.scratch_space" && f.blocking);
+            assert_eq!(requires_scratch, blocked, "{id} {free_mib} MiB");
+            assert!(outcome
+                .findings
+                .iter()
+                .any(|f| f.check == "container.storage" && !f.blocking));
+            let declared = registry
+                .get(&modules[0])
+                .unwrap()
+                .manifest()
+                .max_bytes_written;
+            assert_eq!(outcome.estimated_bytes_written, declared);
+            assert!(outcome.estimated_write_volume_bytes >= declared);
         }
     }
 

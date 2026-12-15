@@ -246,7 +246,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             }
         }
         ("database.oltp", _) => oltp::comparability(version)?,
-        ("deployment.container", "1.0.1" | "1.0.2" | "2.0.0") => {
+        ("deployment.container", "1.0.1" | "1.0.2" | "2.0.0" | "2.0.1") => {
             const KEYS: &[&str] = &[
                 "runtime",
                 "runtime_version",
@@ -255,7 +255,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 "layers",
                 "sandbox",
             ];
-            if version == "2.0.0" {
+            if matches!(version, "2.0.0" | "2.0.1") {
                 KEYS
             } else {
                 &KEYS[..5]
@@ -336,7 +336,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "measured_reps",
             "latency_load_share",
         ],
-        ("wordpress.site", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0") => {
+        ("wordpress.site", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1") => {
             const KEYS: &[&str] = &[
                 "wordpress_image",
                 "wordpress_version",
@@ -353,7 +353,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 "capacity.workers",
             ];
             match version {
-                "2.0.0" => KEYS,
+                "2.0.0" | "2.0.1" => KEYS,
                 "1.1.0" => &KEYS[..12],
                 _ => &KEYS[..11],
             }
@@ -673,7 +673,7 @@ fn check(
                 match (id, version) {
                     ("network.transfer", "3.0.0") => network_v3::check(module, workload),
                     ("database.oltp", "2.0.0" | "2.1.0") => oltp::check(module),
-                    ("wordpress.site", "2.0.0") => wordpress::check(module),
+                    ("wordpress.site", "2.0.0" | "2.0.1") => wordpress::check(module),
                     _ => Ok(()),
                 }
             }
@@ -801,7 +801,7 @@ mod contracts {
                 ("roundtrip.unloaded_max", "ms", Lower, Single),
             ],
             ("database.oltp", _) => super::oltp::rules(version)?,
-            ("deployment.container", "1.0.1" | "1.0.2" | "2.0.0") => &[
+            ("deployment.container", "1.0.1" | "1.0.2" | "2.0.0" | "2.0.1") => &[
                 ("build.uncached", "s", Lower, Single),
                 ("build.cached", "s", Lower, Single),
                 ("cache.speedup", "x", Higher, Single),
@@ -837,7 +837,7 @@ mod contracts {
                 ("hash.password", "ops/s", Higher, Runtime),
                 ("startup.cold", "ms", Lower, Runtime),
             ],
-            ("wordpress.site", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0") => &[
+            ("wordpress.site", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1") => &[
                 ("origin.cold", "ms", Lower, Single),
                 ("origin.warm", "ms", Lower, Duration(9)),
                 ("database.archive", "ms", Lower, Duration(9)),

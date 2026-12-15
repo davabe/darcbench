@@ -73,7 +73,7 @@ use crate::module::{
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "2.0.1";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -270,7 +270,6 @@ impl DeploymentContainer {
         // this file, so this cannot fail in a built binary.
         #[allow(clippy::expect_used)]
         let id = ModuleId::new(MODULE_ID).expect("MODULE_ID is a valid module id");
-        let context_bytes = (LAYERS * FILES_PER_LAYER * FILE_BYTES) as u64;
         Self {
             manifest: ModuleManifest {
                 id,
@@ -286,14 +285,10 @@ impl DeploymentContainer {
                     crate::container::LIMITS_REQUIREMENT.into(),
                     "Docker on /var/run/docker.sock (Engine 28+ for published ports) or local Podman, with BusyBox for the startup and health phases preloaded by digest".into(),
                     "1 GiB of free memory for the startup and health containers, run one at a time".into(),
-                    "About 72 MiB of free space in the daemon's storage and the scratch directory"
+                    "96 MiB for the image store, 48 MiB for scratch and up to 32 MiB for staging, plus a 2 GiB reserve per filesystem"
                         .into(),
                 ],
-                // The context, the archive, and the image in the daemon's
-                // storage - roughly three copies of the context. Declared
-                // generously, because the disk-space guard refusing a run is a
-                // better outcome than a build filling somebody's root volume.
-                max_bytes_written: context_bytes * 4,
+                max_bytes_written: crate::container::space::DEPLOYMENT.total(),
                 max_network_bytes: 0,
                 cleanup: "The module removes its containers, generated image tag, build context and archive, including on failure. After a crash or daemon outage, check the per-run label com.getdarc.darcbench.run and confirm the run has stopped before removing leftovers.".into(),
                 validation: vec![
@@ -421,6 +416,7 @@ impl BenchmarkModule for DeploymentContainer {
         })?;
 
         let runtime = Runtime::discover(reporter).map_err(not_measured)?;
+        let storage = runtime.check_storage(crate::container::space::DEPLOYMENT, Some(scratch))?;
         // Never adopt a context or archive left in a caller's scratch root.
         // A pre-existing Dockerfile or symlink would cross the build boundary.
         let workspace = private_workspace(scratch, runtime.id()).map_err(|error| {
@@ -429,7 +425,7 @@ impl BenchmarkModule for DeploymentContainer {
         let context = workspace.join("context");
         let archive = workspace.join("image.tar");
         let tag = format!("darcbench-deploy:{}", runtime.id());
-        let outcome = self.measure(&runtime, &context, &archive, &tag);
+        let outcome = self.measure(&runtime, &context, &archive, &tag, &storage);
 
         // The owner label is checked even after a failed build or cancellation.
         runtime.remove_image(&tag);
@@ -457,7 +453,10 @@ impl DeploymentContainer {
         context: &Path,
         archive: &Path,
         tag: &str,
+        storage: &crate::container::space::StorageGuard,
     ) -> Result<ModuleOutput, ModuleError> {
+        use crate::container::space::NextWrite;
+
         let context_bytes = write_context(context).map_err(|error| {
             ModuleError::Precondition(format!(
                 "could not generate the build context in {}: {error}",
@@ -471,9 +470,14 @@ impl DeploymentContainer {
         // Cold. `--no-cache` rather than a fresh context, because a fresh
         // context would also change what is being built and the two builds
         // would not be the same build.
+        storage.recheck(NextWrite::Build)?;
         let uncached = timed(|| runtime.build(context, tag, true, BUILD_TIMEOUT));
-        let cached =
-            uncached.and_then(|_| timed(|| runtime.build(context, tag, false, BUILD_TIMEOUT)));
+        let cached = if uncached.is_some() {
+            storage.recheck(NextWrite::Build)?;
+            timed(|| runtime.build(context, tag, false, BUILD_TIMEOUT))
+        } else {
+            None
+        };
         if runtime.is_cancelled() {
             return Err(ModuleError::Cancelled);
         }
@@ -525,6 +529,7 @@ impl DeploymentContainer {
         // comparison across machines is throughput and the archive is the same
         // size on all of them.
         if uncached.is_some() {
+            storage.recheck(NextWrite::Export)?;
             if let Some(seconds) = timed(|| runtime.save_image(tag, archive, IMAGE_TIMEOUT)) {
                 let bytes = std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
                 push_rate(&mut metrics, IMAGE_SAVE, "Image write-out", bytes, seconds);
@@ -532,6 +537,7 @@ impl DeploymentContainer {
                 // The image has to be gone before it is loaded, or `load`
                 // recognises every layer and measures nothing.
                 if runtime.remove_image(tag) {
+                    storage.recheck(NextWrite::Import)?;
                     if let Some(seconds) = timed(|| runtime.load_image(archive, IMAGE_TIMEOUT)) {
                         push_rate(&mut metrics, IMAGE_LOAD, "Image extraction", bytes, seconds);
                     }
@@ -549,6 +555,7 @@ impl DeploymentContainer {
         // The other half of the deliverable, and for two commits it was
         // declared absent because it needs an image with something runnable in
         // it. It now has one.
+        storage.recheck(NextWrite::Startup)?;
         self.measure_startup(runtime, &mut metrics, &mut warnings);
         if runtime.is_cancelled() {
             return Err(ModuleError::Cancelled);
