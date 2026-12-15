@@ -329,7 +329,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 _ => KEYS,
             }
         }
-        ("network.transfer", "3.0.0") => &[
+        ("network.transfer", "3.0.0" | "4.0.0") => &[
             "module.version",
             "agent.build_target",
             "endpoints",
@@ -673,6 +673,13 @@ fn check(
             }
             counts.sampled_metrics += 1;
         }
+        if (id, version) == ("network.transfer", "4.0.0") && !network::partial_consistent(module) {
+            return Err(InconsistentMetric {
+                module_index,
+                metric_index: 0,
+                field: "context.transfer_partial",
+            });
+        }
         if (id, version) == ("database.cache", "2.2.0") && !cache::consistent(module) {
             return Err(InconsistentMetric {
                 module_index,
@@ -733,7 +740,7 @@ fn check(
                 };
                 contracts::check(module, module_index, workload, rules)?;
                 match (id, version) {
-                    ("network.transfer", "3.0.0") => network::check(module, workload),
+                    ("network.transfer", "3.0.0" | "4.0.0") => network::check(module, workload),
                     ("database.oltp", "2.0.0" | "2.1.0") => oltp::check(module),
                     ("wordpress.site", "2.0.0" | "2.0.1") => wordpress::check(module),
                     _ => Ok(()),
@@ -896,7 +903,7 @@ mod contracts {
                     ("health.to_serving", "ms", Lower, Duration(5)),
                 ]
             }
-            ("network.transfer", "3.0.0") => &[
+            ("network.transfer", "3.0.0" | "4.0.0") => &[
                 ("dns_resolve.mean", "ms", Lower, Network),
                 ("tcp_connect.mean", "ms", Lower, Network),
                 ("tcp_connect.jitter", "ms", Lower, Jitter),

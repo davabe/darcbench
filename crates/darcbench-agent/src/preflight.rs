@@ -366,23 +366,22 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
     // "this tool phones out" is exactly the thing somebody running an unfamiliar
     // binary on their server wants to be told first.
     if estimated_network_bytes > 0 {
-        let mut operators: Vec<&str> = darcbench_modules::network_endpoints::all()
+        let services = darcbench_modules::network_endpoints::all()
             .iter()
-            .map(|endpoint| endpoint.operator)
-            .collect();
-        operators.sort_unstable();
-        operators.dedup();
+            .map(|endpoint| format!("{} ({})", endpoint.operator, endpoint.host))
+            .collect::<Vec<_>>()
+            .join(", ");
         findings.push(PreflightFinding {
             check: "network.egress".into(),
             severity: Severity::Warning,
             message: format!(
                 "The agent can read up to {} MiB of HTTP responses from measurement \
-                 endpoints ({}). Actual traffic can be higher due to requests, DNS, TLS, \
+                 endpoints {services}. Actual traffic can be higher due to requests, DNS, TLS, \
                  transport overhead and read-ahead. The system resolver looks up fixed hostnames. \
-                 The endpoints can see your source IP. No results or inventory are uploaded. \
-                 Use `quick` or `standard-local` to avoid external transfers.",
+                 These services can see your source IP and may share Cloudflare infrastructure. \
+                 At most 70 downloads can be requested, with pacing and no retries. \
+                 No results or inventory are uploaded. Use `quick` or `standard-local` to avoid external transfers.",
                 estimated_network_bytes.div_ceil(1 << 20),
-                operators.join(", "),
             ),
             // Not blocking: measuring the network is the point of a network
             // module. It must be a disclosed choice, not a surprise.
@@ -1234,7 +1233,9 @@ mod tests {
         assert!(egress.message.contains("standard-local"));
         // The operator of every reachable host is named. A disclosure that says
         // "some traffic will occur" is not a disclosure.
+        assert!(egress.message.contains("no retries"));
         for endpoint in darcbench_modules::network_endpoints::all() {
+            assert!(egress.message.contains(endpoint.host));
             assert!(
                 egress.message.contains(endpoint.operator),
                 "{} is reachable but its operator is not named in the disclosure: {}",

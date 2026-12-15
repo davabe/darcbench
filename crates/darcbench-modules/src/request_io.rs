@@ -33,6 +33,10 @@ impl<'a> RequestDeadline<'a> {
         }
     }
 
+    pub(crate) fn now(self) -> Instant {
+        (self.now)()
+    }
+
     pub(crate) fn remaining(self) -> io::Result<Duration> {
         if self.reporter.is_cancelled() {
             // Interrupted is retryable inside write_all and rustls.

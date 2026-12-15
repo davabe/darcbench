@@ -429,7 +429,17 @@ impl Attempts {
                     return Err(LogError::Attempts);
                 }
                 if let Some(clock) = &mut self.sample_clock {
-                    let setup = if sample.warmup && sample.rep == 0 && self.sample_limit.is_some() {
+                    let setup = if current.is_some_and(|m| {
+                        m.module.id.as_str() == "network.transfer" && m.module.version == "4.0.0"
+                    }) {
+                        // V4 waits before the timed window of every download
+                        // group. The pause belongs to the module clock.
+                        match sample.metric_key.as_str() {
+                            "download.single" => 600.0,
+                            "download.multi" => 2400.0,
+                            _ => 0.0,
+                        }
+                    } else if sample.warmup && sample.rep == 0 && self.sample_limit.is_some() {
                         let result = current.ok_or(LogError::Attempts)?;
                         crate::evidence::calibration_floor_ms(
                             result,

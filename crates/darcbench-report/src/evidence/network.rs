@@ -1,7 +1,7 @@
-//! Version 3 stores the path observations and timed stream windows. Keep
-//! this reconstruction independent of the network client. A change to these
-//! bounds or to the meaning of a stream requires a new workload version.
-
+//! Frozen network contracts. Version 3 combined four probe hosts and
+//! accepted disjoint download windows. Version 4 uses two documented
+//! speed-test services and requires a common timed interval. The verifier
+//! never queries an endpoint or imports the client implementation.
 pub(crate) mod paths;
 
 use super::contracts::withheld;
@@ -30,13 +30,14 @@ struct Transfer {
     response_overhead_reserve_bytes: u64,
     download_bytes_per_stream: u64,
     parallel_streams: u64,
+    pace_ms_per_stream: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct Probe {
     sample: MetricSample,
     response_bytes: u64,
-    paths: [Option<Path>; 4],
+    paths: Vec<Option<Path>>,
 }
 
 #[derive(Deserialize)]
@@ -53,11 +54,15 @@ struct Attempt {
     sample: MetricSample,
     response_bytes: u64,
     streams: Vec<Option<Stream>>,
+    common_ns: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct Stream {
     timed_bytes: u64,
+    header_bytes: Option<u64>,
+    response_bytes: Option<u64>,
+    framing: Option<String>,
     received_bytes: u64,
     start_ns: u64,
     end_ns: u64,
@@ -65,17 +70,118 @@ struct Stream {
     ipv6: bool,
 }
 
-// Do not allow a relabelled endpoint to inherit another route's timings.
-// Only the v3 producer's fixed order gives the primary TLS and TTFB slot
-// and the per-endpoint TCP series their meaning.
-fn check_paths(module: &ModuleResult) -> Result<(), Issue> {
+impl Stream {
+    /// Bound what the client could have received without retaining reply
+    /// contents. The opening buffer can contain payload and chunk framing.
+    fn checked_charge(&self, fixed_header: u64) -> Option<u64> {
+        let charge = self.response_bytes?;
+        let header = self.header_bytes?;
+        let overhead = charge.checked_sub(self.received_bytes)?;
+        if !(header..=BUFFER).contains(&overhead) {
+            return None;
+        }
+        let opening = self.received_bytes.checked_sub(self.timed_bytes)?;
+        let framing = overhead - header;
+        match self.framing.as_deref()? {
+            "content_length"
+                if header >= fixed_header && framing == 0 && opening <= BUFFER - header =>
+            {
+                Some(charge)
+            }
+            "chunked" => {
+                let min_header = b"HTTP/1.1 200\r\nTransfer-Encoding:chunked\r\n\r\n".len() as u64;
+                let line = if self.received_bytes == 0 {
+                    0
+                } else {
+                    u64::from(self.received_bytes.ilog(16)) + 3
+                };
+                // A complete nonempty body also has a trailing CRLF and
+                // at least one zero digit followed by two more CRLFs.
+                let minimum = if self.truncated { line } else { line + 7 };
+                let prefix = if opening > 0 {
+                    u64::from(opening.ilog(16)) + 3
+                } else {
+                    0
+                };
+                (header >= min_header && framing >= minimum && opening + prefix <= BUFFER - header)
+                    .then_some(charge)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Policy {
+    V3,
+    V4,
+}
+
+impl Policy {
+    fn paths(self) -> usize {
+        match self {
+            Self::V3 => 4,
+            Self::V4 => 2,
+        }
+    }
+
+    fn status_bytes(self) -> u64 {
+        match self {
+            Self::V3 => STATUS_BYTES,
+            Self::V4 => STATUS_BYTES + 1,
+        }
+    }
+}
+
+const PACE_MS: u64 = 600;
+
+pub(super) fn partial_consistent(module: &ModuleResult) -> bool {
+    use darcbench_protocol::metrics::ModuleStatus;
+    let partial = module.context.get("transfer_partial");
+    if !matches!(
+        module.status,
+        ModuleStatus::Failed | ModuleStatus::Cancelled
+    ) {
+        return partial.is_none();
+    }
+    // The runner can stop before making a request or loading trust roots.
+    if !module.metrics.is_empty() || module.context.contains_key("transfer") {
+        return false;
+    }
+    let Some(record) = partial else {
+        return true;
+    };
+    let Some(n) = record.get("bytes_spent").and_then(|v| v.as_u64()) else {
+        return false;
+    };
+    let Some(status) = record.get("refused_status") else {
+        return false;
+    };
+    n <= CEILING
+        && record.get("ceiling_bytes").and_then(|v| v.as_u64()) == Some(CEILING)
+        && (status.is_null()
+            || (n > STATUS_BYTES
+                && status
+                    .as_u64()
+                    .is_some_and(|code| (100..600).contains(&code) && code != 200)))
+}
+
+// The fixed order identifies the primary TLS and TTFB slot and the TCP
+// series contributing to jitter. Reordering would relabel old timings.
+fn check_paths(module: &ModuleResult, policy: Policy) -> Result<(), Issue> {
     let ctx = &module.context;
-    let endpoints = serde_json::json!([
-        {"host":"speed.cloudflare.com","operator":"Cloudflare","role":"Throughput"},
-        {"host":"one.one.one.one","operator":"Cloudflare","role":"LatencyProbe"},
-        {"host":"dns.google","operator":"Google Public DNS","role":"LatencyProbe"},
-        {"host":"dns.quad9.net","operator":"Quad9","role":"LatencyProbe"}
-    ]);
+    let endpoints = match policy {
+        Policy::V3 => serde_json::json!([
+            {"host":"speed.cloudflare.com","operator":"Cloudflare","role":"Throughput"},
+            {"host":"one.one.one.one","operator":"Cloudflare","role":"LatencyProbe"},
+            {"host":"dns.google","operator":"Google Public DNS","role":"LatencyProbe"},
+            {"host":"dns.quad9.net","operator":"Quad9","role":"LatencyProbe"}
+        ]),
+        Policy::V4 => serde_json::json!([
+            {"host":"mysygnal.net","operator":"MySygnal","role":"Throughput"},
+            {"host":"speeed.com.br","operator":"Speeed","role":"LatencyProbe"}
+        ]),
+    };
     if ctx.get("endpoints") != Some(&endpoints) {
         return Err((CONNECT, "context.endpoints"));
     }
@@ -93,7 +199,12 @@ fn fits(elapsed_ms: f64, window_ms: f64) -> bool {
 
 pub(super) fn check(module: &ModuleResult, workload: super::Profile) -> Result<(), Issue> {
     let ctx = &module.context;
-    check_paths(module)?;
+    let policy = match module.module.version.as_str() {
+        "3.0.0" => Policy::V3,
+        "4.0.0" => Policy::V4,
+        _ => return Err((CONNECT, "module.version")),
+    };
+    check_paths(module, policy)?;
     let transfer = ctx
         .get("transfer")
         .and_then(|v| Transfer::deserialize(v).ok())
@@ -109,20 +220,21 @@ pub(super) fn check(module: &ModuleResult, workload: super::Profile) -> Result<(
     {
         return Err((CONNECT, LATENCY));
     }
-    // One preparation read, then four probes and five download streams
-    // per repetition. Count warm-ups too.
-    let reserve = (1 + 9 * n) * BUFFER;
+    // One preparation, then every endpoint and five download streams
+    // per repetition, including warm-ups.
+    let reserve = (1 + (5 + policy.paths() as u64) * n) * BUFFER;
     let wanted = (CEILING.saturating_sub(reserve) / (5 * n)).clamp(1 << 20, 8 << 20);
     if transfer.ceiling_bytes != CEILING
         || transfer.bytes_spent > CEILING
-        || !(STATUS_BYTES..=BUFFER).contains(&transfer.preparation_bytes)
+        || !(policy.status_bytes()..=BUFFER).contains(&transfer.preparation_bytes)
+        || (policy == Policy::V4 && transfer.pace_ms_per_stream != Some(PACE_MS))
         || transfer.parallel_streams != 4
         || transfer.download_bytes_per_stream != wanted
         || transfer.response_overhead_reserve_bytes != reserve
     {
         return Err((CONNECT, TRANSFER));
     }
-    let mut spent = transfer.preparation_bytes + verify_probes(module, &probes)?;
+    let mut spent = transfer.preparation_bytes + verify_probes(module, &probes, policy)?;
     // Four probe metrics share one serial loop. Each download group
     // runs in a separate repetition, with its streams in parallel.
     let mut elapsed_ms: f64 = probes.iter().map(|p| p.sample.duration_ms).sum();
@@ -149,7 +261,10 @@ pub(super) fn check(module: &ModuleResult, workload: super::Profile) -> Result<(
         }
         let mut samples = Vec::new();
         for (attempt, probe) in attempts.into_iter().zip(&probes) {
-            let rate = recompute_rate(&attempt, count, wanted).ok_or((key, DOWNLOAD))?;
+            let rate = recompute_rate(&attempt, count, wanted, policy).ok_or((key, DOWNLOAD))?;
+            if policy == Policy::V4 {
+                elapsed_ms += (PACE_MS * count as u64) as f64;
+            }
             let sample = attempt.sample;
             if sample.rep != probe.sample.rep
                 || sample.warmup != probe.sample.warmup
@@ -180,12 +295,12 @@ pub(super) fn check(module: &ModuleResult, workload: super::Profile) -> Result<(
 }
 
 /// None is an inconsistent record. Zero is an honest failed attempt.
-fn recompute_rate(attempt: &Attempt, count: usize, wanted: u64) -> Option<f64> {
+fn recompute_rate(attempt: &Attempt, count: usize, wanted: u64, policy: Policy) -> Option<f64> {
     if attempt.streams.len() != count {
         return None;
     }
-    // One complete HTTP 200 header with an exact decimal Content-Length
-    // must fit in the opening read alongside the untimed payload.
+    // Minimum header for the fixed-length representation. The chunked
+    // representation has a separate minimum and framing overhead.
     let header =
         b"HTTP/1.1 200\r\nContent-Length:\r\n\r\n".len() as u64 + u64::from(wanted.ilog10() + 1);
     let mut timed = 0;
@@ -193,6 +308,8 @@ fn recompute_rate(attempt: &Attempt, count: usize, wanted: u64) -> Option<f64> {
     let mut max_bytes = 0;
     let mut end = 0;
     let mut origin = u64::MAX;
+    let mut common_start = 0;
+    let mut common_end = u64::MAX;
     let mut valid = true;
     for slot in &attempt.streams {
         let Some(s) = slot else {
@@ -205,7 +322,7 @@ fn recompute_rate(attempt: &Attempt, count: usize, wanted: u64) -> Option<f64> {
         let duration = s.end_ns.checked_sub(s.start_ns)?;
         if s.received_bytes > wanted
             || s.timed_bytes > s.received_bytes
-            || s.received_bytes - s.timed_bytes > BUFFER - header
+            || (policy == Policy::V3 && s.received_bytes - s.timed_bytes > BUFFER - header)
             || duration >= REQUEST_DEADLINE_NS
             || s.truncated != (s.received_bytes < wanted)
         {
@@ -215,8 +332,30 @@ fn recompute_rate(attempt: &Attempt, count: usize, wanted: u64) -> Option<f64> {
         origin = origin.min(s.start_ns);
         end = end.max(s.end_ns);
         timed += s.timed_bytes;
-        min_bytes += s.received_bytes + header;
-        max_bytes += s.timed_bytes + BUFFER;
+        common_start = common_start.max(s.start_ns);
+        common_end = common_end.min(s.end_ns);
+        match policy {
+            Policy::V3 => {
+                min_bytes += s.received_bytes + header;
+                max_bytes += s.timed_bytes + BUFFER;
+            }
+            Policy::V4 => {
+                let response = s.checked_charge(header)?;
+                min_bytes += response;
+                max_bytes += response;
+            }
+        }
+    }
+    if policy == Policy::V4 {
+        let overlap = attempt
+            .streams
+            .iter()
+            .all(Option::is_some)
+            .then_some(common_end.saturating_sub(common_start));
+        if attempt.common_ns != overlap {
+            return None;
+        }
+        valid &= overlap.is_some_and(|ns| ns >= 5_000_000);
     }
     if !(min_bytes..=max_bytes).contains(&attempt.response_bytes)
         || (origin != u64::MAX && origin != 0)
@@ -255,19 +394,21 @@ fn matches_metric(
     })
 }
 
-fn verify_probes(module: &ModuleResult, probes: &[Probe]) -> Result<u64, Issue> {
+fn verify_probes(module: &ModuleResult, probes: &[Probe], policy: Policy) -> Result<u64, Issue> {
     let mut spent = 0;
     let mut failed = 0;
     let warmups = probes.iter().take_while(|p| p.sample.warmup).count();
-    let mut paths: [Vec<f64>; 4] = Default::default();
+    let mut paths: Vec<Vec<f64>> = vec![Vec::new(); policy.paths()];
     let mut series: [Vec<MetricSample>; 4] = Default::default();
     for (index, probe) in probes.iter().enumerate() {
         let warmup = index < warmups;
         let rep = if warmup { index } else { index - warmups };
         if probe.sample.warmup != warmup
             || probe.sample.rep as usize != rep
-            || probe.response_bytes > 4 * BUFFER
-            || probe.response_bytes < STATUS_BYTES * probe.paths.iter().flatten().count() as u64
+            || probe.paths.len() != policy.paths()
+            || probe.response_bytes > policy.paths() as u64 * BUFFER
+            || probe.response_bytes
+                < policy.status_bytes() * probe.paths.iter().flatten().count() as u64
             || (!warmup && probe.sample.duration_ms < 20.0 && !withheld(module, CONNECT))
         {
             return Err((CONNECT, LATENCY));
@@ -357,4 +498,52 @@ fn verify_probes(module: &ModuleResult, probes: &[Probe]) -> Result<u64, Issue> 
         return Err(("tcp_connect.jitter", LATENCY));
     }
     Ok(spent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disjoint_downloads_keep_their_historical_rate_only_in_version_three() {
+        for (last_ms, common_ms) in [(1500, 0), (496, 4), (495, 5), (200, 300)] {
+            let mut attempt = Attempt {
+                sample: MetricSample {
+                    rep: 0,
+                    value: 0.0,
+                    duration_ms: 2010.0,
+                    warmup: false,
+                },
+                response_bytes: 4 * (1_000_000 + 128),
+                streams: [0, 100, 200, last_ms]
+                    .into_iter()
+                    .map(|t| {
+                        Some(Stream {
+                            timed_bytes: 1_000_000,
+                            header_bytes: Some(128),
+                            response_bytes: Some(1_000_128),
+                            framing: Some("content_length".into()),
+                            received_bytes: 1_000_000,
+                            start_ns: t * 1_000_000,
+                            end_ns: (t + 500) * 1_000_000,
+                            truncated: false,
+                            ipv6: false,
+                        })
+                    })
+                    .collect(),
+                common_ns: None,
+            };
+            let rate = recompute_rate(&attempt, 4, 1_000_000, Policy::V3);
+            assert!(rate.is_some_and(|x| x > 0.0));
+            let replay = |a: &Attempt| recompute_rate(a, 4, 1_000_000, Policy::V4);
+            assert_eq!(replay(&attempt), None);
+            attempt.common_ns = Some(common_ms * 1_000_000);
+            assert_eq!(
+                replay(&attempt),
+                if common_ms < 5 { Some(0.0) } else { rate }
+            );
+            attempt.common_ns = Some(common_ms * 1_000_000 + 1);
+            assert_eq!(replay(&attempt), None);
+        }
+    }
 }

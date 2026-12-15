@@ -84,7 +84,9 @@ fn download(module: &ModuleResult, key: &str) -> Paths {
 /// without changing signed records or the score that was originally issued.
 pub fn measured_network_paths(module: &ModuleResult) -> BTreeMap<&'static str, Paths> {
     let mut paths = BTreeMap::new();
-    if module.module.id.as_str() != "network.transfer" || module.module.version != "3.0.0" {
+    if module.module.id.as_str() != "network.transfer"
+        || !matches!(module.module.version.as_str(), "3.0.0" | "4.0.0")
+    {
         return paths;
     }
     let probes = module
