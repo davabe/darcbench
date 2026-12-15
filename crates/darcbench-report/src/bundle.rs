@@ -271,6 +271,13 @@ fn observed_fact(id: &str, key: &str, value: &serde_json::Value) -> bool {
     }
 }
 
+/// In these contexts the producer and measurement verifier use nested
+/// objects. A literal dotted key would give a second source for one fact.
+fn nested_fact(key: &str) -> Option<(&str, &str)> {
+    let (parent, field) = key.split_once('.')?;
+    matches!(parent, "plan" | "capacity" | "php" | "node").then_some((parent, field))
+}
+
 fn recorded_value(
     key: &str,
     module: &darcbench_protocol::ModuleResult,
@@ -304,6 +311,14 @@ fn recorded_value(
     // must not override the architecture by adding a dotted context key.
     if key.starts_with("platform.") {
         return walk(environment, key).cloned();
+    }
+    if let Some((parent, field)) = nested_fact(key) {
+        return module.context.get(parent)?.get(field).cloned();
+    }
+    if crate::evidence::comparability_keys(module.module.id.as_str(), &module.module.version)
+        .is_some_and(|required| required.contains(&key))
+    {
+        return module.context.get(key).cloned();
     }
     module
         .context
@@ -433,12 +448,19 @@ pub fn bound_comparability_record(
     meta: &BundleMeta,
     environment: &serde_json::Value,
 ) -> Result<Option<ComparabilityRecord>, ComparabilityRecordError> {
+    let contract =
+        crate::evidence::comparability_keys(module.module.id.as_str(), &module.module.version);
+    if contract.is_some_and(|required| {
+        required
+            .iter()
+            .any(|key| nested_fact(key).is_some() && module.context.contains_key(*key))
+    }) {
+        return Err(ComparabilityRecordError::Malformed);
+    }
     let Some(record) = verified_comparability_record(module)? else {
         return Ok(None);
     };
-    if let Some(required) =
-        crate::evidence::comparability_keys(module.module.id.as_str(), &module.module.version)
-    {
+    if let Some(required) = contract {
         let expected = required.len() + usize::from(!required.contains(&"module.version"));
         if record.facts.len() != expected
             || required.iter().any(|key| !record.facts.contains_key(*key))
@@ -465,21 +487,10 @@ pub fn bound_comparability_record(
 
 /// Whether a declared comparability key resolves to a fact this bundle carries.
 ///
-/// A key is a dotted path, and it is looked for in three places in this order:
-///
-/// * `module.*` - the module reference. `module.version` is the workload
-///   version, which is the fact that matters most and the one every module
-///   declares.
-/// * `agent.*` - the bundle's own metadata: `agent.build_target`,
-///   `agent.build_profile`, `agent.version`.
-/// * anything else - the module's `context` first, then the environment
-///   inventory. Both are walked by dotted path, so `plan.single_bytes` reaches
-///   into a `plan` object and `cpu.architecture` reaches into the inventory.
-///
-/// The context is searched before the environment on purpose: a module that
-/// records its own view of a machine fact is recording what it *used*, and
-/// that is the fact the comparison needs. The inventory is what the machine
-/// said about itself, which is not always the same thing.
+/// The module reference, agent metadata and inventory supply `module.*`,
+/// `agent.*` and `platform.*` respectively. The module supplies `plan.*`,
+/// `capacity.*`, `php.*` and `node.*` as objects, and other facts as literal keys.
+/// Unversioned lookups also search dotted paths and the inventory.
 pub fn comparability_key_resolves(
     key: &str,
     module: &darcbench_protocol::ModuleResult,
@@ -1041,6 +1052,77 @@ mod comparability_tests {
             &|_| vec!["threads".to_string(), "params.threads".to_string()],
         );
         assert_eq!(missing, vec!["cpu.mixed/params.threads".to_string()]);
+    }
+
+    #[test]
+    fn known_facts_have_one_source_even_without_a_fingerprint() {
+        use serde_json::json;
+
+        let meta = BundleMeta::new("0.3.0-rc.1");
+        for (id, version, key) in [
+            ("memory.bandwidth", "3.0.0", "plan.llc_bytes"),
+            ("wordpress.site", "2.0.0", "capacity.workers"),
+            ("php.runtime", "2.0.0", "php.version"),
+            ("node.runtime", "3.0.0", "node.version"),
+        ] {
+            let (parent, field) = key.split_once('.').unwrap();
+            let environment = json!({ (parent): { (field): 16 } });
+            let mut m = module(json!({ (key): 8 }));
+            m.module.id = ModuleId::new(id).unwrap();
+            m.module.version = version.into();
+            assert_eq!(comparability_value(key, &m, &meta, &environment), None);
+            m.context.insert(parent.into(), json!({(field): 4}));
+            assert_eq!(
+                comparability_value(key, &m, &meta, &environment),
+                Some(json!(4))
+            );
+            assert!(bound_comparability_record(&m, &meta, &environment).is_err());
+            m.context.remove(key);
+            assert!(bound_comparability_record(&m, &meta, &environment)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn runtime_fingerprints_bind_to_the_interpreter_objects() {
+        use serde_json::json;
+        let meta = BundleMeta::new("0.3.0-rc.1");
+        for (id, version, runtime) in [
+            (
+                "php.runtime",
+                "2.0.0",
+                json!({
+                    "php": {"version": "8.3.1", "sapi": "cli", "opcache_enabled": false, "zts": false}
+                }),
+            ),
+            (
+                "node.runtime",
+                "3.0.0",
+                json!({
+                    "node": {"version": "v24.0.1", "v8": "13.6", "jitless": false}
+                }),
+            ),
+        ] {
+            let mut m = measured_module(runtime, version);
+            m.module.id = ModuleId::new(id).unwrap();
+            m.context
+                .insert("startup_wait_method".into(), json!("pidfd_poll"));
+            let keys = crate::evidence::comparability_keys(id, version).unwrap();
+            let missing = attach_comparability_records(
+                std::slice::from_mut(&mut m),
+                &meta,
+                &json!({}),
+                &|_| keys.iter().map(|k| k.to_string()).collect(),
+            );
+            assert!(missing.is_empty(), "{missing:?}");
+            assert!(bound_comparability_record(&m, &meta, &json!({}))
+                .unwrap()
+                .is_some());
+            let parent = id.split_once('.').unwrap().0;
+            m.context[parent]["version"] = json!("different");
+            assert!(bound_comparability_record(&m, &meta, &json!({})).is_err());
+        }
     }
 
     fn measured_module(

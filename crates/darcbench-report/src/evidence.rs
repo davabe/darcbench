@@ -100,9 +100,9 @@ pub(crate) fn check_bundle(
         bundle.run.profile,
         bundle.run.workload_profile,
     )?;
-    let (missing, changed) = comparison_coverage(bundle)?;
-    counts.missing_comparability_records = missing;
-    counts.changed_comparability_modules = changed.len();
+    let coverage = comparison_coverage(bundle)?;
+    counts.missing_comparability_records = coverage.missing_records;
+    counts.changed_comparability_modules = coverage.changed.len();
     let width = bundle.run.modules.len();
     if width != 0 {
         // A cancellation can arrive before the first module or immediately
@@ -118,15 +118,21 @@ pub(crate) fn check_bundle(
     Ok(counts)
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct ComparisonCoverage<'a> {
+    pub missing_records: usize,
+    pub incomplete: BTreeSet<&'a str>,
+    pub changed: BTreeSet<&'a str>,
+}
+
 /// A changing configuration can faithfully describe a signed run. Keep its
 /// historical arithmetic reproducible and withhold comparison eligibility.
 pub(crate) fn comparison_coverage(
     bundle: &crate::Bundle,
-) -> Result<(usize, BTreeSet<&str>), InconsistentMetric> {
+) -> Result<ComparisonCoverage<'_>, InconsistentMetric> {
     let environment = bundle.comparison_environment();
-    let mut missing = 0;
+    let mut coverage = ComparisonCoverage::default();
     let mut fingerprints = std::collections::BTreeMap::new();
-    let mut changed = BTreeSet::new();
     for (module_index, module) in bundle.modules.iter().enumerate() {
         if !matches!(
             module.status,
@@ -135,21 +141,25 @@ pub(crate) fn comparison_coverage(
             continue;
         }
         let id = module.module.id.as_str();
-        if comparability_keys(id, &module.module.version).is_none() {
-            missing += 1;
-            continue;
-        }
-        match crate::bundle::bound_comparability_record(module, &bundle.meta, &environment) {
+        let binding = if comparability_keys(id, &module.module.version).is_some() {
+            crate::bundle::bound_comparability_record(module, &bundle.meta, &environment)
+        } else {
+            Ok(None)
+        };
+        match binding {
             Ok(Some(record)) => {
                 if fingerprints
                     .entry(id)
                     .or_insert_with(|| record.fingerprint.clone())
                     != &record.fingerprint
                 {
-                    changed.insert(id);
+                    coverage.changed.insert(id);
                 }
             }
-            Ok(None) => missing += 1,
+            Ok(None) => {
+                coverage.missing_records += 1;
+                coverage.incomplete.insert(id);
+            }
             Err(_) => {
                 return Err(InconsistentMetric {
                     module_index,
@@ -159,7 +169,7 @@ pub(crate) fn comparison_coverage(
             }
         }
     }
-    Ok((missing, changed))
+    Ok(coverage)
 }
 
 /// Immutable fact lists from the first signed workload-profile contract.
@@ -3765,14 +3775,24 @@ pub(crate) mod io_tests {
         );
     }
 
-    #[test]
-    fn a_changed_configuration_preserves_signed_arithmetic_but_precludes_comparison() {
+    pub(crate) fn comparable_cycles() -> crate::Bundle {
         let mut b = endurance_bundle(4);
         b.modules
             .retain(|m| m.module.id.as_str() != "memory.bandwidth");
         b.run
             .modules
             .retain(|m| m.id.as_str() != "memory.bandwidth");
+        b.modules[0].context.get_mut("plan").unwrap()["direct_io"] = json!(true);
+        b.modules[0].status = ModuleStatus::Completed;
+        b.modules[0].warnings.clear();
+        bind_cycles(&mut b);
+        b
+    }
+
+    fn bind_cycles(b: &mut crate::Bundle) {
+        for m in &mut b.modules {
+            m.context.remove(crate::bundle::COMPARABILITY_CONTEXT_KEY);
+        }
         let env = b.comparison_environment();
         let missing =
             crate::bundle::attach_comparability_records(&mut b.modules, &b.meta, &env, &|id| {
@@ -3788,7 +3808,81 @@ pub(crate) mod io_tests {
                     .collect()
             });
         assert!(missing.is_empty(), "{missing:?}");
-        // The fixture falls back to buffered I/O in cycle zero.
+    }
+
+    fn buffered_first_cycle(b: &mut crate::Bundle) {
+        let m = &mut b.modules[0];
+        m.context.get_mut("plan").unwrap()["direct_io"] = json!(false);
+        warn(m, None, WarningCode::ValidationFailed);
+    }
+
+    #[test]
+    fn a_flat_alias_cannot_mask_a_change_of_io_method() {
+        let mut b = comparable_cycles();
+        buffered_first_cycle(&mut b);
+        let m = &mut b.modules[0];
+        m.context.insert("plan.direct_io".into(), json!(true));
+        // The original record still asserts direct I/O. Even a self-consistent
+        // fingerprint cannot bind the same key to two sources.
+        for keep_record in [true, false] {
+            if !keep_record {
+                b.modules[0]
+                    .context
+                    .remove(crate::bundle::COMPARABILITY_CONTEXT_KEY);
+            }
+            assert_eq!(
+                comparison_coverage(&b).unwrap_err().field,
+                "context.darcbench.comparability"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_facts_withhold_only_the_affected_comparisons() {
+        let complete = comparable_cycles();
+        assert!(crate::performance_diagnostics(&complete)
+            .aggregate_retention
+            .is_some());
+        for unknown in [false, true] {
+            let mut b = complete.clone();
+            let m = &mut b.modules[0];
+            m.context.remove(crate::bundle::COMPARABILITY_CONTEXT_KEY);
+            if unknown {
+                m.context.insert("filesystem".into(), json!("unknown"));
+                warn(m, None, WarningCode::ValidationFailed);
+            }
+            b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+            b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+            let checked = crate::verify_offline(&b);
+            assert_eq!(checked.evidence.unwrap().missing_comparability_records, 1);
+            assert_eq!(checked.recomputation_matched, Some(true));
+            assert_eq!(checked.signature_valid, Some(true));
+            assert!(b.scores.sustained.is_some());
+            let d = crate::performance_diagnostics(&b);
+            assert!(d.changed_modules.is_empty());
+            assert_eq!(d.incomplete_modules, ["storage.mixed"]);
+            assert!(d.aggregate_retention.is_none());
+            for m in &d.metrics {
+                assert!(m.aggregate_without_metric.is_none());
+                if m.key.starts_with("storage.mixed/") {
+                    assert!(!m.consistent_series);
+                    assert!(m.retention.is_none() && m.spread.is_none());
+                    assert!(m.usable_samples > 0);
+                } else {
+                    assert!(m.consistent_series && m.retention.is_some());
+                }
+            }
+            let html = crate::html::render(&b);
+            assert!(html.contains("Incomplete workload settings"));
+            assert!(!html.contains("Sustained Performance Score"));
+        }
+    }
+
+    #[test]
+    fn a_changed_configuration_preserves_signed_arithmetic_but_precludes_comparison() {
+        let mut b = comparable_cycles();
+        buffered_first_cycle(&mut b);
+        bind_cycles(&mut b);
         b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
         b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
         let verified = crate::verify_offline(&b);

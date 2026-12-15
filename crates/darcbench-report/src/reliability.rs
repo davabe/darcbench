@@ -20,6 +20,8 @@ pub struct PerformanceDiagnostics {
     pub observed_cycles: usize,
     /// Modules whose verified comparison facts changed between cycles.
     pub changed_modules: Vec<String>,
+    /// Modules with missing comparison facts in at least one measured cycle.
+    pub incomplete_modules: Vec<String>,
     /// Complete cycles in the scoring model's retention comparison, if available.
     pub retention_cycles: Option<usize>,
     /// Uncapped geometric mean over the scorer's observed metric set.
@@ -356,7 +358,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
     let coverage = crate::evidence::comparison_coverage(bundle);
     let aggregate_comparable = coverage
         .as_ref()
-        .is_ok_and(|(_, changed)| changed.is_empty());
+        .is_ok_and(|c| c.changed.is_empty() && c.incomplete.is_empty());
     // One sum in the scorer's stable key order keeps this linear in the
     // number of metrics. Hold the observed module basket and windows fixed.
     let sensitivity = sustained
@@ -374,10 +376,10 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         let anchor = model
             .as_ref()
             .and_then(|model| model.reference.get(first.module.id.as_str(), &metric.key));
-        let consistent_series = coverage
-            .as_ref()
-            .is_ok_and(|(_, changed)| !changed.contains(first.module.id.as_str()))
-            && anchor.is_none_or(|a| a.direction == metric.direction)
+        let consistent_series = coverage.as_ref().is_ok_and(|c| {
+            let id = first.module.id.as_str();
+            !c.changed.contains(id) && (!across_cycles || !c.incomplete.contains(id))
+        }) && anchor.is_none_or(|a| a.direction == metric.direction)
             && entries.iter().all(|(m, k)| {
                 m.module.version == first.module.version
                     && k.unit == metric.unit
@@ -521,8 +523,15 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         across_cycles,
         observed_cycles: cycles.len(),
         changed_modules: coverage
+            .as_ref()
             .into_iter()
-            .flat_map(|(_, changed)| changed)
+            .flat_map(|c| c.changed.iter().copied())
+            .map(str::to_owned)
+            .collect(),
+        incomplete_modules: coverage
+            .into_iter()
+            .filter(|_| across_cycles)
+            .flat_map(|c| c.incomplete)
             .map(str::to_owned)
             .collect(),
         cycles: cycles
@@ -588,6 +597,17 @@ mod tests {
         bundle.modules[0].status = ModuleStatus::Completed;
         bundle.signature = None;
         bundle
+    }
+
+    fn cycle_fixture(count: usize) -> Bundle {
+        let mut b = crate::evidence::io_tests::comparable_cycles();
+        b.run.modules.swap(0, 1);
+        b.modules.swap(0, 1);
+        b.run.modules.truncate(count);
+        b.modules.truncate(count);
+        b.telemetry.cycle_windows.clear();
+        b.run.profile = Profile::Endurance;
+        b
     }
 
     #[test]
@@ -779,8 +799,7 @@ mod tests {
 
     #[test]
     fn one_variable_latency_can_move_the_aggregate_across_the_decline_floor() {
-        let mut b = fixture();
-        b.run.profile = Profile::Endurance;
+        let mut b = cycle_fixture(1);
         let first = &mut b.modules[0];
         let base = first.metrics[0].clone();
         first.metrics = (0..33)
@@ -823,8 +842,7 @@ mod tests {
 
     #[test]
     fn cycle_retention_exposes_a_local_loss_hidden_in_the_global_result() {
-        let mut b = fixture();
-        b.run.profile = Profile::Endurance;
+        let mut b = cycle_fixture(1);
         let base = b.modules.pop().unwrap();
         // Deliberately reverse storage order. The temporal key is the cycle.
         for cycle in (0..6).rev() {
@@ -889,9 +907,7 @@ mod tests {
 
     #[test]
     fn partial_cycles_stay_visible_without_steering_the_retention_windows() {
-        let mut b: Bundle = serde_json::from_str(CORPUS[0]).unwrap();
-        b.run.profile = Profile::Endurance;
-        b.run.modules.truncate(2);
+        let mut b = cycle_fixture(2);
         let prototypes = b.modules[..2].to_vec();
         b.modules.clear();
         for cycle in 0..5 {
@@ -939,9 +955,7 @@ mod tests {
     #[test]
     fn late_observations_keep_direction_and_cancelled_load_warnings() {
         use darcbench_protocol::metrics::Warning;
-        let mut b: Bundle = serde_json::from_str(CORPUS[0]).unwrap();
-        b.run.profile = Profile::Endurance;
-        b.run.modules.truncate(2);
+        let mut b = cycle_fixture(2);
         let mut prototypes = b.modules[..2].to_vec();
         for module in &mut prototypes {
             module.metrics.truncate(1);

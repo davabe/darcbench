@@ -162,7 +162,16 @@ pub fn render(bundle: &Bundle) -> String {
             .map(|v| format!("{:.1}%", v * 100.0))
             .unwrap_or_else(|| "n/a".into()),
     ));
-    if let Some(sustained) = &bundle.scores.sustained {
+    let diagnostics = (checked.evidence.is_ok()
+        && (!bundle.modules.is_empty() || !bundle.run.modules.is_empty()))
+    .then(|| crate::performance_diagnostics(bundle));
+    let sustained = bundle.scores.sustained.as_ref().filter(|_| {
+        checked.recomputation_matched == Some(true)
+            && diagnostics
+                .as_ref()
+                .is_some_and(|d| d.aggregate_retention.is_some())
+    });
+    if let Some(sustained) = sustained {
         html.push_str(&format!(
             r#"<div class="card"><div class="label">Sustained Performance Score</div>
                <div class="value">{score}</div>
@@ -174,9 +183,17 @@ pub fn render(bundle: &Bundle) -> String {
     }
     html.push_str("</div></section>");
 
-    let diagnostics = (checked.evidence.is_ok()
-        && (!bundle.modules.is_empty() || !bundle.run.modules.is_empty()))
-    .then(|| crate::performance_diagnostics(bundle));
+    if let Some(report) = diagnostics
+        .as_ref()
+        .filter(|d| !d.incomplete_modules.is_empty())
+    {
+        html.push_str(&format!(
+            r#"<p class="banner warn-banner"><strong>Incomplete workload settings.</strong>
+            Affected modules &middot; {}. The run lacks enough evidence to compare these modules
+            across cycles. The original figures remain available in <code>bundle.json</code>.</p>"#,
+            escape(&report.incomplete_modules.join(", ")),
+        ));
+    }
     if let Some(report) = diagnostics
         .as_ref()
         .filter(|d| !d.changed_modules.is_empty())
@@ -195,9 +212,7 @@ pub fn render(bundle: &Bundle) -> String {
     // 40% of it is a worse buy than one that scores 700 and keeps all of it,
     // and a reader who has to scroll past the environment table to learn that
     // has been told in the wrong order.
-    if let (Some(sustained), Some(diagnosis)) =
-        (&bundle.scores.sustained, &bundle.sustained_diagnosis)
-    {
+    if let (Some(sustained), Some(diagnosis)) = (sustained, &bundle.sustained_diagnosis) {
         let banner = if sustained.declined() {
             "banner warn-banner"
         } else {
@@ -826,7 +841,7 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
             let spread = metric.spread.as_ref();
             let mut notes = Vec::new();
             if !metric.consistent_series {
-                notes.push("Inconsistent series".to_string());
+                notes.push("Comparison unavailable".to_string());
             }
             if metric.category.is_none() {
                 notes.push("Outside category summaries".into());
@@ -1177,17 +1192,28 @@ mod tests {
     /// the retention, the cause and the evidence are all on the page.
     #[test]
     fn a_cycling_run_reports_what_it_retained_and_why() {
-        let mut b = bundle();
+        let mut b = crate::evidence::io_tests::comparable_cycles();
+        let tail = b
+            .modules
+            .iter_mut()
+            .find(|m| m.cycle == 3 && m.module.id.as_str() == "storage.mixed")
+            .unwrap();
+        let read = &mut tail.metrics[0];
+        assert_eq!(read.key, "sequential_read.qd1");
+        for sample in &mut read.samples {
+            sample.value = 4.2;
+            sample.duration_ms = 1000.0 / sample.value;
+        }
+        read.value = 4.2;
+        read.summary = darcbench_protocol::stats::summarize(&[4.2; 5]).unwrap();
+        b.scores = darcbench_scoring::ScoringModel::current().score_run(b.run.profile, &b.modules);
+        let kept = 100.0 * b.scores.sustained.as_ref().unwrap().retention;
+        assert!(kept < 100.0);
         b.telemetry.samples = 3600;
-        b.scores.sustained = Some(darcbench_scoring::SustainedOutcome {
-            retention: 0.42,
-            score: 420.0,
-            cycles: 12,
-            scored_cycle: 11,
-            by_metric: [("cpu.mixed/crypto_sha256.single".to_string(), 0.31)]
-                .into_iter()
-                .collect(),
-        });
+        for (i, w) in b.telemetry.cycle_windows.iter_mut().enumerate() {
+            w.start = i * 900;
+            w.end = w.start + 900;
+        }
         b.sustained_diagnosis = Some(crate::diagnosis::SustainedDiagnosis {
             cause: crate::diagnosis::SustainedCause::BurstCreditExhaustion,
             explanation: "Steal rose while the clock held steady.".into(),
@@ -1203,18 +1229,22 @@ mod tests {
         });
         let html = render(&b);
 
-        assert!(html.contains("Sustained Performance Score"));
+        assert!(
+            html.contains("Sustained Performance Score"),
+            "{:?}",
+            crate::verify_offline(&b).evidence
+        );
         assert!(
             html.contains("Burst credits exhausted"),
             "the cause must be named"
         );
         assert!(html.contains("Steal rose while the clock held steady."));
-        assert!(html.contains("42.0%"), "the retention itself must be shown");
+        assert!(html.contains(&format!("{kept:.1}% of the opening figure")));
         // The evidence, so the diagnosis can be argued with rather than trusted.
         assert!(html.contains("61.0%"));
         assert!(html.contains("Insufficient temperature observations"));
         // And which subsystem lost the most.
-        assert!(html.contains("cpu.mixed/crypto_sha256.single"));
+        assert!(html.contains("storage.mixed/sequential_read.qd1</code> 42%"));
 
         // A single-pass run shows none of it rather than an empty section.
         let plain = render(&bundle());
