@@ -460,6 +460,15 @@ const DRAIN_GRACE: Duration = Duration::from_millis(500);
 /// precisely the hang the timeout exists to prevent.
 const REAP_GRACE: Duration = Duration::from_secs(2);
 
+/// Most output retained from each child stream.
+///
+/// The reader must continue consuming after this boundary: stopping at the
+/// limit would fill the pipe and deadlock the child, recreating the failure the
+/// reader threads exist to prevent. Bytes beyond the boundary are discarded
+/// while their count is retained, and [`CapturedOutput::render`] appends an
+/// explicit marker to the preserved prefix.
+const MAX_CAPTURED_OUTPUT_BYTES: usize = 1024 * 1024;
+
 /// Runs an interpreter with a fixed argument vector and a cleared environment.
 ///
 /// # What this function will not do
@@ -597,8 +606,8 @@ pub fn run_with_stdin(
         }
     }
 
-    let stdout = collect(stdout);
-    let stderr = collect(stderr);
+    let stdout = collect(stdout, "stdout");
+    let stderr = collect(stderr, "stderr");
     if timed_out {
         return Err(ExecError::Timeout {
             path,
@@ -614,30 +623,72 @@ pub fn run_with_stdin(
     })
 }
 
+/// A bounded capture of one child stream.
+///
+/// `total_bytes` includes discarded bytes, so rendering can distinguish a
+/// complete stream from a prefix without retaining the discarded suffix.
+struct CapturedOutput {
+    prefix: Vec<u8>,
+    total_bytes: u64,
+}
+
+impl CapturedOutput {
+    fn render(self, stream: &str) -> String {
+        let mut rendered = String::from_utf8_lossy(&self.prefix).into_owned();
+        if self.total_bytes > self.prefix.len() as u64 {
+            rendered.push_str(&format!(
+                "\n[darcbench: {stream} truncated; captured first {} of {} bytes]\n",
+                self.prefix.len(),
+                self.total_bytes
+            ));
+        }
+        rendered
+    }
+}
+
 /// Starts a thread reading one stream to end, so the child never blocks on a
 /// full pipe.
+///
+/// Memory remains bounded even if the child writes indefinitely. Once the
+/// retained prefix is full, the thread keeps draining into a fixed-size buffer
+/// and discards each chunk. This preserves child liveness without letting a
+/// verbose interpreter or container exhaust the host's memory.
 fn drain<R: std::io::Read + Send + 'static>(
     stream: Option<R>,
-) -> Option<std::sync::mpsc::Receiver<String>> {
+) -> Option<std::sync::mpsc::Receiver<CapturedOutput>> {
     let mut stream = stream?;
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("darcbench-child-io".into())
         .spawn(move || {
-            let mut buffer = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut stream, &mut buffer);
+            let mut prefix = Vec::with_capacity(MAX_CAPTURED_OUTPUT_BYTES);
+            let mut total_bytes = 0u64;
+            let mut chunk = [0u8; 16 * 1024];
+            loop {
+                let read = match std::io::Read::read(&mut stream, &mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                total_bytes = total_bytes.saturating_add(read as u64);
+                let retained = (MAX_CAPTURED_OUTPUT_BYTES - prefix.len()).min(read);
+                prefix.extend_from_slice(&chunk[..retained]);
+            }
             // A send failure means the receiver gave up waiting, which is the
             // abandoned-reader case and needs nothing further.
-            let _ = sender.send(String::from_utf8_lossy(&buffer).into_owned());
+            let _ = sender.send(CapturedOutput {
+                prefix,
+                total_bytes,
+            });
         })
         .ok()?;
     Some(receiver)
 }
 
 /// Takes whatever a reader produced, waiting only briefly.
-fn collect(receiver: Option<std::sync::mpsc::Receiver<String>>) -> String {
+fn collect(receiver: Option<std::sync::mpsc::Receiver<CapturedOutput>>, stream: &str) -> String {
     receiver
         .and_then(|receiver| receiver.recv_timeout(DRAIN_GRACE).ok())
+        .map(|captured| captured.render(stream))
         .unwrap_or_default()
 }
 
@@ -846,6 +897,59 @@ mod tests {
                 "stream {stream} produced only {produced} bytes"
             );
         }
+    }
+
+    fn assert_large_stream_is_bounded(stream: &str, stream_name: &str) {
+        let (found, _) = discover(&["/bin/sh", "/usr/bin/sh"]);
+        let Some(shell) = found else { return };
+
+        let extra_bytes = 64 * 1024;
+        let chunks = (MAX_CAPTURED_OUTPUT_BYTES + extra_bytes) / 1024;
+        let script = format!(
+            "i=0; while [ $i -lt {chunks} ]; do printf '%1024s' '' >&{stream}; i=$((i+1)); done"
+        );
+        let output = run(&shell, &["-c", &script], Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("large {stream_name} failed: {error}"));
+        assert!(output.succeeded(), "{stream_name}: {output:?}");
+
+        let captured = if stream == "1" {
+            &output.stdout
+        } else {
+            &output.stderr
+        };
+        let expected_total = chunks * 1024;
+        let marker = format!(
+            "[darcbench: {stream_name} truncated; captured first {} of {expected_total} bytes]",
+            MAX_CAPTURED_OUTPUT_BYTES
+        );
+        assert!(captured.len() >= MAX_CAPTURED_OUTPUT_BYTES);
+        assert!(
+            captured.as_bytes()[..MAX_CAPTURED_OUTPUT_BYTES]
+                .iter()
+                .all(|byte| *byte == b' '),
+            "{stream_name} did not preserve the complete bounded prefix"
+        );
+        assert!(
+            captured.ends_with(&format!("\n{marker}\n")),
+            "{stream_name} did not report truncation explicitly: {}",
+            &captured[captured.len().saturating_sub(160)..]
+        );
+        assert!(
+            captured.len() <= MAX_CAPTURED_OUTPUT_BYTES + marker.len() + 2,
+            "{stream_name} retained {} bytes despite a {}-byte limit",
+            captured.len(),
+            MAX_CAPTURED_OUTPUT_BYTES
+        );
+    }
+
+    #[test]
+    fn oversized_stdout_is_drained_but_retained_only_to_the_limit() {
+        assert_large_stream_is_bounded("1", "stdout");
+    }
+
+    #[test]
+    fn oversized_stderr_is_drained_but_retained_only_to_the_limit() {
+        assert_large_stream_is_bounded("2", "stderr");
     }
 
     /// A pipe reaches EOF when every write end closes, including one a
