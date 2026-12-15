@@ -66,7 +66,7 @@ use crate::module::{
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "3.0.0";
+pub const VERSION: &str = "3.1.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -896,6 +896,28 @@ fn percentile(values: &mut [f64], p: f64) -> Option<f64> {
         .copied()
 }
 
+/// Additional order statistics on the same sorted operation times. The
+/// primary p99 keeps its original representation. These observations never
+/// enter the metric basket or the timed I/O loop. Require at least one
+/// position above each requested rank, irrespective of ties.
+fn diagnostic_quantiles(sorted: &[f64]) -> Vec<serde_json::Value> {
+    let n = sorted.len();
+    [(500, 2), (950, 20), (999, 1000)]
+        .into_iter()
+        .filter(|&(_, denominator)| n >= denominator)
+        .map(|(permille, denominator)| {
+            let rank = n - n / denominator;
+            let value = sorted[rank - 1];
+            let less = sorted.partition_point(|&x| x < value);
+            let upper = sorted.partition_point(|&x| x <= value);
+            serde_json::json!({
+                "permille": permille, "rank":rank, "value_ms":value,
+                "less":less, "equal":upper-less,
+            })
+        })
+        .collect()
+}
+
 /// Retains one derived tail observation for every measured repetition.
 fn tail_samples(sources: &[MetricSample], tails: &[f64]) -> Vec<MetricSample> {
     sources
@@ -952,8 +974,8 @@ fn short_run_retention_ratio(measured: &[f64], direction: Direction) -> Option<f
     retained.is_finite().then_some(retained)
 }
 
-/// Below this the run visibly slowed as it went: an SLC cache filling up, a
-/// thermal limit, or a burst allowance running out.
+/// Flag a large difference between the opening and closing windows. Quick
+/// has just one observation per window and cannot establish a trend.
 const STEADY_STATE_FLOOR: f64 = 0.70;
 
 /// Operations run and discarded before calibrating each workload.
@@ -1013,6 +1035,9 @@ impl StorageMixed {
                      first I/O error aborts the module.".into(),
                     "Each QD1 p99 requires at least 100 operations per measured repetition. Each \
                      retained p99 is an observed latency at nearest rank.".into(),
+                    "For QD1 random reads and writes, record diagnostic p50, p95 and p99.9 at \
+                     nearest rank from at least 2, 20 and 1000 operations per repetition, \
+                     respectively. Include ties and exclude warm-ups.".into(),
                     "Write workloads report direction-adjusted short-run retention. A ratio below \
                      0.70 raises a validation warning.".into(),
                     "Primary metrics trigger a high-variance warning when both CV and scaled \
@@ -1230,6 +1255,7 @@ impl BenchmarkModule for StorageMixed {
                                 "less": less,
                                 "equal": upper - less,
                                 "sum_ms": done.latencies.iter().sum::<f64>(),
+                                "quantiles": diagnostic_quantiles(&done.latencies),
                             }));
                         }
                     }
@@ -1301,10 +1327,9 @@ impl BenchmarkModule for StorageMixed {
                         let warning = Warning {
                             code: WarningCode::ValidationFailed,
                             message: format!(
-                                "`{}` finished at {:.0}% of its opening performance. That is \
-                                 the shape of an SLC cache filling up, a burst allowance running \
-                                 out or a thermal limit - the opening figure is not this device's \
-                                 short-run retained speed.",
+                                "`{}` retained {:.0}% of its opening performance within this \
+                                 short run. The samples alone cannot identify the cause. Check \
+                                 contention, storage limits and temperatures over a longer run.",
                                 workload.key,
                                 ratio * 100.0
                             ),
@@ -1968,6 +1993,30 @@ mod tests {
     }
 
     #[test]
+    fn extra_quantiles_use_the_same_observed_latencies_and_have_a_sample_floor() {
+        for n in [0, 1, 2, 19, 20, 21, 99, 100, 999, 1000, 1001, 2000, 2001] {
+            let times: Vec<f64> = (1..=n).map(|i| i as f64).collect();
+            let points = diagnostic_quantiles(&times);
+            let expected: Vec<usize> = [500_usize, 950, 999]
+                .into_iter()
+                .filter(|&p| (p * n).div_ceil(1000) < n)
+                .collect();
+            assert_eq!(points.len(), expected.len());
+            for (point, p) in points.iter().zip(expected) {
+                let rank = (p * n).div_ceil(1000);
+                assert_eq!(point["permille"], p);
+                assert_eq!(point["rank"], rank);
+                assert_eq!(point["value_ms"], rank as f64);
+                assert_eq!(point["less"], rank - 1);
+                assert_eq!(point["equal"], 1);
+            }
+        }
+        let ties = diagnostic_quantiles(&[0.02; 1000]);
+        assert_eq!(ties.len(), 3);
+        assert!(ties.iter().all(|p| p["less"] == 0 && p["equal"] == 1000));
+    }
+
+    #[test]
     fn percentiles_report_an_observation_not_an_interpolation() {
         let mut values: Vec<f64> = (1..=100).map(|v| v as f64).collect();
         assert_eq!(percentile(&mut values, 99.0), Some(99.0));
@@ -2061,7 +2110,7 @@ mod tests {
 
     #[test]
     fn short_run_retention_detects_a_run_that_slowed_down() {
-        // Opening fast, ending slow: an SLC cache running out.
+        // Opening fast, ending slow.
         let burst = [1000.0, 1000.0, 990.0, 500.0, 300.0, 280.0];
         let ratio = short_run_retention_ratio(&burst, Direction::HigherIsBetter).expect("ratio");
         assert!(
@@ -2099,8 +2148,7 @@ mod tests {
     /// exactly backwards, and both silent.
     #[test]
     fn short_run_retention_is_direction_adjusted_for_fsync_latency() {
-        // 0.4 ms becoming 1.6 ms is the SLC cache filling: the signal this
-        // check exists to catch.
+        // The direction is known even when the cause is unknown.
         let degrading = [0.4, 0.4, 0.42, 1.5, 1.6, 1.7];
         let ratio = short_run_retention_ratio(&degrading, Direction::LowerIsBetter).expect("ratio");
         assert!(

@@ -112,8 +112,7 @@ for mod in b['modules']:
         assert m['value']>0, m['key']
         assert m['summary']['n']==5, m['key']
         assert m['unit'], m['key']
-# Latency is the one inverted metric; getting its direction wrong would rank
-# the slowest machine first.
+# Lower latency should rank ahead of higher latency.
 directions={m['key']: m['direction'] for mod in b['modules'] for m in mod['metrics']}
 assert directions['latency_random.single']=='lower_is_better'
 assert directions['sequential_read.single']=='higher_is_better'
@@ -127,6 +126,33 @@ assert not leftovers, f'the storage fixture was not cleaned up: {leftovers}'
 "
 
 RUN_DIR=$(find "$DARCBENCH_HOME/runs" -mindepth 1 -maxdepth 1 -type d | head -1)
+pycheck "QD1 latency ranks match the observed counts and reported p99" "
+import json
+b=json.load(open('$RUN_DIR/bundle.json'))
+storage=next(m for m in b['modules'] if m['module']['id']=='storage.mixed')
+assert storage['module']['version']=='3.1.0'
+c=storage['context']
+for op in ('read','write'):
+    row=c['io_counts'][f'random_{op}_4k.qd1']
+    n=row['operations_per_repetition']
+    assert n>=100 and row['synchronous_jobs']==1
+    rank=(n*99+99)//100
+    assert row['p99_rank']==rank
+    metric=next(m for m in storage['metrics'] if m['key']==f'latency_{op}_4k.p99')
+    tails=row['tail_observations']
+    assert len(tails)==len(metric['samples'])==5
+    for sample,tail in zip(metric['samples'],tails):
+        assert tail['p99_ms']==sample['value']
+        assert tail['less']<rank<=tail['less']+tail['equal']<=n
+        qs=tail['quantiles']
+        assert [q['permille'] for q in qs]==([500,950,999] if n>=1000 else [500,950])
+        for q in qs:
+            r=(n*q['permille']+999)//1000
+            assert q['rank']==r and q['less']<r<=q['less']+q['equal']<=n
+        assert qs[0]['value_ms']<=qs[1]['value_ms']<=tail['p99_ms']
+        if n>=1000: assert tail['p99_ms']<=qs[2]['value_ms']
+assert '<th>p99.9</th>' in open('$RUN_DIR/report.html').read()
+"
 for f in bundle.json report.html events.ndjson; do
   if [ -s "$RUN_DIR/$f" ]; then ok "artifact $f written"; else bad "artifact $f missing"; fi
 done

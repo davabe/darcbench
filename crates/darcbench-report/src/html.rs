@@ -609,26 +609,37 @@ fn render_tail_depth(html: &mut String, report: &crate::PerformanceDiagnostics) 
     if sizes.is_empty() {
         return;
     }
-    html.push_str("<h3>Storage p99 sample sizes</h3>");
+    html.push_str("<h3>Random 4 KiB latency</h3>");
     if changed {
         html.push_str("<p><strong>Sample sizes changed between cycles.</strong> The nearest rank can move relative to rare slow operations even when the latency distribution stays constant. Check the counts before attributing a change to the device.</p>");
     }
     html.push_str(
-        r#"<details><summary>View operation counts and ranks</summary>
-        <p>The module takes the median of repetition p99 values. Within each repetition,
-        rank starts at one. Positions above the rank can include tied values. Fewer
-        than 100 operations suppress the metric. Synchronous jobs count software
+        r#"<details open><summary>Latency in milliseconds and p99 rank</summary>
+        <p>Each value is the median of per-repetition nearest ranks. A dash
+        means the version lacks this diagnostic or the repetition had too few
+        operations. The minimum sizes for p50, p95, p99 and p99.9 are 2, 20, 100 and 1,000.
+        One position above a rank gives little information about the tail.
+        Ranks start at one and higher positions can contain tied values.
+        Synchronous jobs count software
         workers. The device queue depth is unknown.</p>
         <div class="scroll"><table class="metrics"><thead><tr><th>Cycle</th>
-        <th>Metric</th><th>Jobs</th><th>Operations per repetition</th>
-        <th>p99 rank</th><th>Positions above</th><th>Reported</th></tr></thead><tbody>"#,
+        <th>Operation</th><th>p50</th><th>p95</th><th>p99</th><th>p99.9</th>
+        <th>Jobs</th><th>Operations per repetition</th>
+        <th>p99 rank</th><th>Positions above</th></tr></thead><tbody>"#,
     );
+    let ms = |v: Option<f64>| v.map_or_else(|| "—".to_string(), |x| format!("{x:.6}"));
     for row in &report.cycles {
         for tail in &row.storage_tails {
+            let operation = match tail.key {
+                "latency_read_4k.p99" => "Read",
+                "latency_write_4k.p99" => "Write",
+                name => name,
+            };
             html.push_str(&format!(
-                "<tr><th>{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                row.cycle, escape(tail.key), tail.synchronous_jobs, tail.operations_per_repetition,
-                tail.p99_rank, tail.positions_above_rank, if tail.published { "Yes" } else { "No" },
+                "<tr><th>{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                row.cycle, escape(operation), ms(tail.p50_ms), ms(tail.p95_ms),
+                ms(tail.p99_ms), ms(tail.p999_ms), tail.synchronous_jobs, tail.operations_per_repetition,
+                tail.p99_rank, tail.positions_above_rank,
             ));
         }
     }
@@ -1074,6 +1085,12 @@ mod tests {
         render_diagnostics(&mut html, &crate::performance_diagnostics(&b));
         assert!(!html.contains("Sample sizes changed"));
         assert!(!html.contains("Aggregate without"));
+        b.modules = vec![crate::evidence::io_tests::quantile_fixture(1000)];
+        html.clear();
+        render_diagnostics(&mut html, &crate::performance_diagnostics(&b));
+        assert!(html.contains(
+            "<td>Read</td><td>0.020000</td><td>0.040000</td><td>0.060000</td><td>0.080000</td>"
+        ));
     }
 
     #[test]

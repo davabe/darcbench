@@ -47,7 +47,7 @@ pub struct CycleDiagnostics {
 
 /// Ranks refer to positions in the sorted sample. Ties can make the number
 /// of strictly slower operations smaller than the number of positions above.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct StorageTail {
     pub key: &'static str,
     pub synchronous_jobs: u64,
@@ -55,6 +55,11 @@ pub struct StorageTail {
     pub p99_rank: u64,
     pub positions_above_rank: u64,
     pub published: bool,
+    /// Medians across measured repetitions. Never pool the operations.
+    pub p50_ms: Option<f64>,
+    pub p95_ms: Option<f64>,
+    pub p99_ms: Option<f64>,
+    pub p999_ms: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -212,7 +217,9 @@ fn storage_tails(module: &ModuleResult) -> impl Iterator<Item = StorageTail> + '
     ]
     .into_iter()
     .filter_map(move |(shape, key)| {
-        if module.module.id.as_str() != "storage.mixed" || module.module.version != "3.0.0" {
+        if module.module.id.as_str() != "storage.mixed"
+            || !matches!(module.module.version.as_str(), "3.0.0" | "3.1.0")
+        {
             return None;
         }
         let counts = module.context.get("io_counts")?.get(shape)?;
@@ -227,13 +234,40 @@ fn storage_tails(module: &ModuleResult) -> impl Iterator<Item = StorageTail> + '
         {
             return None;
         }
+        let p99_ms = module
+            .metric(key)
+            .filter(|_| operations_per_repetition >= 100)
+            .map(|metric| metric.value);
+        let diagnostic = |level: u64, minimum| {
+            if module.module.version != "3.1.0" || operations_per_repetition < minimum {
+                return None;
+            }
+            let rows = counts.get("tail_observations")?.as_array()?;
+            let values = rows
+                .iter()
+                .map(|row| {
+                    row.get("quantiles")?
+                        .as_array()?
+                        .iter()
+                        .find(|q| q.get("permille").and_then(|v| v.as_u64()) == Some(level))?
+                        .get("value_ms")?
+                        .as_f64()
+                        .filter(|v| v.is_finite() && *v >= 0.0)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            median(values)
+        };
         Some(StorageTail {
             key,
             synchronous_jobs,
             operations_per_repetition,
             p99_rank,
             positions_above_rank,
-            published: module.metrics.iter().any(|metric| metric.key == key),
+            published: p99_ms.is_some(),
+            p50_ms: diagnostic(500, 2),
+            p95_ms: diagnostic(950, 20),
+            p99_ms,
+            p999_ms: diagnostic(999, 1000),
         })
     })
 }
@@ -702,6 +736,28 @@ mod tests {
         assert_eq!(storage_tails(&b.modules[0]).count(), 2);
         b.modules[0].module.version = "1.0.0".into();
         assert_eq!(storage_tails(&b.modules[0]).count(), 0);
+    }
+
+    #[test]
+    fn storage_diagnostics_never_fill_in_an_absent_percentile() {
+        let mut b = fixture();
+        b.modules = vec![crate::evidence::io_tests::quantile_fixture(1000)];
+        let d = performance_diagnostics(&b);
+        assert_eq!(d.metrics.len(), 10);
+        for t in &d.cycles[0].storage_tails {
+            assert_eq!(t.p50_ms, Some(0.02));
+            assert_eq!(t.p95_ms, Some(0.04));
+            assert_eq!(t.p99_ms, Some(0.06));
+            assert_eq!(t.p999_ms, Some(0.08));
+        }
+        b.modules[0] = crate::evidence::io_tests::quantile_fixture(999);
+        let d = performance_diagnostics(&b);
+        assert!(d.cycles[0].storage_tails[0].p999_ms.is_none());
+        b.modules[0] = crate::evidence::io_tests::storage_fixture(100);
+        let d = performance_diagnostics(&b);
+        let legacy = &d.cycles[0].storage_tails[0];
+        assert!(legacy.p50_ms.is_none() && legacy.p95_ms.is_none() && legacy.p999_ms.is_none());
+        assert_eq!(legacy.p99_ms, Some(0.75));
     }
 
     #[test]

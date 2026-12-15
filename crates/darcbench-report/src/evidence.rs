@@ -190,7 +190,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "endpoints",
             "ipv6_available",
         ],
-        ("storage.mixed", "3.0.0") => &[
+        ("storage.mixed", "3.0.0" | "3.1.0") => &[
             "module.version",
             "agent.build_target",
             "filesystem",
@@ -485,7 +485,7 @@ fn check(
                 check_memory_work(module, module_index)?;
                 Ok(())
             }
-            ("web.static", "2.0.0") | ("storage.mixed", "3.0.0") => {
+            ("web.static", "2.0.0") | ("storage.mixed", "3.0.0" | "3.1.0") => {
                 io_validation::check(module, profile, workload_profile)
             }
             _ => {
@@ -1967,6 +1967,89 @@ mod io_validation {
             less: u64,
             equal: u64,
             sum_ms: f64,
+            quantiles: Option<Vec<Quantile>>,
+        }
+
+        #[derive(Clone, Copy, Deserialize)]
+        struct Quantile {
+            permille: u64,
+            rank: u64,
+            value_ms: f64,
+            less: u64,
+            equal: u64,
+        }
+
+        impl Tail {
+            /// The reported points must fit *one* sorted sample. Ties at
+            /// multiple ranks identify the same group. Between distinct
+            /// groups every unreported value is at least one timer tick from
+            /// both neighbours. Bound the sum over those disjoint intervals.
+            fn consistent_quantiles(&self, n: u64, window: f64) -> bool {
+                let Some(extra) = self.quantiles.as_deref() else {
+                    return false;
+                };
+                let mut extra = extra.iter().copied();
+                let mut previous: Option<Quantile> = None;
+                let mut low_sum = 0.0;
+                let mut high_sum = 0.0;
+                let mut consumed = 0;
+                let mut lower = 0.0;
+                // The work-plan limits were checked before iterating here.
+                for level in [500, 950, 990, 999] {
+                    let rank = (level * n).div_ceil(1000);
+                    let point = if level == 990 {
+                        Quantile {
+                            permille: 990,
+                            rank,
+                            value_ms: self.p99_ms,
+                            less: self.less,
+                            equal: self.equal,
+                        }
+                    } else if rank == n {
+                        continue;
+                    } else if let Some(point) = extra.next() {
+                        point
+                    } else {
+                        return false;
+                    };
+                    if point.permille != level
+                        || point.rank != rank
+                        || point.less >= rank
+                        || point.equal > n - point.less
+                        || point.less + point.equal < rank
+                        || !fits(point.value_ms, window)
+                    {
+                        return false;
+                    }
+                    if let Some(prev) = previous {
+                        if point.value_ms == prev.value_ms {
+                            if point.less != prev.less || point.equal != prev.equal {
+                                return false;
+                            }
+                            continue;
+                        }
+                    }
+                    if point.less < consumed || !fits(lower, point.value_ms) {
+                        return false;
+                    }
+                    let gap = point.less - consumed;
+                    if gap > 0 && !fits(lower + TICK_MS, point.value_ms) {
+                        return false;
+                    }
+                    let tied = point.value_ms * point.equal as f64;
+                    low_sum += lower * gap as f64 + tied;
+                    high_sum += (point.value_ms - TICK_MS) * gap as f64 + tied;
+                    consumed = point.less + point.equal;
+                    lower = point.value_ms + TICK_MS;
+                    previous = Some(point);
+                }
+                let remaining = n - consumed;
+                let slack = 1.0 + 2.0 * n as f64 * f64::EPSILON;
+                extra.next().is_none()
+                    && (remaining == 0 || fits(lower, window))
+                    && fits(low_sum + lower * remaining as f64, self.sum_ms * slack)
+                    && fits(self.sum_ms, (high_sum + window * remaining as f64) * slack)
+            }
         }
 
         #[derive(Deserialize)]
@@ -2180,6 +2263,8 @@ mod io_validation {
                     if let Some(key) = self.tail {
                         let t = &c.tail_observations[rep as usize];
                         if !fits(t.sum_ms, duration_ms)
+                            || (m.module.version == "3.1.0"
+                                && !t.consistent_quantiles(ops, duration_ms))
                             || !plausible_tail(
                                 ops,
                                 t.p99_ms,
@@ -2665,7 +2750,7 @@ mod network_v3 {
 mod contract_tests {
     use super::{
         contracts::{rules, Observation::*},
-        io_tests::{constant, inspect, result, storage_fixture, warn, web_fixture},
+        io_tests::{constant, inspect, quantile_fixture, result, warn, web_fixture},
         tests::quick_fixture,
         *,
     };
@@ -2697,7 +2782,7 @@ mod contract_tests {
         match id {
             "cpu.mixed" | "memory.bandwidth" => return quick_fixture(id),
             "web.static" => return web_fixture(),
-            "storage.mixed" => return storage_fixture(100),
+            "storage.mixed" => return quantile_fixture(100),
             _ => {}
         }
         let mut module = result(
@@ -3693,7 +3778,9 @@ pub(crate) mod io_tests {
             ("latency_fsync.mean", 7680, 1, true, None),
         ] {
             let ops = if tail.is_some() { tail_ops } else { depth };
-            let probes = if tail.is_some() {
+            let probes = if tail.is_some() && tail_ops > 256 {
+                vec![1, 16, 256]
+            } else if tail.is_some() {
                 vec![1, 16, 64]
             } else {
                 vec![depth]
@@ -3768,6 +3855,103 @@ pub(crate) mod io_tests {
             "calibration":calibration,"io_counts":counts,"short_run_retention_ratio":retention,
         }).as_object().unwrap().clone();
         m
+    }
+
+    pub(crate) fn quantile_fixture(n: u64) -> ModuleResult {
+        let mut m = storage_fixture(n);
+        m.module.version = "3.1.0".into();
+        m.context.insert("workload_version".into(), json!("3.1.0"));
+        let values: Vec<_> = (1..=n)
+            .map(|i| {
+                if i <= n * 80 / 100 {
+                    0.02
+                } else if i <= n * 98 / 100 {
+                    0.04
+                } else if i <= n * 998 / 1000 {
+                    0.06
+                } else {
+                    0.08
+                }
+            })
+            .collect();
+        let point = |permille: u64| {
+            let rank = (n * permille).div_ceil(1000);
+            let value = values[rank as usize - 1];
+            json!({
+                "permille":permille, "rank":rank, "value_ms":value,
+                "less":values.iter().filter(|&&t| t < value).count(),
+                "equal":values.iter().filter(|&&t| t == value).count(),
+            })
+        };
+        let extra: Vec<_> = [500, 950, 999]
+            .into_iter()
+            .map(point)
+            .filter(|p| p["rank"] != n)
+            .collect();
+        let p99 = point(990);
+        for shape in ["random_read_4k.qd1", "random_write_4k.qd1"] {
+            let counts = &mut m.context.get_mut("io_counts").unwrap()[shape];
+            counts["tail_observations"] = json!(vec![
+                json!({
+                    "p99_ms":p99["value_ms"],"less":p99["less"],"equal":p99["equal"],
+                    "sum_ms":values.iter().sum::<f64>(), "quantiles":extra,
+                });
+                5
+            ]);
+        }
+        for metric in &mut m.metrics {
+            if metric.key.ends_with(".p99") {
+                *metric = constant(
+                    &metric.key,
+                    "ms",
+                    p99["value_ms"].as_f64().unwrap(),
+                    100.0,
+                    false,
+                );
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn extra_storage_quantiles_must_describe_one_ordered_sample_per_repetition() {
+        for n in [19, 20, 99, 100, 199, 200, 999, 1000, 1001] {
+            let m = quantile_fixture(n);
+            assert_eq!(
+                inspect(&m).unwrap().sampled_metrics,
+                if n < 100 { 8 } else { 10 }
+            );
+        }
+        let m = quantile_fixture(1000);
+        for (pointer, wrong) in [
+            ("/quantiles", json!([])),
+            ("/quantiles/0/permille", json!(501)),
+            ("/quantiles/0/less", json!(500)),
+            ("/quantiles/0/equal", json!(u64::MAX)),
+            ("/quantiles/1/value_ms", json!(0.02)),
+            ("/quantiles/1/less", json!(799)),
+            ("/quantiles/1/rank", json!(951)),
+            ("/quantiles/2/value_ms", json!(0.05)),
+            ("/quantiles/2/rank", json!(1000)),
+            ("/sum_ms", json!(50.0)),
+        ] {
+            let mut bad = m.clone();
+            let record = &mut bad.context.get_mut("io_counts").unwrap()["random_write_4k.qd1"]
+                ["tail_observations"][3];
+            *record.pointer_mut(pointer).unwrap() = wrong;
+            assert_eq!(
+                inspect(&bad).unwrap_err().field,
+                "context.io_counts",
+                "{pointer}"
+            );
+        }
+        let mut thin = quantile_fixture(999);
+        let q = &mut thin.context.get_mut("io_counts").unwrap()["random_read_4k.qd1"]
+            ["tail_observations"][0]["quantiles"];
+        q.as_array_mut().unwrap().push(json!({
+            "permille":999,"rank":999,"less":998,"equal":1,"value_ms":0.08
+        }));
+        assert_eq!(inspect(&thin).unwrap_err().field, "context.io_counts");
     }
 
     #[test]

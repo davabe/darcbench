@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "storage.mixed",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "title": "Mixed storage workloads",
   "purpose": "Measure sequential and random 4 KiB I/O on a private regular file, including single-worker p99 latency and the mean time per 4 KiB write plus data sync. Report logical throughput for one or sixteen synchronous workers.",
   "category": "storage",
@@ -172,6 +172,7 @@
     "The fixture must be an unlinked regular file of the expected length. Its first and last 4 KiB blocks must match the generated data before measurement.",
     "Write limits cover preparation, all probes, warm-ups and measurements. The first I/O error aborts the module.",
     "Each QD1 p99 requires at least 100 operations per measured repetition. Each retained p99 is an observed latency at nearest rank.",
+    "For QD1 random reads and writes, record diagnostic p50, p95 and p99.9 at nearest rank from at least 2, 20 and 1000 operations per repetition, respectively. Include ties and exclude warm-ups.",
     "Write workloads report direction-adjusted short-run retention. A ratio below 0.70 raises a validation warning.",
     "Primary metrics trigger a high-variance warning when both CV and scaled relative MAD exceed 0.20. A p99 CV above 0.60 is informational."
   ],

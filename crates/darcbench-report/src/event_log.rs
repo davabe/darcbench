@@ -238,11 +238,9 @@ fn check_storage_budget(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogE
     if windows.is_empty() || run.workload_profile != Some(Profile::Endurance) {
         return Ok(());
     }
-    let Some(storage) = run
-        .modules
-        .iter()
-        .find(|m| m.id.as_str() == "storage.mixed" && m.version == "3.0.0")
-    else {
+    let Some(storage) = run.modules.iter().find(|m| {
+        m.id.as_str() == "storage.mixed" && matches!(m.version.as_str(), "3.0.0" | "3.1.0")
+    }) else {
         return Ok(());
     };
     let mut checks = events.iter().filter_map(|e| match &e.event {
@@ -274,7 +272,7 @@ fn check_storage_budget(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogE
             // second per shape, storage adds fixture fill at 600 MiB/s.
             ("cpu.mixed", "1.1.1") => 16,
             ("memory.bandwidth", "3.0.0") => 34,
-            ("storage.mixed", "3.0.0") => 13 + (fixture >> 20).div_ceil(600),
+            ("storage.mixed", "3.0.0" | "3.1.0") => 13 + (fixture >> 20).div_ceil(600),
             _ => return None,
         };
         total.checked_add(seconds)
