@@ -295,9 +295,8 @@ impl Default for TelemetrySampler {
 impl TelemetrySampler {
     /// Builds a sampler, resolving the host's frequency and thermal sources.
     ///
-    /// This is the expensive part of sampling and it happens exactly once; the
-    /// run loop discards the first sample anyway, because a rate needs two
-    /// readings.
+    /// Resolve sensors once before loading the host. Absolute readings are
+    /// useful immediately. Rates need two observations.
     pub fn new() -> Self {
         Self {
             cpu: CpuAccounting::default(),

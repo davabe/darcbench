@@ -373,6 +373,38 @@ impl Watchdog {
         ]
     }
 
+    /// Apply a sample to both the safety checks and the signed record.
+    /// A normal baseline has no rates. Keep one that causes a stop or
+    /// contributes to the consecutive absolute temperature limit.
+    fn observe(
+        &mut self,
+        handle: &RunHandle,
+        snapshot: TelemetrySnapshot,
+        baseline: bool,
+        allocation_changed: Option<Warning>,
+    ) -> bool {
+        let verdict = match self.check(handle, &snapshot) {
+            abort @ Some(WatchdogVerdict::Abort(_)) => abort,
+            other => allocation_changed.map(WatchdogVerdict::Abort).or(other),
+        };
+        let module = handle.current_module.read().ok().and_then(|m| m.clone());
+        if !baseline || verdict.is_some() || self.consecutive_hot > 0 {
+            handle.record_telemetry(module.clone(), snapshot);
+        }
+        let (warning, proceed) = match verdict {
+            Some(WatchdogVerdict::Abort(warning)) => {
+                handle.stop_with_reason(&warning.message);
+                (warning, false)
+            }
+            Some(WatchdogVerdict::Degrade(warning)) => (warning, true),
+            None => return true,
+        };
+        if let Some(module) = module {
+            handle.emit(Event::ModuleWarning(ModuleWarningEvent { module, warning }));
+        }
+        proceed
+    }
+
     /// Decides what to do about one telemetry sample.
     ///
     /// Ordered by severity: the two abort conditions are checked before the
@@ -952,6 +984,41 @@ impl RunHandle {
             );
         }
         guards
+    }
+
+    fn record_telemetry(&self, module: Option<ModuleId>, snapshot: TelemetrySnapshot) {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(snapshot.clone());
+        self.emit(Event::ModuleTelemetry(TelemetryEvent {
+            module,
+            cpu_busy_pct: snapshot.cpu_busy_pct,
+            cpu_external_busy_pct: snapshot.cpu_external_busy_pct,
+            cpu_unavailable: snapshot.cpu_unavailable,
+            cpu_external_unavailable: snapshot.cpu_external_unavailable,
+            cpu_interval_ticks: snapshot.cpu_interval_ticks,
+            cgroup_cpu: snapshot.cgroup_cpu,
+            cpu_steal_pct: snapshot.cpu_steal_pct,
+            cpu_iowait_pct: snapshot.cpu_iowait_pct,
+            load1: snapshot.load1,
+            mem_used_bytes: snapshot.mem_used_bytes,
+            mem_total_bytes: snapshot.mem_total_bytes,
+            swap_used_bytes: snapshot.swap_used_bytes,
+            cpu_freq_mhz: snapshot.cpu_freq_mhz,
+            cpu_temp_c: snapshot.cpu_temp_c,
+            cpu_critical_margin_c: snapshot.cpu_critical_margin_c,
+            cpu_critical_margin_partial: snapshot.cpu_critical_margin_partial,
+            psi_cpu_some_avg10: snapshot.psi_cpu_some_avg10,
+            psi_io_some_avg10: snapshot.psi_io_some_avg10,
+            psi_mem_some_avg10: snapshot.psi_mem_some_avg10,
+            disk_unavailable: snapshot.disk_unavailable,
+            net_unavailable: snapshot.net_unavailable,
+            disk_read_bytes_per_s: snapshot.disk_read_bytes_per_s,
+            disk_write_bytes_per_s: snapshot.disk_write_bytes_per_s,
+            net_rx_bytes_per_s: snapshot.net_rx_bytes_per_s,
+            net_tx_bytes_per_s: snapshot.net_tx_bytes_per_s,
+        }));
     }
 
     fn telemetry_count(&self) -> usize {
@@ -1649,20 +1716,22 @@ impl RunManager {
         let allocation = handle
             .cycle_target
             .map(|_| CpuAllocation::from_inventory(&inventory));
-        let telemetry_task = self.spawn_telemetry(
-            handle.clone(),
-            allocation.clone(),
-            HostView {
-                scope: inventory.platform.scope,
-                cgroup_cpu_limit: inventory.platform.cgroup_cpu_limit,
-                proc_stat_cpus: inventory
-                    .cpu
-                    .proc_stat_cpu_count
-                    .or(inventory.cpu.affinity_cpu_count)
-                    .unwrap_or(inventory.cpu.logical_cpus),
-                affinity_cpus: inventory.cpu.affinity_cpu_count,
-            },
-        );
+        let telemetry_task = self
+            .spawn_telemetry(
+                handle.clone(),
+                allocation.clone(),
+                HostView {
+                    scope: inventory.platform.scope,
+                    cgroup_cpu_limit: inventory.platform.cgroup_cpu_limit,
+                    proc_stat_cpus: inventory
+                        .cpu
+                        .proc_stat_cpu_count
+                        .or(inventory.cpu.affinity_cpu_count)
+                        .unwrap_or(inventory.cpu.logical_cpus),
+                    affinity_cpus: inventory.cpu.affinity_cpu_count,
+                },
+            )
+            .await;
 
         // --- modules ---------------------------------------------------------
         //
@@ -1682,7 +1751,7 @@ impl RunManager {
             .platform
             .effective_available_memory(inventory.memory.checked_available_bytes());
         let mut failed = false;
-        loop {
+        while !handle.is_cancelled() {
             if let Some(warning) = allocation
                 .as_ref()
                 .and_then(|initial| allocation_change(initial, &CpuAllocation::current()))
@@ -1792,9 +1861,13 @@ impl RunManager {
             }
         }
 
-        telemetry_task.abort();
-        // No new event can race with the signed event-prefix digest.
-        let _ = telemetry_task.await;
+        if let Some(task) = telemetry_task {
+            task.abort();
+            // No new event can race with the signed event-prefix digest.
+            if task.await.is_err_and(|failure| failure.is_panic()) {
+                handle.stop_with_reason("The watchdog stopped unexpectedly.");
+            }
+        }
         if let Err(error) = std::fs::remove_dir(&working) {
             tracing::warn!(%error, "retaining non-empty or inaccessible run scratch");
         }
@@ -1998,24 +2071,32 @@ impl RunManager {
         progress
     }
 
-    fn spawn_telemetry(
+    async fn spawn_telemetry(
         &self,
         handle: Arc<RunHandle>,
         allocation: Option<CpuAllocation>,
         host: HostView,
-    ) -> tokio::task::JoinHandle<()> {
-        // Recorded before the task starts, not inside it: a short run could
-        // otherwise finalise its bundle before the sampler's first tick, and
-        // the disclosure would then be missing from exactly the runs most
-        // likely to be repeated and compared.
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let mut watchdog = Watchdog::new(host);
         if let Ok(mut guards) = handle.guards_not_enforced.write() {
-            *guards = Watchdog::new(host).disclosures();
+            *guards = watchdog.disclosures();
         }
-        tokio::spawn(async move {
+        // Finish the first observation before queuing any module. Temperatures
+        // are meaningful even though CPU and I/O need two counter readings.
+        let baseline = tokio::task::spawn_blocking(move || {
             let mut sampler = TelemetrySampler::new();
-            // Discard the first sample: with no previous reading it carries no
-            // rate information.
-            let _ = tokio::task::block_in_place(|| sampler.sample());
+            let first = sampler.sample();
+            (sampler, first)
+        })
+        .await;
+        let Ok((mut sampler, first)) = baseline else {
+            handle.stop_with_reason("The watchdog could not establish its initial observation.");
+            return None;
+        };
+        if !watchdog.observe(&handle, first, true, None) {
+            return None;
+        }
+        Some(tokio::spawn(async move {
             // Tokio intervals tick immediately. A near-zero first delta
             // distorts peaks, especially when comparing a burst to steady load.
             let cadence = std::time::Duration::from_millis(TELEMETRY_INTERVAL_MS);
@@ -2023,7 +2104,6 @@ impl RunManager {
                 tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut ticks: u64 = 0;
-            let mut watchdog = Watchdog::new(host);
 
             loop {
                 ticker.tick().await;
@@ -2031,84 +2111,11 @@ impl RunManager {
                     return;
                 }
                 let snapshot = tokio::task::block_in_place(|| sampler.sample());
-                if let Ok(mut series) = handle.telemetry.lock() {
-                    series.push(snapshot.clone());
-                }
-
-                let verdict = match watchdog.check(&handle, &snapshot) {
-                    abort @ Some(WatchdogVerdict::Abort(_)) => abort,
-                    other => allocation
-                        .as_ref()
-                        .and_then(|initial| allocation_change(initial, &sampler.cpu_allocation()))
-                        .map(WatchdogVerdict::Abort)
-                        .or(other),
-                };
-                // Include the sample that caused a stop in the signed event prefix.
-                let module = handle.current_module.read().ok().and_then(|m| m.clone());
-                handle.emit(Event::ModuleTelemetry(TelemetryEvent {
-                    module,
-                    cpu_busy_pct: snapshot.cpu_busy_pct,
-                    cpu_external_busy_pct: snapshot.cpu_external_busy_pct,
-                    cpu_unavailable: snapshot.cpu_unavailable,
-                    cpu_external_unavailable: snapshot.cpu_external_unavailable,
-                    cpu_interval_ticks: snapshot.cpu_interval_ticks,
-                    cgroup_cpu: snapshot.cgroup_cpu,
-                    cpu_steal_pct: snapshot.cpu_steal_pct,
-                    cpu_iowait_pct: snapshot.cpu_iowait_pct,
-                    load1: snapshot.load1,
-                    mem_used_bytes: snapshot.mem_used_bytes,
-                    mem_total_bytes: snapshot.mem_total_bytes,
-                    swap_used_bytes: snapshot.swap_used_bytes,
-                    cpu_freq_mhz: snapshot.cpu_freq_mhz,
-                    cpu_temp_c: snapshot.cpu_temp_c,
-                    cpu_critical_margin_c: snapshot.cpu_critical_margin_c,
-                    cpu_critical_margin_partial: snapshot.cpu_critical_margin_partial,
-                    psi_cpu_some_avg10: snapshot.psi_cpu_some_avg10,
-                    psi_io_some_avg10: snapshot.psi_io_some_avg10,
-                    psi_mem_some_avg10: snapshot.psi_mem_some_avg10,
-                    disk_unavailable: snapshot.disk_unavailable,
-                    net_unavailable: snapshot.net_unavailable,
-                    disk_read_bytes_per_s: snapshot.disk_read_bytes_per_s,
-                    disk_write_bytes_per_s: snapshot.disk_write_bytes_per_s,
-                    net_rx_bytes_per_s: snapshot.net_rx_bytes_per_s,
-                    net_tx_bytes_per_s: snapshot.net_tx_bytes_per_s,
-                }));
-
-                // --- watchdog -----------------------------------------------
-                //
-                // The sampler is already awake once a second holding the only
-                // live view of the machine, so it is also the watchdog. Every
-                // guard below matters because of one fact: this software runs
-                // for an hour at full load on a server that belongs to somebody
-                // else.
-                match verdict {
-                    Some(WatchdogVerdict::Abort(warning)) => {
-                        // Recorded on the handle first, so the reason reaches
-                        // the signed bundle rather than living only in the
-                        // event log. A run that stops early and cannot say why
-                        // is indistinguishable from one the operator cancelled.
-                        handle.stop_with_reason(&warning.message);
-                        if let Some(module) =
-                            handle.current_module.read().ok().and_then(|m| m.clone())
-                        {
-                            handle
-                                .emit(Event::ModuleWarning(ModuleWarningEvent { module, warning }));
-                        }
-                        return;
-                    }
-                    Some(WatchdogVerdict::Degrade(warning)) => {
-                        // The run continues: the numbers are still evidence,
-                        // and stopping would discard the only record of what
-                        // the machine did while it was contended. The result
-                        // stops being *clean*, which the module result carries.
-                        if let Some(module) =
-                            handle.current_module.read().ok().and_then(|m| m.clone())
-                        {
-                            handle
-                                .emit(Event::ModuleWarning(ModuleWarningEvent { module, warning }));
-                        }
-                    }
-                    None => {}
+                let change = allocation
+                    .as_ref()
+                    .and_then(|initial| allocation_change(initial, &sampler.cpu_allocation()));
+                if !watchdog.observe(&handle, snapshot, false, change) {
+                    return;
                 }
                 // A heartbeat every 10 s lets a client distinguish "nothing is
                 // happening" from "the connection died".
@@ -2120,7 +2127,7 @@ impl RunManager {
                     }));
                 }
             }
-        })
+        }))
     }
 
     /// Scores the results accumulated so far, without copying them.
@@ -3363,6 +3370,66 @@ mod tests {
             ceiling <= Duration::from_secs(u64::from(ENDURANCE_MAX_MINUTES) * 60 + 3600),
             "and it may never exceed the absolute ceiling"
         );
+    }
+
+    #[test]
+    fn a_critical_baseline_stops_before_the_first_module_and_preserves_the_reading() {
+        let quiet = TelemetrySnapshot {
+            cpu_unavailable: true,
+            cpu_external_unavailable: true,
+            disk_unavailable: true,
+            net_unavailable: true,
+            cpu_temp_c: Some(86.0),
+            cpu_critical_margin_c: Some(2.0),
+            ..Default::default()
+        };
+        let handle = watchdog_handle();
+        assert!(Watchdog::for_scope(Scope::BareMetal).observe(&handle, quiet.clone(), true, None));
+        assert_eq!(handle.telemetry_count(), 0);
+        assert!(!handle.is_cancelled());
+
+        let critical = TelemetrySnapshot {
+            cpu_temp_c: Some(88.0),
+            cpu_critical_margin_c: Some(0.0),
+            ..quiet
+        };
+        let handle = watchdog_handle();
+        assert!(!Watchdog::for_scope(Scope::Container).observe(&handle, critical, true, None));
+        assert!(handle.is_cancelled());
+        assert!(handle
+            .stopped_because
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .contains("critical limit"));
+        assert_eq!(handle.telemetry_count(), 1);
+        let events = handle.events_since(None).unwrap();
+        let Event::ModuleTelemetry(temperature) = &events.last().unwrap().event else {
+            panic!("the first observation must be in the signed prefix");
+        };
+        assert!(temperature.module.is_none());
+        assert!(temperature.cpu_unavailable && temperature.cpu_external_unavailable);
+        assert!(temperature.disk_unavailable && temperature.net_unavailable);
+        assert_eq!(temperature.cpu_critical_margin_c, Some(0.0));
+    }
+
+    #[test]
+    fn absolute_temperature_counts_the_baseline_exactly_once() {
+        let handle = watchdog_handle();
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        for tick in 0..THERMAL_ABORT_SAMPLES {
+            let hot = TelemetrySnapshot {
+                cpu_temp_c: Some(THERMAL_ABORT_C),
+                cpu_unavailable: tick == 0,
+                cpu_external_unavailable: tick == 0,
+                ..Default::default()
+            };
+            let keep_running = watchdog.observe(&handle, hot, tick == 0, None);
+            assert_eq!(keep_running, tick + 1 < THERMAL_ABORT_SAMPLES);
+            assert_eq!(handle.telemetry_count() as u32, tick + 1);
+        }
+        assert!(handle.is_cancelled());
     }
 
     #[test]
