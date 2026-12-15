@@ -6,7 +6,7 @@
 
 use darcbench_inventory::TelemetrySnapshot;
 use darcbench_protocol::events::{Envelope, Event, RunCompleted};
-use darcbench_protocol::metrics::ModuleStatus;
+use darcbench_protocol::metrics::{ModuleResult, ModuleStatus};
 use darcbench_protocol::Profile;
 use sha2::{Digest, Sha256};
 
@@ -235,6 +235,17 @@ fn check_attempts(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> 
                 };
                 positioned(info)
             }
+            ModuleSample(sample) => {
+                // A failed or cancelled attempt may still have streamed a
+                // partial series. Keep that evidence inside its own attempt.
+                matches!(stage, Stage::Measuring(_))
+                    && current.is_some_and(|r| r.module.id == sample.module)
+                    && sample.value.is_finite()
+                    && sample.value >= 0.0
+                    && sample.duration_ms.is_finite()
+                    && sample.duration_ms >= 0.0
+                    && (0.0..=1.0).contains(&sample.module_progress)
+            }
             ModuleCompleted(_) | ModuleFailed(_) | ModuleCancelled(_) => {
                 let (Stage::Measuring(start), Some(result)) = (stage, current) else {
                     return Err(LogError::Attempts);
@@ -257,6 +268,7 @@ fn check_attempts(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> 
                             result.status,
                             ModuleStatus::Completed | ModuleStatus::Degraded
                         ) && info.result == expected
+                            && samples_match(result, &events[start + 1..index])
                     }
                     ModuleFailed(info) => {
                         result.module == info.module
@@ -288,6 +300,51 @@ fn check_attempts(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> 
         return Err(LogError::Attempts);
     }
     Ok(())
+}
+
+/// Harness events number all observations from zero. Result repetitions
+/// restart after warm-up. Match by position through both phases, including
+/// adaptive extensions. A QD1 repetition also yields a derived latency
+/// metric without another invocation of the harness.
+fn samples_match(result: &ModuleResult, events: &[Envelope]) -> bool {
+    let samples = events.iter().filter_map(|event| match &event.event {
+        Event::ModuleSample(s) => Some(s),
+        _ => None,
+    });
+    match (result.module.id.as_str(), result.module.version.as_str()) {
+        ("cpu.mixed", "1.1.1")
+        | ("memory.bandwidth", "3.0.0")
+        | ("storage.mixed", "3.0.0" | "3.1.0") => {
+            let expected = result
+                .metrics
+                .iter()
+                .filter(|m| {
+                    !matches!(
+                        m.key.as_str(),
+                        "latency_read_4k.p99" | "latency_write_4k.p99"
+                    )
+                })
+                .flat_map(|m| {
+                    m.samples
+                        .iter()
+                        .enumerate()
+                        .map(move |(i, s)| (&m.key, &m.unit, i, s.warmup, s.value, s.duration_ms))
+                });
+            samples
+                .map(|s| {
+                    (
+                        &s.metric_key,
+                        &s.unit,
+                        s.rep as usize,
+                        s.warmup,
+                        s.value,
+                        s.duration_ms,
+                    )
+                })
+                .eq(expected)
+        }
+        _ => true,
+    }
 }
 
 /// Storage v3 is the sole writer in the current Endurance catalogue. The
@@ -461,6 +518,7 @@ mod tests {
                 .map(|c| (0, Event::PreflightCompleted(c))),
         );
         let mut modules_failed = 0;
+        let mut modules_completed = 0;
         let mut elapsed = 0;
         for (i, m) in b.modules.iter().enumerate() {
             let lifecycle = |phase: Option<&str>| ModuleLifecycle {
@@ -478,6 +536,29 @@ mod tests {
                 (elapsed, Event::ModuleWarmup(lifecycle(Some("warmup")))),
                 (elapsed, Event::ModuleStarted(lifecycle(Some("measure")))),
             ]);
+            for metric in &m.metrics {
+                if matches!(
+                    metric.key.as_str(),
+                    "latency_read_4k.p99" | "latency_write_4k.p99" | "latency.small_p99"
+                ) {
+                    continue;
+                }
+                for (rep, point) in metric.samples.iter().enumerate() {
+                    events.push((
+                        elapsed,
+                        Event::ModuleSample(darcbench_protocol::events::ModuleSampleEvent {
+                            module: m.module.id.clone(),
+                            metric_key: metric.key.clone(),
+                            rep: rep as u32,
+                            warmup: point.warmup,
+                            value: point.value,
+                            unit: metric.unit.clone(),
+                            duration_ms: point.duration_ms,
+                            module_progress: 0.5,
+                        }),
+                    ));
+                }
+            }
             elapsed += m.duration_ms.ceil() as u64;
             let end = if m.status == ModuleStatus::Failed {
                 modules_failed += 1;
@@ -486,7 +567,10 @@ mod tests {
                     error: m.error.clone().unwrap(),
                     fatal: false,
                 })
+            } else if m.status == ModuleStatus::Cancelled {
+                Event::ModuleCancelled(lifecycle(None))
             } else {
+                modules_completed += 1;
                 Event::ModuleCompleted(Box::new(ModuleCompletedEvent { result: m.clone() }))
             };
             events.push((elapsed, end));
@@ -559,11 +643,101 @@ mod tests {
                 state: b.run.state,
                 duration_ms: b.run.duration_ms,
                 verdict: b.verdict.clone(),
-                modules_completed: b.modules.len() as u32 - modules_failed,
+                modules_completed,
                 modules_failed,
             }),
         );
         verify(&b, &raw)
+    }
+
+    #[test]
+    fn even_a_resigned_prefix_must_reproduce_the_streamed_observations() {
+        let replay = |mutate: fn(&mut Vec<(u64, Event)>)| {
+            signed_replay_with(endurance_bundle(2), &[preflight()], mutate).map(|_| ())
+        };
+        replay(|_| {}).unwrap();
+        for id in ["cpu.mixed", "memory.bandwidth", "storage.mixed"] {
+            let result = signed_replay_with(endurance_bundle(2), &[preflight()], |events| {
+                let i = events
+                    .iter()
+                    .rposition(
+                        |(_, e)| matches!(e, Event::ModuleSample(s) if s.module.as_str() == id),
+                    )
+                    .unwrap();
+                events.remove(i);
+            });
+            assert_eq!(result.unwrap_err(), LogError::Attempts, "{id}");
+        }
+        assert_eq!(
+            replay(|events| {
+                events.insert(6, events[6].clone());
+            }),
+            Err(LogError::Attempts)
+        );
+        assert_eq!(replay(|events| events.swap(6, 7)), Err(LogError::Attempts));
+        assert_eq!(
+            replay(|events| {
+                let (_, sample) = events.remove(6);
+                events.insert(2, (0, sample));
+            }),
+            Err(LogError::Attempts)
+        );
+
+        type Change = fn(&mut darcbench_protocol::events::ModuleSampleEvent);
+        for change in [
+            (|s| s.module = "web.static".parse().unwrap()) as Change,
+            |s| s.metric_key.push('x'),
+            |s| s.unit.push('x'),
+            |s| s.value += 1.0,
+            |s| s.duration_ms += 1.0,
+            |s| s.warmup = !s.warmup,
+            |s| s.rep = 0,
+            |s| s.module_progress = 1.1,
+        ] {
+            let result = signed_replay_with(endurance_bundle(2), &[preflight()], |events| {
+                if let Event::ModuleSample(sample) = &mut events[7].1 {
+                    assert!(!sample.warmup);
+                    assert_eq!(sample.rep, 1);
+                    change(sample);
+                }
+            });
+            assert_eq!(result.unwrap_err(), LogError::Attempts);
+        }
+    }
+
+    #[test]
+    fn interrupted_attempts_preserve_the_last_streamed_prefix() {
+        let mut b = endurance_bundle(1);
+        b.run.state = RunState::Cancelled;
+        b.modules.truncate(1);
+        let attempt = &mut b.modules[0];
+        attempt.status = ModuleStatus::Cancelled;
+        attempt.metrics.clear();
+        attempt.warnings.clear();
+        attempt.context.clear();
+        let replay = |module: &str| {
+            signed_replay_with(b.clone(), &[preflight()], |events| {
+                events.insert(
+                    6,
+                    (
+                        0,
+                        Event::ModuleSample(darcbench_protocol::events::ModuleSampleEvent {
+                            module: module.parse().unwrap(),
+                            metric_key: "sequential_read.qd1".into(),
+                            unit: "MiB/s".into(),
+                            rep: 0,
+                            value: 100.0,
+                            warmup: true,
+                            duration_ms: 250.0,
+                            module_progress: 0.01,
+                        }),
+                    ),
+                );
+            })
+            .map(|_| ())
+        };
+        replay("storage.mixed").unwrap();
+        assert_eq!(replay("cpu.mixed"), Err(LogError::Attempts));
     }
 
     #[test]
