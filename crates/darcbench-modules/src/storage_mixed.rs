@@ -61,7 +61,7 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
+use darcbench_protocol::metrics::{Direction, Metric, MetricSample, Warning, WarningCode};
 use darcbench_protocol::stats::{outlier_indices, summarize};
 use darcbench_protocol::ModuleId;
 
@@ -73,7 +73,7 @@ use crate::module::{
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "2.0.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -455,7 +455,36 @@ impl Fixture {
     }
 }
 
-/// Writes `bytes` of non-zero data, so the file is fully allocated.
+/// Fills a buffer with deterministic high-entropy bytes.
+fn fill_random(buffer: &mut [u8], rng: &mut SplitMix64) {
+    for chunk in buffer.chunks_mut(8) {
+        let value = rng.next_u64().to_le_bytes();
+        chunk.copy_from_slice(&value[..chunk.len()]);
+    }
+}
+
+/// Makes every deduplication-sized region distinct for one measured write.
+///
+/// The random base defeats compression. Stamping every 4 KiB region defeats
+/// block-level deduplication without generating a whole new MiB inside the
+/// timed I/O path. The stamp is prepared before the per-operation latency
+/// clock starts; aggregate throughput still honestly includes its small CPU
+/// cost.
+fn stamp_write(buffer: &mut [u8], seed: u64, generation: u64, offset: u64) {
+    for (page, chunk) in buffer.chunks_mut(SMALL_BLOCK).enumerate() {
+        let mut rng = SplitMix64::new(
+            seed ^ generation.wrapping_mul(0xD6E8_FEB8_6659_FD93)
+                ^ offset.wrapping_add(page as u64).rotate_left(23),
+        );
+        for word in chunk.chunks_mut(8).take(2) {
+            let value = rng.next_u64().to_le_bytes();
+            word.copy_from_slice(&value[..word.len()]);
+        }
+    }
+}
+
+/// Writes `bytes` of distinct high-entropy data, so the file is fully allocated
+/// and storage-side compression or deduplication cannot manufacture bandwidth.
 ///
 /// A sparse file would let reads be answered from a hole without the device
 /// being touched at all, which would report a storage speed the machine does
@@ -463,15 +492,12 @@ impl Fixture {
 fn fill(file: &mut File, bytes: u64) -> io::Result<()> {
     let mut rng = SplitMix64::new(CORPUS_SEED ^ 0x5707_4A6E);
     let mut block = vec![0u8; LARGE_BLOCK];
-    for chunk in block.chunks_mut(8) {
-        let value = rng.next_u64().to_le_bytes();
-        chunk.copy_from_slice(&value[..chunk.len()]);
-    }
 
     let mut written = 0u64;
     while written < bytes {
+        fill_random(&mut block, &mut rng);
         let take = ((bytes - written) as usize).min(block.len());
-        file.write_at(&block[..take], written)?;
+        file.write_all_at(&block[..take], written)?;
         written += take as u64;
     }
     // Durable before measuring, so the first timed workload is not competing
@@ -608,13 +634,14 @@ fn thread_ops(
     seed: u64,
 ) -> io::Result<Completed> {
     let block = workload.access.block_bytes();
-    let mut buffer = AlignedBuffer::new(block, 0xA5);
+    let mut buffer = AlignedBuffer::new(block, 0);
     if !buffer.is_aligned() {
         return Err(io::Error::other(
             "could not obtain an aligned buffer for direct I/O",
         ));
     }
     let mut rng = SplitMix64::new(seed);
+    fill_random(buffer.as_mut_slice(), &mut rng);
     let mut latencies = if capture_latency {
         Vec::with_capacity(ops as usize)
     } else {
@@ -626,7 +653,7 @@ fn thread_ops(
     let mut cursor = seed % blocks;
     let mut bytes = 0u64;
 
-    for _ in 0..ops {
+    for generation in 0..ops {
         let offset = match workload.access {
             Access::SequentialRead | Access::SequentialWrite => {
                 let at = cursor * block as u64;
@@ -635,6 +662,16 @@ fn thread_ops(
             }
             _ => (rng.next_u64() % blocks) * block as u64,
         };
+
+        let mixed_write =
+            workload.access == Access::RandomMixed && rng.next_u64() % 100 >= MIXED_READ_SHARE;
+        if matches!(
+            workload.access,
+            Access::SequentialWrite | Access::RandomWrite | Access::Fsync
+        ) || mixed_write
+        {
+            stamp_write(buffer.as_mut_slice(), seed, generation, offset);
+        }
 
         let started = capture_latency.then(Instant::now);
         match workload.access {
@@ -645,10 +682,10 @@ fn thread_ops(
                 fixture.file.write_all_at(buffer.as_slice(), offset)?;
             }
             Access::RandomMixed => {
-                if rng.next_u64() % 100 < MIXED_READ_SHARE {
-                    fixture.file.read_exact_at(buffer.as_mut_slice(), offset)?;
-                } else {
+                if mixed_write {
                     fixture.file.write_all_at(buffer.as_slice(), offset)?;
+                } else {
+                    fixture.file.read_exact_at(buffer.as_mut_slice(), offset)?;
                 }
             }
             Access::Fsync => {
@@ -690,6 +727,22 @@ fn percentile(values: &mut [f64], p: f64) -> Option<f64> {
         .copied()
 }
 
+/// Retains one derived tail observation for every measured repetition.
+fn tail_samples(sources: &[MetricSample], tails: &[f64]) -> Vec<MetricSample> {
+    sources
+        .iter()
+        .filter(|sample| !sample.warmup)
+        .zip(tails.iter().copied())
+        .enumerate()
+        .map(|(rep, (source, value))| MetricSample {
+            rep: rep as u32,
+            value,
+            duration_ms: source.duration_ms,
+            warmup: false,
+        })
+        .collect()
+}
+
 /// How much the last third of the measured repetitions gave up against the
 /// first third.
 ///
@@ -708,7 +761,7 @@ fn percentile(values: &mut [f64], p: f64) -> Option<f64> {
 /// silently, while a device that *warmed up* would score 0.25 and be degraded
 /// for improving. `darcbench-scoring::sustained` makes the same adjustment for
 /// the same reason.
-fn steady_state_ratio(measured: &[f64], direction: Direction) -> Option<f64> {
+fn short_run_retention_ratio(measured: &[f64], direction: Direction) -> Option<f64> {
     // Four is the floor at which "first part versus last part" means anything.
     // It used to be six, which quietly disabled the whole signal on the `quick`
     // profile - the one most people run - because that profile measures five
@@ -797,7 +850,7 @@ impl StorageMixed {
                      describe the page cache as well as the device."
                         .to_string(),
                     "Throughput falling below 70% of its opening level across the repetitions is \
-                     reported as a steady-state failure, not averaged away."
+                     reported as short-run degradation, not averaged away."
                         .to_string(),
                     "Coefficient of variation above 0.20 raises a high-variance warning and \
                      downgrades the result to Degraded."
@@ -813,9 +866,10 @@ impl StorageMixed {
                      charged to the result at depth 16."
                         .to_string(),
                     "No SSD preconditioning is performed. A drive that has been idle will report \
-                     its burst behaviour in the first repetitions; the steady-state ratio is \
-                     published so that is visible rather than hidden, but a full preconditioning \
-                     pass would take hours and write far more than a benchmark should."
+                     its burst behaviour in the first repetitions; the short-run retention ratio \
+                     makes immediate drift visible but does not establish steady state. A full \
+                     preconditioning pass would take hours and write far more than a benchmark \
+                     should."
                         .to_string(),
                     "The fixture is a fraction of free space, so a nearly-full disk is measured \
                      over a smaller offset range than an empty one. The size used is recorded."
@@ -902,7 +956,7 @@ impl BenchmarkModule for StorageMixed {
         let mut metrics = Vec::new();
         let mut warnings = Vec::new();
         let mut calibration = serde_json::Map::new();
-        let mut steady_state = serde_json::Map::new();
+        let mut short_run_retention = serde_json::Map::new();
 
         if !fixture.direct {
             let warning = Warning {
@@ -1046,10 +1100,12 @@ impl BenchmarkModule for StorageMixed {
                 }
             }
 
-            // Steady state, for the shapes that write.
+            // Short-run retention, for the shapes that write.
             if workload.access.writes() {
-                if let Some(ratio) = steady_state_ratio(&outcome.measured, workload.direction) {
-                    steady_state.insert(workload.key.to_string(), serde_json::json!(ratio));
+                if let Some(ratio) =
+                    short_run_retention_ratio(&outcome.measured, workload.direction)
+                {
+                    short_run_retention.insert(workload.key.to_string(), serde_json::json!(ratio));
                     if ratio < STEADY_STATE_FLOOR {
                         let warning = Warning {
                             code: WarningCode::ValidationFailed,
@@ -1057,7 +1113,7 @@ impl BenchmarkModule for StorageMixed {
                                 "`{}` finished at {:.0}% of the throughput it started at. That is \
                                  the shape of an SLC cache filling up, a burst allowance running \
                                  out or a thermal limit - the opening figure is not this device's \
-                                 sustained speed.",
+                                 short-run retained speed.",
                                 workload.key,
                                 ratio * 100.0
                             ),
@@ -1068,6 +1124,10 @@ impl BenchmarkModule for StorageMixed {
                     }
                 }
             }
+
+            let retained_tail_samples = workload
+                .latency_key
+                .map(|_| tail_samples(&outcome.samples, &tail_per_rep.borrow()));
 
             metrics.push(Metric {
                 key: workload.key.to_string(),
@@ -1088,6 +1148,7 @@ impl BenchmarkModule for StorageMixed {
                 let thin = counts.iter().any(|n| *n < MIN_LATENCY_SAMPLES);
                 match (summarize(&tails), thin) {
                     (Some(tail_summary), false) => {
+                        let samples = retained_tail_samples.unwrap_or_default();
                         // An erratic tail is a fact about the device, and this
                         // is the only place that knows enough to say so: the
                         // percentile, how many operations fed it, and that it
@@ -1132,7 +1193,7 @@ impl BenchmarkModule for StorageMixed {
                             value: tail_summary.median,
                             outliers: outlier_indices(&tails, 3.5),
                             summary: tail_summary,
-                            samples: Vec::new(),
+                            samples,
                             measures_dispersion: false,
                             tail_quantile: true,
                         });
@@ -1192,8 +1253,8 @@ impl BenchmarkModule for StorageMixed {
         );
         context.insert("calibration".into(), serde_json::Value::Object(calibration));
         context.insert(
-            "steady_state_ratio".into(),
-            serde_json::Value::Object(steady_state),
+            "short_run_retention_ratio".into(),
+            serde_json::Value::Object(short_run_retention),
         );
 
         Ok(ModuleOutput {
@@ -1592,35 +1653,115 @@ mod tests {
     }
 
     #[test]
-    fn steady_state_detects_a_run_that_slowed_down() {
+    fn fixture_blocks_are_distinct_and_not_a_repeated_compression_pattern() {
+        let scratch = Scratch::new("distinct-corpus");
+        let fixture = Fixture::create(&scratch.0, 2 * LARGE_BLOCK as u64).expect("fixture");
+        let readable = File::open(&fixture.path).expect("open fixture without direct I/O");
+        let mut bytes = vec![0u8; 2 * LARGE_BLOCK];
+        readable.read_exact_at(&mut bytes, 0).expect("read fixture");
+
+        assert_ne!(
+            &bytes[..LARGE_BLOCK],
+            &bytes[LARGE_BLOCK..],
+            "the old workload repeated one MiB across the entire fixture"
+        );
+        let blocks: std::collections::BTreeSet<&[u8]> = bytes.chunks_exact(SMALL_BLOCK).collect();
+        assert_eq!(
+            blocks.len(),
+            bytes.len() / SMALL_BLOCK,
+            "every 4 KiB deduplication region must carry distinct data"
+        );
+    }
+
+    #[test]
+    fn measured_writes_change_every_deduplication_region() {
+        let mut buffer = AlignedBuffer::new(2 * SMALL_BLOCK, 0);
+        let mut rng = SplitMix64::new(7);
+        fill_random(buffer.as_mut_slice(), &mut rng);
+
+        stamp_write(buffer.as_mut_slice(), 11, 0, 0);
+        let first = buffer.as_slice().to_vec();
+        stamp_write(buffer.as_mut_slice(), 11, 1, 0);
+        let second = buffer.as_slice();
+
+        for (before, after) in first
+            .chunks_exact(SMALL_BLOCK)
+            .zip(second.chunks_exact(SMALL_BLOCK))
+        {
+            assert_ne!(
+                &before[..16],
+                &after[..16],
+                "rewriting a region must not present the same deduplication hash input"
+            );
+        }
+        assert_ne!(&second[..16], &second[SMALL_BLOCK..SMALL_BLOCK + 16]);
+    }
+
+    #[test]
+    fn tail_quantiles_retain_auditable_per_repetition_samples() {
+        let sources = vec![
+            MetricSample {
+                rep: 0,
+                value: 100.0,
+                duration_ms: 5.0,
+                warmup: true,
+            },
+            MetricSample {
+                rep: 1,
+                value: 101.0,
+                duration_ms: 20.0,
+                warmup: false,
+            },
+            MetricSample {
+                rep: 2,
+                value: 102.0,
+                duration_ms: 21.0,
+                warmup: false,
+            },
+        ];
+        let retained = tail_samples(&sources, &[0.4, 0.9]);
+
+        assert_eq!(retained.len(), 2);
+        assert_eq!(retained[0].rep, 0);
+        assert_eq!(retained[1].rep, 1);
+        assert_eq!(retained[0].value, 0.4);
+        assert_eq!(retained[1].value, 0.9);
+        assert_eq!(retained[1].duration_ms, 21.0);
+        assert!(retained.iter().all(|sample| !sample.warmup));
+    }
+
+    #[test]
+    fn short_run_retention_detects_a_run_that_slowed_down() {
         // Opening fast, ending slow: an SLC cache running out.
         let burst = [1000.0, 1000.0, 990.0, 500.0, 300.0, 280.0];
-        let ratio = steady_state_ratio(&burst, Direction::HigherIsBetter).expect("ratio");
+        let ratio = short_run_retention_ratio(&burst, Direction::HigherIsBetter).expect("ratio");
         assert!(
             ratio < STEADY_STATE_FLOOR,
             "ratio {ratio} should trip the floor"
         );
 
         let steady = [500.0, 505.0, 498.0, 502.0, 499.0, 501.0];
-        let ratio = steady_state_ratio(&steady, Direction::HigherIsBetter).expect("ratio");
+        let ratio = short_run_retention_ratio(&steady, Direction::HigherIsBetter).expect("ratio");
         assert!((ratio - 1.0).abs() < 0.05, "steady run gave {ratio}");
 
         // Too few repetitions to say anything.
-        assert!(steady_state_ratio(&[1.0, 2.0, 3.0], Direction::HigherIsBetter).is_none());
+        assert!(short_run_retention_ratio(&[1.0, 2.0, 3.0], Direction::HigherIsBetter).is_none());
 
         // The `quick` profile measures five repetitions, and the signal has to
         // work there: it is the profile most people run. Regression - the floor
-        // used to be six, so steady state was silently absent by default.
+        // used to be six, so short-run retention was silently absent by default.
         let quick_burst = [1000.0, 900.0, 700.0, 400.0, 250.0];
-        let ratio = steady_state_ratio(&quick_burst, Direction::HigherIsBetter)
+        let ratio = short_run_retention_ratio(&quick_burst, Direction::HigherIsBetter)
             .expect("five reps must produce a ratio");
         assert!(
             ratio < STEADY_STATE_FLOOR,
             "five-rep ratio {ratio} should trip the floor"
         );
-        assert!(
-            steady_state_ratio(&[500.0, 500.0, 500.0, 500.0], Direction::HigherIsBetter).is_some()
-        );
+        assert!(short_run_retention_ratio(
+            &[500.0, 500.0, 500.0, 500.0],
+            Direction::HigherIsBetter
+        )
+        .is_some());
     }
 
     /// The one write-shaped workload whose numbers grow as the device gets
@@ -1628,11 +1769,11 @@ mod tests {
     /// 400% improvement and its improvement as a validation failure - both
     /// exactly backwards, and both silent.
     #[test]
-    fn steady_state_is_direction_adjusted_for_fsync_latency() {
+    fn short_run_retention_is_direction_adjusted_for_fsync_latency() {
         // 0.4 ms becoming 1.6 ms is the SLC cache filling: the signal this
         // check exists to catch.
         let degrading = [0.4, 0.4, 0.42, 1.5, 1.6, 1.7];
-        let ratio = steady_state_ratio(&degrading, Direction::LowerIsBetter).expect("ratio");
+        let ratio = short_run_retention_ratio(&degrading, Direction::LowerIsBetter).expect("ratio");
         assert!(
             ratio < STEADY_STATE_FLOOR,
             "fsync latency that quadrupled must read as retaining a quarter, got {ratio}"
@@ -1641,7 +1782,7 @@ mod tests {
         // ...and a device that settles *faster* than it started has not
         // degraded, so it must not be reported as having failed validation.
         let improving = [1.6, 1.6, 1.5, 0.42, 0.4, 0.4];
-        let ratio = steady_state_ratio(&improving, Direction::LowerIsBetter).expect("ratio");
+        let ratio = short_run_retention_ratio(&improving, Direction::LowerIsBetter).expect("ratio");
         assert!(
             ratio > 1.0,
             "a device that got faster cannot be degraded for it, got {ratio}"
@@ -1714,6 +1855,24 @@ mod tests {
                 Direction::HigherIsBetter
             };
             assert_eq!(metric.direction, expected, "{}", metric.key);
+
+            if metric.tail_quantile {
+                assert_eq!(
+                    metric.samples.len(),
+                    metric.summary.n,
+                    "{} must retain one observation per summarized repetition",
+                    metric.key
+                );
+                assert!(metric.samples.iter().all(|sample| !sample.warmup));
+                assert!(
+                    metric
+                        .outliers
+                        .iter()
+                        .all(|index| *index < metric.samples.len()),
+                    "{} has an outlier index without a retained sample",
+                    metric.key
+                );
+            }
         }
 
         let plan = &output.context["plan"];
@@ -1729,7 +1888,7 @@ mod tests {
             );
         }
         assert!(output.context.contains_key("calibration"));
-        assert!(output.context.contains_key("steady_state_ratio"));
+        assert!(output.context.contains_key("short_run_retention_ratio"));
 
         // And the disk is left as it was found.
         assert!(!scratch.0.join(FIXTURE_NAME).exists());

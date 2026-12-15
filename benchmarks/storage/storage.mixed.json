@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "storage.mixed",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "title": "Mixed storage workloads",
   "purpose": "Measure sequential and 4K random read and write throughput at realistic queue depths, tail latency, and fsync durability cost, against a regular file opened with direct I/O so the result describes the device rather than the page cache.",
   "category": "storage",
@@ -36,7 +36,7 @@
     "free_space_share": 0.125,
     "note": "The fixture is the smaller of the preferred size and a fraction of free space, rounded down to whole large blocks. Unknown free space yields the minimum and the run is refused, never treated as unlimited."
   },
-  "preparation": "Remove any fixture left by a crashed run, create the file exclusively, fill it with non-zero data so it is fully allocated rather than sparse, and fsync it before measuring. A sparse file would let reads be answered from a hole without the device being touched.",
+  "preparation": "Remove any fixture left by a crashed run, create the file exclusively, fill every 4 KiB region with distinct deterministic high-entropy data so it is allocated and resistant to compression and fixed-block deduplication, and fsync it before measuring. Measured writes retain the high-entropy base and stamp every 4 KiB region with a per-operation value before timing the I/O.",
   "calibration": "Per workload, grow a probe from one operation by a bounded proportional step until a repetition exceeds a quarter of target_rep_ms, then extrapolate linearly. Capped at 2^24 operations.",
   "warmup": "warmup_reps repetitions per metric, streamed and retained but excluded from statistics.",
   "workloads": [
@@ -138,9 +138,9 @@
   ],
   "derived_metrics": [
     {
-      "key": "steady_state_ratio",
+      "key": "short_run_retention_ratio",
       "formula": "median(last third of measured reps) / median(first third)",
-      "note": "Reported per write workload. Below 0.70 the run visibly slowed as it went, which is the shape of an SLC cache filling up, a burst allowance running out or a thermal limit. Published rather than averaged away, because the opening figure is then not the device's sustained speed."
+      "note": "Reported per write workload. Below 0.70 the run visibly slowed during this short experiment, which can indicate an SLC cache filling, a burst allowance running out or a thermal limit. It is not evidence that the device reached steady state."
     }
   ],
   "repetitions": {
@@ -169,7 +169,9 @@
     "Every workload must produce at least 5 measured repetitions.",
     "Repetitions shorter than 20 ms are rejected as timer-noise dominated.",
     "A filesystem that refuses direct I/O downgrades the result: the figures then describe the page cache as well as the device.",
-    "Throughput falling below 70% of its opening level across the repetitions is reported as a steady-state failure, not averaged away.",
+    "Fixture creation and measured writes use distinct high-entropy data so transparent compression or fixed-block deduplication cannot manufacture bandwidth.",
+    "Tail-latency metrics retain one auditable p99 observation per measured repetition.",
+    "Throughput falling below 70% of its opening level across the repetitions is reported as short-run degradation, not averaged away.",
     "A percentile is withheld when any repetition completed fewer than 100 operations, because a p99 from a handful of observations is a number wearing a statistical name.",
     "Coefficient of variation above 0.20 raises a high-variance warning and downgrades the result to Degraded."
   ],
@@ -192,7 +194,7 @@
   "limitations": [
     "Measures the filesystem and the storage stack as configured, not the bare device: RAID, LVM, ZFS, virtio and the mount options all sit in the path and are recorded in the environment snapshot for that reason.",
     "Queue depth is reached with one thread per outstanding operation rather than an asynchronous submission queue, so a small amount of scheduling overhead is charged to the result at depth 16.",
-    "No SSD preconditioning is performed. A drive that has been idle will report its burst behaviour in the first repetitions; the steady-state ratio is published so that is visible rather than hidden, but a full preconditioning pass would take hours and write far more than a benchmark should.",
+    "No SSD preconditioning is performed. A drive that has been idle will report its burst behaviour in the first repetitions; the short-run retention ratio makes immediate drift visible but does not establish steady state. A full preconditioning pass would take hours and write far more than a benchmark should.",
     "The fixture is a fraction of free space, so a nearly-full disk is measured over a smaller offset range than an empty one. The size used is recorded.",
     "fsync latency depends on whether the device or its controller honours cache flushes. A drive that lies about flushing will report an excellent number here, and no benchmark run from userspace can detect that."
   ],
