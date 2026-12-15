@@ -3,8 +3,8 @@
 //! # Security posture
 //!
 //! * Binds `127.0.0.1` unless explicitly told otherwise.
-//! * Every endpoint except `/healthz` and `/api/v1/meta` requires the access
-//!   token. There is no unauthenticated dashboard, on any interface.
+//! * The UI shell, its assets, `/healthz` and `/api/v1/meta` are public.
+//!   Inventory, runs, event streams and reports require authentication.
 //! * **Mutating endpoints require the `Authorization` header specifically**,
 //!   never the cookie alone. A browser attaches cookies to cross-site requests
 //!   but cannot attach a custom header without a successful CORS preflight,
@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{rejection::JsonRejection, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -25,13 +25,15 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use darcbench_inventory::{Inventory, RedactionPolicy};
 use darcbench_protocol::events::Envelope;
-use darcbench_protocol::{ModuleId, Profile, RunId, ENDURANCE_MAX_MINUTES, ENDURANCE_MIN_MINUTES};
+use darcbench_protocol::{ModuleId, Profile, RunId};
 use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::{Stream, StreamExt};
 
 use crate::config::AccessToken;
-use crate::runner::{RunError, RunManager, AGENT_VERSION};
+use crate::runner::{
+    PlanProfile, RunError, RunManager, RunPlan, AGENT_VERSION, STANDARD_LOCAL_MODULES,
+};
 use crate::ui;
 
 /// Name of the session cookie the UI exchanges its bootstrap token for.
@@ -41,6 +43,7 @@ const SESSION_COOKIE: &str = "darcbench_session";
 pub(crate) struct AppState {
     pub(crate) manager: Arc<RunManager>,
     pub(crate) token: AccessToken,
+    pub(crate) session: AccessToken,
     pub(crate) loopback_only: bool,
 }
 
@@ -54,6 +57,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/v1/inventory", get(inventory))
         .route("/api/v1/profiles", get(profiles))
         .route("/api/v1/modules", get(modules))
+        .route("/api/v1/preflight", post(preview_run))
         .route("/api/v1/runs", get(list_runs).post(create_run))
         .route("/api/v1/runs/{run_id}", get(get_run))
         .route("/api/v1/runs/{run_id}/cancel", post(cancel_run))
@@ -79,7 +83,7 @@ pub(crate) fn router(state: AppState) -> Router {
 enum Auth {
     /// Presented the token in the `Authorization` header. Permitted to mutate.
     Header,
-    /// Presented the token in the session cookie or query string. Read-only.
+    /// Presented a session cookie or legacy query credential. Read-only.
     Ambient,
 }
 
@@ -87,6 +91,7 @@ fn authenticate(
     headers: &HeaderMap,
     query_token: Option<&str>,
     token: &AccessToken,
+    session: &AccessToken,
 ) -> Option<Auth> {
     if let Some(value) = headers
         .get(header::AUTHORIZATION)
@@ -101,7 +106,7 @@ fn authenticate(
     if let Some(cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
         for part in cookie.split(';') {
             if let Some((name, value)) = part.trim().split_once('=') {
-                if name == SESSION_COOKIE && token.matches(value) {
+                if name == SESSION_COOKIE && session.matches(value) {
                     return Some(Auth::Ambient);
                 }
             }
@@ -120,10 +125,15 @@ fn require(
     query: &TokenQuery,
     state: &AppState,
     mutating: bool,
-) -> Result<(), ApiError> {
-    match authenticate(headers, query.token.as_deref(), &state.token) {
-        Some(Auth::Header) => Ok(()),
-        Some(Auth::Ambient) if !mutating => Ok(()),
+) -> Result<Auth, ApiError> {
+    match authenticate(
+        headers,
+        query.token.as_deref(),
+        &state.token,
+        &state.session,
+    ) {
+        Some(Auth::Header) => Ok(Auth::Header),
+        Some(Auth::Ambient) if !mutating => Ok(Auth::Ambient),
         Some(Auth::Ambient) => Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "csrf_protection",
@@ -199,6 +209,17 @@ impl IntoResponse for ApiError {
 impl From<RunError> for ApiError {
     fn from(error: RunError) -> Self {
         match error {
+            RunError::ShuttingDown => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "agent_stopping",
+                "The agent is stopping and cannot accept another run.",
+            ),
+            RunError::Busy(detail) => ApiError::new(
+                StatusCode::CONFLICT,
+                "state_busy",
+                "Another process is using the agent state.",
+            )
+            .with_detail(detail),
             RunError::AlreadyRunning(id) => ApiError::new(
                 StatusCode::CONFLICT,
                 "run_in_progress",
@@ -212,6 +233,9 @@ impl From<RunError> for ApiError {
                 "One or more requested modules are not in this agent's allow-list.",
             )
             .with_detail(list.clone()),
+            RunError::InvalidPlan { code, message } => {
+                ApiError::new(StatusCode::BAD_REQUEST, code, &message)
+            }
             RunError::NoModules(profile) => ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "profile_unavailable",
@@ -256,9 +280,8 @@ async fn meta(State(state): State<AppState>) -> impl IntoResponse {
 
 /// Exchanges a bootstrap token for a session cookie.
 ///
-/// The UI calls this once on load with `?token=` from the URL, then strips the
-/// token from the address bar. That keeps the secret out of subsequent
-/// `Referer` headers, browser history entries and copy-pasted links.
+/// The UI removes the bootstrap fragment and submits the bearer in a header.
+/// The resulting read-only cookie has a distinct credential.
 async fn create_session(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -268,9 +291,23 @@ async fn create_session(
     // caller did not already prove it holds.
     require(&headers, &query, &state, false)?;
 
+    let prefix = match headers.get("x-forwarded-prefix") {
+        None => "/".to_string(),
+        Some(raw) => raw
+            .to_str()
+            .ok()
+            .and_then(|prefix| crate::proxy::validate_location(prefix).ok())
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_prefix",
+                    "Invalid dashboard prefix.",
+                )
+            })?,
+    };
     let mut cookie = format!(
-        "{SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400",
-        state.token.expose()
+        "{SESSION_COOKIE}={}; Path={prefix}; HttpOnly; SameSite=Strict; Max-Age=86400",
+        state.session.expose()
     );
     // `Secure` must reflect how the *browser* reached us, not how the agent
     // bound its socket. The agent always speaks plain HTTP; TLS is terminated
@@ -294,7 +331,7 @@ async fn create_session(
 pub(crate) struct InventoryQuery {
     #[serde(flatten)]
     pub(crate) auth: TokenQuery,
-    /// Opt-in to unredacted output. Only honoured on a loopback bind.
+    /// Opt-in to unredacted output. Requires a loopback bind and a bearer.
     #[serde(default)]
     pub(crate) include_sensitive: bool,
 }
@@ -304,12 +341,12 @@ async fn inventory(
     headers: HeaderMap,
     Query(query): Query<InventoryQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    require(&headers, &query.auth, &state, false)?;
+    let auth = require(&headers, &query.auth, &state, false)?;
 
     let inventory = Inventory::collect();
-    // Revealing identifying fields is only ever possible for a local operator
-    // on a loopback bind. Over a tunnel the answer is always redacted.
-    let policy = if query.include_sensitive && state.loopback_only {
+    // A loopback listener can be behind a proxy or tunnel. A read-only
+    // session or a URL alone never authorises disclosure.
+    let policy = if query.include_sensitive && state.loopback_only && auth == Auth::Header {
         RedactionPolicy::Reveal
     } else {
         RedactionPolicy::Redact
@@ -327,6 +364,7 @@ async fn inventory(
 
     Ok(Json(serde_json::json!({
         "inventory": value,
+        "memory_capacity": inventory.memory_capacity(),
         "redacted": policy == RedactionPolicy::Redact,
         "performance_digest": inventory.performance_digest(),
     })))
@@ -339,7 +377,7 @@ async fn profiles(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require(&headers, &query, &state, false)?;
     let registry = state.manager.registry();
-    let entries: Vec<serde_json::Value> = [
+    let mut entries: Vec<serde_json::Value> = [
         Profile::Quick,
         Profile::Standard,
         Profile::Deep,
@@ -360,6 +398,17 @@ async fn profiles(
         })
     })
     .collect();
+    let local = RunPlan::from_selection(registry, PlanProfile::StandardLocal, None, None);
+    entries.insert(
+        2,
+        serde_json::json!({
+            "key": "standard_local",
+            "standard": false,
+            "nominal_minutes": Profile::Standard.nominal_duration_minutes(),
+            "modules": STANDARD_LOCAL_MODULES,
+            "available": local.is_ok(),
+        }),
+    );
     Ok(Json(serde_json::json!({ "profiles": entries })))
 }
 
@@ -374,7 +423,10 @@ async fn modules(
     ))
 }
 
+// A typo in a module selection or duration would silently expand the
+// operator's request. The preview and launch routes share the same parser.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreateRunRequest {
     #[serde(default)]
     pub(crate) profile: Option<String>,
@@ -394,16 +446,19 @@ pub(crate) struct CreateRunRequest {
     pub(crate) duration_minutes: Option<u32>,
 }
 
-async fn create_run(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<TokenQuery>,
-    Json(request): Json<CreateRunRequest>,
-) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    require(&headers, &query, &state, true)?;
+impl From<JsonRejection> for ApiError {
+    fn from(error: JsonRejection) -> Self {
+        ApiError::new(
+            error.status(),
+            "invalid_run_request",
+            "Expected a JSON object with only profile, modules, force and duration_minutes.",
+        )
+    }
+}
 
+fn resolve_plan(manager: &RunManager, request: CreateRunRequest) -> Result<RunPlan, ApiError> {
     let profile = match request.profile.as_deref() {
-        Some(raw) => raw.parse::<Profile>().map_err(|e| {
+        Some(raw) => raw.parse::<PlanProfile>().map_err(|e| {
             ApiError::new(
                 StatusCode::BAD_REQUEST,
                 "unknown_profile",
@@ -411,7 +466,7 @@ async fn create_run(
             )
             .with_detail(e.to_string())
         })?,
-        None => Profile::Quick,
+        None => PlanProfile::Builtin(Profile::Quick),
     };
 
     let modules = match request.modules {
@@ -431,70 +486,46 @@ async fn create_run(
         }
         None => None,
     };
-    let duration = match request.duration_minutes {
-        Some(minutes) => {
-            // Only a profile that cycles by nature may have its duration set.
-            //
-            // Without this the field is a general-purpose "run this workload for
-            // N hours" switch: `{"profile":"quick","duration_minutes":1440}`
-            // would resolve the quick module set, turn the run `Custom`, and
-            // then cycle it - `storage.mixed` fixture and all - for a day. The
-            // range check above bounds the number but not what it is applied
-            // to, and the whole point of bounding it was that this tool must
-            // not be able to hold somebody's server at full load.
-            if profile.cycle_target_minutes().is_none() {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "duration_not_supported",
-                    "Only a cycling profile has a duration to override.",
-                )
-                .with_detail(format!(
-                    "`{profile}` runs its module set once, so `duration_minutes` has no meaning \
-                     for it. Today `endurance` is the only cycling profile."
-                )));
-            }
-            if !(ENDURANCE_MIN_MINUTES..=ENDURANCE_MAX_MINUTES).contains(&minutes) {
-                return Err(ApiError::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_duration",
-                    "The requested duration is outside the permitted range.",
-                )
-                .with_detail(format!(
-                    "duration_minutes must be between {ENDURANCE_MIN_MINUTES} and \
-                     {ENDURANCE_MAX_MINUTES}; below the floor there are too few cycles for a \
-                     decline to mean anything, and the ceiling exists so a mistyped value cannot \
-                     hold a machine at full load for a week."
-                )));
-            }
-            Some(std::time::Duration::from_secs(u64::from(minutes) * 60))
-        }
-        None => None,
-    };
+    Ok(RunPlan::from_selection(
+        manager.registry(),
+        profile,
+        modules,
+        request.duration_minutes,
+    )?)
+}
 
-    // A hand-picked module list is never a standard run, whatever profile was
-    // named - letting one claim `standard` is the easiest way to game a
-    // benchmark suite. A non-standard duration is the same problem in a
-    // different dimension: two endurance runs of different lengths have been
-    // given different amounts of time to decline, so neither ranks against the
-    // other.
-    let modules = if duration.is_some() && modules.is_none() {
-        // The module set still comes from the profile the caller asked for.
-        // Resolving it here rather than letting `Custom` pick means asking for a
-        // shorter endurance run gets a shorter *endurance* run, not the custom
-        // module set.
-        Some(state.manager.registry().modules_for_profile(profile))
-    } else {
-        modules
-    };
-    let profile = if modules.is_some() {
-        Profile::Custom
-    } else {
-        profile
-    };
+async fn preview_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    request: Result<Json<CreateRunRequest>, JsonRejection>,
+) -> Result<Json<darcbench_protocol::events::PreflightCompleted>, ApiError> {
+    require(&headers, &query, &state, true)?;
+    let Json(request) = request?;
+    let plan = resolve_plan(&state.manager, request)?;
+    let result = tokio::task::spawn_blocking(move || state.manager.preview(&plan))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "preflight_failed",
+                "Could not inspect this machine.",
+            )
+        })?;
+    Ok(Json(result))
+}
 
-    let handle = state
-        .manager
-        .start(profile, modules, request.force, duration)?;
+async fn create_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    request: Result<Json<CreateRunRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    require(&headers, &query, &state, true)?;
+    let Json(request) = request?;
+    let force = request.force;
+    let plan = resolve_plan(&state.manager, request)?;
+    let handle = state.manager.start(plan, force)?;
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({
@@ -504,6 +535,29 @@ async fn create_run(
             "events_url": format!("/api/v1/runs/{}/events", handle.id),
         })),
     ))
+}
+
+/// Keep the live RunSummary contract after the originating process exits.
+/// The index stores versions alongside IDs for comparison. The API advertises
+/// IDs in both cases and preserves the measured start time and last pass.
+fn indexed_summary(indexed: &crate::index::IndexedRun) -> serde_json::Value {
+    let modules: Vec<_> = indexed
+        .modules
+        .iter()
+        .map(|entry| entry.split_once('@').map_or(entry.as_str(), |(id, _)| id))
+        .collect();
+    serde_json::json!({
+        "run_id": indexed.run_id,
+        "profile": indexed.profile,
+        "state": indexed.run_state.to_lowercase(),
+        "created_at": indexed.started_at,
+        "finished_at": indexed.finished_at,
+        "modules": modules,
+        "progress": indexed.progress,
+        "total_score": indexed.total_score,
+        "result_state": indexed.result_state,
+        "stopped_because": indexed.stopped_because,
+    })
 }
 
 async fn list_runs(
@@ -532,26 +586,17 @@ async fn list_runs(
         .list(RUN_LIST_LIMIT)
         .unwrap_or_default()
     {
-        if known.contains(&indexed.run_id) {
+        // The in-memory fallback index may outlive a prune by a different
+        // process. A stale row cannot make a missing artifact visible.
+        if known.contains(&indexed.run_id)
+            || !indexed
+                .run_id
+                .parse::<RunId>()
+                .is_ok_and(|id| state.manager.bundle_metadata(&id).is_some())
+        {
             continue;
         }
-        // `state` comes from the row, never a hardcoded "completed". A run the
-        // watchdog stopped or an operator cancelled still writes a bundle, and
-        // reporting it as completed would erase the one distinction
-        // `stopped_because` exists to preserve - a run that ended early and
-        // cannot say why is indistinguishable from one that finished.
-        runs.push(serde_json::json!({
-            "run_id": indexed.run_id,
-            "profile": indexed.profile,
-            "state": indexed.run_state.to_lowercase(),
-            "created_at": indexed.finished_at,
-            "finished_at": indexed.finished_at,
-            "modules": indexed.modules,
-            "progress": 1.0,
-            "total_score": indexed.total_score,
-            "result_state": indexed.result_state,
-            "stopped_because": indexed.stopped_because,
-        }));
+        runs.push(indexed_summary(&indexed));
     }
     Ok(Json(serde_json::json!({ "runs": runs })))
 }
@@ -566,8 +611,7 @@ const RUN_LIST_LIMIT: usize = 200;
 
 /// `GET /api/v1/runs/{baseline}/compare/{candidate}`.
 ///
-/// Answers from the index, so it costs two indexed lookups rather than parsing
-/// two complete bundles.
+/// Validate the selected bundles off the async executor before comparing.
 async fn compare_runs(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -578,18 +622,23 @@ async fn compare_runs(
     let baseline = parse_run_id(&baseline)?;
     let candidate = parse_run_id(&candidate)?;
 
-    let comparison = state
-        .manager
-        .index()
-        .compare(baseline.as_str(), candidate.as_str())
-        .map_err(|error| {
-            ApiError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal",
-                "The run index could not answer this comparison.",
-            )
-            .with_detail(error.to_string())
-        })?;
+    let comparison =
+        tokio::task::spawn_blocking(move || state.manager.compare_saved(&baseline, &candidate))
+            .await
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "The comparison task could not finish.",
+                )
+            })?
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "unreadable_comparison",
+                    "The selected results could not be read or verified.",
+                )
+            })?;
     let Some(comparison) = comparison else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
@@ -599,28 +648,14 @@ async fn compare_runs(
     };
 
     Ok(Json(serde_json::json!({
-        "baseline": {
-            "run_id": comparison.baseline.run_id,
-            "profile": comparison.baseline.profile,
-            "finished_at": comparison.baseline.finished_at,
-            "total_score": comparison.baseline.total_score,
-        },
-        "candidate": {
-            "run_id": comparison.candidate.run_id,
-            "profile": comparison.candidate.profile,
-            "finished_at": comparison.candidate.finished_at,
-            "total_score": comparison.candidate.total_score,
-        },
+        "baseline": comparison.baseline.comparison_summary(),
+        "candidate": comparison.candidate.comparison_summary(),
         "comparable": comparison.comparable,
+        "comparability_status": comparison.comparability_status.as_str(),
         "incomparable_reasons": comparison.incomparable_reasons,
-        "metrics": comparison.metrics.iter().map(|delta| serde_json::json!({
-            "module": delta.module,
-            "metric_key": delta.metric_key,
-            "unit": delta.unit,
-            "baseline": delta.baseline,
-            "candidate": delta.candidate,
-            "ratio": delta.ratio,
-        })).collect::<Vec<_>>(),
+        "comparability_unknown_reasons": comparison.comparability_unknown_reasons,
+        "web_latency": comparison.web_latency,
+        "metrics": comparison.metric_summaries(),
         "unmatched": comparison.unmatched,
     })))
 }
@@ -664,20 +699,10 @@ async fn get_run(
         .get(id.as_str())
         .ok()
         .flatten()
+        .filter(|_| state.manager.bundle_metadata(&id).is_some())
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?;
     Ok(Json(serde_json::json!({
-        "summary": {
-            "run_id": indexed.run_id,
-            "profile": indexed.profile,
-            "state": indexed.run_state.to_lowercase(),
-            "created_at": indexed.finished_at,
-            "finished_at": indexed.finished_at,
-            "modules": indexed.modules,
-            "progress": 1.0,
-            "total_score": indexed.total_score,
-            "result_state": indexed.result_state,
-            "stopped_because": indexed.stopped_because,
-        },
+        "summary": indexed_summary(&indexed),
         "last_seq": serde_json::Value::Null,
     })))
 }
@@ -723,6 +748,10 @@ async fn get_bundle(
             .stored_bundle(&id)
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?,
     };
+    if bundle.environment.has_private_mount_data() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "legacy_private_inventory",
+            "This historical signature covers private mount data. Verify the original bundle locally."));
+    }
     serde_json::to_value(&bundle).map(Json).map_err(|e| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -774,6 +803,16 @@ fn sse_from(envelope: &Envelope) -> SseEvent {
         .id(envelope.seq.to_string())
         .event(envelope.kind())
         .data(payload)
+}
+
+/// End a lagged subscription before delivering anything after the gap.
+/// EventSource can then reconnect with the last ID it actually received.
+fn contiguous<T: Clone + Send + 'static>(
+    receiver: tokio::sync::broadcast::Receiver<T>,
+) -> impl Stream<Item = T> {
+    BroadcastStream::new(receiver)
+        .take_while(Result::is_ok)
+        .filter_map(Result::ok)
 }
 
 /// Server-Sent Events stream for a run.
@@ -840,26 +879,13 @@ async fn stream_events(
              resuming, so you do not silently miss events.",
         )
     })?;
-    let highest_replayed = backlog.last().map(|e| e.seq);
-
-    let backlog_stream = tokio_stream::iter(backlog.into_iter().map(Ok::<_, ()>));
-    let live_stream = BroadcastStream::new(live).filter_map(move |item| match item {
-        Ok(envelope) => match highest_replayed {
-            Some(seq) if envelope.seq <= seq => None,
-            _ => Some(Ok(envelope)),
-        },
-        // A lagged receiver means the client is too slow. Ending the stream is
-        // correct: it forces a reconnect with `Last-Event-ID`, which is the
-        // path that can actually recover the missed events.
-        Err(_) => None,
-    });
-
+    let highest_replayed = backlog.last().map(|e| e.seq).or(last_seen);
+    let backlog_stream = tokio_stream::iter(backlog);
+    let live_stream =
+        contiguous(live).filter(move |event| highest_replayed.is_none_or(|seq| event.seq > seq));
     let stream = backlog_stream
         .chain(live_stream)
-        .map(|item: Result<_, ()>| match item {
-            Ok(envelope) => Ok(sse_from(&envelope)),
-            Err(()) => Ok(SseEvent::default().event("stream.error").data("{}")),
-        });
+        .map(|envelope| Ok(sse_from(&envelope)));
 
     Ok(Sse::new(Box::pin(stream) as EventStream)
         .keep_alive(
@@ -930,8 +956,56 @@ async fn security_headers(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_misspelled_limit_cannot_expand_the_workload() {
+        for body in [
+            r#"{"profile":"endurance","durationMinutes":2}"#,
+            r#"{"profile":"standard","module":["cpu.mixed"]}"#,
+            r#"{"profile":"quick","moduless":[]}"#,
+            r#"{"profile":"quick","profile":"standard"}"#,
+            r#"{"profile":"endurance","duration_minutes":"2"}"#,
+            r#"{"profile":"standard","force":true,"network":false}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CreateRunRequest>(body).is_err(),
+                "{body}"
+            );
+        }
+        let request: CreateRunRequest = serde_json::from_str(
+            r#"{"profile":"endurance","duration_minutes":2,"modules":["cpu.mixed"]}"#,
+        )
+        .unwrap();
+        assert_eq!(request.duration_minutes, Some(2));
+        assert_eq!(request.modules.unwrap(), ["cpu.mixed"]);
+        assert!(!request.force);
+        for body in [
+            "{}",
+            r#"{"profile":"standard_local"}"#,
+            r#"{"profile":"quick","force":false,"duration_minutes":null}"#,
+        ] {
+            assert!(serde_json::from_str::<CreateRunRequest>(body).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn lag_ends_the_stream_before_any_gap_is_sent() {
+        let (sender, receiver) = tokio::sync::broadcast::channel(1);
+        let mut stream = contiguous(receiver);
+        sender.send(0).unwrap();
+        assert_eq!(stream.next().await, Some(0));
+        sender.send(1).unwrap();
+        sender.send(2).unwrap();
+        drop(sender);
+        assert_eq!(stream.next().await, None);
+        assert_eq!(stream.next().await, None);
+    }
+
     fn token() -> AccessToken {
-        AccessToken::from_string("a".repeat(64))
+        AccessToken::configured("a".repeat(64)).expect("valid test bearer")
+    }
+
+    fn session() -> AccessToken {
+        AccessToken::configured("c".repeat(64)).expect("valid test session")
     }
 
     fn headers_with(name: header::HeaderName, value: &str) -> HeaderMap {
@@ -946,7 +1020,10 @@ mod tests {
     fn bearer_header_grants_mutating_access() {
         let token = token();
         let headers = headers_with(header::AUTHORIZATION, &format!("Bearer {}", token.expose()));
-        assert_eq!(authenticate(&headers, None, &token), Some(Auth::Header));
+        assert_eq!(
+            authenticate(&headers, None, &token, &session()),
+            Some(Auth::Header)
+        );
     }
 
     #[test]
@@ -954,16 +1031,131 @@ mod tests {
         let token = token();
         let headers = headers_with(
             header::COOKIE,
+            &format!("{SESSION_COOKIE}={}", session().expose()),
+        );
+        assert_eq!(
+            authenticate(&headers, None, &token, &session()),
+            Some(Auth::Ambient)
+        );
+        let forged = headers_with(
+            header::AUTHORIZATION,
+            &format!("Bearer {}", session().expose()),
+        );
+        assert_eq!(authenticate(&forged, None, &token, &session()), None);
+        let wrong_cookie = headers_with(
+            header::COOKIE,
             &format!("{SESSION_COOKIE}={}", token.expose()),
         );
-        assert_eq!(authenticate(&headers, None, &token), Some(Auth::Ambient));
+        assert_eq!(authenticate(&wrong_cookie, None, &token, &session()), None);
+    }
+
+    #[tokio::test]
+    async fn prune_removes_published_runs_from_the_live_api() {
+        let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&dir).unwrap();
+        let key = darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap();
+        let manager = Arc::new(RunManager::new(dir.clone(), Arc::new(key)));
+        let old = manager.publish_test_run(60);
+        let newest = manager.publish_test_run(0);
+        assert!(manager.get(&old).is_some());
+        let state = AppState {
+            manager: manager.clone(),
+            token: token(),
+            session: session(),
+            loopback_only: true,
+        };
+        let request = || State(state.clone());
+        let auth = || {
+            headers_with(
+                header::AUTHORIZATION,
+                &format!("Bearer {}", token().expose()),
+            )
+        };
+        let path = || Path(old.to_string());
+        let query = || Query(TokenQuery::default());
+        let policy = crate::index::RetentionPolicy {
+            keep_last: Some(1),
+            older_than_days: None,
+        };
+        // An independent index models a separate CLI while serve keeps a
+        // stale cached row as well as a terminal handle.
+        let other = crate::index::RunIndex::in_memory().unwrap();
+        other.reconcile(&dir.join("runs")).unwrap();
+        let outcome = other.prune(&dir.join("runs"), policy, false).unwrap();
+        assert_eq!(outcome.removed, [old.to_string()]);
+        assert!(manager.index().get(old.as_str()).unwrap().is_some());
+        assert!(!manager.run_dir(&old).exists());
+        let statuses = [
+            get_run(request(), auth(), path(), query()).await.err(),
+            get_bundle(request(), auth(), path(), query()).await.err(),
+            get_report(request(), auth(), path(), query()).await.err(),
+            stream_events(request(), auth(), path(), query())
+                .await
+                .err(),
+        ]
+        .map(|e| e.map(|e| e.status));
+        let list = list_runs(request(), auth(), query()).await.unwrap().0;
+        assert!(manager.get(&newest).is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(statuses, [Some(StatusCode::NOT_FOUND); 4]);
+        assert_eq!(list["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(list["runs"][0]["run_id"], newest.as_str());
+    }
+
+    #[tokio::test]
+    async fn a_proxy_session_cookie_is_read_only_and_scoped_to_a_valid_prefix() {
+        let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&dir).unwrap();
+        let state = AppState {
+            manager: Arc::new(RunManager::new(
+                dir.clone(),
+                Arc::new(darcbench_report::AgentKey::generate().unwrap()),
+            )),
+            token: token(),
+            session: session(),
+            loopback_only: true,
+        };
+        for prefix in ["/", "/darcbench/", "/servers/test/"] {
+            let mut headers = headers_with(
+                header::AUTHORIZATION,
+                &format!("Bearer {}", token().expose()),
+            );
+            headers.insert("x-forwarded-prefix", HeaderValue::from_str(prefix).unwrap());
+            headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+            let response =
+                create_session(State(state.clone()), headers, Query(TokenQuery::default()))
+                    .await
+                    .unwrap();
+            let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+            assert!(cookie.contains(&format!("Path={prefix};")));
+            assert!(cookie.contains(session().expose()));
+            assert!(!cookie.contains(token().expose()));
+            assert!(
+                cookie.contains("HttpOnly")
+                    && cookie.contains("SameSite=Strict")
+                    && cookie.contains("Secure")
+            );
+        }
+        let mut headers = headers_with(
+            header::AUTHORIZATION,
+            &format!("Bearer {}", token().expose()),
+        );
+        headers.insert(
+            "x-forwarded-prefix",
+            HeaderValue::from_static("/bad; Domain=example.org"),
+        );
+        let error = create_session(State(state), headers, Query(TokenQuery::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn query_token_grants_only_read_access() {
         let token = token();
         assert_eq!(
-            authenticate(&HeaderMap::new(), Some(token.expose()), &token),
+            authenticate(&HeaderMap::new(), Some(token.expose()), &token, &session()),
             Some(Auth::Ambient)
         );
     }
@@ -976,7 +1168,8 @@ mod tests {
             authenticate(
                 &headers_with(header::AUTHORIZATION, &format!("Bearer {wrong}")),
                 None,
-                &token
+                &token,
+                &session()
             ),
             None
         );
@@ -984,12 +1177,19 @@ mod tests {
             authenticate(
                 &headers_with(header::COOKIE, &format!("{SESSION_COOKIE}={wrong}")),
                 None,
-                &token
+                &token,
+                &session()
             ),
             None
         );
-        assert_eq!(authenticate(&HeaderMap::new(), Some(&wrong), &token), None);
-        assert_eq!(authenticate(&HeaderMap::new(), None, &token), None);
+        assert_eq!(
+            authenticate(&HeaderMap::new(), Some(&wrong), &token, &session()),
+            None
+        );
+        assert_eq!(
+            authenticate(&HeaderMap::new(), None, &token, &session()),
+            None
+        );
     }
 
     #[test]
@@ -1002,7 +1202,12 @@ mod tests {
             "Bearer".to_string(),
         ] {
             assert_eq!(
-                authenticate(&headers_with(header::AUTHORIZATION, &value), None, &token),
+                authenticate(
+                    &headers_with(header::AUTHORIZATION, &value),
+                    None,
+                    &token,
+                    &session()
+                ),
                 None,
                 "`{value}` must not authenticate"
             );
@@ -1014,9 +1219,12 @@ mod tests {
         let token = token();
         let headers = headers_with(
             header::COOKIE,
-            &format!("other=1; {SESSION_COOKIE}={}; third=3", token.expose()),
+            &format!("other=1; {SESSION_COOKIE}={}; third=3", session().expose()),
         );
-        assert_eq!(authenticate(&headers, None, &token), Some(Auth::Ambient));
+        assert_eq!(
+            authenticate(&headers, None, &token, &session()),
+            Some(Auth::Ambient)
+        );
     }
 
     /// The CSRF property, asserted directly: a browser can be made to send a
@@ -1030,11 +1238,12 @@ mod tests {
                 Arc::new(darcbench_report::AgentKey::generate().expect("keygen")),
             )),
             token: token(),
+            session: session(),
             loopback_only: true,
         };
         let cookie_headers = headers_with(
             header::COOKIE,
-            &format!("{SESSION_COOKIE}={}", state.token.expose()),
+            &format!("{SESSION_COOKIE}={}", state.session.expose()),
         );
         let query = TokenQuery::default();
 
@@ -1053,6 +1262,7 @@ mod tests {
                 Arc::new(darcbench_report::AgentKey::generate().expect("keygen")),
             )),
             token: token(),
+            session: session(),
             loopback_only: true,
         };
         let query = TokenQuery {
@@ -1071,6 +1281,7 @@ mod tests {
                 Arc::new(darcbench_report::AgentKey::generate().expect("keygen")),
             )),
             token: token(),
+            session: session(),
             loopback_only: true,
         };
         let error = require(&HeaderMap::new(), &TokenQuery::default(), &state, false)

@@ -54,60 +54,79 @@ ZIG_VERSION="0.16.0"
 ZIG_SHA256="70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
 ZIG_URL="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+cd "$ROOT"
+export LC_ALL=C
 # Kept out of `target/`, which `cargo clean` empties - re-downloading a 52 MB
 # toolchain because someone cleaned a build directory is a poor trade.
 TOOLS="${DARCBENCH_TOOLCHAIN_DIR:-$ROOT/.toolchain}"
-ZIG_DIR="$TOOLS/zig-x86_64-linux-$ZIG_VERSION"
-SHIM_DIR="$TOOLS/shim"
+mkdir -p "$TOOLS"
+TOOLS="$(cd "$TOOLS" && pwd -P)"
+archive="$TOOLS/zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+# Extract the checksum-pinned archive into a private directory, even when
+# an older extracted compiler is present.
+probe="$(mktemp -d "$TOOLS/build.XXXXXXXX")"
+trap 'rm -rf -- "$probe"' EXIT
+ZIG_DIR="$probe/zig-x86_64-linux-$ZIG_VERSION"
+SHIM_DIR="$probe/shim"
 # cc-rs derives this name from the target triple and will accept nothing else.
 SHIM="$SHIM_DIR/$ARCH-linux-musl-gcc"
 
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
+
+pinned="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+[ "$(rustc --version | cut -d' ' -f2)" = "$pinned" ] || {
+    echo "the active compiler does not match pinned Rust $pinned" >&2
+    exit 1
+}
 
 if ! rustup target list --installed 2>/dev/null | grep -qx "$TARGET"; then
     say "installing the $TARGET std"
     rustup target add "$TARGET"
 fi
 
-if [ ! -x "$ZIG_DIR/zig" ]; then
+if [ -f "$archive" ]; then
+    cp -- "$archive" "$probe/zig.tar.xz"
+else
     say "fetching zig $ZIG_VERSION"
-    mkdir -p "$TOOLS"
-    curl -fSL --retry 3 "$ZIG_URL" -o "$TOOLS/zig.tar.xz"
-    # Checked before it is unpacked, let alone executed. A toolchain is the most
-    # sensitive thing this repository downloads: it decides what every published
-    # binary contains.
-    echo "$ZIG_SHA256  $TOOLS/zig.tar.xz" | sha256sum -c - || {
-        rm -f "$TOOLS/zig.tar.xz"
-        echo "zig tarball failed its checksum; refusing to unpack it" >&2
-        exit 1
-    }
-    tar -xf "$TOOLS/zig.tar.xz" -C "$TOOLS"
-    rm -f "$TOOLS/zig.tar.xz"
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+        "$ZIG_URL" -o "$probe/zig.tar.xz"
 fi
 
-mkdir -p "$SHIM_DIR"
-cat > "$SHIM" <<SHIM_BODY
-#!/usr/bin/env python3
-"""cc-rs calls this expecting gcc; it gets \`zig cc\` targeting musl.
+# Verify the private copy that tar will read. Never execute cached binaries.
+actual="$(sha256sum < "$probe/zig.tar.xz" | cut -d' ' -f1)"
+[ "$actual" = "$ZIG_SHA256" ] || {
+    echo "bad checksum for $archive; remove it and retry" >&2
+    exit 1
+}
+tar --no-same-owner -xf "$probe/zig.tar.xz" -C "$probe"
+if [ ! -f "$archive" ]; then
+    mv -T -- "$probe/zig.tar.xz" "$archive"
+fi
+[ "$("$ZIG_DIR/zig" version)" = "$ZIG_VERSION" ] || {
+    echo "zig did not report the pinned version" >&2
+    exit 1
+}
 
-The \`--target=<rust triple>\` that cc-rs passes is stripped: zig spells targets
-its own way and rejects \`x86_64-unknown-linux-gnu\` outright.
-"""
-import subprocess, sys
-args = [a for a in sys.argv[1:] if not a.startswith("--target=")]
-sys.exit(subprocess.call(
-    ["$ZIG_DIR/zig", "cc", "-target", "$ZIG_TARGET"] + args))
+mkdir "$SHIM_DIR"
+export DARCBENCH_ZIG="$ZIG_DIR/zig" DARCBENCH_ZIG_TARGET="$ZIG_TARGET"
+cat > "$SHIM" <<'SHIM_BODY'
+#!/usr/bin/env python3
+"""Translate cc-rs target spelling without embedding shell paths in Python."""
+import os, sys
+# rustc requests a linker optimization that Zig 0.16 explicitly ignores.
+# Translate just that option. Preserve compiler -O levels and all diagnostics.
+args = [a for a in sys.argv[1:] if not a.startswith("--target=") and a != "-Wl,-O1"]
+zig = os.environ["DARCBENCH_ZIG"]
+os.execv(zig, [zig, "cc", "-target", os.environ["DARCBENCH_ZIG_TARGET"], *args])
 SHIM_BODY
 chmod +x "$SHIM"
 
 # Proves the shim links a static binary before a five-minute build depends on
 # it. A toolchain that is subtly wrong is much cheaper to find here.
-probe="$(mktemp -d)"
-trap 'rm -rf "$probe"' EXIT
 printf 'int main(void){return 0;}\n' > "$probe/probe.c"
 "$SHIM" "$probe/probe.c" -o "$probe/probe"
-file "$probe/probe" | grep -q "statically linked" || {
+file -b -- "$probe/probe" | grep -q "statically linked" || {
     echo "the shim produced a dynamically linked binary; the toolchain is wrong" >&2
     exit 1
 }
@@ -121,16 +140,30 @@ fi
 # zig ships musl too: with both, `_start_c` is defined twice and the link fails.
 export PATH="$SHIM_DIR:$PATH"
 export "CC_${TRIPLE_CC}=$SHIM"
-export "CARGO_TARGET_${TRIPLE_ENV}_RUSTFLAGS=-C link-self-contained=no -C linker=$SHIM"
+export "CARGO_TARGET_${TRIPLE_ENV}_LINKER=$SHIM"
+# Registry paths occur in panic locations even with debug symbols stripped.
+# Give rustc stable source names and keep spaces inside a single argument.
+# With --target these flags apply only to the target, including dependencies.
+export CARGO_HOME
+CARGO_HOME="$(realpath -m -- "${CARGO_HOME:-$HOME/.cargo}")"
+case "$ROOT$CARGO_HOME" in
+    *$'\x1f'*) echo "build paths cannot contain Cargo's argument separator" >&2; exit 1 ;;
+esac
+unset RUSTFLAGS
+printf -v CARGO_ENCODED_RUSTFLAGS '%s\x1f%s\x1f%s\x1f%s' \
+    -C link-self-contained=no \
+    "--remap-path-prefix=$ROOT=darcbench" \
+    "--remap-path-prefix=$CARGO_HOME/registry/src=cargo/registry/src"
+export CARGO_ENCODED_RUSTFLAGS
 
 say "building $TARGET"
 # `--locked`: a static binary is what gets published and what calibration runs,
 # so it is built from the committed lockfile, never from whatever the registry
 # would resolve today.
-cargo build --release --locked --target "$TARGET" -p darcbench-agent
+cargo build --release --locked --target-dir "$ROOT/target" --target "$TARGET" -p darcbench-agent
 
 BIN="$ROOT/target/$TARGET/release/darcbench"
-file "$BIN" | grep -q "statically linked" || {
+file -b -- "$BIN" | grep -q "statically linked" || {
     echo "the built binary is not statically linked" >&2
     exit 1
 }
@@ -140,10 +173,22 @@ case "$ARCH" in
     x86_64) EXPECT_ARCH="x86-64" ;;
     aarch64) EXPECT_ARCH="ARM aarch64" ;;
 esac
-file "$BIN" | grep -q "$EXPECT_ARCH" || {
+file -b -- "$BIN" | grep -q "$EXPECT_ARCH" || {
     echo "the built binary is not $EXPECT_ARCH: $(file -b "$BIN")" >&2
     exit 1
 }
+# Guard the paths this script controls, including C sources and the linker.
+python3 - "$BIN" "$CARGO_HOME/registry/src" "$ROOT/crates" "$ROOT/target" "$probe" <<'PY'
+import os
+from pathlib import Path
+import sys
+
+binary = Path(sys.argv[1]).read_bytes()
+for path in sys.argv[2:]:
+    if os.fsencode(path) + b"/" in binary:
+        raise SystemExit("the static agent contains a local build path")
+PY
+
 # The hash goes in the bundle as `agent_build_hash`, so it is the thing that
 # says two results came from the same code. Printed here so a release never has
 # to guess it.

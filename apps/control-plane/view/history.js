@@ -4,6 +4,7 @@ const rows = JSON.parse(get('data').textContent);
 const runs = rows.filter(row => row.status === 'processed');
 const number = value => Number.isFinite(value) ? value.toFixed(2) : '—';
 const short = row => row.id ? row.id.slice(4, 12) : 'No run ID';
+const entry = row => (Number.isSafeInteger(row.input) ? '#' + row.input + ' · ' : '') + short(row);
 function utc(row) {
   if (!row.started) return '';
   const instant = new Date(row.started);
@@ -46,6 +47,33 @@ function dial(a, b) {
     svg('text', { class: 'sub', x: 205, y: 240 }, 'METRICS'));
 }
 let compare = false;
+function evidence(row) {
+  const known = n => Number.isSafeInteger(n) && n >= 0;
+  const count = n => known(n) ? n : '—';
+  const metrics = row.state.toUpperCase() + ' · ' + count(row.sampled) + ' metrics with samples, ' +
+    count(row.summaries) + ' summary only.';
+  const counts = [row.checked, row.unknown, row.incomplete, row.unattempted];
+  const slots = counts.every(n => !known(n))
+    ? ' Module contract coverage unavailable.'
+    : ' Module slots · ' + count(row.checked) + ' checked, ' + count(row.unknown) +
+      ' unknown contract, ' + count(row.incomplete) + ' incomplete, ' +
+      count(row.unattempted) + ' unattempted.';
+  const facts = known(row.unverified)
+    ? ' Module attempts without verified comparison facts · ' + row.unverified + '.'
+    : ' Comparison coverage unavailable.';
+  const changed = known(row.changed)
+    ? ' Modules with changed settings across cycles · ' + row.changed + '.'
+    : ' Changes across cycles unchecked.';
+  const unresolved = ' Unresolved metrics · Storage tails ' + count(row.storageTails) +
+    ', cache latencies ' + count(row.cacheLatencies) + ', network paths ' + count(row.networkPaths) +
+    ', Web latencies ' + count(row.webLatencies) + '.';
+  const idle = ' Web capacity windows with no requests dispatched · ' + count(row.idleWebWindows) + '.';
+  const cpu = ' Reported CPU allocation gaps · ' + count(row.cpuAllocationGaps) + '.';
+  const inventory = ' Other relevant inventory gaps · ' + count(row.systemInventoryGaps) + '.';
+  const storage = ' Storage attempts without a verified device · ' + count(row.storageTargets) +
+    '. QD1 p99 series below 100 operations per repetition · ' + count(row.shortStorageTails) + '.';
+  return metrics + slots + facts + changed + cpu + inventory + storage + unresolved + idle;
+}
 function paper(left, right) {
   const selected = compare ? [left, right] : [left];
   get('plate').textContent = compare ? '02 RUNS  /  SIDE BY SIDE' : '01 RUN  /  SCORE CHECK';
@@ -108,19 +136,21 @@ function render() {
   }
   dial(a,b);
   paper(left, right);
-  const evidence = row => row.state.toUpperCase() + ' · ' + row.sampled + ' metrics with samples, ' +
-    row.summaries + ' summary only.';
-  get('evidence').textContent = 'Bars scale within each category. ' +
-    (compare ? 'A · ' + evidence(left) + ' B · ' + evidence(right) : evidence(left));
+  const coverage = compare ? 'A · ' + evidence(left) + ' B · ' + evidence(right) : evidence(left);
+  get('evidence').textContent = 'Bars scale within each category. ' + coverage +
+    (coverage.includes('—') ? ' A dash means the check is unavailable.' : '');
 }
-get('count').textContent = runs.length + ' / ' + rows.length + ' PROCESSED';
-get('summary').textContent = runs.length ? 'Select a run to see the signed score and the recalculation. The last column shows the recalculated total.' : 'No processed runs in this snapshot.';
+get('count').textContent = runs.length + ' SELECTABLE / ' + rows.length + ' RECORDS';
+get('summary').textContent = runs.length ? 'Select a run to see the signed score and the recalculation. The last column shows the recalculated total.' : 'No selectable runs in this snapshot.';
+if (rows.some(row => row.status === 'duplicate' || row.status === 'conflict')) {
+  get('summary').textContent += ' Repeated inputs count once. Conflicting bundles with the same run ID are excluded from selection.';
+}
 for (const row of rows) {
   const line = el('div', null, 'entry');
   if (row.status === 'processed') {
-    const name = short(row) + ' · ' + row.b.profile;
+    const name = entry(row) + ' · ' + row.b.profile;
     for (const id of ['a', 'b']) get(id).add(new Option(name));
-    const button = el('button', short(row));
+    const button = el('button', entry(row));
     button.title = row.id;
     button.onclick = () => {
       get('a').selectedIndex = runs.indexOf(row);
@@ -132,7 +162,7 @@ for (const row of rows) {
     button.textContent += ' · ' + row.b.profile;
     line.append(button, el('span', started), el('span', row.state), el('span', number(row.b.total), 'b'));
   } else {
-    line.append(el('span', short(row)), el('span', row.status), el('span', row.error || '—'));
+    line.append(el('span', entry(row)), el('span', row.status), el('span', row.error || '—'));
   }
   get('rows').append(line);
 }

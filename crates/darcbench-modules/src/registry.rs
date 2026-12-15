@@ -22,6 +22,33 @@ use crate::module::BenchmarkModule;
 use crate::network_transfer::NetworkTransfer;
 use crate::storage_mixed::StorageMixed;
 
+/// Stable identity and physical meaning shared by a producer and its
+/// catalogue check. Constructing these constants does no measured work.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MetricSpec {
+    pub key: &'static str,
+    pub unit: &'static str,
+    pub direction: darcbench_protocol::Direction,
+}
+
+impl MetricSpec {
+    pub(crate) const fn higher(key: &'static str, unit: &'static str) -> Self {
+        Self {
+            key,
+            unit,
+            direction: darcbench_protocol::Direction::HigherIsBetter,
+        }
+    }
+
+    pub(crate) const fn lower(key: &'static str, unit: &'static str) -> Self {
+        Self {
+            key,
+            unit,
+            direction: darcbench_protocol::Direction::LowerIsBetter,
+        }
+    }
+}
+
 /// Immutable set of modules this agent build can run.
 #[derive(Clone)]
 pub struct Registry {
@@ -103,16 +130,8 @@ impl Registry {
 
     /// Modules a profile runs, in execution order.
     ///
-    /// Only implemented modules appear: a profile resolves to what this build
-    /// can actually run, never to a wish list. The web-only profile is still
-    /// empty rather than pretending to run workloads that do not exist, and
-    /// `docs/ROADMAP.md` tracks when each profile becomes complete.
-    ///
-    /// `web.static` runs last in every profile that includes it. It is the only
-    /// module that starts a listener, and putting it after the others means a
-    /// machine where binding loopback fails - a locked-down container, an
-    /// exotic sandbox - has still produced every other result by the time that
-    /// shows up.
+    /// Custom runs require an explicit list. In particular, an omitted list
+    /// cannot silently select a profile with external traffic.
     ///
     /// Order matters, cheapest and least invasive first: `cpu.mixed` allocates
     /// almost nothing, `memory.bandwidth` allocates but writes nothing, and
@@ -132,117 +151,13 @@ impl Registry {
     /// A profile that claims a comparable total needs the Network category and
     /// therefore accepts the egress, disclosed by preflight before it starts.
     pub fn modules_for_profile(&self, profile: Profile) -> Vec<ModuleId> {
-        let has = |name: &str| -> Option<ModuleId> {
-            ModuleId::new(name)
-                .ok()
-                .filter(|id| self.modules.contains_key(id))
-        };
-        match profile {
-            // The web profile is now what its name says: the web module and
-            // nothing else. It stays `is_standard`, so a run of it is
-            // rankable - but with only one category measured it can never
-            // produce a *standard total*, and `missing_required_categories`
-            // says which four are absent.
-            Profile::WebOnly => [has("web.static"), has("php.runtime"), has("node.runtime")]
-                .into_iter()
-                .flatten()
-                .collect(),
-            Profile::ReadOnly => [has("cpu.mixed"), has("memory.bandwidth")]
-                .into_iter()
-                .flatten()
-                .collect(),
-            Profile::Quick => [
-                has("cpu.mixed"),
-                has("memory.bandwidth"),
-                has("storage.mixed"),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-            // Endurance repeats its module set for an hour, which is exactly why
-            // `network.transfer` is not in it.
-            //
-            // That module's transfer ceiling is a bound on what DARCBench will
-            // pull from a third party *per run*, and it is the mechanism that
-            // keeps the suite from being a traffic amplifier. Cycling the module
-            // fifteen times would either breach that bound fifteen-fold or
-            // divide each cycle's transfer until the measurement said nothing -
-            // and the honest version of the second option is not to run it.
-            // Sustained load on somebody else's CDN is not ours to generate.
-            //
-            // A real gap comes with that: bandwidth quotas and traffic shaping
-            // are exactly the kind of thing an hour-long run should catch. It
-            // needs an endpoint whose operator has agreed to an hour of
-            // traffic, which is a conversation rather than a code change, and
-            // it is on the backlog as one.
-            Profile::Endurance => [
-                has("cpu.mixed"),
-                has("memory.bandwidth"),
-                has("storage.mixed"),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-            // `php.runtime` is in `deep` and `web` but deliberately **not** in
-            // `standard`. It executes an interpreter the operator installed, and
-            // most machines have no PHP at all - a standard run that came back
-            // `Partial` on every machine that is not a PHP host would be
-            // reporting the profile's own assumptions as a fault of the
-            // machine. `deep` and `web` are chosen by an operator who wants
-            // them. See docs/adr/0013-executing-a-discovered-runtime.md.
-            Profile::Standard | Profile::Custom => [
-                has("cpu.mixed"),
-                has("memory.bandwidth"),
-                has("storage.mixed"),
-                has("network.transfer"),
-                has("web.static"),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-            Profile::Deep => [
-                has("cpu.mixed"),
-                has("memory.bandwidth"),
-                has("storage.mixed"),
-                has("network.transfer"),
-                has("web.static"),
-                has("php.runtime"),
-                has("node.runtime"),
-                // The database modules are in `deep` alone, and the argument is
-                // `php.runtime`'s exactly: they need a container runtime with a
-                // reachable daemon, most machines in this market have neither,
-                // and a standard run returning `Partial` on every one of them
-                // would be reporting the profile's assumptions as a fault of
-                // the machine.
-                //
-                // They also run last. Between them they start two containers,
-                // pull nothing but hold a gigabyte each while running, and are
-                // the only modules whose failure depends on a daemon rather
-                // than on this process - so a machine that cannot do it has
-                // still produced every other result by the time that shows up.
-                // Same ordering rule as `web.static`, one tier further out.
-                has("database.oltp"),
-                has("database.cache"),
-                // After the database modules and before the deploy one. It is
-                // the heaviest thing in the suite - two containers, three
-                // images, a WordPress install and three hundred posts inserted
-                // one at a time - so a machine that cannot finish it has still
-                // produced everything cheaper.
-                has("wordpress.site"),
-                // Last of all, and the only module that writes to a host
-                // filesystem it cannot put on a tmpfs: a build goes into the
-                // daemon's storage, because the storage driver is configured
-                // daemon-wide and changing it would be T-CONFIG. Running it
-                // after everything else means a machine that turns out not to
-                // have the disk for it has still produced every other result.
-                has("deployment.container"),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-        }
+        profile
+            .module_ids_v1()
+            .iter()
+            .filter_map(|name| ModuleId::new(name).ok())
+            .filter(|id| self.modules.contains_key(id))
+            .collect()
     }
-
     /// Validates a caller-supplied module list against the allow-list.
     ///
     /// Returns the unknown ids so the API can report precisely what was
@@ -346,14 +261,19 @@ mod tests {
             Profile::WebOnly,
             Profile::Custom,
         ] {
-            for id in registry.modules_for_profile(profile) {
+            let ids = registry.modules_for_profile(profile);
+            assert!(ids
+                .iter()
+                .map(ModuleId::as_str)
+                .eq(profile.module_ids_v1().iter().copied()));
+            for id in ids {
                 assert!(
                     registry.get(&id).is_some(),
                     "{profile} resolved to unimplemented module {id}"
                 );
             }
         }
-        // The web profile runs the web module and nothing else.
+        // Web includes the two discovered interpreters as well as loopback.
         assert_eq!(
             registry.modules_for_profile(Profile::WebOnly),
             vec![
@@ -439,6 +359,227 @@ mod tests {
             );
             assert!(!manifest.validation.is_empty(), "{}", manifest.id);
             assert!(manifest.stability_cv_bound > 0.0, "{}", manifest.id);
+        }
+    }
+
+    fn emitted(id: &str) -> Vec<(String, &'static str, darcbench_protocol::Direction)> {
+        let specs = match id {
+            "cpu.mixed" => return CpuMixed::metric_specs(),
+            "memory.bandwidth" => return MemoryBandwidth::metric_specs(),
+            "storage.mixed" => crate::storage_mixed::metric_specs(),
+            "network.transfer" => crate::network_transfer::metric_specs(),
+            "web.static" => crate::web_static::metric_specs(),
+            "php.runtime" => crate::php_runtime::metric_specs(),
+            "node.runtime" => crate::node_runtime::metric_specs(),
+            "database.oltp" => crate::database_oltp::metric_specs(),
+            "database.cache" => crate::database_cache::metric_specs(),
+            "wordpress.site" => crate::wordpress_site::metric_specs(),
+            "deployment.container" => crate::deployment_container::metric_specs(),
+            _ => panic!("missing emitted metric contract for {id}"),
+        };
+        specs
+            .into_iter()
+            .map(|s| (s.key.to_owned(), s.unit, s.direction))
+            .collect()
+    }
+
+    #[test]
+    fn documented_metrics_match_every_producer_without_running_it() {
+        use darcbench_protocol::Direction;
+        use std::collections::BTreeSet;
+        #[derive(serde::Deserialize)]
+        struct Workload {
+            key: String,
+            unit: String,
+            direction: Direction,
+        }
+        #[derive(serde::Deserialize)]
+        struct Catalogue {
+            id: String,
+            version: String,
+            metrics: Vec<String>,
+            workloads: Vec<Workload>,
+        }
+
+        let registry = Registry::builtin();
+        let mut checked = BTreeSet::new();
+        for path in catalogue_paths() {
+            let doc: Catalogue = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let id = ModuleId::new(&doc.id).unwrap();
+            let module = registry.get(&id).unwrap();
+            assert_eq!(module.manifest().version, doc.version, "{id}");
+            assert!(checked.insert(id.clone()), "duplicate manifest {id}");
+
+            let mut actual = BTreeMap::new();
+            for (key, unit, direction) in emitted(&doc.id) {
+                assert!(
+                    actual.insert(key.clone(), (unit, direction)).is_none(),
+                    "duplicate emitted key {id}/{key}"
+                );
+            }
+            let mut declared = BTreeSet::new();
+            let mut used = BTreeSet::new();
+            for key in &doc.metrics {
+                assert!(
+                    declared.insert(key.clone()),
+                    "duplicate documented metric {id}/{key}"
+                );
+                let workload_key = match doc.id.as_str() {
+                    "cpu.mixed" | "memory.bandwidth" => key.rsplit_once('.').unwrap().0,
+                    _ => key,
+                };
+                let workload = doc
+                    .workloads
+                    .iter()
+                    .find(|w| w.key == workload_key)
+                    .unwrap_or_else(|| panic!("no workload for {id}/{key}"));
+                used.insert(&workload.key);
+                assert_eq!(
+                    actual.get(key),
+                    Some(&(workload.unit.as_str(), workload.direction)),
+                    "{id}/{key}"
+                );
+            }
+            assert_eq!(
+                used.len(),
+                doc.workloads.len(),
+                "duplicate or unused workload in {id}"
+            );
+            assert_eq!(
+                actual.into_keys().collect::<BTreeSet<_>>(),
+                declared,
+                "{id}"
+            );
+        }
+        assert_eq!(checked, registry.ids().into_iter().collect());
+    }
+
+    fn catalogue_paths() -> Vec<std::path::PathBuf> {
+        let catalogue = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks");
+        let mut paths = Vec::new();
+        for category in std::fs::read_dir(catalogue).expect("benchmark catalogue") {
+            let category = category.expect("catalogue category").path();
+            if !category.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(category).expect("catalogue category entries") {
+                let path = entry.expect("catalogue entry").path();
+                if path.extension().and_then(|value| value.to_str()) == Some("json") {
+                    paths.push(path);
+                }
+            }
+        }
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn documented_manifests_and_repetition_policies_match_the_engine() {
+        use crate::module::RepetitionPolicy;
+        let registry = Registry::builtin();
+        for path in catalogue_paths() {
+            let document: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(&path)
+                    .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display())),
+            )
+            .unwrap_or_else(|error| panic!("cannot parse {}: {error}", path.display()));
+            let id_text = document["id"].as_str().expect("catalogue id");
+            let id = ModuleId::new(id_text).expect("valid catalogue id");
+            let module = registry
+                .get(&id)
+                .unwrap_or_else(|| panic!("{id_text} is not registered"));
+            // Also check disclosures here. The release script independently
+            // checks the HTTP representation in the packaged agent.
+            let built = serde_json::to_value(module.manifest()).unwrap();
+            for (field, value) in built.as_object().unwrap() {
+                if field == "repetition_policy" {
+                    continue;
+                }
+                if matches!(
+                    field.as_str(),
+                    "dependencies" | "comparability" | "validation"
+                ) {
+                    let ordered = |input: &serde_json::Value| {
+                        let mut entries: Vec<String> =
+                            serde_json::from_value(input.clone()).unwrap();
+                        entries.sort_unstable();
+                        entries
+                    };
+                    assert_eq!(
+                        ordered(&document[field]),
+                        ordered(value),
+                        "{id_text}/{field}"
+                    );
+                } else {
+                    assert_eq!(document.get(field), Some(value), "{id_text}/{field}");
+                }
+            }
+            let repetitions = document["repetitions"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{id_text} has no repetitions object"));
+            let policy = module.manifest().repetition_policy;
+            let expected_kind = match policy {
+                RepetitionPolicy::Profiled => "profiled",
+                RepetitionPolicy::AdaptiveCpuMemory => "adaptive_cpu_memory",
+                RepetitionPolicy::Fixed => "fixed",
+            };
+            assert_eq!(
+                repetitions.get("kind").and_then(serde_json::Value::as_str),
+                Some(expected_kind),
+                "{id_text} documents a different repetition policy"
+            );
+
+            if policy == RepetitionPolicy::Fixed {
+                for profile in ["quick", "standard", "deep", "endurance"] {
+                    assert!(
+                        !repetitions.contains_key(profile),
+                        "{id_text} is fixed but documents a `{profile}` repetition table"
+                    );
+                }
+                assert!(
+                    repetitions
+                        .get("note")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|note| !note.trim().is_empty()),
+                    "{id_text} must explain its fixed schedule"
+                );
+                continue;
+            }
+
+            for (name, profile) in [
+                ("quick", Profile::Quick),
+                ("standard", Profile::Standard),
+                ("deep", Profile::Deep),
+                ("endurance", Profile::Endurance),
+            ] {
+                let plan = module
+                    .repetition_plan(profile)
+                    .unwrap_or_else(|| panic!("{id_text} has no `{name}` repetition plan"));
+                let row = repetitions
+                    .get(name)
+                    .and_then(serde_json::Value::as_object)
+                    .unwrap_or_else(|| panic!("{id_text} has no `{name}` repetition row"));
+                assert_eq!(
+                    row.get("warmup").and_then(serde_json::Value::as_u64),
+                    Some(u64::from(plan.warmup)),
+                    "{id_text} `{name}` warm-ups drifted from the executable plan"
+                );
+                assert_eq!(
+                    row.get("measured").and_then(serde_json::Value::as_u64),
+                    Some(u64::from(plan.measured)),
+                    "{id_text} `{name}` measured repetitions drifted from the executable plan"
+                );
+                assert_eq!(
+                    row.get("target_rep_ms").and_then(serde_json::Value::as_u64),
+                    plan.target_rep_ms,
+                    "{id_text} `{name}` duration target drifted from the executable plan"
+                );
+                assert_eq!(
+                    row.get("max_measured").and_then(serde_json::Value::as_u64),
+                    plan.max_measured.map(u64::from),
+                    "{id_text} `{name}` adaptive ceiling is incorrect"
+                );
+            }
         }
     }
 }

@@ -5,9 +5,13 @@
 //! network-attached. Capturing that context is what makes a storage score
 //! comparable at all.
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Serialize, Serializer};
 
+use crate::redact::{legacy_mounts, REDACTED};
 use crate::{read_file, read_parse, Gap};
+
+pub mod target;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageInfo {
@@ -33,8 +37,10 @@ pub struct BlockDevice {
     pub physical_block_size: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 pub struct Mount {
+    /// Retained for historical verification only. New inventories discard
+    /// the source, which can be a server, user, volume name or export path.
     pub source: String,
     pub target: String,
     pub fstype: String,
@@ -42,6 +48,144 @@ pub struct Mount {
     /// True for filesystems whose performance is not the local disk's:
     /// nfs, cifs, ceph, glusterfs, and friends.
     pub network_backed: bool,
+}
+
+// Mount options form an open-ended, filesystem-specific language. Even a
+// bare word can be part of a credential or a path split at a comma. Keep
+// only complete, known flags. Never copy arbitrary key/value pairs.
+// Versioned because storage.mixed 3.1.2 serializes these flags into
+// comparison records. Expanding ordinary inventory must not change them.
+const PUBLIC_OPTIONS: &[&str] = PUBLIC_OPTIONS_V1;
+const PUBLIC_OPTIONS_V1: &[&str] = &[
+    "ro",
+    "rw",
+    "sync",
+    "async",
+    "dirsync",
+    "atime",
+    "relatime",
+    "noatime",
+    "nodiratime",
+    "strictatime",
+    "lazytime",
+    "discard",
+    "nodiscard",
+    "discard=async",
+    "data=ordered",
+    "data=journal",
+    "data=writeback",
+    "barrier",
+    "nobarrier",
+    "dax",
+    "inode64",
+    "nosuid",
+    "nodev",
+    "noexec",
+    "nosymfollow",
+    "noswap",
+    "usrquota",
+    "grpquota",
+    "prjquota",
+    "hard",
+    "soft",
+    "tcp",
+    "udp",
+];
+
+fn public_fstype(kind: &str) -> &str {
+    // A FUSE subtype can itself be chosen by a user-space program.
+    if NETWORK_FILESYSTEMS.contains(&kind)
+        || matches!(
+            kind,
+            "ext2"
+                | "ext3"
+                | "ext4"
+                | "xfs"
+                | "btrfs"
+                | "zfs"
+                | "overlay"
+                | "tmpfs"
+                | "squashfs"
+                | "vfat"
+                | "exfat"
+                | "ntfs"
+                | "ntfs3"
+                | "f2fs"
+                | "erofs"
+                | "iso9660"
+                | "fuse"
+                | "fuseblk"
+                | "bcachefs"
+                | "jfs"
+                | "reiserfs"
+        )
+    {
+        kind
+    } else {
+        REDACTED
+    }
+}
+
+fn public_target(target: &str) -> &str {
+    // The root mount supplies the performance digest. Keep only fixed,
+    // system-wide mount points, never a path prefix with a private suffix.
+    match target {
+        "/" | "/tmp" | "/var" | "/var/tmp" | "/run" | "/dev/shm" | "/boot" | "/boot/efi" => target,
+        _ => REDACTED,
+    }
+}
+
+impl Mount {
+    pub(crate) fn is_private(&self) -> bool {
+        self.source != REDACTED
+            || self.target != public_target(&self.target)
+            || self.fstype != public_fstype(&self.fstype)
+            || self
+                .options
+                .iter()
+                .any(|o| !PUBLIC_OPTIONS.contains(&o.as_str()))
+    }
+
+    pub(crate) fn redact(&mut self) {
+        if self.is_private() {
+            self.source = REDACTED.into();
+            self.target = public_target(&self.target).into();
+            self.fstype = public_fstype(&self.fstype).into();
+            self.options
+                .retain(|o| PUBLIC_OPTIONS.contains(&o.as_str()));
+        }
+    }
+}
+
+impl std::fmt::Debug for Mount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mount")
+            .field("fstype", &public_fstype(&self.fstype))
+            .field("network_backed", &self.network_backed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Serialize for Mount {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Do not trust a manually constructed or deserialized inventory.
+        // Even --include-sensitive cannot expose arbitrary mount options.
+        let mut sanitized;
+        let mount = if !legacy_mounts() && self.is_private() {
+            sanitized = self.clone();
+            sanitized.redact();
+            &sanitized
+        } else {
+            self
+        };
+        let mut fields = serializer.serialize_struct("Mount", 5)?;
+        fields.serialize_field("source", &mount.source)?;
+        fields.serialize_field("target", &mount.target)?;
+        fields.serialize_field("fstype", &mount.fstype)?;
+        fields.serialize_field("options", &mount.options)?;
+        fields.serialize_field("network_backed", &mount.network_backed)?;
+        fields.end()
+    }
 }
 
 const NETWORK_FILESYSTEMS: &[&str] = &[
@@ -81,6 +225,17 @@ const PSEUDO_FILESYSTEMS: &[&str] = &[
     "efivarfs",
     "selinuxfs",
 ];
+
+/// Linux UAPI magic.h. Use the statfs type from the file descriptor for
+/// enforcement even if the mount table is absent, stale or ambiguous.
+pub fn memory_filesystem(magic: u32) -> Option<&'static str> {
+    match magic {
+        0x0102_1994 => Some("tmpfs"),
+        0x8584_58f6 => Some("ramfs"),
+        0x9584_58f6 => Some("hugetlbfs"),
+        _ => None,
+    }
+}
 
 impl StorageInfo {
     pub fn collect(gaps: &mut Vec<Gap>) -> Self {
@@ -144,14 +299,31 @@ impl StorageInfo {
     /// first use. Reporting `None` there is not merely unhelpful: every caller
     /// correctly treats unknown free space as unsafe, so a first run on a fresh
     /// install would be refused for want of a directory it was about to create.
-    /// An ancestor is on the same filesystem, so its answer is the right one.
+    /// Only a missing component permits the fallback. Permission errors,
+    /// dangling links and failed queries on an existing mount are inconclusive.
     pub fn available_bytes_for_or_ancestor(path: &std::path::Path) -> Option<u64> {
+        Self::available_bytes_for(Self::existing_directory_or_ancestor(path)?)
+    }
+
+    /// A tmpfs limit is independent of the cgroup's available memory.
+    /// Check the destination itself, including a separately mounted runs/
+    /// or scratch/ directory. Unknown backing must be budgeted as resident.
+    pub fn memory_backed_for_or_ancestor(path: &std::path::Path) -> Option<bool> {
+        let stat = rustix::fs::statfs(Self::existing_directory_or_ancestor(path)?).ok()?;
+        Some(memory_filesystem(stat.f_type as u32).is_some())
+    }
+
+    /// Find the existing directory where the next path component would be created.
+    pub fn existing_directory_or_ancestor(path: &std::path::Path) -> Option<&std::path::Path> {
         let mut candidate = Some(path);
         while let Some(current) = candidate {
-            if let Some(bytes) = Self::available_bytes_for(current) {
-                return Some(bytes);
+            match current.symlink_metadata() {
+                Ok(meta) => return meta.is_dir().then_some(current),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    candidate = current.parent();
+                }
+                Err(_) => return None,
             }
-            candidate = current.parent();
         }
         None
     }
@@ -160,10 +332,37 @@ impl StorageInfo {
     /// *which* filesystem a storage number describes.
     pub fn mount_for(&self, path: &std::path::Path) -> Option<&Mount> {
         let target = path.canonicalize().ok()?;
+        if self.mounts.iter().any(|m| m.target == REDACTED) {
+            // Resolve privately against the local mount table on demand. Do
+            // not retain paths in the snapshot or guess after a topology change.
+            let raw = read_file("/proc/self/mounts")?;
+            return self.lookup_local_mount(&target, &raw);
+        }
         self.mounts
             .iter()
             .filter(|m| target.starts_with(&m.target))
             .max_by_key(|m| m.target.len())
+    }
+
+    fn lookup_local_mount(&self, path: &std::path::Path, raw: &str) -> Option<&Mount> {
+        let mut snapshot = self.mounts.iter();
+        let mut best = None;
+        let mut longest = 0;
+        for (target, current) in parse_mounts(raw) {
+            let recorded = snapshot.next()?;
+            if recorded != &current {
+                return None;
+            }
+            let target = target.replace("\\040", " ");
+            if target.len() > longest && path.starts_with(&target) {
+                longest = target.len();
+                best = Some(recorded);
+            }
+        }
+        if snapshot.next().is_some() {
+            return None;
+        }
+        best
     }
 }
 
@@ -237,26 +436,35 @@ fn collect_mounts() -> Vec<Mount> {
     let Some(raw) = read_file("/proc/self/mounts") else {
         return Vec::new();
     };
-    raw.lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            let source = fields.next()?.to_string();
-            let target = fields.next()?.replace("\\040", " ");
-            let fstype = fields.next()?.to_string();
-            let options: Vec<String> = fields.next()?.split(',').map(str::to_string).collect();
-            if PSEUDO_FILESYSTEMS.contains(&fstype.as_str()) || fstype.starts_with("cgroup") {
-                return None;
-            }
-            let network_backed = NETWORK_FILESYSTEMS.contains(&fstype.as_str());
-            Some(Mount {
-                source,
-                target,
-                fstype,
-                options,
-                network_backed,
-            })
-        })
-        .collect()
+    parse_mounts(&raw).map(|(_, mount)| mount).collect()
+}
+
+fn parse_mounts(raw: &str) -> impl Iterator<Item = (&str, Mount)> {
+    raw.lines().filter_map(|line| {
+        // Linux uses literal spaces. Other whitespace can occur inside
+        // a name and must never move the filesystem into another column.
+        let mut fields = line.split(' ');
+        fields.next()?; // discard the source before allocating
+        let target = fields.next()?;
+        let fstype = fields.next()?;
+        if PSEUDO_FILESYSTEMS.contains(&fstype) || fstype.starts_with("cgroup") {
+            return None;
+        }
+        let options = fields
+            .next()?
+            .split(',')
+            .filter(|flag| PUBLIC_OPTIONS.contains(flag))
+            .map(str::to_string)
+            .collect();
+        let mount = Mount {
+            source: REDACTED.into(),
+            target: public_target(target).into(),
+            fstype: public_fstype(fstype).into(),
+            options,
+            network_backed: NETWORK_FILESYSTEMS.contains(&fstype),
+        };
+        Some((target, mount))
+    })
 }
 
 #[cfg(test)]
@@ -285,6 +493,89 @@ mod tests {
     }
 
     #[test]
+    fn embedded_whitespace_cannot_change_mount_classification() {
+        for separator in ["\r", "\x0c", "\u{00a0}"] {
+            let raw = format!("dev{separator}/ /private{separator}ext4 nfs4 rw,hard 0 0\n");
+            let (target, mount) = parse_mounts(&raw).next().unwrap();
+            assert_eq!(target, format!("/private{separator}ext4"));
+            assert!(mount.network_backed);
+            assert_eq!(mount.fstype, "nfs4");
+            assert_eq!(mount.options, ["rw", "hard"]);
+        }
+    }
+
+    #[test]
+    fn mount_collection_discards_private_fields_before_storing_anything() {
+        let raw = concat!(
+            "/dev/mapper/private-vg / ext4 rw,relatime,data=ordered 0 0\n",
+            "192.0.2.1:/private /home/alice nfs4 rw,addr=192.0.2.1,hard 0 0\n",
+            "//server/share /home/alice/my\\040share cifs ro,username=alice,uid=42,password=secret 0 0\n",
+            "overlay /var/lib/private overlay rw,lowerdir=/home/alice,upperdir=/private 0 0\n",
+            "alice@example.com /home/alice/cloud fuse.alice rw,private 0 0\n",
+        );
+        let storage = StorageInfo {
+            devices: vec![],
+            mounts: parse_mounts(raw).map(|(_, mount)| mount).collect(),
+            complex_stack: true,
+            stack_indicators: vec![],
+        };
+        assert_eq!(storage.mounts.len(), 5);
+        assert!(storage.mounts.iter().all(|m| !m.is_private()));
+        assert_eq!(storage.mounts[0].target, "/");
+        assert_eq!(
+            storage.mounts[0].options,
+            ["rw", "relatime", "data=ordered"]
+        );
+        assert!(storage.mounts[1].network_backed);
+        assert_eq!(storage.mounts[1].options, ["rw", "hard"]);
+        assert_eq!(storage.mounts[2].options, ["ro"]);
+        assert_eq!(storage.mounts[4].fstype, REDACTED);
+
+        // Local mount resolution must still pick the deepest mount. It must
+        // not silently use a different snapshot when the mount table changes.
+        let path = std::path::Path::new("/home/alice/my share/test");
+        let local = storage.lookup_local_mount(path, raw).expect("local mount");
+        assert_eq!(local.fstype, "cifs");
+        assert_eq!(local.target, REDACTED);
+        assert!(storage
+            .lookup_local_mount(path, &raw.replace("cifs", "xfs"))
+            .is_none());
+    }
+
+    #[test]
+    fn legacy_mounts_are_private_by_default_even_in_debug_and_reveal() {
+        use crate::redact::{with_legacy_mounts, with_policy, RedactionPolicy};
+        let raw = serde_json::json!({
+            "source": "//alice@192.0.2.1/private",
+            "target": "/home/alice/share",
+            "fstype": "cifs",
+            "options": ["rw", "password=secret", "uid=42", "noatime", "rw=private"],
+            "network_backed": true,
+        });
+        let mount: Mount = serde_json::from_value(raw.clone()).expect("mount");
+        assert!(mount.is_private());
+        let safe = serde_json::json!({
+            "source": REDACTED, "target": REDACTED, "fstype": "cifs",
+            "options": ["rw", "noatime"], "network_backed": true,
+        });
+        assert_eq!(serde_json::to_value(&mount).expect("default"), safe);
+        with_policy(RedactionPolicy::Reveal, || {
+            assert_eq!(serde_json::to_value(&mount).expect("local"), safe);
+            assert!(!format!("{mount:?}").contains("alice"));
+            with_legacy_mounts(|| {
+                assert_eq!(serde_json::to_value(&mount).expect("historical"), raw);
+                assert!(!format!("{mount:?}").contains("secret"));
+            });
+        });
+        let safe: Mount = serde_json::from_value(safe).expect("safe mount");
+        assert!(!safe.is_private());
+        assert_eq!(
+            serde_json::to_value(&mount).expect("default"),
+            serde_json::to_value(&safe).expect("safe")
+        );
+    }
+
+    #[test]
     fn scheduler_parsing_picks_the_active_one() {
         assert_eq!(
             active_scheduler("none [mq-deadline] kyber").as_deref(),
@@ -307,6 +598,27 @@ mod tests {
         let free = StorageInfo::available_bytes_for(std::path::Path::new("/tmp"))
             .expect("statvfs on /tmp should succeed");
         assert!(free > 0, "no free space reported on /tmp");
+    }
+
+    #[test]
+    fn only_missing_directories_can_fall_back_to_parent_space() {
+        use std::path::Path;
+        assert_eq!(
+            StorageInfo::existing_directory_or_ancestor(Path::new("/proc/self/status/no-such-dir")),
+            None
+        );
+        assert_eq!(
+            StorageInfo::existing_directory_or_ancestor(Path::new("/proc/self/status")),
+            None
+        );
+        assert_eq!(
+            StorageInfo::existing_directory_or_ancestor(Path::new("/proc/self")),
+            None
+        );
+        assert_eq!(
+            StorageInfo::existing_directory_or_ancestor(Path::new("/proc/darcbench-missing/child")),
+            Some(Path::new("/proc"))
+        );
     }
 
     #[test]

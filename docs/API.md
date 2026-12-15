@@ -5,21 +5,24 @@
 
 ## Authentication
 
-A 256-bit token, generated per `serve` start unless `--token` is given.
-Authentication yields one of two capabilities:
+By default each `serve` process generates a 256-bit bearer. Treat its
+startup URL as a secret. The URL contains a `#token=` fragment that
+the browser excludes from HTTP requests. Fixed credentials supplied
+through `--token-file`, `--token` or `DARCBENCH_TOKEN` stay out of the startup URL.
+In `serve --json`, `token_generated` distinguishes these cases.
+The bearer remains reusable until the process exits. Restarting with
+the same configured value reuses it.
 
 | Presented as | Capability | May mutate |
 |---|---|---|
 | `Authorization: Bearer <token>` | Header | ✅ |
-| `Cookie: darcbench_session=<token>` | Ambient | ❌ |
-| `?token=<token>` | Ambient | ❌ |
+| `Cookie: darcbench_session=<session-secret>` | Ambient | ❌ |
+| Legacy `?token=<token>` query | Ambient | ❌ |
 
-**Mutating requests require the header.** A browser can be made to send a cookie
-cross-site but cannot attach a custom header without a CORS preflight, which is
-refused — that is the CSRF defence, not a style preference. `EventSource` cannot
-set headers, so the read-only SSE stream accepts the cookie.
-
-No CORS headers are ever emitted, so no other origin can read a response.
+Preflight, starting a workload and cancellation require the bearer
+header. Event streams accept the read-only cookie. A legacy query
+can leak a reusable bearer to access logs. Use the header for API
+clients. The server grants no cross-origin access through CORS.
 
 ## Error model
 
@@ -35,6 +38,7 @@ Clients branch on `code`, never on `message`.
 | `csrf_protection` | 403 | Mutation attempted with cookie/query auth |
 | `unknown_run` | 404 | No such run |
 | `invalid_run_id` | 400 | Malformed run id |
+| `invalid_run_request` | 400/413/415/422 | Malformed, oversized, unsupported or unrecognised JSON input |
 | `invalid_module_id` | 400 | Malformed module id |
 | `unknown_module` | 400 | Module not in the allow-list |
 | `unknown_profile` | 400 | Unrecognised profile |
@@ -48,17 +52,17 @@ Clients branch on `code`, never on `message`.
 
 ### `GET /healthz` — unauthenticated
 ```json
-{ "status": "ok", "agent_version": "0.2.0" }
+{ "status": "ok", "agent_version": "0.3.0-rc.1" }
 ```
 
 ### `GET /api/v1/meta` — unauthenticated
 
-Deliberately reveals nothing about the machine: an unauthenticated caller learns
-that an agent is here and which protocol it speaks, and nothing else.
+This endpoint advertises capabilities and listener scope without
+inventory. The dashboard shell and assets are also public.
 
 ```json
 {
-  "product": "DARCBench", "agent_version": "0.2.0",
+  "product": "DARCBench", "agent_version": "0.3.0-rc.1",
   "protocol": "darcbench.events/1", "bundle_schema": "darcbench.bundle/1",
   "scoring_model": "dbs/0.2.0-dev", "scoring_calibrated": false,
   "authentication_required": true, "loopback_only": true
@@ -67,8 +71,11 @@ that an agent is here and which protocol it speaks, and nothing else.
 
 ### `POST /api/v1/session`
 
-Exchanges a bootstrap token for an `HttpOnly; SameSite=Strict` cookie. The UI
-calls this once, then strips the token from the address bar.
+Authenticated readers can obtain a separate process-wide read secret
+in an HttpOnly cookie with SameSite Strict and a 24-hour maximum age.
+The UI exchanges the bearer, retains it in memory for actions and
+removes the fragment from the address bar. The validated forwarded
+prefix controls cookie scope. A restart invalidates the session.
 
 `Secure` is added only when the browser reached the agent over TLS, as reported
 by a terminating proxy's `X-Forwarded-Proto`. The agent itself always speaks
@@ -78,15 +85,38 @@ authenticate by cookie, would fail with 401 on every non-loopback deployment.
 
 ### `GET /api/v1/inventory`
 
-`?include_sensitive=true` is honoured **only** on a loopback bind. Over a tunnel
-the answer is always redacted.
+`?include_sensitive=true` requires both a loopback bind and the bearer
+header. A tunnel or proxy to loopback preserves that listener scope.
+Cookie and query access alone always receive redacted fields.
 
 ```json
 { "inventory": { "platform": {...}, "cpu": {...}, "memory": {...},
                  "storage": {...}, "network": {...}, "software": {...},
                  "gaps": [] },
+  "memory_capacity": { "visible_total_bytes": 8589934592,
+                       "cgroup_status": "limited", "cgroup_limit_bytes": 268435456,
+                       "cgroup_remaining_bytes": 134217728, "headroom_bytes": 134217728 },
   "redacted": true, "performance_digest": "sha256:..." }
 ```
+
+The worker plan uses `cpu.logical_cpus`. The number of CPUs allowed to the
+coordinator is `cpu.affinity_cpu_count`. The scope of system counters is
+`cpu.proc_stat_cpu_count`. The tightest visible quota in CPU equivalents is
+`platform.cgroup_cpu_limit`. Check `platform.cgroup_cpu_budgets` for periods
+and burst allowances and `gaps` for failed reads. Only an empty array
+establishes no visible finite quota. The local comparison marks an explicit
+quota or affinity gap as unknown unless another issue rules out comparison.
+
+`memory_capacity` is also available from `inspect --json` and `doctor --json`.
+In this example procfs exposes 8 GiB and a visible cgroup caps the process
+at 256 MiB. The tightest remaining allowance is 128 MiB. Different
+ancestors can determine the cap and the remaining allowance.
+`headroom_bytes` takes the smaller of MemAvailable and the remaining
+allowance, before benchmark reserves. This snapshot can change between
+requests. A known zero and a null observation have different meanings.
+The cgroup status is `limited`, `no_visible_limit`, `unresolved` or
+`not_recorded`. A known cap can coexist with null remaining capacity.
+An unresolved limit or missing required usage leaves headroom null.
 
 ### `GET /api/v1/profiles`
 
@@ -104,16 +134,31 @@ Full manifests: safety class, dependencies, `max_bytes_written`,
 `max_network_bytes`, cleanup, validation conditions, limitations, comparability
 fields, stability bound.
 
-### `POST /api/v1/runs` — mutating
+### `POST /api/v1/preflight` and `POST /api/v1/runs`
+
+Both routes require the write credential and accept the same JSON object.
+Preflight returns the checks and estimated resource budgets without starting
+a run. Launch repeats preflight with current resources. The only fields are
+`profile`, `modules`, `force` and `duration_minutes`. The agent rejects unknown
+or duplicate fields with HTTP 422 before it resolves defaults. For example,
+`durationMinutes` cannot accidentally request a full hour of Endurance.
+
+Omitting `profile` selects Quick. The profile key `standard_local` runs the
+local subset at Standard sampling depth without external transfer. The
+result records a Custom run and the Standard workload.
 
 ```json
 { "profile": "quick", "force": false, "duration_minutes": null }
 ```
 
-Supplying `modules` forces the run to `Custom`, whatever `profile` says —
-letting a hand-picked module set claim a standard score is the easiest way to
-game a benchmark suite. `force` overrides preflight **warnings** only; a blocking
-finding can never be forced.
+An explicit `modules` selection makes an accepted run `Custom`. The
+`standard_local` preset has a fixed module selection. The `force` flag can
+override preflight warnings. Blocking findings always prevent a run.
+
+`system.listener_coverage` warns that the TCP listener inventory is
+incomplete. A load test requires review even when no web port was found.
+The separate `system.production` finding identifies observed production
+signals. Both findings can occur together.
 
 `duration_minutes` overrides how long a cycling profile — today only
 `endurance` — keeps repeating its module set, and forces the run to `Custom` for
@@ -127,16 +172,20 @@ at full load for a week.
 `202 Accepted`:
 ```json
 { "run_id": "run_...", "profile": "quick",
-  "modules": [{"id": "cpu.mixed", "version": "1.1.0"},
-              {"id": "memory.bandwidth", "version": "1.1.0"},
-              {"id": "storage.mixed", "version": "1.0.0"}],
+  "modules": [{"id": "cpu.mixed", "version": "1.2.1"},
+              {"id": "memory.bandwidth", "version": "4.0.0"},
+              {"id": "storage.mixed", "version": "3.1.3"}],
   "events_url": "/api/v1/runs/run_.../events" }
 ```
 
 ### `GET /api/v1/runs`, `GET /api/v1/runs/{run_id}`
 
-Summaries: state, progress (derived from completed modules, not elapsed time),
-total score, result state.
+Summaries include state, progress based on completed modules, total score
+and result state. If the writer cannot sync the parent directory after
+publishing the artifacts, its live summary includes
+`"durability_unconfirmed": true`. Copy the evidence to reliable storage
+before a restart. This process-local warning is absent from index-only
+summaries. Absence gives no guarantee of crash recovery.
 
 The list merges two sources and de-duplicates by run id: the runs this process
 is executing or has executed, and the run index. The first is the only place a
@@ -161,42 +210,67 @@ The signed JSON bundle, and the self-contained HTML report.
 
 ### `GET /api/v1/runs/{baseline}/compare/{candidate}`
 
-Two runs lined up metric by metric, answered from the run index rather than by
-parsing two bundles.
+The agent rereads the two original bundles, verifies each independently
+and constructs a temporary index for the pair. The persistent history
+cache does not decide comparability. The example omits some side metadata.
 
 ```json
 {
   "baseline":  { "run_id": "run_...", "profile": "standard", "total_score": 712.0 },
   "candidate": { "run_id": "run_...", "profile": "standard", "total_score": 688.0 },
   "comparable": false,
+  "comparability_status": "incomparable",
   "incomparable_reasons": ["Scored by different models (dbs/0.1.0-dev and dbs/1.0.0). ..."],
+  "comparability_unknown_reasons": [],
+  "web_latency": { "baseline": null, "candidate": null },
   "metrics": [
     {
       "module": "storage.mixed", "metric_key": "latency_fsync.mean", "unit": "ms",
-      "baseline": 0.41, "candidate": 0.82, "ratio": 0.5
+      "baseline": 0.41, "candidate": 0.82, "ratio": 0.5, "change_available": false
     }
   ],
   "unmatched": ["network.transfer/download.single (baseline only)"]
 }
 ```
 
-Three properties worth knowing before reading a `ratio`:
+Interpret a `ratio` together with these properties.
 
-- **It is direction-adjusted.** Above 1.0 always means the candidate did better.
-  The example above is a doubled fsync latency, and it reads as 0.5 rather than
-  as a 2x improvement.
+- **Direction is already accounted for.** A doubled fsync latency gives
+  a quotient of 0.5. Eligibility to interpret the quotient is separate.
 - **Only cycle 0 is compared.** An endurance run's later cycles measure a
   machine that has been under load for an hour; what a cycling run *retained* is
   already its own published number.
-- **`comparable: false` does not withhold the comparison**, it labels it.
-  Comparing a run from before a kernel upgrade with one from after is a
-  legitimate thing to do; reading the difference as the machine changing when it
-  was the measurement that changed is not.
+- **Comparability is trivalent.** `comparability_status` is `comparable`,
+  `incomparable`, or `unknown`. A known conflict takes precedence over
+  missing comparison facts. Both reason lists remain available. The legacy
+  `comparable` boolean is true only for `comparable`.
+- **Inspect both runs before interpreting a change.** Raw values and their
+  arithmetic ratios remain available for investigation. Present directional
+  changes only for comparable pairs with `change_available: true` on
+  that metric. An independent finding of excessive
+  variance, missing metadata or a missing contribution required by that
+  profile blocks such a claim even if all modules recorded completion.
+  Two Quick runs may both lack Network and Web by design.
+- **Web latency requires matching offers.** Each side of `web_latency`
+  is null when verified measurements are unavailable. Otherwise it contains
+  `offered_rate_per_s`, the fraction `load_share` and the range of successful
+  responses per measured window in `successes_min` and `successes_max`.
+  Two comparable workloads at the same fraction of measured capacity
+  can offer different requests per second. The per-metric flag then
+  withholds changes for Web latency. Capacity and other eligible rows
+  remain available. The aggregate still describes the relative workload.
 
 Metrics that could not be lined up - present in one run only, or not a positive
 measurement in both - are named in `unmatched` rather than dropped. A comparison
 that silently ignores what it could not match looks complete while describing a
 subset.
+
+For shared modules, the index also checks workload major versions and the
+canonical facts declared by each module manifest. A mismatch names the facts
+that changed. A historical bundle lacking a checked contract can leave
+the status `unknown`. A contradiction in checked facts blocks comparison.
+An unreadable bundle or invalid Ed25519 signature returns HTTP 422
+(`unreadable_comparison`). Missing run directories return HTTP 404.
 
 ## Security headers
 

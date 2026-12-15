@@ -47,29 +47,34 @@
 //! wants MariaDB must add a digest-pinned entry here, and a test refuses the
 //! table if any entry names a tag.
 //!
-//! # What is not solved: an agent that dies mid-run
+//! # Cleanup after a crash
 //!
-//! The release profile sets `panic = "abort"`, so destructors do not run on a
-//! panic, and nothing runs on `SIGKILL`. A container started by a run that
-//! died keeps running.
-//!
-//! `--rm` would not help, which is half of why it is not used: it reaps when
-//! the *container* exits, not when the agent does. So the mitigation is
-//! reaping rather than prevention -
-//! [`reap`] removes containers carrying this agent's label, and it is
-//! deliberately label-scoped rather than name-scoped so that no amount of
-//! coincidence in an operator's naming can put one of their containers in
-//! range. A module calls it before it starts, so the cost of a previous crash
-//! is bounded to "until the next run" rather than "forever".
-//!
-//! This is stated rather than hidden because it is the one guarantee this
-//! module cannot make.
+//! A shared label does not prove that another agent has stopped. Each module
+//! gets a fresh random label and removes only its own resources. Unconfirmed
+//! cleanup stops further work, preserves that label and allows other cleanup
+//! attempts to continue. SIGKILL, abort, or an unavailable daemon can still
+//! leave labelled resources behind.
+//! An operator must verify that their owner has stopped before removing them.
 
+use crate::module::{ModuleError, ModuleOutput, ModuleReporter};
+use darcbench_protocol::metrics::{Warning, WarningCode};
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::runtime_exec::{self, ExecError, Interpreter};
+use crate::runtime_exec::{self, ContainerClient, ExecError, Interpreter};
+
+mod credentials;
+mod limits;
+mod podman;
+pub(crate) mod space;
+use credentials::Credentials;
+use darcbench_inventory::ContainerLimits;
+pub use space::StoragePlan;
 
 /// Container runtimes this agent will execute, in preference order.
 ///
@@ -84,18 +89,11 @@ const RUNTIMES: &[&str] = &[
     "/usr/local/bin/docker",
     "/usr/bin/podman",
     "/usr/local/bin/podman",
-    "/usr/bin/nerdctl",
 ];
 
-/// Label every container this agent creates carries.
-///
-/// The whole of [`reap`]'s safety. A name prefix could collide with something
-/// an operator chose; a label this agent sets could not have been set by
-/// anything but this agent.
-const OWNER_LABEL: &str = "com.getdarc.darcbench.owned=1";
-
-/// The filter form of [`OWNER_LABEL`], for `ps` and `rm`.
-const OWNER_FILTER: &str = "label=com.getdarc.darcbench.owned=1";
+const OWNER_KEY: &str = "com.getdarc.darcbench.run";
+const TASK_LIMIT: u64 = 512;
+pub(crate) const LIMITS_REQUIREMENT: &str = "Local process and cgroup visibility, with memory, swap and PID controls available for container launches";
 
 /// Tmpfs size for the service's data directory.
 ///
@@ -198,7 +196,7 @@ pub struct Image {
     key: &'static str,
     /// What will actually be run, if anything.
     pin: Pin,
-    /// Port inside the container the service listens on.
+    /// Publish this port on host loopback. Zero keeps the service private.
     service_port: u16,
     /// Directory inside the container that must be writable, mounted tmpfs.
     data_dir: &'static str,
@@ -213,13 +211,7 @@ pub struct Image {
     /// the second reason the digest is pinned. `every_allowed_image_runs_as_a_
     /// service_account` is what stops a future entry defaulting to root.
     run_as: (u32, u32),
-    /// Roughly what fetching this image costs in bytes.
-    ///
-    /// The uncompressed size the runtime reports, which over-states the wire
-    /// transfer because layers are pulled compressed. Over-stating is the right
-    /// direction: this feeds `max_network_bytes`, which is a bound an operator
-    /// agrees to at preflight, and a bound that turns out to be generous is a
-    /// better failure than one that turns out to be a lie.
+    /// Approximate uncompressed size for operators preloading this image.
     download_bytes: u64,
     /// Whether [`Self::data_dir`] is mounted as a tmpfs.
     ///
@@ -273,6 +265,10 @@ pub enum Pin {
     },
 }
 
+/// The official PostgreSQL 17 image stores the cluster and the temporary
+/// pgbench logs on this private tmpfs.
+pub(crate) const POSTGRES_DATA_DIR: &str = "/var/lib/postgresql/data";
+
 /// Every image DARCBench may run.
 ///
 /// Two entries, both resolved against Docker Hub on 2026-08-14 on the first
@@ -300,12 +296,11 @@ pub const ALLOWED_IMAGES: &[Image] = &[
         pin: Pin::Pinned(
             "postgres@sha256:84560e3b9c6874893fc4e2854f5dc3e7c1a37bc9d1dfd7a8c641310ae22ba5ad",
         ),
-        // 5432 is PostgreSQL's port inside the container. Nothing is published to
-        // it except loopback on this host - see `run_args`.
-        service_port: 5432,
+        // The client and probe both run inside the container.
+        service_port: 0,
         // The official image's `PGDATA`. Mounted tmpfs, so the database is created
         // fresh for every run and nothing it writes reaches a host disk.
-        data_dir: "/var/lib/postgresql/data",
+        data_dir: POSTGRES_DATA_DIR,
         // `postgres:postgres` in the official image, both 999.
         run_as: (999, 999),
         // `-h 127.0.0.1` rather than the default socket, and it is the whole
@@ -314,8 +309,6 @@ pub const ALLOWED_IMAGES: &[Image] = &[
         // database that is still being built. A probe over the socket would
         // report that one as ready.
         ready_probe: &["pg_isready", "-q", "-h", "127.0.0.1"],
-        // 156 MB. By far the largest thing this program will ever fetch, which
-        // is exactly why it is declared rather than left to the runtime.
         download_bytes: 156_190_575,
         data_on_tmpfs: true,
         sysctls: &[],
@@ -333,7 +326,7 @@ pub const ALLOWED_IMAGES: &[Image] = &[
         pin: Pin::Pinned(
             "valkey/valkey@sha256:a038175878d66b9d274fbf8be73c0305e93798b83917647f167e18cef3c71eec",
         ),
-        service_port: 6379,
+        service_port: 0,
         // Valkey's working directory in the official image. Mounted tmpfs, so an
         // RDB snapshot goes to RAM and nothing reaches a host disk.
         data_dir: "/data",
@@ -395,7 +388,7 @@ pub const ALLOWED_IMAGES: &[Image] = &[
         pin: Pin::Pinned(
             "mariadb@sha256:d9f7eb2637296652f24b484afd5d246f759f49f5babcadc6a9e344c9acb75fbf",
         ),
-        service_port: 3306,
+        service_port: 0,
         data_dir: "/var/lib/mysql",
         run_as: (999, 999),
         // `mariadb-admin ping` speaks the protocol rather than opening a
@@ -449,8 +442,7 @@ pub const ALLOWED_IMAGES: &[Image] = &[
         // non-root process may not bind below 1024, and the documented fix is
         // to hand the capability back. This instead moves the boundary: the
         // sysctl is namespaced to this container, grants no capability to
-        // anything, and cannot escape a network namespace that has no route
-        // off the machine anyway.
+        // anything outside its private network namespace.
         sysctls: &["net.ipv4.ip_unprivileged_port_start=0"],
         justification:
             "The official WordPress image, Apache and PHP-FPM variant. The market research names              WordPress hosting as the segment this product is for, so this is the one workload              where measuring the real stack matters more than measuring a proxy for it. Pinned to              the Apache variant because it is what shared hosts run.",
@@ -507,7 +499,7 @@ impl Image {
         matches!(self.pin, Pin::Pinned(_))
     }
 
-    /// What a module must declare as `max_network_bytes` if it runs this image.
+    /// Approximate image size. Modules never fetch an absent image.
     pub fn download_bytes(&self) -> u64 {
         self.download_bytes
     }
@@ -517,19 +509,65 @@ impl Image {
 // The runtime
 // ---------------------------------------------------------------------------
 
-/// A container runtime that passed the safe-path check.
-#[derive(Clone, Debug)]
-pub struct Runtime {
-    exec: Interpreter,
+/// One isolated client configuration and resource namespace per module.
+/// The parent is the host's sticky temporary directory. Never adopt an
+/// existing directory, even if the random identifier were to collide.
+struct Session {
+    id: String,
+    credentials: Credentials,
+    home: PathBuf,
+    // Shared by all sandboxes. A later successful removal cannot discharge
+    // an earlier failure or reopen admission for this invocation.
+    cleanup_failure: OnceLock<String>,
+    checked_limits: OnceLock<ContainerLimits>,
+    image_pending: AtomicBool,
 }
 
-/// Why a container could not be used.
-///
-/// Every variant is a reason to report a module as *not measured*, never a
-/// reason to fall back to something on the host. A `database.oltp` that
-/// quietly measured the operator's production MySQL because no container
-/// runtime was available would be the single worst thing this program could
-/// do, so there is no fallback path in this type for one to travel along.
+impl Session {
+    fn create() -> std::io::Result<Self> {
+        let mut bytes = [0u8; 16];
+        let mut entropy = std::fs::File::open("/dev/urandom")?;
+        entropy.read_exact(&mut bytes)?;
+        let id = hex::encode(bytes);
+        let (mut application, mut root) = ([0; 16], [0; 16]);
+        entropy.read_exact(&mut application)?;
+        entropy.read_exact(&mut root)?;
+        let parent = Path::new("/tmp");
+        let metadata = std::fs::symlink_metadata(parent)?;
+        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o1000 == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "expected a root-owned sticky /tmp",
+            ));
+        }
+        let home = parent.join(format!("darcbench-container-{id}"));
+        std::fs::DirBuilder::new().mode(0o700).create(&home)?;
+        Ok(Self {
+            id,
+            credentials: Credentials::new(&application, &root),
+            home,
+            cleanup_failure: OnceLock::new(),
+            checked_limits: OnceLock::new(),
+            image_pending: AtomicBool::new(false),
+        })
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+#[derive(Clone)]
+pub struct Runtime<'a> {
+    exec: Interpreter,
+    server_version: String,
+    client_paths: podman::Paths,
+    session: Arc<Session>,
+    reporter: &'a dyn ModuleReporter,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ContainerError {
     #[error(
@@ -561,6 +599,23 @@ pub enum ContainerError {
     },
     #[error("{runtime} failed to start the container: {detail}")]
     Start { runtime: String, detail: String },
+    #[error("{0}")]
+    Cleanup(String),
+    #[error("publishing a service on loopback requires a verified Docker Engine version of at least 28.0.0. Older engines can expose the service to other hosts on the local network")]
+    UnsafeLoopback,
+    #[error("database passwords must come from the private service environment")]
+    PrivateEnvironment,
+    #[error("{0}")]
+    PodmanStore(&'static str),
+    #[error("could not verify the container's memory, swap and PID limits in local cgroups. Check controller delegation and process visibility before benchmarking")]
+    UnverifiedLimits,
+    #[error("cannot confirm writable capacity on the local container store. Check the engine data root, temporary directories, storage driver and mounts before retrying")]
+    StorageUnknown,
+    #[error("a workload filesystem needs {required_mib} MiB plus a 2 GiB reserve. Only {available_mib} MiB are available")]
+    StorageSpace {
+        required_mib: u64,
+        available_mib: u64,
+    },
     #[error("the container started but published no loopback port for {port}/tcp")]
     NoPort { port: u16 },
     #[error(
@@ -586,16 +641,21 @@ pub enum ContainerError {
     },
 }
 
-impl Runtime {
-    /// Finds a runtime and confirms its daemon answers.
-    ///
-    /// Two steps, and they are separate because they fail for different
-    /// reasons an operator acts on differently: "you have no container
-    /// runtime" is a thing to install, and "you have Docker but its daemon is
-    /// not running" is a thing to start. Collapsing them into "containers
-    /// unavailable" would waste the one piece of information the operator
-    /// needs.
-    pub fn discover() -> Result<Self, ContainerError> {
+impl From<ContainerError> for ModuleError {
+    fn from(error: ContainerError) -> Self {
+        match error {
+            ContainerError::Exec {
+                source: ExecError::Cancelled,
+                ..
+            } => Self::Cancelled,
+            ContainerError::Cleanup(detail) => Self::Workload(detail),
+            _ => Self::Precondition(error.to_string()),
+        }
+    }
+}
+
+impl<'a> Runtime<'a> {
+    pub(crate) fn discover(reporter: &'a dyn ModuleReporter) -> Result<Self, ContainerError> {
         let (found, rejections) = runtime_exec::discover(RUNTIMES);
         let Some(exec) = found else {
             let mut detail = String::new();
@@ -612,23 +672,80 @@ impl Runtime {
             });
         };
 
-        let runtime = Self { exec };
+        let paths = if exec.path.file_name().is_some_and(|n| n == "podman") {
+            podman::paths().map_err(ContainerError::PodmanStore)?
+        } else {
+            Vec::new()
+        };
+        Self::connect(exec, reporter, paths)
+    }
+
+    fn connect(
+        exec: Interpreter,
+        reporter: &'a dyn ModuleReporter,
+        client_paths: podman::Paths,
+    ) -> Result<Self, ContainerError> {
+        let session = Session::create().map_err(|error| ContainerError::RuntimeUnavailable {
+            runtime: exec.reported_path().to_owned(),
+            detail: format!("could not create a private client configuration ({error})"),
+        })?;
+        let mut runtime = Self {
+            exec,
+            server_version: String::new(),
+            client_paths,
+            session: Arc::new(session),
+            reporter,
+        };
         // `info` rather than `version`: the client answers `version` from its
         // own binary whether or not a daemon exists, so a machine with the CLI
         // and no daemon would pass. This host is exactly that machine, which
         // is how the distinction got noticed.
-        let output = runtime.control(&["info", "--format", "{{.ServerVersion}}"])?;
+        let output = runtime.control(&["info", "--format", runtime.version_template()])?;
         if !output.succeeded() || output.stdout.trim().is_empty() {
             return Err(ContainerError::RuntimeUnavailable {
                 runtime: runtime.name(),
                 detail: first_line(&format!("{}{}", output.stderr, output.stdout)),
             });
         }
+        runtime.server_version = output.stdout.trim().to_owned();
         Ok(runtime)
     }
 
     pub fn name(&self) -> String {
-        self.exec.path.display().to_string()
+        self.exec.reported_path().to_owned()
+    }
+
+    fn podman(&self) -> bool {
+        self.exec
+            .path
+            .file_name()
+            .is_some_and(|name| name == "podman")
+    }
+
+    /// Docker documents LAN reachability of localhost publications before
+    /// Engine 28. Check the server, even when the local CLI is newer.
+    pub(crate) fn require_loopback(&self) -> Result<(), ContainerError> {
+        if self.podman() || docker_loopback_supported(&self.server_version) {
+            Ok(())
+        } else {
+            Err(ContainerError::UnsafeLoopback)
+        }
+    }
+
+    fn version_template(&self) -> &'static str {
+        if self.podman() {
+            "{{.Version.Version}}"
+        } else {
+            "{{.ServerVersion}}"
+        }
+    }
+
+    fn id_template(&self) -> &'static str {
+        if self.podman() {
+            "{{.ID}}"
+        } else {
+            "{{.Id}}"
+        }
     }
 
     fn control(&self, args: &[&str]) -> Result<runtime_exec::Output, ContainerError> {
@@ -644,10 +761,198 @@ impl Runtime {
         args: &[&str],
         timeout: Duration,
     ) -> Result<runtime_exec::Output, ContainerError> {
-        runtime_exec::run(&self.exec, args, timeout).map_err(|source| ContainerError::Exec {
+        self.invoke(args, None, timeout, Some(self.reporter), None)
+    }
+
+    fn invoke(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        timeout: Duration,
+        reporter: Option<&dyn ModuleReporter>,
+        image: Option<&Image>,
+    ) -> Result<runtime_exec::Output, ContainerError> {
+        // The only calls without a reporter are the bounded inspections and
+        // removals needed to release resources, even during cancellation.
+        if reporter.is_some() {
+            self.admit_work()?;
+        }
+        // Ignore remote contexts even when the user's CLI has a saved default.
+        // Discovery, workload and cleanup must use the same local endpoint.
+        let local = match self.exec.path.file_name().and_then(|n| n.to_str()) {
+            Some("docker") => "--host=unix:///var/run/docker.sock",
+            Some("podman") => "--remote=false",
+            _ => {
+                return Err(ContainerError::RuntimeUnavailable {
+                    runtime: self.name(),
+                    detail: "no local endpoint policy for this runtime".into(),
+                })
+            }
+        };
+        let mut command = vec![local];
+        command.extend_from_slice(args);
+        let credentials = image
+            .map(|image| self.session.credentials.environment(image))
+            .unwrap_or_default();
+        let mut output = runtime_exec::run_container(
+            &self.exec,
+            &command,
+            input,
+            timeout,
+            reporter,
+            ContainerClient {
+                home: &self.session.home,
+                credentials: &credentials,
+                paths: &self.client_paths,
+            },
+        )
+        .map_err(|source| ContainerError::Exec {
             runtime: self.name(),
             source,
+        })?;
+        // A service can repeat a password during startup or in later logs.
+        self.session.credentials.redact(&mut output.stdout);
+        self.session.credentials.redact(&mut output.stderr);
+        Ok(output)
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.session.id
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.reporter.is_cancelled()
+    }
+
+    fn admit_work(&self) -> Result<(), ContainerError> {
+        if let Some(message) = self.session.cleanup_failure.get() {
+            return Err(ContainerError::Cleanup(message.clone()));
+        }
+        if self.is_cancelled() {
+            return Err(ContainerError::Exec {
+                runtime: self.name(),
+                source: ExecError::Cancelled,
+            });
+        }
+        Ok(())
+    }
+
+    // Some launch errors return before finish(). Record the failure where it
+    // occurs, even when unwinding a partially created stack. Keep host paths
+    // and runtime output out of the recovery instruction.
+    fn cleanup_failed(&self, reason: &'static str) {
+        let message = format!(
+            "{reason}. Check local resources labelled {OWNER_KEY}={}.",
+            self.id()
+        );
+        if self.session.cleanup_failure.set(message.clone()).is_ok() {
+            self.reporter.request_stop(&message);
+            self.reporter.warn(Warning {
+                code: WarningCode::ValidationFailed,
+                message,
+                metric_key: None,
+            });
+        }
+    }
+
+    fn after_cleanup(&self, cause: ContainerError) -> ContainerError {
+        match self.session.cleanup_failure.get() {
+            Some(message) => ContainerError::Cleanup(format!("{cause}. {message}")),
+            None => cause,
+        }
+    }
+
+    pub(crate) fn finish(
+        &self,
+        outcome: Result<ModuleOutput, ModuleError>,
+    ) -> Result<ModuleOutput, ModuleError> {
+        if self.session.image_pending.load(Ordering::Acquire) {
+            self.cleanup_failed("Image cleanup was not confirmed");
+        }
+        // Cleanup itself can request cancellation. Preserve both an earlier
+        // workload error and the recovery label in the module result.
+        if let Some(message) = self.session.cleanup_failure.get() {
+            return Err(ModuleError::Workload(match outcome {
+                Err(ModuleError::Workload(detail)) if detail.ends_with(message) => detail,
+                Err(ModuleError::Cancelled) | Ok(_) => message.clone(),
+                Err(error) => format!("{error}. {message}"),
+            }));
+        }
+        match outcome {
+            Ok(_) if self.is_cancelled() => Err(ModuleError::Cancelled),
+            Ok(mut output) => {
+                if let Some(limits) = self.session.checked_limits.get() {
+                    output.context.insert(
+                        "sandbox".into(),
+                        serde_json::json!({
+                            "engine": if self.podman() { "podman" } else { "docker" },
+                            "version": self.server_version,
+                            "limits": limits,
+                        }),
+                    );
+                }
+                Ok(output)
+            }
+            other => other,
+        }
+    }
+
+    // Cleanup remains bounded but is never skipped because of cancellation.
+    fn cleanup(&self, args: &[&str]) -> Option<runtime_exec::Output> {
+        self.invoke(args, None, CONTROL_TIMEOUT, None, None).ok()
+    }
+
+    /// A foreground command can exit unsuccessfully after the engine has
+    /// already removed its container. Confirm absence in the same local
+    /// store, including stopped containers. A partial name match can only
+    /// force the stricter ownership check. No list output authorises removal.
+    fn already_removed(&self, name: &str) -> bool {
+        self.cleanup(&[
+            "ps",
+            "--all",
+            "--quiet",
+            "--filter",
+            &format!("name={name}"),
+        ])
+        .is_some_and(|out| {
+            out.succeeded() && out.stdout.trim().is_empty() && out.stderr.trim().is_empty()
         })
+    }
+
+    fn remove(&self, args: &[&str], failure: &'static str) -> bool {
+        let removed = self.cleanup(args).is_some_and(|out| out.succeeded());
+        if !removed {
+            self.cleanup_failed(failure);
+        }
+        removed
+    }
+
+    fn owned_id(&self, kind: &str, resource: &str) -> Option<String> {
+        let labels = match kind {
+            "container" => ".Config.Labels",
+            "network" => ".Labels",
+            _ => return None,
+        };
+        let format = format!(
+            "{} {{{{index {labels} \"{OWNER_KEY}\"}}}}",
+            self.id_template()
+        );
+        let output = self.cleanup(&[kind, "inspect", "--format", &format, resource])?;
+        let (id, owner) = output.stdout.trim().split_once(' ')?;
+        (output.succeeded() && valid_id(id) && owner == self.id()).then(|| id.to_owned())
+    }
+
+    // Failed starts can only be located by name. A successful launch also
+    // has an immutable ID which must agree with the inspection.
+    fn remove_container(&self, resource: &str, expected_id: Option<&str>) {
+        let Some(id) = self
+            .owned_id("container", resource)
+            .filter(|id| expected_id.is_none_or(|expected| expected == id))
+        else {
+            self.cleanup_failed("Container ownership could not be verified during cleanup");
+            return;
+        };
+        self.remove(&["rm", "-f", "-v", &id], "Container removal failed");
     }
 
     /// Builds an image from a context directory this agent created.
@@ -667,8 +972,6 @@ impl Runtime {
     /// a relative path would resolve against the daemon's working directory
     /// rather than this process's and could land anywhere.
     ///
-    /// The image carries this agent's label, so [`Self::reap_images`] can find
-    /// it after a crash without ever matching one of the operator's.
     pub fn build(
         &self,
         context: &Path,
@@ -686,10 +989,16 @@ impl Runtime {
             });
         }
         let context = context.display().to_string();
+        let label = format!("{OWNER_KEY}={}", self.id());
         let mut args: Vec<&str> = vec![
             "build",
+            if self.podman() {
+                "--pull=never"
+            } else {
+                "--pull=false"
+            },
             "--label",
-            OWNER_LABEL,
+            &label,
             // No network during the build. A `RUN apt-get` in a generated
             // Dockerfile would turn a deployment measurement into a
             // measurement of a package mirror, and this module generates its
@@ -703,7 +1012,7 @@ impl Runtime {
             args.push("--no-cache");
         }
         args.push(&context);
-        self.control_with(&args, timeout)
+        self.image_operation(&args, timeout)
     }
 
     /// Writes an image to a tar archive at a path this agent created.
@@ -724,90 +1033,70 @@ impl Runtime {
         timeout: Duration,
     ) -> Result<runtime_exec::Output, ContainerError> {
         let archive = archive.display().to_string();
-        self.control_with(&["load", "-i", &archive], timeout)
+        self.image_operation(&["load", "-i", &archive], timeout)
     }
 
-    /// Removes an image by tag, best effort.
-    pub fn remove_image(&self, tag: &str) {
-        let _ = self.control(&["rmi", "-f", tag]);
-    }
-
-    /// Removes every image this agent labelled.
-    ///
-    /// The image half of [`Self::reap`], and label-scoped for the same reason:
-    /// a build that was killed leaves an image behind, and an operator's own
-    /// images must never be in range of a cleanup this program performs.
-    pub fn reap_images(&self) -> Result<usize, ContainerError> {
-        let listed = self.control(&["images", "-q", "--filter", OWNER_FILTER])?;
-        let ids: Vec<&str> = listed.stdout.split_whitespace().collect();
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        let mut args = vec!["rmi", "-f"];
-        args.extend_from_slice(&ids);
-        self.control(&args)?;
-        Ok(ids.len())
-    }
-
-    /// Makes sure the image is on this machine, fetching it if it is not.
-    ///
-    /// Returns whether it had to fetch, so the module can disclose that it did.
-    ///
-    /// # Why this is a step rather than something the runtime does for you
-    ///
-    /// It is, in fact, something the runtime does for you: `docker run` on an
-    /// absent image pulls it first. That is precisely the problem, and it went
-    /// unnoticed until this host was made to run a module without the image
-    /// already local.
-    ///
-    /// Two things were wrong with letting it happen implicitly.
-    ///
-    /// **The transfer was undeclared.** All three container modules said
-    /// `max_network_bytes: 0`, and `database.oltp`'s comment even stated the
-    /// assumption - "the image is pulled by the container runtime before the
-    /// run" - with nothing making it true. On a machine that has never run
-    /// DARCBench, that module fetches 156 MB while preflight tells the operator
-    /// the run uses no network at all. On a metered VPS that is somebody's
-    /// money, and it is the sort of promise this program does not get to break.
-    ///
-    /// **And the pull landed inside a measurement.** With the base image
-    /// removed, `deployment.container`'s startup figure came back with a 147%
-    /// coefficient of variation: six repetitions of a container start and one
-    /// of a container start plus a download. The variance sweep caught it,
-    /// which is the sweep working - but a metric that needs a warning to be
-    /// interpretable is one measured wrong.
-    ///
-    /// So the fetch is explicit, before the clock starts, and reported.
-    pub fn ensure_image_present(
+    // A failed or interrupted build or load can still leave a tag.
+    fn image_operation(
         &self,
-        image: &'static Image,
+        args: &[&str],
         timeout: Duration,
-    ) -> Result<bool, ContainerError> {
+    ) -> Result<runtime_exec::Output, ContainerError> {
+        self.admit_work()?;
+        self.session.image_pending.store(true, Ordering::Release);
+        self.control_with(args, timeout)
+    }
+
+    /// Check the exact tag and owner before untagging. Never force-remove an
+    /// image by ID, which could also remove tags used by other deployments.
+    pub fn remove_image(&self, tag: &str) -> bool {
+        if !self.session.image_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        if tag != format!("darcbench-deploy:{}", self.id()) {
+            self.cleanup_failed("Image tag did not match the invocation during cleanup");
+            return false;
+        }
+        let format = format!("{{{{index .Config.Labels \"{OWNER_KEY}\"}}}}");
+        let inspected = self.cleanup(&["image", "inspect", "--format", &format, tag]);
+        if inspected.is_some_and(|out| out.succeeded() && out.stdout.trim() == self.id()) {
+            let removed = self.remove(&["rmi", tag], "Image removal failed");
+            self.session
+                .image_pending
+                .store(!removed, Ordering::Release);
+            return removed;
+        }
+        self.cleanup_failed("Image ownership could not be verified during cleanup");
+        false
+    }
+
+    /// Require the pinned digest in local storage. A registry transfer handled
+    /// by the daemon cannot be bounded or reliably cancelled by this process.
+    /// The launch also forbids pulling if the image disappears after inspect.
+    pub fn ensure_image_present(&self, image: &'static Image) -> Result<(), ContainerError> {
         let reference = image.reference()?;
-
-        // `inspect` rather than `pull` with a hope that it is a no-op: a pull
-        // of a present image still contacts the registry to check, which is a
-        // network round trip on a run that may have been promised none.
-        let present = self
-            .control(&["image", "inspect", "--format", "{{.Id}}", reference])
-            .map(|output| output.succeeded())
-            .unwrap_or(false);
-        if present {
-            return Ok(false);
+        let found = self.control(&[
+            "image",
+            "inspect",
+            "--format",
+            self.id_template(),
+            reference,
+        ])?;
+        if found.succeeded()
+            && valid_id(
+                found
+                    .stdout
+                    .trim()
+                    .strip_prefix("sha256:")
+                    .unwrap_or(found.stdout.trim()),
+            )
+        {
+            return Ok(());
         }
-
-        let pulled = self.control_with(&["pull", "--quiet", reference], timeout)?;
-        if !pulled.succeeded() {
-            return Err(ContainerError::Start {
-                runtime: self.name(),
-                detail: format!(
-                    "{} could not be fetched: {}",
-                    image.key,
-                    first_line(&format!("{}{}", pulled.stderr, pulled.stdout))
-                ),
-            });
-        }
-        Ok(true)
+        Err(ContainerError::Start {
+            runtime: self.name(),
+            detail: format!("preload {reference} on the local runtime before running this module. Automatic downloads are disabled"),
+        })
     }
 
     /// Runs one command in a throwaway container and returns how long the
@@ -848,22 +1137,46 @@ impl Runtime {
         timeout: Duration,
     ) -> Result<runtime_exec::Output, ContainerError> {
         let reference = image.reference()?;
+        Credentials::check_public(options.env)?;
+        self.require_limits()?;
         let name = container_name(run_id, image.key);
-        let args = ephemeral_run_args(image, reference, &name, argv, options);
+        let args = ephemeral_run_args(image, self.id(), reference, &name, argv, options);
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
 
-        let output = runtime_exec::run_with_stdin(&self.exec, &borrowed, options.stdin, timeout)
-            .map_err(|source| ContainerError::Exec {
-                runtime: self.name(),
-                source,
-            })?;
-
-        if !output.succeeded() {
-            // `--rm` should have removed it; this covers the case where the
-            // failure was early enough that it did not.
-            remove(&self.exec, &name);
+        self.admit_work()?;
+        let result = self.invoke(
+            &borrowed,
+            options.stdin,
+            timeout,
+            Some(self.reporter),
+            Some(image),
+        );
+        if !result.as_ref().is_ok_and(|output| output.succeeded()) {
+            // Both CLIs reserve 125–127 for launch problems. Keep the
+            // ownership check on engine failures, signals and cancellation.
+            if result
+                .as_ref()
+                .is_ok_and(|out| matches!(out.status, Some(1..=124)))
+                && self.already_removed(&name)
+            {
+                return result;
+            }
+            self.remove_container(&name, None);
+            if self.session.cleanup_failure.get().is_some() {
+                return Err(self.after_cleanup(match result {
+                    Err(error) => error,
+                    Ok(output) => ContainerError::Start {
+                        runtime: self.name(),
+                        detail: if options.stdin.is_some() {
+                            "command with private input failed".into()
+                        } else {
+                            first_line(&output.stderr)
+                        },
+                    },
+                }));
+            }
         }
-        Ok(output)
+        result
     }
 
     /// Creates a private network for one run and returns its name.
@@ -883,10 +1196,6 @@ impl Runtime {
     /// by the database. That is the kind of arrangement that is clever on the
     /// day it is written and wrong the first time somebody changes it.
     ///
-    /// A network carries this agent's label like everything else, so
-    /// [`Self::reap_networks`] can clear one a killed run left behind without
-    /// ever matching one an operator made.
-    ///
     /// # It is not `--internal`, and the reason is worth knowing
     ///
     /// The first version was. An internal network has no route off the machine,
@@ -896,25 +1205,25 @@ impl Runtime {
     /// '80/tcp' published"* and the web server was unreachable from the process
     /// that had to measure it.
     ///
-    /// The two cannot both be had at this layer, so the block moved up a layer
-    /// to where it is actually enforceable: `wordpress.*` sets
-    /// `WP_HTTP_BLOCK_EXTERNAL`, which is WordPress's own switch for refusing
-    /// every outbound HTTP request it would otherwise make. That is a better
-    /// control than the network one it replaces, because it stops the thing
-    /// that would actually have happened - a plugin or core update check
-    /// against api.wordpress.org, mid-measurement - rather than stopping
-    /// packets and hoping nothing depended on them.
-    pub fn create_network(&self, run_id: &str) -> Result<String, ContainerError> {
-        let name = format!("darcbench-{}", safe_suffix(run_id));
-        let created = self.control(&["network", "create", "--label", OWNER_LABEL, &name])?;
-        if !created.succeeded() {
-            return Err(ContainerError::Start {
-                runtime: self.name(),
-                detail: format!(
-                    "could not create the run's private network: {}",
-                    first_line(&format!("{}{}", created.stderr, created.stdout))
-                ),
-            });
+    /// The application blocks external HTTP through WP_HTTP_BLOCK_EXTERNAL.
+    /// This bridge has no egress firewall, as disclosed in the manifest.
+    pub fn create_network(&self) -> Result<String, ContainerError> {
+        self.admit_work()?;
+        let name = format!("darcbench-{}", self.id());
+        let label = format!("{OWNER_KEY}={}", self.id());
+        let created = self.control(&["network", "create", "--label", &label, &name]);
+        if !created.as_ref().is_ok_and(|out| out.succeeded()) {
+            self.remove_network(&name);
+            return Err(self.after_cleanup(match created {
+                Err(error) => error,
+                Ok(output) => ContainerError::Start {
+                    runtime: self.name(),
+                    detail: format!(
+                        "could not create the run's private network ({})",
+                        first_line(&output.stderr)
+                    ),
+                },
+            }));
         }
         Ok(name)
     }
@@ -940,62 +1249,97 @@ impl Runtime {
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| "unknown".to_string())
         };
-        (ask("{{.ServerVersion}}"), ask("{{.Driver}}"))
+        (
+            ask(self.version_template()),
+            ask(if self.podman() {
+                "{{.Store.GraphDriverName}}"
+            } else {
+                "{{.Driver}}"
+            }),
+        )
     }
 
-    /// Removes one network, best effort.
     pub fn remove_network(&self, name: &str) {
-        let _ = self.control(&["network", "rm", name]);
-    }
-
-    /// Removes every network this agent labelled.
-    ///
-    /// Reaped *after* containers, which is the opposite order from images: a
-    /// network cannot be removed while a container is attached to it, and an
-    /// image cannot be removed while a container made from it exists. The
-    /// containers are what has to go first in both cases.
-    pub fn reap_networks(&self) -> Result<usize, ContainerError> {
-        let listed = self.control(&["network", "ls", "-q", "--filter", OWNER_FILTER])?;
-        let ids: Vec<&str> = listed.stdout.split_whitespace().collect();
-        if ids.is_empty() {
-            return Ok(0);
+        if name != format!("darcbench-{}", self.id()) {
+            self.cleanup_failed("Network name did not match the invocation during cleanup");
+            return;
         }
-        let mut args = vec!["network", "rm"];
-        args.extend_from_slice(&ids);
-        // Best effort on the whole batch: a network with a container still
-        // attached refuses, and that container is somebody's live run.
-        let _ = self.control(&args);
-        Ok(ids.len())
+        let Some(id) = self.owned_id("network", name) else {
+            self.cleanup_failed("Network ownership could not be verified during cleanup");
+            return;
+        };
+        self.remove(&["network", "rm", &id], "Network removal failed");
     }
+}
 
-    /// Removes every container this agent labelled, from this run or any
-    /// earlier one.
-    ///
-    /// Called before a module starts, because the release profile aborts on
-    /// panic and nothing runs on `SIGKILL` - so a run that died leaves its
-    /// container behind and only the next run can clear it.
-    ///
-    /// Label-scoped, never name-scoped. A name prefix could collide with
-    /// something an operator chose; a label this agent sets could not have
-    /// been set by anything else. Returns how many were removed, so a module
-    /// can disclose that it cleaned up after a previous failure rather than
-    /// doing it silently.
-    pub fn reap(&self) -> Result<usize, ContainerError> {
-        let listed = self.control(&["ps", "-aq", "--filter", OWNER_FILTER])?;
-        let ids: Vec<&str> = listed.stdout.split_whitespace().collect();
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        let mut args = vec!["rm", "-f"];
-        args.extend_from_slice(&ids);
-        self.control(&args)?;
-        Ok(ids.len())
+fn docker_loopback_supported(version: &str) -> bool {
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let mut parts = version.splitn(2, ['+', '-']);
+    let release = parts.next().unwrap_or_default();
+    if parts.next().is_some_and(|suffix| {
+        suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-+~".contains(&b))
+    }) {
+        return false;
     }
+    let mut components = release.split('.').map(|s| s.parse::<u32>());
+    let (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) = (
+        components.next(),
+        components.next(),
+        components.next(),
+        components.next(),
+    ) else {
+        return false;
+    };
+    let core = (major, minor, patch);
+    core > (28, 0, 0) || (core == (28, 0, 0) && !version[release.len()..].starts_with('-'))
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 // ---------------------------------------------------------------------------
 // The argument vector
 // ---------------------------------------------------------------------------
+
+enum Mode {
+    Detached,
+    Foreground,
+}
+
+/// The control probe and both types of workload must ask for identical
+/// resource limits and privileges. A foreground command removes itself.
+fn common_args(image: &Image, owner: &str, name: &str, mode: Mode) -> Vec<String> {
+    let (uid, gid) = image.run_as;
+    vec![
+        "run".into(),
+        match mode {
+            Mode::Detached => "--detach",
+            Mode::Foreground => "--rm",
+        }
+        .into(),
+        "--name".into(),
+        name.into(),
+        "--label".into(),
+        format!("{OWNER_KEY}={owner}"),
+        "--pull=never".into(),
+        "--user".into(),
+        format!("{uid}:{gid}"),
+        "--memory".into(),
+        memory_limit(),
+        "--memory-swap".into(),
+        memory_limit(),
+        "--pids-limit".into(),
+        TASK_LIMIT.to_string(),
+        "--security-opt".into(),
+        "no-new-privileges".into(),
+        "--cap-drop".into(),
+        "ALL".into(),
+    ]
+}
 
 /// Builds the `run` arguments for a sandboxed service.
 ///
@@ -1043,38 +1387,17 @@ impl Runtime {
 /// hypothetical: the failure above was invisible on the first attempt for
 /// exactly this reason, and appeared the moment the flag came off.
 /// [`Sandbox::wait_ready`] now watches for the exit and puts the log in the
-/// error. Removal is [`Drop`]'s job and [`Runtime::reap`]'s, which is where it
-/// always really was — `--rm` never covered the case those two exist for.
-fn run_args(image: &Image, reference: &str, name: &str, options: &Launch<'_>) -> Vec<String> {
+/// error. Drop removes the container by ID.
+fn run_args(
+    podman: bool,
+    image: &Image,
+    owner: &str,
+    reference: &str,
+    name: &str,
+    options: &Launch<'_>,
+) -> Vec<String> {
     let (uid, gid) = image.run_as;
-    let mut args: Vec<String> = vec![
-        "run".into(),
-        "--detach".into(),
-        "--name".into(),
-        name.into(),
-        "--label".into(),
-        OWNER_LABEL.into(),
-        // The image's own service account, so nothing inside is ever root.
-        "--user".into(),
-        format!("{uid}:{gid}"),
-        // Bounds a runaway container. A benchmark that causes an outage is a
-        // failure however accurate its numbers are. It covers the tmpfs below
-        // as well as the service - see `memory_limit`, which is why it is one
-        // number computed from both rather than two chosen separately.
-        "--memory".into(),
-        memory_limit(),
-        "--memory-swap".into(),
-        memory_limit(),
-        "--pids-limit".into(),
-        "512".into(),
-        // No new privileges, and every capability dropped that the service
-        // does not need. A database does not need to load kernel modules.
-        "--security-opt".into(),
-        "no-new-privileges".into(),
-        "--cap-drop".into(),
-        "ALL".into(),
-    ];
-
+    let mut args = common_args(image, owner, name, Mode::Detached);
     // Published on loopback, never on a routable address. An unpublished port
     // would be safer still and is not possible for a service this process has
     // to reach - but WP-CLI is not one of those, and an entry with no service
@@ -1085,13 +1408,15 @@ fn run_args(image: &Image, reference: &str, name: &str, options: &Launch<'_>) ->
     }
 
     // A private network when the run has one, so two containers can find each
-    // other by name. Without it the container gets Docker's default bridge,
-    // which is what every single-container module here wants.
+    // other by name. Single-container databases need only their own loopback.
     if let Some(network) = options.network {
         args.push("--network".into());
         args.push(network.into());
         args.push("--network-alias".into());
         args.push(image.key.into());
+    } else if image.service_port == 0 {
+        args.push("--network".into());
+        args.push("none".into());
     }
 
     // Namespaced kernel parameters. Present for exactly one image, where the
@@ -1110,11 +1435,22 @@ fn run_args(image: &Image, reference: &str, name: &str, options: &Launch<'_>) ->
         // Owned by the service account and `0700`, because the container is
         // not root and so cannot fix the ownership itself - and because the
         // default, root-owned and `1777`, is one PostgreSQL refuses outright.
-        args.push("--tmpfs".into());
-        args.push(format!(
-            "{}:rw,size={},mode=0700,uid={uid},gid={gid}",
-            image.data_dir, TMPFS_SIZE_BYTES
-        ));
+        if podman {
+            // Podman 4.9 rejects Docker's uid/gid options. U applies the
+            // --user mapping to this new tmpfs only. There is no source
+            // path, and no copy of any files from the image directory.
+            args.push("--mount".into());
+            args.push(format!(
+                "type=tmpfs,destination={},tmpfs-size={},tmpfs-mode=0700,notmpcopyup,U=true",
+                image.data_dir, TMPFS_SIZE_BYTES
+            ));
+        } else {
+            args.push("--tmpfs".into());
+            args.push(format!(
+                "{}:rw,size={},mode=0700,uid={uid},gid={gid}",
+                image.data_dir, TMPFS_SIZE_BYTES
+            ));
+        }
     }
     // The `else` is deliberately empty rather than mounting something. An
     // entry that is not on a tmpfs takes the image's own declared volume,
@@ -1125,6 +1461,7 @@ fn run_args(image: &Image, reference: &str, name: &str, options: &Launch<'_>) ->
         args.push("--env".into());
         args.push(pair.clone());
     }
+    Credentials::append_names(&mut args, image);
     // The image reference is last. It came from `Image::reference`, which
     // only yields a `&'static str` for a digest-pinned entry - so an unpinned
     // image cannot reach this line at all. Nothing a caller typed can appear
@@ -1183,35 +1520,13 @@ pub struct Launch<'a> {
 /// typed reaches it, for the same reason nothing does in [`Sandbox::exec`].
 fn ephemeral_run_args(
     image: &Image,
+    owner: &str,
     reference: &str,
     name: &str,
     argv: &[&str],
     options: &Ephemeral<'_>,
 ) -> Vec<String> {
-    let (uid, gid) = image.run_as;
-    let mut args: Vec<String> = vec![
-        "run".into(),
-        // Foreground: the command's own wall time is what is being measured,
-        // and detaching would replace it with how fast this process can poll.
-        "--rm".into(),
-        "--name".into(),
-        name.into(),
-        "--label".into(),
-        OWNER_LABEL.into(),
-        "--user".into(),
-        format!("{uid}:{gid}"),
-        "--memory".into(),
-        memory_limit(),
-        "--memory-swap".into(),
-        memory_limit(),
-        "--pids-limit".into(),
-        "512".into(),
-        "--security-opt".into(),
-        "no-new-privileges".into(),
-        "--cap-drop".into(),
-        "ALL".into(),
-    ];
-
+    let mut args = common_args(image, owner, name, Mode::Foreground);
     // Only when there is something to send. Without it the runtime gives the
     // container a closed standard input, and a command waiting to read from it
     // gets EOF immediately - which is not an error, just silence, and cost one
@@ -1252,6 +1567,7 @@ fn ephemeral_run_args(
         args.push("--env".into());
         args.push(pair.clone());
     }
+    Credentials::append_names(&mut args, image);
 
     args.push(reference.into());
     for argument in argv {
@@ -1279,24 +1595,18 @@ pub struct Ephemeral<'a> {
 // The sandbox
 // ---------------------------------------------------------------------------
 
-/// A running, isolated service. Dropping it removes the container.
-#[derive(Debug)]
-pub struct Sandbox {
-    runtime: Interpreter,
-    name: String,
-    address: SocketAddr,
+/// A running, isolated service. Drop verifies ownership and attempts removal.
+pub struct Sandbox<'a> {
+    runtime: Runtime<'a>,
+    service_start: Option<(Instant, darcbench_inventory::ContainerCounters)>,
+    id: String,
+    address: Option<SocketAddr>,
     ready_probe: &'static [&'static str],
 }
 
-impl Sandbox {
-    /// Starts `image`, waits for it to accept a connection, and returns it.
-    ///
-    /// On any failure after the container starts, the container is removed
-    /// before the error is returned. A half-started sandbox left running would
-    /// be exactly the leak `reap` exists to clean up, arriving through the
-    /// error path of the function that was supposed to prevent it.
+impl<'a> Sandbox<'a> {
     pub fn launch(
-        runtime: &Runtime,
+        runtime: &Runtime<'a>,
         image: &'static Image,
         run_id: &str,
         env: &[String],
@@ -1314,16 +1624,20 @@ impl Sandbox {
 
     /// [`Self::launch`], with everything a caller may vary.
     pub fn launch_with(
-        runtime: &Runtime,
+        runtime: &Runtime<'a>,
         image: &'static Image,
         run_id: &str,
         options: &Launch<'_>,
     ) -> Result<Self, ContainerError> {
-        let sandbox = Self::launch_without_waiting(runtime, image, run_id, options)?;
-        // `wait_ready` removes the container itself on failure, because it is
-        // the only place that knows the container was reachable but never
-        // answered - a distinction worth keeping out of this function.
-        sandbox.wait_ready()?;
+        let mut sandbox = Self::launch_without_waiting(runtime, image, run_id, options)?;
+        let ready = sandbox.checked_cgroup().and_then(|scope| {
+            sandbox.service_start = Some((Instant::now(), scope.counters));
+            sandbox.wait_ready()
+        });
+        if let Err(error) = ready {
+            drop(sandbox);
+            return Err(runtime.after_cleanup(error));
+        }
         Ok(sandbox)
     }
 
@@ -1336,58 +1650,94 @@ impl Sandbox {
     /// few hundred milliseconds — so `deployment.container` times its own
     /// tight loop instead of being handed a number rounded to the second.
     ///
-    /// The container is still a [`Sandbox`], so [`Drop`] still removes it and
-    /// nothing leaks if the caller's loop gives up. What the caller loses is
-    /// the guarantee that anything inside is answering, which is precisely
-    /// what it has undertaken to find out.
+    /// [`Drop`] still attempts removal if the caller's loop gives up. The
+    /// caller checks readiness itself so the response time can be measured.
     ///
     /// `options.command` overrides the image's own, for an image whose default
     /// does not serve. Fixed constants from the module, never anything a caller
     /// typed — the same rule as everywhere else here.
     pub fn launch_without_waiting(
-        runtime: &Runtime,
+        runtime: &Runtime<'a>,
         image: &'static Image,
         run_id: &str,
         options: &Launch<'_>,
     ) -> Result<Self, ContainerError> {
         // Before anything else, so an unpinned image never reaches a daemon.
         let reference = image.reference()?;
-        let name = container_name(run_id, image.key);
-        let args = run_args(image, reference, &name, options);
-        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
-
-        let started = runtime.control(&borrowed)?;
-        if !started.succeeded() {
-            return Err(ContainerError::Start {
-                runtime: runtime.name(),
-                detail: first_line(&format!("{}{}", started.stderr, started.stdout)),
-            });
+        Credentials::check_public(options.env)?;
+        if image.service_port != 0 {
+            runtime.require_loopback()?;
         }
-
-        let sandbox = |address| Self {
-            runtime: runtime.exec.clone(),
-            name: name.clone(),
-            address,
-            ready_probe: image.ready_probe,
-        };
-
-        // From here on every failure has to take the container with it.
-        let address = match published_port(runtime, &name, image.service_port) {
-            Ok(address) => address,
-            Err(error) => {
-                remove(&runtime.exec, &name);
-                return Err(error);
+        runtime.require_limits()?;
+        let name = container_name(run_id, image.key);
+        let args = run_args(
+            runtime.podman(),
+            image,
+            runtime.id(),
+            reference,
+            &name,
+            options,
+        );
+        let mut sandbox = Self::start_detached(runtime, &name, &args, Some(image))?;
+        if image.service_port != 0 {
+            match published_port(runtime, &sandbox.id, image.service_port) {
+                Ok(address) => sandbox.address = Some(address),
+                Err(error) => {
+                    drop(sandbox);
+                    return Err(runtime.after_cleanup(error));
+                }
             }
-        };
-        Ok(sandbox(address))
+        }
+        Ok(sandbox)
     }
 
-    pub fn address(&self) -> SocketAddr {
+    fn start_detached(
+        runtime: &Runtime<'a>,
+        name: &str,
+        args: &[String],
+        credentials: Option<&'static Image>,
+    ) -> Result<Self, ContainerError> {
+        let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+
+        runtime.admit_work()?;
+        let started = runtime.invoke(
+            &borrowed,
+            None,
+            CONTROL_TIMEOUT,
+            Some(runtime.reporter),
+            credentials,
+        );
+        if !started
+            .as_ref()
+            .is_ok_and(|out| out.succeeded() && valid_id(out.stdout.trim()))
+        {
+            runtime.remove_container(name, None);
+            return Err(runtime.after_cleanup(match started {
+                Err(error) => error,
+                Ok(output) => ContainerError::Start {
+                    runtime: runtime.name(),
+                    detail: first_line(&format!("{}{}", output.stderr, output.stdout)),
+                },
+            }));
+        }
+
+        // Use the immutable ID for exec, shared volumes and cleanup. A name
+        // can be reused after a daemon restart or an external removal.
+        Ok(Self {
+            runtime: runtime.clone(),
+            service_start: None,
+            id: started?.stdout.trim().to_owned(),
+            address: None,
+            ready_probe: credentials.map_or(&[][..], |image| image.ready_probe),
+        })
+    }
+
+    pub fn address(&self) -> Option<SocketAddr> {
         self.address
     }
 
-    pub fn name(&self) -> &str {
-        &self.name
+    pub(crate) fn id(&self) -> &str {
+        &self.id
     }
 
     /// Runs a command *inside* the container and returns what it printed.
@@ -1406,22 +1756,11 @@ impl Sandbox {
         argv: &[&str],
         timeout: Duration,
     ) -> Result<runtime_exec::Output, ContainerError> {
-        let mut args: Vec<&str> = vec!["exec", &self.name];
+        let mut args: Vec<&str> = vec!["exec", &self.id];
         args.extend_from_slice(argv);
-        runtime_exec::run(&self.runtime, &args, timeout).map_err(|source| ContainerError::Exec {
-            runtime: self.runtime.path.display().to_string(),
-            source,
-        })
+        self.runtime.control_with(&args, timeout)
     }
 
-    /// Polls until the service accepts a TCP connection, or gives up.
-    ///
-    /// A TCP connect rather than a protocol handshake. It is what every
-    /// service has in common, and the alternative - speaking MySQL to find out
-    /// whether MySQL is up - would put a protocol implementation in the
-    /// isolation tier for each service it isolates. A module that needs a
-    /// stronger readiness signal than "the port answers" is better placed to
-    /// send it than this is.
     /// Polls until the service is serving, the container dies, or the deadline
     /// passes.
     ///
@@ -1471,19 +1810,22 @@ impl Sandbox {
     fn wait_ready(&self) -> Result<(), ContainerError> {
         let started = Instant::now();
         let deadline = started + READY_TIMEOUT;
-        let mut port_reachable = false;
+        let mut port_reachable = self.address.is_none();
         while Instant::now() < deadline {
-            // Cheap, and a precondition rather than a readiness signal: if the
-            // publish did not land, no amount of the service being up helps.
-            if !port_reachable {
-                port_reachable = TcpStream::connect_timeout(&self.address, READY_POLL).is_ok();
+            if self.runtime.is_cancelled() {
+                return Err(ContainerError::Exec {
+                    runtime: self.runtime.name(),
+                    source: ExecError::Cancelled,
+                });
+            }
+            if let Some(address) = self.address.filter(|_| !port_reachable) {
+                port_reachable = TcpStream::connect_timeout(&address, READY_POLL).is_ok();
             }
             if port_reachable && self.probe_says_ready() {
                 return Ok(());
             }
             if let Some(status) = self.exited_status() {
                 let log = self.last_log_lines();
-                remove(&self.runtime, &self.name);
                 return Err(ContainerError::Exited {
                     status,
                     waited: started.elapsed(),
@@ -1492,14 +1834,9 @@ impl Sandbox {
             }
             std::thread::sleep(LIVENESS_POLL);
         }
-        // The container is removed here rather than left for `reap`, because
-        // an operator watching a run fail should not also be left with a
-        // container consuming memory until the next one starts.
-        let log = self.last_log_lines();
-        remove(&self.runtime, &self.name);
         Err(ContainerError::NotReady {
             waited: READY_TIMEOUT,
-            log,
+            log: self.last_log_lines(),
         })
     }
 
@@ -1521,17 +1858,18 @@ impl Sandbox {
     /// evidence the container died, and treating it as such would turn a
     /// hiccup in the daemon into a failed benchmark.
     fn exited_status(&self) -> Option<String> {
-        let output = runtime_exec::run(
-            &self.runtime,
-            &[
-                "inspect",
-                "--format",
-                "{{.State.Status}} {{.State.ExitCode}}",
-                &self.name,
-            ],
-            CONTROL_TIMEOUT,
-        )
-        .ok()?;
+        let output = self
+            .runtime
+            .control_with(
+                &[
+                    "inspect",
+                    "--format",
+                    "{{.State.Status}} {{.State.ExitCode}}",
+                    &self.id,
+                ],
+                CONTROL_TIMEOUT,
+            )
+            .ok()?;
         let reported = output.stdout.trim();
         let (state, code) = reported.split_once(' ')?;
         match state {
@@ -1547,11 +1885,10 @@ impl Sandbox {
     /// would otherwise put a megabyte of it in the artifact, and a database's
     /// startup log is one of the places a connection string can appear.
     fn last_log_lines(&self) -> String {
-        let Ok(output) = runtime_exec::run(
-            &self.runtime,
-            &["logs", "--tail", "12", &self.name],
-            CONTROL_TIMEOUT,
-        ) else {
+        let Ok(output) = self
+            .runtime
+            .control_with(&["logs", "--tail", "12", &self.id], CONTROL_TIMEOUT)
+        else {
             return "the runtime would not return the container's log".into();
         };
         // Startup failures reach stderr far more often than stdout, and the
@@ -1579,34 +1916,13 @@ impl Sandbox {
     }
 }
 
-impl Drop for Sandbox {
+impl Drop for Sandbox<'_> {
     fn drop(&mut self) {
-        remove(&self.runtime, &self.name);
+        // Include anonymous volumes, in particular WordPress's document root.
+        self.runtime.remove_container(&self.id, Some(&self.id));
     }
 }
 
-/// Removes one container, best effort.
-///
-/// Best effort because this runs on `Drop`, and a `Drop` that can fail is a
-/// `Drop` whose failure nobody handles. What makes the best effort acceptable
-/// is [`Runtime::reap`]: anything missed here is labelled, and the next run
-/// clears it.
-fn remove(runtime: &Interpreter, name: &str) {
-    // `-v` takes the container's anonymous volumes with it. Every entry but
-    // WordPress puts its data on a tmpfs, which is not a volume and needs no
-    // flag - but the WordPress image declares `VOLUME /var/www/html`, so Docker
-    // creates one whether anyone asked or not, and without this the daemon
-    // would accumulate a few hundred megabytes of orphaned WordPress per run.
-    let _ = runtime_exec::run(runtime, &["rm", "-f", "-v", name], CONTROL_TIMEOUT);
-}
-
-/// The container's name: this agent, this run, this image.
-///
-/// The run id is already `run_` plus 32 lowercase hex characters, so it cannot
-/// contain anything a shell or a flag parser would notice - but the name is
-/// filtered anyway rather than trusted, because "it cannot contain that" is a
-/// property of a type two crates away and this is the string that becomes an
-/// argument.
 fn container_name(run_id: &str, key: &str) -> String {
     format!("darcbench-{}-{key}", safe_suffix(run_id))
 }
@@ -1627,7 +1943,7 @@ fn safe_suffix(run_id: &str) -> String {
 
 /// Asks the runtime which loopback port the service was published on.
 fn published_port(
-    runtime: &Runtime,
+    runtime: &Runtime<'_>,
     name: &str,
     service_port: u16,
 ) -> Result<SocketAddr, ContainerError> {
@@ -1637,18 +1953,19 @@ fn published_port(
     // loopback binding is accepted: if a runtime ever published elsewhere
     // despite the `--publish` above, connecting to it anyway would make the
     // one guarantee this module offers silently false.
-    output
-        .stdout
-        .lines()
-        .filter_map(|line| line.trim().rsplit_once(':'))
-        .filter_map(|(host, port)| {
-            let host = host.trim_start_matches('[').trim_end_matches(']');
-            let ip: IpAddr = host.parse().ok()?;
-            let port: u16 = port.trim().parse().ok()?;
-            ip.is_loopback().then_some(SocketAddr::new(ip, port))
-        })
-        .next()
-        .ok_or(ContainerError::NoPort { port: service_port })
+    if output.succeeded() {
+        if let Some(address) = parse_published_port(&output.stdout) {
+            return Ok(address);
+        }
+    }
+    Err(ContainerError::NoPort { port: service_port })
+}
+
+/// Accept only the single binding requested. A second binding, even when
+/// one line is correct, may expose the service beyond the local machine.
+fn parse_published_port(text: &str) -> Option<SocketAddr> {
+    let address: SocketAddr = text.trim().parse().ok()?;
+    (address.port() != 0 && address == loopback(address.port())).then_some(address)
 }
 
 fn first_line(text: &str) -> String {
@@ -1692,7 +2009,9 @@ mod tests {
     fn args() -> Vec<String> {
         let env = ["PASSWORD=x".to_string()];
         run_args(
+            false,
             &TEST_IMAGE,
+            "test-owner",
             TEST_REFERENCE,
             "darcbench-run_abc-testsvc",
             &Launch {
@@ -1798,9 +2117,7 @@ mod tests {
         // whose log is the whole diagnosis. The first real launch this module
         // ever made reported nothing at all for this reason.
         //
-        // Removal is `Drop`'s job and `reap`'s. Neither is `--rm`, which never
-        // covered the case they exist for: an agent killed while a container
-        // is still running.
+        // Detached services keep logs until the sandbox is dropped.
         let args = args();
         assert!(
             !args.iter().any(|arg| arg == "--rm"),
@@ -1808,8 +2125,8 @@ mod tests {
         );
         assert!(
             args.windows(2)
-                .any(|w| w[0] == "--label" && w[1] == OWNER_LABEL),
-            "without the label, nothing can reap what --rm no longer removes"
+                .any(|w| w[0] == "--label" && w[1] == format!("{OWNER_KEY}=test-owner")),
+            "every service must carry its run label"
         );
     }
 
@@ -1865,6 +2182,7 @@ mod tests {
         // whole job is to exit has nothing to talk to and nowhere to write.
         let args = ephemeral_run_args(
             &TEST_IMAGE,
+            "test-owner",
             TEST_REFERENCE,
             "n",
             &["true"],
@@ -1901,7 +2219,7 @@ mod tests {
             .any(|w| w[0] == "--user" && w[1] == "999:998"));
         assert!(args
             .windows(2)
-            .any(|w| w[0] == "--label" && w[1] == OWNER_LABEL));
+            .any(|w| w[0] == "--label" && w[1] == format!("{OWNER_KEY}=test-owner")));
         // `--rm` is right here and wrong in `run_args`, which is worth an
         // assertion rather than a comment: this container is *expected* to
         // exit, its exit is the measurement, and there is no startup log to
@@ -1918,6 +2236,7 @@ mod tests {
         let payload = b"<?php".to_vec();
         let with = ephemeral_run_args(
             &TEST_IMAGE,
+            "test-owner",
             TEST_REFERENCE,
             "n",
             &["true"],
@@ -1935,6 +2254,7 @@ mod tests {
         // that reads from stdin exits rather than blocking".
         let without = ephemeral_run_args(
             &TEST_IMAGE,
+            "test-owner",
             TEST_REFERENCE,
             "n",
             &["true"],
@@ -1954,6 +2274,7 @@ mod tests {
         let hostile = ["--privileged", "-v", "/:/host"];
         let args = ephemeral_run_args(
             &TEST_IMAGE,
+            "test-owner",
             TEST_REFERENCE,
             "n",
             &hostile,
@@ -2030,7 +2351,9 @@ mod tests {
             "X=a b --volume /:/host".to_string(),
         ];
         let args = run_args(
+            false,
             &TEST_IMAGE,
+            "test-owner",
             TEST_REFERENCE,
             "n",
             &Launch {
@@ -2164,13 +2487,11 @@ mod tests {
 
     #[test]
     fn only_containers_this_agent_labelled_can_be_removed() {
-        // `reap` removes whatever the filter matches, so the filter is the
-        // safety property. A name prefix could collide with something an
-        // operator chose; a label this agent sets could not have been set by
-        // anything else.
-        assert!(OWNER_FILTER.starts_with("label="));
-        assert!(OWNER_FILTER.contains("com.getdarc.darcbench.owned"));
-        assert_eq!(OWNER_FILTER, format!("label={OWNER_LABEL}"));
+        let args = args();
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--label" && pair[1] == format!("{OWNER_KEY}=test-owner")));
+        assert!(args.iter().any(|arg| arg == "--pull=never"));
     }
 
     #[test]
@@ -2188,53 +2509,741 @@ mod tests {
 
     #[test]
     fn a_published_port_that_is_not_loopback_is_refused() {
-        // Belt and braces against the `--publish` above: if a runtime ever
-        // published elsewhere, connecting to it anyway would make the one
-        // guarantee this module offers silently false. Exercised through the
-        // parser rather than a daemon.
-        let parse = |text: &str| -> Option<SocketAddr> {
-            text.lines()
-                .filter_map(|line| line.trim().rsplit_once(':'))
-                .filter_map(|(host, port)| {
-                    let host = host.trim_start_matches('[').trim_end_matches(']');
-                    let ip: IpAddr = host.parse().ok()?;
-                    let port: u16 = port.trim().parse().ok()?;
-                    ip.is_loopback().then_some(SocketAddr::new(ip, port))
-                })
-                .next()
-        };
         assert_eq!(
-            parse("127.0.0.1:49154").map(|a| a.port()),
-            Some(49154),
-            "a loopback binding must be accepted"
+            parse_published_port("127.0.0.1:49154\n"),
+            Some(loopback(49154))
         );
-        assert_eq!(parse("0.0.0.0:49154"), None);
-        assert_eq!(parse("10.0.0.5:49154"), None);
-        assert_eq!(parse("[::]:49154"), None);
-        assert_eq!(parse("[::1]:49154").map(|a| a.port()), Some(49154));
+        for bad in [
+            "0.0.0.0:49154",
+            "[::]:49154",
+            "[::1]:49154",
+            "127.0.0.1:0",
+            "127.0.0.1:49154\n0.0.0.0:49154",
+            "127.0.0.1:49154\nbad",
+        ] {
+            assert_eq!(parse_published_port(bad), None);
+        }
+    }
+
+    // The executable is created in a private temporary directory. It has no
+    // runtime client and uses only shell builtins, so these tests cannot
+    // discover a real daemon or issue network requests.
+    fn simulated<'a>(engine: &str, reporter: &'a dyn ModuleReporter) -> (Session, Runtime<'a>) {
+        let (home, runtime) = simulated_unchecked(engine, reporter);
+        runtime
+            .session
+            .checked_limits
+            .set(ContainerLimits::V2 {
+                memory_bytes: sandbox_memory_budget_bytes(),
+                swap_bytes: 0,
+                pids: TASK_LIMIT,
+            })
+            .unwrap();
+        (home, runtime)
+    }
+
+    fn simulated_unchecked<'a>(
+        engine: &str,
+        reporter: &'a dyn ModuleReporter,
+    ) -> (Session, Runtime<'a>) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Session::create().unwrap();
+        let path = dir.home.join(engine);
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+set -eu
+test "$HOME" = "$DOCKER_CONFIG"
+test "$HOME" = "$XDG_CONFIG_HOME"
+printf '%s\n' "$*" >> "$HOME/commands"
+shift
+if test -e "$HOME/echo-env"; then
+    if test "$1" = run; then
+        printf '%s/%s/%s/%s/%s\n' "${PGPASSWORD-}" "${POSTGRES_PASSWORD-}" "${MARIADB_PASSWORD-}" "${MARIADB_ROOT_PASSWORD-}" "${WORDPRESS_DB_PASSWORD-}"
+        printf '%s%s%s\n' "${PGPASSWORD-}" "${MARIADB_ROOT_PASSWORD-}" "${WORDPRESS_DB_PASSWORD-}" >&2
+        exit 0
+    fi
+    test -z "${PGPASSWORD-}${POSTGRES_PASSWORD-}${MARIADB_PASSWORD-}${MARIADB_ROOT_PASSWORD-}${WORDPRESS_DB_PASSWORD-}"
+fi
+id=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+owner=${HOME##*-}
+if test -e "$HOME/foreign"; then owner=other; fi
+if test "$2" = inspect; then
+    if test -e "$HOME/malformed"; then echo "bad-id $owner"; exit 0; fi
+    if test -e "$HOME/wrong-id"; then id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; fi
+    if test -e "$HOME/inspect-error"; then
+        if test "$1" = image; then echo "$owner"; else echo "$id $owner"; fi
+        exit 1
+    fi
+fi
+case "$1" in
+    info) echo "29.1.3" ;;
+    image)
+        test "$2" = inspect
+        case "$*" in
+            *Labels*) echo "$owner" ;;
+            *) test ! -e "$HOME/missing"; echo "sha256:$id" ;;
+        esac ;;
+    run)
+        case "$*" in *--pull=never*) ;; *) exit 3 ;; esac
+        if test -e "$HOME/failed"; then echo "simulated launch failure" >&2; exit 125; fi
+        if test -e "$HOME/exit-one"; then echo "command failed" >&2; exit 1; fi
+        echo "$id" ;;
+    ps)
+        test "$2" = --all && test "$3" = --quiet && test "$4" = --filter
+        test "$5" = "name=darcbench-${HOME##*-}-testsvc"
+        test ! -e "$HOME/list-error"
+        if test -e "$HOME/list-warning"; then echo "incomplete" >&2; fi
+        if test ! -e "$HOME/gone"; then echo "$id"; fi ;;
+    container) test "$2" = inspect; test ! -e "$HOME/gone"; echo "$id $owner" ;;
+    network)
+        case "$2" in
+            inspect) echo "$id $owner" ;;
+            create|rm) echo "$id" ;;
+            *) exit 3 ;;
+        esac ;;
+    port) echo "127.0.0.1:40123"; echo "0.0.0.0:40123" ;;
+    rm|rmi) test ! -e "$HOME/remove-error" ;;
+    build|exec) test ! -e "$HOME/failed" ;;
+    *) exit 3 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (
+            dir,
+            Runtime::connect(Interpreter { path }, reporter, Vec::new()).unwrap(),
+        )
+    }
+
+    fn commands(runtime: &Runtime<'_>) -> String {
+        std::fs::read_to_string(runtime.session.home.join("commands")).unwrap()
+    }
+
+    fn flag(runtime: &Runtime<'_>, name: &str) {
+        std::fs::write(runtime.session.home.join(name), b"").unwrap();
+    }
+
+    #[derive(Default)]
+    struct StopReporter {
+        cancelled: AtomicBool,
+        reasons: std::sync::Mutex<Vec<String>>,
+        warnings: std::sync::Mutex<Vec<Warning>>,
+    }
+
+    impl ModuleReporter for StopReporter {
+        fn sample(&self, _: &str, _: &str, _: u32, _: bool, _: f64, _: f64, _: f64) {}
+
+        fn warn(&self, warning: Warning) {
+            self.warnings.lock().unwrap().push(warning);
+        }
+
+        fn request_stop(&self, reason: &str) {
+            self.reasons.lock().unwrap().push(reason.to_owned());
+            self.cancelled.store(true, Ordering::Release);
+        }
+
+        fn is_cancelled(&self) -> bool {
+            self.cancelled.load(Ordering::Acquire)
+        }
     }
 
     #[test]
-    fn discovery_and_daemon_reachability_are_separate_failures() {
-        // On this host `/usr/bin/docker` exists and is root-owned, and no
-        // daemon answers it - which is how the distinction got noticed. The
-        // test asserts on whichever case the machine running it presents,
-        // because both are real and neither is a defect.
-        match Runtime::discover() {
-            Ok(runtime) => {
-                assert!(runtime.name().starts_with('/'));
+    fn a_runtime_accepting_flags_without_proving_limits_can_only_run_the_probe() {
+        for engine in ["docker", "podman"] {
+            let reporter = StopReporter::default();
+            let (_dir, runtime) = simulated_unchecked(engine, &reporter);
+            assert!(matches!(
+                runtime.probe_limits(&TEST_IMAGE),
+                Err(ContainerError::UnverifiedLimits)
+            ));
+            assert!(matches!(
+                Sandbox::launch(&runtime, &TEST_IMAGE, runtime.id(), &[]),
+                Err(ContainerError::UnverifiedLimits)
+            ));
+            assert!(matches!(
+                runtime.run_ephemeral(&TEST_IMAGE, runtime.id(), &["true"], CONTROL_TIMEOUT),
+                Err(ContainerError::UnverifiedLimits)
+            ));
+            let log = commands(&runtime);
+            assert_eq!(log.matches(" run ").count(), 1);
+            assert!(log.contains("--entrypoint /bin/sleep"));
+            assert!(log.contains(" rm -f -v "));
+            assert!(!log.contains("--publish"));
+            assert!(!runtime.is_cancelled());
+        }
+    }
+
+    #[test]
+    fn missing_images_never_trigger_an_implicit_or_explicit_pull() {
+        let reporter = crate::module::NullReporter::default();
+        for (engine, prefix) in [
+            ("docker", "--host=unix:///var/run/docker.sock "),
+            ("podman", "--remote=false "),
+        ] {
+            let (_dir, runtime) = simulated(engine, &reporter);
+            runtime.ensure_image_present(&TEST_IMAGE).unwrap();
+            flag(&runtime, "missing");
+            assert!(runtime.ensure_image_present(&TEST_IMAGE).is_err());
+            let log = commands(&runtime);
+            assert!(log.lines().all(|line| line.starts_with(prefix)));
+            assert!(log.contains(TEST_REFERENCE));
+            assert!(!log.contains(" pull "));
+            assert!(!log.contains(" run "));
+        }
+    }
+
+    #[test]
+    fn only_the_intended_service_receives_the_fixture_credentials() {
+        let reporter = StopReporter::default();
+        for engine in ["docker", "podman"] {
+            let (_dir, runtime) = simulated(engine, &reporter);
+            flag(&runtime, "echo-env");
+            let redacted = "[redacted]";
+            for (image, expected, variables) in [
+                (
+                    "mariadb",
+                    "//[redacted]/[redacted]/",
+                    &["MARIADB_PASSWORD", "MARIADB_ROOT_PASSWORD"][..],
+                ),
+                ("wordpress", "////[redacted]", &["WORDPRESS_DB_PASSWORD"]),
+                (
+                    "wordpress-cli",
+                    "////[redacted]",
+                    &["WORDPRESS_DB_PASSWORD"],
+                ),
+                (
+                    "postgres",
+                    "[redacted]/[redacted]///",
+                    &["POSTGRES_PASSWORD", "PGPASSWORD"],
+                ),
+                ("valkey", "////", &[]),
+                ("busybox", "////", &[]),
+            ] {
+                let image = Image::from_allow_list(image).unwrap();
+                let output = runtime
+                    .run_ephemeral_with(
+                        image,
+                        runtime.id(),
+                        &["true"],
+                        &Ephemeral::default(),
+                        CONTROL_TIMEOUT,
+                    )
+                    .unwrap();
+                assert!(output.succeeded());
+                assert!(output.stdout.trim() == expected);
+                assert!(output.stderr.trim() == if variables.is_empty() { "" } else { redacted });
+                let log = commands(&runtime);
+                let line = log.lines().last().unwrap();
+                assert_eq!(line.matches("--env ").count(), variables.len());
+                for key in variables {
+                    assert!(line.contains(&format!("--env {key} ")));
+                    assert!(!line.contains(&format!("{key}=")));
+                }
+                assert!(runtime
+                    .control(&["info", "--format", runtime.version_template()])
+                    .unwrap()
+                    .succeeded());
             }
-            Err(ContainerError::NoRuntime { candidates, .. }) => {
-                assert!(candidates.contains("docker"));
+        }
+    }
+
+    #[test]
+    fn launch_rejects_passwords_in_public_options_before_running_the_client() {
+        let reporter = StopReporter::default();
+        let (_dir, runtime) = simulated("docker", &reporter);
+        let database = Image::from_allow_list("mariadb").unwrap();
+        let env = ["MARIADB_ROOT_PASSWORD=sentinel".to_string()];
+        let before = commands(&runtime);
+        assert!(matches!(
+            Sandbox::launch(&runtime, database, runtime.id(), &env),
+            Err(ContainerError::PrivateEnvironment)
+        ));
+        assert!(matches!(
+            runtime.run_ephemeral_with(
+                database,
+                runtime.id(),
+                &["true"],
+                &Ephemeral {
+                    env: &env,
+                    ..Ephemeral::default()
+                },
+                CONTROL_TIMEOUT
+            ),
+            Err(ContainerError::PrivateEnvironment)
+        ));
+        assert_eq!(before, commands(&runtime));
+    }
+
+    #[test]
+    fn docker_loopback_publication_checks_the_engine_release() {
+        for version in ["28.0.0", "v28.0.0+build.1", "28.0.1-0ubuntu1", "29.1.3"] {
+            assert!(docker_loopback_supported(version), "{version}");
+        }
+        for version in [
+            "",
+            "27.9.9",
+            "28",
+            "28.0",
+            "28.0.0-rc.1",
+            "28.0.0.1",
+            "29.0.x",
+            "29.0.0\n20.0.0",
+            "29.0.0-",
+        ] {
+            assert!(!docker_loopback_supported(version), "{version}");
+        }
+    }
+
+    #[test]
+    fn a_legacy_docker_daemon_can_only_launch_unpublished_work() {
+        let reporter = StopReporter::default();
+        let (_dir, mut runtime) = simulated("docker", &reporter);
+        for version in ["27.5.1", "unknown"] {
+            runtime.server_version = version.into();
+            assert!(matches!(
+                Sandbox::launch_without_waiting(
+                    &runtime,
+                    &TEST_IMAGE,
+                    runtime.id(),
+                    &Launch::default()
+                ),
+                Err(ContainerError::UnsafeLoopback)
+            ));
+        }
+        assert!(!commands(&runtime).contains(" run "));
+        let database = Image::from_allow_list("valkey").unwrap();
+        let instance =
+            Sandbox::launch_without_waiting(&runtime, database, runtime.id(), &Launch::default())
+                .unwrap();
+        drop(instance);
+        let busybox = Image::from_allow_list("busybox").unwrap();
+        runtime
+            .run_ephemeral(busybox, runtime.id(), &["true"], CONTROL_TIMEOUT)
+            .unwrap();
+        let log = commands(&runtime);
+        assert_eq!(log.matches(" run ").count(), 2);
+        assert!(!log.contains("--publish"));
+        let (_dir, mut podman) = simulated("podman", &reporter);
+        podman.server_version = "5.2.2".into();
+        assert!(podman.require_loopback().is_ok());
+    }
+
+    #[test]
+    fn unexposed_databases_need_no_host_port() {
+        for key in ["postgres", "valkey", "mariadb"] {
+            let image = Image::from_allow_list(key).unwrap();
+            let mut options = Launch::default();
+            if key == "mariadb" {
+                options.network = Some("darcbench-private");
             }
-            Err(ContainerError::RuntimeUnavailable { runtime, detail }) => {
-                // The useful case: "you have Docker but its daemon is not
-                // running" is a thing to start, and collapsing it into
-                // "containers unavailable" would throw that away.
-                assert!(runtime.contains("docker") || runtime.contains("podman"));
-                assert!(!detail.is_empty(), "the reason must reach the operator");
+            let args = run_args(
+                false,
+                image,
+                "owner",
+                image.reference().unwrap(),
+                "name",
+                &options,
+            );
+            assert!(!args.iter().any(|a| a == "--publish"));
+            assert!(args
+                .windows(2)
+                .any(|a| a[0] == "--network" && a[1] == options.network.unwrap_or("none")));
+        }
+    }
+
+    #[test]
+    fn only_an_empty_source_free_tmpfs_can_receive_podman_ownership_mapping() {
+        for image in ALLOWED_IMAGES {
+            let options = Launch::default();
+            let args = run_args(
+                true,
+                image,
+                "owner",
+                image.reference().unwrap(),
+                "name",
+                &options,
+            );
+            let mounts: Vec<_> = args.windows(2).filter(|w| w[0] == "--mount").collect();
+            assert_eq!(mounts.len(), usize::from(image.data_on_tmpfs));
+            if image.data_on_tmpfs {
+                assert_eq!(mounts[0][1], format!(
+                    "type=tmpfs,destination={},tmpfs-size=536870912,tmpfs-mode=0700,notmpcopyup,U=true", image.data_dir
+                ));
             }
-            Err(other) => panic!("unexpected discovery failure: {other}"),
+            assert!(!args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--tmpfs" | "--volume" | "-v")));
+            assert_eq!(
+                args.iter().filter(|s| s.contains("U=true")).count(),
+                mounts.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_foreground_failure_preserves_its_status_after_confirmed_auto_removal() {
+        for engine in ["docker", "podman"] {
+            let reporter = StopReporter::default();
+            let (_dir, runtime) = simulated(engine, &reporter);
+            flag(&runtime, "exit-one");
+            flag(&runtime, "gone");
+            let out = runtime
+                .run_ephemeral_with(
+                    &TEST_IMAGE,
+                    runtime.id(),
+                    &["false"],
+                    &Ephemeral::default(),
+                    CONTROL_TIMEOUT,
+                )
+                .unwrap();
+            assert_eq!(out.status, Some(1));
+            assert_eq!(out.stderr.trim(), "command failed");
+            assert!(!runtime.is_cancelled());
+            let log = commands(&runtime);
+            assert!(log.contains(" ps --all --quiet --filter name=darcbench-"));
+            assert!(!log.contains(" rm "));
+            assert!(!log.contains("container inspect"));
+        }
+    }
+
+    #[test]
+    fn a_failed_or_ambiguous_auto_removal_check_cannot_excuse_unverified_cleanup() {
+        for (flags, listed) in [
+            (&["exit-one", "gone", "list-error"][..], true),
+            (&["exit-one", "gone", "list-warning"], true),
+            (&["exit-one", "foreign"], true),
+            (&["failed", "gone"], false),
+        ] {
+            let reporter = StopReporter::default();
+            let (_dir, runtime) = simulated("docker", &reporter);
+            for file in flags {
+                flag(&runtime, file);
+            }
+            let result =
+                runtime.run_ephemeral(&TEST_IMAGE, runtime.id(), &["false"], CONTROL_TIMEOUT);
+            assert!(
+                matches!(result, Err(ContainerError::Cleanup(_))),
+                "{flags:?}"
+            );
+            assert!(runtime.is_cancelled());
+            let log = commands(&runtime);
+            assert_eq!(log.contains(" ps "), listed);
+            assert!(log.contains("container inspect"));
+            assert!(!log.contains(" rm "));
+        }
+    }
+
+    #[test]
+    fn a_failed_start_cannot_remove_another_sessions_resources() {
+        let reporter = crate::module::NullReporter::default();
+        let (_dir, runtime) = simulated("docker", &reporter);
+        let (_second_dir, second) = simulated("docker", &reporter);
+        let tag = format!("darcbench-deploy:{}", runtime.id());
+        runtime
+            .build(&runtime.session.home, &tag, true, CONTROL_TIMEOUT)
+            .unwrap();
+        assert_ne!(runtime.id(), second.id());
+        flag(&runtime, "failed");
+        flag(&runtime, "foreign");
+        assert!(Sandbox::launch(&runtime, &TEST_IMAGE, runtime.id(), &[]).is_err());
+        assert!(matches!(
+            runtime.run_ephemeral(&TEST_IMAGE, runtime.id(), &["true"], CONTROL_TIMEOUT),
+            Err(ContainerError::Cleanup(_))
+        ));
+        runtime.remove_network(&format!("darcbench-{}", runtime.id()));
+        assert!(!runtime.remove_image(&format!("darcbench-deploy:{}", runtime.id())));
+        let log = commands(&runtime);
+        assert!(log.contains("container inspect"));
+        assert!(!log.contains(" rm "));
+        assert!(!log.contains(" rmi "));
+        assert!(!log.contains(" ps "));
+        assert!(!log.contains(" ls "));
+    }
+
+    #[test]
+    fn leaking_port_and_failed_start_remove_only_verified_ids() {
+        let reporter = crate::module::NullReporter::default();
+        let (_dir, runtime) = simulated("docker", &reporter);
+        assert!(matches!(
+            Sandbox::launch_without_waiting(
+                &runtime,
+                &TEST_IMAGE,
+                runtime.id(),
+                &Launch::default()
+            ),
+            Err(ContainerError::NoPort { .. })
+        ));
+        flag(&runtime, "failed");
+        assert!(Sandbox::launch(&runtime, &TEST_IMAGE, runtime.id(), &[]).is_err());
+        let log = commands(&runtime);
+        let removed: Vec<_> = log
+            .lines()
+            .filter_map(|line| line.split_once(" rm -f -v "))
+            .collect();
+        assert_eq!(removed.len(), 2);
+        assert!(removed.iter().all(|(_, id)| valid_id(id)));
+    }
+
+    #[test]
+    fn cancelled_modules_stop_work_and_still_remove_owned_resources() {
+        let reporter = crate::module::NullReporter::default();
+        let (_dir, runtime) = simulated("docker", &reporter);
+        let image = Image::from_allow_list("mariadb").unwrap();
+        let network = runtime.create_network().unwrap();
+        let tag = format!("darcbench-deploy:{}", runtime.id());
+        runtime
+            .build(&runtime.session.home, &tag, true, CONTROL_TIMEOUT)
+            .unwrap();
+        let sandbox = Sandbox::launch_without_waiting(
+            &runtime,
+            image,
+            runtime.id(),
+            &Launch {
+                network: Some(&network),
+                ..Launch::default()
+            },
+        )
+        .unwrap();
+        reporter.cancel();
+        let before = commands(&runtime);
+        let error = sandbox.exec(&["never-run"], CONTROL_TIMEOUT).unwrap_err();
+        assert!(matches!(ModuleError::from(error), ModuleError::Cancelled));
+        assert!(runtime.create_network().is_err());
+        assert!(runtime
+            .run_ephemeral(image, runtime.id(), &["true"], CONTROL_TIMEOUT)
+            .is_err());
+        assert_eq!(commands(&runtime), before);
+        assert!(runtime.session.cleanup_failure.get().is_none());
+        drop(sandbox);
+        runtime.remove_network(&network);
+        assert!(runtime.remove_image(&tag));
+        let log = commands(&runtime);
+        assert!(log.contains("build --pull=false"));
+        assert!(log.contains("--network none"));
+        assert!(log.contains(" rm -f -v "));
+        assert!(log.contains(" network rm "));
+        assert!(log.contains(" rmi darcbench-deploy:"));
+        assert!(!log.contains("never-run"));
+        assert!(!log.contains(" rmi -f "));
+    }
+
+    #[test]
+    fn removal_failures_do_not_leave_a_clean_result() {
+        let reporter = crate::module::NullReporter::default();
+        let (_dir, runtime) = simulated("docker", &reporter);
+        let image = Image::from_allow_list("valkey").unwrap();
+        let sandbox =
+            Sandbox::launch_without_waiting(&runtime, image, runtime.id(), &Launch::default())
+                .unwrap();
+        flag(&runtime, "remove-error");
+        drop(sandbox);
+        // NullReporter does not act on request_stop. The runtime itself must
+        // still stop all clones from launching or reserving new resources.
+        let before = commands(&runtime);
+        let clone = runtime.clone();
+        assert!(!clone.is_cancelled());
+        assert!(matches!(
+            Sandbox::launch_without_waiting(&clone, image, clone.id(), &Launch::default()),
+            Err(ContainerError::Cleanup(_))
+        ));
+        assert!(matches!(
+            clone.run_ephemeral(image, clone.id(), &["true"], CONTROL_TIMEOUT),
+            Err(ContainerError::Cleanup(_))
+        ));
+        assert!(matches!(
+            clone.create_network(),
+            Err(ContainerError::Cleanup(_))
+        ));
+        let tag = format!("darcbench-deploy:{}", clone.id());
+        assert!(matches!(
+            clone.build(&clone.session.home, &tag, false, CONTROL_TIMEOUT),
+            Err(ContainerError::Cleanup(_))
+        ));
+        assert!(!clone.session.image_pending.load(Ordering::Acquire));
+        assert_eq!(commands(&clone), before);
+        let output = ModuleOutput {
+            metrics: vec![],
+            warnings: vec![],
+            context: Default::default(),
+        };
+        assert!(matches!(
+            runtime.finish(Ok(output)),
+            Err(ModuleError::Workload(_))
+        ));
+    }
+
+    #[test]
+    fn cleanup_failure_during_cancellation_stops_once_and_keeps_the_original_error() {
+        let reporter = StopReporter::default();
+        let (_dir, runtime) = simulated("docker", &reporter);
+        let network = runtime.create_network().unwrap();
+        let tag = format!("darcbench-deploy:{}", runtime.id());
+        runtime
+            .build(&runtime.session.home, &tag, true, CONTROL_TIMEOUT)
+            .unwrap();
+        let image = Image::from_allow_list("mariadb").unwrap();
+        let sandbox =
+            Sandbox::launch_without_waiting(&runtime, image, runtime.id(), &Launch::default())
+                .unwrap();
+        reporter.cancelled.store(true, Ordering::Release);
+        flag(&runtime, "remove-error");
+        drop(sandbox);
+        assert!(!runtime.remove_image(&tag));
+        runtime.remove_network(&network);
+        let log = commands(&runtime);
+        for command in [" rm -f -v ", " rmi ", " network rm "] {
+            assert!(log.contains(command));
+        }
+        let error = runtime
+            .finish(Err(ModuleError::Workload("initial failure".into())))
+            .unwrap_err();
+        let detail = error.to_string();
+        let label = format!("{OWNER_KEY}={}", runtime.id());
+        assert!(detail.contains("initial failure"));
+        assert!(detail.contains("Container removal failed"));
+        assert!(detail.contains(&label));
+        let reasons = reporter.reasons.lock().unwrap();
+        let warnings = reporter.warnings.lock().unwrap();
+        assert_eq!(reasons.len(), 1);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, WarningCode::ValidationFailed);
+        assert_eq!(warnings[0].message, reasons[0]);
+        assert!(reasons[0].contains(&label));
+        assert!(!reasons[0].contains('/'));
+    }
+
+    #[test]
+    fn unverified_container_identity_prevents_removal_and_requests_a_stop() {
+        for flag_name in ["inspect-error", "malformed", "foreign", "wrong-id"] {
+            let reporter = StopReporter::default();
+            let (_dir, runtime) = simulated("podman", &reporter);
+            let image = Image::from_allow_list("valkey").unwrap();
+            let sandbox =
+                Sandbox::launch_without_waiting(&runtime, image, runtime.id(), &Launch::default())
+                    .unwrap();
+            flag(&runtime, flag_name);
+            drop(sandbox);
+            assert!(!commands(&runtime).contains(" rm "));
+            assert!(reporter.is_cancelled());
+            let error = runtime.finish(Err(ModuleError::Cancelled)).unwrap_err();
+            assert!(matches!(error, ModuleError::Workload(_)));
+            assert!(error.to_string().contains(runtime.id()));
+        }
+    }
+
+    #[test]
+    fn failed_launch_and_failed_inspection_reach_the_caller_before_finish() {
+        for ephemeral in [false, true] {
+            let reporter = StopReporter::default();
+            let (_dir, runtime) = simulated("docker", &reporter);
+            flag(&runtime, "failed");
+            flag(&runtime, "inspect-error");
+            let error = if ephemeral {
+                runtime
+                    .run_ephemeral(&TEST_IMAGE, runtime.id(), &["true"], CONTROL_TIMEOUT)
+                    .unwrap_err()
+            } else {
+                Sandbox::launch_without_waiting(
+                    &runtime,
+                    &TEST_IMAGE,
+                    runtime.id(),
+                    &Launch::default(),
+                )
+                .err()
+                .unwrap()
+            };
+            assert!(reporter.is_cancelled());
+            assert!(error.to_string().contains("simulated launch failure"));
+            assert!(error.to_string().contains(runtime.id()));
+            assert!(!commands(&runtime).contains(" rm "));
+        }
+    }
+
+    #[test]
+    fn failed_inspection_cannot_authorise_removing_an_image_or_a_network() {
+        let reporter = StopReporter::default();
+        let (_dir, runtime) = simulated("docker", &reporter);
+        let network = runtime.create_network().unwrap();
+        let tag = format!("darcbench-deploy:{}", runtime.id());
+        flag(&runtime, "failed");
+        assert!(!runtime
+            .build(&runtime.session.home, &tag, true, CONTROL_TIMEOUT)
+            .unwrap()
+            .succeeded());
+        flag(&runtime, "inspect-error");
+        assert!(!runtime.remove_image(&tag));
+        assert!(reporter.is_cancelled());
+        runtime.remove_network(&network);
+        let log = commands(&runtime);
+        assert!(log.contains(" image inspect "));
+        assert!(log.contains(" network inspect "));
+        assert!(!log.contains(" rmi "));
+        assert!(!log.contains(" network rm "));
+        assert_eq!(reporter.reasons.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rejected_port_preserves_the_probe_error_and_any_cleanup_failure() {
+        let reporter = StopReporter::default();
+        let (_dir, runtime) = simulated("docker", &reporter);
+        flag(&runtime, "remove-error");
+        // The simulator returns conflicting bindings, so no connection is made.
+        let Err(error) = Sandbox::launch_without_waiting(
+            &runtime,
+            &TEST_IMAGE,
+            runtime.id(),
+            &Launch::default(),
+        ) else {
+            panic!("conflicting port bindings were accepted");
+        };
+        assert!(reporter.is_cancelled());
+        let detail = error.to_string();
+        assert!(detail.contains("no loopback port"));
+        assert!(detail.contains("Container removal failed"));
+        assert!(detail.contains(runtime.id()));
+    }
+
+    #[test]
+    fn documented_container_contracts_match_the_compiled_modules() {
+        use crate::module::BenchmarkModule;
+        let cases: [(&dyn BenchmarkModule, &str); 4] = [
+            (
+                &crate::database_oltp::DatabaseOltp::new(),
+                include_str!("../../../benchmarks/database/database.oltp.json"),
+            ),
+            (
+                &crate::database_cache::DatabaseCache::new(),
+                include_str!("../../../benchmarks/database/database.cache.json"),
+            ),
+            (
+                &crate::wordpress_site::WordpressSite::new(),
+                include_str!("../../../benchmarks/wordpress/wordpress.site.json"),
+            ),
+            (
+                &crate::deployment_container::DeploymentContainer::new(),
+                include_str!("../../../benchmarks/deployment/deployment.container.json"),
+            ),
+        ];
+        for (module, document) in cases {
+            let manifest = serde_json::to_value(module.manifest()).unwrap();
+            let supplied: serde_json::Value = serde_json::from_str(document).unwrap();
+            for field in [
+                "version",
+                "dependencies",
+                "max_bytes_written",
+                "max_network_bytes",
+                "cleanup",
+                "limitations",
+                "comparability",
+            ] {
+                assert_eq!(
+                    manifest[field], supplied[field],
+                    "{} {field}",
+                    manifest["id"]
+                );
+            }
         }
     }
 

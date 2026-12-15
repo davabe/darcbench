@@ -10,15 +10,15 @@
 //! says so - because an operator who pastes it into a ticketing system has
 //! given away the session, and nothing downstream can detect that they did.
 
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use darcbench_modules::external_session::{
-    Driver, SessionError, TargetSession, Ticket, DRIVE_SHAPES,
+    DriveShape, Driver, SessionError, TargetSession, Ticket, DRIVE_SHAPES, MAX_TICKET_CHARS,
 };
-use darcbench_protocol::external::{LoadRequest, ShapeReport};
+use darcbench_protocol::external::{LoadRequest, ShapeReport, MAX_EXTERNAL_BODY_BYTES};
 
 use crate::cli::{Cli, Style};
 use crate::config::StatePath;
@@ -47,6 +47,7 @@ pub(crate) fn web_target(
         .parse()
         .with_context(|| format!("`{bind}` is not an IP address"))?;
 
+    crate::config::prepare_state_dir(state_dir)?;
     let ttl = Duration::from_secs(minutes.saturating_mul(60));
     let session = TargetSession::start(ip, OBJECT_SIZES.to_vec(), tls, ttl).map_err(refusal)?;
     let ticket = session
@@ -55,9 +56,8 @@ pub(crate) fn web_target(
         .map_err(|error| anyhow::anyhow!("{error}"))?;
 
     if cli.json {
-        // One document on stdout, as everywhere else under --json. The ticket
-        // is in it, which is why this is the mode a script uses and the mode
-        // whose output must not be teed into a log.
+        // The first JSON line carries the secret ticket. The second, on
+        // success, is the same ticket-free result stored in the state directory.
         println!(
             "{}",
             serde_json::json!({
@@ -66,6 +66,7 @@ pub(crate) fn web_target(
                 "control": session.control_address().to_string(),
                 "tls": tls,
                 "expires_in_seconds": ttl.as_secs(),
+                "body_limit_bytes": MAX_EXTERNAL_BODY_BYTES,
                 "ticket": ticket,
             })
         );
@@ -79,7 +80,12 @@ pub(crate) fn web_target(
         println!();
         println!("{}", style.bold("Run this on the generator machine:"));
         println!();
-        println!("  darcbench web-drive --ticket {ticket}");
+        println!("  darcbench web-drive --ticket -");
+        println!("  Provide this private ticket on stdin:");
+        println!();
+        println!("{ticket}");
+        println!();
+        println!("  Limit     512 MiB of response bodies, plus transport overhead");
         println!();
         println!(
             "{}",
@@ -93,8 +99,8 @@ pub(crate) fn web_target(
             println!(
                 "{}",
                 style.yellow(
-                    "This session is plaintext, so the token travels in clear on both channels. \
-                     Use --tls on any network you do not own."
+                    "Plaintext exposes reusable object and report credentials. Only use it on \
+                     a trusted private link. Use --tls on other authorised networks."
                 )
             );
         }
@@ -129,7 +135,7 @@ pub(crate) fn web_target(
 
     let path =
         StatePath::join(state_dir, &["external"]).map_err(|error| anyhow::anyhow!("{error}"))?;
-    std::fs::create_dir_all(path.as_path())
+    crate::config::ensure_private_directory(path.as_path())
         .with_context(|| format!("could not create {}", path.as_path().display()))?;
     let file = StatePath::join(
         state_dir,
@@ -138,11 +144,15 @@ pub(crate) fn web_target(
     .map_err(|error| anyhow::anyhow!("{error}"))?;
     let document = serde_json::json!({
         "session_id": result.report.session_id,
+        "tls": result.tls,
         "served": result.served,
+        "reserved_body_bytes": result.reserved_body_bytes,
+        "body_limit_bytes": MAX_EXTERNAL_BODY_BYTES,
         "refused": result.refused,
         "report": result.report,
     });
-    std::fs::write(file.as_path(), serde_json::to_vec_pretty(&document)?)
+    crate::config::new_private_file(file.as_path())?
+        .write_all(&serde_json::to_vec_pretty(&document)?)
         .with_context(|| format!("could not write {}", file.as_path().display()))?;
 
     if cli.json {
@@ -185,11 +195,20 @@ pub(crate) fn web_drive(
     cli: &Cli,
     style: &Style,
     ticket: &str,
+    shape: Option<&str>,
     rate: f64,
     seconds: u64,
     connections: u32,
 ) -> Result<i32> {
-    let ticket = Ticket::decode(ticket).map_err(|error| {
+    let selected = select_shapes(shape)?;
+    let input;
+    let encoded = if ticket == "-" {
+        input = read_ticket(std::io::stdin().lock())?;
+        &input
+    } else {
+        ticket
+    };
+    let ticket = Ticket::decode(encoded).map_err(|error| {
         anyhow::anyhow!(
             "{error}. A ticket comes from `darcbench web-target` on the machine you want to \
              measure; there is no way to give this command a plain address, and there will not be."
@@ -206,9 +225,9 @@ pub(crate) fn web_drive(
         // against the *whole* remaining session, and four thirty-second shapes
         // inside a one-minute ticket ran the target out of time around the
         // third - losing the report of the two that had already succeeded.
-        phases: DRIVE_SHAPES.len() as u32,
+        phases: selected.len() as u32,
     };
-    let driver = match Driver::open(ticket, wanted) {
+    let mut driver = match Driver::open(ticket, wanted) {
         Ok(driver) => driver,
         Err(SessionError::Refused(refusal)) => {
             eprintln!(
@@ -220,9 +239,19 @@ pub(crate) fn web_drive(
         Err(error) => return Err(anyhow::anyhow!("{error}")),
     };
 
+    let planned = driver.planned_body_bytes(selected)?;
     let granted = driver.accepted().granted;
     if !cli.json {
         println!("{}", style.bold("DARCBench external load generator"));
+        println!(
+            "  Transport {}",
+            if driver.accepted().tls {
+                "TLS"
+            } else {
+                "plaintext"
+            }
+        );
+        println!("  Up to {planned} body bytes including warm-ups, plus transport overhead.");
         println!(
             "  {:.0} req/s, {} ms per shape, {} connections",
             granted.rate_per_s, granted.duration_ms, granted.workers
@@ -233,32 +262,14 @@ pub(crate) fn web_drive(
         println!();
     }
 
-    let mut shapes: Vec<ShapeReport> = Vec::with_capacity(DRIVE_SHAPES.len());
-    for shape in DRIVE_SHAPES {
-        match driver.measure(*shape) {
-            Ok(report) => {
-                if !cli.json {
-                    print_shape(style, &report);
-                    let _ = std::io::stdout().flush();
-                }
-                shapes.push(report);
-            }
-            // A shape the target does not serve is not a reason to throw away
-            // the shapes it does. It is reported and the run continues, which
-            // is also what makes a target offering a subset usable at all.
-            Err(error) => eprintln!(
-                "{}",
-                style.yellow(&format!("skipped {}: {error}", shape.key))
-            ),
+    let mut shapes: Vec<ShapeReport> = Vec::with_capacity(selected.len());
+    for shape in selected {
+        let report = driver.measure(*shape)?;
+        if !cli.json {
+            print_shape(style, &report);
+            let _ = std::io::stdout().flush();
         }
-    }
-
-    if shapes.is_empty() {
-        eprintln!(
-            "{}",
-            style.red("No shape could be measured, so there is nothing to report.")
-        );
-        return Ok(2);
+        shapes.push(report);
     }
 
     driver
@@ -268,7 +279,12 @@ pub(crate) fn web_drive(
     if cli.json {
         println!(
             "{}",
-            serde_json::json!({ "kind": "web-drive", "shapes": shapes })
+            serde_json::json!({
+                "kind": "web-drive", "shapes": shapes,
+                "tls": driver.accepted().tls,
+                "planned_body_bytes": planned, "body_limit_bytes": MAX_EXTERNAL_BODY_BYTES,
+                "clamps": driver.accepted().clamps,
+            })
         );
     } else {
         println!();
@@ -278,6 +294,29 @@ pub(crate) fn web_drive(
         );
     }
     Ok(0)
+}
+
+fn read_ticket(input: impl BufRead) -> Result<String> {
+    let mut line = String::new();
+    input
+        .take(MAX_TICKET_CHARS as u64 + 3)
+        .read_line(&mut line)?;
+    anyhow::ensure!(
+        line.trim_end_matches(['\r', '\n']).len() <= MAX_TICKET_CHARS,
+        "ticket exceeds the length limit"
+    );
+    Ok(line)
+}
+
+fn select_shapes(key: Option<&str>) -> Result<&'static [DriveShape]> {
+    match key {
+        None => Ok(DRIVE_SHAPES),
+        Some(key) => DRIVE_SHAPES
+            .iter()
+            .find(|shape| shape.key == key)
+            .map(std::slice::from_ref)
+            .context("unknown web-drive shape. See web-drive --help"),
+    }
 }
 
 fn print_shape(style: &Style, shape: &ShapeReport) {
@@ -307,4 +346,28 @@ fn print_shape(style: &Style, shape: &ShapeReport) {
 /// faults - so they get an explanation rather than a stack of `Caused by`.
 fn refusal(error: SessionError) -> anyhow::Error {
     anyhow::anyhow!("{error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdin_reads_only_the_ticket_and_honours_the_bound() {
+        let mut two = "ticket\r\nanother line\n".as_bytes();
+        assert_eq!(read_ticket(&mut two).ok().as_deref(), Some("ticket\r\n"));
+        assert_eq!(two, b"another line\n");
+        let large = "x".repeat(MAX_TICKET_CHARS + 1);
+        assert!(read_ticket(large.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn an_unknown_shape_never_falls_back_to_the_full_set() {
+        assert_eq!(select_shapes(None).ok(), Some(DRIVE_SHAPES));
+        assert_eq!(
+            select_shapes(Some("requests.small_keepalive")).ok(),
+            Some(&DRIVE_SHAPES[..1])
+        );
+        assert!(select_shapes(Some("unknown")).is_err());
+    }
 }

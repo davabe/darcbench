@@ -11,8 +11,9 @@
 
 import { useEffect, useRef, useState } from 'react';
 
-import type { CategoryScore, Metric, PreflightFinding, RiskClass } from './types';
-import type { LogLine, TelemetryPoint } from './useRunStream';
+import type { CategoryScore, PreflightCompleted, RiskClass } from './types';
+import { metricId, type LogLine, type MetricRow, type TelemetryPoint } from './useRunStream';
+import { formatMeasurements } from './format';
 
 /**
  * Whether this dashboard may spend anything on decoration right now.
@@ -123,52 +124,56 @@ export function CalibrationBanner({ model }: { model: string }) {
   return (
     <div className="banner" role="note">
       <strong>Provisional scoring model.</strong> <code>{model}</code> has not been calibrated
-      against a physical DARC-REF-1 reference machine — its reference values are declared targets,
-      not measurements. The raw measurements below are real and reproducible; the scores derived
-      from them are development output and are not comparable with any future calibrated release.
+      against a physical DARC-REF-1 reference machine. Its reference values are declared targets.
+      Scores are development output and cannot be compared with a future calibrated release.
     </div>
   );
 }
 
 const RISK_COPY: Record<RiskClass, { label: string; tone: string; detail: string }> = {
-  safe: { label: 'Safe', tone: 'ok', detail: 'Read-only workloads. No writes, no service impact.' },
+  safe: { label: 'Safe', tone: 'ok', detail: 'The selected workloads are expected to have low impact.' },
   moderate_load: {
     label: 'Moderate load',
     tone: 'ok',
-    detail: 'Writes temporary files or generates network traffic.',
+    detail: 'Workloads can compete with other processes for resources.',
   },
   heavy_load: {
     label: 'Heavy load',
     tone: 'warn',
-    detail: 'Saturates the CPU for the duration of the run. Nothing is written to disk.',
+    detail: 'Workloads can saturate the CPU and slow down other services.',
   },
   production_risk: {
     label: 'Production risk',
     tone: 'bad',
-    detail: 'This machine looks like it is serving live traffic. Running will degrade it.',
+    detail: 'This machine may be serving live traffic. Running can disrupt services.',
   },
   unsupported: { label: 'Unsupported', tone: 'bad', detail: 'This environment cannot be measured.' },
 };
 
-export function RiskPanel({
-  risk,
-  findings,
-  estimatedSeconds,
-}: {
-  risk: RiskClass | null;
-  findings: PreflightFinding[];
-  estimatedSeconds: number | null;
-}) {
-  if (!risk) return null;
+function byteEstimate(bytes: number) {
+  if (!Number.isFinite(bytes)) return 'unknown';
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  return `${bytes.toLocaleString()} B`;
+}
+
+export function RiskPanel({ check, heading }: { check: PreflightCompleted; heading: string }) {
+  const { risk, findings } = check;
   const copy = RISK_COPY[risk];
   return (
     <section className="panel" aria-labelledby="risk-heading">
-      <h2 id="risk-heading">Preflight</h2>
+      <h2 id="risk-heading">{heading}</h2>
       <p className={`risk risk-${copy.tone}`}>
         <span className="risk-label">{copy.label}</span>
-        {estimatedSeconds !== null && <span className="risk-eta"> · about {estimatedSeconds}s</span>}
+        <span className="risk-eta"> · about {check.estimated_duration_s}s</span>
       </p>
       <p className="muted">{copy.detail}</p>
+      <dl className="kv" aria-label="Estimated resource use">
+        <div><dt>Peak memory</dt><dd>{byteEstimate(check.estimated_peak_memory_bytes)}</dd></div>
+        <div><dt>Disk space</dt><dd>{byteEstimate(check.estimated_bytes_written)}</dd></div>
+        <div><dt>Total writes</dt><dd>{byteEstimate(check.estimated_write_volume_bytes)}</dd></div>
+        <div><dt>HTTP response limit</dt><dd>{byteEstimate(check.estimated_network_bytes)}</dd></div>
+      </dl>
       {findings.length > 0 && (
         <ul className="findings">
           {findings.map((finding, index) => (
@@ -200,6 +205,10 @@ export function ScoreBoard({
 }) {
   const motion = useMotionAllowed(runActive);
   const shownTotal = useCountUp(total, motion);
+  const presentWeight = categories.reduce(
+    (sum, { weight }) => (weight > 0 ? sum + weight : sum),
+    0,
+  );
 
   return (
     <section className="panel" aria-labelledby="scores-heading" aria-live="polite">
@@ -227,22 +236,31 @@ export function ScoreBoard({
           <CategoryTile
             key={category.key}
             category={category}
+            presentWeight={presentWeight}
             motion={motion}
             index={index}
           />
         ))}
         {categories.length === 0 && <p className="muted">No scores yet.</p>}
       </div>
+      {presentWeight > 0 && (
+        <p className="muted">
+          Mean weights cover the scored categories before stability and the weak-link cap.
+          Derived facets carry no extra weight.
+        </p>
+      )}
     </section>
   );
 }
 
 function CategoryTile({
   category,
+  presentWeight,
   motion,
   index,
 }: {
   category: CategoryScore;
+  presentWeight: number;
   motion: boolean;
   index: number;
 }) {
@@ -260,24 +278,28 @@ function CategoryTile({
         {Math.round(shown ?? category.score)}
       </div>
       <span className="sr-only">{`${category.label} ${Math.round(category.score)}`}</span>
-      {category.weight > 0 && (
-        <div className="muted">weight {Math.round(category.weight * 100)}%</div>
+      {category.weight > 0 && presentWeight > 0 && Number.isFinite(presentWeight) && (
+        <div className="muted">
+          Nominal {Math.round(category.weight * 100)}% · mean weight{' '}
+          {((category.weight / presentWeight) * 100).toFixed(2)}%
+        </div>
       )}
     </div>
   );
 }
 
 /** A tiny inline sparkline. Decorative: the number is always shown beside it. */
-function Sparkline({ points, max }: { points: number[]; max: number }) {
+function Sparkline({ points, max }: { points: (number | null)[]; max: number }) {
   if (points.length < 2) return null;
   const width = 100;
   const height = 24;
   const step = width / (points.length - 1);
   const path = points
     .map((value, index) => {
+      if (value === null) return '';
       const x = index * step;
       const y = height - Math.min(value / (max || 1), 1) * height;
-      return `${index === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
+      return `${index === 0 || points[index - 1] === null ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
     })
     .join(' ');
   return (
@@ -287,7 +309,7 @@ function Sparkline({ points, max }: { points: number[]; max: number }) {
   );
 }
 
-const gib = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
+const gib = (bytes: number) => bytes > 0 && bytes < 0.05 * 1024 ** 3 ? '<0.1' : (bytes / 1024 ** 3).toFixed(1);
 
 export function Telemetry({
   latest,
@@ -302,115 +324,129 @@ export function Telemetry({
       <div className="tile-grid">
         <div className="tile">
           <div className="tile-label">CPU busy</div>
-          <div className="tile-value">{latest ? `${latest.cpuBusy.toFixed(1)}%` : '—'}</div>
+          <div className="tile-value">{latest?.cpuBusy != null ? `${latest.cpuBusy.toFixed(1)}%` : '—'}</div>
           <Sparkline points={history.map((p) => p.cpuBusy)} max={100} />
         </div>
         <div className="tile">
-          {/* The tile that says whether the run is alone on the machine. CPU
-              busy cannot answer that - a benchmark drives it to 100% by
-              design - so this one carries the only load number an operator can
-              act on while the run is in flight. */}
-          <div className="tile-label">Other work</div>
-          <div className={`tile-value ${latest && latest.cpuExternal >= 10 ? 'alert' : ''}`}>
-            {latest ? `${latest.cpuExternal.toFixed(1)}%` : '—'}
+          <div className="tile-label">Residual CPU</div>
+          <div className="tile-value">
+            {latest?.cpuExternal != null ? `${latest.cpuExternal.toFixed(1)}%` : '—'}
           </div>
           <Sparkline
             points={history.map((p) => p.cpuExternal)}
-            max={Math.max(20, ...history.map((p) => p.cpuExternal))}
+            max={Math.max(20, ...history.map((p) => p.cpuExternal ?? 0))}
           />
-          {latest && latest.cpuExternal >= 10 && (
+          {latest?.cpuExternal != null && latest.cpuExternal >= 10 && (
             <div className="muted">
-              Something other than this benchmark is using the CPU. Sustained, it degrades the
-              modules measured while it lasts.
+              May include benchmark containers, child processes, kernel work or other workloads
+              anywhere on the host.
             </div>
           )}
         </div>
         <div className="tile">
           <div className="tile-label">CPU steal</div>
-          <div className={`tile-value ${latest && latest.cpuSteal > 1 ? 'alert' : ''}`}>
-            {latest ? `${latest.cpuSteal.toFixed(2)}%` : '—'}
+          <div className={`tile-value ${latest?.cpuSteal != null && latest.cpuSteal > 1 ? 'alert' : ''}`}>
+            {latest?.cpuSteal != null ? `${latest.cpuSteal.toFixed(2)}%` : '—'}
           </div>
-          <Sparkline points={history.map((p) => p.cpuSteal)} max={Math.max(5, ...history.map((p) => p.cpuSteal))} />
-          {latest && latest.cpuSteal > 1 && (
-            <div className="muted">Hypervisor is taking CPU from this guest.</div>
+          <Sparkline points={history.map((p) => p.cpuSteal)} max={Math.max(5, ...history.map((p) => p.cpuSteal ?? 0))} />
+          {latest?.cpuSteal != null && latest.cpuSteal > 1 && (
+            <div className="muted">The guest reports elevated CPU steal time.</div>
           )}
         </div>
+        {latest?.cgroupCpus != null && (
+          <div className="tile">
+            <div className="tile-label">Cgroup CPU</div>
+            <div className="tile-value">{latest.cgroupCpus.toFixed(2)} CPUs</div>
+            <div className="muted">
+              {latest.throttledPeriods == null ? 'Throttle data unavailable' : `${latest.throttledPeriods} throttled periods`}
+            </div>
+          </div>
+        )}
         <div className="tile">
           <div className="tile-label">Load 1m</div>
-          <div className="tile-value">{latest ? latest.load1.toFixed(2) : '—'}</div>
-          <Sparkline points={history.map((p) => p.load1)} max={Math.max(4, ...history.map((p) => p.load1))} />
+          <div className="tile-value">{latest?.load1 != null ? latest.load1.toFixed(2) : '—'}</div>
+          <Sparkline points={history.map((p) => p.load1)} max={Math.max(4, ...history.map((p) => p.load1 ?? 0))} />
         </div>
         <div className="tile">
-          <div className="tile-label">Memory</div>
-          <div className="tile-value">{latest ? `${gib(latest.memUsed)} GiB` : '—'}</div>
-          {latest && <div className="muted">of {gib(latest.memTotal)} GiB</div>}
+          <div className="tile-label">Visible memory used</div>
+          <div className="tile-value">{latest?.memUsed != null ? `${gib(latest.memUsed)} GiB` : '—'}</div>
+          {latest?.memTotal != null && <div className="muted">of {gib(latest.memTotal)} GiB in /proc/meminfo</div>}
         </div>
         <div className="tile">
           <div className="tile-label">CPU clock</div>
           <div className="tile-value">{latest?.freqMhz ? `${Math.round(latest.freqMhz)} MHz` : 'n/a'}</div>
           <Sparkline
-            points={history.map((p) => p.freqMhz ?? 0)}
+            points={history.map((p) => p.freqMhz)}
             max={Math.max(1, ...history.map((p) => p.freqMhz ?? 0))}
           />
         </div>
         <div className="tile">
           <div className="tile-label">Temperature</div>
           <div className="tile-value">{latest?.tempC ? `${latest.tempC.toFixed(0)} °C` : 'n/a'}</div>
+          {latest?.criticalMarginC != null && (
+            <small>
+              {latest.criticalMarginC.toFixed(1)} °C to critical
+              {latest.partialThermals ? ' · partial coverage' : ''}
+            </small>
+          )}
         </div>
       </div>
     </section>
   );
 }
 
-type AnyMetric = Metric | { key: string; value: number; unit: string };
-
-function isFull(metric: AnyMetric): metric is Metric {
-  return 'summary' in metric;
-}
-
-export function MetricTable({ metrics }: { metrics: AnyMetric[] }) {
+export function MetricTable({ metrics }: { metrics: MetricRow[] }) {
   return (
     <section className="panel" aria-labelledby="metrics-heading">
       <h2 id="metrics-heading">Raw measurements</h2>
+      <p className="muted">
+        Live values show the latest sample. Finished rows show the median. Median intervals assume
+        independent observations and are descriptive for adaptive sampling. Serial dependence
+        can reduce coverage substantially.
+        Cycle numbers start at zero.
+      </p>
       <div className="table-scroll">
         <table>
           <thead>
             <tr>
+              <th scope="col">Module</th>
+              <th scope="col">Cycle</th>
               <th scope="col">Metric</th>
-              <th scope="col" className="num">Median</th>
+              <th scope="col" className="num">Value</th>
               <th scope="col">Unit</th>
               <th scope="col" className="num">n</th>
               <th scope="col" className="num">CV</th>
-              <th scope="col" className="num">95% CI</th>
+              <th scope="col" className="num">Median interval</th>
             </tr>
           </thead>
           <tbody>
             {metrics.length === 0 && (
               <tr>
-                <td colSpan={6} className="muted">
+                <td colSpan={8} className="muted">
                   No measurements yet.
                 </td>
               </tr>
             )}
             {metrics.map((metric) => {
-              const full = isFull(metric) ? metric : null;
-              const cv = full?.summary.cv ?? null;
+              const { summary } = metric;
+              const cv = summary?.cv ?? null;
+              const [value, low, high] = formatMeasurements(metric.value, ...(summary?.ci95 ?? []));
               return (
-                <tr key={metric.key}>
+                <tr key={metricId(metric)}>
+                  <td><code>{metric.module}</code></td>
+                  <td>{metric.cycle ?? '—'}</td>
                   <td>
                     <code>{metric.key}</code>
-                    {!full && <span className="pill">live</span>}
+                    {!summary && <span className="pill">live</span>}
                   </td>
-                  <td className="num">{metric.value.toFixed(2)}</td>
+                  <td className="num">{value}</td>
                   <td>{metric.unit}</td>
-                  <td className="num">{full?.summary.n ?? '—'}</td>
-                  <td className={`num ${cv !== null && cv > 0.15 ? 'alert' : ''}`}>
+                  <td className="num">{summary?.n ?? '—'}</td>
+                  <td className="num">
                     {cv === null ? '—' : `${(cv * 100).toFixed(1)}%`}
                   </td>
                   <td className="num">
-                    {full?.summary.ci95
-                      ? `${full.summary.ci95[0].toFixed(1)} – ${full.summary.ci95[1].toFixed(1)}`
-                      : '—'}
+                    {summary?.ci95 ? `${low} – ${high}` : '—'}
                   </td>
                 </tr>
               );

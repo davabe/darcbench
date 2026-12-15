@@ -11,37 +11,140 @@
 //! Nothing here is advisory-only: a [`PreflightFinding`] with `blocking = true`
 //! stops the run. `--force` can override a *warning*, never a blocker.
 
-use crate::runner::MIN_ENDURANCE_CYCLES;
-use darcbench_inventory::software::ProductionLikelihood;
-use darcbench_inventory::{platform::Scope, Inventory};
-use darcbench_modules::{ModuleParams, Registry, SafetyClass};
+use crate::evidence_cost::{pass_count, EvidencePlan, ResultsSpace};
+use darcbench_inventory::software::{ProductionLikelihood, LISTENER_FIELD};
+use darcbench_inventory::telemetry::CpuThermals;
+use darcbench_inventory::{cpu::CpuQuota, platform::Scope, Inventory};
+use darcbench_modules::{storage_mixed, ModuleParams, Registry, SafetyClass, MEMORY_BLOCK_SHARE};
 use darcbench_protocol::events::{PreflightCompleted, PreflightFinding, RiskClass, Severity};
 use darcbench_protocol::{ModuleId, Profile};
 
 /// Free space below which no write-capable module may start.
-const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) use darcbench_modules::MIN_FREE_BYTES;
 
-/// Load average per CPU above which the machine is considered already busy.
-const BUSY_LOAD_PER_CPU: f64 = 0.70;
+/// Load average per available worker above which the machine is considered busy.
+const BUSY_LOAD_PER_WORKER: f64 = 0.70;
+
+/// A known scope mismatch makes residual load unsuitable for this run.
+/// Ambiguous evidence keeps the conservative guard active and disclosed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadGuard {
+    Active,
+    Uncertain,
+    Unavailable,
+}
+
+impl LoadGuard {
+    pub(crate) fn for_inventory(inventory: &Inventory) -> Self {
+        Self::classify(
+            inventory.platform.scope,
+            CpuQuota::from_inventory(inventory),
+            inventory.cpu.proc_stat_cpu_count,
+            inventory.cpu.affinity_cpu_count,
+            inventory.cpu.logical_cpus,
+        )
+    }
+
+    pub(crate) fn classify(
+        scope: Scope,
+        quota: CpuQuota,
+        counters: Option<usize>,
+        affinity: Option<usize>,
+        workers: usize,
+    ) -> Self {
+        // Keep the existing fallback when a quota is already tighter than
+        // affinity or the worker plan. Neither proves the scope of /proc/stat.
+        let capacity = counters.or(affinity).unwrap_or(workers);
+        if scope == Scope::Container
+            || affinity.is_some_and(|allowed| allowed < capacity)
+            || matches!(quota, CpuQuota::Limited(limit) if limit > 0.0 && limit < capacity as f64)
+        {
+            Self::Unavailable
+        } else if quota == CpuQuota::Unresolved
+            || counters.is_none()
+            || counters != affinity
+            || scope == Scope::Unknown
+        {
+            Self::Uncertain
+        } else {
+            Self::Active
+        }
+    }
+
+    pub(crate) fn disclosure(self) -> Option<&'static str> {
+        match self {
+            Self::Active => None,
+            Self::Uncertain => Some(
+                "The external load ceiling remains active. CPU quota, affinity or counter scope is uncertain. \
+                 System activity can include other workloads outside the available CPUs.",
+            ),
+            Self::Unavailable => Some(
+                "The external load ceiling is unavailable. Container scope, CPU affinity or a \
+                 cgroup quota can make system activity an unreliable indicator of contention.",
+            ),
+        }
+    }
+}
 
 /// Share of available memory above which the run's allocation is disclosed to
 /// the operator rather than passing silently.
 const MEMORY_DISCLOSE_SHARE: f64 = 0.10;
 
-/// Share of available memory above which the run is refused outright.
-///
-/// Deliberately above the 25% ceiling `memory.bandwidth` already imposes on
-/// itself, so this is a backstop against a future module that fails to bound
-/// its own appetite, not a second opinion on one that does.
-const MEMORY_BLOCK_SHARE: f64 = 0.60;
-
+/// State, runs and scratch may reside on three different mounts.
+/// The storage workload additionally enforces its
+/// one-eighth rule against the scratch filesystem, including on first use.
+fn check_space(
+    findings: &mut Vec<PreflightFinding>,
+    state_free: Option<u64>,
+    results_free: Option<u64>,
+    output_bytes: u64,
+    scratch_free: Option<u64>,
+    scratch_required: u64,
+    storage: Option<storage_mixed::Plan>,
+) {
+    if state_free.is_none_or(|bytes| bytes < MIN_FREE_BYTES) {
+        findings.push(PreflightFinding {
+            check: "storage.free_space".into(),
+            severity: Severity::Error,
+            message: "Cannot confirm the required 2 GiB reserve for agent state.".into(),
+            blocking: true,
+        });
+    }
+    if results_free.is_none_or(|bytes| bytes < MIN_FREE_BYTES.saturating_add(output_bytes)) {
+        findings.push(PreflightFinding {
+            check: "storage.results_space".into(),
+            severity: Severity::Error,
+            message: format!("Cannot confirm a 2 GiB reserve plus {} MiB for retained evidence on the results filesystem.",output_bytes.div_ceil(1<<20)),
+            blocking: true,
+        });
+    }
+    if scratch_required == 0 {
+        return;
+    }
+    let reserve = scratch_required.saturating_add(MIN_FREE_BYTES);
+    if scratch_free.is_none_or(|bytes| bytes < reserve)
+        || storage.is_some_and(|plan| !plan.fits_in(scratch_free))
+    {
+        findings.push(PreflightFinding {
+            check: "storage.scratch_space".into(),
+            severity: Severity::Error,
+            message: format!(
+                "Cannot confirm {} MiB for the selected workloads plus a 2 GiB reserve on the scratch filesystem. The storage fixture also requires at most one eighth of free space.",
+                scratch_required.div_ceil(1 << 20)
+            ),
+            blocking: true,
+        });
+    }
+}
 pub(crate) struct PreflightInput<'a> {
     pub(crate) inventory: &'a Inventory,
+    pub(crate) thermals: CpuThermals,
     pub(crate) registry: &'a Registry,
     pub(crate) modules: &'a [ModuleId],
     pub(crate) profile: Profile,
     pub(crate) params: &'a ModuleParams,
-    pub(crate) state_dir: &'a std::path::Path,
+    /// A rejected path must never reach a filesystem capacity probe.
+    pub(crate) state_dir: Option<&'a std::path::Path>,
     /// Set by `--force`: allows non-blocking warnings to be overridden.
     pub(crate) force: bool,
     /// How long a cycling profile will keep repeating its module set.
@@ -50,14 +153,75 @@ pub(crate) struct PreflightInput<'a> {
 
 /// Runs every preflight check.
 pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
+    let results = input
+        .state_dir
+        .map(|dir| ResultsSpace::at(&dir.join("runs")))
+        .unwrap_or(ResultsSpace {
+            free: None,
+            memory_backed: true,
+        });
+    check(input, results)
+}
+
+fn check(input: &PreflightInput<'_>, results: ResultsSpace) -> PreflightCompleted {
     let mut findings = Vec::new();
     let inventory = input.inventory;
 
+    let thermals = input.thermals;
+    let critical = thermals
+        .cpu_critical_margin_c
+        .is_some_and(|margin| margin <= 0.0)
+        || thermals
+            .cpu_temp_c
+            .is_some_and(|temp| temp >= crate::runner::THERMAL_ABORT_C);
+    if critical {
+        findings.push(PreflightFinding {
+            check: "cpu.thermal".into(),
+            severity: Severity::Error,
+            message: "A CPU sensor is at or above its critical temperature or the absolute thermal limit. Wait for the machine to cool before starting.".into(),
+            blocking: true,
+        });
+    } else if let Some(margin) = thermals
+        .cpu_critical_margin_c
+        .filter(|margin| *margin <= 5.0)
+    {
+        findings.push(PreflightFinding {
+            check: "cpu.thermal".into(),
+            severity: Severity::Warning,
+            message: format!("Only {margin:.1} °C of headroom remains on a CPU sensor. A reading at the critical limit stops the benchmark."),
+            blocking: false,
+        });
+    }
+    if thermals.cpu_critical_margin_c.is_none() || thermals.cpu_critical_margin_partial {
+        findings.push(PreflightFinding {
+            check: "cpu.thermal_coverage".into(),
+            severity: Severity::Info,
+            message: if thermals.cpu_temp_c.is_none() {
+                "CPU temperature is unavailable. The agent cannot enforce a temperature limit without a valid reading."
+            } else {
+                "Some or all CPU sensors lack a matching critical limit. The absolute thermal guard still applies to available readings."
+            }.into(),
+            blocking: false,
+        });
+    }
+
     // --- module resolution ------------------------------------------------
-    let mut estimated_duration_s = 0u64;
+    let plan = EvidencePlan::new(input.modules, input.registry, input.params);
+    let evidence = plan.for_run(input.cycle_target);
     let mut estimated_bytes_written = 0u64;
+    // The unlinked fixture and private deployment workspace disappear at
+    // their respective module boundaries. A failed deployment cleanup stops
+    // the run. Other scratch data can stay until run cleanup.
+    let mut retained_scratch = 0u64;
+    let mut transient_scratch = 0u64;
+    let scratch_free = input
+        .params
+        .scratch_dir
+        .as_ref()
+        .and(input.params.facts.free_scratch_bytes);
+    let mut storage = None;
     let mut estimated_network_bytes = 0u64;
-    let mut estimated_peak_memory_bytes = 0u64;
+    let estimated_peak_memory_bytes = plan.peak(evidence, results);
     let mut estimated_write_volume_bytes = 0u64;
     let mut max_safety = SafetyClass::Observational;
 
@@ -85,14 +249,60 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             continue;
         };
         let manifest = module.manifest();
-        estimated_duration_s += module.estimated_duration_s(input.params);
-        estimated_bytes_written += manifest.max_bytes_written;
+        if id.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID {
+            let threads = input.params.effective_threads();
+            let minimum =
+                darcbench_modules::memory_bandwidth::Plan::minimum_available_bytes(threads);
+            let available = inventory
+                .platform
+                .effective_available_memory(inventory.memory.checked_available_bytes());
+            // RunPlan freezes the smaller of the headroom after retaining
+            // evidence and the headroom after its allocation reserve. Do
+            // not subtract either reserve a second time.
+            let after_evidence = available.saturating_sub(evidence.memory);
+            let planned = input
+                .params
+                .facts
+                .available_bytes
+                .map_or(after_evidence, |bytes| bytes.min(after_evidence));
+            if planned < minimum {
+                findings.push(PreflightFinding {
+                    check: "memory.worker_budget".into(),
+                    severity: Severity::Error,
+                    message: format!(
+                        "The minimum buffers for {threads} workers exceed the 25% budget. \
+                         Planning needs at least {minimum} bytes after reserves. \
+                         Found {planned} bytes from {available} currently available."
+                    ),
+                    blocking: true,
+                });
+            }
+        }
+        let footprint = if id.as_str() == storage_mixed::MODULE_ID {
+            let plan = storage_mixed::Plan::for_free_space(scratch_free);
+            storage = Some(plan);
+            plan.fixture_bytes
+        } else {
+            manifest.max_bytes_written
+        };
+        estimated_bytes_written += footprint;
+        if let Some(plan) = darcbench_modules::container::StoragePlan::for_module(id.as_str()) {
+            transient_scratch = transient_scratch.max(plan.scratch);
+            findings.push(PreflightFinding {
+                check: "container.storage".into(),
+                severity: Severity::Info,
+                message: format!(
+                    "`{id}` plans {} MiB in engine storage, {} MiB of scratch and up to {} MiB of image staging. The run checks the local engine paths before the workload. Shared filesystems need the combined budget plus a 2 GiB reserve.",
+                    plan.store >> 20, plan.scratch >> 20, plan.image_copy >> 20
+                ),
+                blocking: false,
+            });
+        } else if id.as_str() == storage_mixed::MODULE_ID {
+            transient_scratch = transient_scratch.max(footprint);
+        } else {
+            retained_scratch += footprint;
+        }
         estimated_network_bytes += manifest.max_network_bytes;
-        // Modules run one after another, so the peak is the largest single
-        // module's, not the sum. Summing would overstate the cost and push
-        // operators into refusing runs that are in fact affordable.
-        estimated_peak_memory_bytes =
-            estimated_peak_memory_bytes.max(module.estimated_peak_memory_bytes(input.params));
         // Volume *is* summed, unlike the memory peak: every byte a module writes
         // is a byte of flash endurance spent, and they accumulate across
         // modules rather than overlapping.
@@ -117,33 +327,68 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
     // from a single pass would understate them by the cycle count, which on an
     // hour-long run is an order of magnitude.
     //
-    // Peak memory is *not* multiplied: cycles run one after another, so the
-    // high-water mark is a single cycle's.
-    let cycles = match input.cycle_target {
-        Some(target) if estimated_duration_s > 0 => {
-            let per_cycle = estimated_duration_s.max(1);
-            // At least the minimum the runner guarantees, because that is what
-            // it will actually do.
-            (target.as_secs() / per_cycle).max(u64::from(MIN_ENDURANCE_CYCLES))
-        }
-        Some(_) => u64::from(MIN_ENDURANCE_CYCLES),
-        None => 1,
-    };
-    estimated_duration_s = estimated_duration_s.saturating_mul(cycles);
+    // Reuse work buffers, but account for every retained result and event.
+    let cycles = input
+        .cycle_target
+        .map_or(1, |target| pass_count(target, plan.pass_seconds));
+    let estimated_duration_s = plan.pass_seconds.saturating_mul(cycles);
     estimated_write_volume_bytes = estimated_write_volume_bytes.saturating_mul(cycles);
     estimated_network_bytes = estimated_network_bytes.saturating_mul(cycles);
 
+    if input.cycle_target.is_none() && !input.modules.is_empty() {
+        findings.push(PreflightFinding {
+            check: "run.retained_evidence".into(),
+            severity: Severity::Info,
+            message: format!(
+                "The single pass includes about {} MiB of memory for retained evidence and {} MiB of results space in addition to the 2 GiB reserve. Actual sizes depend on run length and diagnostics.",
+                evidence.memory.div_ceil(1 << 20),
+                evidence.output.div_ceil(1 << 20),
+            ),
+            blocking: false,
+        });
+    }
     if let Some(target) = input.cycle_target {
+        use darcbench_report::transfer::{MAX_LOCAL_JSON, MAX_RESCORE_BYTES, MAX_UPLOAD};
+        findings.push(PreflightFinding {
+            check: "run.retained_evidence".into(),
+            severity: Severity::Info,
+            message: format!(
+                "Planning for about {cycles} passes, including {} MiB of memory for retained \
+                 evidence and {} MiB of filesystem space for results. {}Actual sizes depend on run length, \
+                 pass rate and diagnostics.",
+                evidence.memory.div_ceil(1 << 20),
+                evidence.output.div_ceil(1 << 20),
+                if results.memory_backed { "Output is also budgeted as resident memory. " } else { "" }
+            ),
+            blocking: false,
+        });
+        if evidence.compact_json > MAX_UPLOAD as u64 || evidence.local_json > MAX_LOCAL_JSON as u64
+        {
+            findings.push(PreflightFinding {
+                check: "run.private_upload_size".into(),
+                severity: Severity::Warning,
+                message: format!(
+                    "The signed bundle may exceed the private history limits of {} MiB in transit or {} MiB locally. All samples are kept locally.",
+                    MAX_UPLOAD >> 20, MAX_LOCAL_JSON >> 20
+                ),
+                blocking: false,
+            });
+        }
+        if evidence.local_json > MAX_RESCORE_BYTES {
+            findings.push(PreflightFinding {
+                check: "run.batch_size".into(),
+                severity: Severity::Warning,
+                message: format!("The local bundle may exceed the {} MiB offline batch input limit. Individual verification remains available.",MAX_RESCORE_BYTES >> 20),
+                blocking: false,
+            });
+        }
         findings.push(PreflightFinding {
             check: "run.duration".into(),
             severity: Severity::Warning,
             message: format!(
-                "This is a {}-minute run. The module set repeats in roughly {cycles} cycles so \
-                 that a decline appearing after half an hour is visible at all - which is the \
-                 whole point of the profile, and the reason a short benchmark of a burstable \
-                 instance measures its credit balance rather than the instance. The machine will \
-                 be under full load for the entire time. Cancel at any point and the cycles \
-                 completed so far are kept.",
+                "A {}-minute target is roughly {cycles} cycles. At least two cycles run unless \
+                 interrupted, so a short target may be exceeded. The run stops early if another \
+                 storage pass could exceed the logical write budget. Completed evidence is kept.",
                 target.as_secs() / 60,
             ),
             // Never blocking: an operator who asked for an endurance run wants
@@ -152,42 +397,25 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             blocking: false,
         });
     }
-
     // --- disk space --------------------------------------------------------
-    // The state directory may not exist yet on a first run; its filesystem does.
-    let free =
-        darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(input.state_dir);
-    match free {
-        Some(free_bytes) => {
-            let required = estimated_bytes_written.saturating_add(MIN_FREE_BYTES);
-            if free_bytes < required {
-                findings.push(PreflightFinding {
-                    check: "storage.free_space".into(),
-                    severity: Severity::Error,
-                    message: format!(
-                        "{} GiB free where {} GiB is required (estimated writes plus a {} GiB \
-                         safety margin). Refusing to risk filling the filesystem.",
-                        free_bytes / (1 << 30),
-                        required / (1 << 30),
-                        MIN_FREE_BYTES / (1 << 30),
-                    ),
-                    blocking: true,
-                });
-            }
-        }
-        None if estimated_bytes_written > 0 => {
-            findings.push(PreflightFinding {
-                check: "storage.free_space".into(),
-                severity: Severity::Error,
-                message: "Free space could not be determined, and the selected modules write to \
-                          disk. Unknown is treated as unsafe."
-                    .into(),
-                blocking: true,
-            });
-        }
-        None => {}
+    if let Some(dir) = input.state_dir {
+        check_space(
+            &mut findings,
+            darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(dir),
+            results.free,
+            evidence.output,
+            scratch_free,
+            retained_scratch.saturating_add(transient_scratch),
+            storage,
+        );
+    } else {
+        findings.push(PreflightFinding {
+            check: "state.directory".into(),
+            severity: Severity::Error,
+            message: "Cannot use the state directory. Choose a dedicated writable subdirectory with an absolute path. Check ownership, permissions, the private signing key, links and unexpected entries. Space estimates are provisional.".into(),
+            blocking: true,
+        });
     }
-
     // --- flash endurance ------------------------------------------------------
     //
     // `docs/BENCHMARK-METHODOLOGY.md` requires that estimated bytes written are
@@ -199,11 +427,10 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             check: "storage.wear".into(),
             severity: Severity::Warning,
             message: format!(
-                "This run will write about {} GiB in total. On flash storage that is endurance \
-                 spent permanently, and on a consumer SSD a run like this is a measurable \
-                 fraction of a day's normal writes. Files are created only under the DARCBench \
-                 state directory and removed when the run ends.",
-                estimated_write_volume_bytes.div_ceil(1 << 30),
+                "Estimated workload writes are {} MiB (logical data, rounded up). Temporary \
+                 files use the run scratch directory. Daemon storage, filesystem metadata, \
+                 physical writes and SSD wear depend on the host.",
+                estimated_write_volume_bytes.div_ceil(1 << 20),
             ),
             // A warning, never a blocker: benchmarking the disk of a machine you
             // own is the entire point of a storage module. It must be an
@@ -222,23 +449,22 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
     // "this tool phones out" is exactly the thing somebody running an unfamiliar
     // binary on their server wants to be told first.
     if estimated_network_bytes > 0 {
-        let mut operators: Vec<&str> = darcbench_modules::network_endpoints::all()
+        let services = darcbench_modules::network_endpoints::all()
             .iter()
-            .map(|endpoint| endpoint.operator)
-            .collect();
-        operators.sort_unstable();
-        operators.dedup();
+            .map(|endpoint| format!("{} ({})", endpoint.operator, endpoint.host))
+            .collect::<Vec<_>>()
+            .join(", ");
         findings.push(PreflightFinding {
             check: "network.egress".into(),
             severity: Severity::Warning,
             message: format!(
-                "This run will transfer up to {} MiB to and from third-party measurement \
-                 endpoints ({}). Those hosts are a compile-time allow-list - DARCBench cannot be \
-                 pointed at any other address - and no measurement result, inventory or identifier \
-                 is sent to them. Skip with the `quick` profile, which makes no outbound \
-                 connection.",
+                "The agent can read up to {} MiB of HTTP responses from measurement \
+                 endpoints {services}. Actual traffic can be higher due to requests, DNS, TLS, \
+                 transport overhead and read-ahead. The system resolver looks up fixed hostnames. \
+                 These services can see your source IP and may share Cloudflare infrastructure. \
+                 At most 70 downloads can be requested, with pacing and no retries. \
+                 No results or inventory are uploaded. Use `quick` or `standard-local` to avoid external transfers.",
                 estimated_network_bytes.div_ceil(1 << 20),
-                operators.join(", "),
             ),
             // Not blocking: measuring the network is the point of a network
             // module. It must be a disclosed choice, not a surprise.
@@ -249,14 +475,15 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
     // --- existing load ------------------------------------------------------
     let cpus = inventory.cpu.logical_cpus.max(1) as f64;
     if let Some(load1) = inventory.platform.load1 {
-        let per_cpu = load1 / cpus;
-        if per_cpu > BUSY_LOAD_PER_CPU {
+        let per_worker = load1 / cpus;
+        if per_worker > BUSY_LOAD_PER_WORKER {
             findings.push(PreflightFinding {
                 check: "system.load".into(),
                 severity: Severity::Warning,
                 message: format!(
-                    "Load average is {load1:.2} across {cpus:.0} CPU(s) ({per_cpu:.2} per CPU). \
-                     Results will reflect the competing work, not the hardware."
+                    "The one-minute load average is {load1:.2}. Dividing by {cpus:.0} available \
+                     workers gives {per_worker:.2} per worker. The load can be system-wide and \
+                     includes tasks waiting for I/O."
                 ),
                 blocking: false,
             });
@@ -291,6 +518,14 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
 
     // --- production signals --------------------------------------------------
     let production = inventory.software.production_likelihood;
+    if incomplete_listeners(inventory) {
+        findings.push(PreflightFinding {
+            check: "system.listener_coverage".into(),
+            severity: Severity::Warning,
+            message: "The TCP listener inventory is incomplete. Live services may be hidden. Check service activity and the network namespace before applying load.".into(),
+            blocking: false,
+        });
+    }
     if production == ProductionLikelihood::Likely {
         findings.push(PreflightFinding {
             check: "system.production".into(),
@@ -313,7 +548,9 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
     // that takes a large share of a live host's memory can push it into reclaim
     // or swap, which is both an outage and a measurement of the swap device.
     if estimated_peak_memory_bytes > 0 {
-        let available = inventory.memory.available_bytes;
+        let available = inventory
+            .platform
+            .effective_available_memory(inventory.memory.checked_available_bytes());
         let share = if available > 0 {
             estimated_peak_memory_bytes as f64 / available as f64
         } else {
@@ -329,16 +566,16 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
                     Severity::Warning
                 },
                 message: format!(
-                    "The selected modules will hold up to {} MiB at once, {:.0}% of the {} MiB \
+                    "This run has an estimated peak of {} MiB, {:.0}% of the {} MiB \
                      currently available. {}",
-                    estimated_peak_memory_bytes / (1 << 20),
+                    estimated_peak_memory_bytes.div_ceil(1 << 20),
                     share * 100.0,
                     available / (1 << 20),
                     if over_ceiling {
                         "Refusing: this risks pushing the machine into reclaim, which would \
                          both disrupt it and make the result describe swap."
                     } else {
-                        "The memory is released when the run finishes."
+                        "Interpreter and daemon memory use can vary."
                     }
                 ),
                 blocking: over_ceiling,
@@ -369,14 +606,58 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             blocking: false,
         });
     }
-    if let Some(limit) = inventory.platform.cgroup_cpu_limit {
-        if limit < cpus {
+    if let Some(message) = LoadGuard::for_inventory(inventory).disclosure() {
+        findings.push(PreflightFinding {
+            check: "environment.load_ceiling".into(),
+            severity: Severity::Warning,
+            message: message.into(),
+            blocking: false,
+        });
+    }
+    let counters = inventory.cpu.proc_stat_cpu_count;
+    let affinity = inventory.cpu.affinity_cpu_count;
+    if let Some((allowed, visible)) = affinity.zip(counters).filter(|(n, total)| n < total) {
+        findings.push(PreflightFinding {
+            check: "environment.cpu_affinity".into(),
+            severity: Severity::Warning,
+            message: format!(
+                "This process can use {allowed} CPUs. Host activity counters cover {visible}."
+            ),
+            blocking: false,
+        });
+    }
+    if inventory.cpu.affinity_cpu_ids.is_none() {
+        let blocking = input.cycle_target.is_some();
+        findings.push(PreflightFinding {
+            check: "environment.cpu_affinity".into(),
+            severity: if blocking { Severity::Error } else { Severity::Warning },
+            message: "Cannot read CPU affinity. Endurance requires this reading. Single-pass measurements will be degraded.".into(),
+            blocking,
+        });
+    }
+    if CpuQuota::from_inventory(inventory) == CpuQuota::Unresolved {
+        let blocking = input.cycle_target.is_some();
+        findings.push(PreflightFinding {
+            check: "environment.cgroup_cpu".into(),
+            severity: if blocking { Severity::Error } else { Severity::Warning },
+            message: "Cannot establish the CPU quota across visible cgroup ancestors. Endurance requires this reading. Single-pass measurements will be degraded.".into(),
+            blocking,
+        });
+    } else if let Some(limit) = inventory.platform.cgroup_cpu_limit {
+        let (capacity, source) = if let Some(n) = counters {
+            (n, "CPUs visible in system counters")
+        } else if let Some(n) = affinity {
+            (n, "CPUs in the affinity mask")
+        } else {
+            (inventory.cpu.logical_cpus, "available workers")
+        };
+        if limit > 0.0 && limit < capacity as f64 {
             findings.push(PreflightFinding {
                 check: "environment.cgroup_cpu".into(),
                 severity: Severity::Warning,
                 message: format!(
-                    "A cgroup CPU limit of {limit:.2} CPU(s) is in effect while {cpus:.0} are \
-                     visible. Multi-core results will be capped by the limit, not the hardware."
+                    "A cgroup quota of {limit} CPUs applies with {capacity} {source}. \
+                     The quota can limit multi-core performance."
                 ),
                 blocking: false,
             });
@@ -429,6 +710,10 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
     }
 }
 
+fn incomplete_listeners(inventory: &Inventory) -> bool {
+    inventory.gaps.iter().any(|gap| gap.field == LISTENER_FIELD)
+}
+
 fn classify(
     max_safety: SafetyClass,
     production: ProductionLikelihood,
@@ -454,7 +739,9 @@ fn classify(
     };
     // Anything above observational on a machine that looks live is a
     // production risk, regardless of the module's own classification.
-    if production == ProductionLikelihood::Likely && max_safety > SafetyClass::Observational {
+    if max_safety > SafetyClass::Observational
+        && (production == ProductionLikelihood::Likely || incomplete_listeners(inventory))
+    {
         return RiskClass::ProductionRisk;
     }
     // A machine already under heavy load cannot produce a usable measurement.
@@ -481,11 +768,12 @@ mod tests {
     ) -> PreflightInput<'a> {
         PreflightInput {
             inventory,
+            thermals: CpuThermals::default(),
             registry,
             modules,
             profile: Profile::Quick,
             params,
-            state_dir,
+            state_dir: Some(state_dir),
             force: false,
             cycle_target: None,
         }
@@ -508,11 +796,15 @@ mod tests {
 
     /// Params carrying a scratch directory, as a real run always has.
     fn quick_params(state_dir: &std::path::Path) -> ModuleParams {
-        ModuleParams::for_profile(Profile::Quick).with_scratch_dir(state_dir.join("scratch"))
+        let mut params =
+            ModuleParams::for_profile(Profile::Quick).with_scratch_dir(state_dir.join("scratch"));
+        params.facts.free_scratch_bytes = Some(4 << 30);
+        params
     }
 
     fn quiet_inventory() -> Inventory {
         let mut inv = Inventory::collect();
+        inv.gaps.retain(|gap| gap.field != LISTENER_FIELD);
         inv.platform.load1 = Some(0.0);
         inv.memory.swap_total_bytes = 0;
         inv.memory.swap_free_bytes = 0;
@@ -622,6 +914,117 @@ mod tests {
         }
     }
 
+    #[test]
+    fn preflight_distinguishes_a_critical_package_from_missing_thresholds() {
+        let registry = Registry::builtin();
+        let dir = std::env::temp_dir();
+        let modules = registry.modules_for_profile(Profile::Quick);
+        let inventory = quiet_inventory();
+        let params = quick_params(&dir);
+        for (temp, margin, critical) in [
+            (Some(88.0), Some(0.0), true),
+            (Some(72.0), Some(-0.2), true),
+            (Some(87.0), Some(1.0), false),
+            (Some(100.0), None, true),
+            (None, None, false),
+        ] {
+            let mut request = input(&inventory, &registry, &modules, &dir, &params);
+            request.thermals = CpuThermals {
+                cpu_temp_c: temp,
+                cpu_critical_margin_c: margin,
+                cpu_critical_margin_partial: true,
+            };
+            request.force = true;
+            let result = run(&request);
+            assert_eq!(
+                result
+                    .findings
+                    .iter()
+                    .any(|f| f.check == "cpu.thermal" && f.blocking),
+                critical
+            );
+            assert!(result
+                .findings
+                .iter()
+                .any(|f| f.check == "cpu.thermal_coverage"));
+            if critical {
+                assert!(!result.passed);
+            }
+        }
+    }
+
+    #[test]
+    fn worker_floor_includes_the_reserve_frozen_by_the_real_run_plan() {
+        let registry = Registry::builtin();
+        let plan = crate::runner::RunPlan::resolve(
+            &registry,
+            Profile::Quick,
+            Some(vec![ModuleId::new("memory.bandwidth").unwrap()]),
+            None,
+        )
+        .unwrap();
+        let mut inv = quiet_inventory();
+        inv.memory.total_bytes = 8 << 30;
+        inv.memory.available_bytes = 4 << 30;
+        inv.platform.cgroup_mem_limit_bytes = Some(2 << 30);
+        inv.platform.cgroup_mem_unresolved = false;
+        for workers in [256, 1024] {
+            inv.cpu.logical_cpus = workers;
+            let minimum =
+                darcbench_modules::memory_bandwidth::Plan::minimum_available_bytes(workers);
+            let mut params = ModuleParams::for_profile(Profile::Quick);
+            params.threads = workers;
+            let modules = [ModuleId::new("memory.bandwidth").unwrap()];
+            let evidence = EvidencePlan::new(&modules, &registry, &params).for_run(None);
+            // Invert ceil(15n/16) >= minimum.
+            // The two reservations overlap. Only the larger one binds.
+            let reserve = (minimum - 1) / 15;
+            let boundary = minimum + reserve.max(evidence.memory);
+            for available in [minimum, boundary - 1, boundary, boundary + 1] {
+                inv.platform.cgroup_mem_available_bytes = Some(available).into();
+                let preview = plan.preview(
+                    &registry,
+                    &std::env::temp_dir(),
+                    &inv,
+                    CpuThermals::default(),
+                );
+                let blocked = preview
+                    .findings
+                    .iter()
+                    .any(|f| f.check == "memory.worker_budget" && f.blocking);
+                assert_eq!(
+                    blocked,
+                    available < boundary,
+                    "workers {workers}, available {available}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn memory_preflight_checks_the_worker_floor_at_the_exact_boundary() {
+        let registry = Registry::builtin();
+        let dir = std::env::temp_dir();
+        let modules = registry.modules_for_profile(Profile::Quick);
+        let mut params = quick_params(&dir);
+        params.threads = 32;
+        let minimum = darcbench_modules::memory_bandwidth::Plan::minimum_available_bytes(32);
+        let evidence = EvidencePlan::new(&modules, &registry, &params).for_run(None);
+        let required = minimum + evidence.memory;
+        for available in [minimum - 1, minimum, required - 1, required] {
+            let mut inventory = quiet_inventory();
+            inventory.memory.available_bytes = available;
+            let result = run(&input(&inventory, &registry, &modules, &dir, &params));
+            assert_eq!(
+                result
+                    .findings
+                    .iter()
+                    .any(|f| f.check == "memory.worker_budget" && f.blocking),
+                available < required
+            );
+        }
+    }
+
     /// Preflight exists to show an operator what a run costs before it starts,
     /// and memory is a cost. A module that quietly takes a large share of a
     /// live host's memory is exactly the surprise this screen prevents.
@@ -678,6 +1081,265 @@ mod tests {
             if !disclosed {
                 assert!(!refused, "an undisclosed share must never block");
             }
+        }
+    }
+
+    #[test]
+    fn even_a_single_pass_needs_room_to_commit_the_evidence() {
+        let inv = quiet_inventory();
+        let registry = Registry::builtin();
+        let modules = [ModuleId::new("cpu.mixed").unwrap()];
+        let dir = std::env::temp_dir();
+        let params = ModuleParams::for_profile(Profile::Quick);
+        let input = input(&inv, &registry, &modules, &dir, &params);
+        let plan = EvidencePlan::new(&modules, &registry, &params);
+        let cost = plan.cost(1, plan.pass_seconds);
+        for memory_backed in [false, true] {
+            for (free, blocked) in [
+                (None, true),
+                (Some(MIN_FREE_BYTES + (512 << 10)), true),
+                (Some(MIN_FREE_BYTES + cost.output - 1), true),
+                (Some(MIN_FREE_BYTES + cost.output), false),
+            ] {
+                let results = ResultsSpace {
+                    free,
+                    memory_backed,
+                };
+                let check = check(&input, results);
+                assert_eq!(
+                    check
+                        .findings
+                        .iter()
+                        .any(|f| f.blocking && f.check == "storage.results_space"),
+                    blocked
+                );
+                assert_eq!(check.estimated_peak_memory_bytes, plan.peak(cost, results));
+                assert_eq!(check.estimated_write_volume_bytes, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn long_cpu_runs_budget_evidence_and_disclose_separate_transfer_limits() {
+        let mut inv = quiet_inventory();
+        let registry = Registry::builtin();
+        let modules = [ModuleId::new("cpu.mixed").unwrap()];
+        let dir = std::env::temp_dir();
+        let mut params = ModuleParams::for_profile(Profile::Endurance);
+        params.threads = 1;
+        inv.memory.available_bytes = 64 << 20;
+        inv.platform.cgroup_mem_unresolved = false;
+        inv.platform.cgroup_mem_limit_bytes = Some(64 << 20);
+        inv.platform.cgroup_mem_available_bytes = Some(64 << 20).into();
+        let evaluate = |minutes| {
+            run(&cycling_input(
+                &inv, &registry, &modules, &dir, &params, minutes,
+            ))
+        };
+        let short = evaluate(2);
+        let hour = evaluate(60);
+        let day = evaluate(1440);
+        assert_eq!(day.estimated_duration_s, 86_400);
+        assert_eq!(day.estimated_write_volume_bytes, 0);
+        assert_eq!(day.estimated_network_bytes, 0);
+        assert!(short.estimated_peak_memory_bytes < hour.estimated_peak_memory_bytes);
+        assert!(hour.estimated_peak_memory_bytes < day.estimated_peak_memory_bytes);
+        assert!(!short
+            .findings
+            .iter()
+            .any(|f| f.blocking && f.check == "memory.allocation"));
+        assert!(!day.passed);
+        assert!(day
+            .findings
+            .iter()
+            .any(|f| f.blocking && f.check == "memory.allocation"));
+        for code in ["run.private_upload_size", "run.batch_size"] {
+            assert!(!short.findings.iter().any(|f| f.check == code));
+            assert!(day.findings.iter().any(|f| f.check == code && !f.blocking));
+        }
+    }
+
+    #[test]
+    fn state_and_scratch_are_checked_on_their_own_filesystems() {
+        let gib = 1 << 30;
+        for (state, scratch, failure) in [
+            (Some(20 * gib), Some(gib), Some("storage.scratch_space")),
+            (Some(20 * gib), None, Some("storage.scratch_space")),
+            (Some(3 * gib), Some(20 * gib), None),
+            (Some(3 * gib), Some(3 * gib), None),
+            (Some(gib), Some(20 * gib), Some("storage.free_space")),
+            (None, Some(20 * gib), Some("storage.free_space")),
+        ] {
+            let mut findings = Vec::new();
+            let plan = storage_mixed::Plan::for_free_space(scratch);
+            check_space(
+                &mut findings,
+                state,
+                Some(3 * gib),
+                0,
+                scratch,
+                plan.fixture_bytes,
+                Some(plan),
+            );
+            assert_eq!(findings.first().map(|f| f.check.as_str()), failure);
+            assert!(findings.iter().all(|f| f.blocking));
+        }
+        let mut findings = Vec::new();
+        check_space(
+            &mut findings,
+            Some(3 * gib),
+            Some(2 * gib),
+            0,
+            None,
+            0,
+            None,
+        );
+        assert!(findings.is_empty());
+        for runs in [None, Some(2 * gib - 1)] {
+            findings.clear();
+            check_space(
+                &mut findings,
+                Some(20 * gib),
+                runs,
+                0,
+                Some(20 * gib),
+                0,
+                None,
+            );
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].check, "storage.results_space");
+            assert!(findings[0].blocking);
+        }
+    }
+
+    #[test]
+    fn scratch_cost_follows_the_executable_plan_and_unknown_space_blocks() {
+        let registry = Registry::builtin();
+        let inv = quiet_inventory();
+        let modules = [ModuleId::new(storage_mixed::MODULE_ID).unwrap()];
+        let dir = std::env::temp_dir();
+        let mut params = quick_params(&dir);
+        let result = run(&input(&inv, &registry, &modules, &dir, &params));
+        assert_eq!(result.estimated_bytes_written, 512 << 20);
+        params.facts.free_scratch_bytes = None;
+        let mut request = input(&inv, &registry, &modules, &dir, &params);
+        request.force = true;
+        let result = run(&request);
+        assert!(!result.passed);
+        assert!(result
+            .findings
+            .iter()
+            .any(|f| f.check == "storage.scratch_space" && f.blocking));
+    }
+
+    #[test]
+    fn cpu_and_interpreters_reserve_memory_even_in_a_single_module_plan() {
+        let registry = Registry::builtin();
+        let dir = std::env::temp_dir();
+        let mut inv = quiet_inventory();
+        inv.memory.available_bytes = 192 << 20;
+        let mut params = quick_params(&dir);
+        params.threads = 128;
+        for (id, minimum) in [
+            ("cpu.mixed", 256),
+            ("node.runtime", 256),
+            ("php.runtime", 128),
+        ] {
+            let modules = [ModuleId::new(id).unwrap()];
+            let mut request = input(&inv, &registry, &modules, &dir, &params);
+            request.force = true;
+            let outcome = run(&request);
+            assert!(outcome.estimated_peak_memory_bytes >= minimum << 20);
+            assert!(!outcome.passed);
+            assert!(outcome
+                .findings
+                .iter()
+                .any(|f| f.check == "memory.allocation" && f.blocking));
+        }
+    }
+
+    #[test]
+    fn sequential_storage_and_deployment_need_the_larger_temporary_workspace() {
+        let registry = Registry::builtin();
+        let dir = std::env::temp_dir();
+        let mut params = quick_params(&dir);
+        let inv = quiet_inventory();
+        params.facts.free_scratch_bytes = Some(2352 << 20);
+        let mut modules = [
+            ModuleId::new("storage.mixed").unwrap(),
+            ModuleId::new("deployment.container").unwrap(),
+        ];
+        for _ in 0..2 {
+            let result = run(&input(&inv, &registry, &modules, &dir, &params));
+            assert_eq!(result.estimated_bytes_written, (294 + 176) << 20);
+            assert!(!result
+                .findings
+                .iter()
+                .any(|f| f.blocking && f.check == "storage.scratch_space"));
+            modules.reverse();
+        }
+    }
+
+    #[test]
+    fn engine_storage_is_disclosed_separately_from_scratch() {
+        let registry = Registry::builtin();
+        let dir = std::env::temp_dir();
+        let mut params = quick_params(&dir);
+        let inv = quiet_inventory();
+        for (id, free_mib, blocked) in [
+            ("wordpress.site", 1024, false),
+            ("deployment.container", 2048 + 47, true),
+            ("deployment.container", 2048 + 48, false),
+        ] {
+            let modules = [ModuleId::new(id).unwrap()];
+            params.facts.free_scratch_bytes = Some(free_mib << 20);
+            let outcome = run(&input(&inv, &registry, &modules, &dir, &params));
+            let requires_scratch = outcome
+                .findings
+                .iter()
+                .any(|f| f.check == "storage.scratch_space" && f.blocking);
+            assert_eq!(requires_scratch, blocked, "{id} {free_mib} MiB");
+            assert!(outcome
+                .findings
+                .iter()
+                .any(|f| f.check == "container.storage" && !f.blocking));
+            let declared = registry
+                .get(&modules[0])
+                .unwrap()
+                .manifest()
+                .max_bytes_written;
+            assert_eq!(outcome.estimated_bytes_written, declared);
+            assert!(outcome.estimated_write_volume_bytes >= declared);
+        }
+    }
+
+    #[test]
+    fn every_workload_declaring_scratch_space_reports_logical_writes() {
+        let registry = Registry::builtin();
+        let dir = std::env::temp_dir();
+        let params = quick_params(&dir);
+        let inv = quiet_inventory();
+        for id in registry.modules_for_profile(Profile::Deep) {
+            let module = registry.get(&id).unwrap();
+            let reservation = module.manifest().max_bytes_written;
+            if reservation == 0 {
+                continue;
+            }
+            let outcome = run(&input(
+                &inv,
+                &registry,
+                std::slice::from_ref(&id),
+                &dir,
+                &params,
+            ));
+            assert!(
+                outcome.estimated_write_volume_bytes >= outcome.estimated_bytes_written,
+                "{id}"
+            );
+            assert!(
+                outcome.findings.iter().any(|f| f.check == "storage.wear"),
+                "{id}"
+            );
         }
     }
 
@@ -759,9 +1421,14 @@ mod tests {
             !egress.blocking,
             "measuring the network is the point of a network module"
         );
+        assert!(egress.message.contains("HTTP responses"));
+        assert!(egress.message.contains("Actual traffic can be higher"));
+        assert!(egress.message.contains("standard-local"));
         // The operator of every reachable host is named. A disclosure that says
         // "some traffic will occur" is not a disclosure.
+        assert!(egress.message.contains("no retries"));
         for endpoint in darcbench_modules::network_endpoints::all() {
+            assert!(egress.message.contains(endpoint.host));
             assert!(
                 egress.message.contains(endpoint.operator),
                 "{} is reachable but its operator is not named in the disclosure: {}",
@@ -798,10 +1465,18 @@ mod tests {
             cycling.estimated_write_volume_bytes > once.estimated_write_volume_bytes,
             "flash endurance accumulates across cycles and must be estimated across them"
         );
+        let plan = EvidencePlan::new(&modules, &registry, &params);
+        let projection = plan.project(std::time::Duration::from_secs(3600));
+        let results = ResultsSpace::at(&dir.join("runs"));
         assert_eq!(
-            cycling.estimated_peak_memory_bytes, once.estimated_peak_memory_bytes,
-            "cycles run one after another, so the memory high-water mark is one cycle's"
+            once.estimated_peak_memory_bytes,
+            plan.peak(plan.for_run(None), results)
         );
+        assert_eq!(
+            cycling.estimated_peak_memory_bytes,
+            plan.peak(projection, results)
+        );
+        assert!(projection.memory > 0);
         assert_eq!(
             cycling.estimated_bytes_written, once.estimated_bytes_written,
             "the fixture is rewritten, not re-allocated: space needed does not accumulate"
@@ -852,6 +1527,39 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_listener_coverage_requires_review_before_load() {
+        let registry = Registry::builtin();
+        let mut inv = quiet_inventory();
+        inv.software.production_likelihood = ProductionLikelihood::Possible;
+        inv.software.listening_tcp_ports = vec![22];
+        inv.gaps.push(darcbench_inventory::Gap {
+            field: LISTENER_FIELD.into(),
+            reason: "IPv6 TCP listener table unreadable or incomplete".into(),
+        });
+        let modules = registry.modules_for_profile(Profile::Quick);
+        let dir = std::env::temp_dir();
+        let result = run(&input(&inv, &registry, &modules, &dir, &quick_params(&dir)));
+        assert_eq!(result.risk, RiskClass::ProductionRisk);
+        assert!(!result.passed);
+        assert!(result
+            .findings
+            .iter()
+            .any(|f| f.check == "system.listener_coverage"));
+        assert!(!result
+            .findings
+            .iter()
+            .any(|f| f.check == "system.production"));
+        assert_eq!(
+            classify(
+                SafetyClass::Observational,
+                inv.software.production_likelihood,
+                &inv
+            ),
+            RiskClass::Safe
+        );
+    }
+
+    #[test]
     fn a_live_looking_server_is_classified_production_risk() {
         let registry = Registry::builtin();
         let mut inv = quiet_inventory();
@@ -872,6 +1580,28 @@ mod tests {
             !result.passed,
             "a production-risk run must not start unattended"
         );
+    }
+
+    #[test]
+    fn a_rejected_state_directory_blocks_even_cpu_only_plans() {
+        let registry = Registry::builtin();
+        let inv = quiet_inventory();
+        let dir = std::env::temp_dir();
+        let modules = [ModuleId::new("cpu.mixed").unwrap()];
+        let params = ModuleParams::for_profile(Profile::Quick);
+        let mut plan = input(&inv, &registry, &modules, &dir, &params);
+        plan.state_dir = None;
+        plan.force = true;
+        let result = run(&plan);
+        assert!(!result.passed);
+        assert!(result
+            .findings
+            .iter()
+            .any(|f| f.blocking && f.check == "state.directory"));
+        assert!(!result
+            .findings
+            .iter()
+            .any(|f| f.check == "storage.free_space"));
     }
 
     #[test]
@@ -923,6 +1653,127 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.check == "environment.scope"));
+    }
+
+    #[test]
+    fn load_disclosures_keep_the_counter_scope_distinct_from_worker_capacity() {
+        let registry = Registry::builtin();
+        let modules = [ModuleId::new("cpu.mixed").unwrap()];
+        let dir = std::env::temp_dir();
+        let params = quick_params(&dir);
+        let mut inv = quiet_inventory();
+        inv.gaps.retain(|g| g.field != "platform.cgroup_cpu_limit");
+        inv.cpu.logical_cpus = 2;
+        inv.platform.load1 = Some(5.0);
+        inv.cpu.affinity_cpu_count = Some(8);
+        inv.cpu.proc_stat_cpu_count = Some(8);
+        let inspect =
+            |inventory: &Inventory| run(&input(inventory, &registry, &modules, &dir, &params));
+        let result = inspect(&inv);
+        assert_eq!(result.risk, RiskClass::ProductionRisk);
+        assert!(result.findings.iter().any(|f| f.check == "system.load"
+            && f.message.contains("2.50 per worker")
+            && f.message.contains("system-wide")));
+        let scope = |inventory: &Inventory| {
+            inspect(inventory)
+                .findings
+                .into_iter()
+                .find(|f| f.check == "environment.load_ceiling")
+        };
+        assert!(scope(&inv).is_none());
+        inv.cpu.proc_stat_cpu_count = None;
+        let warning = scope(&inv).unwrap();
+        assert!(warning.message.contains("remains active") && !warning.blocking);
+        inv.platform.cgroup_cpu_limit = Some(2.0);
+        let result = inspect(&inv);
+        assert!(scope(&inv).unwrap().message.contains("unavailable"));
+        assert!(result
+            .findings
+            .iter()
+            .any(|f| f.check == "environment.cgroup_cpu"
+                && f.message.contains("affinity")
+                && !f.message.contains("8 CPUs visible")));
+        inv.platform.cgroup_cpu_limit = None;
+        inv.cpu.proc_stat_cpu_count = Some(8);
+        inv.cpu.affinity_cpu_count = None;
+        assert!(scope(&inv).unwrap().message.contains("remains active"));
+        inv.cpu.affinity_cpu_count = Some(8);
+        inv.gaps.push(darcbench_inventory::Gap {
+            field: "platform.cgroup_cpu_limit".into(),
+            reason: "unreadable".into(),
+        });
+        assert!(scope(&inv).unwrap().message.contains("remains active"));
+    }
+
+    #[test]
+    fn only_cycling_requires_observable_cpu_allocation() {
+        let registry = Registry::builtin();
+        let modules = [ModuleId::new("cpu.mixed").unwrap()];
+        let dir = std::env::temp_dir();
+        let mut inv = quiet_inventory();
+        inv.platform.cgroup_cpu_limit = None;
+        inv.gaps.push(darcbench_inventory::Gap {
+            field: "platform.cgroup_cpu_limit".into(),
+            reason: "permission denied".into(),
+        });
+        let one = run(&input(&inv, &registry, &modules, &dir, &quick_params(&dir)));
+        assert!(one
+            .findings
+            .iter()
+            .any(|f| f.check == "environment.cgroup_cpu" && !f.blocking));
+        inv.cpu.affinity_cpu_ids = None;
+        inv.cpu.affinity_cpu_count = None;
+        let unreadable = run(&input(&inv, &registry, &modules, &dir, &quick_params(&dir)));
+        for check in ["environment.cpu_affinity", "environment.cgroup_cpu"] {
+            assert!(unreadable.findings.iter().any(|f| {
+                f.check == check
+                    && !f.blocking
+                    && f.severity == Severity::Warning
+                    && f.message.contains("degraded")
+            }));
+        }
+        let params = ModuleParams::for_profile(Profile::Endurance);
+        let repeated = run(&cycling_input(&inv, &registry, &modules, &dir, &params, 2));
+        assert!(!repeated.passed);
+        for check in ["environment.cpu_affinity", "environment.cgroup_cpu"] {
+            assert!(repeated
+                .findings
+                .iter()
+                .any(|f| f.check == check && f.blocking));
+        }
+    }
+
+    #[test]
+    fn a_quota_already_reflected_in_parallelism_is_still_disclosed() {
+        let registry = Registry::builtin();
+        let mut inv = quiet_inventory();
+        inv.cpu.logical_cpus = 2;
+        inv.cpu.affinity_cpu_count = Some(8);
+        inv.cpu.proc_stat_cpu_count = Some(64);
+        inv.platform.cgroup_cpu_limit = Some(2.0);
+        let modules = registry.modules_for_profile(Profile::Quick);
+        let dir = std::env::temp_dir();
+        let result = run(&input(&inv, &registry, &modules, &dir, &quick_params(&dir)));
+        for check in ["environment.cgroup_cpu", "environment.cpu_affinity"] {
+            assert!(result
+                .findings
+                .iter()
+                .any(|f| f.check == check && f.message.contains("64")));
+        }
+    }
+
+    #[test]
+    fn a_small_positive_quota_is_never_previewed_as_zero() {
+        let registry = Registry::builtin();
+        let mut inv = quiet_inventory();
+        inv.platform.cgroup_cpu_limit = Some(0.001);
+        let modules = registry.modules_for_profile(Profile::Quick);
+        let dir = std::env::temp_dir();
+        let result = run(&input(&inv, &registry, &modules, &dir, &quick_params(&dir)));
+        assert!(result
+            .findings
+            .iter()
+            .any(|f| { f.check == "environment.cgroup_cpu" && f.message.contains("0.001 CPUs") }));
     }
 
     #[test]

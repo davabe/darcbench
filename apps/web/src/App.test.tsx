@@ -1,7 +1,10 @@
-import { render, screen } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
-import type { AgentMeta, ProfileInfo } from './types';
+import type { AgentMeta, PreflightCompleted, ProfileInfo } from './types';
+import { preflightCompleted, runCreated, telemetry } from './test/events';
+import fallbackHtml from '../../../crates/darcbench-agent/ui/fallback.html?raw';
+import fallbackJs from '../../../crates/darcbench-agent/ui/fallback.js?raw';
 
 const META: AgentMeta = {
   product: 'DARCBench',
@@ -17,6 +20,7 @@ const META: AgentMeta = {
 const PROFILES: ProfileInfo[] = [
   { key: 'web', standard: true, nominal_minutes: [8, 15], modules: [], available: false },
   { key: 'standard', standard: true, nominal_minutes: [10, 20], modules: ['cpu.mixed'], available: true },
+  { key: 'quick', standard: true, nominal_minutes: [1, 2], modules: ['storage.mixed'], available: true },
 ];
 
 function json(body: unknown, status = 200) {
@@ -24,9 +28,12 @@ function json(body: unknown, status = 200) {
 }
 
 /** The agent, as far as the dashboard's startup can see it. */
-function agent({ sessionStatus = 200 } = {}) {
-  return vi.fn(async (input: RequestInfo | URL) => {
-    const path = String(input).split('?')[0];
+function agent({ sessionStatus = 200, active = false, inventory = null as object | null,
+  capacity = undefined as object | undefined,
+  preview = preflightCompleted(0) as PreflightCompleted,
+  startStatus = 202, previewStatus = 200 } = {}) {
+  return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), window.location.href).pathname.replace(/^\/darcbench\//, '/');
     switch (path) {
       case '/api/v1/session':
         return sessionStatus === 200
@@ -37,9 +44,15 @@ function agent({ sessionStatus = 200 } = {}) {
       case '/api/v1/profiles':
         return json({ profiles: PROFILES });
       case '/api/v1/inventory':
-        return json({ inventory: null, redacted: true, performance_digest: '' });
+        return json({ inventory, memory_capacity: capacity, redacted: true, performance_digest: '' });
+      case '/api/v1/preflight':
+        return previewStatus === 200 ? json(preview) : json({ message: 'Plan rejected' }, previewStatus);
       case '/api/v1/runs':
-        return json({ runs: [] });
+        if (init?.method === 'POST') {
+          return startStatus === 202 ? json({ run_id: runCreated(0).run_id }, startStatus)
+            : json({ message: 'Already running' }, startStatus);
+        }
+        return json({ runs: active ? [{ run_id: runCreated(0).run_id, state: 'running', profile: 'quick' }] : [] });
       default:
         return json({ code: 'not_found', message: path }, 404);
     }
@@ -58,15 +71,62 @@ beforeEach(() => {
 });
 
 describe('startup', () => {
+  it.each([
+    [0.001, [{ quota_us: 1000, period_us: 1000000 }], false, '0.001 CPU'],
+    [null, [], false, 'No visible limit'],
+    [null, undefined, true, 'Unresolved'],
+    [null, undefined, false, 'Not recorded'],
+  ] as const)('separates CPU workers, placement, counter scope and quota (%s, %j, %s)', async (quota, budgets, gap, label) => {
+    vi.stubGlobal('fetch', agent({ inventory: {
+      platform: { scope: 'container', cgroup_cpu_limit: quota, cgroup_cpu_budgets: budgets },
+      cpu: { logical_cpus: 1, affinity_cpu_count: 8, proc_stat_cpu_count: 64, physical_cores: 4 },
+      memory: { total_bytes: 2 ** 30 }, software: { production_signals: [] },
+      gaps: gap ? [{ field: 'platform.cgroup_cpu_limit' }] : [],
+    } }));
+    await renderApp();
+    await screen.findByText('This machine');
+    const fact = (name: string) => screen.getByText(name).nextElementSibling?.textContent;
+    expect(fact('Worker limit')).toBe('1');
+    expect(fact('Allowed logical CPUs')).toBe('8');
+    expect(fact('System CPU counters')).toBe('64');
+    expect(fact('Physical cores')).toBe('4');
+    expect(fact('cgroup CPU limit')).toBe(label);
+    expect(fact('Visible RAM')).toBe('1.0 GiB');
+    expect(fact('cgroup RAM cap')).toBe('Not recorded');
+    expect(fact('RAM headroom')).toBe('Unavailable');
+  });
+
+  it.each([
+    ['limited', 256 * 2 ** 20, 127 * 2 ** 20, '256.0 MiB', '127.0 MiB'],
+    ['limited', 0, 0, '0 bytes', '0 bytes'],
+    ['limited', 2 ** 20, null, '1.0 MiB', 'Unavailable'],
+    ['unresolved', null, null, 'Unresolved', 'Unavailable'],
+    ['no_visible_limit', null, 4 * 2 ** 30, 'No visible limit', '4.0 GiB'],
+  ] as const)('separates visible RAM, cap and snapshot headroom (%s, %s)', async (status, cap, remaining, label, free) => {
+    vi.stubGlobal('fetch', agent({
+      inventory: { platform: { scope: 'container' }, cpu: { logical_cpus: 1 },
+        memory: { total_bytes: 8 * 2 ** 30 }, software: { production_signals: [] }, gaps: [] },
+      capacity: { visible_total_bytes: 8 * 2 ** 30, cgroup_status: status, cgroup_limit_bytes: cap, headroom_bytes: remaining },
+    }));
+    await renderApp();
+    await screen.findByText('This machine');
+    const fact = (name: string) => screen.getByText(name).nextElementSibling?.textContent;
+    expect(fact('Visible RAM')).toBe('8.0 GiB');
+    expect(fact('cgroup RAM cap')).toBe(label);
+    expect(fact('RAM headroom')).toBe(free);
+    expect(screen.getByText(/before benchmark reserves/)).toBeTruthy();
+  });
+
   it('exchanges the token for a session before anything else, then scrubs it from the URL', async () => {
-    window.history.replaceState({}, '', '/?token=s3cret');
+    window.history.replaceState({}, '', '/#token=s3cret');
     const fetchMock = agent();
     vi.stubGlobal('fetch', fetchMock);
 
     await renderApp();
     await screen.findByText('Run control');
 
-    expect(String(fetchMock.mock.calls[0]?.[0])).toBe('/api/v1/session?token=s3cret');
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe('./api/v1/session');
+    expect(window.location.hash).toBe('');
     expect(window.location.search).toBe('');
   });
 
@@ -76,7 +136,10 @@ describe('startup', () => {
 
     await renderApp();
 
-    expect((await screen.findByRole('alert')).textContent).toContain('Not authenticated');
+    const message = (await screen.findByRole('alert')).textContent;
+    expect(message).toContain('Not authenticated');
+    expect(message).toContain('fixed token');
+    expect(message).not.toContain('wrong');
     expect(window.location.search).toBe('?token=wrong');
   });
 
@@ -100,5 +163,155 @@ describe('startup', () => {
     expect((await screen.findByText('Provisional scoring model.')).closest('[role="note"]')?.textContent).toContain(
       'dbs/0.2.0-dev',
     );
+  });
+});
+
+// Exercise both consoles against the same protocol responses. The fallback
+// script runs against an isolated DOM, never the live document or an agent.
+describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
+  let doc: Document;
+  let streams: string[];
+  let stream: EventTarget;
+  const button = (name: string) => Array.from(doc.querySelectorAll('button')).find((b) => b.textContent === name)!;
+  const check = () => button('Check preflight');
+  const start = () => button('Start benchmark');
+  const ack = () => doc.querySelector<HTMLInputElement>('input[type=checkbox]:not(:disabled)');
+  const profile = () => doc.querySelector<HTMLSelectElement>('#profile')!;
+
+  async function setup(options: Parameters<typeof agent>[0], token = true) {
+    streams = [];
+    vi.stubGlobal('EventSource', class extends EventTarget {
+      constructor(url: string) {
+        super();
+        stream = this;
+        streams.push(new URL(url, window.location.href).pathname);
+      }
+      close() {}
+    });
+    window.history.replaceState({}, '', '/darcbench/' + (token ? '?token=secret' : ''));
+    const mock = agent(options);
+    vi.stubGlobal('fetch', mock);
+    if (consoleName === 'dashboard') {
+      await renderApp();
+      doc = document;
+      await screen.findByText('Run control');
+    } else {
+      const frame = document.body.appendChild(document.createElement('iframe'));
+      onTestFinished(() => frame.remove());
+      doc = frame.contentDocument!;
+      doc.body.innerHTML = new DOMParser().parseFromString(fallbackHtml, 'text/html').body.innerHTML;
+      new Function('document', fallbackJs)(doc);
+      doc.dispatchEvent(new Event('DOMContentLoaded'));
+      expect(doc.querySelector('script')?.getAttribute('src')).toBe('./__darcbench/fallback.js');
+    }
+    await waitFor(() => expect(profile().value).toBe(options?.active ? 'quick' : 'standard'));
+    const plans = (name: string) => mock.mock.calls.filter(([url, init]) =>
+      String(url).endsWith('/' + name) && init?.method === 'POST',
+    ).map(([, init]) => JSON.parse(String(init?.body)));
+    return plans;
+  }
+
+  it('keeps missing CPU, memory and load separate from real zeroes', async () => {
+    await setup({ active: true });
+    await waitFor(() => expect(streams.length).toBeGreaterThan(0));
+    const show = (data: ReturnType<typeof telemetry>) => {
+      act(() => {
+        stream.dispatchEvent(new MessageEvent('module.telemetry', { data: JSON.stringify(data) }));
+      });
+    };
+    const value = (name: string) => {
+      const label = Array.from(doc.querySelectorAll('.tile-label, .tile .k')).find(e => e.textContent === name);
+      return label?.nextElementSibling?.textContent?.replace(/\s/g, '');
+    };
+    show({ ...telemetry(0, 0), cpu_unavailable: true });
+    await waitFor(() => expect(value('CPU busy')).toBe('—'));
+    expect(value('Residual CPU')).toBe('—');
+    expect(value('CPU steal')).toBe('—');
+    show({ ...telemetry(1, 97), cpu_external_unavailable: true });
+    await waitFor(() => expect(value('CPU busy')).toBe('97.0%'));
+    expect(value('Residual CPU')).toBe('—');
+    show(telemetry(2, 45));
+    await waitFor(() => expect(value('Residual CPU')).toBe('0.0%'));
+    show({ ...telemetry(3), load1: 0, mem_total_bytes: 0, mem_used_bytes: 0,
+      procfs: { load1: false, memory: false, swap: true } });
+    await waitFor(() => expect(value('Load 1m')).toBe('—'));
+    expect(value('Visible memory used')).toBe('—');
+    show({ ...telemetry(4), load1: 0, mem_total_bytes: 2 ** 30, mem_used_bytes: 0,
+      procfs: { load1: true, memory: true, swap: false } });
+    await waitFor(() => expect(value('Load 1m')).toBe('0.00'));
+    expect(value('Visible memory used')).toMatch(/^0\.0GiB/);
+    show({ ...telemetry(5), mem_total_bytes: 2 ** 30, mem_used_bytes: 4096 });
+    await waitFor(() => expect(value('Visible memory used')).toMatch(/^<0\.1GiB/));
+  });
+
+  const warning: PreflightCompleted = {
+    ...preflightCompleted(0, false),
+    findings: [{ check: 'production', message: 'Live traffic detected', severity: 'warning', blocking: false }],
+  };
+
+  it('presents resource estimates before starting and never forces a passing check', async () => {
+    const plans = await setup({ preview: {
+      ...preflightCompleted(0), estimated_bytes_written: 8 * 2 ** 20,
+      estimated_write_volume_bytes: 64 * 2 ** 20, estimated_network_bytes: 5 * 2 ** 20,
+      estimated_peak_memory_bytes: 16 * 2 ** 20,
+    } });
+    expect(start().disabled).toBe(true);
+    fireEvent.click(check());
+    await waitFor(() => expect(start().disabled).toBe(false));
+    expect(plans('preflight')).toEqual([{ profile: 'standard', force: false }]);
+    expect(plans('runs')).toEqual([]);
+    for (const value of [8, 64, 5, 16]) expect(doc.body.textContent).toContain(`${value}.0 MiB`);
+    expect(doc.body.textContent).not.toContain('Nothing is written');
+    expect(ack()).toBeNull();
+    fireEvent.click(start());
+    await waitFor(() => expect(streams).toEqual([`/darcbench/api/v1/runs/${runCreated(0).run_id}/events`]));
+    expect(plans('runs')).toEqual([{ profile: 'standard', force: false }]);
+  });
+
+  it('limits consent to one checked plan and consumes it even on a failed start', async () => {
+    const plans = await setup({ preview: warning, startStatus: 409 });
+    fireEvent.click(check());
+    await waitFor(() => expect(ack()?.checked).toBe(false));
+    expect(start().disabled).toBe(true);
+    fireEvent.click(ack()!);
+    expect(start().disabled).toBe(false);
+    fireEvent.change(profile(), { target: { value: 'quick' } });
+    expect(start().disabled).toBe(true);
+    fireEvent.click(check());
+    await waitFor(() => expect(ack()?.checked).toBe(false));
+    expect(plans('preflight').at(-1)).toEqual({ profile: 'quick', force: false });
+    fireEvent.click(ack()!);
+    fireEvent.click(start());
+    await waitFor(() => expect(check().disabled).toBe(false));
+    expect(plans('runs')).toEqual([{ profile: 'quick', force: true }]);
+    expect(start().disabled).toBe(true);
+    fireEvent.click(check());
+    await waitFor(() => expect(ack()?.checked).toBe(false));
+  });
+
+  it('never offers to override a blocker', async () => {
+    const plans = await setup({ preview: { ...warning, findings: [
+      ...warning.findings, { check: 'memory', message: 'Insufficient memory', severity: 'error', blocking: true },
+    ] } });
+    fireEvent.click(check());
+    await waitFor(() => expect(doc.body.textContent).toContain('Insufficient memory'));
+    expect(ack()).toBeNull();
+    expect(start().disabled).toBe(true);
+    expect(plans('runs')).toEqual([]);
+  });
+
+  it('fails closed when the plan is rejected', async () => {
+    await setup({ previewStatus: 400 });
+    fireEvent.click(check());
+    await waitFor(() => expect(doc.body.textContent).toContain('Plan rejected'));
+    expect(start().disabled).toBe(true);
+  });
+
+  it.each([false, true])('rejoins a run on reload, token present %s', async (token) => {
+    await setup({ active: true }, token);
+    await waitFor(() => expect(streams).toHaveLength(1));
+    expect(start().disabled).toBe(true);
+    expect(button('Cancel').disabled).toBe(!token);
+    if (!token) expect(doc.body.textContent).toContain('Read-only session');
   });
 });

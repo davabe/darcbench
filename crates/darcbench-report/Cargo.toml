@@ -9,11 +9,11 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+rustix.workspace = true
 darcbench-protocol.workspace = true
 darcbench-inventory.workspace = true
 darcbench-scoring.workspace = true
 base64.workspace = true
-chrono.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
 hex.workspace = true

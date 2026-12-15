@@ -20,11 +20,11 @@
 # under test.
 set -uo pipefail
 
-cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 
 missing=0
 
-while IFS= read -r md; do
+while IFS= read -r -d '' md; do
   dir=$(dirname "$md")
   while IFS= read -r link; do
     [ -n "$link" ] || continue
@@ -33,8 +33,8 @@ while IFS= read -r md; do
            | sed 's/^](//; s/)$//' \
            | grep -vE '^(https?:|mailto:|#)' \
            | sed 's/#.*//')
-done < <(find . -name '*.md' -not -path './.git/*' -not -path '*/node_modules/*' \
-           -not -path './.toolchain/*' -not -path './target/*')
+done < <(find . -type f -name '*.md' -not -path './.git/*' -not -path '*/node_modules/*' \
+           -not -path './.toolchain/*' -not -path './target/*' -print0)
 
 # Vendored and generated trees are excluded the way the Markdown pass above
 # already excludes them. Without this the scan reads every TypeScript file under
@@ -51,9 +51,15 @@ done < <(find . -name '*.md' -not -path './.git/*' -not -path '*/node_modules/*'
 # example path written out in full here would be reported as missing. That is
 # not a bug in the check - the check has no way to know a path is an example -
 # but it is a trap worth naming.
-while IFS= read -r path; do
-  [ -e "$path" ] || { echo "broken path reference in source: $path" >&2; missing=1; }
-done < <(grep -ohrE '\b(docs|crates|apps|scripts|benchmarks|fixtures)/[A-Za-z0-9._/-]+\.(md|rs|ts|tsx|json|toml|sh|html)\b' \
+while IFS=: read -r source path; do
+  # Rust includes are relative to the source file. Keep the full path
+  # through parent directories when one crate uses another's fixture.
+  case "$path" in
+    ../*|fixtures/*) candidate="${source%/*}/$path" ;;
+    *) candidate="$path" ;;
+  esac
+  [ -f "$candidate" ] || { echo "broken path reference in source: $source -> $path" >&2; missing=1; }
+done < <(grep -oHrE '((\.\./)+([A-Za-z0-9._-]+/)*fixtures|\b(docs|crates|apps|scripts|benchmarks|fixtures))/[A-Za-z0-9._/-]+\.(md|rs|ts|tsx|json|toml|sh|html)\b' \
            --include='*.rs' --include='*.sh' --include='*.toml' \
            --include='*.ts' --include='*.tsx' \
            --exclude-dir=node_modules --exclude-dir=dist \

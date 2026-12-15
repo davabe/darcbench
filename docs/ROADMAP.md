@@ -1,5 +1,45 @@
 # Roadmap
 
+## Candidate status on 15 December 2026
+
+**0.3.0-rc.1 is ready for controlled field evaluation when the checks
+on that exact revision pass.** No public ranking, physical reference,
+production deployment or stable release is implied. Use
+[session continuity](SESSION-CONTINUITY.md) for the next handoff.
+
+| Area | Implemented in the candidate | Remaining decision or evidence |
+| --- | --- | --- |
+| CPU and memory | `cpu.mixed@1.2.1`, `memory.bandwidth@4.0.0`, calibrated work, bounded adaptive sampling, effective CPU allocation, working sets and cache-domain evidence | Compare repeated physical observations across architectures, NUMA placements and ISA eligibility |
+| Storage | `storage.mixed@3.1.3`, descriptor-bound scratch, write limits, supported MD RAID1, QD1 latency ranks and retention sensitivity | Repeat controlled comparisons with fio under matched media, cache, sync and concurrency conditions |
+| Network | `network.transfer@4.0.0`, bounded and paced responses, route evidence and explicit failure accounting | Separate route variability from capacity under controlled endpoints and multiple locations |
+| Web and applications | Loopback Web, independent load generation, interpreter CPU observations, service-level evidence, database tails and deployment phases | Compare loopback transfer sensitivity and externally driven service capacity on dedicated hardware |
+| Endurance | Retained cycle windows, incomplete attempts, thermal margins, pressure, CPU and memory allocation checks | Repeat extended tests on provisioned hosts. A declining series alone cannot diagnose credits, cooling or another tenant |
+| Verification | Versioned sample evidence, score reconstruction, event replay, private history and offline comparison | Treat calibration, operator identity and server attestation as distinct requirements |
+| Distribution | Pinned Linux builds, target inventories, native archive checks and a supervised offline field kit | Confirm CI on the merge commit. Independent build reproduction and a tagged public release remain separate tasks |
+
+### Next physical milestones
+
+1. Run the [field study](FIELD-STUDY.md) on at least five different
+   authorised physical hosts. Keep every attempt and report first-seven
+   versus final medians by host and metric. No external workloads are needed.
+2. Replicate unstable cases with a counterbalanced order. Separate the
+   effects of frequency, worker lifetime, NUMA placement, adaptive work
+   and background activity. Review drift in both directions.
+3. Resolve category stability, SHA weighting and loopback sensitivity
+   with held-out application workloads. Recompute proposed models against
+   the [historical corpus](../corpus/2026-08/) without overwriting results.
+4. Qualify the separate [DARC-REF-1 campaign](CALIBRATION-RUNBOOK.md).
+   Three matching hosts from at least two vendors must complete ten
+   full Deep runs each under approved conditions. The provisional
+   `dbs/0.2.0-dev` model cannot produce a validated public score.
+
+## Historical phase record
+
+The phase entries below preserve the versions, estimates and hypotheses
+at each implementation milestone. For current behaviour use the
+[module catalogue](BENCHMARK-MODULE-SPEC.md), [methodology](BENCHMARK-METHODOLOGY.md)
+and [scoring contracts](SCORING-SYSTEM.md).
+
 Estimates are in **engineer-weeks (ew)** for one experienced full-stack engineer,
 because no team size is known. Complexity is S/M/L/XL. No dates: they would be
 fiction.
@@ -45,9 +85,9 @@ so.
 | Deliverable | Complexity | Estimate |
 |---|---|---|
 | ✅ `memory.bandwidth` — sequential, random, latency, cache-sized working sets | M | 2 ew |
-| ✅ `storage.mixed` — queue depths, tail latency, fsync, steady state | L | 4 ew |
+| ✅ `storage.mixed` — queue depths, tail latency, fsync, short-run retention | L | 4 ew |
 | ✅ `network.transfer` — multi-endpoint, IPv4/IPv6, jitter, DNS/TCP/TLS/TTFB (loss deferred) | L | 3 ew |
-| ✅ Endurance profile: throttling, burst-credit and noisy-neighbour detection | M | 2 ew |
+| ✅ Endurance profile with sustained capacity and degradation diagnostics | M | 2 ew |
 | ✅ Watchdog, max runtime, thermal guard, load ceiling, transfer ceiling | M | 1.5 ew |
 | ✅ SQLite run index, comparison queries, retention policy | M | 1.5 ew |
 | **DARC-REF-1 calibration on physical hardware** | L | 3 ew + hardware |
@@ -58,18 +98,21 @@ adds [bounded adaptive sampling](BENCHMARK-METHODOLOGY.md#dynamic-repetition-for
 for standard and deep. The engine keeps all observations and reserves the
 maximum repetition budget at preflight. The scoring model is unchanged.
 
-**Delivered so far:** `memory.bandwidth@1.0.0` — thirteen metrics across seven
+**Delivered so far:** `memory.bandwidth@2.0.1` — thirteen metrics across seven
 access patterns, working sets sized from the host's own cache topology at four
 times last-level cache and capped at 25% of available memory, with a
 cache-contamination downgrade when the budget cannot afford a credible one. The
 Memory category now produces a score, so the balance visualisation has more
 than one axis to draw.
 
-Then `storage.mixed@1.0.0` — ten metrics: sequential and 4K random read/write
+Then `storage.mixed@2.0.0` — ten metrics: sequential and 4K random read/write
 at queue depths 1 and 16, a 70/30 mixed shape, p99 tail latency and fsync cost,
 against a regular file opened `O_DIRECT` so the result describes the device and
-not the page cache. Every safety rule in BENCHMARK-METHODOLOGY.md is enforced
-mechanically rather than by convention — see the module's own documentation.
+not the page cache. Version 2 uses distinct deterministic high-entropy data for
+fixture creation and measured writes, so transparent compression or fixed-block
+deduplication cannot manufacture throughput. Every safety rule in
+BENCHMARK-METHODOLOGY.md is enforced mechanically rather than by convention —
+see the module's own documentation.
 
 **A deviation worth stating:** this deliverable listed "fio adapter", and fio's
 *methodology* is what the module follows (`direct=1`, warm-up before recording,
@@ -80,7 +123,7 @@ on most hosts — the exact condition Phase 2 exists to escape. An fio adapter i
 still worth adding as a cross-check and as a route to io_uring queue depths; it
 is now an enrichment rather than the foundation.
 
-Then `network.transfer@1.0.0` — seven metrics: DNS resolution, TCP connect,
+Then `network.transfer@2.0.0` — seven metrics: DNS resolution, TCP connect,
 connect jitter, TLS handshake, time to first byte, and download throughput over
 one stream and over four. The four connection phases are timed separately and
 never rolled into one number, because they fail for different reasons and have
@@ -150,30 +193,21 @@ quotas over an hour are a real gap; closing it needs an endpoint whose operator
 has agreed to an hour of traffic, which is a conversation rather than a code
 change.
 
-Long runs also brought the deliverable below it forward in part: the telemetry
-sampler is now the run watchdog, enforcing a hard runtime ceiling and a thermal
-abort. The thermal guard sits *above* the temperature at which a healthy machine
-throttles, because throttling is the measurement — guarding against it would
-destroy the finding the profile exists to produce.
+The **runtime watchdog** checks time and temperature from the first
+observation before starting a module. A valid reading at a paired CPU
+critical limit stops the run immediately. The separate absolute limit
+requires 30 consecutive readings at or above 100 °C during a run.
+The [methodology](BENCHMARK-METHODOLOGY.md) lists the preflight rules.
 
-That deliverable is now complete: the **runtime load ceiling** closes it. The
-hard part is that the guard cannot use either of the two obvious signals. A
-benchmark drives CPU use and the load average to their maxima by design, so a
-rule written against them stops every healthy run on its first sample. The
-sampler instead subtracts the agent's own consumption — `/proc/stat` and
-`/proc/self/stat` count in the same USER_HZ jiffies — leaving exactly the work
-the benchmark did not do.
-
-Two tiers, because two situations are being separated. Sustained competition
-**degrades** the modules measured while it lasts, keeping their numbers as
-evidence while denying them the claim of being clean. Heavy competition over
-five minutes **stops** the run: nothing measured under it describes the machine,
-and the machine is evidently wanted for something else. And under container
-scope the guard is declared absent rather than enforced, because `/proc/stat`
-without a namespace describes the host — the same discipline as packet loss in
-`network.transfer`, where firing on the wrong evidence would be worse than
-declining to fire.
-
+The **runtime load ceiling** subtracts process CPU and reaped children
+from system busy time. Kernel work and delayed accounting can contribute
+to the residual. The guard degrades the module active at 20 consecutive
+valid observations of at least 10% and marks modules on subsequent
+qualifying samples. At least 40% for 300 such observations requests a
+stop. These counts can span modules and sampling gaps. Container scope,
+a restricted CPU set or a smaller quota can prevent reliable attribution.
+Intervals overlapping a container workload reset the count, including
+work between polls. The original observations stay in the event log.
 Then the **run index**. Phase 1 listed runs by scanning the directory and
 parsing every `bundle.json` in full — a complete inventory, every metric and
 every per-repetition sample — to read four fields, and `GET /api/v1/runs`
@@ -224,11 +258,12 @@ than dropped.
 With that, every Phase 2 deliverable except calibration is closed.
 
 **Still open in this phase:** NUMA-*aware* memory measurement, as distinct from
-NUMA-*disclosed*. Binding threads to nodes needs the privileged helper on the
-Agent backlog; until then the multi-threaded figures describe default
-first-touch placement and say so. Storage has no SSD preconditioning pass: the
-steady-state ratio makes burst behaviour visible, which is the affordable half
-of that problem. Network measures download only: upload needs an endpoint whose
+NUMA-*distributed but unpinned*. Binding threads to nodes needs the privileged
+helper on the Agent backlog; until then parallel preparation prevents the
+coordinator from first-touching every page on one node, while the figures still
+describe default scheduler placement and say so. Storage has no SSD preconditioning pass: its
+short-run retention ratio can expose immediate drift but cannot establish
+steady state. Network measures download only: upload needs an endpoint whose
 published purpose covers being sent bulk data, which is a conversation with an
 operator rather than a coding task.
 
@@ -1220,80 +1255,28 @@ Phase 2 modules ──► DARC-REF-1 calibration ──► dbs/1.0.0
 Calibration gates everything that claims comparability. Leaderboards must not
 ship before anti-replay.
 
-### Where rankability stands
+### Current eligibility and open questions
 
-A `standard` run on `dbs/0.2.0-dev` came back `Local` with an **empty reason
-list** - every module completed, nothing degraded. That is the first run the
-project has produced with nothing wrong with it, and it means the local half of
-the ladder works end to end. `Validated` and above need the control plane in
-Phase 5, which is a server that recomputes and attests, not a scoring question.
-
-Nothing here claims the *scores* are right. They are still uncalibrated, and the
-anchors below are still known to be wrong by the amounts recorded in
-FIELD-EVIDENCE.md. What is settled is that a healthy machine can now produce a
-run that is not disqualified by the suite's own judgement of itself.
-
-### Open questions the field corpora raised
-
-Three bare-metal hosts, `quick` profile, recorded in
-[FIELD-EVIDENCE.md](FIELD-EVIDENCE.md). These are decisions, not defects: each
-one moves scores, and none of them is answered by running the calibration.
-
-- **`crypto_sha256` weight.** It is ~7x faster on a CPU with the SHA
-  extensions, which is a real property and also more than the spread between
-  three machines a decade apart. It currently carries weight 1.0 among ten
-  Compute metrics. Calibration will not change this, because DARC-REF-1 has the
-  instruction. Options: leave it and disclose (today's behaviour, via
-  `isa_dispatch`), reduce its weight, or split ISA-accelerated workloads into
-  their own facet the way single- and multi-core are split.
-- **An egress-free rankable profile.** `Quick` omits `network.transfer` on
-  purpose, so every `quick` run is `Partial` and unrankable. That is the first
-  thing a new user runs. Either the first run is not rankable - which is a
-  defensible answer, said plainly - or there is a profile that is.
-- **`scope: unknown` and rankability.** A host whose DMI reads `Default
-  string` cannot be attested as bare metal. Whether it may still be ranked, and
-  on what evidence, is unsettled.
-- **`quick` is not comparable, and nothing says so.** Two `quick` runs on one
-  machine moved the multi-core facet by 17.5% and Compute by 9.2%, where two
-  `standard` runs on the same machine held everything inside 4.1%. Five
-  repetitions against seven, on the most load-sensitive thing measured. The
-  profiles were designed this way; what is missing is saying it where a user
-  about to submit a score will read it, and deciding whether a `quick` run
-  should be submittable at all.
-- **A minimum-passes floor for `memory.bandwidth`.** On the largest host the
-  calibrator sized one metric at a single pass per repetition, which leaves no
-  internal averaging - and that host is the one whose memory module tripped the
-  variance bound. In the archived H3 runs, the one-pass metric
-  `random_read.single` had a CV of 5.7% in quick and 3.9% in deep. Both
-  are below the 15% limit. The archive alone cannot establish whether a
-  higher floor would help, so retain the calibrated count for now.
-- **~~Robust stability judgement.~~ Done.** `Summary::is_unstable` requires the
-  spread to be wide *and* the robust spread - a median absolute deviation,
-  scaled so one bound judges both - to agree. Over five repeated runs on one
-  host it clears 7 of 10 flags and adds none, including `triad.single` at a CV
-  of 36% around a median the other six repetitions agreed on to 0.3%. The first
-  attempt used `ci95` and only ever helped `deep`: that interval trims nothing
-  at n = 6 or 7. What none of it clears is the real question below.
-- **~~Is latency to somebody else's network a comparable measurement?~~
-  Answered: no.** A machine whose link renegotiated from 1000 to 100 Mbit/s
-  moved `download.single` by 4x and `download.multi` by 5x, and moved not one
-  latency metric - `tcp_connect.mean` 24.3 ms to 24.3 ms. They cannot be
-  measuring the machine's networking. Across hosts they track distance to the
-  endpoint: 2.09, 4.92 and 24.32 ms, the last two on identical 1 Gbit links.
-  Location is not in the comparability key and cannot be for a hardware
-  leaderboard. The five latency metrics are no longer anchored, so they are
-  measured and published but not scored, and no longer degrade a run. Network is
-  scored on throughput. `dbs/0.2.0-dev`.
-- **The Web anchors, as a group.** Measured 3-6x too low on three hosts, with
-  `connections.tls` at 4.42x agreeing to within 0.13 across a decade of
-  hardware. Calibration corrects most of it; `throughput.large` and
-  `throughput.medium` also disagree *between* hosts, which is the loopback
-  shape and needs the metric revisited rather than the anchor moved.
-- **A missing interpreter: failure or declared absence?** Six of eleven modules
-  measure software the host may not have, and a failed module makes the run
-  `Partial`. `standard` already answers most of this by excluding them - it is
-  the five required categories and nothing else, so it is the rankable profile
-  for a bare server. What is left is narrower: `deep` on an unprovisioned host
-  reports six failures for software nobody promised, and the calibration
-  runbook asks for `deep`. Either the runbook provisions the software (it now
-  says how) or `deep` distinguishes "absent" from "failed".
+- **Scoring.** A complete Standard result can be locally consistent.
+  The provisional references exclude validated public scores. Inspect
+  the [score sensitivity analysis](SCORING-SYSTEM.md) before changing
+  category weights, caps or stability penalties.
+- **SHA acceleration.** Single and multi SHA-256 together receive two of
+  ten equal Compute weights. The agent records eligibility. Compare
+  the workload mix against representative application data before
+  changing it. Cross-machine speed ratios do not isolate ISA effects.
+- **Local profiles.** Quick omits required categories. The fixed
+  `standard-local` preset avoids external measurements with Standard
+  sampling and a Custom result. Direct comparison also requires the same
+  workload facts and sufficient evidence.
+- **Scope.** Unknown firmware and missing CPU counters remain explicit.
+  Public verification still needs independent evidence of physical scope.
+- **Memory.** The [single-worker trial](experiments/2026-12-15-memory-kernel.md)
+  found insufficient evidence to raise the minimum pass count. Test a
+  wider set of machines before reconsidering the policy.
+- **Network.** The current model scores downloads only. The latency,
+  jitter, DNS, TCP, TLS and TTFB observations depend on the responding
+  service and route. Throughput remains route-sensitive too.
+- **Web and service coverage.** Investigate the large-object loopback
+  effect before ranking. Provision every optional service for reference
+  Deep runs. Keep missing prerequisites and failed attempts visible.

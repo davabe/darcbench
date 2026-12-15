@@ -17,7 +17,13 @@
 pub mod bundle;
 pub mod canonical;
 pub mod diagnosis;
+pub mod event_log;
+mod evidence;
 pub mod html;
+mod input;
+pub mod measurement;
+pub mod reliability;
+pub mod score_notes;
 pub mod signing;
 pub mod transfer;
 pub mod validate;
@@ -25,5 +31,15 @@ pub mod validate;
 pub use bundle::{Bundle, BundleMeta, RunRecord, TelemetrySummary};
 pub use canonical::{canonical_json, CANONICALIZATION};
 pub use diagnosis::{diagnose, SustainedCause, SustainedDiagnosis};
+pub use evidence::{
+    comparison_fields, effective_comparability_record,
+    latency_diagnostics as web_latency_diagnostics, measured_network_paths, EvidenceCounts,
+    InconsistentMetric, NetworkPath, WebLatency, WebTail, WebWindow,
+};
+pub use reliability::{
+    performance_diagnostics, CacheReview, CategoryDiagnostics, CycleDiagnostics, MemoryPlan,
+    MetricDiagnostics, PerformanceDiagnostics, Separation, SeriesSpread, StorageTail,
+    StorageWriteWindows,
+};
 pub use signing::{AgentKey, Signature, SigningError};
 pub use validate::{validate_bundle, verify_offline, ValidationOutcome};

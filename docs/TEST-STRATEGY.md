@@ -1,7 +1,10 @@
 # Test strategy
 
-**Today: 643 Rust tests across the workspace and 68 dashboard tests, all passing.** The rule for any change
-affecting measurement or scoring is a test that would fail without it.
+Every measurement or scoring change needs a regression that would fail
+without it. The candidate rehearsal on 15 December 2026 ran 1,301 Rust
+tests per build profile, 111 dashboard tests and 99 Linux end-to-end
+checks on x86-64. The separately gated PostgreSQL test uses a temporary
+cluster. Check CI on the exact revision for current counts and results.
 
 ## Layers
 
@@ -55,6 +58,10 @@ affecting measurement or scoring is a test that would fail without it.
 - Agent key persisted at mode 0600; truncated key rejected; never in `Debug`.
 
 ### Result integrity
+- The protocol parity check compares each explicit Serde tag with the
+  matching `Event::kind` arm and the TypeScript event catalogue. It rejects
+  unrecognised declaration layouts and duplicate names. Run
+  `python3 -I scripts/test-protocol-parity.py` for the negative cases.
 - Sign/verify round-trip; tampering with any covered field breaks it.
 - **A bundle written to disk and read back still verifies** — the regression
   test for the float-canonicalisation bug found during development.
@@ -68,7 +75,29 @@ affecting measurement or scoring is a test that would fail without it.
   real hardware change.
 
 ### Lifecycle
-- A full quick run produces a signed bundle with 10 metrics.
+- The Quick release gate requires a signed bundle with all 33 metrics
+  across CPU (10), memory (13) and storage (10). Both QD1 p99 series
+  require at least 100 operations per repetition and five positive ranks.
+  A [short series](experiments/2026-12-15-storage-evidence.md#quick-release-coverage)
+  fails that gate. Check the ranks, warnings, evidence counters, score
+  card and event stream independently even in that case.
+- Both native Linux jobs exercise the packaged field helper from a private
+  subdirectory with the documented sibling output path. Inspection and
+  preflight must succeed. A recognised VM must then be excluded from the
+  physical study. Preview must leave the agent state directory absent.
+- Required Quick and Endurance integration runs propagate a nonzero exit
+  without a retry. Before temporary state is removed, the harness tries
+  to report the run state, last module, its status and a stop category.
+  Only predefined labels are printed from the bundle. Missing or truncated
+  output cannot identify the cause. A cancellation alone cannot distinguish
+  resource pressure from a signal.
+- On a memory workload refusal, `live=zero` means that the live reading
+  was unavailable or exhausted. For a positive reading, the harness can
+  compare the initial effective capacity with the minimum required by the
+  attempted allocation and with live capacity. The `initial_slack` and
+  `lost` fields give upper bounds as fractions of initial capacity.
+  For example, `le-1-32` means at most 1/32. Neither measurement identifies
+  which process consumed memory. Exact byte counts stay in private evidence.
 - The event stream is gapless, correctly ordered and terminates.
 - Only one run at a time; a second is refused with 409.
 - Cancellation produces a terminal `Invalid` bundle without corrupting the
@@ -107,14 +136,14 @@ fail.
 
 | Gap | Plan |
 |---|---|
-| No `#[should_panic]`-style fuzzing of protocol decoding | Add `cargo-fuzz` for the event and bundle decoders in Phase 2 |
-| Browser tests are manual | Automate Playwright in CI in Phase 2 |
-| No arm64 test runs | Add a CI matrix once arm64 runners are available (Phase 8) |
-| No root-vs-non-root matrix | Add a container-based matrix in Phase 2 |
-| No low-disk / missing-dependency / occupied-port integration tests | Required before storage modules ship |
-| No crash-recovery or stale-run tests | Required with the SQLite index (Phase 2) |
-| No multi-machine reproducibility corpus | Blocked on calibration hardware |
-| No slow-SSE-client test | Add a deliberately throttled consumer in Phase 2 |
+| Protocol fuzzing | Extend targeted malformed-input tests with sustained fuzzing |
+| Browser interaction | Automate the manual browser checks |
+| Native arm64 CI tests the static archive | Extend coverage to physical topology, thermals and sustained load |
+| Host privilege differences | Expand root and non-root integration coverage |
+| Filesystem admission | Repeat disposable low-capacity and staging tests across more storage stacks |
+| Crash recovery | Exercise power loss at additional persistence boundaries |
+| Six historical runs on three hosts | Collect repeated physical series on current builds using the [field protocol](FIELD-STUDY.md) |
+| Event streaming under pressure | Measure slow clients over longer disconnections |
 | Coverage is not measured | Add `cargo-llvm-cov` in CI |
 
 ## Deterministic fixtures
@@ -125,16 +154,53 @@ explicitly rather than reading the clock, so tests do not fail at midnight.
 
 ## Running
 
+The [Linux test job](https://github.com/davabe/darcbench/actions/runs/49655935135/job/152941197601)
+recorded five lifecycle failures without a module attempt. Its log cannot
+establish whether preflight or private scratch preparation prevented work.
+Test builds now report the risk class and check codes or the scratch error
+kind on those paths. They omit messages and inventory values.
+
+On Linux CI, compile the test executables first. Before starting the suite
+or an end-to-end job, [check the one-minute load](../scripts/check-ci-load.py)
+per CPU in the affinity mask. Allow up to 180 seconds to reach 0.70 or
+less, sampling every five seconds. A timeout or invalid reading fails
+the job. This reduces exposure to residual build activity. It does not
+identify its source or guarantee isolation. The agent still performs
+its full preflight and runtime checks. Never retry a failed measurement
+to select a better outcome.
+
 ```bash
 cargo fmt --all --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --workspace --release
-(cd apps/web && pnpm test && pnpm build)   # build includes tsc --noEmit
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+python3 -I scripts/test-ci-load.py
+cargo test --workspace --release --locked --no-run
+python3 -I scripts/check-ci-load.py
+RUST_TEST_THREADS=1 cargo test --workspace --release --locked
+(cd apps/web && pnpm install --frozen-lockfile && pnpm test && pnpm build)
+python3 -I scripts/test-field-study.py
+python3 -I scripts/test-release-notes.py
+./scripts/check-links.sh
 ./scripts/e2e.sh
 ```
 
-`--release` matters: `cpu.mixed` calibration in a debug build wastes minutes,
-and debug builds are not comparable anyway.
+The optimized memory smoke test compares the same read loop on 64 KiB
+and 128 MiB buffers. The previous constrained 10.67 MiB stream could
+fit inside the test machine's last-level cache. The test still requires
+a cache-to-stream ratio of at least 1 and checks that both metrics
+reproduce the reported ratio. Its largest allocation is the 384 MiB
+triad. Allow for other parallel tests or use `--test-threads=1` on a
+constrained runner. Scheduling and cache topology can still affect the
+comparison. A ratio alone cannot prove DRAM residency.
+
+A previous optimised test failed once at 0.80×. The failure did not recur
+in three ABBA blocks, six observations per fixture. Median cache-to-stream
+ratios were 1.68× for the constrained setup and 4.02× for the larger stream.
+The latter took about four times longer. The change reduces the chance
+of comparing two cache-resident buffers. It does not establish that
+scheduling-related failures are eliminated. Only the test fixture changed.
+
+Use an optimised binary for comparisons. Debug calibration costs more
+time and does not represent the release build.
 
 ## Acceptable variance per module
 

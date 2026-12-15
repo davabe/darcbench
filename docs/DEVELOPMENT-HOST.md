@@ -47,17 +47,18 @@ single fact is what unblocks almost everything below.
 | Requirement | Why | How to check |
 |---|---|---|
 | Linux, x86-64 or aarch64 | Everything is Linux-specific: `/proc`, `/sys`, cgroups | `uname -a` |
-| Rust with `rustfmt` and `clippy`. MSRV is **1.89** (`rust-version` in the workspace manifest); everything here was developed and gated on **1.97** | The gate in §5 | `cargo --version` |
-| **Docker or Podman, with a reachable daemon** | Every Phase 4 module | `docker info` — must print a `Server:` block |
-| **Outbound access to a container registry** | Resolving image digests | `docker pull hello-world` |
-| ≥ 4 GB RAM, ≥ 20 GB free disk | Sandboxed databases, build layers | `free -g`, `df -h` |
-| `cargo-deny` | Dependency policy gate | `cargo install cargo-deny` |
-| Root, or a user in the `docker` group | Container control | |
+| Rust with `rustfmt` and `clippy`, pinned to 1.97.1. MSRV is 1.89 | The gate in §5 | `cargo --version` |
+| Node 24.20.0 and pnpm 11.20.0 | Release dashboard | Check both versions from `apps/web` |
+| Dedicated Docker or local Podman for isolated service tests | Phase 4 modules | Verify runtime and cgroup access on the test host |
+| Images staged by digest before testing | Container workloads | Compare local images to the source allowlist |
+| Sufficient free RAM and disk for the build and each plan | Caches, databases and layers | `free -g`, `df -h`, matching `doctor` plan |
+| `cargo-deny` and `cargo-audit` | Dependency policy gate | Check both tool versions |
+| Regular non-root account | Workload isolation | Avoid modifying daemon permissions to pass checks |
 | Optional: nginx | Exercising `darcbench proxy` end to end | |
 | Optional: PHP, Node at root-owned paths | `php.runtime`, `node.runtime` | |
 
-**Deliberately not required:** a C toolchain. This workspace is pure Rust apart
-from bundled SQLite, and it stays that way.
+Local native builds can require a C toolchain for bundled SQLite and
+other native dependencies. Static builds use the project's pinned Zig.
 
 ### The trap the first host fell into
 
@@ -283,8 +284,9 @@ suite**, which costs more than the coverage is worth.
 
 ## 5. The gate
 
-Nothing gets committed unless all of this passes. It is not optional and it is
-not slow.
+Run the following gate before committing. Use a dedicated host or an
+isolated guest for end-to-end workloads. Build the agent first and set
+`DARCBENCH_BIN` if using a separate target directory.
 
 ```bash
 cargo fmt --all -- --check
@@ -295,12 +297,10 @@ cargo test --workspace
 cargo deny check licenses bans sources
 ```
 
-At the time of writing: 593 tests across six crates, e2e 45/45, 9 manifests,
-`cargo deny` clean on bans, licenses and sources.
-
-On a two-vCPU host `cargo test --workspace` takes about four minutes and the
-release build rather longer. Both are within the "not slow" claim above on a
-machine with more cores; neither is a reason to skip a step.
+The release workflow also checks advisory policy, the dashboard,
+portable crates, the declared MSRV and both Linux archive targets.
+See [test strategy](TEST-STRATEGY.md) for the current test matrix and
+[the field study](FIELD-STUDY.md) for physical measurements.
 
 `clippy -D warnings` is load-bearing rather than decorative. `unwrap_used`,
 `expect_used` and `panic_in_result_fn` are denied outside tests, and

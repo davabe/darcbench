@@ -1,103 +1,138 @@
 # Changelog
 
-Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
-Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-
-Note that four things version independently — agent, event protocol, bundle
-schema and scoring model. See [docs/RELEASE-STRATEGY.md](docs/RELEASE-STRATEGY.md).
+This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+and [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The agent,
+workloads, event protocol, bundle schema, scoring and validation have their
+own [version boundaries](docs/RELEASE-STRATEGY.md).
 
 ## [Unreleased]
 
+## [0.3.0-rc.1] — 2026-12-15
+
+This pre-1.0 candidate targets Linux x86-64 and arm64. It retains the
+`darcbench.events/1` and `darcbench.bundle/1` formats. The provisional
+`dbs/0.2.0-dev` scoring model has **no physical calibration**. Development
+scores remain ineligible for public ranking. The workload changes below
+can break comparability even when the scoring model matches.
+
 ### Changed
 
-- Building from source now requires Rust 1.89 or newer for rusqlite 0.41.
-  The pinned toolchain stays at 1.97.1. Updated the locked SQLite, Ed25519,
-  Rustls, WebPKI and JSON dependencies following the CI advisory audit.
-
-### Fixed
-
-- Verification now checks the displayed key fingerprint against the full
-  public key and uses strict Ed25519 verification. The six field bundles
-  continue to verify without changes.
-
-- Setting `NO_COLOR=1` no longer stops the CLI at argument parsing. Any
-  non-empty value disables ANSI colour.
-
-- Validator `dbv/0.2.0` keeps uncalibrated totals out of `Validated`.
-  Offline verification now has an explicit `SelfReported` ceiling, including
-  for future calibrated models. Existing signatures and score formulas are
-  unchanged. Strict checks expose the signature outcome directly.
+- A provider name in firmware alone leaves execution scope unknown.
+  Explicit virtualisation and container signals still exclude a host
+  from the supervised physical study.
+- `cpu.mixed@1.2.1` records instruction eligibility, the selected worker
+  count and every calibration timer. CPU and memory confirm threshold
+  crossings. Standard and Deep can add one batch per unstable metric.
+- `memory.bandwidth@4.0.0` removes the 32 MiB cap on the planning
+  allowance. It signs the forecast for resident evidence and replays
+  the exact budget even on small cgroups. Check comparability before
+  using older measurements. It checks live headroom before allocation,
+  records the cache domains allowed by affinity and flags questionable
+  buffer sizes. Parallel timing spans the first worker start to the last
+  finish. Separate unpinned workers prepare the parallel buffers.
+- `storage.mixed@3.1.3` uses an exclusively created, immediately unlinked
+  regular file. Mount flags and eligible logical block extents come from
+  that descriptor. The comparison requires evidence of the tested device.
+  Two-member Linux MD RAID1 can record the array and both visible members
+  when their geometry, state and inventory bindings agree.
+  Distinct deterministic blocks limit repeated content.
+  Diagnostics include synchronous job counts, logical writes, QD1
+  latency ranks through p99.9 when supported and data-sync costs.
+  Quick reports compare the workload's single-endpoint write check
+  with two-observation windows and flag reversals.
+- `network.transfer@4.0.0` paces requests to two speed-test services
+  under a shared 512 MiB response allowance. It checks framing, common
+  transfer time, address families and contributing paths. Requests, DNS,
+  TLS and transport overhead are extra. Routes can share infrastructure.
+- `web.static@2.1.1` disables TLS resumption for full handshakes, retains
+  schedule and response timing and flags empty capacity windows. Compare
+  latency at the same offered load. The generator and origin share a host.
+  `darcbench.external/2` requires new tickets, live target consent and
+  authenticated session messages. Use matching client and target versions.
+  Concurrent transfers share a 512 MiB object body allowance per target
+  session. Failed writes keep their reservation. Protocol overhead is extra.
+- `php.runtime@2.0.1` confirms slow calibration probes and verifies bcrypt
+  work. `node.runtime@3.0.1` checks module loading and asynchronous file
+  work. Both record how the client waited for process exit. The load
+  watchdog accounts for the live interpreter between spawn and wait.
+- `database.oltp@2.1.0` retains scheduled PostgreSQL transactions and
+  checks observed latency ranks. The historical estimated tail remains
+  distinct from the observed diagnostic.
+- `database.cache@2.2.0` measures reads against 10,000 verified keys with
+  64-byte values and reconciles rates with server command counters.
+  Earlier GET readings could measure an empty database.
+- `wordpress.site@2.0.1` counts completions within the offered window
+  and keeps ordered attempts, including unsuccessful requests.
+- `deployment.container@3.1.0` retains build, export, import and startup
+  evidence, including slow warm builds. Container workloads require
+  prepared local images and verify resource limits before measurement.
+- Release builds use Rust 1.97.1 with a minimum supported Rust of 1.89.
+  Dashboard builds use pnpm 11.20.0. The release workflow checks versions,
+  archive contents and extracted agents on both target architectures.
 
 ### Added
 
-- `cpu.mixed` and `memory.bandwidth` 1.1.0 append one bounded batch for
-  unstable metrics in standard and deep. All repetitions are retained.
-  Preflight includes the possible extra time. Code constructing `ModuleParams`
-  directly must set `adaptive_cpu_memory`. Profile constructors set it automatically.
+- `doctor` and `run` resolve the same plan. `standard-local` runs CPU,
+  memory, storage and loopback web with Standard sampling and a Custom
+  result. An explicit subset or Endurance duration is also Custom.
+- Signed workload fingerprints, cycle windows and observation counts.
+  Endurance preserves incomplete attempts. Reports distinguish retention
+  windows from individual cycles, disclose changing conditions and flag
+  separated performance bands even when the median deviation is small.
+- Offline diagnostics expose effective weights, missing stability evidence,
+  working sets, tail ranks and the actual request rate of latency windows.
+  Comparisons withhold unsupported changes.
+- `verify --events` checks the ordered signed prefix, the two terminal
+  notifications and, for current runs, the reconstructed telemetry.
+  Validator `dbv/0.3.0` checks sample summaries, workload contracts and
+  original score cards. Coverage separates unknown contracts, incomplete
+  attempts and unattempted slots. Legacy signed bundles remain readable.
+- `darcbench-characterise` can isolate a Linux memory kernel with bounded
+  buffer size, seed, pass floor and optional persistent worker pair. This
+  diagnostic emits no scores.
+- Tested Linux archives include a CPU and memory field kit, third-party
+  notices and a target-specific CycloneDX inventory. CI reconstructs and
+  tests the archive on each native architecture before assembly.
+- Offline batch rescoring retains both cards. The private history preview
+  supports Unix-socket enrollment, explicit resumable uploads, quotas,
+  cancellation, owner recovery, PostgreSQL jobs and an offline comparator
+  with a printable score sheet. Public submission remains unavailable.
 
-- Offline and team history exports can print the selected run or comparison
-  as an A4 score sheet with source IDs and UTC timestamps.
+### Fixed
 
-- Local administrators can recover a team owner credential with a preview,
-  single-use confirmation and private file output. This retires the old key
-  and that owner's pending invitations without changing enrolled agents.
-
-- Private teams now have configurable upload quotas, a storage summary and
-  `connect cancel` for releasing the agent's unfinished transfers.
-
-- The [private history preview](apps/control-plane/PRIVATE.md) supports team
-  grants, one-time agent enrolment, explicit uploads, local object storage,
-  PostgreSQL jobs, comparisons and an audited API over a Unix socket.
-- `darcbench-rescore --html` exports an offline view of up to 50 files.
-  The service uses the same renderer. The HTTP client reuses the agent's
-  Hyper stack. PostgreSQL dependencies remain confined to the service.
-
-- [Offline batch rescoring](apps/control-plane/README.md) verifies each
-  original model, checks summaries against retained repetitions, and writes
-  both score cards to NDJSON. The command reports each rejection and continues
-  with subsequent files. This is the first part of Phase 5.
-
-**The dashboard has tests, and CI runs them**
-- 68 Vitest tests under `apps/web/src/*.test.ts(x)`, on jsdom, against the same
-  Vite configuration the embedded bundle is built with. `pnpm test` runs them;
-  the `Web UI` CI job now does too. Until now the dashboard's only check was
-  `tsc`, so nothing verified what it did - only that it type-checked.
-- What they hold the UI to:
-  - The SSE fold is idempotent, so a reconnect's replayed tail cannot
-    double-count.
-  - Warm-up samples are never charted, and telemetry and the log stay bounded.
-  - Events are applied once per flush window, or at once on a terminal event
-    or a full pool.
-  - The bearer token rides every request, run ids are path-encoded, and agent
-    error codes reach the UI.
-  - The token leaves the address bar only after the session exists.
-  - Comparisons put the worst regression first, never caption float noise as
-    a change, name what they could not line up, and drop answers for a pair
-    no longer selected.
-  - Category balance excludes facets and recognises a total on the weak-link
-    cap.
-- Each of those rules was checked by breaking the code it guards: eleven
-  deliberate defects, eleven failing tests.
-- Tests import from `vitest` explicitly rather than using globals, so
-  `tsc --noEmit` type-checks them with the application's own strict config and
-  no test types leak into application code. Event fixtures are fully typed
-  builders: a fixture that drifts from the protocol fails `tsc`.
-- The bundle is unchanged: tests are not part of the build, and `app.js` is the
-  same size before and after.
-- `engines.node` moves to `^22.13.0 || ^24.0.0 || >=26.0.0`: the releases
-  Vitest 5 and jsdom 29 both support. Odd-numbered Node lines are excluded
-  because Vitest does not support them. Building the dashboard alone would run
-  on an older 22.x; testing it does not.
+- One-pass admission includes retained evidence even on CPU-only plans.
+  Event replay rejects duplicate JSON keys at every depth. It limits
+  each JSON event to 16 MiB before parsing.
+- Median intervals use exact binomial ranks. Report adaptive intervals
+  descriptively and preserve older approximate intervals when verifying
+  their original summaries. Outlier indices address retained samples.
+- A shared plan and bounded storage reservations keep repeated Endurance
+  passes within the preflight logical write allowance. Preflight reports
+  scratch and state space separately and checks thermal headroom.
+- Reconnects use gapless playback. Cancelled attempts, interrupted storage,
+  failed persistence and missing runtime measurements stay visible.
+  Live load generation stops scheduling work on cancellation.
+- Time and optional-field encoding preserve historical signatures.
+  SQLite index version 7 tracks the start and latest cycle progress.
+  Reconciliation refreshes same-size file replacements with restored
+  modification times and removes stale projections of unreadable files.
+  `NO_COLOR` works with any non-empty value.
 
 ### Security
 
-**Two dashboard build-tool advisories, cleared**
-- `nanoid` 3.3.20 and `source-map-js` 1.2.2, both reached through
-  `vite → postcss`, for a looping custom generator and an event-loop denial of
-  service in indexed source maps. Both were present on `main` before this
-  change. Neither ships: they run while building, and nothing from them is in
-  the embedded bundle. Updated in the lockfile within the ranges their parents
-  already allow; no override.
+- Verify Ed25519 signatures strictly and check the displayed fingerprint.
+  Reject duplicate keys and lossy JSON conversions before verification.
+  Treat incomplete TCP listener discovery as a production risk for load tests.
+  Constrain state roots, file publication, deletion and competing writers.
+  Redact new mount details and bound child output capture.
+- Dashboard startup puts generated credentials in a URL fragment.
+  Fixed credentials stay out of startup output. Supply a private
+  `serve --token-file` for a managed service. A distinct read cookie supports
+  event streaming. Preflight, run creation and cancellation require the
+  bearer header. Prefer a tunnel or trusted HTTPS proxy.
+- Refresh Rust and web dependencies. Check the catalogue against compiled
+  manifests, run dashboard regressions and verify the six signed corpus
+  records. Publishing stops on a release or draft for the selected tag.
 
 ## [0.2.0] — 2026-10-13
 

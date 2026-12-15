@@ -8,7 +8,7 @@ use std::{fs, path::PathBuf, process::Command};
 #[ignore = "requires the dedicated temporary cluster in scripts/check-private.sh"]
 fn private_history() {
     let root = PathBuf::from(std::env::var_os("DARC_TEST_ROOT").expect("temporary root"));
-    let key = AgentKey::load_or_create(&root.join("agent.key")).expect("test identity");
+    let key = AgentKey::load_or_create(&root.join("agent/agent.key")).expect("test identity");
     let mut fixture: Bundle = serde_json::from_str(include_str!(
         "../../../corpus/2026-08/run_50437d01997f7a2810a44842f0376235.json"
     ))
@@ -38,6 +38,7 @@ fn private_history() {
         .arg("-I")
         .arg("tests/private.py")
         .env("DARC_CONTROL", env!("CARGO_BIN_EXE_darcbench-control"))
+        .env("DARC_RESCORE", env!("CARGO_BIN_EXE_darcbench-rescore"))
         .status()
         .expect("python");
     assert!(status.success());

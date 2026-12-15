@@ -5,10 +5,10 @@
 //! | Metric | Unit | What it predicts |
 //! |---|---|---|
 //! | `build.uncached` | s | A CI job with a cold cache: every layer rebuilt |
-//! | `build.cached` | s | The same build with a warm layer cache - the common case |
-//! | `cache.speedup` | × | What the layer cache is worth here, as a ratio |
+//! | `build.cached` | s | The same build with cache use enabled |
+//! | `cache.speedup` | × | First build time divided by repeat time, including slowdowns |
 //! | `image.save` | MiB/s | Writing an image out: `docker save`, a registry push's local half |
-//! | `image.load` | MiB/s | Reading one back in: extraction, decompression, layer commit |
+//! | `image.load` | MiB/s | Reimporting a local archive after removing the tag |
 //!
 //! # The base image is `scratch`, and that is what makes this module work
 //!
@@ -54,29 +54,48 @@
 //!
 //! So it is bounded and disclosed instead: the generated context is a few
 //! megabytes, `max_bytes_written` says so, the image carries this agent's
-//! label, and every image it creates is removed on the way out **and** by
-//! [`Runtime::reap_images`] at the start of the next run if this one is killed.
+//! label, and cleanup is scoped to the generated tag. After a crash the
+//! operator must verify which labelled resources may safely be removed.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use darcbench_protocol::metrics::{Direction, Metric, MetricSample, Warning, WarningCode};
+use crate::registry::MetricSpec;
+use darcbench_protocol::deployment::{
+    DeploymentTrace, HealthAttempt, HealthOutcome, LaunchPhase, Operation, Outcome,
+};
+use darcbench_protocol::metrics::{Metric, MetricSample, Warning, WarningCode};
 use darcbench_protocol::stats::{outlier_indices, summarize, Summary};
 use darcbench_protocol::ModuleId;
 
 use crate::container::{ContainerError, Image, Runtime, Sandbox};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
-    SafetyClass,
+    RepetitionPolicy, SafetyClass,
 };
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "3.1.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
 pub const MODULE_ID: &str = "deployment.container";
+
+const UNCACHED: MetricSpec = MetricSpec::lower("build.uncached", "s");
+const CACHED: MetricSpec = MetricSpec::lower("build.cached", "s");
+const SPEEDUP: MetricSpec = MetricSpec::higher("cache.speedup", "x");
+const IMAGE_SAVE: MetricSpec = MetricSpec::higher("image.save", "MiB/s");
+const IMAGE_LOAD: MetricSpec = MetricSpec::higher("image.load", "MiB/s");
+const STARTUP: MetricSpec = MetricSpec::lower("startup.cold", "ms");
+const HEALTH: MetricSpec = MetricSpec::lower("health.to_serving", "ms");
+
+#[cfg(test)]
+pub(crate) fn metric_specs() -> Vec<MetricSpec> {
+    vec![
+        UNCACHED, CACHED, SPEEDUP, IMAGE_SAVE, IMAGE_LOAD, STARTUP, HEALTH,
+    ]
+}
 
 /// Seed for the generated build context.
 ///
@@ -115,14 +134,6 @@ const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long an image save or load may take.
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// How long fetching the base image may take before it is given up on.
-///
-/// Untimed and before any clock starts. BusyBox is under a megabyte, so this is
-/// generous by two orders - but the run that exposed the need for it happened
-/// to be on a fast link, and a bound sized to that would be a bound sized to
-/// luck.
-const PULL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The allow-list key for the base image the startup phases run.
 const BASE_IMAGE_KEY: &str = "busybox";
@@ -169,6 +180,19 @@ const HEALTH_COMMAND: &[&str] = &["httpd", "-f", "-p", "8080", "-h", "/srv"];
 // The build context
 // ---------------------------------------------------------------------------
 
+fn private_workspace(scratch: &Path, id: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    if !scratch.is_absolute() || !std::fs::symlink_metadata(scratch)?.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "scratch must be an absolute directory",
+        ));
+    }
+    let path = scratch.join(format!("deployment-{id}"));
+    std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+    Ok(path)
+}
+
 /// Writes a deterministic build context into `dir`.
 ///
 /// Deterministic for the same reason the WordPress fixture is: two machines are
@@ -179,8 +203,7 @@ const HEALTH_COMMAND: &[&str] = &["httpd", "-f", "-p", "8080", "-h", "/srv"];
 /// and flatter the machine - the same argument `web_origin` makes about its
 /// object bodies.
 ///
-/// Returns the total bytes written, which is what the save and load rates are
-/// computed against.
+/// Returns the bytes generated. Archive rates use the actual tar length.
 pub(crate) fn write_context(dir: &Path) -> Result<u64, std::io::Error> {
     std::fs::create_dir_all(dir)?;
 
@@ -249,45 +272,38 @@ impl DeploymentContainer {
         // this file, so this cannot fail in a built binary.
         #[allow(clippy::expect_used)]
         let id = ModuleId::new(MODULE_ID).expect("MODULE_ID is a valid module id");
-        let context_bytes = (LAYERS * FILES_PER_LAYER * FILE_BYTES) as u64;
         Self {
             manifest: ModuleManifest {
                 id,
                 version: VERSION.into(),
                 title: "Container deployment".into(),
-                purpose: "Measure what a deploy costs on this machine: building an image with a \
-                          cold and a warm layer cache, writing it out and reading it back, and \
-                          starting a container until it answers."
-                    .into(),
+                purpose: "Measure local image builds with and without cache reuse enabled, archive export and reimport, fresh container starts and time to the expected HTTP response.".into(),
+                repetition_policy: RepetitionPolicy::Fixed,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
-                    "A container runtime (Docker or Podman) whose daemon is reachable".into(),
-                ],
-                // The context, the archive, and the image in the daemon's
-                // storage - roughly three copies of the context. Declared
-                // generously, because the disk-space guard refusing a run is a
-                // better outcome than a build filling somebody's root volume.
-                max_bytes_written: context_bytes * 4,
-                // The build pulls nothing - it is `FROM scratch` and runs with
-                // `--network none`, so it *cannot*. What does cross the network
-                // is the BusyBox base image the startup phases run, once, on a
-                // machine that does not already have it. Under a megabyte, and
-                // declared rather than left to happen inside a measurement.
-                max_network_bytes: 877_398,
-                cleanup: "The build context and archive are removed from the scratch directory, \
-                          and every image this module creates is removed by tag on the way out. \
-                          Images a killed run leaves behind carry this agent's label and are \
-                          removed at the start of the next run."
-                    .into(),
-                validation: vec![
-                    "A build that did not succeed produces no metric rather than a duration; a \
-                     failed build finishes quickly and would read as a fast machine."
+                    crate::container::LIMITS_REQUIREMENT.into(),
+                    "Docker on /var/run/docker.sock (Engine 28+ for published ports) or local Podman, with BusyBox for the startup and health phases preloaded by digest".into(),
+                    "1 GiB of free memory for the startup and health containers, run one at a time".into(),
+                    "96 MiB for the image store, 48 MiB for scratch and up to 32 MiB for staging, plus a 2 GiB reserve per filesystem"
                         .into(),
-                    "The cached build must not be slower than the uncached one. If it is, the \
-                     cache did not hit and the pair describes two cold builds."
+                ],
+                max_bytes_written: crate::container::space::DEPLOYMENT.total(),
+                max_network_bytes: 0,
+                cleanup: "The module removes its containers, generated image tag, build context and archive, including on failure. After a crash or daemon outage, check the per-run label com.getdarc.darcbench.run and confirm the run has stopped before removing leftovers.".into(),
+                validation: vec![
+                    "Record attempts in order with elapsed nanoseconds, command outcomes, archive length and readiness poll results. Only successful operations with positive durations contribute to metrics.".into(),
+                    "Retain every successful build time. Report the first time divided by the repeat time for every successful pair, including ratios below one.".into(),
+                    "A startup metric needs a majority of its repetitions to have succeeded. \
+                     Below that the machine is failing to start containers, which is a finding \
+                     rather than a set of slow samples to average."
+                        .into(),
+                    "Any metric whose coefficient of variation exceeds the stability bound \
+                     raises a warning and degrades the result."
                         .into(),
                 ],
                 limitations: vec![
+                    "Missing BusyBox, unverified limits or an unsafe loopback publication withhold the affected startup metrics. The build and archive measurements remain available.".into(),
+                    "An untimed limits probe starts the same local BusyBox image before startup and health. Every timed container is new. Image pages may already be cached.".into(),
                     "Startup and health are measured against BusyBox rather than an application \
                      image, so they describe what the runtime costs and not what any particular \
                      application costs to boot. A real service adds its own start-up on top, and \
@@ -306,9 +322,12 @@ impl DeploymentContainer {
                      tmpfs. The storage driver is configured daemon-wide and is not this \
                      program's to change - changing it would be T-CONFIG."
                         .into(),
-                    "The layer cache is warmed by this module's own first build, so the cached \
-                     figure is a best case. A CI cache that has to be restored from elsewhere \
-                     pays a transfer this does not measure."
+                    "The second build can reuse local layers. Both operations run once. The timing ratio does not establish whether any layer was reused.".into(),
+                    "Every figure here measures the container daemon as much as the machine. \
+                     The storage driver decides what a layer commit costs, and overlay2 on ext4 \
+                     against the same silicon with a copy-on-write-whole-file driver differ by \
+                     more than any two CPUs in this market do. The runtime is recorded in \
+                     comparability so the comparison layer can refuse on evidence."
                         .into(),
                 ],
                 comparability: vec![
@@ -317,6 +336,7 @@ impl DeploymentContainer {
                     "storage_driver".into(),
                     "context_bytes".into(),
                     "layers".into(),
+                    "sandbox".into(),
                 ],
                 stability_cv_bound: 0.20,
             },
@@ -347,6 +367,10 @@ impl BenchmarkModule for DeploymentContainer {
         true
     }
 
+    fn estimated_peak_memory_bytes(&self, _params: &ModuleParams) -> u64 {
+        crate::container::sandbox_memory_budget_bytes()
+    }
+
     /// Deliberately pessimistic, and by a wide margin.
     ///
     /// Measured on the first host to run this at all: nine seconds, of which
@@ -373,7 +397,7 @@ impl BenchmarkModule for DeploymentContainer {
     fn run(
         &self,
         params: &ModuleParams,
-        _reporter: &dyn ModuleReporter,
+        reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
         let scratch = params.scratch_dir.as_ref().ok_or_else(|| {
             ModuleError::Precondition(
@@ -383,41 +407,52 @@ impl BenchmarkModule for DeploymentContainer {
             )
         })?;
 
-        let runtime = Runtime::discover().map_err(not_measured)?;
-        // Images first, then containers: an image cannot be removed while a
-        // container made from it exists, so reaping in the other order would
-        // leave every image from a killed run behind.
-        let reaped_images = runtime.reap_images().map_err(not_measured)?;
-        let reaped = runtime.reap().map_err(not_measured)?;
+        let runtime = Runtime::discover(reporter).map_err(not_measured)?;
+        let storage = runtime.check_storage(crate::container::space::DEPLOYMENT, Some(scratch))?;
+        // Never adopt a context or archive left in a caller's scratch root.
+        // A pre-existing Dockerfile or symlink would cross the build boundary.
+        let workspace = private_workspace(scratch, runtime.id()).map_err(|error| {
+            ModuleError::Precondition(format!("cannot create private build workspace ({error})"))
+        })?;
+        let context = workspace.join("context");
+        let archive = workspace.join("image.tar");
+        let tag = format!("darcbench-deploy:{}", runtime.id());
+        let mut trace = DeploymentTrace::default();
+        let outcome = self.measure(&runtime, &context, &archive, &tag, &storage, &mut trace);
 
-        // A fixed name directly inside the scratch directory the agent gave
-        // us. `ModuleParams::scratch_dir` is already validated by the agent's
-        // `StatePath`, which is the only type permitted to compose a path from
-        // components, and nothing caller-supplied is joined onto it here.
-        let context = scratch.join("deployment-context");
-        let archive = scratch.join("deployment-image.tar");
-        let tag = format!("darcbench-deploy:{}", unique_suffix());
-
-        let outcome = self.measure(&runtime, &context, &archive, &tag, reaped_images + reaped);
-
-        // On every path, including the error ones. A build left in the
-        // daemon's storage is disk the operator did not agree to lose.
+        // The owner label is checked even after a failed build or cancellation.
         runtime.remove_image(&tag);
-        let _ = std::fs::remove_dir_all(&context);
-        let _ = std::fs::remove_file(&archive);
-        outcome
+        let removed = std::fs::remove_dir_all(&workspace);
+        let outcome = runtime.finish(outcome);
+        let outcome = if let Err(error) = removed {
+            let reason = format!(
+                "Could not remove the private build workspace ({:?}).",
+                error.kind()
+            );
+            reporter.request_stop(&reason);
+            Err(ModuleError::Workload(match outcome {
+                Err(first) => format!("{first}. {reason}"),
+                Ok(_) => reason,
+            }))
+        } else {
+            outcome
+        };
+        attach_trace(outcome, trace)
     }
 }
 
 impl DeploymentContainer {
     fn measure(
         &self,
-        runtime: &Runtime,
+        runtime: &Runtime<'_>,
         context: &Path,
         archive: &Path,
         tag: &str,
-        reaped: usize,
+        storage: &crate::container::space::StorageGuard,
+        trace: &mut DeploymentTrace,
     ) -> Result<ModuleOutput, ModuleError> {
+        use crate::container::space::NextWrite;
+
         let context_bytes = write_context(context).map_err(|error| {
             ModuleError::Precondition(format!(
                 "could not generate the build context in {}: {error}",
@@ -431,87 +466,71 @@ impl DeploymentContainer {
         // Cold. `--no-cache` rather than a fresh context, because a fresh
         // context would also change what is being built and the two builds
         // would not be the same build.
-        let uncached = timed(|| runtime.build(context, tag, true, BUILD_TIMEOUT));
-        let cached = timed(|| runtime.build(context, tag, false, BUILD_TIMEOUT));
-
-        match (&uncached, &cached) {
-            (Some(cold), Some(warm)) => {
-                push_seconds(&mut metrics, "build.uncached", "Build, cold cache", *cold);
-                push_seconds(&mut metrics, "build.cached", "Build, warm cache", *warm);
-
-                if warm > cold {
-                    // Not a slow machine: a cache that did not hit. The pair
-                    // then describes two cold builds and the ratio below would
-                    // be a number about nothing.
-                    warnings.push(Warning {
-                        code: WarningCode::ValidationFailed,
-                        message: format!(
-                            "the cached build took {warm:.2}s against {cold:.2}s uncached, so the \
-                             layer cache did not hit. The two figures describe two cold builds \
-                             and the speedup ratio is withheld."
-                        ),
-                        metric_key: Some("cache.speedup".into()),
-                    });
-                } else if *warm > 0.0 {
-                    let speedup = cold / warm;
-                    metrics.push(Metric {
-                        key: "cache.speedup".into(),
-                        label: "Layer cache speedup".into(),
-                        unit: "x".into(),
-                        value: speedup,
-                        direction: Direction::HigherIsBetter,
-                        summary: single(speedup),
-                        samples: Vec::new(),
-                        outliers: Vec::new(),
-                        measures_dispersion: false,
-                        tail_quantile: false,
-                    });
-                }
-            }
-            _ => warnings.push(Warning {
-                code: WarningCode::ValidationFailed,
-                message: "a build did not succeed, so no duration is reported for it. A failed \
-                          build finishes quickly and would read as a fast machine."
-                    .into(),
-                metric_key: Some("build.uncached".into()),
-            }),
+        storage.recheck(NextWrite::Build)?;
+        let first = timed(|| runtime.build(context, tag, true, BUILD_TIMEOUT));
+        trace.builds.push(first);
+        let uncached = seconds(first);
+        let cached = if uncached.is_some() {
+            storage.recheck(NextWrite::Build)?;
+            let second = timed(|| runtime.build(context, tag, false, BUILD_TIMEOUT));
+            trace.builds.push(second);
+            seconds(second)
+        } else {
+            None
+        };
+        if runtime.is_cancelled() {
+            return Err(ModuleError::Cancelled);
         }
 
-        // Save and load, as rates rather than durations, because the useful
-        // comparison across machines is throughput and the archive is the same
-        // size on all of them.
+        push_build_pair(&mut metrics, &mut warnings, uncached, cached);
+
+        // Archive formats and lengths can differ across engines.
         if uncached.is_some() {
-            if let Some(seconds) = timed(|| runtime.save_image(tag, archive, IMAGE_TIMEOUT)) {
-                let bytes = std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
-                push_rate(
-                    &mut metrics,
-                    "image.save",
-                    "Image write-out",
-                    bytes,
-                    seconds,
-                );
+            storage.recheck(NextWrite::Export)?;
+            let save = timed(|| runtime.save_image(tag, archive, IMAGE_TIMEOUT));
+            trace.save = Some(save);
+            if let Some(elapsed) = seconds(save) {
+                trace.archive_bytes = std::fs::metadata(archive).ok().map(|m| m.len());
+                let bytes = trace.archive_bytes.unwrap_or(0);
+                push_rate(&mut metrics, IMAGE_SAVE, "Image write-out", bytes, elapsed);
 
-                // The image has to be gone before it is loaded, or `load`
-                // recognises every layer and measures nothing.
-                runtime.remove_image(tag);
-                if let Some(seconds) = timed(|| runtime.load_image(archive, IMAGE_TIMEOUT)) {
-                    push_rate(
-                        &mut metrics,
-                        "image.load",
-                        "Image extraction",
-                        bytes,
-                        seconds,
-                    );
+                // A tag removal permits reimport. The engine may still
+                // retain cached layers or content-addressed blobs.
+                if bytes > 0 {
+                    trace.tag_removed = Some(runtime.remove_image(tag));
+                }
+                if trace.tag_removed == Some(true) {
+                    storage.recheck(NextWrite::Import)?;
+                    let load = timed(|| runtime.load_image(archive, IMAGE_TIMEOUT));
+                    trace.load = Some(load);
+                    if let Some(seconds) = seconds(load) {
+                        push_rate(
+                            &mut metrics,
+                            IMAGE_LOAD,
+                            "Local image reimport",
+                            bytes,
+                            seconds,
+                        );
+                    }
                 }
             }
         }
+
+        if runtime.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        warn_missing_rates(&metrics, &mut warnings);
 
         // --- startup and health -----------------------------------------------
         //
         // The other half of the deliverable, and for two commits it was
         // declared absent because it needs an image with something runnable in
         // it. It now has one.
-        self.measure_startup(runtime, &mut metrics, &mut warnings);
+        storage.recheck(NextWrite::Startup)?;
+        self.measure_startup(runtime, &mut metrics, &mut warnings, storage, trace)?;
+        if runtime.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
 
         // --- variance -----------------------------------------------------------
         //
@@ -577,30 +596,15 @@ impl DeploymentContainer {
             ),
             (
                 "health_signal".to_string(),
-                "an HTTP status line from busybox httpd on the published loopback port. A TCP \
-                 connect is not used and would not work: the runtime publishes a port with a \
-                 userland proxy that accepts as soon as the container exists, whatever the \
-                 server inside is doing. The response is a 404 - the document root is an empty \
-                 tmpfs, because filling it would need a host path inside a container - and a 404 \
-                 from a running server is a response."
-                    .to_string(),
+                "First complete HTTP 404 status line from the published loopback port of BusyBox httpd serving an empty tmpfs.".to_owned(),
             ),
             (
                 "layer_cache_origin".to_string(),
-                "warmed by this module's own first build, so the cached figure is a best case. A \
-                 CI cache restored from elsewhere pays a transfer this does not measure."
-                    .to_string(),
+                "The repeat build enables the local cache immediately after the uncached build. Actual layer reuse is unknown.".to_owned(),
             ),
         ] {
             context_map.insert(key, serde_json::Value::String(value));
         }
-        if reaped > 0 {
-            context_map.insert(
-                "artifacts_reaped_from_earlier_runs".into(),
-                serde_json::Value::from(reaped as u64),
-            );
-        }
-
         Ok(ModuleOutput {
             metrics,
             warnings,
@@ -609,174 +613,203 @@ impl DeploymentContainer {
     }
 }
 
-/// Runs a control command and returns how long it took, or `None` if it failed.
-///
-/// `None` rather than the elapsed time, because a build that failed finished
-/// quickly and reporting its duration would read as a fast machine - the same
-/// trap `is_credible` catches in the database modules.
 impl DeploymentContainer {
-    /// What starting a container costs on this machine, and what it costs
-    /// before it answers.
-    ///
-    /// Two questions rather than one, because a deploy pays them separately.
-    /// `startup.cold` is the runtime's own price - namespaces, cgroups, an
-    /// overlay mount, an exec - measured with the least possible application
-    /// in the way: a container whose whole job is to run `true` and exit.
-    /// `health.to_serving` is what an operator actually waits for, from asking
-    /// for a container to getting an answer out of it, and it includes port
-    /// publication and the server's own start.
-    ///
-    /// Neither is a measurement of BusyBox. That is why BusyBox is the image:
-    /// 877 KB and one static binary, so the application's contribution is as
-    /// close to zero as a running container can get and what remains is the
-    /// machine.
+    /// Keep guard checks, setup and container teardown outside the HTTP clock.
     fn measure_startup(
         &self,
-        runtime: &Runtime,
+        runtime: &Runtime<'_>,
         metrics: &mut Vec<Metric>,
         warnings: &mut Vec<Warning>,
-    ) {
+        storage: &crate::container::space::StorageGuard,
+        trace: &mut DeploymentTrace,
+    ) -> Result<(), ModuleError> {
+        use crate::container::space::NextWrite;
+
+        trace.launch = LaunchPhase::ImageUnavailable;
         let Some(image) = Image::from_allow_list(BASE_IMAGE_KEY) else {
             warnings.push(not_measured_warning(
-                "the base image is not on the container allow-list, so startup and health are \
-                 not measured",
+                "The startup image is absent from the allow-list.",
             ));
-            return;
+            return Ok(());
         };
-        if let Err(error) = image.reference() {
+        if let Err(error) = runtime.ensure_image_present(image) {
             warnings.push(not_measured_warning(&format!(
-                "startup and health are not measured: {error}"
+                "The local base image is unavailable. Startup and health omitted. {error}"
             )));
-            return;
+            return Ok(());
         }
 
-        // Before the first repetition, not during it. `docker run` on an absent
-        // image pulls it, which put a download inside one sample of seven and
-        // took the coefficient of variation to 147% - see
-        // `Runtime::ensure_image_present`.
-        match runtime.ensure_image_present(image, PULL_TIMEOUT) {
-            Ok(_) => {}
-            Err(error) => {
-                warnings.push(not_measured_warning(&format!(
-                    "the base image could not be fetched, so startup and health are not \
-                     measured: {error}"
-                )));
-                return;
-            }
+        trace.launch = LaunchPhase::LimitsUnavailable;
+        if let Err(error) = runtime.probe_limits(image) {
+            warnings.push(not_measured_warning(&format!(
+                "Startup and health omitted because {error}"
+            )));
+            return Ok(());
         }
 
-        // `true` rather than `sh -c true`: a shell would put its own start-up
-        // inside a number that is supposed to be the container's.
+        trace.launch = LaunchPhase::Startup;
         let mut starts = Vec::with_capacity(STARTUP_REPS);
-        for _ in 0..STARTUP_REPS {
-            // A container that failed to start also finishes quickly, so a
-            // failure contributes no sample rather than a fast one. Both the
-            // `Err` and the `Ok(None)` cases collapse to that, which is what
-            // makes this an `if let` over the one case that produces a number.
-            if let Ok(Some(elapsed)) =
-                runtime.run_ephemeral(image, &unique_suffix(), &["true"], EPHEMERAL_TIMEOUT)
-            {
-                starts.push(elapsed.as_secs_f64() * 1000.0);
+        for index in 0..STARTUP_REPS {
+            if runtime.is_cancelled() {
+                return Err(ModuleError::Cancelled);
+            }
+            storage.recheck(NextWrite::Startup)?;
+            let started = Instant::now();
+            let op = match runtime.run_ephemeral(
+                image,
+                &format!("{}-start-{index}", runtime.id()),
+                &["true"],
+                EPHEMERAL_TIMEOUT,
+            ) {
+                Ok(Some(elapsed)) => operation(elapsed, Outcome::Success),
+                Ok(None) => operation(started.elapsed(), Outcome::UnsuccessfulExit),
+                Err(_) => operation(started.elapsed(), Outcome::RuntimeError),
+            };
+            trace.startup.push(op);
+            if op.outcome == Outcome::Success {
+                starts.push(op.elapsed_ns as f64 / 1e6);
             }
         }
         push_distribution(
             metrics,
             warnings,
-            "startup.cold",
+            STARTUP,
             "Container start to exit",
-            "ms",
             starts,
             STARTUP_REPS,
         );
 
+        // The foreground startup measurement above publishes no port.
+        if let Err(error) = runtime.require_loopback() {
+            trace.launch = LaunchPhase::LoopbackUnavailable;
+            warnings.push(Warning {
+                code: WarningCode::ValidationFailed,
+                message: error.to_string(),
+                metric_key: Some(HEALTH.key.into()),
+            });
+            return Ok(());
+        }
+        trace.launch = LaunchPhase::Health;
         let mut serves = Vec::with_capacity(HEALTH_REPS);
-        for _ in 0..HEALTH_REPS {
-            if let Some(ms) = time_to_serving(runtime, image) {
-                serves.push(ms);
+        for index in 0..HEALTH_REPS {
+            if runtime.is_cancelled() {
+                return Err(ModuleError::Cancelled);
+            }
+            storage.recheck(NextWrite::Startup)?;
+            let response = time_to_serving(runtime, image, index);
+            trace.health.push(response);
+            if response.outcome == HealthOutcome::Success {
+                serves.push(response.elapsed_ns as f64 / 1e6);
             }
         }
         push_distribution(
             metrics,
             warnings,
-            "health.to_serving",
-            "Container start to first response",
-            "ms",
+            HEALTH,
+            "Container start to first expected response",
             serves,
             HEALTH_REPS,
         );
+        Ok(())
     }
 }
 
-/// Starts a server in a container and returns milliseconds until it answers.
-///
-/// The clock starts before the container is asked for, because that is the
-/// question: an operator waiting on a deploy is waiting from the moment they
-/// asked. It therefore includes the runtime's own port lookup, which is a
-/// daemon round trip the container is booting *during* rather than after - the
-/// two overlap, so this is not a sum of two costs with one that does not
-/// belong.
-///
-/// `None` if the server never answered inside the deadline. A container that
-/// never served has no serving time, and the alternative - recording the
-/// timeout - would put the deadline into the distribution as though it were a
-/// measurement.
-fn time_to_serving(runtime: &Runtime, image: &'static Image) -> Option<f64> {
+/// The clock covers launch, port lookup and polling. Capture the end
+/// instant before the sandbox drops. A deadline never enters the timing
+/// distribution as if the service had answered at exactly 30 seconds.
+fn time_to_serving(runtime: &Runtime<'_>, image: &'static Image, index: usize) -> HealthAttempt {
     let started = Instant::now();
-    let sandbox = Sandbox::launch_without_waiting(
+    let failure = |outcome| HealthAttempt {
+        elapsed_ns: elapsed_ns(started.elapsed()),
+        outcome,
+        polls: 0,
+        last_status: None,
+    };
+    let Ok(sandbox) = Sandbox::launch_without_waiting(
         runtime,
         image,
-        &unique_suffix(),
+        &format!("{}-health-{index}", runtime.id()),
         &crate::container::Launch {
             command: HEALTH_COMMAND,
             ..Default::default()
         },
-    )
-    .ok()?;
-    let deadline = started + HEALTH_TIMEOUT;
-    while Instant::now() < deadline {
-        if http_answered(sandbox.address()) {
-            return Some(started.elapsed().as_secs_f64() * 1000.0);
-        }
-        std::thread::sleep(HEALTH_POLL);
-    }
-    // `sandbox` drops here either way, and `Drop` removes the container.
-    None
-}
-
-/// Whether an HTTP server at `address` produced a response.
-///
-/// **A connect is not enough and that is the whole reason this speaks HTTP.**
-/// Docker publishes a port with a userland proxy that accepts as soon as the
-/// container exists, so a successful connect says nothing about the server -
-/// the same trap that made the isolation tier's readiness check worthless
-/// until a real daemon exposed it. A status line can only come from something
-/// that parsed a request.
-///
-/// Any status is an answer, including the 404 this will actually get: the
-/// document root is an empty tmpfs, because filling it would need a host path
-/// inside a container and this tier does not have one. What is being timed is
-/// when the server started answering, not what it said.
-fn http_answered(address: std::net::SocketAddr) -> bool {
-    use std::io::{Read, Write};
-
-    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&address, HTTP_ATTEMPT_TIMEOUT)
-    else {
-        return false;
+    ) else {
+        return failure(HealthOutcome::LaunchFailed);
     };
-    if stream.set_read_timeout(Some(HTTP_ATTEMPT_TIMEOUT)).is_err()
-        || stream.write_all(b"GET / HTTP/1.0\r\n\r\n").is_err()
-    {
-        return false;
-    }
-    // Enough for a status line and no more. Nothing here needs the body, and a
-    // read that drained one would be timing the transfer as well as the wait.
-    let mut head = [0_u8; 16];
-    match stream.read(&mut head) {
-        Ok(read) => head[..read].starts_with(b"HTTP/"),
-        Err(_) => false,
+    let Some(address) = sandbox.address() else {
+        return failure(HealthOutcome::AddressUnavailable);
+    };
+    let deadline = started + HEALTH_TIMEOUT;
+    let mut polls = 0;
+    let mut last_status = None;
+    let outcome = loop {
+        if runtime.is_cancelled() {
+            break HealthOutcome::Cancelled;
+        }
+        if Instant::now() >= deadline {
+            break HealthOutcome::Deadline;
+        }
+        polls += 1;
+        if let Some(status) = http_status(address, deadline) {
+            last_status = Some(status);
+            if status == 404 {
+                let elapsed = started.elapsed();
+                if elapsed > HEALTH_TIMEOUT {
+                    break HealthOutcome::Deadline;
+                }
+                return HealthAttempt {
+                    elapsed_ns: elapsed_ns(elapsed),
+                    outcome: if elapsed.is_zero() {
+                        HealthOutcome::ClockUnresolved
+                    } else {
+                        HealthOutcome::Success
+                    },
+                    polls,
+                    last_status,
+                };
+            }
+        }
+        std::thread::sleep(HEALTH_POLL.min(deadline.saturating_duration_since(Instant::now())));
+    };
+    HealthAttempt {
+        elapsed_ns: elapsed_ns(started.elapsed()),
+        outcome,
+        polls,
+        last_status,
     }
 }
 
+fn http_status(address: std::net::SocketAddr, phase_end: Instant) -> Option<u16> {
+    use std::io::Write;
+
+    let end = phase_end.min(Instant::now() + HTTP_ATTEMPT_TIMEOUT);
+    let mut stream =
+        crate::web_connection::Connection::connect(address, None, HTTP_ATTEMPT_TIMEOUT, Some(end))
+            .ok()?;
+    stream.write_all(b"GET / HTTP/1.0\r\n\r\n").ok()?;
+    let status = final_status_line(stream)?;
+    (Instant::now() <= end).then_some(status)
+}
+
+/// Return the numeric code without retaining the peer's text.
+fn final_status_line(source: impl std::io::Read) -> Option<u16> {
+    use std::io::{BufRead, BufReader};
+
+    let mut line = Vec::new();
+    let mut reader = BufReader::new(source.take(512));
+    reader.read_until(b'\n', &mut line).ok()?;
+    let line = line.strip_suffix(b"\r\n")?;
+    let status = line
+        .strip_prefix(b"HTTP/1.0 ")
+        .or_else(|| line.strip_prefix(b"HTTP/1.1 "))?;
+    let [a @ b'2'..=b'5', b @ b'0'..=b'9', c @ b'0'..=b'9', b' ', reason @ ..] = status else {
+        return None;
+    };
+    reason
+        .iter()
+        .all(|&b| b == b'\t' || (b >= 32 && b != 127))
+        .then_some(u16::from(a - b'0') * 100 + u16::from(b - b'0') * 10 + u16::from(c - b'0'))
+}
 /// How long one HTTP attempt may block.
 ///
 /// Generous next to [`HEALTH_POLL`] because it is a ceiling rather than a
@@ -794,12 +827,12 @@ const HTTP_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
 fn push_distribution(
     metrics: &mut Vec<Metric>,
     warnings: &mut Vec<Warning>,
-    key: &str,
+    spec: MetricSpec,
     label: &str,
-    unit: &str,
     samples: Vec<f64>,
     attempted: usize,
 ) {
+    let key = spec.key;
     let needed = attempted.div_ceil(2);
     let Some(summary) = summarize(&samples).filter(|_| samples.len() >= needed) else {
         warnings.push(Warning {
@@ -815,14 +848,21 @@ fn push_distribution(
         });
         return;
     };
+    if samples.len() < attempted {
+        warnings.push(Warning {
+            code: WarningCode::ValidationFailed,
+            message: format!("Only {} of {attempted} attempts for `{key}` succeeded. The distribution includes those successes.", samples.len()),
+            metric_key: Some(key.into()),
+        });
+    }
     metrics.push(Metric {
         key: key.into(),
         label: label.into(),
-        unit: unit.into(),
+        unit: spec.unit.into(),
         // The median, not the mean: a start that collided with something else
         // on the daemon is a long tail, and the mean follows it.
         value: summary.median,
-        direction: Direction::LowerIsBetter,
+        direction: spec.direction,
         outliers: outlier_indices(&samples, 3.5),
         summary,
         // The per-repetition samples are published, not just the summary. For
@@ -852,28 +892,113 @@ fn not_measured_warning(message: &str) -> Warning {
     Warning {
         code: WarningCode::ValidationFailed,
         message: message.to_string(),
-        metric_key: Some("startup.cold".into()),
+        metric_key: Some(STARTUP.key.into()),
     }
 }
 
-fn timed<F>(operation: F) -> Option<f64>
+fn attach_trace(
+    outcome: Result<ModuleOutput, ModuleError>,
+    trace: DeploymentTrace,
+) -> Result<ModuleOutput, ModuleError> {
+    // A failed safety check or cleanup can follow a completed operation.
+    // Keep the observed prefix even if the module cannot yield any metrics.
+    let value = serde_json::json!(trace);
+    match outcome {
+        Ok(mut output) => {
+            output.context.insert("deployment_trace".into(), value);
+            Ok(output)
+        }
+        Err(error) => Err(error.with_evidence("deployment_trace", value)),
+    }
+}
+
+fn elapsed_ns(duration: Duration) -> u64 {
+    duration.as_nanos().try_into().unwrap_or(u64::MAX)
+}
+
+fn operation(elapsed: Duration, outcome: Outcome) -> Operation {
+    let elapsed_ns = elapsed_ns(elapsed);
+    let outcome = if elapsed_ns == 0 && outcome == Outcome::Success {
+        Outcome::ClockUnresolved
+    } else {
+        outcome
+    };
+    Operation {
+        elapsed_ns,
+        outcome,
+    }
+}
+
+fn seconds(op: Operation) -> Option<f64> {
+    (op.outcome == Outcome::Success).then_some(op.elapsed_ns as f64 / 1e9)
+}
+
+fn timed<F>(work: F) -> Operation
 where
     F: FnOnce() -> Result<crate::runtime_exec::Output, ContainerError>,
 {
     let started = Instant::now();
-    match operation() {
-        Ok(output) if output.succeeded() => Some(started.elapsed().as_secs_f64()),
-        _ => None,
-    }
+    let result = work();
+    let elapsed = started.elapsed();
+    let outcome = match result {
+        Ok(output) if output.succeeded() => Outcome::Success,
+        Ok(_) => Outcome::UnsuccessfulExit,
+        Err(_) => Outcome::RuntimeError,
+    };
+    operation(elapsed, outcome)
+}
+fn push_build_pair(
+    metrics: &mut Vec<Metric>,
+    warnings: &mut Vec<Warning>,
+    uncached: Option<f64>,
+    cached: Option<f64>,
+) {
+    let Some(first) = uncached else {
+        warnings.push(Warning {
+            code: WarningCode::ValidationFailed,
+            message: "The uncached build failed. The repeat build and its ratio require a successful first build.".into(),
+            metric_key: Some(UNCACHED.key.into()),
+        });
+        return;
+    };
+    push_seconds(metrics, UNCACHED, "Build without cache", first);
+    let Some(second) = cached else {
+        warnings.push(Warning {
+            code: WarningCode::ValidationFailed,
+            message:
+                "The repeat build failed. The first build is retained and the ratio is unavailable."
+                    .into(),
+            metric_key: Some(CACHED.key.into()),
+        });
+        return;
+    };
+    push_seconds(metrics, CACHED, "Build with cache enabled", second);
+
+    // This is an observed timing ratio. Latency alone cannot tell us
+    // whether any individual layer was reused. Omitting slow ratios also
+    // changes the denominator of the geometric mean at exactly 1.0.
+    let ratio = first / second;
+    metrics.push(Metric {
+        key: SPEEDUP.key.into(),
+        label: "First / repeat build time".into(),
+        unit: SPEEDUP.unit.into(),
+        value: ratio,
+        direction: SPEEDUP.direction,
+        summary: single(ratio),
+        samples: Vec::new(),
+        outliers: Vec::new(),
+        measures_dispersion: false,
+        tail_quantile: false,
+    });
 }
 
-fn push_seconds(metrics: &mut Vec<Metric>, key: &str, label: &str, seconds: f64) {
+fn push_seconds(metrics: &mut Vec<Metric>, spec: MetricSpec, label: &str, seconds: f64) {
     metrics.push(Metric {
-        key: key.into(),
+        key: spec.key.into(),
         label: label.into(),
-        unit: "s".into(),
+        unit: spec.unit.into(),
         value: seconds,
-        direction: Direction::LowerIsBetter,
+        direction: spec.direction,
         summary: single(seconds),
         samples: Vec::new(),
         outliers: Vec::new(),
@@ -882,19 +1007,35 @@ fn push_seconds(metrics: &mut Vec<Metric>, key: &str, label: &str, seconds: f64)
     });
 }
 
-fn push_rate(metrics: &mut Vec<Metric>, key: &str, label: &str, bytes: u64, seconds: f64) {
-    if bytes == 0 || seconds <= 0.0 {
+/// Failed save, removal and load operations previously disappeared from
+/// the output. Account for each absent phase even when a prerequisite failed.
+fn warn_missing_rates(metrics: &[Metric], warnings: &mut Vec<Warning>) {
+    for (spec, reason) in [
+        (IMAGE_SAVE, "Image export requires a successful build and a nonempty archive with a positive export duration."),
+        (IMAGE_LOAD, "Image import requires the exported archive, removal of the local image and a successful timed load."),
+    ] {
+        if !metrics.iter().any(|m| m.key == spec.key) {
+            warnings.push(Warning {
+                code: WarningCode::ValidationFailed, metric_key: Some(spec.key.into()),
+                message: format!("`{}` was withheld. {reason}", spec.key),
+            });
+        }
+    }
+}
+
+fn push_rate(metrics: &mut Vec<Metric>, spec: MetricSpec, label: &str, bytes: u64, seconds: f64) {
+    if bytes == 0 || seconds <= 0.0 || !seconds.is_finite() {
         // An archive of no bytes, or an operation that took no measurable
         // time, is not an infinitely fast machine.
         return;
     }
     let mib_per_second = (bytes as f64 / (1024.0 * 1024.0)) / seconds;
     metrics.push(Metric {
-        key: key.into(),
+        key: spec.key.into(),
         label: label.into(),
-        unit: "MiB/s".into(),
+        unit: spec.unit.into(),
         value: mib_per_second,
-        direction: Direction::HigherIsBetter,
+        direction: spec.direction,
         summary: single(mib_per_second),
         samples: Vec::new(),
         outliers: Vec::new(),
@@ -924,10 +1065,10 @@ fn single(value: f64) -> Summary {
 }
 
 fn not_measured(error: ContainerError) -> ModuleError {
-    ModuleError::Precondition(error.to_string())
+    error.into()
 }
 
-/// A short unique token for an image tag. See `database_oltp`.
+#[cfg(test)]
 fn unique_suffix() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -946,8 +1087,55 @@ mod tests {
 
     fn tempdir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("darcbench-deploy-test-{}", unique_suffix()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn readiness_requires_a_bounded_complete_final_status_line() {
+        use std::io::Read;
+        let one = &b"HTTP/1."[..];
+        let two = &b"0 404 Not Found\r\nContent-Length: 0\r\n\r\n"[..];
+        assert_eq!(final_status_line(one.chain(two)), Some(404));
+        for (code, line) in [
+            (404, "HTTP/1.1 404 Not Found\r\n"),
+            (200, "HTTP/1.1 200 OK\r\n"),
+            (502, "HTTP/1.1 502 Bad Gateway\r\n"),
+            (503, "HTTP/1.1 503 Service Unavailable\r\n"),
+        ] {
+            assert_eq!(final_status_line(line.as_bytes()), Some(code));
+        }
+        for incomplete in [
+            "HTTP/",
+            "HTTP/1.0 200",
+            "HTTP/1.1 404 Not Found\n",
+            "HTTP/1.1 600 bad\r\n",
+            "HTTP/1.1 103 Early Hints\r\n",
+            "HTTP/1.1 2000 bad\r\n",
+            "HTTP/1.1 40x bad\r\n",
+            "HTTP/1.0 302 bad\x00line\r\n",
+            "HTTP/2.0 200 OK\r\n",
+        ] {
+            assert_eq!(
+                final_status_line(incomplete.as_bytes()),
+                None,
+                "{incomplete:?}"
+            );
+        }
+        let huge = format!("HTTP/1.1 404 {}\r\n", "x".repeat(512));
+        assert_eq!(final_status_line(huge.as_bytes()), None);
+    }
+
+    #[test]
+    fn the_build_never_adopts_a_leftover_workspace_or_symlink() {
+        let scratch = tempdir();
+        let owned = private_workspace(&scratch, "run").unwrap();
+        std::fs::write(owned.join("marker"), b"original").unwrap();
+        assert!(private_workspace(&scratch, "run").is_err());
+        std::os::unix::fs::symlink(&owned, scratch.join("deployment-other")).unwrap();
+        assert!(private_workspace(&scratch, "other").is_err());
+        assert_eq!(std::fs::read(owned.join("marker")).unwrap(), b"original");
+        std::fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]
@@ -962,6 +1150,7 @@ mod tests {
         // correct, because a build FROM a real base image would mostly measure
         // a registry.
         let dockerfile = dockerfile();
+        assert!(!dockerfile.lines().any(|line| line.starts_with("# syntax=")));
         // Directives, not substrings. The comment block explains *why* the
         // build starts FROM scratch rather than FROM a real base image, and a
         // substring count reads that prose as three FROM lines - which is how
@@ -1068,16 +1257,15 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_operation_produces_no_duration() {
-        // A build that failed finished quickly, and reporting its duration
-        // would read as a fast machine.
+    fn failed_operations_keep_their_clock_outside_the_scored_distribution() {
         let failed = timed(|| {
             Err(ContainerError::Start {
                 runtime: "/usr/bin/docker".into(),
                 detail: "no".into(),
             })
         });
-        assert_eq!(failed, None);
+        assert_eq!(failed.outcome, Outcome::RuntimeError);
+        assert_eq!(seconds(failed), None);
 
         let nonzero_exit = timed(|| {
             Ok(crate::runtime_exec::Output {
@@ -1087,19 +1275,69 @@ mod tests {
                 elapsed: Duration::from_millis(5),
             })
         });
-        assert_eq!(nonzero_exit, None, "a non-zero exit is not a measurement");
+        assert_eq!(nonzero_exit.outcome, Outcome::UnsuccessfulExit);
+        assert_eq!(seconds(nonzero_exit), None);
+        let zero = operation(Duration::ZERO, Outcome::Success);
+        assert_eq!(zero.outcome, Outcome::ClockUnresolved);
+        assert_eq!(seconds(zero), None);
+    }
+
+    #[test]
+    fn a_guard_failure_preserves_a_successful_first_build_without_metrics() {
+        let trace = DeploymentTrace {
+            builds: vec![operation(Duration::from_nanos(123456789), Outcome::Success)],
+            ..Default::default()
+        };
+        let result = attach_trace(Err(ModuleError::Precondition("space".into())), trace);
+        let (cause, context) = result.err().unwrap().into_parts();
+        assert!(matches!(cause, ModuleError::Precondition(_)));
+        let data = &context["deployment_trace"];
+        assert_eq!(
+            data["builds"],
+            serde_json::json!([{"elapsed_ns":123456789, "outcome":"success"}])
+        );
+        assert_eq!(data["launch"], "not_reached");
+        assert!(data["save"].is_null());
+    }
+
+    #[test]
+    fn missing_transfer_phases_and_partial_startups_are_explicit() {
+        let mut metrics = vec![];
+        let mut warnings = vec![];
+        warn_missing_rates(&metrics, &mut warnings);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().all(|w| w.code.degrades_result()));
+        warnings.clear();
+        push_rate(&mut metrics, IMAGE_SAVE, "save", 1 << 20, 1.0);
+        warn_missing_rates(&metrics, &mut warnings);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].metric_key.as_deref(), Some("image.load"));
+        warnings.clear();
+        push_rate(&mut metrics, IMAGE_LOAD, "load", 1 << 20, 1.0);
+        warn_missing_rates(&metrics, &mut warnings);
+        assert!(warnings.is_empty());
+        push_distribution(
+            &mut metrics,
+            &mut warnings,
+            STARTUP,
+            "start",
+            vec![5.0; STARTUP_REPS - 1],
+            STARTUP_REPS,
+        );
+        assert_eq!(metrics.last().unwrap().summary.n, STARTUP_REPS - 1);
+        assert_eq!(warnings[0].metric_key.as_deref(), Some("startup.cold"));
     }
 
     #[test]
     fn a_rate_is_not_reported_for_no_bytes_or_no_time() {
         // Either would be an infinitely fast machine.
         let mut metrics = Vec::new();
-        push_rate(&mut metrics, "image.save", "x", 0, 1.0);
-        push_rate(&mut metrics, "image.save", "x", 1024, 0.0);
-        push_rate(&mut metrics, "image.save", "x", 1024, -1.0);
+        push_rate(&mut metrics, IMAGE_SAVE, "x", 0, 1.0);
+        push_rate(&mut metrics, IMAGE_SAVE, "x", 1024, 0.0);
+        push_rate(&mut metrics, IMAGE_SAVE, "x", 1024, -1.0);
         assert!(metrics.is_empty());
 
-        push_rate(&mut metrics, "image.save", "x", 1024 * 1024, 1.0);
+        push_rate(&mut metrics, IMAGE_SAVE, "x", 1024 * 1024, 1.0);
         assert_eq!(metrics.len(), 1);
         assert_eq!(metrics[0].value, 1.0);
     }
@@ -1116,11 +1354,11 @@ mod tests {
             .limitations
             .iter()
             .any(|note| note.contains("rather than an application image")));
-        // And that the cached figure is a best case.
+        // The timing pair cannot establish that a layer was reused.
         assert!(manifest
             .limitations
             .iter()
-            .any(|note| note.contains("best case")));
+            .any(|note| note.contains("does not establish whether any layer was reused")));
     }
 
     #[test]
@@ -1130,10 +1368,12 @@ mod tests {
         // T-CONFIG - so the bound is declared instead.
         let manifest = DeploymentContainer::new().manifest().clone();
         assert!(manifest.max_bytes_written > 0);
-        // Not zero. The build genuinely pulls nothing, but the startup phases
-        // need a base image on the machine, and a manifest that promises no
-        // network while the runtime fetches one is a broken promise.
-        assert!(manifest.max_network_bytes > 0);
+        assert_eq!(manifest.max_network_bytes, 0);
+        let params = ModuleParams::for_profile(darcbench_protocol::Profile::Standard);
+        assert_eq!(
+            DeploymentContainer::new().estimated_peak_memory_bytes(&params),
+            1024 * 1024 * 1024
+        );
         assert!(manifest
             .limitations
             .iter()
@@ -1142,15 +1382,34 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_build_slower_than_a_cold_one_is_a_cache_miss_not_a_slow_machine() {
-        // Asserted on the manifest's validation rules, because the branch
-        // itself needs a daemon. The rule has to exist for the ratio to mean
-        // anything: two cold builds produce a speedup near 1.0 that would read
-        // as "this machine's cache is worthless".
-        let manifest = DeploymentContainer::new().manifest().clone();
-        assert!(manifest
-            .validation
+    fn an_observed_slowdown_is_a_ratio_below_one() {
+        for warm in [1.49, 1.50, 1.51, 3.0] {
+            let mut metrics = Vec::new();
+            let mut warnings = Vec::new();
+            push_build_pair(&mut metrics, &mut warnings, Some(1.5), Some(warm));
+            let ratio = metrics
+                .iter()
+                .find(|m| m.key == SPEEDUP.key)
+                .expect("both builds succeeded");
+            assert_eq!(ratio.value, 1.5 / warm);
+            assert_eq!(metrics.len(), 3);
+            assert!(warnings.iter().all(|w| !w.message.contains("did not hit")));
+        }
+    }
+
+    #[test]
+    fn an_unsuccessful_second_build_keeps_the_first() {
+        let mut metrics = Vec::new();
+        let mut warnings = Vec::new();
+        push_build_pair(&mut metrics, &mut warnings, Some(1.5), None);
+        assert_eq!(metrics.len(), 1);
+        assert_eq!(metrics[0].key, UNCACHED.key);
+        assert_eq!(metrics[0].value, 1.5);
+        assert!(warnings
             .iter()
-            .any(|rule| rule.contains("must not be slower")));
+            .any(|w| w.metric_key.as_deref() == Some(CACHED.key)));
+        assert!(!warnings
+            .iter()
+            .any(|w| w.metric_key.as_deref() == Some(UNCACHED.key)));
     }
 }

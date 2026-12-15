@@ -3,7 +3,8 @@
  *
  * Auth, mirroring `crates/darcbench-agent/src/server.rs`:
  *
- * 1. The agent prints a URL containing `?token=`.
+ * 1. A generated URL includes a `#token=` fragment. With a fixed
+ *    credential, the operator adds the encoded fragment privately.
  * 2. On load the UI POSTs it to `/api/v1/session`, which returns an HttpOnly,
  *    SameSite=Strict cookie, then strips the token from the address bar.
  * 3. The token is kept in memory and sent as `Authorization: Bearer` on every
@@ -13,7 +14,12 @@
  * 4. `EventSource` cannot set headers, so the SSE stream rides the cookie.
  */
 
-import type { AgentMeta, Inventory, ProfileInfo, RunComparison, RunListEntry } from './types';
+import type { AgentMeta, Inventory, MemoryCapacity, PreflightCompleted, ProfileInfo, RunComparison, RunListEntry } from './types';
+
+// The proxy strips its mount path upstream. Resolve every endpoint, including
+// SSE and downloads, relative to the page so it stays inside that mount.
+const API = './api/v1';
+export const AUTH_HELP = 'Not authenticated. Open the dashboard URL with its private #token= fragment. For a fixed token, add the encoded value yourself.';
 
 export class ApiError extends Error {
   constructor(
@@ -29,8 +35,8 @@ export class ApiError extends Error {
 let bearer: string | null = null;
 
 export function bootstrapToken(): string | null {
-  const params = new URLSearchParams(window.location.search);
-  const token = params.get('token');
+  const fragment = new URLSearchParams(window.location.hash.slice(1));
+  const token = fragment.get('token') ?? new URLSearchParams(window.location.search).get('token');
   if (token) bearer = token;
   return token;
 }
@@ -63,19 +69,19 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const api = {
   async openSession(token: string): Promise<void> {
-    await request(`/api/v1/session?token=${encodeURIComponent(token)}`, { method: 'POST' });
+    await request(`${API}/session`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
   },
 
   meta(): Promise<AgentMeta> {
-    return request<AgentMeta>('/api/v1/meta');
+    return request<AgentMeta>(`${API}/meta`);
   },
 
-  async inventory(): Promise<{ inventory: Inventory; redacted: boolean; performance_digest: string }> {
-    return request('/api/v1/inventory');
+  async inventory(): Promise<{ inventory: Inventory; memory_capacity?: MemoryCapacity; redacted: boolean; performance_digest: string }> {
+    return request(`${API}/inventory`);
   },
 
   async profiles(): Promise<ProfileInfo[]> {
-    const data = await request<{ profiles: ProfileInfo[] }>('/api/v1/profiles');
+    const data = await request<{ profiles: ProfileInfo[] }>(`${API}/profiles`);
     return data.profiles;
   },
 
@@ -88,7 +94,7 @@ export const api = {
    * so a caller that needs "all of them" does not exist yet.
    */
   async runs(): Promise<RunListEntry[]> {
-    const data = await request<{ runs: RunListEntry[] }>('/api/v1/runs');
+    const data = await request<{ runs: RunListEntry[] }>(`${API}/runs`);
     return data.runs;
   },
 
@@ -104,30 +110,37 @@ export const api = {
    */
   compare(baselineRunId: string, candidateRunId: string): Promise<RunComparison> {
     return request<RunComparison>(
-      `/api/v1/runs/${encodeURIComponent(baselineRunId)}/compare/${encodeURIComponent(candidateRunId)}`,
+      `${API}/runs/${encodeURIComponent(baselineRunId)}/compare/${encodeURIComponent(candidateRunId)}`,
     );
   },
 
+  preflight(profile: string): Promise<PreflightCompleted> {
+    return request(`${API}/preflight`, {
+      method: 'POST',
+      body: JSON.stringify({ profile, force: false }),
+    });
+  },
+
   startRun(profile: string, force: boolean): Promise<{ run_id: string; events_url: string }> {
-    return request('/api/v1/runs', {
+    return request(`${API}/runs`, {
       method: 'POST',
       body: JSON.stringify({ profile, force }),
     });
   },
 
   cancelRun(runId: string): Promise<{ run_id: string; cancelling: boolean }> {
-    return request(`/api/v1/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' });
+    return request(`${API}/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' });
   },
 
   reportUrl(runId: string): string {
-    return `/api/v1/runs/${encodeURIComponent(runId)}/report`;
+    return `${API}/runs/${encodeURIComponent(runId)}/report`;
   },
 
   bundleUrl(runId: string): string {
-    return `/api/v1/runs/${encodeURIComponent(runId)}/bundle`;
+    return `${API}/runs/${encodeURIComponent(runId)}/bundle`;
   },
 
   eventsUrl(runId: string): string {
-    return `/api/v1/runs/${encodeURIComponent(runId)}/events`;
+    return `${API}/runs/${encodeURIComponent(runId)}/events`;
   },
 };

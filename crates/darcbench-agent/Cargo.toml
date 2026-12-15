@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 authors.workspace = true
 
 [[bin]]
@@ -13,6 +14,8 @@ name = "darcbench"
 path = "src/main.rs"
 
 [dependencies]
+percent-encoding.workspace = true
+rustix.workspace = true
 darcbench-protocol.workspace = true
 darcbench-inventory.workspace = true
 darcbench-scoring.workspace = true
@@ -22,7 +25,6 @@ darcbench-report.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 base64.workspace = true
-chrono.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 hex.workspace = true
@@ -39,7 +41,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
 tokio-util.workspace = true
-tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

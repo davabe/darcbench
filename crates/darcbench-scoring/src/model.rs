@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use darcbench_protocol::events::{CategoryScore, ScoreEvent};
 use darcbench_protocol::metrics::{ModuleStatus, WarningCode};
 use darcbench_protocol::stats::{geometric_mean, weighted_geometric_mean};
 use darcbench_protocol::{Direction, ModuleResult, Profile};
@@ -67,13 +68,9 @@ impl CategoryKey {
         }
     }
 
-    /// Weight inside the DARCBench Total Score for the standard profile.
-    ///
-    /// Rationale (`docs/SCORING-SYSTEM.md`): the total is meant to predict how
-    /// a machine feels as a *web hosting server*, so storage and the web
-    /// workloads together outweigh raw compute, and network is deliberately
-    /// capped at 8% so a 10 Gbit/s port cannot buy a good score for a machine
-    /// with a slow disk.
+    /// Nominal weight. The geometric mean normalises over categories present.
+    /// Network's 0.08 becomes 0.08/0.84 in a complete Standard run, before
+    /// the weak-link cap. See `docs/SCORING-SYSTEM.md`.
     pub fn standard_weight(self) -> f64 {
         match self {
             Self::Compute => 0.26,
@@ -470,9 +467,8 @@ impl ScoringModel {
             .collect();
 
         // --- efficiency ---------------------------------------------------
-        // Performance per logical CPU, expressed against the reference's own
-        // per-thread performance. This is what separates a 4-thread
-        // high-frequency machine from a 32-thread machine that is merely wide.
+        // Legacy field. Equal facet weights reproduce Compute for a complete
+        // CPU basket. Thread scaling is reported separately by cpu.mixed.
         let efficiency = match (facets.get("multi_core"), facets.get("single_core")) {
             (Some(multi), Some(single)) if *single > 0.0 => {
                 Some(geometric_mean(&[*multi, *single]).unwrap_or(*single))
@@ -664,6 +660,41 @@ pub struct ScoreCard {
 }
 
 impl ScoreCard {
+    /// Exponent of a present category in the weighted geometric mean.
+    /// This is a view of the recorded weights before stability and capping.
+    /// Facets are outside the category vector and carry no additional weight.
+    pub fn mean_weight(&self, key: CategoryKey) -> Option<f64> {
+        let weight = self.categories.iter().find(|row| row.key == key)?.weight;
+        let sum: f64 = self.categories.iter().map(|row| row.weight).sum();
+        (weight > 0.0 && sum.is_finite() && sum >= weight).then(|| weight / sum)
+    }
+
+    /// Project a score onto the event wire format. Facets have zero weight
+    /// to keep them distinct from the aggregate's category contributions.
+    pub fn to_event(&self, provisional: bool) -> ScoreEvent {
+        ScoreEvent {
+            scoring_model: self.scoring_model.clone(),
+            provisional,
+            total: self.total,
+            categories: self
+                .categories
+                .iter()
+                .map(|c| CategoryScore {
+                    key: c.key.key().to_string(),
+                    label: c.label.clone(),
+                    score: c.score,
+                    weight: c.weight,
+                })
+                .chain(self.facets.iter().map(|(key, score)| CategoryScore {
+                    key: key.clone(),
+                    label: key.replace('_', " "),
+                    score: *score,
+                    weight: 0.0,
+                }))
+                .collect(),
+            uncalibrated: self.uncalibrated,
+        }
+    }
     pub fn category(&self, key: CategoryKey) -> Option<f64> {
         self.categories
             .iter()
@@ -785,13 +816,14 @@ mod tests {
 
     /// Builds a `cpu.mixed` result whose every metric is `factor` x reference.
     fn cpu_result_at(factor: f64, cv: f64) -> ModuleResult {
-        let now = chrono::Utc::now();
+        let now = darcbench_protocol::Timestamp::now();
         let metrics = anchors_for("cpu.mixed")
             .into_iter()
             .map(|(key, p)| {
                 let v = p.value * factor;
-                // Two samples straddling the mean produce the requested CV.
-                let samples = [v * (1.0 - cv), v * (1.0 + cv), v, v, v, v];
+                // With two nonzero residuals, sample variance is 2d²/5.
+                let relative = cv * 2.5_f64.sqrt();
+                let samples = [v * (1.0 - relative), v * (1.0 + relative), v, v, v, v];
                 metric(&key, v, &samples)
             })
             .collect();
@@ -814,7 +846,7 @@ mod tests {
 
     /// Builds any registered module's result at `factor` x reference.
     fn module_result_at(module: &str, factor: f64) -> ModuleResult {
-        let now = chrono::Utc::now();
+        let now = darcbench_protocol::Timestamp::now();
         let metrics = anchors_for(module)
             .into_iter()
             .map(|(key, p)| {
@@ -886,6 +918,40 @@ mod tests {
     }
 
     #[test]
+    fn keeping_slow_deployment_ratios_preserves_the_order_of_warm_times() {
+        let model = ScoringModel::current();
+        let score = |warm: f64, retain_ratio: bool| {
+            let mut module = module_result_at("deployment.container", 1.0);
+            let cold = module
+                .metric("build.uncached")
+                .expect("reference time")
+                .value;
+            module
+                .metrics
+                .retain(|m| m.key != "cache.speedup" || retain_ratio);
+            for m in &mut module.metrics {
+                let value = match m.key.as_str() {
+                    "build.cached" => warm,
+                    "cache.speedup" => cold / warm,
+                    _ => continue,
+                };
+                *m = metric(&m.key, value, &[value]);
+            }
+            model
+                .score_run(Profile::Custom, &[module])
+                .category(CategoryKey::Deployment)
+                .expect("deployment")
+        };
+        // Preserve the historic model on incomplete observations. A producer
+        // discarding the slower ratio would reward that regression.
+        assert!((score(1.51, false) - 630.1194167623485).abs() < 1e-9);
+        assert!((score(1.50, true) - 550.478980785497).abs() < 1e-9);
+        assert!((score(1.51, true) - 549.5315094114388).abs() < 1e-9);
+        let series = [0.15, 1.49, 1.50, 1.51, 3.0].map(|t| score(t, true));
+        assert!(series.windows(2).all(|pair| pair[1] < pair[0]));
+    }
+
+    #[test]
     fn reference_performance_scores_the_anchor() {
         let model = ScoringModel::current();
         let card = model.score_run(Profile::Quick, &[cpu_result_at(1.0, 0.0)]);
@@ -935,6 +1001,7 @@ mod tests {
         let model = ScoringModel::current();
         let stable = model.score_run(Profile::Quick, &[cpu_result_at(1.0, 0.0)]);
         let jittery = model.score_run(Profile::Quick, &[cpu_result_at(1.0, 0.40)]);
+        assert!((jittery.median_cv.unwrap() - 0.40).abs() < 1e-12);
         let (a, b) = (stable.total.expect("t"), jittery.total.expect("t"));
         assert!(
             b < a,
@@ -1083,7 +1150,7 @@ mod tests {
         model: &ScoringModel,
         factors: &[(CategoryKey, f64)],
     ) -> ModuleResult {
-        let now = chrono::Utc::now();
+        let now = darcbench_protocol::Timestamp::now();
         let metrics = model
             .reference
             .points

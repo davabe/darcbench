@@ -15,30 +15,33 @@
 //! than a clearly-labelled incomplete result.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::index::RunIndex;
+use crate::memory_scope::MemoryScope;
+use crate::preflight::LoadGuard;
+use darcbench_inventory::cpu::{CpuAllocation, CpuBudget, CpuInfo, CpuQuota};
+#[cfg(test)]
 use darcbench_inventory::platform::Scope;
 use darcbench_inventory::{Inventory, TelemetrySampler, TelemetrySnapshot};
-use darcbench_modules::module::ModuleReporter;
-use darcbench_modules::{MachineFacts, ModuleError, ModuleParams, Registry};
+use darcbench_modules::module::{InterpreterEvent, ModuleReporter};
+use darcbench_modules::{MachineFacts, ModuleError, ModuleOutput, ModuleParams, Registry};
 use darcbench_protocol::events::{
-    CategoryScore, Envelope, Event, Heartbeat, ModuleCompletedEvent, ModuleFailedEvent,
-    ModuleLifecycle, ModuleSampleEvent, ModuleWarningEvent, PreflightStarted, ReportGenerated,
-    RunCompleted, RunCreated, ScoreEvent, TelemetryEvent,
+    Envelope, Event, Heartbeat, ModuleCompletedEvent, ModuleFailedEvent, ModuleLifecycle,
+    ModuleSampleEvent, ModuleWarningEvent, PreflightStarted, ReportGenerated, RunCompleted,
+    RunCreated, TelemetryEvent,
 };
 use darcbench_protocol::metrics::{ModuleResult, ModuleStatus, Warning, WarningCode};
 use darcbench_protocol::{
     ModuleId, ModuleRef, Profile, ResultState, RunId, RunState, RunSummary, ENDURANCE_MAX_MINUTES,
-    PROTOCOL_VERSION,
+    ENDURANCE_MIN_MINUTES, PROTOCOL_VERSION,
 };
-use darcbench_report::bundle::{Bundle, BundleMeta, RunRecord, TelemetrySummary};
+use darcbench_report::bundle::{Bundle, BundleMeta, CycleWindow, RunRecord, TelemetrySummary};
 use darcbench_report::{validate_bundle, AgentKey};
-use darcbench_scoring::{ScoreCard, ScoringModel};
+use darcbench_scoring::{ProvisionalScores, ScoringModel};
 use tokio::sync::{broadcast, watch};
-use tokio_util::sync::CancellationToken;
 
 use crate::config::StatePath;
 
@@ -49,7 +52,7 @@ pub(crate) const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Sized to comfortably cover a full quick run so a browser that reconnects
 /// mid-run can rebuild complete state. Beyond this, a client is told to refetch
 /// the run rather than being handed a silently truncated prefix.
-const REPLAY_BUFFER: usize = 4096;
+pub(crate) const REPLAY_BUFFER: usize = 4096;
 
 /// Telemetry sampling interval. See `docs/BENCHMARK-METHODOLOGY.md`:
 /// the observer is part of the system under test, so this is deliberately slow.
@@ -67,12 +70,13 @@ const TELEMETRY_INTERVAL_MS: u64 = 1000;
 ///
 /// Retaining serialised bytes rather than `Envelope` values is deliberate:
 /// it is the smaller of the two, it is exactly what gets written, and it makes
-/// the memory cost of a long run proportional to the file it produces - about
-/// a megabyte an hour.
+/// the memory cost of a long run proportional to the file it produces. The
+/// stream includes every sample and result, so cost varies by cycle rate.
 #[derive(Debug)]
 struct EventRecord {
     ndjson: Vec<u8>,
     digest: sha2::Sha256,
+    failed: bool,
 }
 
 impl EventRecord {
@@ -81,6 +85,7 @@ impl EventRecord {
         Self {
             ndjson: Vec::new(),
             digest: sha2::Sha256::new(),
+            failed: false,
         }
     }
 
@@ -96,7 +101,8 @@ impl EventRecord {
                 self.ndjson.push(b'\n');
             }
             Err(error) => {
-                tracing::warn!(%error, seq = envelope.seq, "event could not be encoded");
+                self.failed = true;
+                tracing::error!(%error, seq = envelope.seq, "event could not be encoded");
             }
         }
         match darcbench_report::canonical_json(envelope) {
@@ -105,7 +111,8 @@ impl EventRecord {
                 self.digest.update(b"\n");
             }
             Err(error) => {
-                tracing::warn!(%error, seq = envelope.seq, "event could not be canonicalised");
+                self.failed = true;
+                tracing::error!(%error, seq = envelope.seq, "event could not be canonicalised");
             }
         }
     }
@@ -138,22 +145,35 @@ const RETAINED_RUNS_IN_MEMORY: usize = 8;
 /// declining to answer.
 pub(crate) const MIN_ENDURANCE_CYCLES: u32 = 2;
 
-/// Package temperature at which the watchdog stops the run.
-///
-/// **Throttling is measured, never prevented.** A machine that pulls its clocks
-/// back at 95 C is doing exactly what it is designed to do, and that behaviour
-/// is the endurance profile's most valuable finding on bare metal - guarding
-/// against it would destroy the measurement the profile exists to take.
-///
-/// This threshold is above the point where any sane platform has already
-/// engaged its own protection, so reaching it *continuously* says the silicon's
-/// own limiter is no longer keeping up. At that point the CPU is still safe
-/// (it will halt itself long before damage) but the components around it are
-/// less protected and less monitored: VRMs, the NVMe drive a few centimetres
-/// away, and whatever else shares the chassis. Fifty more minutes of that on a
-/// machine belonging to somebody else is not a risk this tool gets to take on
-/// their behalf.
-const THERMAL_ABORT_C: f64 = 100.0;
+/// Reserve the entire storage pass before starting another endurance cycle.
+/// Only an accounted, completed fixture can return unused allowance. Failed
+/// passes and missing or inconsistent counters use their whole reservation.
+struct StorageBudget {
+    remaining: u64,
+    per_pass: u64,
+}
+
+impl StorageBudget {
+    fn reserve(&mut self) -> bool {
+        let Some(remaining) = self.remaining.checked_sub(self.per_pass) else {
+            return false;
+        };
+        self.remaining = remaining;
+        true
+    }
+
+    fn settle(&mut self, declared_limit: Option<u64>, written: Option<u64>) {
+        if declared_limit == Some(self.per_pass) {
+            if let Some(bytes) = written.filter(|n| *n > 0 && *n <= self.per_pass) {
+                self.remaining += self.per_pass - bytes;
+            }
+        }
+    }
+}
+
+/// Absolute fallback for sustained high readings even if a sensor has no
+/// critical limit. A valid sensor-specific limit applies immediately.
+pub(crate) const THERMAL_ABORT_C: f64 = 100.0;
 
 /// Consecutive seconds at [`THERMAL_ABORT_C`] before the run is stopped.
 ///
@@ -177,35 +197,14 @@ fn hard_runtime_ceiling(handle: &RunHandle) -> Duration {
     ))
 }
 
-/// External CPU use above which the measurement in flight is contaminated.
-///
-/// A percentage of the *whole machine*, not of one core, and it counts only
-/// work this process did not do (see
-/// [`TelemetrySnapshot::cpu_external_busy_pct`]). Ten percent of a machine is
-/// well beyond a cron job or an ssh session and comfortably below a
-/// co-resident service doing real work, which is the line that matters: the
-/// first must not degrade a run and the second must.
+/// Residual CPU as a percentage of the whole machine. Process accounting
+/// includes reaped children and the live interpreter under supervision.
+/// Other children and kernel work can contribute to the residual.
 const EXTERNAL_LOAD_WARN_PCT: f64 = 10.0;
-
-/// Consecutive seconds above [`EXTERNAL_LOAD_WARN_PCT`] before the module in
-/// flight is degraded.
-///
-/// Twenty, because a benchmark's own process transitions - a module finishing,
-/// the scoring pass, the report writer - briefly show up as external work in
-/// the kernel's accounting, and none of them lasts twenty seconds.
+/// Count consecutive valid observations. A missed tick has no vote.
 const EXTERNAL_LOAD_WARN_SAMPLES: u32 = 20;
-
-/// External CPU use at which the run is not worth continuing.
 const EXTERNAL_LOAD_ABORT_PCT: f64 = 40.0;
-
-/// Consecutive seconds above [`EXTERNAL_LOAD_ABORT_PCT`] before the run stops.
-///
-/// Deliberately long. Aborting is the right answer to a machine that has been
-/// given other work to do, and the wrong answer to a two-minute backup window;
-/// five minutes distinguishes them, and every module measured in the meantime
-/// has already been marked contaminated by the warn tier.
 const EXTERNAL_LOAD_ABORT_SAMPLES: u32 = 300;
-
 /// What the watchdog decided about the latest telemetry sample.
 enum WatchdogVerdict {
     /// Stop the run. The warning explains why, and reaches the bundle.
@@ -214,44 +213,71 @@ enum WatchdogVerdict {
     Degrade(Warning),
 }
 
-/// The facts about this host that decide whether the load ceiling can be armed.
-#[derive(Clone, Copy, Debug)]
-struct HostView {
-    scope: Scope,
-    /// Effective cgroup CPU quota in whole CPUs, when one is set.
-    cgroup_cpu_limit: Option<f64>,
-    logical_cpus: usize,
+fn allocation_warning(change: &str) -> Warning {
+    Warning {
+        code: WarningCode::ValidationFailed,
+        message: format!("CPU allocation check failed because {change}. Comparisons require a stable CPU allocation."),
+        metric_key: None,
+    }
 }
 
-impl HostView {
-    /// True when `/proc/stat` probably counts CPUs this run is not entitled to.
-    ///
-    /// # Why this is not just `scope == Container`
-    ///
-    /// It was, and that failed open. Scope detection is a heuristic over
-    /// `/.dockerenv`, `/proc/1/cgroup` substrings and `container=` in
-    /// `/proc/1/environ`, and it falls through to `BareMetal` whenever DMI is
-    /// readable - which it is inside a container, because `/sys` is mounted. A
-    /// containerd pod under cgroup v2 whose `/proc/1/cgroup` reads `0::/` is
-    /// therefore labelled bare metal, and the guard would abort a
-    /// correctly-behaving run for a co-tenant's work while the bundle claimed
-    /// the ceiling was enforced. Failing open on a *guard that stops runs* is
-    /// the wrong direction.
-    ///
-    /// So the label is only one of two signals. The other is positive evidence:
-    /// a cgroup CPU quota smaller than the CPU count `/proc/stat` reports means
-    /// this run is entitled to a fraction of what that file counts, whatever
-    /// any label says.
-    ///
-    /// A container with no CPU quota and no detectable marker is still missed.
-    /// That case needs a namespaced-`/proc` test rather than an inference, and
-    /// it is on the backlog; this closes the common one and says so either way.
-    fn proc_stat_may_describe_the_host(self) -> bool {
-        if self.scope == Scope::Container {
-            return true;
+/// A changed period or burst allowance can affect short tasks even at
+/// identical nominal capacity.
+fn quota_change(
+    initial: &CpuAllocation,
+    quota: CpuQuota,
+    budgets: &[CpuBudget],
+) -> Option<Warning> {
+    let change = if initial.quota == CpuQuota::Unresolved || quota == CpuQuota::Unresolved {
+        "the CPU quota could not be established".into()
+    } else if initial.quota != quota {
+        let value = |quota| match quota {
+            CpuQuota::NoVisibleLimit => "no visible limit".into(),
+            CpuQuota::Limited(v) => format!("{v} CPUs"),
+            CpuQuota::Unresolved => "unknown".into(),
+        };
+        format!(
+            "the visible CPU quota changed from {} to {}",
+            value(initial.quota),
+            value(quota)
+        )
+    } else if initial.budgets != budgets {
+        "a visible CPU quota, period or burst allowance changed".into()
+    } else {
+        return None;
+    };
+    Some(allocation_warning(&change))
+}
+
+/// Even a same-sized replacement affinity mask can move work to a different socket.
+fn allocation_change(initial: &CpuAllocation, live: &CpuAllocation) -> Option<Warning> {
+    quota_change(initial, live.quota, &live.budgets).or_else(|| {
+        if initial.affinity.is_none() || live.affinity.is_none() {
+            Some(allocation_warning(
+                "the CPU affinity could not be established",
+            ))
+        } else if initial.affinity != live.affinity {
+            Some(allocation_warning("the observed CPU affinity changed"))
+        } else {
+            None
         }
-        self.cgroup_cpu_limit
-            .is_some_and(|limit| limit > 0.0 && limit < self.logical_cpus as f64)
+    })
+}
+
+/// A read spans several files. Keep the identity of the specific attempt
+/// that was active at its start, even if the next cycle repeats the ID.
+struct TelemetryScope {
+    epoch: u64,
+    attempt: Option<Arc<ModuleId>>,
+}
+
+impl TelemetryScope {
+    fn matching<'a>(&self, current: &'a Option<Arc<ModuleId>>) -> Option<&'a ModuleId> {
+        let start = self.attempt.as_ref()?;
+        current
+            .as_ref()
+            .filter(|now| Arc::ptr_eq(start, now))
+            .map(Arc::as_ref)
     }
 }
 
@@ -260,6 +286,9 @@ impl HostView {
 /// Held by the telemetry task, which is the only thing already awake once a
 /// second holding a live view of the machine.
 struct Watchdog {
+    /// State when the preceding CPU counter was read. A change disqualifies
+    /// a delta even if a whole container workload fit between polls.
+    load_epoch: u64,
     consecutive_hot: u32,
     consecutive_contended: u32,
     consecutive_heavily_contended: u32,
@@ -267,69 +296,99 @@ struct Watchdog {
     /// an hour of competition produces one event rather than 3600. Cleared when
     /// the machine goes quiet again, so a second stretch is announced too.
     contention_reported: bool,
-    /// False when `/proc/stat` cannot be trusted to describe the CPUs this run
-    /// is entitled to, in which case the load ceiling is not enforced at all.
-    external_load_enforced: bool,
+    load_guard: LoadGuard,
 }
 
 impl Watchdog {
-    /// Builds the watchdog for a run on a host with this execution scope.
-    ///
-    /// # Why scope decides whether the ceiling exists
-    ///
-    /// The external-load figure is `/proc/stat` busy time minus this process's
-    /// own. Inside a container whose `/proc` is not namespaced - the common
-    /// case, without lxcfs - `/proc/stat` describes the *host*, so every other
-    /// tenant's work is counted as external load and a correctly-behaving run
-    /// would be aborted for the machine merely being shared.
-    ///
-    /// Rather than guess whether `/proc` is namespaced, the guard is not
-    /// enforced under container scope and the run says so. That is the same
-    /// choice the network module makes about packet loss: a guard that fires on
-    /// the wrong evidence is worse than a guard that declares itself absent.
-    fn new(host: HostView) -> Self {
+    fn new(load_guard: LoadGuard) -> Self {
         Self {
+            load_epoch: 0,
             consecutive_hot: 0,
             consecutive_contended: 0,
             consecutive_heavily_contended: 0,
             contention_reported: false,
-            external_load_enforced: !host.proc_stat_may_describe_the_host(),
+            load_guard,
         }
     }
 
-    /// The guards this watchdog could not arm on this host, in the operator's
-    /// words, for `RunRecord::guards_not_enforced`.
     #[cfg(test)]
     fn for_scope(scope: Scope) -> Self {
-        Self::new(HostView {
+        Self::new(LoadGuard::classify(
             scope,
-            cgroup_cpu_limit: None,
-            logical_cpus: 8,
-        })
+            CpuQuota::NoVisibleLimit,
+            Some(8),
+            Some(8),
+            8,
+        ))
     }
 
     fn disclosures(&self) -> Vec<String> {
-        if self.external_load_enforced {
-            return Vec::new();
+        if self.load_guard == LoadGuard::Unavailable {
+            self.load_guard
+                .disclosure()
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
         }
-        vec![
-            "The runtime load ceiling was not enforced: this run is confined to a fraction of the \
-             machine `/proc/stat` describes - a container, or a cgroup CPU quota below the host's \
-             CPU count - so work by other tenants cannot be told apart from work competing with \
-             this run. Nothing here reports on whether the measurement had the CPU to itself."
-                .to_string(),
-        ]
+    }
+    /// Apply a sample to both the safety checks and the signed record.
+    /// A normal baseline has no rates. Keep one that causes a stop or
+    /// contributes to the consecutive absolute temperature limit.
+    fn observe(
+        &mut self,
+        handle: &RunHandle,
+        snapshot: TelemetrySnapshot,
+        scope: Option<TelemetryScope>,
+        allocation_changed: Option<Warning>,
+    ) -> bool {
+        // Match a contention observation to the same module through the
+        // warning and event writes. No system reads happen under this lock.
+        let current = handle
+            .current_module
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = scope.as_ref().and_then(|s| s.matching(&current));
+        let epoch = scope.as_ref().map_or(0, |s| s.epoch);
+        let verdict = match self.check_sample(handle, &snapshot, epoch, active.is_some()) {
+            abort @ Some(WatchdogVerdict::Abort(_)) => abort,
+            other => allocation_changed.map(WatchdogVerdict::Abort).or(other),
+        };
+        if scope.is_some() || verdict.is_some() || self.consecutive_hot > 0 {
+            handle.record_telemetry(active.cloned(), snapshot);
+        }
+        let (warning, proceed) = match verdict {
+            Some(WatchdogVerdict::Abort(warning)) => {
+                handle.stop_with_reason(&warning.message);
+                (warning, false)
+            }
+            Some(WatchdogVerdict::Degrade(warning)) => (warning, true),
+            None => return true,
+        };
+        if let Some(module) = active.cloned() {
+            handle.emit(Event::ModuleWarning(ModuleWarningEvent { module, warning }));
+        }
+        proceed
     }
 
-    /// Decides what to do about one telemetry sample.
-    ///
-    /// Ordered by severity: the two abort conditions are checked before the
-    /// degrade condition, so a run that is both overheating and contended stops
-    /// for the reason that matters.
+    #[cfg(test)]
     fn check(
         &mut self,
         handle: &RunHandle,
         snapshot: &TelemetrySnapshot,
+    ) -> Option<WatchdogVerdict> {
+        self.check_sample(handle, snapshot, handle.load_epoch(), true)
+    }
+
+    /// Always check the hard runtime and thermal limits first, including
+    /// intervals where attribution of residual CPU is impossible.
+    fn check_sample(
+        &mut self,
+        handle: &RunHandle,
+        snapshot: &TelemetrySnapshot,
+        epoch_before_read: u64,
+        attributable: bool,
     ) -> Option<WatchdogVerdict> {
         let elapsed = handle.started.elapsed();
         let ceiling = hard_runtime_ceiling(handle);
@@ -337,16 +396,24 @@ impl Watchdog {
             return Some(WatchdogVerdict::Abort(Warning {
                 code: WarningCode::ValidationFailed,
                 message: format!(
-                    "Stopped by the watchdog after {} minutes, past this run's {} minute ceiling. \
-                     Something inside a cycle stopped making progress; the results collected up \
-                     to that point are kept and the run is marked interrupted.",
-                    elapsed.as_secs() / 60,
-                    ceiling.as_secs() / 60,
+                    "The run reached its {} second time limit. The watchdog stopped it at \
+                     {} seconds and kept the measurements collected so far.",
+                    ceiling.as_secs(),
+                    elapsed.as_secs(),
                 ),
                 metric_key: None,
             }));
         }
 
+        if let Some(margin) = snapshot.cpu_critical_margin_c.filter(|value| *value <= 0.0) {
+            return Some(WatchdogVerdict::Abort(Warning {
+                code: WarningCode::ThermalThrottle,
+                message: format!(
+                    "The watchdog stopped the run at the critical limit reported by a CPU sensor. Minimum remaining thermal margin {margin:.2} °C."
+                ),
+                metric_key: None,
+            }));
+        }
         match snapshot.cpu_temp_c {
             Some(temp) if temp >= THERMAL_ABORT_C => {
                 self.consecutive_hot += 1;
@@ -354,13 +421,9 @@ impl Watchdog {
                     return Some(WatchdogVerdict::Abort(Warning {
                         code: WarningCode::ThermalThrottle,
                         message: format!(
-                            "Stopped by the watchdog: package temperature held at {temp:.0} C for \
-                             {THERMAL_ABORT_SAMPLES} seconds, at or above the \
-                             {THERMAL_ABORT_C:.0} C abort threshold. Throttling itself is \
-                             measured rather than prevented - it is the finding - but a machine \
-                             that stays at this temperature is one whose own limiter is no longer \
-                             keeping up, and continuing would put the components around the CPU \
-                             at risk on a machine this tool does not own."
+                            "The watchdog stopped the run after {THERMAL_ABORT_SAMPLES} consecutive readings at or \
+                             above the absolute CPU temperature limit of {THERMAL_ABORT_C:.0} °C. \
+                             Latest reading {temp:.1} °C."
                         ),
                         metric_key: None,
                     }));
@@ -370,32 +433,30 @@ impl Watchdog {
             _ => self.consecutive_hot = 0,
         }
 
-        self.check_external_load(handle, snapshot)
+        self.check_external_load(handle, snapshot, epoch_before_read, attributable)
     }
 
-    /// The load ceiling proper: work that is not this benchmark, during the
-    /// window this benchmark is publishing numbers for.
-    ///
-    /// The contamination is recorded on the handle on *every* sustained sample,
-    /// not only on the one that first crosses the line, because a contended
-    /// stretch that outlasts one module has to degrade all of them. The return
-    /// value is only about whether to announce it.
+    /// Record each affected module, and announce the threshold crossing once.
     fn check_external_load(
         &mut self,
         handle: &RunHandle,
         snapshot: &TelemetrySnapshot,
+        epoch_before_read: u64,
+        attributable: bool,
     ) -> Option<WatchdogVerdict> {
-        if !self.external_load_enforced {
+        if self.load_guard == LoadGuard::Unavailable {
             return None;
         }
-        // Suspended for a module whose workload runs in a container. Its CPU
-        // cannot be attributed to this process, so what the subtraction leaves
-        // is the benchmark's own work in the "somebody else" column - and the
-        // ceiling fires on an idle machine. The counters are reset rather than
-        // merely skipped, so a stretch that spanned the suspension does not
-        // resume mid-tally and announce a contention the guard did not
-        // actually observe continuously.
-        if handle.load_ceiling_suspended() {
+        let epoch = handle.load_epoch();
+        let crossed = self.load_epoch != epoch || epoch_before_read != epoch;
+        // A failed /proc/stat read can extend the next delta back across
+        // this tick. Keep the prior epoch until we have a new endpoint.
+        // If the scope changed during sampling, the next delta can still
+        // contain work done under suspension, hence the pre-read epoch.
+        if !snapshot.cpu_unavailable {
+            self.load_epoch = epoch_before_read;
+        }
+        if crossed || epoch % 2 == 1 {
             self.consecutive_contended = 0;
             self.consecutive_heavily_contended = 0;
             self.contention_reported = false;
@@ -407,7 +468,7 @@ impl Watchdog {
         // and never reach the consecutive count that fires. Hold the counters
         // instead: a missing observation is neither evidence of contention nor
         // evidence of its absence, and this is a guard that stops runs.
-        if snapshot.cpu_unavailable {
+        if snapshot.cpu_unavailable || snapshot.cpu_external_unavailable {
             return None;
         }
         let external = snapshot.cpu_external_busy_pct;
@@ -418,20 +479,22 @@ impl Watchdog {
             self.consecutive_heavily_contended = 0;
         }
         if self.consecutive_heavily_contended >= EXTERNAL_LOAD_ABORT_SAMPLES {
-            return Some(WatchdogVerdict::Abort(Warning {
+            let warning = Warning {
                 code: WarningCode::ExternalLoad,
                 message: format!(
-                    "Stopped by the watchdog: work other than this benchmark used {external:.0}% \
-                     of the machine's CPU for at least {} minutes, past the \
-                     {EXTERNAL_LOAD_ABORT_PCT:.0}% load ceiling. Nothing measured under that much \
-                     competition describes the machine, so the run is stopped rather than \
-                     continued to a number that would have to be thrown away - and the machine is \
-                     handed back to whatever else needs it. The results collected before the \
-                     contention began are kept.",
-                    EXTERNAL_LOAD_ABORT_SAMPLES / 60,
+                    "The watchdog stopped the run at the load ceiling. Residual CPU was at least \
+                     {EXTERNAL_LOAD_ABORT_PCT:.0}% of machine capacity for {EXTERNAL_LOAD_ABORT_SAMPLES} consecutive valid observations. \
+                     The latest estimate was {external:.0}%. Kernel work or child processes can contribute."
                 ),
                 metric_key: None,
-            }));
+            };
+            // The threshold can be reached on the first tick of a new
+            // module. Preserve the abort on that attempt even if all
+            // preceding warnings belonged to a different module.
+            if attributable {
+                handle.note_contention(&warning);
+            }
+            return Some(WatchdogVerdict::Abort(warning));
         }
 
         if external >= EXTERNAL_LOAD_WARN_PCT {
@@ -441,18 +504,16 @@ impl Watchdog {
             self.contention_reported = false;
             return None;
         }
-        if self.consecutive_contended < EXTERNAL_LOAD_WARN_SAMPLES {
+        if self.consecutive_contended < EXTERNAL_LOAD_WARN_SAMPLES || !attributable {
             return None;
         }
 
         let warning = Warning {
             code: WarningCode::ExternalLoad,
             message: format!(
-                "Work other than this benchmark used {external:.0}% of the machine's CPU for at \
-                 least {EXTERNAL_LOAD_WARN_SAMPLES} seconds during the measured window. The \
-                 measurements are kept as evidence, and every module taken while it lasted is \
-                 reported as degraded: they describe a machine sharing its CPU with something \
-                 else, which is not the machine anyone is asking about."
+                "Residual CPU reached at least {EXTERNAL_LOAD_WARN_PCT:.0}% of machine capacity \
+                 for {EXTERNAL_LOAD_WARN_SAMPLES} consecutive valid observations across the run. \
+                 The latest estimate was {external:.0}%. Kernel work or child processes can contribute."
             ),
             metric_key: None,
         };
@@ -469,14 +530,305 @@ impl Watchdog {
 pub(crate) enum RunError {
     #[error("a run is already in progress: {0}")]
     AlreadyRunning(RunId),
+    #[error("the agent is shutting down")]
+    ShuttingDown,
+    #[error("the agent state is busy: {0}")]
+    Busy(String),
     #[error("no modules resolved for profile `{0}`")]
     NoModules(Profile),
     #[error("unknown module(s): {0}")]
     UnknownModules(String),
+    #[error("{message}")]
+    InvalidPlan { code: &'static str, message: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Internal(String),
+}
+
+/// A named preset expands before any event or signed record is produced.
+/// Existing v1 readers see a Custom result with an explicit module set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlanProfile {
+    Builtin(Profile),
+    StandardLocal,
+}
+
+impl std::str::FromStr for PlanProfile {
+    type Err = darcbench_protocol::ProtocolError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.eq_ignore_ascii_case("standard-local") || raw.eq_ignore_ascii_case("standard_local")
+        {
+            Ok(Self::StandardLocal)
+        } else {
+            raw.parse().map(Self::Builtin)
+        }
+    }
+}
+
+pub(crate) const STANDARD_LOCAL_MODULES: [&str; 4] = [
+    "cpu.mixed",
+    "memory.bandwidth",
+    "storage.mixed",
+    "web.static",
+];
+
+/// Resolve the requested workload once, before acquiring a run slot. Both the
+/// preview and the execution path use this type. The publication profile can be
+/// Custom without losing the workload's repetition policy or duration.
+#[derive(Debug)]
+pub(crate) struct RunPlan {
+    profile: Profile,
+    workload: Profile,
+    modules: Vec<ModuleId>,
+    cycle_target: Option<Duration>,
+}
+
+impl RunPlan {
+    pub(crate) fn from_cli(args: crate::cli::PlanArgs) -> Result<Self, RunError> {
+        Self::from_selection(
+            &Registry::builtin(),
+            args.profile,
+            args.modules,
+            args.duration_minutes,
+        )
+    }
+
+    pub(crate) fn from_selection(
+        registry: &Registry,
+        choice: PlanProfile,
+        modules: Option<Vec<ModuleId>>,
+        duration_minutes: Option<u32>,
+    ) -> Result<Self, RunError> {
+        match choice {
+            PlanProfile::Builtin(profile) => {
+                Self::resolve(registry, profile, modules, duration_minutes)
+            }
+            PlanProfile::StandardLocal => {
+                if modules.is_some() {
+                    return Err(RunError::InvalidPlan {
+                        code: "fixed_preset",
+                        message: "The standard-local preset uses a fixed set of local modules."
+                            .into(),
+                    });
+                }
+                let ids = STANDARD_LOCAL_MODULES
+                    .iter()
+                    .map(|id| ModuleId::new(id))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| RunError::Internal(error.to_string()))?;
+                if ids.iter().any(|id| {
+                    registry
+                        .get(id)
+                        .is_none_or(|module| module.manifest().max_network_bytes != 0)
+                }) {
+                    return Err(RunError::InvalidPlan {
+                        code: "local_preset_unavailable",
+                        message: "The local preset requires four available modules with zero external transfers.".into(),
+                    });
+                }
+                Self::resolve(registry, Profile::Standard, Some(ids), duration_minutes)
+            }
+        }
+    }
+
+    pub(crate) fn modules(&self) -> &[ModuleId] {
+        &self.modules
+    }
+
+    pub(crate) fn workload(&self) -> Profile {
+        self.workload
+    }
+
+    pub(crate) fn profile(&self) -> Profile {
+        self.profile
+    }
+
+    fn parameters(
+        &self,
+        registry: &Registry,
+        state_dir: Option<&std::path::Path>,
+        inventory: &Inventory,
+    ) -> ModuleParams {
+        let scratch = state_dir.and_then(|root| StatePath::join(root, &["scratch"]).ok());
+        let facts = machine_facts(inventory, scratch.as_ref());
+        // Freeze the worker count for preflight, allocation and every pass.
+        let mut params = ModuleParams::for_profile(self.workload).with_facts(facts);
+        params.threads = inventory.cpu.logical_cpus.max(1);
+        if self
+            .modules
+            .iter()
+            .any(|id| id.as_str() == darcbench_modules::storage_mixed::MODULE_ID)
+        {
+            params.scratch_disks = inventory
+                .storage
+                .devices
+                .iter()
+                .map(|d| (d.name.clone(), d.size_bytes))
+                .collect();
+        }
+        if self
+            .modules
+            .iter()
+            .any(|id| id.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID)
+        {
+            // When memory is the binding constraint, avoid planning right at
+            // the refusal boundary. Allow for agent growth and preceding
+            // modules. Freeze the working sets once, including for Endurance.
+            let evidence =
+                crate::evidence_cost::EvidencePlan::new(&self.modules, registry, &params)
+                    .for_run(self.cycle_target)
+                    .memory;
+            params.facts.evidence_reserve_bytes = evidence;
+            params.facts.available_bytes = params
+                .facts
+                .available_bytes
+                .map(|available| memory_planning_bytes(available, evidence));
+        }
+        match scratch {
+            Some(dir) => params.with_scratch_dir(dir.as_path().to_path_buf()),
+            None => params,
+        }
+    }
+
+    fn preflight(
+        &self,
+        registry: &Registry,
+        state_dir: Option<&std::path::Path>,
+        inventory: &Inventory,
+        params: &ModuleParams,
+        force: bool,
+        thermals: darcbench_inventory::telemetry::CpuThermals,
+    ) -> darcbench_protocol::events::PreflightCompleted {
+        crate::preflight::run(&crate::preflight::PreflightInput {
+            inventory,
+            thermals,
+            registry,
+            modules: &self.modules,
+            profile: self.profile,
+            params,
+            state_dir,
+            force,
+            cycle_target: self.cycle_target,
+        })
+    }
+
+    pub(crate) fn preview(
+        &self,
+        registry: &Registry,
+        state_dir: &std::path::Path,
+        inventory: &Inventory,
+        thermals: darcbench_inventory::telemetry::CpuThermals,
+    ) -> darcbench_protocol::events::PreflightCompleted {
+        self.preview_with_params(registry, state_dir, inventory, thermals)
+            .0
+    }
+
+    /// Keep the exact resource plan behind the preflight response for doctor.
+    pub(crate) fn preview_with_params(
+        &self,
+        registry: &Registry,
+        state_dir: &std::path::Path,
+        inventory: &Inventory,
+        thermals: darcbench_inventory::telemetry::CpuThermals,
+    ) -> (darcbench_protocol::events::PreflightCompleted, ModuleParams) {
+        let state_dir = crate::config::planned_state_dir(state_dir).ok();
+        let params = self.parameters(registry, state_dir, inventory);
+        let result = self.preflight(registry, state_dir, inventory, &params, false, thermals);
+        (result, params)
+    }
+    pub(crate) fn resolve(
+        registry: &Registry,
+        workload: Profile,
+        requested: Option<Vec<ModuleId>>,
+        duration_minutes: Option<u32>,
+    ) -> Result<Self, RunError> {
+        let default_minutes = workload.cycle_target_minutes();
+        if let Some(minutes) = duration_minutes {
+            if default_minutes.is_none() {
+                return Err(RunError::InvalidPlan {
+                    code: "duration_not_supported",
+                    message: format!(
+                        "Only a cycling profile supports a duration. `{workload}` runs once."
+                    ),
+                });
+            }
+            if !(ENDURANCE_MIN_MINUTES..=ENDURANCE_MAX_MINUTES).contains(&minutes) {
+                return Err(RunError::InvalidPlan {
+                    code: "invalid_duration",
+                    message: format!("The duration must be between {ENDURANCE_MIN_MINUTES} and {ENDURANCE_MAX_MINUTES} minutes."),
+                });
+            }
+        }
+
+        if workload == Profile::Custom && requested.is_none() {
+            return Err(RunError::InvalidPlan {
+                code: "custom_modules_required",
+                message: "A custom run requires an explicit list of modules.".into(),
+            });
+        }
+        let custom = requested.is_some() || duration_minutes.is_some();
+        let allowed = registry.modules_for_profile(workload);
+        let modules = requested.unwrap_or_else(|| allowed.clone());
+        if modules.is_empty() {
+            return Err(RunError::NoModules(workload));
+        }
+        registry.validate(&modules).map_err(|unknown| {
+            RunError::UnknownModules(
+                unknown
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        })?;
+        // A transfer budget applies to the whole run. Never instantiate a
+        // module twice, even in a one-shot plan, or cycle an unapproved one.
+        let mut seen = std::collections::HashSet::new();
+        for id in &modules {
+            if workload == Profile::ReadOnly && !allowed.contains(id) {
+                return Err(RunError::InvalidPlan {
+                    code: "module_not_read_only",
+                    message: format!("Module `{id}` is outside the read-only workload."),
+                });
+            }
+            if !seen.insert(id) {
+                return Err(RunError::InvalidPlan {
+                    code: "duplicate_module",
+                    message: format!("Module `{id}` was requested more than once."),
+                });
+            }
+            if default_minutes.is_some()
+                && (!allowed.contains(id)
+                    || registry
+                        .get(id)
+                        .is_some_and(|m| m.manifest().max_network_bytes != 0))
+            {
+                return Err(RunError::InvalidPlan {
+                    code: "module_not_cycle_safe",
+                    message: format!("Module `{id}` cannot be repeated by `{workload}`."),
+                });
+            }
+        }
+
+        Ok(Self {
+            profile: if custom { Profile::Custom } else { workload },
+            workload,
+            modules,
+            cycle_target: duration_minutes
+                .or(default_minutes)
+                .map(|m| Duration::from_secs(u64::from(m) * 60)),
+        })
+    }
+}
+
+/// At most one of each kind per attempt. An allocation change and
+/// residual load can coincide, and each has a different interpretation.
+#[derive(Default)]
+struct AttemptWarnings {
+    contention: Option<Warning>,
+    allocation: Option<Warning>,
 }
 
 /// Live state of one run.
@@ -484,7 +836,7 @@ pub(crate) struct RunHandle {
     pub(crate) id: RunId,
     pub(crate) profile: Profile,
     pub(crate) modules: Vec<ModuleRef>,
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) created_at: darcbench_protocol::Timestamp,
     /// How long to keep repeating the module set, for a profile that cycles.
     ///
     /// `None` is one pass and stop, which is every profile but `endurance`.
@@ -503,35 +855,36 @@ pub(crate) struct RunHandle {
     events: RwLock<VecDeque<Envelope>>,
     /// True once the replay buffer has dropped events.
     truncated: AtomicBool,
-    /// The complete stream, for `events.ndjson` and the digest. Never evicted.
+    /// The full stream until publication, including failed saves.
     record: Mutex<EventRecord>,
-    tx: broadcast::Sender<Envelope>,
-    cancel: CancellationToken,
+    /// Set only when the bundle has reached its final path. A later prune
+    /// and a write that failed before publication have different semantics.
+    published: std::sync::OnceLock<std::fs::Metadata>,
+    /// A sync error after publication cannot change a signed outcome.
+    durability_unconfirmed: AtomicBool,
+    // Drop the live channel on the terminal event even while the handle
+    // remains available for replay. Reconnecting at the final ID gets EOF.
+    tx: Mutex<Option<broadcast::Sender<Envelope>>>,
+    /// Workers poll this one-way flag inside measured loops. There are no
+    /// async waiters or child tokens on a run. The separate server shutdown
+    /// token still wakes async waiters.
+    cancelled: AtomicBool,
     results: Mutex<Vec<ModuleResult>>,
+    completed_in_cycle: AtomicU32,
     telemetry: Mutex<Vec<TelemetrySnapshot>>,
     bundle: RwLock<Option<Bundle>>,
-    current_module: RwLock<Option<ModuleId>>,
+    current_module: RwLock<Option<Arc<ModuleId>>>,
     /// Why the watchdog stopped the run, if it did.
     stopped_because: RwLock<Option<String>>,
-    /// External-load contamination seen since the module in flight started.
-    ///
-    /// Written by the telemetry task, cleared by the module loop when a module
-    /// starts and read when it finishes. Contention detected in the gap between
-    /// two modules is therefore charged to the one that runs next, which is the
-    /// conservative direction: the alternative is charging it to a module whose
-    /// measured window had already closed.
-    contention: RwLock<Option<Warning>>,
+    /// The coordinator and the watchdog share this bounded record.
+    attempt_warnings: Mutex<AttemptWarnings>,
     /// Guards that could not be armed on this host, recorded into the bundle.
     guards_not_enforced: RwLock<Vec<String>>,
-    /// True while a module whose workload runs outside this process is in
-    /// flight, during which the load ceiling has no valid evidence to fire on.
-    ///
-    /// Set by the module loop and read by the telemetry task, so it is atomic
-    /// rather than a lock: the sampler must never block on it.
-    load_ceiling_suspended: AtomicBool,
-    /// True once any module has suspended the ceiling, so the bundle can
-    /// disclose it even though the flag itself is cleared by then.
-    load_ceiling_was_suspended: AtomicBool,
+    /// Odd while suspended, even while active. The sole writer is the
+    /// module loop. Each change invalidates outstanding CPU deltas.
+    load_epoch: AtomicU64,
+    /// One interpreter at a time, local to this run. No PID enters an event.
+    interpreter: darcbench_inventory::telemetry::InterpreterCpu,
 }
 
 impl std::fmt::Debug for RunHandle {
@@ -557,7 +910,7 @@ impl RunHandle {
             id,
             profile,
             modules,
-            created_at: chrono::Utc::now(),
+            created_at: darcbench_protocol::Timestamp::now(),
             cycle_target,
             started: Instant::now(),
             seq: AtomicU64::new(0),
@@ -566,37 +919,67 @@ impl RunHandle {
             events: RwLock::new(VecDeque::new()),
             truncated: AtomicBool::new(false),
             record: Mutex::new(EventRecord::new()),
-            tx,
-            cancel: CancellationToken::new(),
+            published: std::sync::OnceLock::new(),
+            durability_unconfirmed: AtomicBool::new(false),
+            tx: Mutex::new(Some(tx)),
+            cancelled: AtomicBool::new(false),
             results: Mutex::new(Vec::new()),
+            completed_in_cycle: AtomicU32::new(0),
             telemetry: Mutex::new(Vec::new()),
             bundle: RwLock::new(None),
             current_module: RwLock::new(None),
             stopped_because: RwLock::new(None),
-            contention: RwLock::new(None),
+            attempt_warnings: Mutex::new(AttemptWarnings::default()),
             guards_not_enforced: RwLock::new(Vec::new()),
-            load_ceiling_suspended: AtomicBool::new(false),
-            load_ceiling_was_suspended: AtomicBool::new(false),
+            load_epoch: AtomicU64::new(0),
+            interpreter: Default::default(),
         })
     }
 
-    /// Suspends or resumes the runtime load ceiling for the module in flight.
-    ///
-    /// See `BenchmarkModule::workload_runs_outside_this_process`. The thermal
-    /// guard and the hard runtime ceiling are untouched: both read the machine
-    /// directly and neither depends on being able to attribute CPU to this
-    /// process.
     fn set_load_ceiling_suspended(&self, suspended: bool) {
-        self.load_ceiling_suspended
-            .store(suspended, Ordering::SeqCst);
-        if suspended {
-            self.load_ceiling_was_suspended
-                .store(true, Ordering::SeqCst);
+        if (self.load_epoch() % 2 == 1) != suspended {
+            self.load_epoch.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    fn load_ceiling_suspended(&self) -> bool {
-        self.load_ceiling_suspended.load(Ordering::SeqCst)
+    fn load_epoch(&self) -> u64 {
+        self.load_epoch.load(Ordering::SeqCst)
+    }
+
+    fn telemetry_scope(&self) -> TelemetryScope {
+        let current = self
+            .current_module
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        TelemetryScope {
+            epoch: self.load_epoch(),
+            attempt: current.clone(),
+        }
+    }
+
+    fn begin_module(&self, module: ModuleId, suspend: bool) {
+        let mut current = self
+            .current_module
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.take_attempt_warnings();
+        self.set_load_ceiling_suspended(suspend);
+        *current = Some(Arc::new(module));
+    }
+
+    fn finish_module(&self) -> Vec<Warning> {
+        let mut current = self
+            .current_module
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *current = None;
+        self.set_load_ceiling_suspended(false);
+        let warnings = self.take_attempt_warnings();
+        warnings
+            .contention
+            .into_iter()
+            .chain(warnings.allocation)
+            .collect()
     }
 
     /// Guards this run did not apply, for the bundle.
@@ -612,35 +995,111 @@ impl RunHandle {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        if self.load_ceiling_was_suspended.load(Ordering::SeqCst) {
+        if self.interpreter.incomplete() {
             guards.push(
-                "The runtime load ceiling was suspended while the container-based modules ran. \
-                 Their workload executes in a container this process did not fork, so its CPU \
-                 cannot be told apart from a competing tenant's, and enforcing the ceiling would \
-                 have degraded every such module on an idle machine. Nothing here reports on \
-                 whether those measurements had the CPU to themselves."
+                "Live interpreter CPU accounting was incomplete. Residual CPU is unavailable across affected intervals.".to_string(),
+            );
+        }
+        if self.load_epoch() > 0 {
+            guards.push(
+                "The runtime load ceiling was suspended for container workloads. CPU intervals \
+                 overlapping those workloads cannot distinguish their cost from other activity."
                     .to_string(),
             );
         }
         guards
     }
 
-    /// Records that external work competed with the measurement in flight.
-    fn note_contention(&self, warning: &Warning) {
-        if let Ok(mut slot) = self.contention.write() {
-            // Overwritten rather than kept: the newest reading carries the
-            // percentage the operator will read, and one warning per module is
-            // the contract with `ModuleResult::warnings`.
-            *slot = Some(warning.clone());
-        }
+    fn record_telemetry(&self, module: Option<ModuleId>, snapshot: TelemetrySnapshot) {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(snapshot.clone());
+        self.emit(Event::ModuleTelemetry(Box::new(TelemetryEvent {
+            module,
+            cpu_busy_pct: snapshot.cpu_busy_pct,
+            cpu_external_busy_pct: snapshot.cpu_external_busy_pct,
+            cpu_unavailable: snapshot.cpu_unavailable,
+            cpu_external_unavailable: snapshot.cpu_external_unavailable,
+            cpu_interval_ticks: snapshot.cpu_interval_ticks,
+            cpu_time: snapshot.cpu_time,
+            cgroup_cpu: snapshot.cgroup_cpu,
+            cpu_steal_pct: snapshot.cpu_steal_pct,
+            cpu_iowait_pct: snapshot.cpu_iowait_pct,
+            procfs: snapshot.procfs,
+            load1: snapshot.load1,
+            mem_used_bytes: snapshot.mem_used_bytes,
+            mem_total_bytes: snapshot.mem_total_bytes,
+            swap_used_bytes: snapshot.swap_used_bytes,
+            cpu_freq_mhz: snapshot.cpu_freq_mhz,
+            cpu_temp_c: snapshot.cpu_temp_c,
+            cpu_critical_margin_c: snapshot.cpu_critical_margin_c,
+            cpu_critical_margin_partial: snapshot.cpu_critical_margin_partial,
+            psi_cpu_some_avg10: snapshot.psi_cpu_some_avg10,
+            psi_io_some_avg10: snapshot.psi_io_some_avg10,
+            psi_mem_some_avg10: snapshot.psi_mem_some_avg10,
+            disk_unavailable: snapshot.disk_unavailable,
+            net_unavailable: snapshot.net_unavailable,
+            disk_read_bytes_per_s: snapshot.disk_read_bytes_per_s,
+            disk_write_bytes_per_s: snapshot.disk_write_bytes_per_s,
+            net_rx_bytes_per_s: snapshot.net_rx_bytes_per_s,
+            net_tx_bytes_per_s: snapshot.net_tx_bytes_per_s,
+        })));
     }
 
-    /// Takes and clears whatever contention was recorded.
-    fn take_contention(&self) -> Option<Warning> {
-        self.contention
-            .write()
-            .ok()
-            .and_then(|mut slot| slot.take())
+    fn telemetry_count(&self) -> usize {
+        self.telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    fn take_attempt_warnings(&self) -> AttemptWarnings {
+        std::mem::take(
+            &mut *self
+                .attempt_warnings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn note_contention(&self, warning: &Warning) {
+        // Keep the latest reading of a sustained episode.
+        self.attempt_warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contention = Some(warning.clone());
+    }
+
+    /// A persistent change is observed by both the coordinator and the
+    /// periodic sampler. Report it at first detection and keep it even if
+    /// the original assignment is restored before the attempt returns.
+    fn note_allocation(&self, module: &ModuleId, warning: Warning) {
+        {
+            let mut slot = self
+                .attempt_warnings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.allocation.is_some() {
+                return;
+            }
+            slot.allocation = Some(warning.clone());
+        }
+        self.emit(Event::ModuleWarning(ModuleWarningEvent {
+            module: module.clone(),
+            warning,
+        }));
+    }
+
+    fn sampled_quota(&self, started: &TelemetryScope, warning: Warning) {
+        // A read spanning an attempt boundary cannot locate a transient change.
+        let current = self
+            .current_module
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(id) = started.matching(&current) {
+            self.note_allocation(id, warning);
+        }
     }
 
     pub(crate) fn state(&self) -> RunState {
@@ -672,15 +1131,27 @@ impl RunHandle {
     }
 
     pub(crate) fn cancel(&self) {
-        self.cancel.cancel();
+        // Publish the preceding stop reason to observers of this request.
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn stop_with_reason(&self, reason: &str) {
+        if let Ok(mut stopped) = self.stopped_because.write() {
+            stopped.get_or_insert_with(|| reason.to_owned());
+        }
+        self.cancel();
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancel.is_cancelled()
+        self.cancelled.load(Ordering::Acquire)
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Envelope> {
-        self.tx.subscribe()
+        self.tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or_else(|| broadcast::channel(1).1, broadcast::Sender::subscribe)
     }
 
     /// Events with `seq > after`, for replay after a reconnect.
@@ -715,9 +1186,17 @@ impl RunHandle {
         self.bundle.read().ok().and_then(|b| b.clone())
     }
 
+    pub(crate) fn durability_unconfirmed(&self) -> bool {
+        self.durability_unconfirmed.load(Ordering::Acquire)
+    }
+
     pub(crate) fn summary(&self) -> RunSummary {
-        let results = self.results.lock().map(|r| r.len()).unwrap_or(0);
-        let total = self.modules.len().max(1);
+        // Results move into the signed bundle at finalisation. Keep live
+        // progress stable during that handoff without scanning earlier cycles.
+        let progress = completion_share(
+            self.completed_in_cycle.load(Ordering::Relaxed) as usize,
+            self.modules.len(),
+        );
         // Read the three fields that are needed straight out of the stored
         // bundle rather than cloning it. A bundle carries the full inventory,
         // every metric and every per-repetition sample, and `list()` calls this
@@ -738,9 +1217,10 @@ impl RunHandle {
             created_at: self.created_at,
             finished_at,
             modules: self.modules.iter().map(|m| m.id.clone()).collect(),
-            progress: (results as f64 / total as f64).clamp(0.0, 1.0),
+            progress,
             total_score,
             result_state,
+            durability_unconfirmed: self.durability_unconfirmed(),
         }
     }
 
@@ -762,15 +1242,23 @@ impl RunHandle {
             .events
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let envelope = Envelope {
+        let envelope = self.envelope(self.seq.load(Ordering::Relaxed), event);
+        self.publish(&mut events, envelope);
+    }
+
+    fn envelope(&self, seq: u64, event: Event) -> Envelope {
+        Envelope {
             protocol: PROTOCOL_VERSION.to_string(),
             run_id: self.id.clone(),
-            seq: self.seq.fetch_add(1, Ordering::Relaxed),
-            ts: chrono::Utc::now(),
+            seq,
+            ts: darcbench_protocol::Timestamp::now(),
             mono_ms: self.started.elapsed().as_millis() as u64,
             event,
-        };
+        }
+    }
 
+    fn publish(&self, events: &mut VecDeque<Envelope>, envelope: Envelope) {
+        self.seq.store(envelope.seq + 1, Ordering::Relaxed);
         // The permanent record is appended to here, inside the same critical
         // section that allocates `seq`, so the file on disk and the digest carry
         // events in exactly the order the sequence numbers claim.
@@ -799,7 +1287,17 @@ impl RunHandle {
         events.push_back(envelope.clone());
         // A send error only means nobody is listening right now, which is
         // normal: the event is already in the replay buffer.
-        let _ = self.tx.send(envelope);
+        let mut sender = self
+            .tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(tx) = sender.as_ref() {
+            let terminal = envelope.event.is_stream_terminal();
+            let _ = tx.send(envelope);
+            if terminal {
+                *sender = None;
+            }
+        }
     }
 
     pub(crate) fn last_seq(&self) -> u64 {
@@ -814,6 +1312,18 @@ struct RunReporter {
 }
 
 impl ModuleReporter for RunReporter {
+    fn interpreter_event(&self, event: InterpreterEvent) {
+        if matches!(self.module.as_str(), "php.runtime" | "node.runtime") {
+            let interpreter = &self.handle.interpreter;
+            match event {
+                InterpreterEvent::Started(pid) => interpreter.started(pid),
+                InterpreterEvent::Reaping => interpreter.reaping(),
+                InterpreterEvent::Finished => interpreter.finished(),
+                InterpreterEvent::Unconfirmed => interpreter.unconfirmed(),
+            }
+        }
+    }
+
     fn sample(
         &self,
         metric_key: &str,
@@ -843,9 +1353,43 @@ impl ModuleReporter for RunReporter {
         }));
     }
 
+    fn request_stop(&self, reason: &str) {
+        self.handle.stop_with_reason(reason);
+    }
+
+    fn check_memory(&self, peak_bytes: u64) -> Result<(), ModuleError> {
+        if peak_bytes == 0 {
+            return Ok(());
+        }
+        self.check_live_memory(
+            peak_bytes,
+            darcbench_inventory::platform::available_memory_now(),
+        )
+    }
+
     fn is_cancelled(&self) -> bool {
         self.handle.is_cancelled()
     }
+}
+
+/// Admission and the active handle must change under the same lock.
+#[derive(Default)]
+struct RunRegistry {
+    shutting_down: bool,
+    handles: Vec<Arc<RunHandle>>,
+}
+
+impl RunRegistry {
+    fn active(&self) -> Option<&Arc<RunHandle>> {
+        self.handles.iter().find(|run| !run.state().is_terminal())
+    }
+}
+
+/// The rename made this identity visible. Only failures *before* that
+/// boundary can cause finalisation to sign an alternative failure record.
+struct PublishedRun {
+    tail: [Envelope; 2],
+    sync_error: Option<std::io::Error>,
 }
 
 /// Owns every run this agent knows about.
@@ -854,10 +1398,12 @@ pub(crate) struct RunManager {
     model: ScoringModel,
     state_dir: std::path::PathBuf,
     key: Arc<AgentKey>,
-    runs: RwLock<Vec<Arc<RunHandle>>>,
+    runs: RwLock<RunRegistry>,
     /// The run index. An index over the bundles, never a second copy of them -
     /// see [`crate::index`] and ADR-0005.
     index: RunIndex,
+    #[cfg(test)]
+    fail_runs_sync: AtomicBool,
 }
 
 impl std::fmt::Debug for RunManager {
@@ -895,8 +1441,10 @@ impl RunManager {
             model: ScoringModel::current(),
             state_dir,
             key,
-            runs: RwLock::new(Vec::new()),
+            runs: RwLock::new(RunRegistry::default()),
             index,
+            #[cfg(test)]
+            fail_runs_sync: AtomicBool::new(false),
         }
     }
 
@@ -904,35 +1452,50 @@ impl RunManager {
         &self.index
     }
 
-    /// Drops finished runs from the registry once disk can answer for them.
-    ///
-    /// `runs` used to grow for the lifetime of the process: every run this
-    /// agent had ever executed kept its bundle, its replay buffer and its whole
-    /// telemetry series resident. For `darcbench run` that is one run and it
-    /// does not matter. For a `serve` process taking scheduled runs it is an
-    /// unbounded leak, and it is the shape of deployment this product is aimed
-    /// at.
-    ///
-    /// Two rules make the eviction safe rather than merely cheap.
-    ///
-    /// **Only terminal runs.** A run in flight is the one thing memory is
-    /// authoritative for.
-    ///
-    /// **Only runs whose bundle is on disk.** This is the load-bearing half.
-    /// Every per-run endpoint now falls back to the run directory, so an evicted
-    /// run is still fully answerable - but a run that ended without writing a
-    /// bundle has nothing to fall back *to*, and dropping it would turn a
-    /// readable failure into a 404. Those are exactly the runs whose detail an
-    /// operator most wants, so they stay resident. One `stat` per finished run,
-    /// paid only when a new run starts.
-    ///
-    /// The newest [`RETAINED_RUNS_IN_MEMORY`] are kept regardless, so a
-    /// dashboard watching the run that just ended is served from memory rather
-    /// than re-reading the log it was already streaming.
-    fn evict_replayable(&self, runs: &mut Vec<Arc<RunHandle>>) {
-        let replayable = |run: &Arc<RunHandle>| {
-            run.state().is_terminal() && self.run_dir(&run.id).join("bundle.json").is_file()
+    pub(crate) fn compare_saved(
+        &self,
+        baseline: &RunId,
+        candidate: &RunId,
+    ) -> Result<Option<crate::index::Comparison>, crate::index::IndexError> {
+        RunIndex::compare_saved(&self.state_dir.join("runs"), baseline, candidate)
+    }
+
+    /// A separate CLI can prune a published run while this server is idle.
+    /// Never revive a removed or replaced bundle from the replay cache.
+    /// A run whose commit failed is still recoverable in memory.
+    fn visible(&self, run: &RunHandle) -> bool {
+        let Some(saved) = run.published.get() else {
+            return true;
         };
+        let Some(now) = self.bundle_metadata(&run.id) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (saved.dev(), saved.ino(), saved.ctime(), saved.ctime_nsec())
+                != (now.dev(), now.ino(), now.ctime(), now.ctime_nsec())
+            {
+                return false;
+            }
+        }
+        saved.len() == now.len() && saved.modified().ok() == now.modified().ok()
+    }
+
+    pub(crate) fn bundle_metadata(&self, id: &RunId) -> Option<std::fs::Metadata> {
+        let root = self.state_dir.join("runs");
+        crate::config::validate_directory(&root, true).ok()?;
+        let dir = root.join(id.as_str());
+        crate::config::validate_directory(&dir, true).ok()?;
+        crate::config::regular_file_metadata(&dir.join("bundle.json")).ok()
+    }
+
+    /// Drop stale handles first, then keep a bounded set for fast replay.
+    /// Active work and unpublished failures still depend on the registry.
+    fn evict_replayable(&self, runs: &mut Vec<Arc<RunHandle>>) {
+        runs.retain(|run| !run.state().is_terminal() || self.visible(run));
+        let replayable =
+            |run: &Arc<RunHandle>| run.state().is_terminal() && run.published.get().is_some();
         let mut evictable = runs.iter().filter(|r| replayable(r)).count();
         if evictable <= RETAINED_RUNS_IN_MEMORY {
             return;
@@ -966,8 +1529,7 @@ impl RunManager {
     /// it is the hierarchy ADR-0005 sets: the bundles are the source of truth,
     /// the index is a cache over them, and memory is a cache over that.
     pub(crate) fn stored_bundle(&self, id: &RunId) -> Option<Bundle> {
-        let raw = std::fs::read(self.run_dir(id).join("bundle.json")).ok()?;
-        serde_json::from_slice(&raw).ok()
+        crate::artifacts::read_signed_bundle(&self.state_dir.join("runs"), id).ok()
     }
 
     /// The recorded event log for a run this process did not execute.
@@ -978,11 +1540,17 @@ impl RunManager {
     /// would break exactly that - the caller reports the log as unreadable
     /// instead.
     pub(crate) fn stored_events(&self, id: &RunId) -> Option<Vec<Envelope>> {
-        let raw = std::fs::read_to_string(self.run_dir(id).join("events.ndjson")).ok()?;
-        raw.lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| serde_json::from_str::<Envelope>(line).ok())
-            .collect()
+        let runs = self.state_dir.join("runs");
+        let bundle = crate::artifacts::read_bundle(&runs, id).ok()?;
+        let bytes = crate::artifacts::read_file(&runs, id, "events.ndjson").ok()?;
+        let raw = std::str::from_utf8(&bytes).ok()?;
+        match darcbench_report::event_log::verify(&bundle, raw) {
+            Ok(log) => Some(log.events),
+            Err(error) => {
+                tracing::warn!(%id, %error, "stored event log rejected");
+                None
+            }
+        }
     }
 
     /// Brings the index back into agreement with the bundles on disk.
@@ -1014,126 +1582,108 @@ impl RunManager {
     }
 
     pub(crate) fn get(&self, id: &RunId) -> Option<Arc<RunHandle>> {
-        self.runs.read().ok()?.iter().find(|r| &r.id == id).cloned()
+        self.runs
+            .read()
+            .ok()?
+            .handles
+            .iter()
+            .find(|r| &r.id == id && self.visible(r))
+            .cloned()
     }
 
     pub(crate) fn list(&self) -> Vec<RunSummary> {
         self.runs
             .read()
-            .map(|runs| runs.iter().rev().map(|r| r.summary()).collect())
+            .map(|runs| {
+                runs.handles
+                    .iter()
+                    .rev()
+                    .filter(|r| self.visible(r))
+                    .map(|r| r.summary())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
-    /// The run currently in flight, if any.
-    ///
-    /// Test-only: `start` deliberately does **not** use this, because a
-    /// read-then-write sequence is exactly the race that let two concurrent
-    /// requests both claim the single-run slot. The real check happens inside
-    /// the same write lock that inserts the handle.
-    #[cfg(test)]
-    fn active(&self) -> Option<Arc<RunHandle>> {
-        self.runs
-            .read()
-            .ok()?
-            .iter()
-            .find(|r| !r.state().is_terminal())
-            .cloned()
+    /// Close admission before cancelling the active run. A start racing with
+    /// shutdown either registered its handle first or will see the closed gate.
+    /// Retain no lock while the worker cleans up and seals its evidence.
+    pub(crate) async fn shutdown(&self) {
+        let active = {
+            let mut runs = self
+                .runs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            runs.shutting_down = true;
+            runs.active().cloned()
+        };
+        if let Some(handle) = active {
+            handle.cancel();
+            handle.wait_for_terminal().await;
+        }
     }
 
-    /// Creates a run and spawns its execution task.
-    /// Starts a run.
-    ///
-    /// `cycle_target` overrides how long a cycling profile keeps repeating its
-    /// module set. `None` takes the profile's own target, which is the only way
-    /// to get a comparable endurance result - a run of a different length
-    /// measures a different amount of decline, so the caller that supplies one
-    /// is expected to have marked the run `Custom` already, exactly as it does
-    /// for an explicit module list.
+    /// A preview reserves nothing. Starting a run rechecks the machine.
+    pub(crate) fn preview(&self, plan: &RunPlan) -> darcbench_protocol::events::PreflightCompleted {
+        let inventory = Inventory::collect();
+        plan.preview(
+            &self.registry,
+            &self.state_dir,
+            &inventory,
+            TelemetrySampler::new().cpu_thermals(),
+        )
+    }
+
     pub(crate) fn start(
         self: &Arc<Self>,
-        profile: Profile,
-        requested_modules: Option<Vec<ModuleId>>,
+        plan: RunPlan,
         force: bool,
-        cycle_target: Option<Duration>,
     ) -> Result<Arc<RunHandle>, RunError> {
-        let modules = match requested_modules {
-            Some(ids) => {
-                self.registry.validate(&ids).map_err(|unknown| {
-                    RunError::UnknownModules(
-                        unknown
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    )
-                })?;
-                ids
-            }
-            None => self.registry.modules_for_profile(profile),
-        };
-        if modules.is_empty() {
-            return Err(RunError::NoModules(profile));
-        }
-
-        let refs: Vec<ModuleRef> = modules
+        let refs: Vec<ModuleRef> = plan
+            .modules
             .iter()
             .filter_map(|id| self.registry.get(id).map(|m| m.manifest().module_ref()))
             .collect();
-
-        // An override still cannot exceed the absolute ceiling. That bound is
-        // not about comparability: this software runs on servers belonging to
-        // other people, and a mistyped duration must not be able to hold a
-        // production machine at full load for a week.
-        let cycle_target = cycle_target
-            .or_else(|| {
-                profile
-                    .cycle_target_minutes()
-                    .map(|m| Duration::from_secs(u64::from(m) * 60))
-            })
-            .map(|target| target.min(Duration::from_secs(u64::from(ENDURANCE_MAX_MINUTES) * 60)));
-
         let id = RunId::try_new().map_err(|e| RunError::Internal(e.to_string()))?;
-        let handle = RunHandle::new(id, profile, refs, cycle_target);
+        let handle = RunHandle::new(id, plan.profile, refs, plan.cycle_target);
 
         // Claim the single-run slot atomically. Checking `active()` under a read
         // lock and inserting under a later write lock would let two concurrent
         // requests both observe an idle agent and both start a CPU-saturating
         // benchmark - which would then measure each other.
-        {
+        let lease = {
             let mut runs = self
                 .runs
                 .write()
                 .map_err(|_| RunError::Internal("run registry lock poisoned".into()))?;
-            if let Some(active) = runs.iter().find(|r| !r.state().is_terminal()) {
+            if runs.shutting_down {
+                return Err(RunError::ShuttingDown);
+            }
+            if let Some(active) = runs.active() {
                 return Err(RunError::AlreadyRunning(active.id.clone()));
             }
-            runs.push(handle.clone());
-            self.evict_replayable(&mut runs);
-        }
+            let lease = crate::artifacts::operation_lock(&self.state_dir)
+                .map_err(|error| RunError::Busy(error.to_string()))?;
+            runs.handles.push(handle.clone());
+            self.evict_replayable(&mut runs.handles);
+            lease
+        };
 
         let manager = self.clone();
         let task_handle = handle.clone();
         tokio::spawn(async move {
-            manager.execute(task_handle, modules, force).await;
+            let _lease = lease;
+            manager.execute(task_handle, plan, force).await;
         });
 
         Ok(handle)
     }
 
-    async fn execute(&self, handle: Arc<RunHandle>, modules: Vec<ModuleId>, force: bool) {
+    async fn execute(&self, handle: Arc<RunHandle>, plan: RunPlan, force: bool) {
         let inventory = Inventory::collect();
         let environment_digest = inventory.performance_digest();
-        // The scratch directory is composed here, by `StatePath`, and handed to
-        // modules already validated. A module never joins a path itself, so
-        // there is no path a caller can influence anywhere in the run.
-        let scratch = StatePath::join(&self.state_dir, &["scratch"]).ok();
-        let params = ModuleParams::for_profile(handle.profile)
-            .with_facts(machine_facts(&inventory, scratch.as_ref()));
-        let params = match &scratch {
-            Some(dir) => params.with_scratch_dir(dir.as_path().to_path_buf()),
-            None => params,
-        };
-
+        let state_dir = crate::config::planned_state_dir(&self.state_dir).ok();
+        let mut params = plan.parameters(&self.registry, state_dir, &inventory);
         handle.emit(Event::RunCreated(RunCreated {
             profile: handle.profile,
             modules: handle.modules.clone(),
@@ -1148,47 +1698,112 @@ impl RunManager {
             checks: vec![
                 "modules.selected".into(),
                 "modules.known".into(),
+                "state.directory".into(),
                 "storage.free_space".into(),
+                "storage.results_space".into(),
+                "storage.scratch_space".into(),
                 "system.load".into(),
                 "system.production".into(),
                 "memory.swap".into(),
                 "memory.allocation".into(),
+                "run.retained_evidence".into(),
+                "run.private_upload_size".into(),
+                "run.batch_size".into(),
                 "storage.wear".into(),
+                "cpu.thermal".into(),
+                "cpu.thermal_coverage".into(),
+                "memory.worker_budget".into(),
                 "environment.scope".into(),
+                "environment.load_ceiling".into(),
+                "environment.cpu_affinity".into(),
                 "environment.cgroup_cpu".into(),
                 "process.privileges".into(),
             ],
         }));
 
-        let preflight = crate::preflight::run(&crate::preflight::PreflightInput {
-            inventory: &inventory,
-            registry: &self.registry,
-            modules: &modules,
-            profile: handle.profile,
-            params: &params,
-            state_dir: &self.state_dir,
+        let preflight = plan.preflight(
+            &self.registry,
+            state_dir,
+            &inventory,
+            &params,
             force,
-            cycle_target: handle.cycle_target,
-        });
+            TelemetrySampler::new().cpu_thermals(),
+        );
         let passed = preflight.passed;
+        let mut write_budget = plan.cycle_target.and_then(|_| {
+            let storage = plan
+                .modules
+                .iter()
+                .find(|id| id.as_str() == "storage.mixed")?;
+            let per_pass = self
+                .registry
+                .get(storage)?
+                .estimated_write_volume_bytes(&params);
+            Some(StorageBudget {
+                remaining: preflight.estimated_write_volume_bytes,
+                per_pass,
+            })
+        });
+        #[cfg(test)]
+        if !passed {
+            // Keep test failures actionable without logging the inventory,
+            // exact capacities, service names, paths or free-form messages.
+            eprintln!("Preflight refused the test run (risk {:?})", preflight.risk);
+            for finding in &preflight.findings {
+                eprintln!(
+                    "{} {:?} blocking={}",
+                    finding.check, finding.severity, finding.blocking
+                );
+            }
+        }
         handle.emit(Event::PreflightCompleted(preflight));
 
         if !passed {
-            self.finalise(&handle, inventory, environment_digest, RunState::Failed)
-                .await;
+            self.finalise(
+                &handle,
+                plan.workload,
+                inventory,
+                environment_digest,
+                RunState::Failed,
+                Vec::new(),
+            )
+            .await;
             return;
         }
 
+        // Never reuse a fixture or an abandoned build from another run.
+        let scratch = self.state_dir.join("scratch");
+        let working = scratch.join(handle.id.as_str());
+        if let Err(error) = crate::config::ensure_private_directory(&scratch)
+            .and_then(|()| crate::config::create_private_directory(&working))
+        {
+            tracing::error!(%error, "could not prepare isolated scratch directory");
+            #[cfg(test)]
+            eprintln!("Test scratch setup failed ({:?})", error.kind());
+            self.finalise(
+                &handle,
+                plan.workload,
+                inventory,
+                environment_digest,
+                RunState::Failed,
+                Vec::new(),
+            )
+            .await;
+            return;
+        }
+        params.scratch_dir = Some(working.clone());
+
         // --- telemetry ------------------------------------------------------
         handle.set_state(RunState::Running);
-        let telemetry_task = self.spawn_telemetry(
-            handle.clone(),
-            HostView {
-                scope: inventory.platform.scope,
-                cgroup_cpu_limit: inventory.platform.cgroup_cpu_limit,
-                logical_cpus: inventory.cpu.logical_cpus,
-            },
-        );
+        let allocation = CpuAllocation::from_inventory(&inventory);
+        let cycling = handle.cycle_target.map(|_| &allocation);
+        let telemetry_task = self
+            .spawn_telemetry(
+                handle.clone(),
+                allocation.clone(),
+                LoadGuard::for_inventory(&inventory),
+            )
+            .await;
 
         // --- modules ---------------------------------------------------------
         //
@@ -1200,10 +1815,105 @@ impl RunManager {
         // instance measures the credit balance, not the instance."*
         let started = Instant::now();
         let mut cycle: u32 = 0;
-        loop {
-            self.run_cycle(&handle, &modules, &params, cycle).await;
+        let mut cycle_windows = Vec::new();
+        let mut provisional = ProvisionalScores::default();
+        let evidence_plan = handle.cycle_target.map(|_| {
+            crate::evidence_cost::EvidencePlan::new(&plan.modules, &self.registry, &params)
+        });
+        let initial_memory = inventory
+            .platform
+            .effective_available_memory(inventory.memory.checked_available_bytes());
+        let mut failed = false;
+        while !handle.is_cancelled() {
+            if let Some(warning) =
+                cycling.and_then(|initial| allocation_change(initial, &CpuAllocation::current()))
+            {
+                handle.stop_with_reason(&warning.message);
+                break;
+            }
+            if let Some(evidence) = evidence_plan {
+                let logged = handle
+                    .record
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ndjson
+                    .len() as u64;
+                let results = self.state_dir.join("runs");
+                if let Err(reason) = evidence.check_next(
+                    cycle,
+                    started.elapsed(),
+                    logged,
+                    initial_memory,
+                    darcbench_inventory::platform::available_memory_now(),
+                    crate::evidence_cost::ResultsSpace::at(&results),
+                ) {
+                    handle.stop_with_reason(reason);
+                    break;
+                }
+            }
+            if write_budget
+                .as_mut()
+                .is_some_and(|budget| !budget.reserve())
+            {
+                failed = true;
+                if let Ok(mut reason) = handle.stopped_because.write() {
+                    *reason = Some("Endurance stopped before the next storage cycle to keep logical writes within the preflight budget.".into());
+                }
+                break;
+            }
+            let window_start = handle.cycle_target.map(|_| handle.telemetry_count());
+            let progress = self
+                .run_cycle(
+                    &handle,
+                    &mut provisional,
+                    &params,
+                    cycle,
+                    &allocation,
+                    &inventory.cpu,
+                )
+                .await;
+            if let Some(warning) =
+                cycling.and_then(|initial| allocation_change(initial, &CpuAllocation::current()))
+            {
+                handle.stop_with_reason(&warning.message);
+            }
+            if let Some(start) = window_start {
+                cycle_windows.push(CycleWindow {
+                    cycle,
+                    start,
+                    end: handle.telemetry_count(),
+                });
+            }
+            if let Some(budget) = &mut write_budget {
+                if let Ok(results) = handle.results.lock() {
+                    if let Some(result) = results
+                        .iter()
+                        .rev()
+                        .take_while(|r| r.cycle == cycle)
+                        .find(|r| {
+                            r.module.id.as_str() == "storage.mixed"
+                                && matches!(
+                                    r.status,
+                                    ModuleStatus::Completed | ModuleStatus::Degraded
+                                )
+                        })
+                    {
+                        let counter =
+                            |key: &str| result.context.get(key).and_then(serde_json::Value::as_u64);
+                        budget.settle(
+                            counter("logical_write_limit_bytes"),
+                            counter("logical_write_bytes"),
+                        );
+                    }
+                }
+            }
             cycle += 1;
-
+            if !progress {
+                // Replaying an entirely failed cycle can fill the run's
+                // evidence buffers in seconds. Keep the failed attempts.
+                failed = true;
+                break;
+            }
             let Some(target) = handle.cycle_target else {
                 break;
             };
@@ -1211,10 +1921,9 @@ impl RunManager {
                 break;
             }
             let elapsed = started.elapsed();
-            // Retention needs two points. A single-cycle endurance run is a
-            // standard run wearing the wrong name, so the second cycle is run
-            // even if the target has already elapsed - and the overshoot is
-            // bounded, because a cycle is deliberately short.
+            // Retention needs two points. The second cycle can overshoot
+            // the requested target substantially on a slow machine. All
+            // admission checks and the independent watchdog still apply.
             if cycle < MIN_ENDURANCE_CYCLES {
                 continue;
             }
@@ -1229,30 +1938,50 @@ impl RunManager {
             }
         }
 
-        telemetry_task.abort();
-        if let Ok(mut current) = handle.current_module.write() {
-            *current = None;
+        if let Some(task) = telemetry_task {
+            task.abort();
+            // No new event can race with the signed event-prefix digest.
+            if task.await.is_err_and(|failure| failure.is_panic()) {
+                handle.stop_with_reason("The watchdog stopped unexpectedly.");
+            }
+        }
+        if let Err(error) = std::fs::remove_dir(&working) {
+            tracing::warn!(%error, "retaining non-empty or inaccessible run scratch");
         }
 
         let final_state = if handle.is_cancelled() {
             RunState::Cancelled
+        } else if failed {
+            RunState::Failed
         } else {
             RunState::Completed
         };
-        self.finalise(&handle, inventory, environment_digest, final_state)
-            .await;
+        self.finalise(
+            &handle,
+            plan.workload,
+            inventory,
+            environment_digest,
+            final_state,
+            cycle_windows,
+        )
+        .await;
     }
 
     /// Runs the module set once, appending each result tagged with `cycle`.
     async fn run_cycle(
         &self,
         handle: &Arc<RunHandle>,
-        modules: &[ModuleId],
+        provisional: &mut ProvisionalScores,
         params: &ModuleParams,
         cycle: u32,
-    ) {
-        let total = modules.len() as u32;
-        for (index, module_id) in modules.iter().enumerate() {
+        allocation: &CpuAllocation,
+        cpu: &CpuInfo,
+    ) -> bool {
+        let mut progress = false;
+        handle.completed_in_cycle.store(0, Ordering::Relaxed);
+        let total = handle.modules.len() as u32;
+        for (index, planned) in handle.modules.iter().enumerate() {
+            let module_id = &planned.id;
             if handle.is_cancelled() {
                 break;
             }
@@ -1267,25 +1996,16 @@ impl RunManager {
                 phase: phase.map(str::to_string),
             };
 
-            if let Ok(mut current) = handle.current_module.write() {
-                *current = Some(module_id.clone());
-            }
-
+            handle.begin_module(
+                module_id.clone(),
+                module.workload_runs_outside_this_process(),
+            );
             handle.emit(Event::ModuleQueued(lifecycle(None)));
             handle.emit(Event::ModulePreparing(lifecycle(Some("calibration"))));
             handle.emit(Event::ModuleWarmup(lifecycle(Some("warmup"))));
             handle.emit(Event::ModuleStarted(lifecycle(Some("measure"))));
 
-            // Anything the watchdog saw before this module started belongs to
-            // the previous one, which has already collected it.
-            let _ = handle.take_contention();
-
-            // Before the workload starts, not after: the container is up and
-            // busy within a second of the module beginning, and the sampler
-            // ticks at 1 Hz.
-            handle.set_load_ceiling_suspended(module.workload_runs_outside_this_process());
-
-            let started_at = chrono::Utc::now();
+            let started_at = darcbench_protocol::Timestamp::now();
             let module_start = Instant::now();
             let reporter = RunReporter {
                 handle: handle.clone(),
@@ -1293,32 +2013,62 @@ impl RunManager {
             };
             let module_for_task = module.clone();
             let params_for_task = params.clone();
+            let expected = allocation.clone();
+            let memory_cpu = (module_id.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID)
+                .then(|| cpu.clone());
 
             // Benchmarks are CPU-bound and must never run on the async
             // runtime's worker threads: they would starve the HTTP server and
             // the telemetry sampler, and the run would appear frozen in the UI.
             let outcome = tokio::task::spawn_blocking(move || {
-                module_for_task.run(&params_for_task, &reporter)
+                reporter.run_on_coordinator(&expected, CpuAllocation::current, || {
+                    let scope = memory_cpu
+                        .as_ref()
+                        .map(|cpu| (cpu, MemoryScope::observe(cpu, &params_for_task)));
+                    let peak = module_for_task.estimated_peak_memory_bytes(&params_for_task);
+                    reporter.check_memory(peak)?;
+                    let mut output = module_for_task.run(&params_for_task, &reporter)?;
+                    if let Some((cpu, scope)) = scope {
+                        scope.record(cpu, &mut output, &reporter);
+                    }
+                    Ok(output)
+                })
             })
             .await;
 
             let duration_ms = module_start.elapsed().as_secs_f64() * 1000.0;
-            let finished_at = chrono::Utc::now();
-            // Resumed for whatever runs next, and before the contention is
-            // taken: a sample landing between these two lines belongs to the
-            // module that just ended, whose evidence was not admissible.
-            handle.set_load_ceiling_suspended(false);
-            // The load ceiling's verdict on the window that just closed. Taken
-            // once, so it lands on exactly one result.
-            let contention = handle.take_contention();
+            let finished_at = darcbench_protocol::Timestamp::now();
+            let observed = handle.finish_module();
+            // An interrupted module is still an observed attempt. Keep the
+            // timing and any contention even when it produced no final metrics.
+            // In-flight samples remain in the signed event prefix.
+            let incomplete = |status, error, warnings, context| {
+                let mut results = handle
+                    .results
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                results.push(ModuleResult {
+                    module: module_ref.clone(),
+                    status,
+                    cycle,
+                    started_at,
+                    finished_at,
+                    duration_ms,
+                    metrics: Vec::new(),
+                    warnings,
+                    error,
+                    context,
+                });
+            };
 
             match outcome {
                 Ok(Ok(mut output)) => {
+                    progress |= !output.metrics.is_empty();
                     // Appended before the degradation check below, so external
                     // load degrades the result by the same rule every other
                     // measurement-invalidating warning does rather than by a
                     // second, parallel one.
-                    output.warnings.extend(contention);
+                    output.warnings.extend(observed);
                     // A module that raised any measurement-invalidating warning
                     // is `Degraded`, whatever the warning was. Checking only for
                     // high variance meant a module could promise a downgrade in
@@ -1342,147 +2092,118 @@ impl RunManager {
                         error: None,
                         context: output.context,
                     };
-                    if let Ok(mut results) = handle.results.lock() {
-                        results.push(result.clone());
-                    }
+                    handle
+                        .results
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(result.clone());
+                    handle.completed_in_cycle.fetch_add(1, Ordering::Relaxed);
                     handle.emit(Event::ModuleCompleted(Box::new(ModuleCompletedEvent {
                         result,
                     })));
-                    self.emit_provisional_score(handle);
-                }
-                Ok(Err(ModuleError::Cancelled)) => {
-                    handle.emit(Event::ModuleCancelled(lifecycle(None)));
-                    break;
+                    self.emit_provisional_score(handle, provisional);
                 }
                 Ok(Err(error)) => {
+                    let (error, context) = error.into_parts();
+                    if matches!(error, ModuleError::Cancelled) {
+                        incomplete(ModuleStatus::Cancelled, None, observed, context);
+                        handle.cancel();
+                        handle.emit(Event::ModuleCancelled(lifecycle(None)));
+                        break;
+                    }
+                    let message = error.to_string();
+                    incomplete(
+                        ModuleStatus::Failed,
+                        Some(message.clone()),
+                        observed,
+                        context,
+                    );
                     handle.emit(Event::ModuleFailed(ModuleFailedEvent {
                         module: module_ref.clone(),
-                        error: error.to_string(),
-                        fatal: false,
+                        error: message,
+                        fatal: handle.is_cancelled(),
                     }));
-                    if let Ok(mut results) = handle.results.lock() {
-                        results.push(ModuleResult {
-                            module: module_ref,
-                            status: ModuleStatus::Failed,
-                            cycle,
-                            started_at,
-                            finished_at,
-                            duration_ms,
-                            metrics: vec![],
-                            // Kept even on a failure: a module that fell over
-                            // while something else was using the machine failed
-                            // for a reason worth recording.
-                            warnings: contention.into_iter().collect(),
-                            error: Some(error.to_string()),
-                            context: Default::default(),
-                        });
-                    }
                 }
                 Err(join_error) => {
+                    // A worker panic invalidates the cycle even if some of its
+                    // earlier modules produced usable results. Do not repeat it.
+                    tracing::error!(%join_error, "module worker did not complete");
+                    let message = "The module worker did not complete.";
+                    incomplete(
+                        ModuleStatus::Failed,
+                        Some(message.into()),
+                        observed,
+                        Default::default(),
+                    );
                     handle.emit(Event::ModuleFailed(ModuleFailedEvent {
-                        module: module_ref,
-                        error: format!("module task did not complete: {join_error}"),
+                        module: module_ref.clone(),
+                        error: message.into(),
                         fatal: true,
                     }));
+                    return false;
                 }
             }
         }
+        progress
     }
 
-    fn spawn_telemetry(
+    async fn spawn_telemetry(
         &self,
         handle: Arc<RunHandle>,
-        host: HostView,
-    ) -> tokio::task::JoinHandle<()> {
-        // Recorded before the task starts, not inside it: a short run could
-        // otherwise finalise its bundle before the sampler's first tick, and
-        // the disclosure would then be missing from exactly the runs most
-        // likely to be repeated and compared.
+        allocation: CpuAllocation,
+        guard: LoadGuard,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let mut watchdog = Watchdog::new(guard);
         if let Ok(mut guards) = handle.guards_not_enforced.write() {
-            *guards = Watchdog::new(host).disclosures();
+            *guards = watchdog.disclosures();
         }
-        tokio::spawn(async move {
+        // Finish the first observation before queuing any module. Temperatures
+        // are meaningful even though CPU and I/O need two counter readings.
+        let baseline = tokio::task::spawn_blocking(move || {
             let mut sampler = TelemetrySampler::new();
-            // Discard the first sample: with no previous reading it carries no
-            // rate information.
-            let _ = tokio::task::block_in_place(|| sampler.sample());
+            let first = sampler.sample();
+            (sampler, first)
+        })
+        .await;
+        let Ok((mut sampler, first)) = baseline else {
+            handle.stop_with_reason("The watchdog could not establish its initial observation.");
+            return None;
+        };
+        if !watchdog.observe(&handle, first, None, None) {
+            return None;
+        }
+        Some(tokio::spawn(async move {
+            // Tokio intervals tick immediately. A near-zero first delta
+            // distorts peaks, especially when comparing a burst to steady load.
+            let cadence = std::time::Duration::from_millis(TELEMETRY_INTERVAL_MS);
             let mut ticker =
-                tokio::time::interval(std::time::Duration::from_millis(TELEMETRY_INTERVAL_MS));
+                tokio::time::interval_at(tokio::time::Instant::now() + cadence, cadence);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut ticks: u64 = 0;
-            let mut watchdog = Watchdog::new(host);
 
             loop {
                 ticker.tick().await;
                 if handle.state().is_terminal() {
                     return;
                 }
-                let snapshot = tokio::task::block_in_place(|| sampler.sample());
-                if let Ok(mut series) = handle.telemetry.lock() {
-                    series.push(snapshot.clone());
-                }
-
-                // --- watchdog -----------------------------------------------
-                //
-                // The sampler is already awake once a second holding the only
-                // live view of the machine, so it is also the watchdog. Every
-                // guard below matters because of one fact: this software runs
-                // for an hour at full load on a server that belongs to somebody
-                // else.
-                match watchdog.check(&handle, &snapshot) {
-                    Some(WatchdogVerdict::Abort(warning)) => {
-                        // Recorded on the handle first, so the reason reaches
-                        // the signed bundle rather than living only in the
-                        // event log. A run that stops early and cannot say why
-                        // is indistinguishable from one the operator cancelled.
-                        if let Ok(mut stopped) = handle.stopped_because.write() {
-                            *stopped = Some(warning.message.clone());
-                        }
-                        if let Some(module) =
-                            handle.current_module.read().ok().and_then(|m| m.clone())
-                        {
-                            handle
-                                .emit(Event::ModuleWarning(ModuleWarningEvent { module, warning }));
-                        }
-                        handle.cancel();
-                        return;
+                let started = handle.telemetry_scope();
+                let snapshot = tokio::task::block_in_place(|| {
+                    sampler.sample_with_interpreter(&handle.interpreter)
+                });
+                let change = if handle.cycle_target.is_some() {
+                    allocation_change(&allocation, &sampler.cpu_allocation())
+                } else {
+                    // The async sampler's affinity need not be the workload
+                    // thread's. Reuse the budget chain already read here.
+                    let (quota, budgets) = sampler.cpu_budget();
+                    if let Some(change) = quota_change(&allocation, quota, budgets) {
+                        handle.sampled_quota(&started, change);
                     }
-                    Some(WatchdogVerdict::Degrade(warning)) => {
-                        // The run continues: the numbers are still evidence,
-                        // and stopping would discard the only record of what
-                        // the machine did while it was contended. The result
-                        // stops being *clean*, which the module result carries.
-                        if let Some(module) =
-                            handle.current_module.read().ok().and_then(|m| m.clone())
-                        {
-                            handle
-                                .emit(Event::ModuleWarning(ModuleWarningEvent { module, warning }));
-                        }
-                    }
-                    None => {}
+                    None
+                };
+                if !watchdog.observe(&handle, snapshot, Some(started), change) {
+                    return;
                 }
-                let module = handle.current_module.read().ok().and_then(|m| m.clone());
-                handle.emit(Event::ModuleTelemetry(TelemetryEvent {
-                    module,
-                    cpu_busy_pct: snapshot.cpu_busy_pct,
-                    cpu_external_busy_pct: snapshot.cpu_external_busy_pct,
-                    cpu_steal_pct: snapshot.cpu_steal_pct,
-                    cpu_iowait_pct: snapshot.cpu_iowait_pct,
-                    load1: snapshot.load1,
-                    mem_used_bytes: snapshot.mem_used_bytes,
-                    mem_total_bytes: snapshot.mem_total_bytes,
-                    swap_used_bytes: snapshot.swap_used_bytes,
-                    cpu_freq_mhz: snapshot.cpu_freq_mhz,
-                    cpu_temp_c: snapshot.cpu_temp_c,
-                    psi_cpu_some_avg10: snapshot.psi_cpu_some_avg10,
-                    psi_io_some_avg10: snapshot.psi_io_some_avg10,
-                    psi_mem_some_avg10: snapshot.psi_mem_some_avg10,
-                    disk_read_bytes_per_s: snapshot.disk_read_bytes_per_s,
-                    disk_write_bytes_per_s: snapshot.disk_write_bytes_per_s,
-                    net_rx_bytes_per_s: snapshot.net_rx_bytes_per_s,
-                    net_tx_bytes_per_s: snapshot.net_tx_bytes_per_s,
-                }));
-
                 // A heartbeat every 10 s lets a client distinguish "nothing is
                 // happening" from "the connection died".
                 ticks += 1;
@@ -1493,61 +2214,76 @@ impl RunManager {
                     }));
                 }
             }
-        })
+        }))
     }
 
-    /// Scores the results accumulated so far, without copying them.
-    ///
-    /// The guard is released before the caller emits, so the events lock is
-    /// never taken while the results lock is held.
-    fn score(&self, handle: &RunHandle) -> Option<ScoreCard> {
-        let results = handle.results.lock().ok()?;
-        Some(self.model.score_run(handle.profile, &results))
-    }
-
-    fn emit_provisional_score(&self, handle: &Arc<RunHandle>) {
-        if let Some(card) = self.score(handle) {
-            handle.emit(Event::ScoreProvisional(score_event(&card, true)));
-        }
+    /// Release the results lock before publishing. Full retention analysis
+    /// only runs once at finalisation on an ordered run.
+    fn emit_provisional_score(&self, handle: &RunHandle, provisional: &mut ProvisionalScores) {
+        let event = {
+            let results = handle
+                .results
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            provisional
+                .event(&self.model, handle.profile, &results)
+                .unwrap_or_else(|| {
+                    tracing::error!("unexpected result order during live scoring");
+                    self.model
+                        .score_run(handle.profile, &results)
+                        .to_event(true)
+                })
+        };
+        handle.emit(Event::ScoreProvisional(event));
     }
 
     async fn finalise(
         &self,
         handle: &Arc<RunHandle>,
+        workload: Profile,
         inventory: Inventory,
         environment_digest: String,
         state: RunState,
+        cycle_windows: Vec<CycleWindow>,
     ) {
         handle.set_state(RunState::Finalizing);
 
-        let results = handle.results.lock().map(|r| r.clone()).unwrap_or_default();
+        let mut results = std::mem::take(
+            &mut *handle
+                .results
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let card = self.model.score_run(handle.profile, &results);
 
-        // Summarised under the lock: an endurance run accumulates one snapshot
-        // per second for hours, and cloning the series to read it once is the
-        // largest avoidable copy in the whole finalisation path. The diagnosis
-        // is taken in the same visit for the same reason - it is the only other
-        // consumer of the raw series, and the summary it would otherwise have to
-        // read has already thrown away the shape it needs.
-        let (telemetry_summary, sustained_diagnosis) = handle
-            .telemetry
+        // The sampler has joined. Release its working series before signing.
+        // The full telemetry remains in the event record even on a failed save.
+        let (telemetry_summary, sustained_diagnosis) = {
+            let t = std::mem::take(
+                &mut *handle
+                    .telemetry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let mut summary = TelemetrySummary::from_samples(&t);
+            summary.cycle_windows = cycle_windows;
+            let diagnosis = darcbench_report::diagnosis::diagnose_cycles(
+                card.sustained.as_ref(),
+                &results,
+                &t,
+                &summary.cycle_windows,
+            );
+            (summary, diagnosis)
+        };
+
+        handle.emit(Event::ScoreFinal(card.to_event(false)));
+
+        let finished_at = darcbench_protocol::Timestamp::now();
+        let events_digest = handle
+            .record
             .lock()
-            .map(|t| {
-                (
-                    TelemetrySummary::from_samples(&t),
-                    darcbench_report::diagnose(
-                        card.sustained.as_ref().map(|s| s.retention),
-                        card.sustained.as_ref().is_some_and(|s| s.declined()),
-                        &t,
-                    ),
-                )
-            })
-            .unwrap_or_default();
-
-        handle.emit(Event::ScoreFinal(score_event(&card, false)));
-
-        let finished_at = chrono::Utc::now();
-        let events_digest = self.events_digest(handle);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .digest_so_far();
         let event_count = handle.last_seq() + 1;
 
         // Checked here rather than trusted, because a manifest's comparability
@@ -1555,10 +2291,13 @@ impl RunManager {
         // exists. See `RunRecord::comparability_not_recorded` for what an
         // audit of a live bundle found the first time anyone looked.
         let meta = BundleMeta::new(AGENT_VERSION);
-        let environment_json = serde_json::to_value(&inventory).unwrap_or(serde_json::Value::Null);
+        let environment_json = darcbench_inventory::redact::with_policy(
+            darcbench_inventory::redact::RedactionPolicy::Redact,
+            || serde_json::to_value(&inventory).unwrap_or(serde_json::Value::Null),
+        );
         let registry = self.registry.clone();
-        let comparability_not_recorded = darcbench_report::bundle::comparability_not_recorded(
-            &results,
+        let comparability_not_recorded = darcbench_report::bundle::attach_comparability_records(
+            &mut results,
             &meta,
             &environment_json,
             &|id| {
@@ -1572,6 +2311,10 @@ impl RunManager {
         let mut bundle = Bundle {
             meta,
             run: RunRecord {
+                workload_profile: Some(workload),
+                cycle_target_minutes: handle
+                    .cycle_target
+                    .map(|target| (target.as_secs() / 60) as u32),
                 run_id: handle.id.clone(),
                 profile: handle.profile,
                 state,
@@ -1603,153 +2346,188 @@ impl RunManager {
             signature: None,
         };
 
-        // Validate, then sign. Signing last means the signature covers the
-        // verdict too, so a downgraded verdict cannot be quietly upgraded.
+        // No emitter remains at this point. Prepare the final two events
+        // once, serialize them into the log and publish them only when all
+        // three artifacts are visible under the final run id.
         bundle.verdict = validate_bundle(&bundle, false).verdict;
-        if let Err(error) = bundle.sign(&self.key) {
-            tracing::warn!(%error, "could not sign the result bundle");
+        let result = bundle
+            .sign(&self.key)
+            .map_err(|error| RunError::Internal(format!("bundle signing failed: {error}")))
+            .and_then(|()| self.persist(handle, &bundle));
+        match result {
+            Ok(PublishedRun { tail, sync_error }) => {
+                if let Some(error) = sync_error {
+                    handle.durability_unconfirmed.store(true, Ordering::Release);
+                    tracing::error!(
+                        %error,
+                        run_id = %handle.id,
+                        "run artifacts are visible but the parent directory could not be synced. \
+                         Durability is unconfirmed. Copy the artifacts to reliable storage."
+                    );
+                }
+                *handle
+                    .bundle
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bundle);
+                let mut events = handle
+                    .events
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for envelope in tail {
+                    handle.publish(&mut events, envelope);
+                }
+                // The visible record now replaces this full copy. Keep the
+                // bounded replay queue for viewers already following the run.
+                handle
+                    .record
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ndjson = Vec::new();
+                handle.set_state(state);
+            }
+            Err(error) => {
+                tracing::error!(%error, "run evidence was not committed");
+                // Preserve the measurements in memory without claiming the
+                // original run succeeded or announcing a nonexistent report.
+                bundle.run.state = RunState::Failed;
+                bundle.run.stopped_because =
+                    Some("The signed run artifacts could not be saved.".into());
+                bundle.signature = None;
+                bundle.verdict = validate_bundle(&bundle, false).verdict;
+                let failed = Self::completed(&bundle, event_count);
+                if bundle.sign(&self.key).is_ok() {
+                    *handle
+                        .bundle
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bundle);
+                }
+                handle.emit(failed);
+                handle.set_state(RunState::Failed);
+            }
         }
+    }
 
-        match self.persist(handle, &bundle) {
-            Ok((bytes, digest)) => {
-                handle.emit(Event::ReportGenerated(ReportGenerated {
+    fn completed(bundle: &Bundle, final_seq: u64) -> Event {
+        Event::RunCompleted(RunCompleted {
+            state: bundle.run.state,
+            verdict: bundle.verdict.clone(),
+            duration_ms: bundle.run.duration_ms,
+            modules_completed: bundle
+                .modules
+                .iter()
+                .filter(|m| matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded))
+                .count() as u32,
+            modules_failed: bundle
+                .modules
+                .iter()
+                .filter(|m| m.status == ModuleStatus::Failed)
+                .count() as u32,
+            final_seq,
+        })
+    }
+
+    /// The signed prefix includes score.final. The last two log entries
+    /// reference the signed bundle and therefore lie outside that prefix.
+    fn persist(&self, handle: &RunHandle, bundle: &Bundle) -> Result<PublishedRun, RunError> {
+        use crate::artifacts::write_new;
+        use std::io::Write;
+
+        let runs = self.state_dir.join("runs");
+        crate::config::ensure_private_directory(&runs)?;
+        let logged_bytes = {
+            let record = handle
+                .record
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if record.failed || handle.seq.load(Ordering::Relaxed) != bundle.run.event_count {
+                return Err(RunError::Internal("event stream is incomplete".into()));
+            }
+            record.ndjson.len() as u64
+        };
+        let digest = bundle
+            .digest()
+            .map_err(|error| RunError::Internal(format!("digest failed: {error}")))?;
+        let html = darcbench_report::html::render(bundle);
+        let expected = bundle.pretty_json_len()?;
+        crate::evidence_cost::ResultsSpace::at(&runs).check_commit(
+            expected,
+            html.len() as u64,
+            logged_bytes,
+            darcbench_inventory::platform::available_memory_now(),
+        )?;
+        let dir = runs.join(format!(".{}.partial", handle.id));
+        let final_dir = self.run_dir(&handle.id);
+        crate::config::create_private_directory(&dir)?;
+        let published = {
+            let file = crate::config::new_private_file(&dir.join("bundle.json"))?;
+            let mut writer = std::io::BufWriter::new(file);
+            serde_json::to_writer_pretty(&mut writer, bundle).map_err(std::io::Error::other)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            writer.get_ref().metadata()?
+        };
+        let bytes = published.len();
+        if bytes != expected {
+            return Err(RunError::Internal(
+                "serialized bundle size changed during commit".into(),
+            ));
+        }
+        let first = bundle.run.event_count;
+        let tail = [
+            handle.envelope(
+                first,
+                Event::ReportGenerated(ReportGenerated {
                     formats: vec!["json".into(), "html".into()],
                     bundle_sha256: digest,
                     bytes,
-                }));
+                }),
+            ),
+            handle.envelope(first + 1, Self::completed(bundle, first + 1)),
+        ];
+        write_new(&dir.join("report.html"), html.as_bytes())?;
+        drop(html);
+        {
+            let record = handle
+                .record
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if record.failed || handle.seq.load(Ordering::Relaxed) != first {
+                return Err(RunError::Internal("event stream is incomplete".into()));
             }
-            Err(error) => {
-                tracing::warn!(%error, "could not persist the result bundle");
+            let mut file = crate::config::new_private_file(&dir.join("events.ndjson"))?;
+            file.write_all(&record.ndjson)?;
+            for event in &tail {
+                serde_json::to_writer(&mut file, event).map_err(std::io::Error::other)?;
+                file.write_all(b"\n")?;
             }
+            file.sync_all()?;
         }
-
-        let verdict = bundle.verdict.clone();
-        let modules_completed = bundle
-            .modules
-            .iter()
-            .filter(|m| matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded))
-            .count() as u32;
-        let modules_failed = bundle
-            .modules
-            .iter()
-            .filter(|m| m.status == ModuleStatus::Failed)
-            .count() as u32;
-
-        if let Ok(mut slot) = handle.bundle.write() {
-            *slot = Some(bundle);
+        std::fs::File::open(&dir)?.sync_all()?;
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            renameat_with(CWD, &dir, CWD, &final_dir, RenameFlags::NOREPLACE)
+                .map_err(std::io::Error::from)?;
         }
-
-        handle.emit(Event::RunCompleted(RunCompleted {
-            state,
-            verdict,
-            duration_ms: handle.started.elapsed().as_millis() as u64,
-            modules_completed,
-            modules_failed,
-            final_seq: handle.last_seq() + 1,
-        }));
-
-        // The event log is written *after* the terminal event, so the file on
-        // disk is the complete stream. `persist` deliberately cannot do this:
-        // it runs before `run.completed` exists, and the bundle it writes
-        // contains a digest that by definition cannot cover the event
-        // announcing that very bundle. See `events_digest` for what the digest
-        // does cover.
-        if let Err(error) = self.write_event_log(handle) {
-            tracing::warn!(%error, "could not write the event log");
+        #[cfg(not(target_os = "linux"))]
+        std::fs::rename(dir, &final_dir)?;
+        // No errors may escape after the rename. Another reader could
+        // already have verified this signature and its terminal log.
+        let _ = handle.published.set(published);
+        let sync_error = self.sync_runs(&runs).err();
+        // The SQLite index is a recoverable cache of the committed bundle.
+        if let Err(error) = self.index.record(bundle, &final_dir.join("bundle.json")) {
+            tracing::warn!(%error, "the next reconciliation will retry indexing this run");
         }
-
-        // The terminal state is published last, once every artifact is on
-        // disk. Anything watching this run - `darcbench run`, and in Phase 5 an
-        // uploader - treats "terminal" as "the results are readable now", so
-        // flipping the state before `events.ndjson` exists hands them a run
-        // that is finished but whose event log is missing.
-        handle.set_state(state);
+        Ok(PublishedRun { tail, sync_error })
     }
 
-    /// Writes the complete ordered event stream as NDJSON.
-    ///
-    /// From the append-only record, never from the replay buffer. The buffer is
-    /// bounded and evicts its oldest entries once a run is long enough, so
-    /// writing the audit log from it produced a file that silently began
-    /// part-way through the run while `run.event_count` went on reporting the
-    /// full total. No profile was long enough to reach that until `endurance`.
-    fn write_event_log(&self, handle: &RunHandle) -> Result<(), RunError> {
-        let dir = StatePath::join(&self.state_dir, &["runs", handle.id.as_str()])
-            .map_err(|e| RunError::Internal(e.to_string()))?;
-        std::fs::create_dir_all(dir.as_path())?;
-
-        // Already serialised, one event at a time, as they were emitted. This
-        // is a single borrow and a single write.
-        let record = handle
-            .record
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::fs::write(dir.as_path().join("events.ndjson"), &record.ndjson)?;
-        Ok(())
-    }
-
-    /// SHA-256 over the canonical form of the ordered event stream.
-    ///
-    /// Covers every event emitted **before** finalisation - that is, everything
-    /// up to and including the last `module.completed`. It cannot cover
-    /// `report.generated` or `run.completed`, because those announce the bundle
-    /// that carries this digest. The complete stream, terminal events included,
-    /// is written to `events.ndjson`; `run.final_seq` states how many events
-    /// there were in total, so a consumer can tell whether it saw them all.
-    fn events_digest(&self, handle: &RunHandle) -> String {
-        handle
-            .record
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .digest_so_far()
-    }
-
-    /// Writes `bundle.json` and `report.html`. The event log is written
-    /// separately by [`Self::write_event_log`] after the terminal event.
-    fn persist(&self, handle: &RunHandle, bundle: &Bundle) -> Result<(u64, String), RunError> {
-        let dir = StatePath::join(&self.state_dir, &["runs", handle.id.as_str()])
-            .map_err(|e| RunError::Internal(e.to_string()))?;
-        std::fs::create_dir_all(dir.as_path())?;
-
-        let json = serde_json::to_vec_pretty(bundle)
-            .map_err(|e| RunError::Internal(format!("bundle serialisation failed: {e}")))?;
-        // Written to a temporary file and renamed, never truncated in place.
-        // `rename` is atomic within a directory, so a reader - the report
-        // endpoint, `verify`, another process reconciling the index - sees
-        // either the previous bundle or the new one and never a half-written
-        // file, and a crash part-way through cannot leave a run's evidence
-        // permanently unparseable.
-        let final_path = dir.as_path().join("bundle.json");
-        let temporary = dir.as_path().join("bundle.json.partial");
-        std::fs::write(&temporary, &json)?;
-        std::fs::rename(&temporary, &final_path)?;
-        std::fs::write(
-            dir.as_path().join("report.html"),
-            darcbench_report::html::render(bundle),
-        )?;
-
-        // Indexed after the files are on disk, in that order and never the
-        // reverse: the index points at bundles, so a row that exists before the
-        // file it names would be a dangling reference for as long as the write
-        // took. An index write that fails is logged and dropped - the run is
-        // complete, and `reconcile_index` will pick it up on the next start.
-        // Stamped with the identity of the file that was just renamed into
-        // place, so a later reconciliation can tell whether the row still
-        // describes it. A row with no identity is one that claims to be
-        // current forever.
-        if let Err(error) = self.index.record(bundle, &final_path) {
-            tracing::warn!(
-                %error,
-                run = bundle.run.run_id.as_str(),
-                "the run was written to disk but could not be indexed; it will be picked up the \
-                 next time the index is reconciled"
-            );
+    fn sync_runs(&self, runs: &std::path::Path) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_runs_sync.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("injected directory sync failure"));
         }
-
-        let digest = bundle
-            .digest()
-            .map_err(|e| RunError::Internal(format!("digest failed: {e}")))?;
-        Ok((json.len() as u64, digest))
+        std::fs::File::open(runs)?.sync_all()
     }
 
     /// Starts a run and waits for it, with nothing in between.
@@ -1765,13 +2543,21 @@ impl RunManager {
         self: &Arc<Self>,
         profile: Profile,
         modules: Option<Vec<ModuleId>>,
-        force: bool,
-        cycle_target: Option<Duration>,
+        duration_minutes: Option<u32>,
     ) -> Result<Arc<RunHandle>, RunError> {
-        let handle = self.start(profile, modules, force, cycle_target)?;
+        let plan = RunPlan::resolve(&self.registry, profile, modules, duration_minutes)?;
+        let handle = self.start(plan, false)?;
         handle.wait_for_terminal().await;
         Ok(handle)
     }
+}
+
+/// The agent creates the private per-run directory after preflight. Even
+/// one filesystem block can invalidate a fixture exactly at the 1/8 limit.
+/// This is an allowance for metadata, not a guarantee about concurrent use.
+/// The module still checks the actual free space on its open file.
+fn scratch_payload(free: u64) -> u64 {
+    free.saturating_sub(1 << 20)
 }
 
 /// Projects the inventory onto the facts modules are allowed to see.
@@ -1804,9 +2590,15 @@ fn machine_facts(inventory: &Inventory, scratch: Option<&StatePath>) -> MachineF
     MachineFacts {
         last_level_cache_bytes,
         l2_cache_bytes,
+        evidence_reserve_bytes: 0,
         // `MemAvailable`, not `MemFree`: the point is what a fresh allocation
         // can actually get without pushing the host into reclaim.
-        available_bytes: Some(inventory.memory.available_bytes).filter(|bytes| *bytes > 0),
+        available_bytes: Some(
+            inventory
+                .platform
+                .effective_available_memory(inventory.memory.checked_available_bytes()),
+        )
+        .filter(|bytes| *bytes > 0),
         numa_nodes: inventory.cpu.numa_nodes,
         // Measured on the filesystem that will actually hold the scratch files,
         // which on a real host is often not the one holding `/`. Unknown stays
@@ -1815,33 +2607,91 @@ fn machine_facts(inventory: &Inventory, scratch: Option<&StatePath>) -> MachineF
             darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(
                 dir.as_path(),
             )
+            .map(scratch_payload)
         }),
     }
 }
 
-fn score_event(card: &ScoreCard, provisional: bool) -> ScoreEvent {
-    ScoreEvent {
-        scoring_model: card.scoring_model.clone(),
-        provisional,
-        total: card.total,
-        categories: card
-            .categories
-            .iter()
-            .map(|c| CategoryScore {
-                key: c.key.key().to_string(),
-                label: c.label.clone(),
-                score: c.score,
-                weight: c.weight,
-            })
-            .chain(card.facets.iter().map(|(key, score)| CategoryScore {
-                key: key.clone(),
-                label: key.replace('_', " "),
-                score: *score,
-                weight: 0.0,
-            }))
-            .collect(),
-        uncalibrated: card.uncalibrated,
+/// The projected evidence is one source of growth. Cover at least 1/16
+/// of effective headroom even on larger machines. Keep the same plan
+/// across cycles and the independent 25% live check before every shape.
+fn memory_planning_bytes(available: u64, evidence: u64) -> u64 {
+    available.saturating_sub((available / 16).max(evidence))
+}
+
+impl RunReporter {
+    /// The blocking thread executes single-worker loads and gives newly
+    /// spawned workers their initial affinity. Sweeping the async runtime's
+    /// threads alone cannot establish its placement. Keep both observations
+    /// outside the timed repetitions and preserve any completed work.
+    fn run_on_coordinator(
+        &self,
+        expected: &CpuAllocation,
+        mut observe: impl FnMut() -> CpuAllocation,
+        run: impl FnOnce() -> Result<ModuleOutput, ModuleError>,
+    ) -> Result<ModuleOutput, ModuleError> {
+        let mut check = || {
+            if let Some(mut warning) = allocation_change(expected, &observe()) {
+                warning
+                    .message
+                    .push_str(" Detected on the workload coordinator.");
+                if self.handle.cycle_target.is_some() {
+                    self.request_stop(&warning.message);
+                }
+                self.handle.note_allocation(&self.module, warning);
+            }
+        };
+        check();
+        if self.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        let result = run();
+        check();
+        result
     }
+
+    fn check_live_memory(&self, peak: u64, available: u64) -> Result<(), ModuleError> {
+        use darcbench_modules::memory_bandwidth;
+        let (exceeds, ceiling) = if self.module.as_str() == memory_bandwidth::MODULE_ID {
+            (
+                peak > memory_bandwidth::buffer_budget_bytes(available),
+                memory_bandwidth::MEMORY_BUDGET_FRACTION,
+            )
+        } else {
+            let share = darcbench_modules::MEMORY_BLOCK_SHARE;
+            (peak as f64 > available as f64 * share, share)
+        };
+        if peak > 0 && (available == 0 || exceeds) {
+            let reason = format!(
+                "Stopped before allocating {peak} bytes for {}. That would exceed the {:.0}% limit with {available} bytes currently available.",
+                self.module, ceiling * 100.0
+            );
+            self.request_stop(&reason);
+            self.warn(Warning {
+                code: WarningCode::MemoryPressure,
+                message: reason.clone(),
+                metric_key: None,
+            });
+            return Err(ModuleError::Precondition(reason));
+        }
+        Ok(())
+    }
+}
+
+/// Both the running process and its SQLite projection use completion in the
+/// latest pass. Starting a second pass must not leave the display at 100%.
+pub(crate) fn cycle_progress(results: &[ModuleResult], planned: usize, cycle: u32) -> f64 {
+    let completed = results
+        .iter()
+        .filter(|r| {
+            r.cycle == cycle && matches!(r.status, ModuleStatus::Completed | ModuleStatus::Degraded)
+        })
+        .count();
+    completion_share(completed, planned)
+}
+
+fn completion_share(completed: usize, planned: usize) -> f64 {
+    completed.min(planned) as f64 / planned.max(1) as f64
 }
 
 #[cfg(test)]
@@ -1858,8 +2708,40 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let key = Arc::new(AgentKey::generate().expect("keygen"));
+        crate::config::prepare_state_dir(&dir).unwrap();
+        let key = Arc::new(AgentKey::load_or_create(&dir.join("agent.key")).expect("keygen"));
+        crate::config::mark_state_dir(&dir).unwrap();
         Arc::new(RunManager::new(dir, key))
+    }
+
+    impl RunManager {
+        /// Publish an owned, signed record through the same rename and index
+        /// path as a real run, without executing any benchmark in this test.
+        pub(crate) fn publish_test_run(&self, age_seconds: u64) -> RunId {
+            let mut bundle: Bundle = serde_json::from_str(include_str!(
+                "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+            ))
+            .unwrap();
+            let id = RunId::try_new().unwrap();
+            bundle.run.run_id = id.clone();
+            bundle.run.finished_at = darcbench_protocol::Timestamp::now()
+                .checked_sub(Duration::from_secs(age_seconds))
+                .unwrap();
+            let handle = RunHandle::new(
+                id.clone(),
+                bundle.run.profile,
+                bundle.run.modules.clone(),
+                None,
+            );
+            bundle.run.event_count = 0;
+            bundle.run.events_digest = handle.record.lock().unwrap().digest_so_far();
+            bundle.sign(&self.key).unwrap();
+            self.persist(&handle, &bundle).unwrap();
+            *handle.bundle.write().unwrap() = Some(bundle);
+            handle.set_state(RunState::Completed);
+            self.runs.write().unwrap().handles.push(handle);
+            id
+        }
     }
 
     /// The cheapest module set that still exercises the whole pipeline.
@@ -1867,10 +2749,672 @@ mod tests {
     /// Tests about the *orchestrator* - event ordering, artifacts, replay -
     /// do not need every registered module to run, and running them all would
     /// make the suite scale with the module catalogue rather than with what is
-    /// under test. `a_full_quick_run_produces_a_signed_bundle` is the one test
-    /// that deliberately runs the real profile.
+    /// under test. The E2E script exercises the entire Quick profile.
     fn one_module() -> Option<Vec<ModuleId>> {
         Some(vec![ModuleId::new("cpu.mixed").expect("id")])
+    }
+
+    fn quick_plan(manager: &RunManager) -> RunPlan {
+        RunPlan::resolve(manager.registry(), Profile::Quick, None, None).expect("quick")
+    }
+
+    #[tokio::test]
+    async fn failed_commit_never_announces_an_artifact_or_success() {
+        let manager = manager();
+        let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Quick, vec![], None);
+        let runs = manager.state_dir.join("runs");
+        crate::config::create_private_directory(&runs).unwrap();
+        let reserved = runs.join(format!(".{}.partial", handle.id));
+        crate::artifacts::write_new(&reserved, b"sentinel").unwrap();
+        manager
+            .finalise(
+                &handle,
+                Profile::Quick,
+                Inventory::collect(),
+                "test".into(),
+                RunState::Completed,
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(handle.state(), RunState::Failed);
+        assert!(handle.published.get().is_none());
+        assert!(manager.visible(&handle));
+        let failed = handle.bundle().expect("recoverable failure evidence");
+        assert!(!handle.record.lock().unwrap().ndjson.is_empty());
+        assert_eq!(failed.run.state, RunState::Failed);
+        assert_eq!(failed.verdict.state, ResultState::Invalid);
+        failed.verify_signature().unwrap();
+        assert_eq!(std::fs::read(&reserved).unwrap(), b"sentinel");
+        assert!(!manager.run_dir(&handle.id).exists());
+        let events = handle.events_since(None).unwrap();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e.event, Event::ReportGenerated(_))));
+        assert!(matches!(&events.last().unwrap().event,
+            Event::RunCompleted(end) if end.state == RunState::Failed));
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[test]
+    fn creating_the_run_directory_does_not_spend_the_fixtures_space_share() {
+        use darcbench_modules::storage_mixed::Plan;
+        for mib in [2_912, 4_096, 16_384] {
+            let free = mib << 20;
+            let old = Plan::for_free_space(Some(free));
+            assert!(!old.fits_in(Some(free - 4096)));
+            let reserved = scratch_payload(free);
+            let planned = Plan::for_free_space(Some(reserved));
+            assert_eq!(planned.fixture_bytes, old.fixture_bytes - (1 << 20));
+            assert!(planned.fits_in(Some(reserved)));
+            assert!(planned.fits_in(Some(free - 4096)));
+            assert!(!planned.fits_in(Some(planned.fixture_bytes * 8 - 1)));
+        }
+        assert_eq!(scratch_payload(4096), 0);
+        assert!(!Plan::for_free_space(None).fits_in(None));
+    }
+
+    #[test]
+    fn only_storage_plans_retain_the_initial_disk_inventory() {
+        let registry = Registry::builtin();
+        let mut inventory = Inventory::collect();
+        inventory.storage.devices = vec![darcbench_inventory::storage::BlockDevice {
+            name: "vda".into(),
+            size_bytes: 4 << 30,
+            model: None,
+            rotational: None,
+            transport: "virtio".into(),
+            scheduler: None,
+            queue_depth: None,
+            physical_block_size: None,
+        }];
+        let plan = RunPlan::resolve(&registry, Profile::Quick, None, None).unwrap();
+        let params = plan.parameters(&registry, None, &inventory);
+        inventory.storage.devices[0].size_bytes *= 2;
+        assert_eq!(&*params.scratch_disks, &[("vda".to_string(), 4 << 30)]);
+        let plan = RunPlan::resolve(&registry, Profile::Quick, one_module(), None).unwrap();
+        assert!(plan
+            .parameters(&registry, None, &inventory)
+            .scratch_disks
+            .is_empty());
+    }
+
+    #[test]
+    fn endurance_freezes_workers_and_detects_allocation_changes() {
+        let mut inventory = Inventory::collect();
+        inventory.cpu.logical_cpus = 8;
+        let plan = RunPlan::resolve(
+            &Registry::builtin(),
+            Profile::Endurance,
+            Some(vec![ModuleId::new("cpu.mixed").unwrap()]),
+            Some(2),
+        )
+        .unwrap();
+        let params = plan.parameters(&Registry::builtin(), None, &inventory);
+        assert_eq!(params.threads, 8);
+        inventory.cpu.logical_cpus = 2;
+        assert_eq!(params.effective_threads(), 8);
+        let original = CpuAllocation {
+            quota: CpuQuota::Limited(1.75),
+            budgets: vec![darcbench_inventory::cpu::CpuBudget {
+                quota_us: 175_000,
+                period_us: 100_000,
+                burst_us: Some(0),
+            }],
+            affinity: Some(vec![1, 2]),
+        };
+        let mut now = original.clone();
+        assert!(allocation_change(&original, &now).is_none());
+        let mut changed = original.clone();
+        changed.budgets[0].quota_us *= 5;
+        changed.budgets[0].period_us *= 5;
+        assert!(allocation_change(&original, &changed)
+            .unwrap()
+            .message
+            .contains("period"));
+        let mut burst = original.clone();
+        burst.budgets[0].burst_us = Some(10_000);
+        assert!(allocation_change(&original, &burst)
+            .unwrap()
+            .message
+            .contains("burst"));
+        now.quota = CpuQuota::Limited(1.25);
+        assert!(allocation_change(&original, &now)
+            .unwrap()
+            .message
+            .contains("1.25 CPUs"));
+        now.quota = CpuQuota::NoVisibleLimit;
+        now.budgets.clear();
+        assert!(allocation_change(&original, &now).is_some());
+        assert!(allocation_change(&now, &now).is_none());
+        let unlimited = now.clone();
+        now.quota = CpuQuota::Unresolved;
+        assert!(allocation_change(&unlimited, &now)
+            .unwrap()
+            .message
+            .contains("could not be established"));
+        assert!(allocation_change(&now, &now).is_some());
+        now = original.clone();
+        now.affinity = None;
+        assert!(allocation_change(&original, &now).is_some());
+        now.affinity = Some(vec![3, 4]);
+        assert!(allocation_change(&original, &now)
+            .unwrap()
+            .message
+            .contains("affinity"));
+    }
+
+    #[test]
+    fn a_single_pass_keeps_measurements_and_warns_on_either_coordinator_read() {
+        let initial = CpuAllocation {
+            quota: CpuQuota::NoVisibleLimit,
+            budgets: vec![],
+            affinity: Some(vec![0, 1]),
+        };
+        let moved = CpuAllocation {
+            affinity: Some(vec![1, 2]),
+            ..initial.clone()
+        };
+        for (before, after) in [
+            (&initial, &moved),
+            (&moved, &initial),
+            (&moved, &moved),
+            (&initial, &initial),
+        ] {
+            let reporter = RunReporter {
+                handle: RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None),
+                module: ModuleId::new("cpu.mixed").unwrap(),
+            };
+            let mut readings = [before.clone(), after.clone()].into_iter();
+            reporter.handle.begin_module(reporter.module.clone(), false);
+            let output = reporter
+                .run_on_coordinator(
+                    &initial,
+                    || readings.next().unwrap(),
+                    || {
+                        Ok(ModuleOutput {
+                            context: serde_json::from_value(serde_json::json!({"retained":true}))
+                                .unwrap(),
+                            metrics: vec![],
+                            warnings: vec![],
+                        })
+                    },
+                )
+                .unwrap();
+            assert!(readings.next().is_none());
+            assert_eq!(output.context["retained"], true);
+            assert!(!reporter.is_cancelled());
+            let warnings = reporter.handle.finish_module();
+            if before == &initial && after == &initial {
+                assert!(warnings.is_empty());
+            } else {
+                assert_eq!(warnings.len(), 1);
+                let warning = &warnings[0];
+                assert_eq!(warning.code, WarningCode::ValidationFailed);
+                assert!(warning.message.contains("affinity"));
+                assert!(!warning.message.contains("Endurance"));
+            }
+        }
+    }
+
+    #[test]
+    fn coordinator_placement_stops_before_launch_and_keeps_work_on_a_late_change() {
+        let make = || RunReporter {
+            handle: watchdog_handle(),
+            module: ModuleId::new("cpu.mixed").unwrap(),
+        };
+        let original = CpuAllocation {
+            quota: CpuQuota::NoVisibleLimit,
+            budgets: vec![],
+            affinity: Some(vec![0, 1]),
+        };
+        let moved = CpuAllocation {
+            affinity: Some(vec![0]),
+            ..original.clone()
+        };
+        let early = make();
+        let result = early.run_on_coordinator(&original, || moved.clone(), || unreachable!());
+        assert!(matches!(result, Err(ModuleError::Cancelled)));
+        assert!(early.is_cancelled());
+
+        let measured = || {
+            Ok(ModuleOutput {
+                context: serde_json::from_value(serde_json::json!({"retained":true})).unwrap(),
+                metrics: vec![],
+                warnings: vec![],
+            })
+        };
+        let mut reads = [original.clone(), moved].into_iter();
+        let late = make();
+        let output = late
+            .run_on_coordinator(&original, || reads.next().unwrap(), measured)
+            .unwrap();
+        assert!(late.is_cancelled());
+        assert_eq!(output.context["retained"], true);
+        assert_eq!(
+            late.handle.finish_module()[0].code,
+            WarningCode::ValidationFailed
+        );
+        assert!(late
+            .handle
+            .stopped_because
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .contains("coordinator"));
+    }
+
+    #[test]
+    fn sampled_budget_changes_survive_restoration_without_crossing_module_boundaries() {
+        let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None);
+        let cpu = ModuleId::new("cpu.mixed").unwrap();
+        let mem = ModuleId::new("memory.bandwidth").unwrap();
+        let initial = CpuAllocation {
+            quota: CpuQuota::Limited(2.0),
+            budgets: vec![CpuBudget {
+                quota_us: 200_000,
+                period_us: 100_000,
+                burst_us: Some(0),
+            }],
+            affinity: Some(vec![0, 1]),
+        };
+        let moved = CpuBudget {
+            quota_us: 1_000_000,
+            period_us: 500_000,
+            burst_us: Some(0),
+        };
+        let warning = quota_change(&initial, initial.quota, &[moved]).unwrap();
+        let reporter = RunReporter {
+            handle: handle.clone(),
+            module: cpu.clone(),
+        };
+        handle.begin_module(cpu.clone(), false);
+        let started = handle.telemetry_scope();
+        reporter
+            .run_on_coordinator(
+                &initial,
+                || initial.clone(),
+                || {
+                    for _ in 0..4 {
+                        handle.sampled_quota(&started, warning.clone());
+                    }
+                    handle.note_contention(&Warning {
+                        code: WarningCode::ExternalLoad,
+                        message: "Concurrent residual load".into(),
+                        metric_key: None,
+                    });
+                    Ok(ModuleOutput {
+                        metrics: vec![],
+                        warnings: vec![],
+                        context: Default::default(),
+                    })
+                },
+            )
+            .unwrap();
+        let observed = handle.finish_module();
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0].code, WarningCode::ExternalLoad);
+        assert_eq!(observed[1], warning);
+        handle.sampled_quota(&started, warning.clone());
+        let between = handle.telemetry_scope();
+        handle.begin_module(mem.clone(), false);
+        handle.sampled_quota(&between, warning.clone());
+        handle.sampled_quota(&started, warning);
+        assert!(handle.finish_module().is_empty());
+        let events = handle.events_since(None).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(&events[0].event, Event::ModuleWarning(w) if w.module == cpu && w.warning.message.contains("period"))
+        );
+        assert!(!handle.is_cancelled());
+    }
+
+    #[test]
+    fn memory_growth_reserve_is_proportional_and_does_not_resize_or_relax_the_live_cap() {
+        let mib = 1 << 20;
+        let available = 4096 * mib;
+        let evidence = 2_981_888;
+        let facts = MachineFacts {
+            last_level_cache_bytes: Some(128 * mib),
+            l2_cache_bytes: Some(mib),
+            available_bytes: Some(memory_planning_bytes(available, evidence)),
+            evidence_reserve_bytes: evidence,
+            ..MachineFacts::default()
+        };
+        let plan = darcbench_modules::memory_bandwidth::Plan::for_machine(&facts, 1);
+        assert_eq!(plan.peak_alloc_bytes, 960 * mib);
+        assert_eq!(memory_planning_bytes(32 * mib, evidence) / 4, 7_643_136);
+        assert_eq!(memory_planning_bytes(evidence - 1, evidence), 0);
+        let reporter = RunReporter {
+            handle: RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None),
+            module: ModuleId::new("memory.bandwidth").unwrap(),
+        };
+        let peak = plan.peak_alloc_bytes;
+        reporter
+            .check_live_memory(peak, available - 128 * mib)
+            .unwrap();
+        reporter.check_live_memory(peak, peak * 4).unwrap();
+        assert!(!reporter.handle.is_cancelled());
+        assert!(reporter.check_live_memory(peak, peak * 4 - 1).is_err());
+        assert!(reporter.handle.is_cancelled());
+        assert!(reporter.check_live_memory(peak, 0).is_err());
+        // A cast to f64 before dividing would round up to a passing limit.
+        assert!(reporter.check_live_memory(1 << 52, (1 << 54) - 1).is_err());
+    }
+
+    #[test]
+    fn later_cycles_stop_on_lost_headroom_without_resizing_the_workload() {
+        assert_eq!(memory_planning_bytes(128 << 20, 0), 120 << 20);
+        assert_eq!(memory_planning_bytes(1 << 30, 0), 960 << 20);
+        for (id, peak) in [
+            ("memory.bandwidth", 25),
+            ("cpu.mixed", 60),
+            ("node.runtime", 60),
+        ] {
+            let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None);
+            let reporter = RunReporter {
+                handle: handle.clone(),
+                module: ModuleId::new(id).unwrap(),
+            };
+            reporter.check_live_memory(peak, 100).unwrap();
+            assert!(!handle.is_cancelled());
+            assert!(reporter.check_live_memory(peak, 99).is_err());
+            assert!(handle.is_cancelled());
+            reporter.request_stop("another cleanup event");
+            let reason = handle.stopped_because.read().unwrap().clone().unwrap();
+            assert!(reason.contains(id) && reason.contains("99 bytes"));
+            assert!(reporter.check_live_memory(1, 0).is_err());
+        }
+    }
+
+    async fn finalise_rejected_run(manager: &RunManager) -> Arc<RunHandle> {
+        let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None);
+        handle.emit(Event::RunCreated(RunCreated {
+            profile: handle.profile,
+            modules: handle.modules.clone(),
+            agent_version: AGENT_VERSION.into(),
+            scoring_model: manager.model.version.clone(),
+            environment_digest: "test".into(),
+        }));
+        handle.emit(Event::PreflightStarted(PreflightStarted {
+            checks: vec!["modules.selected".into()],
+        }));
+        handle.emit(Event::PreflightCompleted(
+            darcbench_protocol::events::PreflightCompleted {
+                risk: darcbench_protocol::events::RiskClass::Unsupported,
+                passed: false,
+                findings: vec![],
+                estimated_duration_s: 0,
+                estimated_bytes_written: 0,
+                estimated_network_bytes: 0,
+                estimated_peak_memory_bytes: 0,
+                estimated_write_volume_bytes: 0,
+            },
+        ));
+        manager
+            .finalise(
+                &handle,
+                Profile::Deep,
+                Inventory::collect(),
+                "test".into(),
+                RunState::Failed,
+                Vec::new(),
+            )
+            .await;
+        handle
+    }
+
+    #[tokio::test]
+    async fn a_visible_run_keeps_one_signature_if_parent_sync_fails() {
+        let manager = manager();
+        manager.fail_runs_sync.store(true, Ordering::Relaxed);
+        let handle = finalise_rejected_run(&manager).await;
+        let saved = manager.stored_bundle(&handle.id).unwrap();
+        let live = handle.bundle().unwrap();
+        live.verify_signature().unwrap();
+        assert_eq!(live.digest().unwrap(), saved.digest().unwrap());
+        assert_eq!(live.signature, saved.signature);
+        assert_eq!(handle.state(), saved.run.state);
+        assert!(handle.summary().durability_unconfirmed);
+        assert_eq!(
+            serde_json::to_value(handle.summary()).unwrap()["durability_unconfirmed"],
+            true
+        );
+        let events = manager.stored_events(&handle.id).unwrap();
+        assert_eq!(handle.events_since(None).unwrap(), events);
+        assert_eq!(manager.index().count().unwrap(), 1);
+        let restarted = RunManager::new(manager.state_dir.clone(), manager.key.clone());
+        restarted.reconcile_index();
+        assert_eq!(restarted.index().count().unwrap(), 1);
+        assert_eq!(
+            restarted.stored_bundle(&handle.id).unwrap().signature,
+            saved.signature
+        );
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn committed_events_must_be_gapless_and_match_the_signed_prefix() {
+        let manager = manager();
+        let handle = finalise_rejected_run(&manager).await;
+        assert!(!handle.durability_unconfirmed());
+        assert!(serde_json::to_value(handle.summary())
+            .unwrap()
+            .get("durability_unconfirmed")
+            .is_none());
+        let events = manager
+            .stored_events(&handle.id)
+            .expect("valid recorded failure");
+        assert_eq!(handle.events_since(None).unwrap(), events);
+        assert_eq!(handle.record.lock().unwrap().ndjson.capacity(), 0);
+        let bundle = manager.stored_bundle(&handle.id).unwrap();
+        let persisted = manager.run_dir(&handle.id).join("bundle.json");
+        assert_eq!(
+            bundle.pretty_json_len().unwrap(),
+            std::fs::metadata(&persisted).unwrap().len()
+        );
+        assert_eq!(
+            std::fs::read(persisted).unwrap(),
+            serde_json::to_vec_pretty(&bundle).unwrap()
+        );
+        assert_eq!(bundle.run.workload_profile, Some(Profile::Deep));
+        assert_eq!(bundle.run.event_count + 2, events.len() as u64);
+        let path = manager.run_dir(&handle.id).join("events.ndjson");
+        for field in [
+            "mono_ms",
+            "seq",
+            "final_seq",
+            "duration",
+            "bytes",
+            "formats",
+            "counts",
+        ] {
+            let mut altered = events.clone();
+            match field {
+                "mono_ms" => altered[0].mono_ms += 1,
+                "seq" => altered[1].seq += 1,
+                "bytes" | "formats" => {
+                    if let Event::ReportGenerated(report) =
+                        &mut altered[bundle.run.event_count as usize].event
+                    {
+                        if field == "bytes" {
+                            report.bytes += 1;
+                        } else {
+                            report.formats.clear();
+                        }
+                    }
+                }
+                _ => {
+                    let last = altered.last_mut().unwrap();
+                    if let Event::RunCompleted(end) = &mut last.event {
+                        match field {
+                            "duration" => {
+                                end.duration_ms += 1;
+                                last.mono_ms += 1;
+                            }
+                            "counts" => end.modules_failed += 1,
+                            _ => end.final_seq += 1,
+                        }
+                    }
+                }
+            }
+            let log = altered
+                .iter()
+                .map(|event| serde_json::to_string(event).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(&path, log).unwrap();
+            assert!(
+                manager.stored_events(&handle.id).is_none(),
+                "changed {field}"
+            );
+        }
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[test]
+    fn endurance_reserves_a_full_storage_pass_and_only_refunds_known_writes() {
+        let mut budget = StorageBudget {
+            remaining: 200,
+            per_pass: 100,
+        };
+        for _ in 0..3 {
+            assert!(budget.reserve());
+            budget.settle(Some(100), Some(50));
+        }
+        assert!(!budget.reserve());
+        assert_eq!(budget.remaining, 50);
+        for (declared, written) in [
+            (None, None),
+            (Some(100), None),
+            (Some(100), Some(0)),
+            (Some(99), Some(1)),
+            (Some(100), Some(101)),
+        ] {
+            let mut budget = StorageBudget {
+                remaining: 100,
+                per_pass: 100,
+            };
+            assert!(budget.reserve());
+            budget.settle(declared, written);
+            assert!(!budget.reserve());
+        }
+    }
+
+    #[test]
+    fn plan_local_preset_keeps_standard_sampling_and_never_accepts_egress() {
+        let registry = Registry::builtin();
+        for name in ["standard-local", "standard_local"] {
+            let choice = name.parse::<PlanProfile>().unwrap();
+            let plan = RunPlan::from_selection(&registry, choice, None, None).unwrap();
+            assert_eq!(
+                plan.modules
+                    .iter()
+                    .map(ModuleId::as_str)
+                    .collect::<Vec<_>>(),
+                STANDARD_LOCAL_MODULES
+            );
+            assert_eq!(plan.workload, Profile::Standard);
+            assert_eq!(plan.profile, Profile::Custom);
+            let params = ModuleParams::for_profile(plan.workload);
+            assert!(params.adaptive_cpu_memory);
+            assert_eq!(params.measured_reps, 7);
+            for id in &plan.modules {
+                assert_eq!(registry.get(id).unwrap().manifest().max_network_bytes, 0);
+            }
+            let network = Some(vec![ModuleId::new("network.transfer").unwrap()]);
+            assert!(RunPlan::from_selection(&registry, choice, network, None).is_err());
+            assert!(RunPlan::from_selection(&registry, choice, None, Some(2)).is_err());
+        }
+        assert!(RunPlan::resolve(&registry, Profile::Custom, None, None).is_err());
+        for name in ["network.transfer", "storage.mixed", "database.oltp"] {
+            assert!(RunPlan::resolve(
+                &registry,
+                Profile::ReadOnly,
+                Some(vec![ModuleId::new(name).unwrap()]),
+                None
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn plan_rejects_duplicate_and_non_cycling_work_before_execution() {
+        let registry = Registry::builtin();
+        let network = ModuleId::new("network.transfer").unwrap();
+        for duration in [None, Some(ENDURANCE_MIN_MINUTES)] {
+            for name in [
+                "network.transfer",
+                "web.static",
+                "database.oltp",
+                "deployment.container",
+            ] {
+                let ids = vec![ModuleId::new(name).unwrap()];
+                assert!(matches!(
+                    RunPlan::resolve(&registry, Profile::Endurance, Some(ids), duration),
+                    Err(RunError::InvalidPlan {
+                        code: "module_not_cycle_safe",
+                        ..
+                    })
+                ));
+            }
+        }
+        for workload in [Profile::Quick, Profile::Standard, Profile::Custom] {
+            assert!(matches!(
+                RunPlan::resolve(&registry, workload, Some(vec![network.clone(); 2]), None),
+                Err(RunError::InvalidPlan {
+                    code: "duplicate_module",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                RunPlan::resolve(&registry, workload, one_module(), Some(2)),
+                Err(RunError::InvalidPlan {
+                    code: "duration_not_supported",
+                    ..
+                })
+            ));
+        }
+        for duration in [
+            0,
+            ENDURANCE_MIN_MINUTES - 1,
+            ENDURANCE_MAX_MINUTES + 1,
+            u32::MAX,
+        ] {
+            assert!(matches!(
+                RunPlan::resolve(&registry, Profile::Endurance, one_module(), Some(duration)),
+                Err(RunError::InvalidPlan {
+                    code: "invalid_duration",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn plan_keeps_the_requested_workload_when_publishing_a_custom_result() {
+        let registry = Registry::builtin();
+        for duration in [
+            None,
+            Some(ENDURANCE_MIN_MINUTES),
+            Some(ENDURANCE_MAX_MINUTES),
+        ] {
+            let plan =
+                RunPlan::resolve(&registry, Profile::Endurance, one_module(), duration).unwrap();
+            assert_eq!(plan.profile, Profile::Custom);
+            assert_eq!(plan.workload, Profile::Endurance);
+            let minutes = duration.unwrap_or(darcbench_protocol::ENDURANCE_DEFAULT_MINUTES);
+            assert_eq!(
+                plan.cycle_target,
+                Some(Duration::from_secs(u64::from(minutes) * 60))
+            );
+        }
+        let plan = RunPlan::resolve(&registry, Profile::Deep, one_module(), None).unwrap();
+        assert_eq!(plan.profile, Profile::Custom);
+        assert!(ModuleParams::for_profile(plan.workload).adaptive_cpu_memory);
+        assert_eq!(plan.cycle_target, None);
+        let plan = RunPlan::resolve(&registry, Profile::Endurance, None, None).unwrap();
+        assert_eq!(plan.profile, Profile::Endurance);
     }
 
     /// The profile's module set is asserted without running it.
@@ -1900,10 +3444,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_full_quick_run_produces_a_signed_bundle() {
+    async fn a_quick_cpu_subset_produces_a_signed_custom_bundle() {
         let manager = manager();
         let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), true, None)
+            .run_to_completion(Profile::Quick, one_module(), None)
             .await
             .expect("run should start");
 
@@ -1915,6 +3459,12 @@ mod tests {
         bundle
             .verify_signature()
             .expect("the bundle must be signed and verifiable");
+        assert!(bundle.run.comparability_not_recorded.is_empty());
+        assert!(
+            darcbench_report::bundle::verified_comparability_record(&bundle.modules[0])
+                .expect("valid comparability record")
+                .is_some()
+        );
 
         // Compute score exists; total is not standard because only one
         // category was measured.
@@ -1927,7 +3477,9 @@ mod tests {
             bundle.scores.uncalibrated,
             "the shipped model is not calibrated"
         );
-        assert_eq!(bundle.verdict.state, ResultState::Partial);
+        assert_eq!(bundle.run.profile, Profile::Custom);
+        assert_eq!(bundle.run.workload_profile, Some(Profile::Quick));
+        assert_eq!(bundle.verdict.state, ResultState::Custom);
         assert!(!bundle.verdict.state.is_rankable());
 
         let _ = std::fs::remove_dir_all(&manager.state_dir);
@@ -1949,15 +3501,20 @@ mod tests {
             .run_to_completion(
                 Profile::Endurance,
                 one_module(),
-                true,
-                Some(Duration::from_secs(60)),
+                Some(ENDURANCE_MIN_MINUTES),
             )
             .await
             .expect("run should start");
 
-        assert_eq!(handle.state(), RunState::Completed);
         let bundle = handle.bundle().expect("bundle");
-
+        assert_eq!(
+            handle.state(),
+            RunState::Completed,
+            "stopped after {} ms with {} attempts, reason {:?}",
+            bundle.run.duration_ms,
+            bundle.modules.len(),
+            bundle.run.stopped_because
+        );
         assert!(
             bundle.modules.len() >= MIN_ENDURANCE_CYCLES as usize,
             "a cycling run must complete at least {MIN_ENDURANCE_CYCLES} cycles, got {}",
@@ -1994,6 +3551,42 @@ mod tests {
             .as_ref()
             .expect("a cycling run must explain its retention, including when nothing went wrong");
         assert!(!diagnosis.explanation.is_empty());
+        let windows = &bundle.telemetry.cycle_windows;
+        assert_eq!(windows.len(), cycles.len());
+        let mut end = 0;
+        for (cycle, window) in cycles.iter().zip(windows) {
+            assert_eq!(*cycle, window.cycle);
+            assert!(end <= window.start && window.start <= window.end);
+            assert!(window.end <= bundle.telemetry.samples);
+            end = window.end;
+        }
+        let history = manager
+            .stored_events(&handle.id)
+            .expect("signed event stream");
+        let projections: Vec<_> = history
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::ScoreProvisional(score) => Some(score),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(projections.len(), bundle.modules.len());
+        for (i, score) in projections.into_iter().enumerate() {
+            let expected = manager
+                .model()
+                .score_run(bundle.run.profile, &bundle.modules[..=i]);
+            assert_eq!(score, &expected.to_event(true));
+        }
+        let ticks = history
+            .iter()
+            .filter(|event| matches!(event.event, Event::ModuleTelemetry(_)))
+            .count();
+        assert_eq!(ticks, bundle.telemetry.samples);
+        assert_eq!(handle.summary().progress, 1.0);
+        assert_eq!(handle.telemetry.lock().unwrap().capacity(), 0);
+        assert_eq!(handle.results.lock().unwrap().capacity(), 0);
+        assert_eq!(handle.record.lock().unwrap().ndjson.capacity(), 0);
+        assert_eq!(manager.stored_bundle(&handle.id).unwrap(), bundle);
 
         let _ = std::fs::remove_dir_all(&manager.state_dir);
     }
@@ -2004,7 +3597,7 @@ mod tests {
     async fn a_non_cycling_run_stays_a_single_pass_with_no_retention_claim() {
         let manager = manager();
         let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), true, None)
+            .run_to_completion(Profile::Quick, one_module(), None)
             .await
             .expect("run should start");
 
@@ -2016,9 +3609,29 @@ mod tests {
             "a run that was never given time to decline has not shown that it would not"
         );
         assert!(bundle.sustained_diagnosis.is_none());
+        assert!(bundle.telemetry.cycle_windows.is_empty());
         assert!(bundle.run.stopped_because.is_none());
 
         let _ = std::fs::remove_dir_all(&manager.state_dir);
+    }
+
+    #[test]
+    fn the_runtime_watchdog_reports_the_observed_deadline_without_diagnosing_a_stall() {
+        let mut handle = RunHandle::new(
+            RunId::try_new().unwrap(),
+            Profile::Endurance,
+            vec![],
+            Some(Duration::from_secs(120)),
+        );
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        let sample = TelemetrySnapshot::default();
+        assert!(watchdog.check(&handle, &sample).is_none());
+        Arc::get_mut(&mut handle).unwrap().started = Instant::now() - Duration::from_secs(241);
+        let Some(WatchdogVerdict::Abort(warning)) = watchdog.check(&handle, &sample) else {
+            panic!("a slow but advancing cycle still has a hard deadline");
+        };
+        assert!(warning.message.contains("240 second time limit"));
+        assert!(!warning.message.contains("stopped making progress"));
     }
 
     /// The watchdog's runtime ceiling must sit above what was asked for, or an
@@ -2042,7 +3655,129 @@ mod tests {
         );
     }
 
-    /// The thermal guard must not fire on a spike, and must not fire at the
+    #[test]
+    fn cancellation_is_one_way_for_all_workers_and_preserves_the_first_stop_reason() {
+        let handle = watchdog_handle();
+        let (ready, workers) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let ready = ready.clone();
+                let handle = &handle;
+                scope.spawn(move || {
+                    assert!(!handle.is_cancelled());
+                    ready.send(()).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !handle.is_cancelled() {
+                        assert!(Instant::now() < deadline, "worker missed cancellation");
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(
+                        handle.stopped_because.read().unwrap().as_deref(),
+                        Some("first")
+                    );
+                    assert!(handle.is_cancelled());
+                });
+            }
+            drop(ready);
+            for _ in 0..4 {
+                workers.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            handle.stop_with_reason("first");
+            handle.stop_with_reason("later");
+            handle.cancel();
+        });
+        assert!(handle.is_cancelled());
+        let operator = watchdog_handle();
+        operator.cancel();
+        operator.cancel();
+        assert!(operator.is_cancelled());
+        assert!(operator.stopped_because.read().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_critical_baseline_stops_before_the_first_module_and_preserves_the_reading() {
+        let quiet = TelemetrySnapshot {
+            cpu_unavailable: true,
+            cpu_external_unavailable: true,
+            disk_unavailable: true,
+            net_unavailable: true,
+            cpu_temp_c: Some(86.0),
+            cpu_critical_margin_c: Some(2.0),
+            ..Default::default()
+        };
+        let handle = watchdog_handle();
+        assert!(Watchdog::for_scope(Scope::BareMetal).observe(&handle, quiet.clone(), None, None));
+        assert_eq!(handle.telemetry_count(), 0);
+        assert!(!handle.is_cancelled());
+
+        let critical = TelemetrySnapshot {
+            cpu_temp_c: Some(88.0),
+            cpu_critical_margin_c: Some(0.0),
+            ..quiet
+        };
+        let handle = watchdog_handle();
+        assert!(!Watchdog::for_scope(Scope::Container).observe(&handle, critical, None, None));
+        assert!(handle.is_cancelled());
+        assert!(handle
+            .stopped_because
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .contains("critical limit"));
+        assert_eq!(handle.telemetry_count(), 1);
+        let events = handle.events_since(None).unwrap();
+        let Event::ModuleTelemetry(temperature) = &events.last().unwrap().event else {
+            panic!("the first observation must be in the signed prefix");
+        };
+        assert!(temperature.module.is_none());
+        assert!(temperature.cpu_unavailable && temperature.cpu_external_unavailable);
+        assert!(temperature.disk_unavailable && temperature.net_unavailable);
+        assert_eq!(temperature.cpu_critical_margin_c, Some(0.0));
+    }
+
+    #[test]
+    fn absolute_temperature_counts_the_baseline_exactly_once() {
+        let handle = watchdog_handle();
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        for tick in 0..THERMAL_ABORT_SAMPLES {
+            let hot = TelemetrySnapshot {
+                cpu_temp_c: Some(THERMAL_ABORT_C),
+                cpu_unavailable: tick == 0,
+                cpu_external_unavailable: tick == 0,
+                ..Default::default()
+            };
+            let keep_running = watchdog.observe(
+                &handle,
+                hot,
+                (tick != 0).then(|| handle.telemetry_scope()),
+                None,
+            );
+            assert_eq!(keep_running, tick + 1 < THERMAL_ABORT_SAMPLES);
+            assert_eq!(handle.telemetry_count() as u32, tick + 1);
+        }
+        assert!(handle.is_cancelled());
+    }
+
+    #[test]
+    fn a_sensor_at_its_critical_limit_stops_on_the_first_sample() {
+        let handle = RunHandle::new(RunId::try_new().expect("id"), Profile::Quick, vec![], None);
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        let mut snapshot = TelemetrySnapshot {
+            cpu_temp_c: Some(88.0),
+            cpu_critical_margin_c: Some(0.1),
+            cpu_critical_margin_partial: true,
+            ..Default::default()
+        };
+        assert!(watchdog.check(&handle, &snapshot).is_none());
+        snapshot.cpu_critical_margin_c = Some(0.0);
+        assert!(matches!(
+            watchdog.check(&handle, &snapshot),
+            Some(WatchdogVerdict::Abort(_))
+        ));
+    }
+
+    /// The fallback guard must not fire on a spike, and must not fire at the
     /// temperature where a healthy machine throttles - throttling is the
     /// measurement, not a fault.
     #[test]
@@ -2156,7 +3891,7 @@ mod tests {
                 "a fully loaded machine running only this benchmark is the normal case"
             );
         }
-        assert!(handle.take_contention().is_none());
+        assert!(handle.take_attempt_warnings().contention.is_none());
     }
 
     /// Sustained competition degrades the module in flight; a brief spike does
@@ -2174,7 +3909,7 @@ mod tests {
             );
         }
         assert!(
-            handle.take_contention().is_none(),
+            handle.take_attempt_warnings().contention.is_none(),
             "nothing may be charged to the module before the condition is met"
         );
 
@@ -2190,7 +3925,7 @@ mod tests {
 
         // Announced once, but recorded on every sample, so a stretch that
         // outlasts one module degrades all of them.
-        assert!(handle.take_contention().is_some());
+        assert!(handle.take_attempt_warnings().contention.is_some());
         for _ in 0..10 {
             assert!(
                 watchdog.check(&handle, &contended).is_none(),
@@ -2198,7 +3933,7 @@ mod tests {
             );
         }
         assert!(
-            handle.take_contention().is_some(),
+            handle.take_attempt_warnings().contention.is_some(),
             "the next module's window is contended too and must be marked"
         );
     }
@@ -2252,7 +3987,7 @@ mod tests {
         for _ in 0..(EXTERNAL_LOAD_ABORT_SAMPLES * 2) {
             assert!(watchdog.check(&handle, &heavy).is_none());
         }
-        assert!(handle.take_contention().is_none());
+        assert!(handle.take_attempt_warnings().contention.is_none());
 
         // ...and it does run on a VM, where /proc/stat describes the guest the
         // operator actually rented.
@@ -2260,7 +3995,215 @@ mod tests {
         for _ in 0..EXTERNAL_LOAD_WARN_SAMPLES {
             watchdog.check(&handle, &heavy);
         }
-        assert!(handle.take_contention().is_some());
+        assert!(handle.take_attempt_warnings().contention.is_some());
+    }
+
+    #[test]
+    fn a_suspension_between_polls_excludes_even_a_delayed_cpu_interval() {
+        let handle = watchdog_handle();
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        let heavy = external(EXTERNAL_LOAD_ABORT_PCT);
+        for _ in 1..EXTERNAL_LOAD_ABORT_SAMPLES {
+            watchdog.check(&handle, &heavy);
+        }
+        assert!(handle.take_attempt_warnings().contention.is_some());
+        handle.set_load_ceiling_suspended(true);
+        handle.set_load_ceiling_suspended(false);
+        let missing = TelemetrySnapshot {
+            cpu_unavailable: true,
+            cpu_external_unavailable: true,
+            ..Default::default()
+        };
+        assert!(watchdog.check(&handle, &missing).is_none());
+        let delayed = TelemetrySnapshot {
+            cpu_interval_ticks: Some(2),
+            ..heavy.clone()
+        };
+        assert!(watchdog.check(&handle, &delayed).is_none());
+        assert!(handle.take_attempt_warnings().contention.is_none());
+        assert_eq!(watchdog.consecutive_heavily_contended, 0);
+        assert_eq!(watchdog.consecutive_contended, 0);
+        for _ in 1..EXTERNAL_LOAD_WARN_SAMPLES {
+            assert!(watchdog.check(&handle, &heavy).is_none());
+        }
+        assert!(matches!(
+            watchdog.check(&handle, &heavy),
+            Some(WatchdogVerdict::Degrade(_))
+        ));
+    }
+
+    #[test]
+    fn a_change_during_a_counter_read_can_affect_both_neighbouring_deltas() {
+        let handle = watchdog_handle();
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        let heavy = external(EXTERNAL_LOAD_ABORT_PCT);
+        let start = handle.telemetry_scope();
+        handle.begin_module(ModuleId::new("database.oltp").unwrap(), true);
+        assert!(handle.finish_module().is_empty());
+        assert!(watchdog.observe(&handle, heavy.clone(), Some(start), None));
+        assert_eq!(watchdog.consecutive_contended, 0);
+        assert!(watchdog.check(&handle, &heavy).is_none());
+        assert_eq!(watchdog.consecutive_contended, 0);
+        assert!(watchdog.check(&handle, &heavy).is_none());
+        assert_eq!(watchdog.consecutive_contended, 1);
+
+        // The transition never masks immediate sensor limits.
+        handle.set_load_ceiling_suspended(true);
+        let critical = TelemetrySnapshot {
+            cpu_critical_margin_c: Some(0.0),
+            ..heavy
+        };
+        assert!(!watchdog.observe(&handle, critical, Some(handle.telemetry_scope()), None));
+        assert!(handle.is_cancelled());
+    }
+
+    #[test]
+    fn a_slow_telemetry_read_never_marks_an_attempt_that_started_later() {
+        for next in ["memory.bandwidth", "cpu.mixed"] {
+            for abort in [false, true] {
+                let handle = watchdog_handle();
+                let mut watchdog = Watchdog::for_scope(Scope::VirtualMachine);
+                handle.begin_module(ModuleId::new("cpu.mixed").unwrap(), false);
+                let count = if abort {
+                    EXTERNAL_LOAD_ABORT_SAMPLES
+                } else {
+                    EXTERNAL_LOAD_WARN_SAMPLES
+                };
+                for _ in 1..count {
+                    watchdog.check(&handle, &external(EXTERNAL_LOAD_ABORT_PCT));
+                }
+                let start = handle.telemetry_scope();
+                handle.finish_module();
+                handle.begin_module(ModuleId::new(next).unwrap(), false);
+                let proceed = watchdog.observe(
+                    &handle,
+                    external(EXTERNAL_LOAD_ABORT_PCT),
+                    Some(start),
+                    None,
+                );
+                assert_eq!(proceed, !abort);
+                assert_eq!(handle.is_cancelled(), abort);
+                assert!(handle.take_attempt_warnings().contention.is_none());
+                let events = handle.events_since(None).unwrap();
+                assert_eq!(events.len(), 1);
+                assert!(
+                    matches!(&events[0].event, Event::ModuleTelemetry(t) if t.module.is_none())
+                );
+                if !abort {
+                    // This reading belongs to the new attempt. The global
+                    // counter has already crossed its warning threshold.
+                    assert!(watchdog.observe(
+                        &handle,
+                        external(EXTERNAL_LOAD_WARN_PCT),
+                        Some(handle.telemetry_scope()),
+                        None
+                    ));
+                    assert!(handle
+                        .finish_module()
+                        .iter()
+                        .any(|w| w.code == WarningCode::ExternalLoad));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_load_abort_is_retained_if_a_new_attempt_crosses_the_threshold() {
+        let handle = watchdog_handle();
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        let poll = |watchdog: &mut Watchdog| {
+            watchdog.observe(
+                &handle,
+                external(EXTERNAL_LOAD_ABORT_PCT),
+                Some(handle.telemetry_scope()),
+                None,
+            )
+        };
+        handle.begin_module(ModuleId::new("cpu.mixed").unwrap(), false);
+        for _ in 1..EXTERNAL_LOAD_ABORT_SAMPLES {
+            assert!(poll(&mut watchdog));
+        }
+        let first = handle.finish_module();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].code, WarningCode::ExternalLoad);
+        let second = ModuleId::new("memory.bandwidth").unwrap();
+        handle.begin_module(second.clone(), false);
+        assert!(!poll(&mut watchdog));
+        assert!(handle.is_cancelled());
+        let stopped = handle.finish_module();
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].code, WarningCode::ExternalLoad);
+        assert!(stopped[0].message.contains("stopped"));
+        assert!(matches!(
+            &handle.events_since(None).unwrap().last().unwrap().event,
+            Event::ModuleWarning(w) if w.module == second && w.warning == stopped[0]
+        ));
+    }
+
+    #[test]
+    fn a_run_wide_threshold_crossing_marks_only_the_module_in_flight() {
+        let handle = watchdog_handle();
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        let poll = |watchdog: &mut Watchdog| {
+            assert!(watchdog.observe(
+                &handle,
+                external(EXTERNAL_LOAD_WARN_PCT),
+                Some(handle.telemetry_scope()),
+                None
+            ));
+        };
+        handle.begin_module(ModuleId::new("cpu.mixed").unwrap(), false);
+        for _ in 1..EXTERNAL_LOAD_WARN_SAMPLES {
+            poll(&mut watchdog);
+        }
+        assert!(handle.finish_module().is_empty());
+        handle.begin_module(ModuleId::new("memory.bandwidth").unwrap(), false);
+        poll(&mut watchdog);
+        assert_eq!(handle.finish_module()[0].code, WarningCode::ExternalLoad);
+        poll(&mut watchdog);
+        handle.begin_module(ModuleId::new("storage.mixed").unwrap(), false);
+        assert!(handle.finish_module().is_empty());
+        let events = handle.events_since(None).unwrap();
+        let warnings: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::ModuleWarning(warning) => Some(warning.module.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings, ["memory.bandwidth"]);
+        assert!(matches!(&events.last().unwrap().event,
+            Event::ModuleTelemetry(tick) if tick.module.is_none()));
+    }
+
+    #[test]
+    fn the_load_warning_distinguishes_the_threshold_from_the_latest_observation() {
+        let handle = watchdog_handle();
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        for _ in 1..EXTERNAL_LOAD_WARN_SAMPLES {
+            watchdog.check(&handle, &external(EXTERNAL_LOAD_WARN_PCT));
+        }
+        let Some(WatchdogVerdict::Degrade(warning)) = watchdog.check(&handle, &external(60.0))
+        else {
+            panic!("expected a warning");
+        };
+        assert!(warning
+            .message
+            .contains("20 consecutive valid observations"));
+        assert!(warning.message.contains("at least 10%"));
+        assert!(warning.message.contains("latest estimate was 60%"));
+        assert!(!warning.message.contains("seconds"));
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        for _ in 1..EXTERNAL_LOAD_ABORT_SAMPLES {
+            watchdog.check(&handle, &external(EXTERNAL_LOAD_ABORT_PCT));
+        }
+        let Some(WatchdogVerdict::Abort(stop)) = watchdog.check(&handle, &external(90.0)) else {
+            panic!("expected the ceiling to stop the run");
+        };
+        assert!(stop.message.contains("300 consecutive valid observations"));
+        assert!(stop.message.contains("at least 40%"));
+        assert!(stop.message.contains("latest estimate was 90%"));
+        assert!(!stop.message.contains("minutes"));
     }
 
     /// A container's CPU is not this process's, so the ceiling has no evidence
@@ -2285,7 +4228,7 @@ mod tests {
                 "the ceiling fired on the benchmark's own container"
             );
         }
-        assert!(handle.take_contention().is_none());
+        assert!(handle.take_attempt_warnings().contention.is_none());
 
         // And the disclosure survives the suspension being lifted, because the
         // bundle is written after every module has finished.
@@ -2299,10 +4242,10 @@ mod tests {
             handle.guards_not_enforced()
         );
 
-        // The suspension is not a permanent disarm. Once the container module
-        // is done the guard works again, and it does so from a clean tally
-        // rather than resuming mid-count on samples it was not allowed to
-        // judge.
+        // The first delta can include the container's final interval.
+        assert!(watchdog.check(&handle, &heavy).is_none());
+        assert_eq!(watchdog.consecutive_contended, 0);
+        // Every subsequent eligible delta counts from a clean tally.
         for _ in 0..(EXTERNAL_LOAD_WARN_SAMPLES - 1) {
             assert!(watchdog.check(&handle, &heavy).is_none());
         }
@@ -2319,29 +4262,29 @@ mod tests {
         // reached by evidence rather than by a label, and it is the case scope
         // detection misses: `/sys` is mounted inside a container, so DMI reads
         // fine and the scope comes back `BareMetal`.
-        let quota_bound = Watchdog::new(HostView {
-            scope: Scope::BareMetal,
-            cgroup_cpu_limit: Some(2.0),
-            logical_cpus: 64,
-        });
+        let host =
+            |quota, affinity| LoadGuard::classify(Scope::BareMetal, quota, Some(64), affinity, 2);
+        let quota_bound = Watchdog::new(host(CpuQuota::Limited(2.0), Some(64)));
+        assert_eq!(quota_bound.disclosures().len(), 1);
+        assert_eq!(host(CpuQuota::Limited(64.0), Some(64)), LoadGuard::Active);
         assert_eq!(
-            quota_bound.disclosures().len(),
-            1,
-            "a run entitled to 2 of 64 CPUs cannot tell a co-tenant from a competitor"
+            host(CpuQuota::NoVisibleLimit, Some(2)),
+            LoadGuard::Unavailable
         );
-        assert!(
-            Watchdog::new(HostView {
-                scope: Scope::BareMetal,
-                cgroup_cpu_limit: Some(64.0),
-                logical_cpus: 64,
-            })
-            .disclosures()
-            .is_empty(),
-            "a quota equal to the machine confines nothing"
-        );
+        assert_eq!(host(CpuQuota::Unresolved, Some(64)), LoadGuard::Uncertain);
+        let mut uncertain = Watchdog::new(LoadGuard::Uncertain);
+        assert!(uncertain.disclosures().is_empty());
+        let handle = watchdog_handle();
+        for _ in 1..EXTERNAL_LOAD_ABORT_SAMPLES {
+            uncertain.check(&handle, &external(EXTERNAL_LOAD_ABORT_PCT));
+        }
+        assert!(matches!(
+            uncertain.check(&handle, &external(EXTERNAL_LOAD_ABORT_PCT)),
+            Some(WatchdogVerdict::Abort(_))
+        ));
         assert_eq!(absent.len(), 1, "{absent:?}");
         assert!(
-            absent[0].contains("load ceiling") && absent[0].contains("container"),
+            absent[0].contains("load ceiling") && absent[0].to_lowercase().contains("container"),
             "the disclosure must name the guard and the reason: {}",
             absent[0]
         );
@@ -2354,6 +4297,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_lost_interpreter_counter_holds_the_load_guard_through_recovery() {
+        let handle = watchdog_handle();
+        let mut watchdog = Watchdog::for_scope(Scope::VirtualMachine);
+        let heavy = external(EXTERNAL_LOAD_ABORT_PCT);
+        for _ in 1..EXTERNAL_LOAD_ABORT_SAMPLES {
+            watchdog.check(&handle, &heavy);
+        }
+        let missing = TelemetrySnapshot {
+            cpu_busy_pct: 80.0,
+            cpu_external_unavailable: true,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            assert!(watchdog.check(&handle, &missing).is_none());
+        }
+        assert!(matches!(
+            watchdog.check(&handle, &heavy),
+            Some(WatchdogVerdict::Abort(_))
+        ));
+        let mut watchdog = Watchdog::for_scope(Scope::VirtualMachine);
+        for _ in 1..EXTERNAL_LOAD_WARN_SAMPLES {
+            watchdog.check(&handle, &heavy);
+        }
+        assert!(watchdog.check(&handle, &missing).is_none());
+        assert!(matches!(
+            watchdog.check(&handle, &heavy),
+            Some(WatchdogVerdict::Degrade(_))
+        ));
+        let critical = TelemetrySnapshot {
+            cpu_temp_c: Some(95.0),
+            cpu_critical_margin_c: Some(0.0),
+            ..missing
+        };
+        assert!(matches!(
+            watchdog.check(&handle, &critical),
+            Some(WatchdogVerdict::Abort(_))
+        ));
+    }
+
+    #[test]
+    fn only_approved_interpreters_register_with_the_run_cpu_observer() {
+        for id in ["php.runtime", "node.runtime", "database.cache", "cpu.mixed"] {
+            let reporter = RunReporter {
+                handle: watchdog_handle(),
+                module: ModuleId::new(id).unwrap(),
+            };
+            let mut sampler = TelemetrySampler::new();
+            reporter.interpreter_event(InterpreterEvent::Started(std::process::id()));
+            // The agent itself cannot be its own interpreter child.
+            sampler.sample_with_interpreter(&reporter.handle.interpreter);
+            reporter.interpreter_event(InterpreterEvent::Reaping);
+            reporter.interpreter_event(InterpreterEvent::Finished);
+            assert_eq!(
+                reporter.handle.interpreter.incomplete(),
+                id.ends_with(".runtime")
+            );
+            let guards = reporter.handle.guards_not_enforced();
+            assert_eq!(guards.len(), usize::from(id.ends_with(".runtime")));
+            assert!(guards.iter().all(|g| g.starts_with("Live interpreter CPU")));
+            assert!(reporter.handle.finish_module().is_empty());
+        }
+    }
+
     fn watchdog_handle() -> Arc<RunHandle> {
         RunHandle::new(
             RunId::try_new().expect("id"),
@@ -2361,6 +4368,66 @@ mod tests {
             vec![],
             Some(Duration::from_secs(3600)),
         )
+    }
+
+    #[test]
+    fn telemetry_allowance_covers_a_sensor_rich_tick_and_its_cpu_counters() {
+        use darcbench_protocol::events::{CgroupCpuInterval, CpuTimeInterval};
+        let handle = watchdog_handle();
+        let tick = TelemetrySnapshot {
+            cpu_busy_pct: 56.56565656565656,
+            cpu_external_busy_pct: 2.566736544056987,
+            cpu_iowait_pct: 1.5151515151515151,
+            cpu_steal_pct: 0.5050505050505051,
+            cpu_interval_ticks: Some(1),
+            cpu_time: Some(CpuTimeInterval {
+                busy_ticks: 112,
+                iowait_ticks: 3,
+                steal_ticks: 1,
+                total_ticks: 198,
+                elapsed_ns: 1_000_020_000,
+                process_ticks: 108,
+                online_cpus: 2,
+                ticks_per_second: 100,
+            }),
+            cgroup_cpu: Some(CgroupCpuInterval {
+                elapsed_usec: 1_000_030,
+                usage_usec: 1_087_932,
+                periods: Some(10),
+                throttled_periods: Some(5),
+                throttled_usec: Some(225_468),
+            }),
+            procfs: Some(darcbench_protocol::events::ProcfsReadings {
+                load1: true,
+                memory: true,
+                swap: true,
+            }),
+            load1: 2.25,
+            mem_used_bytes: 18 << 30,
+            mem_total_bytes: 32 << 30,
+            swap_used_bytes: 123 << 20,
+            cpu_temp_c: Some(74.5),
+            cpu_freq_mhz: Some(2552.354),
+            cpu_critical_margin_c: Some(11.5),
+            cpu_critical_margin_partial: true,
+            psi_cpu_some_avg10: Some(32.55),
+            psi_io_some_avg10: Some(4.36),
+            psi_mem_some_avg10: Some(0.79),
+            disk_read_bytes_per_s: 789_421_736,
+            disk_write_bytes_per_s: 354_889_341,
+            net_rx_bytes_per_s: 1_105_232_567,
+            net_tx_bytes_per_s: 15_286_976,
+            ..Default::default()
+        };
+        handle.record_telemetry(Some(ModuleId::new("storage.mixed").unwrap()), tick);
+        let bytes = handle.record.lock().unwrap().ndjson.len() as u64;
+        let plan = crate::evidence_cost::EvidencePlan::default();
+        let allowance = plan.cost(1, 1).output - plan.cost(1, 0).output;
+        assert!(
+            bytes <= allowance,
+            "{bytes} bytes exceed {allowance} reserved"
+        );
+        assert!(2 * std::mem::size_of::<TelemetrySnapshot>() <= 1024);
     }
 
     fn external(pct: f64) -> TelemetrySnapshot {
@@ -2375,7 +4442,7 @@ mod tests {
     async fn event_stream_is_gapless_and_terminates() {
         let manager = manager();
         let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), true, None)
+            .run_to_completion(Profile::Quick, one_module(), None)
             .await
             .expect("run");
 
@@ -2411,13 +4478,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&manager.state_dir);
     }
 
+    /// Exercise both interruption paths with an in-memory worker. Holding
+    /// the operation lock also prevents a real start if admission regresses.
+    async fn interrupted_run(
+        signal: impl std::future::Future<Output = ()>,
+        observer: impl std::future::Future<Output = Result<(), &'static str>>,
+    ) -> Option<Result<(), &'static str>> {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let manager = manager();
+        let lease = crate::artifacts::operation_lock(&manager.state_dir).unwrap();
+        let handle = watchdog_handle();
+        handle.set_state(RunState::Running);
+        manager.runs.write().unwrap().handles.push(handle.clone());
+
+        let mut shutdown = std::pin::pin!(crate::supervise(&manager, signal, observer));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(shutdown.as_mut().poll(&mut context).is_pending());
+        assert!(handle.is_cancelled());
+        assert!(matches!(
+            manager.start(quick_plan(&manager), true),
+            Err(RunError::ShuttingDown)
+        ));
+        handle.set_state(RunState::Finalizing);
+        assert!(shutdown.as_mut().poll(&mut context).is_pending());
+        handle.set_state(RunState::Cancelled);
+        let result = shutdown.await;
+        assert!(matches!(
+            manager.start(quick_plan(&manager), false),
+            Err(RunError::ShuttingDown)
+        ));
+        assert_eq!(manager.list().len(), 1);
+        drop(lease);
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_stops_admission_and_waits_for_finalization() {
+        let result = interrupted_run(std::future::ready(()), std::future::pending()).await;
+        assert_eq!(result, None);
+    }
+
+    #[tokio::test]
+    async fn observer_failure_is_returned_after_the_worker_stops() {
+        let error = Err("terminal unavailable");
+        let result = interrupted_run(std::future::pending(), std::future::ready(error)).await;
+        assert_eq!(result, Some(error));
+    }
+
+    #[tokio::test]
+    async fn idle_shutdown_keeps_finished_runs_and_refuses_new_ones() {
+        let manager = manager();
+        let lease = crate::artifacts::operation_lock(&manager.state_dir).unwrap();
+        let handle = watchdog_handle();
+        handle.set_state(RunState::Completed);
+        manager.runs.write().unwrap().handles.push(handle.clone());
+        assert_eq!(
+            crate::supervise(&manager, std::future::pending(), std::future::ready(())).await,
+            Some(())
+        );
+        manager.shutdown().await;
+        assert!(!handle.is_cancelled());
+        assert!(matches!(
+            manager.start(quick_plan(&manager), false),
+            Err(RunError::ShuttingDown)
+        ));
+        drop(lease);
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn only_one_run_may_be_active_at_a_time() {
         let manager = manager();
         let first = manager
-            .start(Profile::Quick, None, true, None)
+            .start(quick_plan(&manager), false)
             .expect("first run");
-        let second = manager.start(Profile::Quick, None, true, None);
+        let second = manager.start(quick_plan(&manager), false);
         assert!(matches!(second, Err(RunError::AlreadyRunning(_))));
 
         first.cancel();
@@ -2425,7 +4563,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         // Once the first is terminal, a new run is allowed again.
-        let third = manager.start(Profile::Quick, None, true, None);
+        let third = manager.start(quick_plan(&manager), false);
         assert!(third.is_ok());
         if let Ok(handle) = third {
             handle.cancel();
@@ -2440,9 +4578,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cancellation_produces_a_terminal_invalid_bundle() {
         let manager = manager();
-        let handle = manager
-            .start(Profile::Quick, None, true, None)
-            .expect("run");
+        let handle = manager.start(quick_plan(&manager), false).expect("run");
 
         // Wait for the run to actually reach `Running` rather than sleeping a
         // fixed interval and hoping. The fixed 400 ms this replaces was enough
@@ -2455,14 +4591,28 @@ mod tests {
         // different path; this test is about cancelling work in progress, so it
         // says so instead of timing it.
         let deadline = Instant::now() + std::time::Duration::from_secs(30);
-        while handle.state() != RunState::Running && Instant::now() < deadline {
+        let started = || {
+            handle
+                .events
+                .read()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e.event, Event::ModuleStarted(_)))
+        };
+        while !started() && !handle.state().is_terminal() && Instant::now() < deadline {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        assert!(started(), "cancellation requires a module in progress");
         assert_eq!(
             handle.state(),
             RunState::Running,
             "run never reached Running, so this would not be testing cancellation of work"
         );
+        handle.note_contention(&Warning {
+            code: WarningCode::ExternalLoad,
+            message: "Controlled contention during a cancelled attempt".into(),
+            metric_key: None,
+        });
         handle.cancel();
 
         // A liveness bound, not a performance assertion: it exists so a run
@@ -2485,6 +4635,18 @@ mod tests {
             .bundle()
             .expect("a cancelled run still produces a bundle");
         assert_eq!(bundle.verdict.state, ResultState::Invalid);
+        bundle.verify_signature().expect("signed cancellation");
+        let attempt = bundle.modules.last().expect("cancelled attempt");
+        assert_eq!(attempt.status, ModuleStatus::Cancelled);
+        assert_eq!(attempt.cycle, 0);
+        assert_eq!(handle.summary().progress, 0.0);
+        assert!(attempt.metrics.is_empty());
+        assert!(attempt.error.is_none());
+        assert!(attempt
+            .warnings
+            .iter()
+            .any(|w| w.code == WarningCode::ExternalLoad));
+        assert!(darcbench_report::verify_offline(&bundle).evidence.is_ok());
         assert!(bundle
             .verdict
             .reasons
@@ -2507,7 +4669,7 @@ mod tests {
     async fn artifacts_are_written_under_the_run_directory() {
         let manager = manager();
         let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), true, None)
+            .run_to_completion(Profile::Quick, one_module(), None)
             .await
             .expect("run");
 
@@ -2536,7 +4698,7 @@ mod tests {
     async fn a_completed_run_is_indexed_and_survives_a_new_manager() {
         let manager = manager();
         let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), true, None)
+            .run_to_completion(Profile::Quick, one_module(), None)
             .await
             .expect("run");
 
@@ -2545,7 +4707,7 @@ mod tests {
             .get(handle.id.as_str())
             .expect("index query")
             .expect("the run that just finished must be in the index");
-        assert_eq!(indexed.profile, Profile::Quick.as_str());
+        assert_eq!(indexed.profile, Profile::Custom.as_str());
         assert_eq!(
             indexed.bundle_digest,
             handle.bundle().and_then(|b| b.digest().ok()).unwrap(),
@@ -2585,7 +4747,7 @@ mod tests {
         // never tell the run had finished.
         let manager = manager();
         let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), true, None)
+            .run_to_completion(Profile::Quick, one_module(), None)
             .await
             .expect("run");
         let path = manager
@@ -2626,7 +4788,7 @@ mod tests {
     async fn replay_returns_only_newer_events() {
         let manager = manager();
         let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), true, None)
+            .run_to_completion(Profile::Quick, one_module(), None)
             .await
             .expect("run");
         let all = handle.events_since(None).expect("all");
@@ -2647,6 +4809,7 @@ mod tests {
     #[test]
     fn eviction_keeps_what_disk_cannot_answer_for() {
         let manager = manager();
+        crate::config::ensure_private_directory(&manager.state_dir.join("runs")).unwrap();
 
         let push = |state: RunState, with_bundle: bool| {
             let handle =
@@ -2654,10 +4817,19 @@ mod tests {
             handle.set_state(state);
             if with_bundle {
                 let dir = manager.run_dir(&handle.id);
-                std::fs::create_dir_all(&dir).expect("run dir");
-                std::fs::write(dir.join("bundle.json"), b"{}").expect("bundle");
+                crate::config::create_private_directory(&dir).expect("run dir");
+                crate::artifacts::write_new(&dir.join("bundle.json"), b"{}").expect("bundle");
+                handle
+                    .published
+                    .set(std::fs::metadata(dir.join("bundle.json")).unwrap())
+                    .unwrap();
             }
-            manager.runs.write().expect("registry").push(handle.clone());
+            manager
+                .runs
+                .write()
+                .expect("registry")
+                .handles
+                .push(handle.clone());
             handle.id.clone()
         };
 
@@ -2673,7 +4845,7 @@ mod tests {
 
         {
             let mut runs = manager.runs.write().expect("registry");
-            manager.evict_replayable(&mut runs);
+            manager.evict_replayable(&mut runs.handles);
         }
 
         assert!(
@@ -2713,7 +4885,7 @@ mod tests {
         for _ in 0..16 {
             let manager = manager.clone();
             tasks.push(tokio::task::spawn_blocking(move || {
-                manager.start(Profile::Quick, None, true, None).is_ok()
+                manager.start(quick_plan(&manager), false).is_ok()
             }));
         }
 
@@ -2733,20 +4905,36 @@ mod tests {
             "a rejected start must not leave a run behind"
         );
 
-        if let Some(active) = manager.active() {
-            active.cancel();
-            while !active.state().is_terminal() {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
+        manager.shutdown().await;
         let _ = std::fs::remove_dir_all(&manager.state_dir);
+    }
+
+    #[test]
+    fn admission_discards_stale_runs_even_below_the_replay_limit() {
+        let manager = manager();
+        let deleted = manager.publish_test_run(60);
+        let kept = manager.publish_test_run(0);
+        std::fs::remove_dir_all(manager.run_dir(&deleted)).unwrap();
+        {
+            let mut runs = manager.runs.write().unwrap();
+            manager.evict_replayable(&mut runs.handles);
+            assert_eq!(runs.handles.len(), 1);
+            assert_eq!(runs.handles[0].id, kept);
+        }
+        // A regular file replacement must not revive the cached bundle.
+        let bundle = manager.run_dir(&kept).join("bundle.json");
+        std::fs::remove_file(&bundle).unwrap();
+        crate::artifacts::write_new(&bundle, b"{}").unwrap();
+        assert!(manager.get(&kept).is_none());
+        assert!(manager.stored_bundle(&kept).is_none());
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
     }
 
     #[test]
     fn unknown_modules_are_rejected_before_a_run_is_created() {
         let manager = manager();
         let bogus = vec![ModuleId::new("nope.nope").expect("id")];
-        let result = manager.start(Profile::Custom, Some(bogus), true, None);
+        let result = RunPlan::resolve(manager.registry(), Profile::Custom, Some(bogus), None);
         assert!(matches!(result, Err(RunError::UnknownModules(_))));
         assert!(
             manager.list().is_empty(),
@@ -2807,6 +4995,16 @@ mod tests {
         }));
 
         let mut seen = collect(&backlog, &mut live);
+        assert!(matches!(
+            live.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+        let mut resumed = handle.subscribe();
+        assert_eq!(handle.events_since(Some(handle.last_seq())), Some(vec![]));
+        assert!(matches!(
+            resumed.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
         seen.sort_unstable();
         assert_eq!(
             seen,
@@ -2996,7 +5194,7 @@ mod tests {
     fn a_run_with_no_modules_is_rejected() {
         let manager = manager();
         assert!(matches!(
-            manager.start(Profile::Custom, Some(vec![]), true, None),
+            RunPlan::resolve(manager.registry(), Profile::Custom, Some(vec![]), None),
             Err(RunError::NoModules(Profile::Custom))
         ));
     }

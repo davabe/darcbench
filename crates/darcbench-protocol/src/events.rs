@@ -28,7 +28,7 @@ pub struct Envelope {
     /// Gapless, 0-based, per-run sequence number.
     pub seq: u64,
     /// Wall-clock timestamp (UTC, RFC 3339).
-    pub ts: chrono::DateTime<chrono::Utc>,
+    pub ts: crate::Timestamp,
     /// Milliseconds elapsed on the monotonic clock since run start.
     pub mono_ms: u64,
     #[serde(flatten)]
@@ -63,7 +63,7 @@ pub enum Event {
     #[serde(rename = "module.sample")]
     ModuleSample(ModuleSampleEvent),
     #[serde(rename = "module.telemetry")]
-    ModuleTelemetry(TelemetryEvent),
+    ModuleTelemetry(Box<TelemetryEvent>),
     #[serde(rename = "module.warning")]
     ModuleWarning(ModuleWarningEvent),
     #[serde(rename = "module.completed")]
@@ -142,8 +142,10 @@ pub struct PreflightCompleted {
     pub findings: Vec<PreflightFinding>,
     pub estimated_duration_s: u64,
     pub estimated_bytes_written: u64,
+    /// Ceiling for HTTP response bytes read by the measurement client.
+    /// DNS, request bytes, TLS, buffering and transport overhead are extra.
     pub estimated_network_bytes: u64,
-    /// Peak heap the selected modules expect to hold at once.
+    /// Estimated peak working memory, including known memory-backed storage.
     ///
     /// Disclosed for the same reason as bytes written: preflight exists to show
     /// an operator what a run costs on a machine that may already be serving
@@ -214,6 +216,15 @@ pub struct ModuleSampleEvent {
     pub module_progress: f64,
 }
 
+/// Which Linux system readings are usable on one tick. Historical streams
+/// omit this object, so their coverage is unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcfsReadings {
+    pub load1: bool,
+    pub memory: bool,
+    pub swap: bool,
+}
+
 /// Low-rate system telemetry sampled *while* a module runs.
 ///
 /// Sampling rate is deliberately capped (default 1 Hz) because the observer is
@@ -225,16 +236,31 @@ pub struct TelemetryEvent {
     pub module: Option<ModuleId>,
     /// Percentage of CPU time in user+system across all cores, `[0, 100]`.
     pub cpu_busy_pct: f64,
-    /// The share of `cpu_busy_pct` that the agent process did not consume.
-    ///
-    /// Zero on a dedicated machine. Anything sustained above a few percent is
-    /// competition for the measurement, which is why the run watchdog reads
-    /// this field and not the load average.
+    /// Residual busy time after process accounting, as a percentage of
+    /// visible CPU capacity. Includes unattributed kernel, child process
+    /// and container work. The raw series also covers observations
+    /// excluded from the run's residual load guard.
     #[serde(default)]
     pub cpu_external_busy_pct: f64,
+    /// Missing counter deltas leave numerical placeholders for v1 consumers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_unavailable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_external_unavailable: bool,
+    /// Number of sampler intervals covered by this CPU delta, including gaps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_interval_ticks: Option<u32>,
+    /// Inputs to the residual calculation, absent from historical agents
+    /// and from intervals without a coherent process measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_time: Option<CpuTimeInterval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_cpu: Option<CgroupCpuInterval>,
     /// Percentage of CPU time stolen by the hypervisor, `[0, 100]`.
     pub cpu_steal_pct: f64,
     pub cpu_iowait_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procfs: Option<ProcfsReadings>,
     pub load1: f64,
     pub mem_used_bytes: u64,
     pub mem_total_bytes: u64,
@@ -243,6 +269,10 @@ pub struct TelemetryEvent {
     pub cpu_freq_mhz: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_temp_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_critical_margin_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_critical_margin_partial: bool,
     /// PSI "some" CPU pressure over 10s, when the kernel exposes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psi_cpu_some_avg10: Option<f64>,
@@ -250,10 +280,45 @@ pub struct TelemetryEvent {
     pub psi_io_some_avg10: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psi_mem_some_avg10: Option<f64>,
+    /// False preserves legacy v1 events. On unavailable ticks both rates for
+    /// this source are placeholders and must be excluded from analysis.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disk_unavailable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub net_unavailable: bool,
     pub disk_read_bytes_per_s: u64,
     pub disk_write_bytes_per_s: u64,
     pub net_rx_bytes_per_s: u64,
     pub net_tx_bytes_per_s: u64,
+}
+
+/// Linux exports machine and process counters in USER_HZ units. The machine
+/// clock can accumulate fewer ticks than elapsed time times online CPUs.
+/// Keep their denominators separate and retain enough to replay both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuTimeInterval {
+    pub total_ticks: u64,
+    pub busy_ticks: u64,
+    pub steal_ticks: u64,
+    pub iowait_ticks: u64,
+    pub process_ticks: u64,
+    pub elapsed_ns: u64,
+    pub online_cpus: u32,
+    pub ticks_per_second: u32,
+}
+
+/// CPU consumption of this cgroup v2 subtree during a measured time interval.
+/// Throttling is aggregate kernel accounting and may exceed elapsed wall time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CgroupCpuInterval {
+    pub elapsed_usec: u64,
+    pub usage_usec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periods: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttled_periods: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throttled_usec: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -343,7 +408,7 @@ mod tests {
             protocol: PROTOCOL_VERSION.to_string(),
             run_id: RunId::try_new().expect("id"),
             seq: 7,
-            ts: chrono::Utc::now(),
+            ts: crate::Timestamp::now(),
             mono_ms: 1234,
             event,
         }

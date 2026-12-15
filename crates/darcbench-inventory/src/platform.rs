@@ -1,8 +1,10 @@
 //! OS, kernel, virtualization and execution-scope detection.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{parse_kv, read_file, read_parse, Gap, Sensitive};
+use crate::{parse_kv, read_file, Gap, Sensitive};
+
+pub(crate) const CPU_LIMIT_FIELD: &str = "platform.cgroup_cpu_limit";
 
 /// What the measurement actually describes.
 ///
@@ -23,6 +25,55 @@ pub enum Scope {
     Unknown,
 }
 
+/// An optional value that preserves whether its JSON field existed.
+///
+/// Signed bundles are verified after deserializing them. A plain
+/// `Option<T>` cannot distinguish a field omitted by an older producer from a
+/// field explicitly written as `null` by a newer one, yet adding or removing
+/// that `null` changes the canonical signed bytes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum PresenceTracked<T> {
+    #[default]
+    Missing,
+    Present(Option<T>),
+}
+
+impl<T> PresenceTracked<T> {
+    fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+}
+
+impl<T: Copy> PresenceTracked<T> {
+    pub fn value(&self) -> Option<T> {
+        match self {
+            Self::Missing => None,
+            Self::Present(value) => *value,
+        }
+    }
+}
+
+impl<T> From<Option<T>> for PresenceTracked<T> {
+    fn from(value: Option<T>) -> Self {
+        Self::Present(value)
+    }
+}
+
+impl<T: Serialize> Serialize for PresenceTracked<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Missing => serializer.serialize_none(),
+            Self::Present(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for PresenceTracked<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Option::<T>::deserialize(deserializer).map(Self::Present)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Platform {
     pub os: String,
@@ -37,9 +88,22 @@ pub struct Platform {
     /// How the virtualization verdict was reached, so it can be audited.
     pub virtualization_evidence: Vec<String>,
     pub container_runtime: Option<String>,
-    /// Effective CPU limit from cgroup v2 `cpu.max`, in whole CPUs.
+    /// Tightest visible CPU quota divided by its period, in CPU equivalents.
     pub cgroup_cpu_limit: Option<f64>,
+    /// Finite limits from the calling thread to the visible root. An empty
+    /// list means no visible limit. Older or unresolved inventories omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_cpu_budgets: Option<Vec<crate::cpu::CpuBudget>>,
     pub cgroup_mem_limit_bytes: Option<u64>,
+    /// Controller discovery or a limit read failed. No workload may budget
+    /// against host memory alone in this case. Older inventories omit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cgroup_mem_unresolved: bool,
+    /// Memory still available inside the tightest finite cgroup in the
+    /// process's v1 or v2 hierarchy. Each visible ancestor includes charges
+    /// for its own sibling subtrees.
+    #[serde(default, skip_serializing_if = "PresenceTracked::is_missing")]
+    pub cgroup_mem_available_bytes: PresenceTracked<u64>,
     pub uptime_seconds: Option<u64>,
     pub load1: Option<f64>,
     pub load5: Option<f64>,
@@ -82,28 +146,44 @@ impl Platform {
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|| "unknown".to_string());
 
-        let (scope, virtualization, container_runtime, evidence) = detect_scope();
+        let dmi_vendor = read_file("/sys/class/dmi/id/sys_vendor").map(|s| s.trim().to_string());
+        let dmi_product = read_file("/sys/class/dmi/id/product_name").map(|s| s.trim().to_string());
+        let (scope, virtualization, container_runtime, evidence) =
+            detect_scope(dmi_vendor.as_deref(), dmi_product.as_deref());
 
         let (load1, load5, load15) = read_file("/proc/loadavg")
             .and_then(|s| {
                 let mut parts = s.split_whitespace();
                 Some((
-                    parts.next()?.parse().ok()?,
-                    parts.next()?.parse().ok()?,
-                    parts.next()?.parse().ok()?,
+                    parse_load(parts.next()?),
+                    parse_load(parts.next()?),
+                    parse_load(parts.next()?),
                 ))
             })
-            .map(|(a, b, c): (f64, f64, f64)| (Some(a), Some(b), Some(c)))
             .unwrap_or((None, None, None));
 
         let uptime_seconds = read_file("/proc/uptime")
             .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
             .map(|v| v as u64);
 
-        let dmi_vendor = read_file("/sys/class/dmi/id/sys_vendor").map(|s| s.trim().to_string());
-        let dmi_product = read_file("/sys/class/dmi/id/product_name").map(|s| s.trim().to_string());
         let cloud_hint = cloud_hint_from_dmi(dmi_vendor.as_deref(), dmi_product.as_deref());
 
+        let (memory, cpu) = crate::cgroup::limits();
+        let cgroup_mem_unresolved = memory.is_err();
+        let memory = memory.unwrap_or_default();
+        if cgroup_mem_unresolved || (memory.limit.is_some() && memory.remaining.is_none()) {
+            gaps.push(Gap {
+                field: "platform.cgroup_mem_available_bytes".into(),
+                reason: "cannot establish cgroup memory limits and usage across visible ancestors"
+                    .into(),
+            });
+        }
+        if cpu.is_err() {
+            gaps.push(Gap {
+                field: CPU_LIMIT_FIELD.into(),
+                reason: "cannot establish CPU quotas across visible cgroup ancestors".into(),
+            });
+        }
         Self {
             os: "linux".to_string(),
             distribution: field("ID"),
@@ -114,8 +194,14 @@ impl Platform {
             virtualization,
             virtualization_evidence: evidence,
             container_runtime,
-            cgroup_cpu_limit: cgroup_cpu_limit(),
-            cgroup_mem_limit_bytes: cgroup_memory_limit(),
+            cgroup_cpu_limit: cpu
+                .as_deref()
+                .ok()
+                .and_then(crate::cpu::CpuBudget::tightest),
+            cgroup_cpu_budgets: cpu.ok(),
+            cgroup_mem_limit_bytes: memory.limit,
+            cgroup_mem_unresolved,
+            cgroup_mem_available_bytes: memory.remaining.into(),
             uptime_seconds,
             load1,
             load5,
@@ -128,13 +214,58 @@ impl Platform {
             security_modules: detect_security_modules(),
         }
     }
+
+    /// Host `MemAvailable` constrained by the process's effective cgroup.
+    pub fn effective_available_memory(&self, host_available: u64) -> u64 {
+        if self.cgroup_mem_unresolved {
+            return 0;
+        }
+        memory_within_limits(
+            host_available,
+            self.cgroup_mem_limit_bytes,
+            self.cgroup_mem_available_bytes.value(),
+        )
+    }
 }
 
+pub(crate) fn parse_load(field: &str) -> Option<f64> {
+    field
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+}
+
+/// Re-read host and cgroup headroom immediately before a large allocation.
+/// A failed host read or unreadable usage under a known limit yields zero.
+pub fn available_memory_now() -> u64 {
+    let host = read_file("/proc/meminfo")
+        .map(|raw| {
+            let usage = crate::memory::MemoryUsage::parse(&raw);
+            crate::memory::checked_headroom(usage.total_bytes, usage.available_bytes)
+        })
+        .unwrap_or(0);
+    crate::cgroup::live_memory()
+        .map(|memory| memory_within_limits(host, memory.limit, memory.remaining))
+        .unwrap_or(0)
+}
+
+fn memory_within_limits(host: u64, limit: Option<u64>, remaining: Option<u64>) -> u64 {
+    match (remaining, limit) {
+        (Some(bytes), Some(cap)) if bytes <= cap => host.min(bytes),
+        (None, None) => host,
+        // A finite bound and its remaining bytes must describe the same
+        // hierarchy. A missing half or headroom above the cap is unusable.
+        _ => 0,
+    }
+}
 /// Detects execution scope without shelling out.
 ///
 /// Evidence is collected and returned rather than reduced to a bare verdict,
 /// because "this is a VM" is a claim a reader may reasonably want to check.
-fn detect_scope() -> (Scope, Option<String>, Option<String>, Vec<String>) {
+fn detect_scope(
+    vendor: Option<&str>,
+    product: Option<&str>,
+) -> (Scope, Option<String>, Option<String>, Vec<String>) {
     let mut evidence = Vec::new();
     let mut container_runtime = None;
 
@@ -168,55 +299,91 @@ fn detect_scope() -> (Scope, Option<String>, Option<String>, Vec<String>) {
     }
 
     // --- hypervisor ------------------------------------------------------
+    let guest_flag = read_file("/proc/cpuinfo").is_some_and(|raw| {
+        raw.lines().any(|line| {
+            line.starts_with("flags") && line.split_whitespace().any(|s| s == "hypervisor")
+        })
+    });
+    let kind = read_file("/sys/hypervisor/type");
+    let (machine, hypervisor) = machine_scope(
+        vendor.unwrap_or_default(),
+        product.unwrap_or_default(),
+        guest_flag,
+        kind.as_deref(),
+        &mut evidence,
+    );
+    let scope = if container_runtime.is_some() {
+        Scope::Container
+    } else {
+        machine
+    };
+    (scope, hypervisor, container_runtime, evidence)
+}
+
+fn machine_scope(
+    vendor: &str,
+    product: &str,
+    guest_flag: bool,
+    kind: Option<&str>,
+    evidence: &mut Vec<String>,
+) -> (Scope, Option<String>) {
+    let vendor = vendor.trim().to_lowercase();
+    let product = product.trim().to_lowercase();
     let mut hypervisor = None;
-    if let Some(cpuinfo) = read_file("/proc/cpuinfo") {
-        if cpuinfo
-            .lines()
-            .any(|l| l.starts_with("flags") && l.contains(" hypervisor"))
-        {
-            evidence.push("CPUID hypervisor flag set".into());
-            hypervisor = Some("unknown".to_string());
-        }
+    if guest_flag {
+        evidence.push("CPUID hypervisor flag set".into());
+        hypervisor = Some("unknown".to_string());
     }
-    let vendor = read_file("/sys/class/dmi/id/sys_vendor")
-        .unwrap_or_default()
-        .to_lowercase();
-    let product = read_file("/sys/class/dmi/id/product_name")
-        .unwrap_or_default()
-        .to_lowercase();
     for (needle, name) in [
         ("kvm", "kvm"),
         ("qemu", "qemu"),
         ("vmware", "vmware"),
         ("virtualbox", "virtualbox"),
         ("innotek", "virtualbox"),
+        ("xenserver", "xen"),
         ("xen", "xen"),
-        ("microsoft corporation", "hyperv"),
+        ("hyper-v", "hyperv"),
         ("bochs", "qemu"),
-        ("openstack", "kvm"),
-        ("amazon ec2", "nitro"),
-        ("google", "gce"),
-        ("alibaba", "kvm"),
-        ("digitalocean", "kvm"),
-        ("scaleway", "kvm"),
-        ("hetzner", "kvm"),
-        ("oracle", "kvm"),
     ] {
-        if vendor.contains(needle) || product.contains(needle) {
+        let identifies = |text: &str| {
+            if needle == "xen" {
+                // A substring also matches unrelated names such as Xenon.
+                text.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|word| word == needle)
+            } else {
+                text.contains(needle)
+            }
+        };
+        if identifies(&vendor) || identifies(&product) {
             evidence.push(format!("DMI identifies `{needle}`"));
             hypervisor = Some(name.to_string());
             break;
         }
     }
-    if read_file("/sys/hypervisor/type").is_some() {
+    if product == "virtual machine" {
+        evidence.push("DMI product identifies a virtual machine".into());
+        if vendor == "microsoft corporation" {
+            hypervisor = Some("hyperv".into());
+        } else {
+            hypervisor.get_or_insert_with(|| "unknown".into());
+        }
+    }
+    if let Some(kind) = kind {
         evidence.push("/sys/hypervisor/type present".into());
-        hypervisor.get_or_insert_with(|| "xen".to_string());
+        if kind.trim() == "xen" {
+            hypervisor = Some("xen".into());
+        } else {
+            hypervisor.get_or_insert_with(|| "unknown".into());
+        }
     }
 
-    let scope = if container_runtime.is_some() {
-        Scope::Container
-    } else if hypervisor.is_some() {
+    let scope = if hypervisor.is_some() {
         Scope::VirtualMachine
+    } else if cloud_hint_from_dmi(Some(&vendor), Some(&product)).is_some() {
+        // A provider can offer physical and virtual servers. Preserve
+        // the hint and leave physical qualification to the operator.
+        evidence.push("DMI provider hint without an identifiable hypervisor".into());
+        Scope::Unknown
     } else if let Some(named) = dmi_identity(&vendor, &product) {
         // The evidence for "physical" is negative - no hypervisor marker fired -
         // and it is only worth anything if the DMI we read actually describes a
@@ -224,14 +391,14 @@ fn detect_scope() -> (Scope, Option<String>, Option<String>, Vec<String>) {
         // cites its reason, and a scope that names itself without one is the
         // thing `scope_detection_is_evidence_backed` exists to catch.
         evidence.push(format!(
-            "DMI identifies `{named}` and no container or hypervisor marker was found"
+            "DMI identifies `{named}` and no hypervisor marker was found"
         ));
         Scope::BareMetal
     } else {
         Scope::Unknown
     };
 
-    (scope, hypervisor, container_runtime, evidence)
+    (scope, hypervisor)
 }
 
 /// The DMI identity, if the firmware actually programmed one.
@@ -271,38 +438,6 @@ fn dmi_identity<'a>(vendor: &'a str, product: &'a str) -> Option<&'a str> {
         !value.is_empty() && !PLACEHOLDERS.contains(&value)
     };
     [vendor, product].into_iter().find(|v| informative(v))
-}
-
-/// cgroup v2 `cpu.max` -> whole CPUs, or v1 quota/period.
-fn cgroup_cpu_limit() -> Option<f64> {
-    if let Some(v2) = read_file("/sys/fs/cgroup/cpu.max") {
-        let mut parts = v2.split_whitespace();
-        let quota = parts.next()?;
-        let period: f64 = parts.next()?.parse().ok()?;
-        if quota == "max" {
-            return None;
-        }
-        let quota: f64 = quota.parse().ok()?;
-        if period > 0.0 {
-            return Some(quota / period);
-        }
-    }
-    let quota: i64 = read_parse("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")?;
-    let period: i64 = read_parse("/sys/fs/cgroup/cpu/cpu.cfs_period_us")?;
-    (quota > 0 && period > 0).then(|| quota as f64 / period as f64)
-}
-
-fn cgroup_memory_limit() -> Option<u64> {
-    if let Some(v2) = read_file("/sys/fs/cgroup/memory.max") {
-        let v2 = v2.trim();
-        if v2 != "max" {
-            return v2.parse().ok();
-        }
-        return None;
-    }
-    let v1: u64 = read_parse("/sys/fs/cgroup/memory/memory.limit_in_bytes")?;
-    // cgroup v1 signals "unlimited" with a sentinel close to u64::MAX.
-    (v1 < (1u64 << 62)).then_some(v1)
 }
 
 fn is_root() -> bool {
@@ -350,6 +485,7 @@ fn cloud_hint_from_dmi(vendor: Option<&str>, product: Option<&str>) -> Option<St
     );
     for (needle, name) in [
         ("amazon ec2", "aws"),
+        ("alibaba", "alibaba"),
         ("google", "gcp"),
         ("microsoft corporation", "azure"),
         ("digitalocean", "digitalocean"),
@@ -391,14 +527,113 @@ mod tests {
     }
 
     #[test]
+    fn load_requires_a_finite_nonnegative_reading() {
+        assert_eq!(parse_load("0.00"), Some(0.0));
+        assert_eq!(parse_load("1.25"), Some(1.25));
+        for invalid in ["", "-1", "NaN", "inf", "1e999", "1KB"] {
+            assert_eq!(parse_load(invalid), None);
+        }
+    }
+
+    #[test]
+    fn cgroup_memory_availability_preserves_missing_null_and_value() {
+        let mut gaps = Vec::new();
+        let platform = Platform::collect(&mut gaps);
+        let mut base = serde_json::to_value(&platform).expect("serialize platform");
+        let object = base.as_object_mut().expect("platform object");
+
+        object.remove("cgroup_mem_available_bytes");
+        let missing: Platform = serde_json::from_value(base.clone()).expect("missing field");
+        let missing_json = serde_json::to_value(missing).expect("serialize missing field");
+        assert!(!missing_json
+            .as_object()
+            .expect("platform object")
+            .contains_key("cgroup_mem_available_bytes"));
+
+        base["cgroup_mem_available_bytes"] = serde_json::Value::Null;
+        let null: Platform = serde_json::from_value(base.clone()).expect("null field");
+        let null_json = serde_json::to_value(null).expect("serialize null field");
+        assert_eq!(
+            null_json.get("cgroup_mem_available_bytes"),
+            Some(&serde_json::Value::Null)
+        );
+
+        base["cgroup_mem_available_bytes"] = serde_json::json!(384 << 20);
+        let value: Platform = serde_json::from_value(base).expect("numeric field");
+        assert_eq!(value.cgroup_mem_available_bytes.value(), Some(384 << 20));
+    }
+
+    #[test]
     fn scope_detection_is_evidence_backed() {
-        let (scope, _, _, evidence) = detect_scope();
+        let vendor = read_file("/sys/class/dmi/id/sys_vendor");
+        let product = read_file("/sys/class/dmi/id/product_name");
+        let (scope, _, _, evidence) = detect_scope(vendor.as_deref(), product.as_deref());
         if scope != Scope::Unknown {
             assert!(
                 !evidence.is_empty(),
                 "a non-Unknown scope must cite evidence"
             );
         }
+    }
+
+    #[test]
+    fn a_provider_name_alone_cannot_establish_machine_scope() {
+        for vendor in [
+            "Oracle Corporation",
+            "Hetzner",
+            "Microsoft Corporation",
+            "Amazon EC2",
+            "Google",
+            "Alibaba",
+            "Scaleway",
+            "DigitalOcean",
+            "OpenStack",
+            "Vultr",
+            "Linode",
+        ] {
+            let mut evidence = vec![];
+            let scope = machine_scope(vendor, "Server", false, None, &mut evidence);
+            assert_eq!(scope, (Scope::Unknown, None), "{vendor}");
+            assert!(!evidence.is_empty());
+            let guest = machine_scope(vendor, "Server", true, None, &mut vec![]);
+            assert_eq!(
+                guest,
+                (Scope::VirtualMachine, Some("unknown".into())),
+                "{vendor}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_guest_evidence_precedes_an_ambiguous_vendor() {
+        for (vendor, product, kind, expected) in [
+            ("Oracle Corporation", "VirtualBox", None, "virtualbox"),
+            ("Microsoft Corporation", "Virtual Machine", None, "hyperv"),
+            ("Hetzner", "QEMU", None, "qemu"),
+            ("Oracle Corporation", "Server", Some("xen\n"), "xen"),
+            ("Xen", "HVM domU", None, "xen"),
+            ("Other", "Server", Some("unrecognised"), "unknown"),
+        ] {
+            let mut evidence = vec![];
+            let actual = machine_scope(vendor, product, false, kind, &mut evidence);
+            assert_eq!(actual, (Scope::VirtualMachine, Some(expected.into())));
+            assert!(!evidence.is_empty());
+        }
+        assert_eq!(
+            machine_scope("Supermicro", "X11", false, None, &mut vec![]).0,
+            Scope::BareMetal
+        );
+        assert_eq!(
+            machine_scope(
+                "Oracle Corporation",
+                "Xenon Server",
+                false,
+                None,
+                &mut vec![]
+            )
+            .0,
+            Scope::Unknown
+        );
     }
 
     #[test]
@@ -435,5 +670,27 @@ mod tests {
             Some("digitalocean")
         );
         assert_eq!(cloud_hint_from_dmi(Some("Supermicro"), Some("X11")), None);
+    }
+
+    #[test]
+    fn effective_memory_uses_the_tightest_available_scope() {
+        let mut gaps = Vec::new();
+        let mut platform = Platform::collect(&mut gaps);
+        platform.cgroup_mem_unresolved = true;
+        assert_eq!(platform.effective_available_memory(8 << 30), 0);
+        platform.cgroup_mem_unresolved = false;
+        platform.cgroup_mem_limit_bytes = Some(2 << 30);
+        platform.cgroup_mem_available_bytes = Some(384 << 20).into();
+        assert_eq!(platform.effective_available_memory(8 << 30), 384 << 20);
+        assert_eq!(platform.effective_available_memory(128 << 20), 128 << 20);
+
+        platform.cgroup_mem_limit_bytes = None;
+        assert_eq!(platform.effective_available_memory(8 << 30), 0);
+        platform.cgroup_mem_limit_bytes = Some(383 << 20);
+        assert_eq!(platform.effective_available_memory(8 << 30), 0);
+        platform.cgroup_mem_limit_bytes = Some(384 << 20);
+        assert_eq!(platform.effective_available_memory(8 << 30), 384 << 20);
+        platform.cgroup_mem_available_bytes = None.into();
+        assert_eq!(platform.effective_available_memory(8 << 30), 0);
     }
 }

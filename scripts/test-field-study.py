@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""Contract tests for the field kit. No benchmark, network, or real sensors."""
+
+import argparse
+from contextlib import chdir
+import copy
+import json
+from pathlib import Path
+import runpy
+import signal
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+kit = runpy.run_path(str(Path(__file__).with_name("field-study.py")))
+Stop = kit["Stop"]
+TARGET = "x86_64-unknown-linux-musl"
+HASH = "f" * 64
+
+
+def readiness():
+    domains = {
+        "l2": [{"level": 2, "kind": "unified", "size_bytes": 1 << 20, "shared_by": 2,
+                "allowed_cpus": 2, "domains": 4}],
+        "last_level": [{"level": 3, "kind": "unified", "size_bytes": 16 << 20, "shared_by": 8,
+                        "allowed_cpus": 8, "domains": 1}],
+    }
+    inspect = {"redacted": True, "inventory": {
+        "platform": {"scope": "bare_metal", "running_as_root": False},
+        "software": {"production_likelihood": "unlikely"},
+    }}
+    doctor = {
+        "agent_version": kit["VERSION"], "ui_bundled": True, "scoring_model": kit["MODEL"],
+        "scoring_calibrated": False, "profile": "custom", "workload_profile": "standard",
+        "modules": list(kit["WORKLOADS"]), "cpu_temp_c": 40, "cpu_critical_margin_c": 50,
+        "preflight": {"passed": True, "risk": "heavy_load", "findings": [],
+                      "estimated_network_bytes": 0, "estimated_bytes_written": 0,
+                      "estimated_write_volume_bytes": 0},
+        "effective_cpus": 8, "worker_limit": 8, "affinity_cpus": 8, "proc_stat_cpus": 8,
+        "cgroup_cpu_quota": None, "memory_plan": {"threads": 8, "cache_domains": domains,
+                                                 **dict.fromkeys(kit["SHAPE"], 512)},
+    }
+    return inspect, doctor
+
+
+def measured(n):
+    # A low, outlying measured value and two high warm-ups remain visible.
+    numbers = [1] + [10] * 6 + [20] * (n - 7)
+    return {
+        "key": "metric", "summary": {"n": n}, "direction": "higher", "unit": "MiB/s",
+        "value": 10 if n == 7 else 15, "outliers": [0],
+        "samples": [{"rep": i if i < 2 else i - 2, "warmup": i < 2,
+                     "value": value, "duration_ms": 270} for i, value in enumerate([99, 99] + numbers)],
+    }
+
+
+def observation(n=14):
+    context = {"calibration": {"metric.passes": 3},
+               "sampling": {"extended": {"metric": {"additional_reps": 7}} if n == 14 else {}}}
+    return kit["measure"](measured(n), "memory.bandwidth", context)
+
+
+class FieldStudy(unittest.TestCase):
+    def test_packaged_output_is_normalised_before_the_agent_sees_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            package = root / "release"
+            package.mkdir()
+            with chdir(package):
+                for part in ("preview", "measurements"):
+                    output = kit["study_output"](Path("..") / part)
+                    self.assertEqual(output, root / part)
+                    self.assertNotIn("..", (output / "state").parts)
+                    self.assertFalse(output.exists())
+
+    def test_output_must_not_normalise_through_a_link_or_missing_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "real").mkdir(mode=0o700)
+            (root / "link").symlink_to(root / "real", target_is_directory=True)
+            for component in ("link", "missing"):
+                for name in ("preview", "../preview"):
+                    with self.subTest(component=component, name=name):
+                        with self.assertRaises((OSError, Stop)):
+                            kit["study_output"](root / component / name)
+            self.assertFalse((root / "preview").exists())
+            self.assertFalse((root / "real/preview").exists())
+
+    def test_admission(self):
+        inspect, doctor = readiness()
+        baseline = copy.deepcopy(doctor)
+        doctor["memory_plan"]["budget_bytes"] = 42
+        self.assertEqual(kit["admit"](inspect, doctor, baseline), "bare_metal")
+        for key, value in (("effective_cpus", 4), ("proc_stat_cpus", 12), ("cpu_temp_c", None),
+                           ("cpu_temp_c", 46), ("cpu_critical_margin_c", 9), ("cgroup_cpu_quota", 2),
+                           ("scoring_calibrated", True), ("profile", "standard"),
+                           ("workload_profile", "quick"), ("modules", ["cpu.mixed"])):
+            with self.subTest(key=key), self.assertRaises(Stop):
+                kit["admit"](inspect, {**doctor, key: value}, baseline)
+        for item, key, value in [
+            (inspect["inventory"]["platform"], "scope", "virtual_machine"),
+            (inspect["inventory"]["platform"], "running_as_root", True),
+            (inspect["inventory"]["software"], "production_likelihood", "possible"),
+            (doctor["memory_plan"], "cache_bytes", 4096),
+            (doctor["preflight"], "passed", False),
+            (doctor["preflight"], "estimated_network_bytes", 1),
+            (doctor["preflight"], "estimated_write_volume_bytes", 1),
+            (doctor["preflight"], "risk", "production_risk"),
+            (doctor["preflight"], "findings", [{"check": "system.load", "blocking": False,
+                                                 "severity": "warning"}]),
+        ]:
+            with self.subTest(key=key), patch.dict(item, {key: value}), self.assertRaises(Stop):
+                kit["admit"](inspect, doctor, baseline)
+
+    def test_cache_coverage_is_required_before_any_load(self):
+        inspect, doctor = readiness()
+        plan = doctor["memory_plan"]
+        plan["cache_review"] = {"multi_small": True}
+        self.assertEqual(kit["admit"](inspect, doctor, None), "bare_metal")
+        baseline = copy.deepcopy(doctor)
+        plan["cache_domains"]["l2"][0]["size_bytes"] *= 2
+        with self.assertRaisesRegex(Stop, "Cache domains changed"):
+            kit["admit"](inspect, doctor, baseline)
+        for invalid in [None, {}, {"l2": [], "last_level": []}]:
+            with patch.dict(plan, cache_domains=invalid), self.assertRaisesRegex(Stop, "Cache domain coverage"):
+                kit["admit"](inspect, doctor, None)
+
+    @staticmethod
+    def package(root):
+        folder = root / "hwmon/hwmon1"
+        folder.mkdir(parents=True)
+        (folder / "name").write_text("coretemp")
+        (folder / "temp1_label").write_text("Package id 0")
+        (folder / "temp1_input").write_text("40000")
+        return folder
+
+    def test_thermal_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = self.package(root)
+            sensors = kit["monitors"](root)
+            temp = folder / "temp1_input"
+            temp.write_text("0")
+            self.assertRaises(Stop, kit["observe"], sensors)
+            for value in (85000, 91000):
+                temp.write_text(str(value))
+                self.assertRaises(Stop, kit["check_temperature"], kit["observe"](sensors))
+            temp.write_text("80000")
+            warm = kit["observe"](sensors)
+            self.assertEqual(warm["max_c"], 80)
+            self.assertIsNone(warm["min_critical_margin_c"])
+            kit["check_temperature"](warm)
+            self.assertRaises(Stop, kit["check_temperature"], warm, baseline_c=76)
+            for suffix, value in (("fault", "1"), ("enable", "0")):
+                flag = temp.with_name("temp1_" + suffix)
+                flag.write_text(value)
+                self.assertRaises(Stop, kit["observe"], sensors)
+                flag.unlink()
+
+    def test_last_start_check_stays_stricter_than_the_running_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = self.package(root)
+            (folder / "temp1_crit").write_text("80000")
+            sensors = kit["monitors"](root)
+            for value, baseline, start, running in [
+                (69000, 64, True, True),     # Exactly 5 C above the first start.
+                (69001, 64, False, True),
+                (69999, 66, True, True),
+                (70000, 66, False, True),    # Exactly 10 C of headroom.
+                (73000, 66, False, True),
+                (75000, 66, False, False),   # Exactly 5 C of headroom.
+            ]:
+                (folder / "temp1_input").write_text(str(value))
+                reading = kit["observe"](sensors)
+                self.assertEqual(reading["min_critical_margin_c"], (80000 - value) / 1000)
+                for base, allowed in [(baseline, start), (None, running)]:
+                    with self.subTest(value=value, base=base):
+                        if allowed:
+                            kit["check_temperature"](reading, baseline_c=base)
+                        else:
+                            self.assertRaises(Stop, kit["check_temperature"], reading, baseline_c=base)
+
+    def test_observer_rejects_reused_channels_and_lost_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = self.package(root)
+            crit = folder / "temp1_crit"
+            for value in ("0", "88", "150001"):
+                crit.write_text(value)
+                self.assertRaises(Stop, kit["monitors"], root)
+            crit.write_text("88000")
+            zone = root / "thermal/thermal_zone0"
+            zone.mkdir(parents=True)
+            (zone / "type").write_text("x86_pkg_temp")
+            (zone / "temp").write_text("50000")
+            sensors = kit["monitors"](root)
+            self.assertEqual(kit["observe"](sensors), dict(max_c=50, min_critical_margin_c=48,
+                                                           sensors=2, critical_limits=1))
+            for path, replacement in [(folder / "name", "other"), (folder / "temp1_label", "Core 0"),
+                                      (zone / "type", "other"), (crit, "90000")]:
+                old = path.read_text()
+                path.write_text(replacement)
+                self.assertRaises(Stop, kit["observe"], sensors)
+                path.write_text(old)
+            crit.unlink()
+            self.assertRaises(Stop, kit["observe"], sensors)
+
+    def test_guard_interrupts_and_waits_for_the_agent(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "Popen") as spawn:
+            directory = Path(tmp)
+            folder = self.package(directory)
+            (folder / "temp1_input").write_text("86000")
+            sensors = kit["monitors"](directory)
+            proc = spawn.return_value
+            proc.poll.return_value = None
+            proc.returncode = 130
+            self.assertRaises(Stop, kit["invoke"], "agent", directory, "run", kit["PLAN"], sensors)
+            proc.send_signal.assert_called_once_with(signal.SIGINT)
+            proc.wait.assert_called_once()
+            self.assertEqual(json.loads((directory / "temperatures.ndjson").read_text())["max_c"], 86)
+            self.assertEqual(json.loads((directory / "run.status.json").read_bytes())["exit"], 130)
+
+    def test_channel_replacement_interrupts_the_agent(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "Popen") as spawn:
+            directory = Path(tmp)
+            folder = self.package(directory)
+            sensors = kit["monitors"](directory)
+            (folder / "temp1_label").write_text("Core 0")
+            proc = spawn.return_value
+            proc.poll.return_value = None
+            proc.returncode = 130
+            with self.assertRaisesRegex(Stop, "CPU sensor identity changed"):
+                kit["invoke"]("agent", directory, "run", kit["PLAN"], sensors)
+            proc.send_signal.assert_called_once_with(signal.SIGINT)
+            proc.wait.assert_called_once_with(timeout=90)
+            self.assertEqual(json.loads((directory / "run.status.json").read_bytes())["exit"], 130)
+
+    def test_summary_weights_runs_equally_and_retains_extensions(self):
+        runs = [{"metrics": {"metric": observation(n)}} for n in (7, 7, 7, 14, 14)]
+        result = kit["summarise"](runs)["metric"]
+        self.assertEqual((result["measured"], result["extensions"]), (49, 2))
+        self.assertEqual((result["selected"]["median"], result["selected"]["max"]), (10, 15))
+        self.assertEqual(result["first_seven"]["cv"], 0)
+        self.assertGreater(result["selected"]["cv"], 0)
+        self.assertAlmostEqual(result["median_abs_timing_error_fraction"], 0.1)
+        self.assertRaises(Stop, kit["summarise"], runs[:-1])
+        runs[0]["metrics"]["metric"]["unit"] = "GiB/s"
+        self.assertRaises(Stop, kit["summarise"], runs)
+
+    def test_no_reordering_or_missing_samples(self):
+        for key, value in (("rep", 0), ("warmup", True), ("value", float("nan")), ("duration_ms", 0)):
+            metric = measured(7)
+            metric["samples"][4][key] = value
+            self.assertRaises(Stop, kit["measure"], metric, "memory.bandwidth",
+                              {"sampling": {"extended": {}}})
+        self.assertRaises(Stop, kit["measure"], measured(14), "memory.bandwidth",
+                          {"sampling": {"extended": {}}})
+
+    def test_analysis_binds_results_to_the_build_and_preflight(self):
+        _, doctor = readiness()
+        modules = []
+        for name, (version, count) in kit["WORKLOADS"].items():
+            suffix = "iterations" if name == "cpu.mixed" else "passes"
+            keys = [f"metric{i}" for i in range(count)]
+            context = {
+                "plan": dict(doctor["memory_plan"]), "threads": 8, "target_rep_ms": 300,
+                "sampling": {"base_reps": 7, "max_reps": 14, "stability_bound": 0.15,
+                             "extended": {}},
+                "calibration": {f"{key}.{suffix}": 2 for key in keys},
+                "darcbench.comparability": {"fingerprint": name},
+            }
+            if name == "memory.bandwidth":
+                context["cache_domains"] = doctor["memory_plan"]["cache_domains"]
+            modules.append({"module": {"id": name, "version": version}, "status": "completed",
+                            "warnings": [], "context": context,
+                            "metrics": [dict(measured(7), key=key) for key in keys]})
+        bundle = {
+            "meta": {"agent_build_hash": "sha256:" + HASH, "agent_version": kit["VERSION"],
+                     "build_target": TARGET, "build_profile": "release"},
+            "run": {"profile": "custom", "workload_profile": "standard", "state": "completed",
+                    "duration_ms": 42000, "modules": [m["module"] for m in modules]},
+            "scores": {"scoring_model": kit["MODEL"], "uncalibrated": True,
+                       "total_is_standard": False},
+            "modules": modules,
+        }
+        result, _ = kit["analyse"](bundle, doctor, HASH, TARGET)
+        self.assertEqual(len(result["metrics"]), 23)
+        self.assertRaises(Stop, kit["analyse"], bundle, doctor, "e" * 64, TARGET)
+        self.assertRaises(Stop, kit["analyse"], bundle, doctor, HASH, "other")
+        with patch.dict(modules[1]["context"], cache_domains=None):
+            with self.assertRaisesRegex(Stop, "Actual cache domains changed"):
+                kit["analyse"](bundle, doctor, HASH, TARGET)
+        modules[1]["context"]["plan"]["single_bytes"] += 1
+        self.assertRaises(Stop, kit["analyse"], bundle, doctor, HASH, TARGET)
+
+    def test_five_local_attempts_or_an_early_stop(self):
+        inspect, doctor = readiness()
+        metric = observation()
+        for case in ("preview", "complete", "drift", "refused", "cancelled", "missing domains",
+                     "not cooled", "low margin", "replaced sensor"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                args = argparse.Namespace(binary=Path(tmp) / "agent", output=Path(tmp),
+                                          collect=case != "preview", sha256=HASH, target=TARGET)
+                report = {"runs": []}
+                calls = []
+                waits = []
+
+                def invoke(binary, folder, action, arguments=(), sensors=None):
+                    calls.append(action)
+                    if action == "inspect":
+                        return inspect
+                    if action == "doctor":
+                        self.assertEqual(arguments, kit["PLAN"])
+                        if case == "refused":
+                            raise Stop("refused")
+                        if case == "missing domains":
+                            return {**doctor, "memory_plan": {**doctor["memory_plan"], "cache_domains": None}}
+                        return doctor
+                    if action == "verify":
+                        self.assertTrue(all(p.is_file() for p in arguments[::2]))
+                        return {}
+                    self.assertEqual((action, arguments), ("run", kit["PLAN"]))
+                    name = f"run_{calls.count('run'):032x}"
+                    directory = Path(tmp) / "state/runs" / name
+                    directory.mkdir(parents=True)
+                    data = {"run": {"run_id": name}, "environment": inspect["inventory"]}
+                    (directory / "bundle.json").write_text(json.dumps(data))
+                    (directory / "events.ndjson").write_text(json.dumps(
+                        {"type": "run.preflight.completed", **doctor["preflight"]}))
+                    if case == "cancelled":
+                        raise Stop("cancelled")
+                    return data
+
+                def analyse(*_):
+                    return {"metrics": {"metric": metric}}, calls.count("run") if case == "drift" else 1
+
+                with patch.dict(kit["study"].__globals__, {
+                    "digest": lambda _: HASH, "invoke": invoke, "analyse": analyse,
+                    "verified": lambda _: None, "MIN_FREE": 0,
+                    "monitors": lambda: ["other" if case == "replaced sensor" and waits else "sensor"],
+                    "observe": lambda _: {"max_c": 46 if case == "not cooled" else 45,
+                                          "min_critical_margin_c": 10 if case == "low margin" else 11},
+                }), patch.object(kit["time"], "sleep", side_effect=waits.append):
+                    if case in ("preview", "complete"):
+                        kit["study"](args, report)
+                        self.assertEqual(report["status"], case)
+                    else:
+                        self.assertRaises(Stop, kit["study"], args, report)
+                        self.assertNotIn("summary", report)
+                n = {"preview": 0, "complete": 5, "drift": 2, "refused": 0,
+                     "cancelled": 1, "missing domains": 0, "not cooled": 0, "low margin": 0,
+                     "replaced sensor": 1}[case]
+                self.assertEqual(waits, [1800] * (1 if case == "replaced sensor" else max(n - 1, 0)))
+                self.assertEqual((calls.count("run"), calls.count("verify")), (n, n))
+
+    def test_reject_unverified_evidence(self):
+        evidence = dict(contract_checked_modules=2, sampled_metrics=23, summary_only_metrics=0,
+                        unknown_contract_modules=0, incomplete_modules=0, unattempted_modules=0,
+                        changed_comparability_modules=0, missing_comparability_records=0,
+                        cpu_allocation_gaps=0, consistent=True)
+        replay = dict(consistent=True, telemetry_recomputed=True)
+        result = dict(signature_valid=True, scores_recomputed_match=True, score_card_matched=True,
+                      evidence=evidence, event_log=replay)
+        kit["verified"](result)
+        for part in (result, evidence, replay):
+            for key, value in part.items():
+                if not isinstance(value, dict):
+                    with self.subTest(key=key), patch.dict(part, {key: not value}):
+                        self.assertRaises(Stop, kit["verified"], result)
+
+
+if __name__ == "__main__":
+    unittest.main()

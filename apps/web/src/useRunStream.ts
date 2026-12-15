@@ -19,15 +19,14 @@
 
 import { useCallback, useEffect, useMemo, useReducer, useRef } from 'react';
 import { api } from './api';
-import { EVENT_KINDS } from './types';
+import { EVENT_KINDS, PROTOCOL_VERSION } from './types';
 import type {
   CategoryScore,
   DarcEvent,
   Metric,
   ModuleResult,
-  PreflightFinding,
+  PreflightCompleted,
   ResultState,
-  RiskClass,
   RunState,
 } from './types';
 
@@ -51,15 +50,18 @@ const MAX_PENDING = 250;
 
 export interface TelemetryPoint {
   monoMs: number;
-  cpuBusy: number;
-  /** Busy CPU the agent process did not consume: competition for the measurement. */
-  cpuExternal: number;
-  cpuSteal: number;
-  load1: number;
-  memUsed: number;
-  memTotal: number;
+  cpuBusy: number | null;
+  cpuExternal: number | null;
+  cpuSteal: number | null;
+  cgroupCpus?: number;
+  throttledPeriods?: number;
+  load1: number | null;
+  memUsed: number | null;
+  memTotal: number | null;
   freqMhz: number | null;
   tempC: number | null;
+  criticalMarginC?: number;
+  partialThermals?: boolean;
 }
 
 export interface LogLine {
@@ -69,23 +71,40 @@ export interface LogLine {
   severity: 'info' | 'warning' | 'error';
 }
 
+export interface MetricRow {
+  module: string;
+  /** Samples omit cycle on the wire. Only a completed result can supply it. */
+  cycle: number | null;
+  key: string;
+  value: number;
+  unit: string;
+  summary?: Metric['summary'];
+}
+
+export function metricId(row: MetricRow): string {
+  return JSON.stringify([row.module, row.cycle, row.key]);
+}
+
+function withoutModule(live: Map<string, MetricRow>, module: string) {
+  return new Map([...live].filter(([, row]) => row.module !== module));
+}
+
 export interface RunView {
   runId: string | null;
   state: RunState | 'idle';
   connected: boolean;
+  streamClosed: boolean;
   profile: string | null;
   scoringModel: string | null;
   uncalibrated: boolean;
-  risk: RiskClass | null;
-  preflightPassed: boolean | null;
-  findings: PreflightFinding[];
-  estimatedSeconds: number | null;
+  preflight: PreflightCompleted | null;
+  incomplete: boolean;
   currentModule: string | null;
   currentPhase: string | null;
   moduleIndex: number;
   moduleTotal: number;
   progress: number;
-  liveMetrics: Map<string, { key: string; value: number; unit: string; rep: number }>;
+  liveMetrics: Map<string, MetricRow>;
   results: ModuleResult[];
   telemetry: TelemetryPoint[];
   latest: TelemetryPoint | null;
@@ -102,13 +121,12 @@ const initial: RunView = {
   runId: null,
   state: 'idle',
   connected: false,
+  streamClosed: false,
   profile: null,
   scoringModel: null,
   uncalibrated: true,
-  risk: null,
-  preflightPassed: null,
-  findings: [],
-  estimatedSeconds: null,
+  preflight: null,
+  incomplete: false,
   currentModule: null,
   currentPhase: null,
   moduleIndex: 0,
@@ -129,7 +147,7 @@ const initial: RunView = {
 
 type Action =
   | { type: 'reset'; runId: string }
-  | { type: 'connection'; connected: boolean }
+  | { type: 'connection'; connected: boolean; closed?: boolean }
   | { type: 'events'; events: DarcEvent[] };
 
 function log(state: RunView, kind: string, text: string, severity: LogLine['severity'], seq: number): LogLine[] {
@@ -142,7 +160,7 @@ function reduce(state: RunView, action: Action): RunView {
     return { ...initial, runId: action.runId, liveMetrics: new Map(), state: 'created' };
   }
   if (action.type === 'connection') {
-    return { ...state, connected: action.connected };
+    return { ...state, connected: action.connected, streamClosed: action.closed ?? false };
   }
 
   // A batch is folded into one new state, which is the whole point of
@@ -156,7 +174,13 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
   // Idempotent replay: an event already folded in is ignored, so a reconnect
   // that re-delivers the tail cannot double-count anything.
   if (event.seq <= state.lastSeq) return state;
-  const base = { ...state, lastSeq: event.seq };
+  const gap = event.seq !== state.lastSeq + 1;
+  const base = {
+    ...state,
+    lastSeq: event.seq,
+    incomplete: state.incomplete || gap,
+    liveMetrics: gap ? new Map<string, MetricRow>() : state.liveMetrics,
+  };
 
   switch (event.type) {
     case 'run.created':
@@ -172,15 +196,13 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
     case 'run.preflight.completed':
       return {
         ...base,
-        risk: event.risk,
-        preflightPassed: event.passed,
-        findings: event.findings,
-        estimatedSeconds: event.estimated_duration_s,
-        state: event.passed ? 'running' : 'failed',
+        preflight: event,
+        // Even blocked runs still publish a report and a terminal verdict.
+        state: event.passed ? 'running' : 'finalizing',
         log: log(
           state,
           event.type,
-          `${event.risk} · ${event.passed ? 'passed' : 'BLOCKED'} · ~${event.estimated_duration_s}s · ${event.estimated_bytes_written} bytes written`,
+          `${event.risk} · ${event.passed ? 'passed' : 'BLOCKED'} · ~${event.estimated_duration_s}s estimated`,
           event.passed ? 'info' : 'error',
           event.seq,
         ),
@@ -193,7 +215,8 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
       return {
         ...base,
         currentModule: event.module.id,
-        currentPhase: event.phase,
+        currentPhase: event.phase ?? null,
+        progress: 0,
         moduleIndex: event.index,
         moduleTotal: event.total,
         state: 'running',
@@ -205,27 +228,37 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
       if (event.warmup) {
         return { ...base, progress: event.module_progress };
       }
-      const liveMetrics = new Map(state.liveMetrics);
-      liveMetrics.set(event.metric_key, {
+      const liveMetrics = new Map(base.liveMetrics);
+      const row: MetricRow = {
+        module: event.module,
+        cycle: null,
         key: event.metric_key,
         value: event.value,
         unit: event.unit,
-        rep: event.rep,
-      });
+      };
+      liveMetrics.set(metricId(row), row);
       return { ...base, liveMetrics, progress: event.module_progress };
     }
 
     case 'module.telemetry': {
       const point: TelemetryPoint = {
         monoMs: event.mono_ms,
-        cpuBusy: event.cpu_busy_pct,
-        cpuExternal: event.cpu_external_busy_pct,
-        cpuSteal: event.cpu_steal_pct,
-        load1: event.load1,
-        memUsed: event.mem_used_bytes,
-        memTotal: event.mem_total_bytes,
-        freqMhz: event.cpu_freq_mhz,
-        tempC: event.cpu_temp_c,
+        cpuBusy: event.cpu_unavailable ? null : event.cpu_busy_pct,
+        cpuExternal: event.cpu_unavailable || event.cpu_external_unavailable ? null : event.cpu_external_busy_pct,
+        cpuSteal: event.cpu_unavailable ? null : event.cpu_steal_pct,
+        ...(event.cgroup_cpu && event.cgroup_cpu.elapsed_usec > 0
+          ? {
+              cgroupCpus: event.cgroup_cpu.usage_usec / event.cgroup_cpu.elapsed_usec,
+              throttledPeriods: event.cgroup_cpu.throttled_periods,
+            }
+          : {}),
+        load1: event.procfs?.load1 === false ? null : event.load1,
+        memUsed: event.procfs?.memory === false || !event.mem_total_bytes ? null : event.mem_used_bytes,
+        memTotal: event.procfs?.memory === false || !event.mem_total_bytes ? null : event.mem_total_bytes,
+        freqMhz: event.cpu_freq_mhz ?? null,
+        tempC: event.cpu_temp_c ?? null,
+        criticalMarginC: event.cpu_critical_margin_c,
+        partialThermals: event.cpu_critical_margin_partial,
       };
       const telemetry = [...state.telemetry, point];
       return {
@@ -244,13 +277,20 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
     case 'module.completed':
       return {
         ...base,
+        // A module can withhold a sample from the result. Retire all of its
+        // live rows, including keys that did not make it into the result.
+        liveMetrics: withoutModule(base.liveMetrics, event.result.module.id),
         results: [...state.results, event.result],
         log: log(state, event.type, `${event.result.module.id} · ${event.result.status}`, 'info', event.seq),
       };
 
+    case 'module.cancelled':
+      return { ...base, liveMetrics: withoutModule(base.liveMetrics, event.module.id) };
+
     case 'module.failed':
       return {
         ...base,
+        liveMetrics: withoutModule(base.liveMetrics, event.module.id),
         log: log(state, event.type, `${event.module.id}: ${event.error}`, 'error', event.seq),
       };
 
@@ -276,6 +316,8 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
         ...base,
         state: event.state,
         verdict: event.verdict.state,
+        liveMetrics: new Map(),
+        currentModule: null,
         progress: 1,
         log: log(
           state,
@@ -287,7 +329,7 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
       };
 
     case 'run.invalidated':
-      return { ...base, state: 'failed', verdict: event.verdict.state };
+      return { ...base, state: 'failed', verdict: event.verdict.state, liveMetrics: new Map(), currentModule: null };
 
     default:
       return base;
@@ -329,15 +371,16 @@ export function useRunStream() {
   }, [flush]);
 
   const connect = useCallback(
-    (runId: string) => {
+    function subscribe(runId: string, retry = true) {
       disconnect();
       pendingRef.current = [];
-      dispatch({ type: 'reset', runId });
+      if (retry) dispatch({ type: 'reset', runId });
 
       const source = new EventSource(api.eventsUrl(runId));
       sourceRef.current = source;
 
       const handle = (raw: MessageEvent<string>) => {
+        if (sourceRef.current !== source) return;
         let event: DarcEvent;
         try {
           event = JSON.parse(raw.data) as DarcEvent;
@@ -346,6 +389,7 @@ export function useRunStream() {
           // gap will be visible and a reconnect can recover it.
           return;
         }
+        if (event?.run_id !== runId || event.protocol !== PROTOCOL_VERSION || !Number.isSafeInteger(event.seq)) return;
         pendingRef.current.push(event);
 
         // A terminal event ends the stream, so there is no later flush to wait
@@ -366,7 +410,9 @@ export function useRunStream() {
         }
       };
 
-      source.onopen = () => dispatch({ type: 'connection', connected: true });
+      source.onopen = () => {
+        if (sourceRef.current === source) dispatch({ type: 'connection', connected: true });
+      };
       source.onmessage = handle;
       // The agent names every event, so named listeners are what actually fire;
       // `onmessage` is the fallback for an unnamed frame.
@@ -374,9 +420,14 @@ export function useRunStream() {
         source.addEventListener(kind, handle as EventListener);
       }
       source.onerror = () => {
-        dispatch({ type: 'connection', connected: false });
-        // EventSource reconnects on its own with Last-Event-ID, which the agent
-        // honours. Closing here would throw away that recovery path.
+        if (sourceRef.current !== source) return;
+        // Ordinary disconnects resume automatically with Last-Event-ID. A
+        // 410 for an evicted cursor permanently closes the browser stream.
+        // Retry once without a cursor. The fold discards any replay overlap
+        // and flags gaps. Never loop if the session itself has expired.
+        const closed = source.readyState === EventSource.CLOSED;
+        if (closed && retry) subscribe(runId, false);
+        else dispatch({ type: 'connection', connected: false, closed });
       };
     },
     [disconnect, flush],
@@ -392,12 +443,16 @@ export function useRunStream() {
   }, [view.state, disconnect]);
 
   const metrics = useMemo(() => {
-    const merged = new Map<string, Metric | { key: string; value: number; unit: string }>();
-    for (const live of view.liveMetrics.values()) merged.set(live.key, live);
+    const merged = new Map(view.liveMetrics);
     for (const result of view.results) {
-      for (const metric of result.metrics) merged.set(metric.key, metric);
+      for (const metric of result.metrics) {
+        const row = { ...metric, module: result.module.id, cycle: result.cycle ?? 0 };
+        merged.set(metricId(row), row);
+      }
     }
-    return Array.from(merged.values()).sort((a, b) => a.key.localeCompare(b.key));
+    return Array.from(merged.values()).sort((a, b) =>
+      a.module.localeCompare(b.module) || a.key.localeCompare(b.key) || (a.cycle ?? Infinity) - (b.cycle ?? Infinity),
+    );
   }, [view.liveMetrics, view.results]);
 
   return { view, metrics, connect, disconnect };

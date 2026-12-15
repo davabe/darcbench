@@ -39,18 +39,15 @@
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, ApiError } from './api';
-import type { MetricDelta, RunComparison, RunListEntry, RunState } from './types';
+import { api, ApiError, AUTH_HELP } from './api';
+import type { ComparedRun, MetricDelta, RunComparison, RunListEntry, RunState, WebOffer } from './types';
+import { formatMeasurements } from './format';
 
 /**
  * Run states that can appear in the picker.
  *
- * A comparison is answered from the run index, and a run enters the index when
- * its result bundle is written - so only a run that has finished can be one
- * side of one. `failed` and `cancelled` are offered alongside `completed`
- * deliberately: both still produce a bundle, both are indexed, and a partial
- * run is often exactly what an operator wants to look at. Their result state is
- * shown in the option itself so nobody picks one without seeing what it is.
+ * The agent rereads both signed bundles. A failed or cancelled run can
+ * still have a bundle with useful raw observations.
  */
 const COMPARABLE_STATES: readonly RunState[] = ['completed', 'failed', 'cancelled'];
 
@@ -81,26 +78,9 @@ function describeFailure(caught: unknown, fallback: string): string {
     );
   }
   if (caught instanceof ApiError && caught.status === 401) {
-    return 'Not authenticated. Open the URL the agent printed, including its ?token= parameter.';
+    return AUTH_HELP;
   }
   return caught instanceof Error ? caught.message : fallback;
-}
-
-/**
- * A measurement, printed at a precision that suits its magnitude.
- *
- * One column carries a 0.41 ms fsync and a 12 400 MB/s sequential read. A fixed
- * two decimals renders the first as `0.41` and the second as `12400.00`, which
- * is four digits of noise on one row and a loss of everything interesting on
- * the other. This is presentation only: the value in the bundle is what is
- * true, and the ratio beside it is computed from the full-precision number.
- */
-function formatMeasurement(value: number): string {
-  const magnitude = Math.abs(value);
-  if (magnitude !== 0 && (magnitude < 0.001 || magnitude >= 1e7)) return value.toExponential(2);
-  if (magnitude >= 1000) return value.toFixed(0);
-  if (magnitude >= 1) return value.toFixed(2);
-  return value.toFixed(4);
 }
 
 function formatTimestamp(iso: string | null | undefined): string {
@@ -196,30 +176,35 @@ function ChangeCell({ reading }: { reading: ChangeReading }) {
 }
 
 interface ComparisonTally {
-  readonly rows: readonly (MetricDelta & { readonly reading: ChangeReading })[];
+  readonly rows: readonly (MetricDelta & {
+    readonly reading: ChangeReading | null;
+    readonly values: readonly string[];
+  })[];
   readonly better: number;
   readonly worse: number;
   readonly unchanged: number;
 }
 
 /**
- * Reads every ratio once, and orders the table worst change first.
- *
- * The agent returns the metrics in key order, which is the right order for
- * looking one of them up and the wrong order for the question a comparison is
- * opened to answer. "What got worse" is why anyone runs this, so the largest
- * regression is the first row; the caption says so, because an order that
- * changes meaning silently is worse than an arbitrary one.
+ * Show the largest eligible regression first. Keep the remaining raw
+ * measurements in their original key order, outside the directional tally.
  */
-function tally(metrics: MetricDelta[]): ComparisonTally {
+function tally(metrics: MetricDelta[], comparable: boolean): ComparisonTally {
   const rows = metrics
-    .map((metric) => ({ ...metric, reading: readChange(metric.ratio) }))
-    .sort((a, b) => a.reading.percent - b.reading.percent);
+    .map((metric) => ({
+      ...metric,
+      values: formatMeasurements(metric.baseline, metric.candidate),
+      reading: comparable && metric.change_available ? readChange(metric.ratio) : null,
+    }))
+    .sort((a, b) => {
+      if (!a.reading) return b.reading ? 1 : 0;
+      return b.reading ? a.reading.percent - b.reading.percent : -1;
+    });
   return {
     rows,
-    better: rows.filter((row) => row.reading.word === 'better').length,
-    worse: rows.filter((row) => row.reading.word === 'worse').length,
-    unchanged: rows.filter((row) => row.reading.word === 'no change').length,
+    better: rows.filter((row) => row.reading?.word === 'better').length,
+    worse: rows.filter((row) => row.reading?.word === 'worse').length,
+    unchanged: rows.filter((row) => row.reading?.word === 'no change').length,
   };
 }
 
@@ -231,16 +216,24 @@ function TotalChangeTile({ comparison }: { comparison: RunComparison }) {
   // A total is missing whenever a run produced no score - an invalid run, or one
   // whose modules all failed. Saying so is the finding; printing a change
   // against nothing would not be.
-  if (baseline === null || candidate === null || baseline <= 0) {
+  if (baseline === null || candidate === null || baseline <= 0 || candidate <= 0) {
     return (
       <div className="tile">
         <div className="tile-label">Total score change</div>
         <div className="tile-value">—</div>
         <div className="muted">
-          At least one of these runs has no positive total score, so there is no change to state.
-          The metric rows below are unaffected: they are raw measurements and do not depend on the
-          scoring model having produced a total.
+          At least one run has no positive total score.
         </div>
+      </div>
+    );
+  }
+
+  if (!comparison.comparable || comparison.comparability_status !== 'comparable' || comparison.metrics.length === 0) {
+    return (
+      <div className="tile">
+        <div className="tile-label">Total score change</div>
+        <div className="tile-value">—</div>
+        <div className="muted">A score change requires comparable runs with shared metrics.</div>
       </div>
     );
   }
@@ -253,104 +246,127 @@ function TotalChangeTile({ comparison }: { comparison: RunComparison }) {
     <div className="tile">
       <div className="tile-label">Total score change</div>
       <div className={`tile-value ${reading.toneClass}`}>{reading.text}</div>
+      <div className="muted">{reading.word}</div>
+    </div>
+  );
+}
+
+function RunTile({ role, run }: { role: string; run: ComparedRun }) {
+  const workload = run.workload_profile && run.workload_profile !== run.profile;
+  return (
+    <div className="tile">
+      <div className="tile-label">{role}</div>
+      <div className="tile-value">{run.total_score === null ? '—' : Math.round(run.total_score)}</div>
       <div className="muted">
-        {reading.word}
-        {comparison.comparable
-          ? ''
-          : ' — these runs are labelled not directly comparable above, and a score difference is' +
-            ' the first thing that becomes meaningless when they are.'}
+        {run.profile}{workload && ` · ${run.workload_profile}`}
+        {run.cycle_target_minutes != null && ` · ${run.cycle_target_minutes} min target`}
+        {' · '}{formatTimestamp(run.finished_at)}
+      </div>
+      <div className="muted">
+        {run.scoring_model}{run.uncalibrated && ' · provisional'}
+        {run.total_score !== null && !run.total_is_standard && ' · nonstandard total'}
+      </div>
+      <div className="muted">Offline verdict · {run.result_state}</div>
+      <div className="muted">
+        <code>{run.run_id}</code>
       </div>
     </div>
   );
 }
 
-function RunTile({
-  role,
-  runId,
-  profile,
-  finishedAt,
-  totalScore,
-}: {
-  role: string;
-  runId: string;
-  profile: string;
-  finishedAt: string;
-  totalScore: number | null;
-}) {
+function Offer({ label, load, precise }: { label: string; load: WebOffer | null; precise: boolean }) {
+  if (!load) return <div>{label} offer unavailable</div>;
+  const rate = precise ? String(load.offered_rate_per_s) : load.offered_rate_per_s.toFixed(2);
+  const successes = load.successes_min === load.successes_max
+    ? load.successes_min
+    : `${load.successes_min}–${load.successes_max}`;
   return (
-    <div className="tile">
-      <div className="tile-label">{role}</div>
-      <div className="tile-value">{totalScore === null ? '—' : Math.round(totalScore)}</div>
-      <div className="muted">
-        {profile} · {formatTimestamp(finishedAt)}
-      </div>
-      {/* The full id, not the short one: this is the value that identifies the
-          run in the bundle, in the CLI and in a bug report. */}
-      <div className="muted">
-        <code>{runId}</code>
-      </div>
+    <div>
+      {label} · {rate} requests/s ({(load.load_share * 100).toFixed(2)}% of capacity)
+      {' · '}{successes} successes per measured window
+    </div>
+  );
+}
+
+function WebLatencyOffers({ comparison }: { comparison: RunComparison }) {
+  const { baseline, candidate } = comparison.web_latency ?? { baseline: null, candidate: null };
+  if (!baseline && !candidate && !comparison.metrics.some((row) =>
+    row.module === 'web.static' && row.metric_key.startsWith('latency.')
+  )) return null;
+  const matched = baseline && candidate && baseline.offered_rate_per_s === candidate.offered_rate_per_s
+    && baseline.load_share === candidate.load_share;
+  const roundedTie = !!baseline && !!candidate && baseline.offered_rate_per_s !== candidate.offered_rate_per_s
+    && baseline.offered_rate_per_s.toFixed(2) === candidate.offered_rate_per_s.toFixed(2);
+  return (
+    <div className="banner" role="note" aria-label="Web latency">
+      <strong>Web latency under load</strong>
+      <Offer label="Baseline" load={baseline} precise={roundedTie} />
+      <Offer label="Candidate" load={candidate} precise={roundedTie} />
+      {!matched && (
+        <p>Latency changes require matching offered rates and capacity shares.
+          The Web score can include latency at each run’s own load.</p>
+      )}
     </div>
   );
 }
 
 function ComparisonResult({ comparison }: { comparison: RunComparison }) {
+  const comparable = comparison.comparable && comparison.comparability_status === 'comparable' && comparison.metrics.length > 0;
   const { rows, better, worse, unchanged } = useMemo(
-    () => tally(comparison.metrics),
-    [comparison.metrics],
+    () => tally(comparison.metrics, comparable),
+    [comparison.metrics, comparable],
   );
+  const eligible = better + worse + unchanged;
 
   return (
     <>
       {/* First, above everything it qualifies. A reader who scrolls to the
           table and stops must not be able to miss the reason the numbers in it
           are not what they look like. */}
-      {comparison.incomparable_reasons.length > 0 ? (
+      {comparison.comparability_status === 'incomparable' ? (
         <div className="banner" role="note">
-          <strong>Not directly comparable.</strong> The comparison below is still real — these are
-          the measurements both runs produced — but part of the difference is the difference between
-          the runs themselves, not between the machine at two points in time:
+          <strong>Not directly comparable.</strong> Differences in the run conditions may affect the measurements.
           <ul className="reasons">
-            {comparison.incomparable_reasons.map((reason) => (
+            {[...comparison.incomparable_reasons, ...comparison.comparability_unknown_reasons].map((reason) => (
+              <li key={reason}>{reason}</li>
+            ))}
+          </ul>
+        </div>
+      ) : !comparable ? (
+        <div className="banner" role="note">
+          <strong>Comparability unknown.</strong> There is insufficient evidence to compare these runs directly.
+          <ul className="reasons">
+            {comparison.comparability_unknown_reasons.map((reason) => (
               <li key={reason}>{reason}</li>
             ))}
           </ul>
         </div>
       ) : (
         <p className="muted">
-          Same machine, profile, scoring model and agent build: the agent found nothing that would
-          make these two runs disagree for a reason other than the machine.
+          These runs pass the agent’s comparability checks. Matching recorded conditions cannot
+          establish machine identity or explain the cause of a change.
         </p>
       )}
 
       <div className="tile-grid">
-        <RunTile
-          role="Baseline total"
-          runId={comparison.baseline.run_id}
-          profile={comparison.baseline.profile}
-          finishedAt={comparison.baseline.finished_at}
-          totalScore={comparison.baseline.total_score}
-        />
-        <RunTile
-          role="Candidate total"
-          runId={comparison.candidate.run_id}
-          profile={comparison.candidate.profile}
-          finishedAt={comparison.candidate.finished_at}
-          totalScore={comparison.candidate.total_score}
-        />
+        <RunTile role="Baseline total" run={comparison.baseline} />
+        <RunTile role="Candidate total" run={comparison.candidate} />
         <TotalChangeTile comparison={comparison} />
       </div>
 
+      <WebLatencyOffers comparison={comparison} />
+
       <p className="muted">
-        Change is <strong>direction-adjusted</strong>: a positive change always means the candidate
-        did better, whichever way the metric runs. A throughput that rose and a latency that fell
-        both read as a gain, so no row has to be reinterpreted against the meaning of its unit.
-        {rows.length > 0 && (
+        {comparable ? (
           <>
-            {' '}
-            {rows.length} {rows.length === 1 ? 'metric' : 'metrics'} lined up — {better} better,{' '}
-            {worse} worse, {unchanged} unchanged — largest regression first.
+            Changes are <strong>direction-adjusted</strong>. Positive values indicate higher throughput
+            or lower latency. These percentages describe the observed values without testing statistical
+            significance.{' '}
+            {eligible} {eligible === 1 ? 'metric' : 'metrics'} lined up — {better} better,{' '}
+            {worse} worse, {unchanged} unchanged at the displayed precision.
+            {eligible < rows.length && ' Other rows show raw measurements only.'}
           </>
-        )}
+        ) : 'Raw measurements are shown for inspection. Changes require comparable runs.'}
       </p>
 
       <div className="table-scroll">
@@ -374,13 +390,7 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
             {rows.length === 0 && (
               <tr>
                 <td colSpan={5} className="muted">
-                  No metric appears in both runs as a positive measurement, so there is nothing to
-                  line up.
-                  {comparison.unmatched.length > 0
-                    ? ' Every metric either run did produce is named below, under “Not compared”.'
-                    : ' Neither run left any metric in the index, which usually means both bundles' +
-                      ' were written by an agent that did not index metrics, or that every module' +
-                      ' failed.'}
+                  No shared metric has compatible positive measurements.
                 </td>
               </tr>
             )}
@@ -391,10 +401,10 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
                     {row.module}/{row.metric_key}
                   </code>
                 </td>
-                <td className="num">{formatMeasurement(row.baseline)}</td>
-                <td className="num">{formatMeasurement(row.candidate)}</td>
+                <td className="num">{row.values[0]}</td>
+                <td className="num">{row.values[1]}</td>
                 <td className="num">
-                  <ChangeCell reading={row.reading} />
+                  {row.reading ? <ChangeCell reading={row.reading} /> : '—'}
                 </td>
                 <td>{row.unit}</td>
               </tr>
@@ -426,10 +436,8 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
       )}
 
       <p className="muted">
-        Only the first cycle of each run is compared. A cycling profile’s later cycles measure a
-        machine that has already been under load for an hour, so lining cycle 7 of one run up
-        against cycle 2 of another would compare two different questions; what an endurance run
-        retained is its own published number.
+        Metric rows compare the first cycle of each run. For cycling profiles the total score can
+        reflect a later cycle. See each report for sustained performance.
       </p>
     </>
   );
@@ -521,14 +529,12 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
     );
   }, [selectable]);
 
-  // A displayed comparison belongs to the pair that produced it, so changing
-  // either side clears it rather than leaving numbers under freshly changed
-  // labels. Bumping the ticket in the same place means an in-flight request for
-  // the old pair is discarded when it lands.
+  // A refresh can replace the contents of either bundle without changing
+  // its run ID. Discard both displayed and pending results on each reload.
   useEffect(() => {
     requestTicket.current += 1;
     setComparison({ status: 'idle' });
-  }, [baselineId, candidateId]);
+  }, [baselineId, candidateId, completedRunId, reloads]);
 
   const compare = useCallback(async () => {
     if (!baselineId || !candidateId || baselineId === candidateId) return;

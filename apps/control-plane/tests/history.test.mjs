@@ -56,6 +56,72 @@ test('one usable record still prints and missing totals stay unranked', t => {
   assert.ok(!get('provenance').textContent.includes('invalid_signature'));
 });
 
+test('repeated inputs and rejected records keep their ordinals outside the selector', t => {
+  const a = { ...run('a'), input: 1 };
+  const duplicate = { id: a.id, input: 2, status: 'duplicate' };
+  const rejected = { input: 3, status: 'rejected', error: 'unreadable' };
+  const { get } = page(t, [a, duplicate, rejected]);
+  assert.equal(get('pair').disabled, true);
+  assert.equal(get('a').length, 1);
+  assert.match(get('rows').textContent, /#2.*duplicate.*#3.*unreadable/);
+  assert.match(get('count').textContent, /1 .*3/);
+  assert.ok(!get('provenance').textContent.includes('#2'));
+});
+
+test('only distinct unambiguous identities enter comparisons and print output', t => {
+  const a = run('a'), b = run('b');
+  const conflict = { id: run('c').id, status: 'conflict' };
+  const { get } = page(t, [a, { id: a.id, status: 'duplicate' }, b, conflict, conflict]);
+  assert.equal(get('b').length, 2);
+  get('pair').click();
+  const print = get('provenance').textContent;
+  assert.ok(print.includes(a.id) && print.includes(b.id) && !print.includes(conflict.id));
+  assert.match(get('rows').textContent, /conflict/);
+});
+
+test('module coverage distinguishes missing checks from zero and follows both records', t => {
+  const a = { ...run('a'), checked: 0, unknown: 5, incomplete: 6, unattempted: 0, unverified: 5,
+    changed: 2, cpuAllocationGaps: 1, storageTails: 0, cacheLatencies: 1, networkPaths: 4,
+    systemInventoryGaps: 2,
+    storageTargets: 3, shortStorageTails: 1, idleWebWindows: 5, webLatencies: 2 };
+  const b = { ...run('b'), checked: null };
+  const { get } = page(t, [a, b]);
+  const evidence = () => get('evidence').textContent;
+  assert.match(evidence(), /0 checked, 5 unknown contract, 6 incomplete, 0 unattempted/);
+  assert.match(evidence(), /without verified comparison facts · 5/);
+  assert.match(evidence(), /changed settings across cycles · 2/);
+  assert.match(evidence(), /Reported CPU allocation gaps · 1/);
+  assert.match(evidence(), /Other relevant inventory gaps · 2/);
+  assert.match(evidence(), /Storage attempts without a verified device · 3/);
+  assert.match(evidence(), /QD1 p99 series below 100 operations per repetition · 1/);
+  assert.match(evidence(), /Module attempts without verified comparison facts · 5/);
+  assert.match(evidence(), /Storage tails 0, cache latencies 1, network paths 4/);
+  assert.match(evidence(), /Web capacity windows with no requests dispatched · 5/);
+  assert.match(evidence(), /Web latencies 2/);
+  assert.doesNotMatch(evidence(), /unavailable/);
+  get('pair').click();
+  assert.match(evidence(), /5 unknown contract.*B · PARTIAL.*contract coverage unavailable/);
+  assert.match(evidence(), /B · PARTIAL.*Storage tails —, cache latencies —, network paths —/);
+  assert.match(evidence(), /B · PARTIAL.*Web latencies —/);
+  assert.match(evidence(), /B · PARTIAL.*Reported CPU allocation gaps · —/);
+  assert.match(evidence(), /B · PARTIAL.*Other relevant inventory gaps · —/);
+  assert.match(evidence(), /B · PARTIAL.*without a verified device · —/);
+  assert.match(evidence(), /B · PARTIAL.*below 100 operations per repetition · —/);
+  assert.match(evidence(), /A dash means the check is unavailable/);
+  assert.doesNotMatch(evidence(), /null|undefined/);
+});
+
+test('older jobs preserve each available count without treating missing checks as zero', t => {
+  const { get } = page(t, [{ ...run('a'), sampled: null, summaries: 7, storageTails: 2,
+    cacheLatencies: -1, networkPaths: null, unverified: 4 }]);
+  const text = get('evidence').textContent;
+  assert.match(text, /— metrics with samples, 7 summary only/);
+  assert.match(text, /without verified comparison facts · 4/);
+  assert.match(text, /Storage tails 2, cache latencies —, network paths —/);
+  assert.match(text, /Web capacity windows with no requests dispatched · —/);
+  assert.doesNotMatch(text, /null|undefined/);
+});
+
 test('no processed rows leaves the index visible without a print action', t => {
   const { get } = page(t, [{ status: 'rejected', error: 'invalid_signature' }]);
   assert.ok(get('board').hidden && get('print').hidden);

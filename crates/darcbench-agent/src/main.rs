@@ -3,12 +3,15 @@
 //! See `docs/ARCHITECTURE.md` for how the pieces fit together and
 //! `docs/THREAT-MODEL.md` for why the server is shaped the way it is.
 
+mod artifacts;
 mod cli;
 mod config;
 mod connected;
+mod evidence_cost;
 mod external;
 mod follow;
 mod index;
+mod memory_scope;
 mod preflight;
 mod proxy;
 mod runner;
@@ -16,14 +19,17 @@ mod server;
 mod tui;
 mod ui;
 
+use std::future::{Future, IntoFuture};
+use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use darcbench_inventory::{Inventory, RedactionPolicy};
-use darcbench_protocol::{Profile, RunState, ENDURANCE_MAX_MINUTES, ENDURANCE_MIN_MINUTES};
+use darcbench_inventory::{memory::format_bytes as human_bytes, Inventory, RedactionPolicy};
+use darcbench_protocol::RunState;
 use darcbench_report::{verify_offline, AgentKey};
+use tokio_util::sync::CancellationToken;
 
 use cli::{Cli, Command, ProxyCommand, Style};
 use config::{AccessToken, AgentConfig};
@@ -42,7 +48,7 @@ fn main() -> Result<()> {
     match exit {
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!("darcbench: {error:#}");
+            let _ = writeln!(io::stderr(), "darcbench: {error:#}");
             std::process::exit(1);
         }
     }
@@ -82,26 +88,37 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             println!("{output}");
             Ok(0)
         }
-        Some(Command::Doctor) => doctor(&cli, &style, &state_dir),
+        Some(Command::Doctor(args)) => {
+            doctor(&cli, &style, &state_dir, runner::RunPlan::from_cli(args)?)
+        }
         Some(Command::Inspect { include_sensitive }) => inspect(&cli, include_sensitive),
-        Some(Command::Serve { port, bind, token }) => {
-            serve(&cli, &style, state_dir, port, &bind, token).await
+        Some(Command::Serve {
+            port,
+            bind,
+            token,
+            token_file,
+        }) => {
+            let fixed = match (token, token_file) {
+                (None, Some(path)) => {
+                    Some(AccessToken::read_file(&path).context("could not load --token-file")?)
+                }
+                (Some(value), None) => Some(AccessToken::configured(value)?),
+                (None, None) => None,
+                (Some(_), Some(_)) => anyhow::bail!("supply only one dashboard credential"),
+            };
+            serve(&cli, &style, state_dir, port, &bind, fixed).await
         }
         Some(Command::Run {
-            profile,
-            modules,
+            plan,
             force,
-            duration_minutes,
             output,
         }) => {
             run(
                 &cli,
                 &style,
                 state_dir,
-                &profile,
-                modules,
+                runner::RunPlan::from_cli(plan)?,
                 force,
-                duration_minutes,
                 output,
             )
             .await
@@ -129,10 +146,19 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
         }
         Some(Command::WebDrive {
             ticket,
+            shape,
             rate,
             seconds,
             connections,
-        }) => external::web_drive(&cli, &style, &ticket, rate, seconds, connections),
+        }) => external::web_drive(
+            &cli,
+            &style,
+            &ticket,
+            shape.as_deref(),
+            rate,
+            seconds,
+            connections,
+        ),
         Some(Command::Status { limit }) => status(&cli, &style, &state_dir, limit),
         Some(Command::Compare {
             baseline,
@@ -152,8 +178,12 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             },
             confirm,
         ),
-        Some(Command::Report { run_id, html }) => report(&cli, &state_dir, run_id, html),
-        Some(Command::Verify { path }) => verify(&cli, &style, &path),
+        Some(Command::Report {
+            run_id,
+            html,
+            diagnostics,
+        }) => report(&cli, &state_dir, run_id, html, diagnostics),
+        Some(Command::Verify { path, events }) => verify(&cli, &style, &path, events.as_deref()),
         Some(Command::Uninstall { confirm }) => uninstall(&cli, &style, &state_dir, confirm),
     }
 }
@@ -279,39 +309,22 @@ fn print_welcome(style: &Style, state_dir: &std::path::Path) {
     println!();
 }
 
-/// Bytes in the largest unit that keeps the number readable.
-///
-/// An operator deciding whether to let a benchmark write to their production
-/// disk should not have to count digits in `2147483648`.
-fn human_bytes(bytes: u64) -> String {
-    const UNITS: [(&str, u64); 3] = [("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)];
-    for (label, scale) in UNITS {
-        if bytes >= scale {
-            return format!("{:.1} {label}", bytes as f64 / scale as f64);
-        }
-    }
-    format!("{bytes} bytes")
-}
-
-fn doctor(cli: &Cli, style: &Style, state_dir: &std::path::Path) -> Result<i32> {
+fn doctor(
+    cli: &Cli,
+    style: &Style,
+    state_dir: &std::path::Path,
+    plan: runner::RunPlan,
+) -> Result<i32> {
     let inventory = Inventory::collect();
     let registry = darcbench_modules::Registry::builtin();
-    let modules = registry.modules_for_profile(Profile::Quick);
-    let params = darcbench_modules::ModuleParams::for_profile(Profile::Quick);
-
-    let result = preflight::run(&preflight::PreflightInput {
-        inventory: &inventory,
-        registry: &registry,
-        modules: &modules,
-        profile: Profile::Quick,
-        params: &params,
-        state_dir,
-        force: false,
-        cycle_target: Profile::Quick
-            .cycle_target_minutes()
-            .map(|m| std::time::Duration::from_secs(u64::from(m) * 60)),
-    });
-
+    let thermals = darcbench_inventory::TelemetrySampler::new().cpu_thermals();
+    let (result, params) = plan.preview_with_params(&registry, state_dir, &inventory, thermals);
+    let temperature = thermals.cpu_temp_c;
+    let memory_plan = plan
+        .modules()
+        .iter()
+        .any(|id| id.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID)
+        .then(|| memory_scope::MemoryScope::observe(&inventory.cpu, &params));
     if cli.json {
         println!(
             "{}",
@@ -321,6 +334,20 @@ fn doctor(cli: &Cli, style: &Style, state_dir: &std::path::Path) -> Result<i32> 
                 "ui_bundled": ui::has_bundled_ui(),
                 "scoring_model": darcbench_scoring::SCORING_MODEL_VERSION,
                 "scoring_calibrated": false,
+                "profile": plan.profile(),
+                "workload_profile": plan.workload(),
+                "cpu_temp_c": temperature,
+                "cpu_critical_margin_c": thermals.cpu_critical_margin_c,
+                "cpu_critical_margin_partial": thermals.cpu_critical_margin_partial,
+                "effective_cpus": inventory.cpu.logical_cpus,
+                "worker_limit": inventory.cpu.logical_cpus,
+                "affinity_cpus": inventory.cpu.affinity_cpu_count,
+                "proc_stat_cpus": inventory.cpu.proc_stat_cpu_count,
+                "cgroup_cpu_quota": inventory.platform.cgroup_cpu_limit,
+                "cgroup_cpu_budgets": inventory.platform.cgroup_cpu_budgets,
+                "memory_capacity": inventory.memory_capacity(),
+                "memory_plan": memory_plan,
+                "modules": plan.modules(),
                 "preflight": result,
                 "gaps": inventory.gaps,
             }))?
@@ -363,19 +390,31 @@ fn doctor(cli: &Cli, style: &Style, state_dir: &std::path::Path) -> Result<i32> 
     println!("  {}", heading(style, "MACHINE"));
     row("scope", &format!("{:?}", inventory.platform.scope));
     row("cpu", inventory.cpu.model.as_deref().unwrap_or("unknown"));
-    row("logical cpus", &inventory.cpu.logical_cpus.to_string());
+    row("worker limit", &inventory.cpu.logical_cpus.to_string());
+    let count = |n: Option<usize>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
+    row("affinity cpus", &count(inventory.cpu.affinity_cpu_count));
+    row("counter cpus", &count(inventory.cpu.proc_stat_cpu_count));
+    row("cpu quota", &inventory.cpu_quota_description());
     row(
-        "memory",
-        &format!(
-            "{:.1} GiB",
-            inventory.memory.total_bytes as f64 / 1024.0_f64.powi(3)
-        ),
+        "cpu temperature",
+        &temperature
+            .map(|value| format!("{value:.1} °C"))
+            .unwrap_or_else(|| "unavailable".into()),
     );
+    if let Some(margin) = thermals.cpu_critical_margin_c {
+        row(
+            "critical margin",
+            &format!("{margin:.1} °C (lowest paired sensor)"),
+        );
+    }
+    for (label, value) in inventory.memory_capacity().labels() {
+        row(label, &value);
+    }
     println!();
 
     println!(
         "  {}  {}",
-        heading(style, "A QUICK RUN WOULD COST"),
+        heading(style, "PLANNED RUN"),
         style.dim("(this is an estimate, nothing has run)")
     );
     // Risk is the field an operator decides on, so it carries the only colour
@@ -387,13 +426,62 @@ fn doctor(cli: &Cli, style: &Style, state_dir: &std::path::Path) -> Result<i32> 
         darcbench_protocol::events::RiskClass::HeavyLoad => style.yellow(&risk),
         _ => style.red(&risk),
     };
+    row("profile", plan.profile().as_str());
+    row("workload", plan.workload().as_str());
+    row(
+        "modules",
+        &plan
+            .modules()
+            .iter()
+            .map(|id| id.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
     row("risk class", &risk_painted);
+    if let Some(memory) = memory_plan {
+        row(
+            "memory buffers",
+            &format!(
+                "{} single, {} × {} multi",
+                human_bytes(memory.single_bytes),
+                memory.threads,
+                human_bytes(memory.multi_bytes_per_thread)
+            ),
+        );
+        match memory.cache_review {
+            Some(r) => {
+                row(
+                    "LLC domains",
+                    &format!(
+                        "{} visible, up to {} at once",
+                        r.last_level_domains,
+                        human_bytes(r.concurrent_llc_bytes)
+                    ),
+                );
+                if r.multi_small || r.single_small || r.cache_may_spill {
+                    row(
+                        "cache scope",
+                        "working sets may cross their intended cache boundaries",
+                    );
+                }
+            }
+            None => row("LLC domains", "unavailable · cache coverage uncertain"),
+        }
+    }
     row("time", &format!("~{} s", result.estimated_duration_s));
     // Space and wear are different costs and both belong on this screen: the
     // first is what has to be free, the second is flash endurance spent
     // permanently. `docs/BENCHMARK-METHODOLOGY.md` requires both before a
     // storage run.
     row("disk space", &human_bytes(result.estimated_bytes_written));
+    row(
+        "peak memory",
+        &human_bytes(result.estimated_peak_memory_bytes),
+    );
+    row(
+        "HTTP response limit",
+        &human_bytes(result.estimated_network_bytes),
+    );
     if result.estimated_write_volume_bytes > 0 {
         row(
             "disk writes",
@@ -482,6 +570,7 @@ fn inspect(cli: &Cli, include_sensitive: bool) -> Result<i32> {
         darcbench_inventory::redact::with_policy(policy, || serde_json::to_value(&inventory))?;
     let payload = serde_json::json!({
         "inventory": value,
+        "memory_capacity": inventory.memory_capacity(),
         "redacted": !include_sensitive,
         "performance_digest": inventory.performance_digest(),
     });
@@ -499,7 +588,7 @@ async fn serve(
     state_dir: std::path::PathBuf,
     port: u16,
     bind: &str,
-    token: Option<String>,
+    token: Option<AccessToken>,
 ) -> Result<i32> {
     let port = config::validate_port(port).map_err(|e| anyhow::anyhow!(e))?;
     let ip: IpAddr = bind
@@ -517,23 +606,24 @@ async fn serve(
         );
     }
 
-    std::fs::create_dir_all(&state_dir)
-        .with_context(|| format!("could not create {}", state_dir.display()))?;
+    config::prepare_state_dir(&state_dir).context("refusing unsafe agent state directory")?;
+    let _state = artifacts::state_lock(&state_dir, false)?;
     let key = Arc::new(
         AgentKey::load_or_create(&state_dir.join("agent.key"))
             .context("could not load or create the agent signing key")?,
     );
+    config::mark_state_dir(&state_dir).context("could not mark the agent state directory")?;
 
+    let generated = token.is_none();
     let access_token = match token {
-        Some(value) if value.len() >= 32 => AccessToken::from_string(value),
-        Some(_) => anyhow::bail!("--token must be at least 32 characters"),
+        Some(value) => value,
         None => AccessToken::generate().context("could not generate an access token")?,
     };
 
     let config = AgentConfig {
         bind: address,
         state_dir: state_dir.clone(),
-        token: access_token.clone(),
+        bootstrap: generated.then(|| access_token.clone()),
         non_loopback_requested: !ip.is_loopback(),
     };
     tracing::info!(
@@ -548,162 +638,193 @@ async fn serve(
     // drops rows for directories an operator has deleted by hand.
     manager.reconcile_index();
     let app = server::router(server::AppState {
-        manager,
+        manager: manager.clone(),
         token: access_token,
+        session: AccessToken::generate().context("could not generate a read-only session")?,
         loopback_only: config.is_loopback(),
     });
 
+    let signal = shutdown_signal().context("could not register dashboard shutdown signals")?;
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .with_context(|| format!("could not bind {address}"))?;
 
+    let mut out = io::stdout();
     if cli.json {
-        println!(
+        writeln!(
+            out,
             "{}",
             serde_json::to_string(&serde_json::json!({
                 "listening": address.to_string(),
                 "url": config.dashboard_url(),
+                "token_generated": generated,
                 "loopback_only": config.is_loopback(),
                 "ui_bundled": ui::has_bundled_ui(),
             }))?
-        );
+        )?;
     } else {
-        println!("{}", style.bold("DARC//BENCH agent"));
-        println!();
-        println!("  Open: {}", style.cyan(&config.dashboard_url()));
-        println!();
+        writeln!(out, "{}", style.bold("DARC//BENCH agent"))?;
+        writeln!(out)?;
+        writeln!(out, "  Dashboard  {}", style.cyan(&config.dashboard_url()))?;
+        if !generated {
+            writeln!(
+                out,
+                "  Append #token= with your URL-encoded fixed token in a trusted browser."
+            )?;
+        }
+        writeln!(out)?;
         if config.is_loopback() {
-            println!(
+            writeln!(
+                out,
                 "  {}",
                 style.dim("Bound to loopback. From another machine, forward the port:")
-            );
-            println!(
+            )?;
+            writeln!(
+                out,
                 "  {}",
                 style.dim(&format!(
                     "    ssh -N -L {port}:127.0.0.1:{port} user@this-server"
                 ))
-            );
+            )?;
         } else {
-            println!(
+            writeln!(
+                out,
                 "  {} bound to {ip}, which is reachable beyond this machine.",
                 style.yellow("WARNING:")
-            );
-            println!(
+            )?;
+            writeln!(
+                out,
                 "  {}",
                 style.yellow(
                     "  The token is the only thing protecting it and it travels in clear over \
                      plain HTTP. Put it behind TLS, or prefer an SSH tunnel to loopback."
                 )
-            );
+            )?;
         }
-        println!();
-        println!(
+        writeln!(out)?;
+        writeln!(
+            out,
             "  {}",
             style.dim("Ctrl-C to stop. No benchmark starts until you ask for one.")
-        );
+        )?;
     }
-
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("the dashboard server stopped unexpectedly")?;
+    let drain = CancellationToken::new();
+    let server = axum::serve(listener, app)
+        .with_graceful_shutdown(drain.clone().cancelled_owned())
+        .into_future();
+    tokio::pin!(server);
+    let stop = async {
+        signal.await;
+        drain.cancel();
+    };
+    // A live SSE stream may itself be waiting for the terminal run event.
+    // Give slow connections a bounded grace period only after workload cleanup.
+    let result = match supervise(&manager, stop, &mut server).await {
+        Some(result) => result,
+        None => tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .context("dashboard connections did not close within the shutdown grace period")?,
+    };
+    result.context("the dashboard server stopped unexpectedly")?;
 
     if !cli.json {
-        println!(
-            "\n{}",
-            style.dim("Agent stopped. Temporary state cleaned up.")
-        );
+        writeln!(out, "\n{}", style.dim("Agent stopped."))?;
     }
     Ok(0)
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut signal) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            signal.recv().await;
+/// Register both handlers synchronously before any workload can start.
+#[cfg(unix)]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
         }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    })
+}
 
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+#[cfg(not(unix))]
+fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+    Ok(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+}
+
+/// A signal, a failed terminal and a stopped dashboard all require the same
+/// cleanup. Keep the state lease until the worker reports a terminal state.
+async fn supervise<T>(
+    manager: &RunManager,
+    signal: impl Future<Output = ()>,
+    task: impl Future<Output = T>,
+) -> Option<T> {
+    let result = tokio::select! {
+        () = signal => None,
+        result = task => Some(result),
+    };
+    manager.shutdown().await;
+    result
+}
+
+fn write_score_summary(
+    out: &mut impl Write,
+    scores: &darcbench_scoring::ScoreCard,
+) -> io::Result<()> {
+    use darcbench_report::score_notes;
+
+    if scores.uncalibrated {
+        writeln!(
+            out,
+            "  Provisional scores · {} is uncalibrated",
+            scores.scoring_model
+        )?;
+    }
+    writeln!(out, "  {}", score_notes::coverage(scores))?;
+    for (key, value) in &scores.facets {
+        writeln!(out, "  {key:<12} {value:.0}  derived facet")?;
+    }
+    for category in &scores.categories {
+        writeln!(
+            out,
+            "  {:<12} {:.0}  {}",
+            category.key.key(),
+            category.score,
+            score_notes::weight(scores, category),
+        )?;
+    }
+    writeln!(out, "  stability    {}", score_notes::stability(scores))?;
+    if let Some(uncapped) = scores.uncapped_total.filter(|_| scores.weak_link_applied) {
+        writeln!(out, "  before cap   {uncapped:.2}  weak-link cap applied")?;
+    }
+    match scores.total {
+        Some(total) => writeln!(out, "  total        {total:.0}"),
+        None => writeln!(out, "  total        n/a"),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run(
     cli: &Cli,
     style: &Style,
     state_dir: std::path::PathBuf,
-    profile: &str,
-    modules: Option<Vec<String>>,
+    plan: runner::RunPlan,
     force: bool,
-    duration_minutes: Option<u32>,
     output: Option<std::path::PathBuf>,
 ) -> Result<i32> {
-    let profile: Profile = profile.parse().map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut module_ids = match modules {
-        Some(names) => {
-            let mut parsed = Vec::with_capacity(names.len());
-            for name in names {
-                parsed.push(
-                    name.parse::<darcbench_protocol::ModuleId>()
-                        .map_err(|e| anyhow::anyhow!("{e}"))?,
-                );
-            }
-            Some(parsed)
-        }
-        None => None,
-    };
-
-    let duration = match duration_minutes {
-        Some(minutes) => {
-            // Only a profile that cycles by nature has a duration to override.
-            // Otherwise this flag is a general-purpose "hold this machine at
-            // full load for N hours" switch attached to any workload, which is
-            // what bounding the number was supposed to prevent.
-            anyhow::ensure!(
-                profile.cycle_target_minutes().is_some(),
-                "`{profile}` runs its module set once, so --duration-minutes has no meaning for \
-                 it. Today `endurance` is the only cycling profile."
-            );
-            anyhow::ensure!(
-                (ENDURANCE_MIN_MINUTES..=ENDURANCE_MAX_MINUTES).contains(&minutes),
-                "--duration-minutes must be between {ENDURANCE_MIN_MINUTES} and \
-                 {ENDURANCE_MAX_MINUTES}"
-            );
-            // The module set still comes from the requested profile, so a
-            // shorter endurance run is a shorter *endurance* run rather than
-            // the custom module set.
-            if module_ids.is_none() {
-                module_ids =
-                    Some(darcbench_modules::Registry::builtin().modules_for_profile(profile));
-            }
-            Some(std::time::Duration::from_secs(u64::from(minutes) * 60))
-        }
-        None => None,
-    };
-
-    // Either override makes the result incomparable, for the same reason: a
-    // hand-picked module set did not run the profile's workload, and a shorter
-    // endurance run was not given the profile's time to decline.
-    let profile = if module_ids.is_some() {
-        Profile::Custom
-    } else {
-        profile
-    };
-
-    std::fs::create_dir_all(&state_dir)
-        .with_context(|| format!("could not create {}", state_dir.display()))?;
+    let export = output
+        .as_deref()
+        .map(|path| {
+            artifacts::Export::plan(&state_dir, path).context(
+                "--output requires a new file in an existing directory outside agent state",
+            )
+        })
+        .transpose()?;
+    config::prepare_state_dir(&state_dir).context("refusing unsafe agent state directory")?;
+    let _state = artifacts::state_lock(&state_dir, false)?;
     let key = Arc::new(AgentKey::load_or_create(&state_dir.join("agent.key"))?);
+    config::mark_state_dir(&state_dir).context("could not mark the agent state directory")?;
     let manager = Arc::new(RunManager::new(state_dir.clone(), key));
     manager.reconcile_index();
 
@@ -719,76 +840,61 @@ async fn run(
     // `start` rather than `run_to_completion`: the run has to be observable
     // while it happens. `run_to_completion` is start-then-await with nothing in
     // between, which is exactly the silence this replaces.
+    let signal = shutdown_signal().context("could not register benchmark shutdown signals")?;
     let handle = manager
-        .start(profile, module_ids, force, duration)
+        .start(plan, force)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-    if dashboard {
-        tui::drive(handle.clone()).await?;
-    } else if !cli.json {
-        // Not a terminal, or decoration is off: a CI log still deserves to know
-        // which module is running rather than watching a blank pane for an
-        // hour.
-        follow::plain(handle.clone(), style).await;
+    let observe = async {
+        if dashboard {
+            tui::drive(handle.clone()).await?;
+        } else if !cli.json {
+            follow::plain(handle.clone(), style)
+                .await
+                .context("could not write run progress")?;
+        }
+        // The terminal event and the state observed by CLI callers must agree.
+        handle.wait_for_terminal().await;
+        Ok::<(), anyhow::Error>(())
+    };
+    if let Some(result) = supervise(&manager, signal, observe).await {
+        result?;
     }
-
-    // Both observers above return on the terminal *event*, which the run emits
-    // before it finishes finalising - the bundle is signed and written after
-    // it, and `RunState` reaches `Completed` after that. Reading `state()` or
-    // `bundle()` straight away is therefore a race, and it is one that loses
-    // silently in the worst possible way: `handle.state()` reads `Finalizing`,
-    // which is not `Completed`, so a perfectly good run exits 1 and a caller
-    // that checks the exit code sees a failure. It was observed printing
-    // `state Finalizing` before this wait was added.
-    //
-    // Waiting on the state is what `run_to_completion` always did; the
-    // observers replaced how the run is watched, not when it is finished.
-    handle.wait_for_terminal().await;
 
     let bundle = handle
         .bundle()
         .ok_or_else(|| anyhow::anyhow!("the run finished without producing a bundle"))?;
 
-    if let Some(path) = output {
-        std::fs::write(&path, serde_json::to_vec_pretty(&bundle)?)
-            .with_context(|| format!("could not write {}", path.display()))?;
+    if let Some(export) = export {
+        export
+            .write(&serde_json::to_vec_pretty(&bundle)?)
+            .context("could not write the additional --output file")?;
     }
 
+    let mut out = io::stdout();
     if cli.json {
-        println!("{}", serde_json::to_string(&bundle)?);
+        writeln!(out, "{}", serde_json::to_string(&bundle)?)?;
     } else {
-        println!();
-        println!("  run          {}", handle.id);
-        println!("  state        {:?}", handle.state());
-        println!("  verdict      {:?}", bundle.verdict.state);
-        for (key, value) in &bundle.scores.facets {
-            println!("  {key:<12} {value:.0}");
+        writeln!(out)?;
+        writeln!(out, "  run          {}", handle.id)?;
+        writeln!(out, "  state        {:?}", handle.state())?;
+        writeln!(out, "  verdict      {:?}", bundle.verdict.state)?;
+        write_score_summary(&mut out, &bundle.scores)?;
+        if manager.run_dir(&handle.id).join("bundle.json").is_file() {
+            writeln!(out)?;
+            writeln!(
+                out,
+                "  {}",
+                style.dim(&format!(
+                    "Artifacts: {}/runs/{}/",
+                    state_dir.display(),
+                    handle.id
+                ))
+            )?;
         }
-        for category in &bundle.scores.categories {
-            println!("  {:<12} {:.0}", category.key.key(), category.score);
-        }
-        println!(
-            "  {:<12} {}",
-            "total",
-            bundle
-                .scores
-                .total
-                .map(|v| format!("{v:.0}"))
-                .unwrap_or_else(|| "n/a".into())
-        );
-        println!();
-        println!(
-            "  {}",
-            style.dim(&format!(
-                "Artifacts: {}/runs/{}/",
-                state_dir.display(),
-                handle.id
-            ))
-        );
     }
-
     Ok(match handle.state() {
-        RunState::Completed => 0,
+        RunState::Completed if !handle.durability_unconfirmed() => 0,
         RunState::Cancelled => 130,
         _ => 1,
     })
@@ -805,9 +911,11 @@ fn open_reconciled_index(
     style: &Style,
     state_dir: &std::path::Path,
 ) -> (crate::index::RunIndex, bool) {
+    let mut reconciled = true;
     let index = match crate::index::RunIndex::open(state_dir.join(crate::index::INDEX_FILE)) {
         Ok(index) => index,
         Err(error) => {
+            reconciled = false;
             // Printed, not swallowed. `FutureSchema`'s whole message is written
             // for an operator to read and act on, and a silent fallback to an
             // in-memory index means they never learn the on-disk one is
@@ -817,10 +925,10 @@ fn open_reconciled_index(
                 .unwrap_or_else(|_| crate::index::RunIndex::unavailable())
         }
     };
-    let mut reconciled = true;
     match index.reconcile(&state_dir.join("runs")) {
         Ok(outcome) => {
             if !outcome.unreadable.is_empty() {
+                reconciled = false;
                 // Named because a command that acts on the index - `prune`
                 // above all - is acting on a set that does not include these,
                 // and "removed 99 runs" reads as complete when 400 were
@@ -828,7 +936,7 @@ fn open_reconciled_index(
                 eprintln!(
                     "{}",
                     style.yellow(&format!(
-                        "{} run(s) on disk could not be read by this build and are not in the                          index: {}",
+                        "{} run(s) could not be read during the index scan. Affected IDs include {}",
                         outcome.unreadable.len(),
                         outcome.unreadable.join(", ")
                     ))
@@ -840,7 +948,7 @@ fn open_reconciled_index(
             eprintln!(
                 "{}",
                 style.yellow(&format!(
-                    "the run index could not be brought up to date ({error}); what follows                      describes the index as it stands, which may be behind the bundles on disk"
+                    "the run index could not be updated ({error}). Listings may be stale"
                 ))
             );
         }
@@ -852,8 +960,17 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
     // Read from the index rather than by parsing every bundle on disk. The scan
     // it replaces opened a complete inventory, every metric and every
     // per-repetition sample to read four fields, once per run.
-    let (index, _) = open_reconciled_index(style, state_dir);
-    let runs = index.list(limit).unwrap_or_default();
+    let runs = if state_dir.try_exists()? {
+        let _state = artifacts::state_lock(state_dir, false)?;
+        if state_dir.join("agent.key").try_exists()? {
+            let (index, _) = open_reconciled_index(style, state_dir);
+            index.list(limit)?
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
 
     if cli.json {
         println!(
@@ -862,6 +979,11 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
                 "runs": runs.iter().map(|run| serde_json::json!({
                     "run_id": run.run_id,
                     "profile": run.profile,
+                    "workload_profile": run.workload_profile,
+                    "cycle_target_minutes": run.cycle_target_minutes,
+                    "run_state": run.run_state,
+                    "uncalibrated": run.uncalibrated,
+                    "build_profile": run.build_profile,
                     "finished_at": run.finished_at,
                     "duration_ms": run.duration_ms,
                     "total_score": run.total_score,
@@ -884,49 +1006,40 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
         );
         return Ok(0);
     }
-    // The bar is scaled against the best total on screen, not against an
-    // absolute ceiling. Scores are uncalibrated development output with no
-    // meaningful maximum, so a bar drawn against a made-up 1000 would imply a
-    // scale the model does not have. Relative to the listed runs it says only
-    // what it can: how these compare with each other.
-    let best = runs
-        .iter()
-        .filter_map(|run| run.total_score)
-        .filter(|score| score.is_finite() && *score > 0.0)
-        .fold(0.0f64, f64::max);
-
+    // Cached rows can span different models, categories and verdicts. A
+    // relative bar would silently normalize them to a common maximum.
     println!(
         "{}",
         style.dim(&format!(
-            "{:<38} {:<26} {:>8}  {:<12} {}",
-            "RUN", "FINISHED", "TOTAL", "STATE", ""
+            "{:<38} {:<26} {:>8}  {:<12} {:<12} MODEL",
+            "RUN", "FINISHED", "TOTAL", "SAVED STATE", "PROFILE"
         ))
     );
     for run in &runs {
         let state = format!("{:?}", run.result_state);
         let coloured_state = match run.result_state {
             darcbench_protocol::ResultState::Invalid => style.red(&state),
-            darcbench_protocol::ResultState::Local
-            | darcbench_protocol::ResultState::SelfReported => style.dim(&state),
-            _ => style.green(&state),
+            darcbench_protocol::ResultState::Partial | darcbench_protocol::ResultState::Custom => {
+                style.yellow(&state)
+            }
+            _ => style.dim(&state),
         };
         let padded_state = cli::pad(&coloured_state, &state, 12);
 
-        let bar = match run.total_score {
-            Some(score) if best > 0.0 && score.is_finite() && score > 0.0 => {
-                let filled = ((score / best) * 16.0).round().clamp(0.0, 16.0) as usize;
-                style.cyan(&"\u{2588}".repeat(filled))
-            }
-            _ => String::new(),
-        };
-
         println!(
-            "{:<38} {:<26} {:>8}  {padded_state} {bar}",
+            "{:<38} {:<26} {:>8}  {padded_state} {:<12} {}{}",
             run.run_id,
             run.finished_at.to_rfc3339(),
             run.total_score
                 .map(|v| format!("{v:.0}"))
                 .unwrap_or_else(|| "-".into()),
+            run.profile,
+            run.scoring_model,
+            if run.uncalibrated {
+                " (provisional)"
+            } else {
+                ""
+            },
         );
     }
     Ok(0)
@@ -949,8 +1062,13 @@ fn compare(
         }
     }
 
-    let (index, _) = open_reconciled_index(style, state_dir);
-    let Some(comparison) = index.compare(baseline, candidate)? else {
+    let _state = artifacts::state_lock(state_dir, false)?;
+    let Some(comparison) = index::RunIndex::compare_saved(
+        &state_dir.join("runs"),
+        &baseline.parse()?,
+        &candidate.parse()?,
+    )?
+    else {
         eprintln!(
             "{}",
             style.red("one or both runs are not in this state directory")
@@ -964,20 +1082,19 @@ fn compare(
             serde_json::to_string(&serde_json::json!({
                 "baseline": comparison.baseline.run_id,
                 "candidate": comparison.candidate.run_id,
+                "baseline_info": comparison.baseline.comparison_summary(),
+                "candidate_info": comparison.candidate.comparison_summary(),
+                "uncalibrated": comparison.baseline.uncalibrated || comparison.candidate.uncalibrated,
                 "comparable": comparison.comparable,
+                "comparability_status": comparison.comparability_status.as_str(),
                 "incomparable_reasons": comparison.incomparable_reasons,
+                "comparability_unknown_reasons": comparison.comparability_unknown_reasons,
                 "total": {
                     "baseline": comparison.baseline.total_score,
                     "candidate": comparison.candidate.total_score,
                 },
-                "metrics": comparison.metrics.iter().map(|d| serde_json::json!({
-                    "module": d.module,
-                    "metric_key": d.metric_key,
-                    "unit": d.unit,
-                    "baseline": d.baseline,
-                    "candidate": d.candidate,
-                    "ratio": d.ratio,
-                })).collect::<Vec<_>>(),
+                "web_latency": comparison.web_latency,
+                "metrics": comparison.metric_summaries(),
                 "unmatched": comparison.unmatched,
             }))?
         );
@@ -987,41 +1104,101 @@ fn compare(
     println!();
     println!("  {}  {}", brand(style), style.dim("compare"));
     println!();
-    println!(
-        "    {} {}",
-        style.dim("baseline "),
-        comparison.baseline.run_id
-    );
-    println!(
-        "    {} {}",
-        style.dim("candidate"),
-        comparison.candidate.run_id
-    );
+    for (side, run) in [
+        ("baseline ", &comparison.baseline),
+        ("candidate", &comparison.candidate),
+    ] {
+        println!(
+            "    {} {}  {}  {}  {:?}",
+            style.dim(side),
+            run.run_id,
+            run.profile,
+            run.scoring_model,
+            run.result_state
+        );
+    }
     println!();
 
-    // Comparability first, and as a badge, because it governs whether anything
-    // below may be quoted. Two runs from different machines still produce a
-    // full table of tidy percentages, and the only thing standing between that
-    // table and a false claim is this line being read.
-    if comparison.comparable {
-        println!(
+    // Show the evidence decision before displaying either measurement.
+    match comparison.comparability_status {
+        index::ComparabilityStatus::Comparable => println!(
             "  {} {}",
             style.green(&style.invert(" COMPARABLE ")),
-            style.dim("same machine, profile, scoring model and agent build")
-        );
-    } else {
-        println!(
-            "  {} {}",
-            style.yellow(&style.invert(" NOT COMPARABLE ")),
-            style.dim("the differences below are not attributable to one cause")
-        );
-        for reason in &comparison.incomparable_reasons {
-            println!("    {} {reason}", style.yellow("·"));
+            style.dim("matching inventory and signed workload conditions")
+        ),
+        index::ComparabilityStatus::Incomparable => {
+            println!(
+                "  {} {}",
+                style.yellow(&style.invert(" NOT COMPARABLE ")),
+                style.dim("the differences below are not attributable to one cause")
+            );
+            for reason in &comparison.incomparable_reasons {
+                println!("    {} {reason}", style.yellow("·"));
+            }
+        }
+        index::ComparabilityStatus::Unknown => {
+            println!(
+                "  {} {}",
+                style.yellow(&style.invert(" COMPARABILITY UNKNOWN ")),
+                style.dim("the bundles do not contain enough signed evidence")
+            );
         }
     }
+    for reason in &comparison.comparability_unknown_reasons {
+        println!("    {} {reason}", style.yellow("·"));
+    }
 
-    // The totals, which the JSON output has always carried and this one did
-    // not. It is the first number anyone wants from a comparison.
+    if comparison.baseline.uncalibrated || comparison.candidate.uncalibrated {
+        println!(
+            "  {}",
+            style.yellow("Provisional scores. At least one result uses an uncalibrated model.")
+        );
+    }
+    let loads = &comparison.web_latency;
+    if loads.baseline.is_some()
+        || loads.candidate.is_some()
+        || comparison
+            .metrics
+            .iter()
+            .any(index::MetricDelta::is_web_latency)
+    {
+        println!();
+        println!("  Web latency · offered requests/s and successes per measured window");
+        let rounded_tie = matches!((&loads.baseline, &loads.candidate),
+            (Some(a), Some(b)) if a.offered_rate_per_s != b.offered_rate_per_s
+                && format!("{:.2}", a.offered_rate_per_s) == format!("{:.2}", b.offered_rate_per_s));
+        for (label, offer) in [
+            ("baseline", &loads.baseline),
+            ("candidate", &loads.candidate),
+        ] {
+            if let Some(load) = offer {
+                let rate = if rounded_tie {
+                    load.offered_rate_per_s.to_string()
+                } else {
+                    format!("{:.2}", load.offered_rate_per_s)
+                };
+                let successes = if load.successes_min == load.successes_max {
+                    load.successes_min.to_string()
+                } else {
+                    format!("{}–{}", load.successes_min, load.successes_max)
+                };
+                println!(
+                    "    {label:<9} {rate} requests/s ({:.2}% of capacity) · {successes} successes",
+                    100.0 * load.load_share,
+                );
+            } else {
+                println!("    {label:<9} unavailable");
+            }
+        }
+        if !loads.same_offer() {
+            println!(
+                "  {}",
+                style.yellow(
+                    "Web latency changes require matching offered rates and capacity shares."
+                )
+            );
+        }
+    }
     let total = |score: Option<f64>| {
         score
             .map(|value| format!("{value:.0}"))
@@ -1029,14 +1206,15 @@ fn compare(
     };
     println!();
     println!(
-        "  {} {} {} {}",
-        style.dim("total"),
+        "  {} {}    {} {}",
+        style.dim("baseline total"),
         total(comparison.baseline.total_score),
-        style.dim("->"),
-        style.bold(&total(comparison.candidate.total_score))
+        style.dim("candidate total"),
+        total(comparison.candidate.total_score)
     );
 
     println!();
+
     // Column widths are measured from the rows about to be printed, not fixed.
     // A `{:<34}` name column does not truncate - it just stops padding - so a
     // metric whose key runs past the width pushed its own value columns right
@@ -1046,10 +1224,12 @@ fn compare(
         .metrics
         .iter()
         .map(|delta| {
+            let [baseline, candidate] =
+                darcbench_report::measurement::format_row([delta.baseline, delta.candidate]);
             (
                 format!("{}/{}", delta.module, delta.metric_key),
-                format!("{:.3}", delta.baseline),
-                format!("{:.3}", delta.candidate),
+                baseline,
+                candidate,
             )
         })
         .collect();
@@ -1073,20 +1253,18 @@ fn compare(
     );
 
     for (delta, (name, baseline, candidate)) in comparison.metrics.iter().zip(&rows) {
-        // Rendered as a percentage change rather than a bare ratio because
-        // "+12%" is read correctly by everyone and "1.12" is not.
-        //
-        // `ratio` is direction-adjusted upstream - above 1.0 always means
-        // better, including for a lower-is-better metric like latency - so
-        // green for positive is correct here and would not be if this did its
-        // own arithmetic on the raw values. See `index::MetricDelta::ratio`.
+        // Keep the raw values visible. Present a direction-adjusted change
+        // only for comparable measurements. Colour conveys sign alone.
         let change = (delta.ratio - 1.0) * 100.0;
-        let text = format!("{change:+.1}%");
-        // Sign only. This says which way the number moved, not that the move
-        // is larger than the run-to-run noise: a comparison of two runs has no
-        // confidence interval to make that claim from, and colouring one in
-        // would be inventing a significance test.
-        let painted = if change > 0.05 {
+        let available = comparison.change_available(delta) && change.is_finite();
+        let text = if available {
+            format!("{change:+.1}%")
+        } else {
+            "n/a".to_owned()
+        };
+        let painted = if !available {
+            style.dim(&text)
+        } else if change > 0.05 {
             style.green(&text)
         } else if change < -0.05 {
             style.red(&text)
@@ -1144,6 +1322,8 @@ fn prune(
         return Ok(2);
     }
 
+    let _state = artifacts::state_lock(state_dir, false)?;
+    let _operation = artifacts::operation_lock(state_dir)?;
     let (index, reconciled) = open_reconciled_index(style, state_dir);
     if confirm && !reconciled {
         // Refused rather than approximated. A `--keep-last` applied to a stale
@@ -1160,11 +1340,21 @@ fn prune(
     }
     let runs_dir = state_dir.join("runs");
     let outcome = index.prune(&runs_dir, policy, !confirm)?;
+    report_prune(style, &outcome, confirm, cli.json, io::stdout().lock())
+}
 
-    if cli.json {
-        println!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
+fn report_prune(
+    style: &Style,
+    outcome: &index::PruneOutcome,
+    confirm: bool,
+    json: bool,
+    mut out: impl Write,
+) -> Result<i32> {
+    let exit = i32::from(!outcome.failed.is_empty());
+    if json {
+        serde_json::to_writer(
+            &mut out,
+            &serde_json::json!({
                 "applied": confirm,
                 "removed": outcome.removed,
                 "retained_as_evidence": outcome.retained_as_evidence,
@@ -1172,65 +1362,63 @@ fn prune(
                     "run_id": run_id, "error": error,
                 })).collect::<Vec<_>>(),
                 "bytes_freed": outcome.bytes_freed,
-            }))?
-        );
-        return Ok(0);
+            }),
+        )?;
+        writeln!(out)?;
+        return Ok(exit);
     }
 
     let verb = if confirm { "Removed" } else { "Would remove" };
-    println!(
+    writeln!(
+        out,
         "{} {} run(s), freeing {:.1} MiB.",
         verb,
         outcome.removed.len(),
         outcome.bytes_freed as f64 / (1024.0 * 1024.0),
-    );
+    )?;
     for run_id in &outcome.removed {
-        println!("  {run_id}");
+        writeln!(out, "  {run_id}")?;
     }
     if !outcome.retained_as_evidence.is_empty() {
-        println!();
-        println!(
-            "{}",
-            style.dim(
-                "Kept despite the policy, because an invalid result is evidence of why a run \
-                 failed:"
-            )
-        );
+        writeln!(out, "\n{}", style.dim("Kept as evidence of invalid runs"))?;
         for run_id in &outcome.retained_as_evidence {
-            println!("  {run_id}");
+            writeln!(out, "  {run_id}")?;
         }
     }
     if !outcome.failed.is_empty() {
-        println!();
         eprintln!(
             "{}",
             style.yellow(&format!(
-                "{} run(s) selected by the policy could not be removed:",
+                "Cleanup was incomplete for {} run(s).",
                 outcome.failed.len()
             ))
         );
         for (run_id, error) in &outcome.failed {
-            eprintln!("  {run_id}: {error}");
+            eprintln!("  {run_id}  {error}");
         }
     }
     if !confirm && !outcome.removed.is_empty() {
-        println!();
-        println!("{}", style.dim("Re-run with --confirm to apply."));
+        writeln!(out, "\n{}", style.dim("Re-run with --confirm to apply."))?;
     }
-    // Non-zero when the policy did not fully apply: a script that prunes on a
-    // schedule has to be able to tell.
-    Ok(if outcome.failed.is_empty() { 0 } else { 1 })
+    Ok(exit)
 }
-
 fn report(
     cli: &Cli,
     state_dir: &std::path::Path,
     run_id: Option<String>,
     html: bool,
+    diagnostics: bool,
 ) -> Result<i32> {
     let bundle = load_bundle(state_dir, run_id)?;
     if html {
         println!("{}", darcbench_report::html::render(&bundle));
+    } else if diagnostics {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&diagnostic_report(&bundle)?)?
+        );
+    } else if bundle.environment.has_private_mount_data() {
+        anyhow::bail!("the signed legacy bundle includes private mount data. Use --html or --diagnostics for a redacted report. The original file is unchanged.");
     } else if cli.json {
         println!("{}", serde_json::to_string(&bundle)?);
     } else {
@@ -1239,54 +1427,100 @@ fn report(
     Ok(0)
 }
 
+fn diagnostic_report(bundle: &darcbench_report::Bundle) -> Result<serde_json::Value> {
+    let checked = verify_offline(bundle);
+    anyhow::ensure!(
+        checked.signature_valid == Some(true),
+        "invalid bundle signature"
+    );
+    checked
+        .evidence
+        .context("inconsistent measurement evidence")?;
+    match checked.score_card {
+        Some(Ok(())) => {}
+        Some(Err(field)) => anyhow::bail!("inconsistent score card field {field}"),
+        None => anyhow::bail!("unsupported source scoring model"),
+    }
+    // Interrupted runs can have useful verified observations. Preserve the
+    // independent verdict next to them, including an Invalid outcome.
+    Ok(serde_json::json!({
+        "run_id": bundle.run.run_id,
+        "bundle_digest": bundle.digest()?,
+        "verdict": checked.verdict,
+        "diagnostics": darcbench_report::performance_diagnostics(bundle),
+    }))
+}
+
 fn load_bundle(
     state_dir: &std::path::Path,
     run_id: Option<String>,
 ) -> Result<darcbench_report::Bundle> {
+    let _state = artifacts::state_lock(state_dir, false)?;
     let runs_dir = state_dir.join("runs");
-    let path = match run_id {
-        Some(raw) => {
-            // Parse before touching the filesystem: this is the only place a
-            // caller-supplied string reaches a path join.
-            let id: darcbench_protocol::RunId = raw.parse().map_err(|e| anyhow::anyhow!("{e}"))?;
-            config::StatePath::join(&runs_dir, &[id.as_str(), "bundle.json"])
-                .map_err(|e| anyhow::anyhow!("{e}"))?
-                .as_path()
-                .to_path_buf()
-        }
-        None => {
-            let mut candidates: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
-            if let Ok(dir) = std::fs::read_dir(&runs_dir) {
-                for entry in dir.filter_map(Result::ok) {
-                    let candidate = entry.path().join("bundle.json");
-                    if let Ok(meta) = std::fs::metadata(&candidate) {
-                        if let Ok(modified) = meta.modified() {
-                            candidates.push((candidate, modified));
-                        }
-                    }
-                }
-            }
-            candidates.sort_by_key(|(_, at)| *at);
-            candidates
-                .pop()
-                .map(|(path, _)| path)
-                .ok_or_else(|| anyhow::anyhow!("no runs found in {}", runs_dir.display()))?
-        }
-    };
+    if let Some(raw) = run_id {
+        return Ok(artifacts::read_signed_bundle(&runs_dir, &raw.parse()?)?);
+    }
 
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("could not read {}", path.display()))?;
-    serde_json::from_str(&raw).with_context(|| format!("{} is not a valid bundle", path.display()))
+    // Restoring or copying a run changes filesystem timestamps. The signed
+    // finish time is independent of the cache and retains nanosecond precision.
+    config::validate_directory(&runs_dir, true)?;
+    let mut newest: Option<darcbench_report::Bundle> = None;
+    for entry in std::fs::read_dir(&runs_dir)? {
+        let Ok(id) = entry?
+            .file_name()
+            .to_string_lossy()
+            .parse::<darcbench_protocol::RunId>()
+        else {
+            continue;
+        };
+        let Ok(bundle) = artifacts::read_signed_bundle(&runs_dir, &id) else {
+            eprintln!("warning: skipping unreadable or unverified run {id}");
+            continue;
+        };
+        if bundle.run.state == RunState::Completed
+            && newest.as_ref().is_none_or(|previous| {
+                bundle.run.finished_at > previous.run.finished_at
+                    || (bundle.run.finished_at == previous.run.finished_at
+                        && id < previous.run.run_id)
+            })
+        {
+            newest = Some(bundle);
+        }
+    }
+    newest.context("no signed completed runs found")
 }
 
-fn verify(cli: &Cli, style: &Style, path: &std::path::Path) -> Result<i32> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("could not read {}", path.display()))?;
-    let bundle: darcbench_report::Bundle = serde_json::from_str(&raw)
+fn verify(
+    cli: &Cli,
+    style: &Style,
+    path: &std::path::Path,
+    events: Option<&std::path::Path>,
+) -> Result<i32> {
+    let raw = std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    let bundle = darcbench_report::Bundle::from_json(&raw)
         .with_context(|| format!("{} is not a valid bundle", path.display()))?;
 
+    drop(raw);
     let outcome = verify_offline(&bundle);
+    let log = if let Some(events) = events {
+        let file = std::fs::File::open(events)
+            .with_context(|| format!("could not read {}", events.display()))?;
+        Some(darcbench_report::event_log::verify_reader(
+            &bundle,
+            std::io::BufReader::new(file),
+        ))
+    } else {
+        None
+    };
     let signature_ok = outcome.signature_valid == Some(true);
+    let evidence = match outcome.evidence {
+        Ok(counts) => {
+            let mut fields = serde_json::to_value(counts)?;
+            fields["consistent"] = true.into();
+            fields
+        }
+        Err(error) => serde_json::json!({"consistent": false, "first_mismatch": error.to_string()}),
+    };
 
     if cli.json {
         println!(
@@ -1294,8 +1528,20 @@ fn verify(cli: &Cli, style: &Style, path: &std::path::Path) -> Result<i32> {
             serde_json::to_string_pretty(&serde_json::json!({
                 "path": path,
                 "signature_valid": signature_ok,
+                "evidence": evidence,
+                "event_log": log.as_ref().map(|result| match result {
+                    Ok(log) => serde_json::json!({
+                        "consistent": true,
+                        "events": log.events,
+                        "signed_prefix": bundle.run.event_count,
+                        "telemetry_recomputed": log.telemetry_recomputed,
+                    }),
+                    Err(error) => serde_json::json!({"consistent": false, "error": error.to_string()}),
+                }),
                 "scores_recomputed_match": outcome.recomputation_matched,
                 "score_mismatch_field": outcome.mismatch_field,
+                "score_card_matched": outcome.score_card.map(|card| card.is_ok()),
+                "score_card_mismatch_field": outcome.score_card.and_then(Result::err),
                 "verdict": outcome.verdict,
                 "digest": bundle.digest().ok(),
             }))?
@@ -1312,18 +1558,97 @@ fn verify(cli: &Cli, style: &Style, path: &std::path::Path) -> Result<i32> {
         );
         println!(
             "  score recompute  {}",
-            match (outcome.recomputation_matched, &outcome.mismatch_field) {
-                (Some(true), _) => style.green("matches raw metrics"),
-                (Some(false), Some(field)) => style.red(&format!(
-                    "MISMATCH in `{field}` - scores do not follow from the measurements"
-                )),
-                (Some(false), None) => {
-                    style.red("MISMATCH - scores do not follow from the measurements")
-                }
-                (None, _) =>
-                    style.red("IMPOSSIBLE - this build cannot recompute that scoring model"),
+            match outcome.score_card {
+                Some(Ok(())) => style.green("matches reported metrics"),
+                Some(Err(field)) => style.red(&format!("MISMATCH in score card field `{field}`")),
+                None => style.red("IMPOSSIBLE - this build cannot recompute that scoring model"),
             }
         );
+        match outcome.evidence {
+            Ok(counts) => {
+                println!(
+                    "  evidence         {} sampled metrics, {} summary only",
+                    counts.sampled_metrics, counts.summary_only_metrics
+                );
+                println!(
+                    "  module attempts  {} contracts checked, {} unknown, {} incomplete, {} unattempted",
+                    counts.contract_checked_modules, counts.unknown_contract_modules,
+                    counts.incomplete_modules, counts.unattempted_modules
+                );
+                println!(
+                    "  comparison       {} results lack verified facts, {} modules changed across cycles",
+                    counts.missing_comparability_records, counts.changed_comparability_modules
+                );
+                if counts.cpu_allocation_gaps > 0 {
+                    println!(
+                        "  CPU allocation   quota, affinity or worker count unavailable, comparisons uncertain"
+                    );
+                }
+                if counts.system_inventory_gaps > 0 {
+                    println!(
+                        "  inventory        {} other system fields unavailable for comparison",
+                        counts.system_inventory_gaps
+                    );
+                }
+                if counts.empty_web_capacity_windows > 0 {
+                    println!(
+                        "  web              {} measured capacity windows with no requests dispatched",
+                        counts.empty_web_capacity_windows
+                    );
+                }
+                if counts.unresolved_web_latencies > 0 {
+                    println!(
+                        "  web              {} latency series with zero timings despite successful responses",
+                        counts.unresolved_web_latencies
+                    );
+                }
+                if counts.unresolved_network_paths > 0 {
+                    println!(
+                        "  network          {} series mix responding endpoints or IP families",
+                        counts.unresolved_network_paths
+                    );
+                }
+                if counts.unresolved_cache_latencies > 0 {
+                    println!(
+                        "  cache            {} Valkey PING metrics reported as zero at the client timer resolution",
+                        counts.unresolved_cache_latencies
+                    );
+                }
+                if counts.unresolved_storage_targets > 0 {
+                    println!(
+                        "  storage          {} results without a verified scratch device, comparisons uncertain",
+                        counts.unresolved_storage_targets
+                    );
+                }
+                if counts.undersampled_storage_tails > 0 {
+                    println!(
+                        "  storage          {} QD1 p99 series withheld below 100 operations per repetition",
+                        counts.undersampled_storage_tails
+                    );
+                }
+                if counts.unresolved_storage_tails > 0 {
+                    println!(
+                        "  storage          {} QD1 p99 series below timer resolution",
+                        counts.unresolved_storage_tails
+                    );
+                }
+            }
+            Err(error) => println!("  evidence         {}", style.red(&error.to_string())),
+        }
+        if let Some(log) = &log {
+            match log {
+                Ok(verified) => println!(
+                    "  event log        {} signed events and 2 notifications checked, {}",
+                    bundle.run.event_count,
+                    if verified.telemetry_recomputed {
+                        "telemetry recomputed"
+                    } else {
+                        "legacy telemetry count checked"
+                    }
+                ),
+                Err(error) => println!("  event log        {}", style.red(&error.to_string())),
+            }
+        }
         println!("  verdict          {:?}", outcome.verdict.state);
         for reason in &outcome.verdict.reasons {
             println!("    - {reason:?}");
@@ -1331,7 +1656,10 @@ fn verify(cli: &Cli, style: &Style, path: &std::path::Path) -> Result<i32> {
     }
 
     Ok(
-        if signature_ok && outcome.verdict.state != darcbench_protocol::ResultState::Invalid {
+        if signature_ok
+            && log.as_ref().is_none_or(Result::is_ok)
+            && outcome.verdict.state != darcbench_protocol::ResultState::Invalid
+        {
             0
         } else {
             3
@@ -1340,41 +1668,31 @@ fn verify(cli: &Cli, style: &Style, path: &std::path::Path) -> Result<i32> {
 }
 
 fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: bool) -> Result<i32> {
-    let targets = [state_dir.to_path_buf()];
+    let removed = artifacts::uninstall(state_dir, confirm)
+        .with_context(|| format!("could not safely uninstall {}", state_dir.display()))?;
+    let note = "Uninstall removes verified local state only. Review proxy status and roll back any managed proxy first.";
     if cli.json {
         println!(
             "{}",
             serde_json::to_string(&serde_json::json!({
-                "would_remove": targets,
-                "removed": confirm,
-                "note": "DARCBench only ever creates files under its state directory. It never \
-                         modifies web server, panel or firewall configuration, so there is \
-                         nothing else to undo.",
+                "would_remove": [state_dir],
+                "removed": removed,
+                "note": note,
             }))?
         );
     } else {
         println!("{}", style.bold("DARCBench uninstall"));
-        println!();
-        println!("  DARCBench writes only inside its state directory and never modifies");
-        println!("  web server, hosting panel or firewall configuration, so uninstalling");
-        println!("  is just removing this directory:");
-        println!();
-        println!("    {}", state_dir.display());
-        println!();
-        if !confirm {
+        println!("  {note}");
+        println!("  {}", state_dir.display());
+        if removed {
+            println!("  {}", style.green("Removed."));
+        } else if !state_dir.try_exists()? {
+            println!("  No local state found.");
+        } else {
             println!(
                 "  {}",
                 style.yellow("Nothing removed. Re-run with --confirm to delete.")
             );
-            return Ok(0);
-        }
-    }
-
-    if confirm && state_dir.exists() {
-        std::fs::remove_dir_all(state_dir)
-            .with_context(|| format!("could not remove {}", state_dir.display()))?;
-        if !cli.json {
-            println!("  {}", style.green("Removed."));
         }
     }
     Ok(0)
@@ -1385,6 +1703,137 @@ fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: boo
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_check_the_source_and_retain_an_interrupted_verdict() {
+        let original: darcbench_report::Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        let key = AgentKey::generate().unwrap();
+        assert!(diagnostic_report(&original).is_ok());
+        let mut b = original.clone();
+        b.run.state = RunState::Cancelled;
+        assert!(diagnostic_report(&b).is_err());
+        b.sign(&key).unwrap();
+        let report = diagnostic_report(&b).unwrap();
+        assert_eq!(report["verdict"]["state"], "invalid");
+        assert!(report["diagnostics"]["cycles"].is_array());
+        for change in ["telemetry", "score", "unknown"] {
+            let mut b = original.clone();
+            match change {
+                "telemetry" => b.telemetry.cpu_samples = Some(b.telemetry.samples + 1),
+                "score" => b.scores.total = Some(123_456.0),
+                _ => b.scores.scoring_model = "dbs/unknown".into(),
+            }
+            b.sign(&key).unwrap();
+            assert!(diagnostic_report(&b).is_err(), "{change}");
+        }
+    }
+
+    #[test]
+    fn report_uses_signed_completion_order_and_preserves_explicit_interrupted_runs() {
+        use darcbench_protocol::RunId;
+        use std::fs;
+
+        let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        config::prepare_state_dir(&root).unwrap();
+        let key = AgentKey::load_or_create(&root.join("agent.key")).unwrap();
+        config::mark_state_dir(&root).unwrap();
+        config::create_private_directory(&root.join("runs")).unwrap();
+        let save = |i, state, at: &str, modified, invalid| {
+            let mut b: darcbench_report::Bundle = serde_json::from_str(include_str!(
+                "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+            ))
+            .unwrap();
+            let id = format!("run_{i:032x}");
+            b.run.run_id = id.parse().unwrap();
+            b.run.state = state;
+            b.run.finished_at = at.parse().unwrap();
+            b.sign(&key).unwrap();
+            if invalid {
+                b.run.duration_ms += 1;
+            }
+            let dir = root.join("runs").join(&id);
+            config::create_private_directory(&dir).unwrap();
+            let path = dir.join("bundle.json");
+            artifacts::write_new(&path, &serde_json::to_vec(&b).unwrap()).unwrap();
+            fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified))
+                .unwrap();
+            id
+        };
+        let interrupted = save(3, RunState::Cancelled, "2026-12-16T00:00:00Z", 1000, false);
+        assert!(load_bundle(&root, None).is_err());
+        assert_eq!(
+            load_bundle(&root, Some(interrupted)).unwrap().run.state,
+            RunState::Cancelled
+        );
+        let winner = save(
+            1,
+            RunState::Completed,
+            "2026-12-15T00:00:00.001Z",
+            10,
+            false,
+        );
+        save(
+            2,
+            RunState::Completed,
+            "2026-12-15T00:00:00.001Z",
+            700,
+            false,
+        );
+        save(4, RunState::Completed, "2026-12-15T00:00:00Z", 900, false);
+        let bad = save(5, RunState::Completed, "2026-12-17T00:00:00Z", 1100, true);
+        assert!(load_bundle(&root, Some(bad)).is_err());
+        assert_eq!(
+            load_bundle(&root, None).unwrap().run.run_id.as_str(),
+            winner
+        );
+        let even_later = save(
+            6,
+            RunState::Completed,
+            "2026-12-15T00:00:00.001000001Z",
+            5,
+            false,
+        );
+        assert_eq!(
+            load_bundle(&root, None).unwrap().run.run_id.as_str(),
+            even_later
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn terminal_summary_keeps_grade_coverage_and_stability_evidence_separate() {
+        let bundle: darcbench_report::Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        let render = |scores: &darcbench_scoring::ScoreCard| {
+            let mut bytes = Vec::new();
+            write_score_summary(&mut bytes, scores).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        let measured = render(&bundle.scores);
+        assert!(measured.contains("dbs/0.1.0-dev is uncalibrated"));
+        assert!(measured.contains("Standard categories 5/5"));
+        assert!(measured.contains("nominal 8% · mean weight 9.52%"));
+        assert!(measured.contains("median CV 0.41% · factor ×0.9979"));
+        let mut empty = darcbench_scoring::ScoringModel::current()
+            .score_run(darcbench_protocol::Profile::Custom, &[]);
+        let text = render(&empty);
+        assert!(text.contains("No stability estimate"));
+        assert!(text.contains("total        n/a"));
+        assert!(!text.contains("factor"));
+        empty.total = Some(400.0);
+        empty.uncapped_total = Some(950.0);
+        empty.weak_link_applied = true;
+        let fallback = render(&empty);
+        assert!(fallback.contains("default factor ×0.9500"));
+        assert!(fallback.contains("950.00  weak-link cap applied"));
+    }
 
     #[test]
     fn wrapping_keeps_every_line_inside_the_column() {

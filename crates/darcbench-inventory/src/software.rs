@@ -14,10 +14,14 @@
 //! should not have.
 
 use std::collections::BTreeSet;
+use std::io::{self, BufRead};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{read_file, Gap};
+use crate::Gap;
+
+/// A missing or incomplete TCP table can hide production listeners.
+pub const LISTENER_FIELD: &str = "software.listening_tcp_ports";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SoftwareInfo {
@@ -46,9 +50,9 @@ pub struct DetectedSoftware {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProductionLikelihood {
-    /// No panel, no web server, nothing listening on 80/443, low uptime.
+    /// No detected production signals and complete TCP listener tables.
     Unlikely,
-    /// Some server software present but no strong signal of live customers.
+    /// Some server software, web content or incomplete listener coverage.
     Possible,
     /// Hosting panel and/or public web server actively listening.
     Likely,
@@ -159,13 +163,14 @@ const FIREWALLS: &[(&str, &[&str])] = &[
 
 impl SoftwareInfo {
     pub fn collect(gaps: &mut Vec<Gap>) -> Self {
-        let listening_tcp_ports = listening_ports();
-        if listening_tcp_ports.is_empty() {
+        let listeners = listening_ports();
+        if let Some(reason) = listeners.gap {
             gaps.push(Gap {
-                field: "software.listening_tcp_ports".into(),
-                reason: "/proc/net/tcp unreadable or no listeners found".into(),
+                field: LISTENER_FIELD.into(),
+                reason: reason.into(),
             });
         }
+        let listening_tcp_ports = listeners.ports;
 
         let panels = detect(PANELS);
         let web_servers = detect(WEB_SERVERS);
@@ -195,7 +200,7 @@ impl SoftwareInfo {
             || (listening_tcp_ports.contains(&443) || listening_tcp_ports.contains(&80))
         {
             ProductionLikelihood::Likely
-        } else if !web_servers.is_empty() || !signals.is_empty() {
+        } else if listeners.gap.is_some() || !web_servers.is_empty() || !signals.is_empty() {
             ProductionLikelihood::Possible
         } else {
             ProductionLikelihood::Unlikely
@@ -240,25 +245,96 @@ fn detect(table: &[(&str, &[&str])]) -> Vec<DetectedSoftware> {
 ///
 /// State `0A` is `TCP_LISTEN`. The local address column is
 /// `<hex-addr>:<hex-port>`.
-fn listening_ports() -> Vec<u16> {
+struct Listeners {
+    ports: Vec<u16>,
+    gap: Option<&'static str>,
+}
+
+fn listening_ports() -> Listeners {
     let mut ports = BTreeSet::new();
-    for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-        let Some(raw) = read_file(path) else { continue };
-        for line in raw.lines().skip(1) {
-            let mut fields = line.split_whitespace();
-            let Some(local) = fields.nth(1) else { continue };
-            let Some(state) = fields.nth(1) else { continue };
-            if state != "0A" {
-                continue;
+    let ipv4 = read_table("/proc/net/tcp", 8, &mut ports).is_ok();
+    let ipv6 = match read_table("/proc/net/tcp6", 32, &mut ports) {
+        Ok(()) => true,
+        // A kernel without IPv6 can omit both entries. A permission error
+        // or a missing table alongside an IPv6 interface list is a gap.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            matches!(std::fs::exists("/proc/net/if_inet6"), Ok(false))
+        }
+        Err(_) => false,
+    };
+    let gap = match (ipv4, ipv6) {
+        (true, true) => None,
+        (false, true) => Some("IPv4 TCP listener table unreadable or incomplete"),
+        (true, false) => Some("IPv6 TCP listener table unreadable or incomplete"),
+        (false, false) => Some("IPv4 and IPv6 TCP listener tables unreadable or incomplete"),
+    };
+    Listeners {
+        ports: ports.into_iter().collect(),
+        gap,
+    }
+}
+
+fn read_table(path: &str, width: usize, ports: &mut BTreeSet<u16>) -> io::Result<()> {
+    parse_table(io::BufReader::new(std::fs::File::open(path)?), width, ports)
+}
+
+// A busy host can have a large connection table. Keep one line at a time,
+// retaining valid listeners even when another row cannot be interpreted.
+fn parse_table(mut input: impl BufRead, width: usize, ports: &mut BTreeSet<u16>) -> io::Result<()> {
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    let mut header = line.split_ascii_whitespace();
+    if header.next() != Some("sl")
+        || header.next() != Some("local_address")
+        || !matches!(header.next(), Some("rem_address" | "remote_address"))
+        || header.next() != Some("st")
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut complete = true;
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            break;
+        }
+        match socket_state(&line, width) {
+            Some((port, 0x0a)) => {
+                ports.insert(port);
             }
-            if let Some((_, port_hex)) = local.rsplit_once(':') {
-                if let Ok(port) = u16::from_str_radix(port_hex, 16) {
-                    ports.insert(port);
-                }
-            }
+            Some(_) => {}
+            None => complete = false,
         }
     }
-    ports.into_iter().collect()
+    if complete {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::InvalidData.into())
+    }
+}
+
+// Only the first four columns are used. Queue, timer and ownership fields
+// vary by socket state. Neither endpoint address is retained.
+fn socket_state(line: &str, width: usize) -> Option<(u16, u8)> {
+    fn hex_field(s: &str, n: usize) -> bool {
+        s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+    let endpoint = |value: &str| {
+        let (address, port) = value.split_once(':')?;
+        if !hex_field(address, width) || !hex_field(port, 4) {
+            return None;
+        }
+        u16::from_str_radix(port, 16).ok()
+    };
+    let mut fields = line.split_ascii_whitespace();
+    fields.next()?.strip_suffix(':')?.parse::<u32>().ok()?;
+    let port = endpoint(fields.next()?)?;
+    endpoint(fields.next()?)?;
+    let state = fields.next()?;
+    if !hex_field(state, 2) {
+        return None;
+    }
+    let state = u8::from_str_radix(state, 16).ok()?;
+    (state != 0x0a || port != 0).then_some((port, state))
 }
 
 #[cfg(test)]
@@ -338,8 +414,59 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_socket_table_requires_a_recognizable_header() {
+        let mut ports = BTreeSet::new();
+        for header in [
+            "  sl  local_address rem_address   st tx_queue rx_queue\n",
+            "  sl  local_address     remote_address   st tx_queue rx_queue\n",
+        ] {
+            parse_table(header.as_bytes(), 8, &mut ports).unwrap();
+            assert!(ports.is_empty());
+        }
+        for header in [
+            "",
+            "  ",
+            "sl local_address\n",
+            "sl unknown rem_address st\n",
+        ] {
+            assert!(parse_table(header.as_bytes(), 8, &mut ports).is_err());
+        }
+    }
+
+    #[test]
+    fn incomplete_tables_keep_valid_listeners_and_exclude_other_states() {
+        let ipv4 = b"sl local_address rem_address st\n\
+            0: 0100007F:0050 00000000:0000 0A\n\
+            1: 0100007F:01BB 00000000:0000 01\n\
+            2: 00000000:0050\n\
+            3: 00000000:0016 00000000:0000 0A\n";
+        let ipv6 = b"sl local_address remote_address st\n\
+            0: 00000000000000000000000000000000:0050 00000000000000000000000000000000:0000 0A\n\
+            1: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A\n";
+        let mut ports = BTreeSet::new();
+        assert!(parse_table(&ipv4[..], 8, &mut ports).is_err());
+        parse_table(&ipv6[..], 32, &mut ports).unwrap();
+        assert_eq!(ports.into_iter().collect::<Vec<_>>(), [22, 80, 8080]);
+    }
+
+    #[test]
+    fn invalid_socket_fields_cannot_invent_listeners() {
+        for row in [
+            "0: abc:0090 ignored 0A",
+            "0: 0000000Z:0050 00000000:0000 0A",
+            "0: 00000000:0000 00000000:0000 0A",
+            "0: 00000000:0050 00000000:0 0A",
+            "0: 00000000:0050 00000000:0000 00A",
+            "0: 00000000:0050 00000000:0000 +A",
+        ] {
+            assert!(socket_state(row, 8).is_none(), "{row}");
+        }
+        assert!(socket_state("0: 00000000:0050 00000000:0000 0A", 32).is_none());
+    }
+
+    #[test]
     fn listening_ports_are_sorted_and_deduplicated() {
-        let ports = listening_ports();
+        let ports = listening_ports().ports;
         assert!(
             ports.windows(2).all(|w| w[0] < w[1]),
             "ports must be sorted and unique"

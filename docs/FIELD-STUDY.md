@@ -1,0 +1,150 @@
+# CPU and memory field study
+
+This is the offline field protocol for 0.3.0-rc.1 with `cpu.mixed@1.2.1`
+and `memory.bandwidth@4.0.0`. Use one copy of the
+tested Linux package on **at least five distinct dedicated physical hosts**.
+A coordinator assigns one alias per chassis and keeps that mapping private.
+Different CPUs, memory topologies and architectures are useful here. Count a
+dual-boot machine once. Do not count a VM, WSL, container or native Windows.
+An `unknown` inventory requires independent physical confirmation by the
+operator and keeps its original label in the report. A DMI provider
+name alone can produce this result. Confirm the physical allocation
+against the hardware or provisioning record before using `--collect`.
+An unknown classification alone cannot qualify a host.
+
+The question is whether extending noisy series improves **between-run**
+repeatability of individual CPU and RAM metrics on each host. These Custom
+runs use Standard workload parameters. They cannot establish a Standard
+total, calibrate the scoring model or qualify a public result. For official
+reference qualification see `docs/CALIBRATION-RUNBOOK.md` in the same source
+revision. The model remains `dbs/0.2.0-dev` and uncalibrated.
+
+## Before starting
+
+- Use a maintenance window on an authorised, idle machine with no live
+  services. Check background jobs, competing users and cooling locally.
+  Run as a regular user. Keep governors, firmware, limits, security settings
+  and cooling controls intact. Close the session without running if in doubt.
+- Reserve up to 3 hours 30 minutes, including five runs of at most 15 minutes
+  and four 30-minute rests, plus time for inspection and cleanup. Allow the
+  host to reach idle temperature before the first measurement. Remain
+  available to stop the study with Ctrl-C. A terminal disconnect can end it.
+- Use Linux x86-64 or AArch64, Python 3.11 or later, readable CPU temperature
+  sensors, unrestricted CPU visibility, observable L2 and last-level cache
+  sharing and at least 3 GiB free in a private local directory. Record
+  cooling or sensor limitations. Preserve gaps.
+- Obtain the `candidate-<full-commit>` artifact from the successful **main**
+  CI run on `davabe/darcbench` or an authenticated offline copy. Use the
+  supplied full commit, tarball SHA-256 and agent SHA-256 from the reviewed
+  handoff. Checksums inside an untrusted download alone cannot establish its
+  origin. Stop on mismatch. Avoid downloading during measurement.
+
+## Verify, preview and collect
+
+Use a fresh private directory containing the candidate files. All parent
+directories must exist and the path must be free of symbolic links. The
+helper normalises the paths to the sibling directories below before it
+passes an absolute state path to the agent. Set `COMMIT`,
+`ARCHIVE_SHA256`, `AGENT_SHA256` (plain lowercase hex) and `LABEL` (such
+as H01). The commit is an operator-supplied provenance label. The instrument
+checks the executable digest before each attempt. The following Bash
+commands assume a complete artifact and a trusted handoff for this target.
+
+```bash
+set -euo pipefail
+umask 077
+case "$(uname -sm)" in
+  'Linux x86_64'|'Linux aarch64') ;;
+  *) exit 2 ;;
+esac
+name="darcbench-v0.3.0-rc.1-$(uname -m)-unknown-linux-musl"
+printf '%s  %s\n' "$ARCHIVE_SHA256" "$name.tar.gz" | sha256sum --check --strict
+sha256sum --check --strict SHA256SUMS
+mkdir -m 700 study
+tar --no-same-owner -xzf "$name.tar.gz" -C study
+cd "study/$name"
+printf '%s  darcbench\n' "$AGENT_SHA256" | sha256sum --check --strict
+opts=(--commit "$COMMIT" --sha256 "$AGENT_SHA256" --label "$LABEL")
+python3 -I field-study.py "${opts[@]}" --output ../preview
+```
+
+Review `../preview/attempt-01/{inspect,doctor}.json`, the terminal warnings
+and the readiness conditions. Confirm the exact module list, zero workload
+writes, zero network estimate and no unexpected services. Leave all refusals
+in place. After the operator has confirmed a dedicated idle physical system,
+run from the same shell and directory.
+
+```bash
+python3 -I field-study.py "${opts[@]}" --collect --output ../measurements
+```
+
+The helper invokes `inspect`, `doctor` and, only with `--collect`, `run`
+and `verify --events`. Doctor and run both use
+`--profile standard --modules cpu.mixed,memory.bandwidth`. The agent writes
+private state, logs, HTML, keys and results. This plan uses no workload
+storage, external endpoints, container runtimes or databases. New sessions
+require new output directories. There is no retry loop for a rejected,
+failed or incomplete attempt. Preserve it and investigate before a new series.
+
+## Stop conditions and retained evidence
+
+The helper requires a clean service inventory and successful preflight before
+each run. It allows warnings for the governor, memory allocation and load
+ceiling. Review them before collection. It also checks the actual signed
+preflight afterwards. The agent's own safety controls remain active.
+
+Missing cache domains make a memory comparison impossible. The helper
+checks coverage before placing load, compares the domains with the first
+attempt and checks each signed observation against its preview. Keep
+working-set size warnings when the topology itself is known.
+
+Both doctor and an independent reading just before starting must be below
+80 °C with more than 10 °C of reported critical margin where available.
+The last check and later starts must be within 5 °C above the first
+doctor reading. The observer samples readable CPU package, die or CPU
+thermal-zone temperatures roughly every two seconds. It checks the
+driver and channel label or the thermal zone type at each reading.
+It uses limits from the same hwmon channel in millidegrees. Missing
+limits at discovery remain visible in the coverage counts. A present
+limit outside 40,000 to 150,000 millidegrees is invalid and blocks
+this supervised study. Do not repair the value or disable the channel.
+
+Loss of a reading, a change of identity or critical limit, a reading at
+85 °C or above, at most 5 °C to an observed hwmon critical limit or a
+wall-time overrun requests cancellation. The same sensors must be
+available at the next start. The helper saves valid observations in
+`starting-temperatures.json` and `temperatures.ndjson` before testing
+the thresholds, including a reading that causes a stop.
+Sensors can miss short peaks. The observer adds some host activity.
+Allow up to 90 seconds for a cancelled agent to finalise its files. A hard
+termination can leave an incomplete record. Do not restart automatically.
+
+Keep the full directory private. Each attempt records JSON, stderr, exit
+codes, elapsed times, temperature observations, evidence checksums and
+independent verification where the run produced a bundle and event log.
+Raw evidence lives under `state/runs/<run-id>/`. **Never send the state
+directory or the signing key.** The summary in `report.json` is unsigned,
+can disclose hardware or performance information and requires manual review
+before any sharing. No files are transmitted by the helper.
+
+## Analysis plan
+
+1. Check all attempts and warnings, including degraded results. The helper
+   compares actual worker counts, working sets and signed comparability
+   fingerprints. Changing free RAM alone does not invalidate a fixed plan.
+   Inspect gaps, frequency, temperature, steal, contention, swap, ISA,
+   affinity and NUMA evidence in the local bundles.
+2. Each of the 10 CPU and 13 RAM measurements retains two warm-ups, then
+   seven or fourteen measurements. Check iteration/pass calibrations against
+   the 300 ms target. A work unit is indivisible and can take longer. Record
+   the median absolute fractional error of the five within-run median
+   durations, counts, outliers and every extension.
+3. Give each run one vote. For each metric and host compute the median, range,
+   sample standard deviation divided by mean (CV), and 1.4826 times MAD
+   divided by median for the five selected medians. Repeat using the first
+   seven measured samples per run. Keep both favourable and adverse deltas.
+4. The paired first-seven comparison describes sensitivity to the estimator.
+   Extra work changes the timing of later metrics. A causal comparison needs
+   counterbalanced fixed and adaptive runs on the same host. Five runs give
+   limited precision. Keep hosts separate, report missing series and never
+   pool repetitions across machines as independent observations.

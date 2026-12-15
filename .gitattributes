@@ -10,3 +10,6 @@
 # `corpus/2026-08/README.md` claims these are published unmodified, and
 # `text=auto` above would quietly make that claim false.
 corpus/** -text
+
+# The toolchain pin is read by the same shell check on every runner.
+rust-toolchain.toml text eol=lf

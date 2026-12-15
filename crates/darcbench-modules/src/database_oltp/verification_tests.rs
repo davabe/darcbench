@@ -1,0 +1,231 @@
+//! Round-trip the producer through the offline verifier. Synthetic timings
+//! exercise indexing, missing data and scheduling decisions independently.
+
+#![allow(clippy::unwrap_used)]
+
+use super::*;
+use darcbench_protocol::{metrics::ModuleStatus, Profile};
+use darcbench_report::{validate_bundle, Bundle};
+use serde_json::json;
+
+pub(super) fn bundle(output: ModuleOutput) -> Bundle {
+    // Borrow the envelope only. No signature or original measurements.
+    let mut bundle: Bundle = serde_json::from_str(include_str!(
+        "../../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+    ))
+    .unwrap();
+    bundle.signature = None;
+    bundle.run.profile = Profile::Custom;
+    bundle.run.workload_profile = Some(Profile::Quick);
+    bundle.run.environment_digest = bundle.environment.performance_digest();
+    bundle.run.duration_ms = 100_000;
+    bundle.modules.truncate(1);
+    let module = &mut bundle.modules[0];
+    module.module.id = ModuleId::new(MODULE_ID).unwrap();
+    module.module.version = VERSION.into();
+    bundle.run.modules = vec![module.module.clone()];
+    module.duration_ms = 99_000.0;
+    module.context = output.context;
+    module.context.insert(
+        "sandbox".into(),
+        json!({
+            "engine": "docker", "version": "29.1.3",
+            "limits": {"memory_controller": "v2", "memory_bytes": 1073741824,
+                       "swap_bytes": 0, "pids": 512}
+        }),
+    );
+    let counters = json!({
+        "memory_current_bytes": 12, "memory_peak_bytes": 16, "memory_max_events": 0,
+        "oom_kills": 0, "pids_max_events": 0, "cpu_usage_us": 5,
+        "cpu_throttled_us": null, "cpu_throttled_periods": null
+    });
+    module.context.insert(
+        "service_cgroups".into(),
+        json!({
+            "postgres": { "interval_us": 95000000, "before": counters, "after": counters }
+        }),
+    );
+    module.metrics = output.metrics;
+    module.warnings = output.warnings;
+    module.status = if module.warnings.iter().any(|w| w.code.degrades_result()) {
+        ModuleStatus::Degraded
+    } else {
+        ModuleStatus::Completed
+    };
+    serde_json::from_slice(&serde_json::to_vec(&bundle).unwrap()).unwrap()
+}
+
+fn simulated(n: u64, lag_us: u64, complete: bool) -> Bundle {
+    let mut output = new_output();
+    for phase in &PHASES {
+        let mut summary = BenchResult {
+            select_only: Some(phase.select_only),
+            scale: Some(10),
+            simple_protocol: true,
+            clients: Some(8),
+            threads: Some(8),
+            max_tries: Some(1),
+            duration_s: Some(20),
+            tps: 1000.0,
+            transactions: 20_000,
+            failed: Some(0),
+            latency_mean_ms: 8.0,
+            ..Default::default()
+        };
+        phase.record_throughput(&mut output, &summary);
+        summary.clients = Some(4);
+        summary.threads = Some(4);
+        summary.scheduled = true;
+        summary.schedule_lag_ms = Some(lag_us as f64 / 1000.0);
+        summary.max_lag_ms = summary.schedule_lag_ms;
+        summary.transactions = n;
+        summary.tps = n as f64 / 20.0;
+        summary.latency_mean_ms = (n + 19) as f64 / 2.0;
+        let deviation = (((n * n - 1) as f64) / 12.0).sqrt();
+        summary.latency_stddev_ms = Some((deviation * 1000.0).round() / 1000.0);
+        let rows: String = (0..n)
+            .map(|i| {
+                format!(
+                    "{} {} {} 0 1760000000 1234 {lag_us}\n",
+                    i % 4,
+                    1 + i / 4,
+                    (i + 10) * 1000
+                )
+            })
+            .collect();
+        phase.record_latency(
+            &mut output,
+            &summary,
+            &latency::Trace::parse(&rows, complete),
+        );
+    }
+    bundle(output)
+}
+
+fn accepts(bundle: &Bundle) -> bool {
+    validate_bundle(bundle, false)
+        .evidence
+        .is_ok_and(|e| e.all_contracts_checked())
+}
+
+#[test]
+fn scheduled_latency_survives_rounding_and_retains_saturated_phases() {
+    for (n, metrics) in [(19, 8), (20, 10), (99, 10), (100, 12), (101, 12)] {
+        let b = simulated(n, 5000, true);
+        let m = &b.modules[0];
+        assert_eq!(m.metrics.len(), metrics);
+        assert_eq!(m.status == ModuleStatus::Completed, n >= 100);
+        assert!(accepts(&b), "{n}");
+    }
+    let mut b = simulated(100, 5001, true);
+    let m = &mut b.modules[0];
+    assert_eq!(m.status, ModuleStatus::Degraded);
+    assert_eq!(m.metric("read.latency_p50").unwrap().value, 59.0);
+    assert_eq!(m.metric("read.latency_p95").unwrap().value, 104.0);
+    assert_eq!(m.metric("write.latency_p99").unwrap().value, 108.0);
+    assert!(accepts(&b));
+    b.modules[0].warnings.pop();
+    assert!(!accepts(&b));
+}
+
+#[test]
+fn a_missing_log_withholds_the_whole_phase_and_preserves_its_rows() {
+    let mut b = simulated(100, 20, false);
+    assert!(accepts(&b));
+    let m = &mut b.modules[0];
+    assert_eq!(m.metrics.len(), 2);
+    let trace = &mut m.context["write.latency_mean.phase"]["trace"];
+    assert_eq!(trace["rows"].as_array().unwrap().len(), 100);
+    trace["complete"] = json!(true);
+    assert!(!accepts(&b));
+}
+
+#[test]
+fn credible_summaries_do_not_excuse_missing_or_changed_observations() {
+    let b = simulated(100, 2, true);
+    assert!(accepts(&b));
+    for i in 0..b.modules[0].metrics.len() {
+        let mut changed = b.clone();
+        let metric = &mut changed.modules[0].metrics[i];
+        metric.value *= 1.01;
+        metric.summary = single(metric.value);
+        assert!(!accepts(&changed), "{i}");
+        let mut missing = b.clone();
+        let m = &mut missing.modules[0];
+        m.status = ModuleStatus::Degraded;
+        m.warnings.push(Warning {
+            code: WarningCode::ValidationFailed,
+            message: "invented excuse".into(),
+            metric_key: Some(m.metrics.remove(i).key),
+        });
+        assert!(!accepts(&missing), "missing {i}");
+    }
+    for (path, value) in [
+        ("/write.tps.phase/clients", json!(4)),
+        ("/write.tps.phase/select_only", json!(true)),
+        ("/read.latency_mean.phase/offered_tps", json!(400)),
+        ("/read.latency_mean.phase/summary/transactions", json!(99)),
+        ("/read.latency_mean.phase/summary/duration_s", json!(10)),
+        ("/read.latency_mean.phase/summary/failed", json!(1)),
+        ("/read.latency_mean.phase/summary/aborted_clients", json!(1)),
+        (
+            "/read.latency_mean.phase/summary/latency_stddev_ms",
+            json!(29.4),
+        ),
+        ("/read.latency_mean.phase/trace/complete", json!(false)),
+        ("/read.latency_mean.phase/trace/rows/0/0", json!(4)),
+        ("/read.latency_mean.phase/trace/rows/0/1", json!(2)),
+        ("/read.latency_mean.phase/trace/rows/0/2", json!(11000)),
+        ("/read.latency_mean.phase/trace/rows/0/3", json!(3)),
+        ("/latency_sampling", json!("service_time")),
+        ("/sandbox/limits/pids", json!(513)),
+        ("/sandbox/limits/memory_bytes", json!(2048)),
+        ("/sandbox/limits/swap_bytes", json!(1)),
+        ("/sandbox/engine", json!("remote")),
+        ("/service_cgroups/postgres/interval_us", json!(120000000)),
+        ("/service_cgroups/postgres/after", json!(null)),
+        ("/service_cgroups/postgres/after/cpu_usage_us", json!(1)),
+        ("/service_cgroups/postgres/after/oom_kills", json!(1)),
+        ("/service_cgroups/postgres/after/pids_max_events", json!(1)),
+        ("/service_cgroups/postgres/after/cpu_throttled_us", json!(0)),
+    ] {
+        let mut changed = b.clone();
+        let mut context = json!(changed.modules[0].context);
+        *context.pointer_mut(path).unwrap() = value;
+        changed.modules[0].context = serde_json::from_value(context).unwrap();
+        assert!(!accepts(&changed), "{path}");
+    }
+}
+
+#[test]
+fn a_missing_final_snapshot_requires_a_service_warning_and_degraded_status() {
+    let mut b = simulated(100, 2, true);
+    b.modules[0].context["service_cgroups"]["postgres"]["after"] = json!(null);
+    assert!(!accepts(&b));
+    b.modules[0].warnings.push(Warning {
+        code: WarningCode::ValidationFailed,
+        message: "postgres cgroup observation failed. Service stopped.".into(),
+        metric_key: None,
+    });
+    b.modules[0].status = ModuleStatus::Degraded;
+    assert!(accepts(&b));
+    b.modules[0].warnings.last_mut().unwrap().message = "unrelated failure".into();
+    assert!(!accepts(&b));
+}
+
+#[test]
+fn the_historical_pgbench_contract_does_not_invent_missing_sandbox_evidence() {
+    let mut b = simulated(100, 2, true);
+    let m = &mut b.modules[0];
+    m.context.remove("service_cgroups");
+    m.context.remove("sandbox");
+    assert!(!accepts(&b));
+    let m = &mut b.modules[0];
+    m.module.version = "2.0.0".into();
+    b.run.modules[0] = m.module.clone();
+    assert!(!accepts(&b));
+    b.modules[0]
+        .context
+        .insert("workload_version".into(), json!("2.0.0"));
+    assert!(accepts(&b));
+}

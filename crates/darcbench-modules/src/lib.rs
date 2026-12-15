@@ -54,8 +54,11 @@ pub mod network_transfer;
 pub mod node_runtime;
 pub mod php_runtime;
 pub mod registry;
+mod request_io;
 pub mod runtime_exec;
+mod session_consent;
 pub mod storage_mixed;
+mod web_connection;
 pub mod web_origin;
 pub mod web_static;
 pub mod wordpress_fixture;
@@ -72,9 +75,16 @@ pub use darcbench_core::{cpu_mixed, harness, memory_bandwidth, module, workloads
 
 pub use darcbench_core::module::{
     BenchmarkModule, MachineFacts, ModuleError, ModuleManifest, ModuleOutput, ModuleParams,
-    ModuleReporter, SafetyClass,
+    ModuleReporter, RepetitionPlan, RepetitionPolicy, SafetyClass,
 };
 pub use registry::Registry;
+
+/// Common hard ceiling for a module's estimated share of available RAM.
+/// Individual modules can impose tighter budgets.
+pub const MEMORY_BLOCK_SHARE: f64 = 0.60;
+
+/// Minimum free space to leave on each filesystem used for workload data.
+pub const MIN_FREE_BYTES: u64 = 2 << 30;
 
 /// ADR-0011 and ADR-0012 select ring for both sides of the TLS workload.
 /// Rustls 0.23.48 deprecated this provider because it lacks post-quantum

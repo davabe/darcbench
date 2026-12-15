@@ -49,48 +49,42 @@ pub(super) async fn authenticate(tx: &Transaction<'_>, hash: &str) -> Result<Act
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Grant {
-    name: String,
-    role: Option<String>,
-    public_key: Option<String>,
+#[serde(untagged, deny_unknown_fields)]
+enum Grant {
+    Member { name: String, role: String },
+    Invite { name: String, public_key: String },
 }
 
 pub(super) async fn grant(tx: &Transaction<'_>, a: &Actor, body: &[u8], invite: bool) -> Reply {
     let grant: Grant = serde_json::from_slice(body).map_err(|_| BAD)?;
-    if !label(&grant.name) {
-        return Err(BAD);
-    }
-    let role = match (invite, grant.role.as_deref(), grant.public_key.as_deref()) {
-        (false, Some(kind @ ("operator" | "reader")), None) => kind,
-        (true, None, Some(key)) => {
+    let (name, role, public_key) = match (invite, grant) {
+        (false, Grant::Member { name, role }) if matches!(role.as_str(), "operator" | "reader") => {
+            (name, role, None)
+        }
+        (true, Grant::Invite { name, public_key }) => {
             let raw: [u8; 32] = STANDARD
-                .decode(key)
+                .decode(&public_key)
                 .map_err(|_| BAD)?
                 .try_into()
                 .map_err(|_| BAD)?;
             let pk = ed25519_dalek::VerifyingKey::from_bytes(&raw).map_err(|_| BAD)?;
-            if pk.is_weak() || STANDARD.encode(raw) != key {
+            if pk.is_weak() || STANDARD.encode(raw) != public_key {
                 return Err(BAD);
             }
-            "invite"
+            (name, "invite".to_owned(), Some(public_key))
         }
         _ => return Err(BAD),
     };
+    if !label(&name) {
+        return Err(BAD);
+    }
     let token = secret()?;
     let id: i64 = tx
         .query_one(
             "INSERT INTO principals(team,name,kind,public_key,issuer,secret_hash,expires)
         VALUES ($1,$2,$3,$4,$5,$6,CASE WHEN $3='invite' THEN now()+interval '15 minutes' END)
         RETURNING id",
-            &[
-                &a.team,
-                &grant.name,
-                &role,
-                &grant.public_key,
-                &a.id,
-                &hash(&token),
-            ],
+            &[&a.team, &name, &role, &public_key, &a.id, &hash(&token)],
         )
         .await?
         .get(0);
@@ -183,4 +177,31 @@ pub(super) async fn rotate(tx: &Transaction<'_>, a: &Actor) -> Reply {
     .await?;
     audit(tx, a.team, Some(a.id), "access.rotated", &a.id.to_string()).await?;
     Ok(json!({"id":a.id,"role":a.kind,"token":token}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Grant;
+
+    #[test]
+    fn members_and_invites_have_disjoint_required_fields() {
+        let grant = serde_json::from_str::<Grant>;
+        assert!(matches!(
+            grant(r#"{"name":"a","role":"reader"}"#),
+            Ok(Grant::Member { .. })
+        ));
+        assert!(matches!(
+            grant(r#"{"name":"a","public_key":"key"}"#),
+            Ok(Grant::Invite { .. })
+        ));
+        for bad in [
+            r#"{"name":"a","role":"reader","public_key":null}"#,
+            r#"{"name":"a","public_key":"key","role":null}"#,
+            r#"{"name":"a","role":"reader","role":"operator"}"#,
+            r#"{"name":"a","public_key":"key","other":null}"#,
+            r#"{"name":"a"}"#,
+        ] {
+            assert!(grant(bad).is_err());
+        }
+    }
 }

@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
 <title>DARC//BENCH &mdash; agent console</title>
 <style>
 :root{--bg:#070a12;--panel:#0e1422;--line:#1d2740;--fg:#e8eef8;--dim:#93a1bd;
@@ -64,24 +65,37 @@ a{color:var(--cyan)}
 
 <div class="row">
   <label for="profile" class="sub" style="margin:0">Profile</label>
-  <select id="profile" aria-label="Benchmark profile"></select>
-  <button id="start" class="primary">Start benchmark</button>
+  <select id="profile" aria-label="Benchmark profile" disabled></select>
+  <button id="check" disabled>Check preflight</button>
+</div>
+<p class="banner" id="readonly" hidden>Read-only session. Reopen the original agent URL with its token to start or cancel a run.</p>
+<section id="preflight" aria-live="polite" hidden>
+  <h2>Preflight preview</h2>
+  <strong id="risk"></strong>
+  <p id="costs"></p>
+  <ul id="findings"></ul>
+  <p>The agent repeats these checks when you start.</p>
+  <label id="ack-label" hidden><input id="ack" type="checkbox" disabled> I accept the production risk and want to proceed despite warnings for this run.</label>
+</section>
+<div class="row">
+  <button id="start" class="primary" disabled>Start benchmark</button>
   <button id="cancel" class="danger" disabled>Cancel</button>
   <span id="state" class="state" role="status" aria-live="polite">idle</span>
 </div>
 
 <section>
   <h2>Progress</h2>
-  <progress id="progress" max="1" value="0" aria-label="Run progress"></progress>
+  <progress id="progress" max="1" value="0" aria-label="Module progress"></progress>
   <div class="grid" style="margin-top:.7rem">
     <div class="tile"><div class="k">Module</div><div class="v" id="t-module">&mdash;</div></div>
     <div class="tile"><div class="k">CPU busy</div><div class="v" id="t-cpu">&mdash;</div></div>
-    <div class="tile"><div class="k">Other work</div><div class="v" id="t-external">&mdash;</div></div>
+    <div class="tile"><div class="k">Residual CPU</div><div class="v" id="t-external">&mdash;</div></div>
     <div class="tile"><div class="k">CPU steal</div><div class="v" id="t-steal">&mdash;</div></div>
     <div class="tile"><div class="k">Load 1m</div><div class="v" id="t-load">&mdash;</div></div>
-    <div class="tile"><div class="k">Memory used</div><div class="v" id="t-mem">&mdash;</div></div>
+    <div class="tile"><div class="k">Visible memory used</div><div class="v" id="t-mem">&mdash;</div></div>
     <div class="tile"><div class="k">CPU clock</div><div class="v" id="t-freq">&mdash;</div></div>
   </div>
+  <p>Residual CPU may include benchmark containers, child processes, kernel work or other workloads on the host.</p>
 </section>
 
 <section>
@@ -94,8 +108,9 @@ a{color:var(--cyan)}
 
 <section>
   <h2>Measurements</h2>
-  <table><thead><tr><th>Metric</th><th>Median</th><th>Unit</th><th>CV</th></tr></thead>
-  <tbody id="metrics"><tr><td colspan="4" style="color:var(--dim)">No results yet.</td></tr></tbody></table>
+  <p>Live values show the latest sample. Finished rows show the median. Cycle numbers start at zero.</p>
+  <table><thead><tr><th>Module</th><th>Cycle</th><th>Metric</th><th>Value</th><th>Unit</th><th>CV</th></tr></thead>
+  <tbody id="metrics"><tr><td colspan="6" style="color:var(--dim)">No results yet.</td></tr></tbody></table>
 </section>
 
 <section>
@@ -104,6 +119,6 @@ a{color:var(--cyan)}
   <p class="sub" style="margin:.7rem 0 0" id="artifacts"></p>
 </section>
 
-<script src="/__darcbench/fallback.js" defer></script>
+<script src="./__darcbench/fallback.js" defer></script>
 </body>
 </html>

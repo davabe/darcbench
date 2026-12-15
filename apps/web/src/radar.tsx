@@ -337,18 +337,13 @@ export const CategoryBalancePanel = memo(function CategoryBalancePanel({
       <h2 id="balance-heading">Category balance</h2>
 
       {balance.totalIsAtTheWeakLinkCap && balance.weakest && balance.weakLinkCap !== null && (
-        // Stated whenever the total is sitting on the ceiling, in the same
-        // terms the HTML report uses. A cap that quietly took points off a
-        // machine would be worse than no cap: the reader has to be able to see
-        // that the number in front of them is the weakest subsystem's number,
-        // not the aggregate's.
+        // An event carries the final value. Only the full score card can
+        // establish whether applying the cap actually reduced the total.
         <div className="banner" role="note">
-          <strong>Weak-link cap applied.</strong> The total is not the aggregate of these
-          categories — it is capped at {WEAK_LINK_CAP_FACTOR}× the weakest one,{' '}
-          {balance.weakest.label} at {Math.round(balance.weakest.score)}, giving{' '}
-          {Math.round(balance.weakLinkCap)}. A machine is claimed to be at most four times as good
-          as its worst measured part, because a subsystem several times slower than the rest
-          dominates end-to-end time regardless of how fast everything else is.
+          <strong>Total at the weak-link cap.</strong> The limit is {WEAK_LINK_CAP_FACTOR}×
+          the weakest category, {balance.weakest.label} at {Math.round(balance.weakest.score)},
+          giving {Math.round(balance.weakLinkCap)}. See the saved report to check whether
+          the cap reduced the total.
         </div>
       )}
 

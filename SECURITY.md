@@ -2,68 +2,82 @@
 
 ## Reporting a vulnerability
 
-**Email `security@getdarc.com`.** Please do not open a public issue.
+**Email `security@getdarc.com`.** Please avoid opening a public issue.
+Include the affected version, impact and reproduction steps. A minimal
+example helps. Remove credentials, bootstrap URLs, session tickets and
+private measurements before sharing logs.
 
-Include: what you found, how to reproduce it, the affected version, and the
-impact as you see it. A proof of concept helps enormously.
-
-**Response targets:** acknowledgement within 3 working days; an initial
-assessment within 10; a fix or a documented mitigation for critical issues
-within 30. We will keep you updated if any of that slips.
-
-We will credit you in the advisory unless you prefer otherwise. There is no bug
-bounty at this stage; we will say so plainly rather than imply one.
+We aim to acknowledge reports within 3 working days, provide an initial
+assessment within 10 and fix or document a mitigation for critical issues
+within 30. We will keep you updated if these targets slip. We will credit
+you in the advisory unless you prefer otherwise. There is currently no bug
+bounty.
 
 ## Supported versions
 
-Pre-1.0, only the latest release is supported. After 1.0, the current major and
-the previous minor.
+Before 1.0, only the latest release is supported. After 1.0, support covers
+the current major and the previous minor. Preparing `0.3.0-rc.1` locally
+leaves the supported release unchanged.
 
 ## Threat model
 
-The full analysis is in [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md), including
-mitigations, tests and accepted residual risks. Read it before reporting — some
-things that look like vulnerabilities are documented, deliberate positions.
+The [threat model](docs/THREAT-MODEL.md) describes the agent, optional
+workloads, the [private history service](apps/control-plane/PRIVATE.md)
+and their trust boundaries. The [release strategy](docs/RELEASE-STRATEGY.md)
+distinguishes local checks from published artifact verification.
 
 ## In scope
 
-- Remote code execution, command injection, path traversal.
-- Authentication or authorisation bypass on the agent API.
-- CSRF against mutating endpoints.
-- XSS in the dashboard or in generated reports.
-- Signature forgery, or any way to make a tampered bundle validate.
-- Leaking identifying data that should be redacted.
-- Any way to make the agent modify configuration outside its state directory.
-- Any way to make the agent generate traffic to a third party.
-- Privilege escalation via the agent.
-
-## Known and accepted
-
-These are documented positions, not unreported bugs:
-
-- **An operator can fabricate results on a machine they control.** Unfixable
-  without hardware attestation, which DARCBench will not require. Handled by
-  classification: a locally-signed bundle never exceeds `SelfReported`.
-- **The access token appears in shell scrollback**, and in a reverse proxy's
-  access log if one is used. Inherent to a printable bootstrap URL; mitigated by
-  per-start generated tokens.
-- **Benchmarking degrades the machine being benchmarked.** That is what a
-  benchmark does. It is made explicit and requires acknowledgement.
-- **The shipped scoring model is uncalibrated.** Stated everywhere, enforced by a
-  test.
+- Command injection, path traversal, privilege escalation and unauthorised
+  changes to host files, proxy configuration or container resources.
+- Bypassing authentication, team isolation or permission checks, including
+  starting or cancelling runs through a read-only session.
+- Script injection in the dashboard, generated reports or private history.
+- Signature forgery, accepting altered evidence or misrepresenting the
+  verification level of a run.
+- Disclosure of credentials or identifying data covered by redaction.
+- Steering network traffic to an unintended destination or bypassing
+  workload limits.
 
 ## Security properties we commit to
 
-Regressions in any of these are treated as security bugs:
+Regressions in these properties are security bugs.
 
-1. No code path from an HTTP request to a shell, a filesystem path or a command
-   line.
-2. No unauthenticated dashboard on any interface.
-3. Mutating requests require the `Authorization` header, never a cookie alone.
-4. No cloud metadata endpoint is ever queried.
-5. No web server, panel or firewall configuration is ever modified.
-6. No raw block device is ever written.
-7. No user-supplied URL or hostname is ever used as a load-generation target.
-8. Identifying values redact by default.
-9. The agent signing key is created at mode 0600 and never logged.
-10. `unsafe` code is forbidden across the workspace.
+1. The agent API selects compiled modules and validates identifiers. It
+   accepts no arbitrary command, executable path, shell script or target URL.
+2. The dashboard shell, health check and capability metadata can load
+   without credentials. Inventory, runs, events and reports require them.
+   Preflight, starting and cancelling runs require the access token in the
+   `Authorization` header. A separate session cookie grants read access.
+   Revealing identifying inventory also requires the bearer header, an
+   explicit request and a loopback bind. A tunnel can reach a loopback
+   listener. Keep the forwarded origin private.
+3. Discovery uses local information. It does not query cloud metadata
+   services. The network module uses compiled endpoints. External driving
+   is an explicit CLI operation with a session ticket.
+4. Storage workloads use files. They never write raw block devices.
+5. Normal runs leave web server, hosting panel and firewall configuration
+   alone. The explicit proxy commands can stage and roll back a recorded
+   snippet. The operator controls includes and reloads.
+6. Identifying inventory values are redacted by default. The agent creates
+   its signing key with mode `0600` and keeps the private seed out of
+   logs and uploads.
+7. Workspace crates forbid `unsafe` Rust.
+
+## Known limits
+
+- The default bootstrap URL contains a secret in its `#token=` fragment.
+  Browsers omit fragments from HTTP requests. Terminal history, captured
+  output, copied links and browser extensions can expose it. The legacy
+  query form can also reach proxy logs. Protect the full URL. The bearer
+  remains valid after the session exchange. A supplied bearer stays out
+  of the startup message and remains usable across restarts until rotated.
+- Treat external session tickets like credentials. Accept them only from
+  a trusted target through a private channel. Plain HTTP exposes credentials
+  to observers on the path.
+- Benchmarks consume resources and can affect live applications. A local
+  container runtime remains trusted. Abrupt termination can leave resources
+  requiring operator cleanup.
+- A machine owner can fabricate measurements and sign them. Local verification
+  and private rescoring grant at most `SelfReported`. The development model
+  remains uncalibrated. Neither workflow publishes a ranking.

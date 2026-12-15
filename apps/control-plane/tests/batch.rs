@@ -63,6 +63,39 @@ fn all_six_signatures_survive_and_the_two_models_stay_separate() {
         };
         assert_eq!(row["sampled_metrics"], sampled);
         assert_eq!(row["summary_only_metrics"], summary_only);
+        let evidence = darcbench_report::verify_offline(&bundle)
+            .evidence
+            .expect("evidence");
+        assert_eq!(row["cpu_allocation_gaps"], evidence.cpu_allocation_gaps);
+        assert_eq!(row["system_inventory_gaps"], evidence.system_inventory_gaps);
+        assert_eq!(
+            row["unresolved_storage_targets"],
+            evidence.unresolved_storage_targets
+        );
+        assert_eq!(
+            row["undersampled_storage_tails"],
+            evidence.undersampled_storage_tails
+        );
+        assert_eq!(
+            row["unresolved_storage_tails"],
+            evidence.unresolved_storage_tails
+        );
+        assert_eq!(
+            row["unresolved_cache_latencies"],
+            evidence.unresolved_cache_latencies
+        );
+        assert_eq!(
+            row["unresolved_network_paths"],
+            evidence.unresolved_network_paths
+        );
+        assert_eq!(
+            row["unresolved_web_latencies"],
+            evidence.unresolved_web_latencies
+        );
+        assert_eq!(
+            row["empty_web_capacity_windows"],
+            evidence.empty_web_capacity_windows
+        );
         assert!(row.get("environment").is_none());
     }
 }
@@ -113,6 +146,7 @@ fn portable_snapshot_does_not_drop_rejections_or_include_host_fields() {
     let run = worker()
         .arg("--html")
         .arg(&corpus()[0])
+        .arg(&corpus()[0])
         .arg("does-not-exist")
         .output()
         .expect("snapshot");
@@ -125,4 +159,20 @@ fn portable_snapshot_does_not_drop_rejections_or_include_host_fields() {
     assert!(!html.contains("does-not-exist"));
     assert!(!html.contains("public_key"));
     assert!(html.contains("script-src 'sha256-"));
+    let data = html
+        .split_once(r#"<script id="data" type="application/json">"#)
+        .expect("data island")
+        .1
+        .split_once("</script>")
+        .expect("data end")
+        .0;
+    let rows: Vec<Value> = serde_json::from_str(data).expect("snapshot rows");
+    assert_eq!(rows.len(), 3);
+    for (i, status) in ["processed", "duplicate", "rejected"].iter().enumerate() {
+        assert_eq!(rows[i]["input"], i + 1);
+        assert_eq!(rows[i]["status"], *status);
+        assert!(rows[i].get("digest").is_none());
+    }
+    assert_eq!(rows[1]["id"], rows[0]["id"]);
+    assert!(rows[1].get("b").is_none());
 }

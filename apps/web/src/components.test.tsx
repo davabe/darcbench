@@ -2,7 +2,7 @@ import { render, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 
 import { EventLog, MetricTable, RiskPanel, ScoreBoard, Telemetry } from './components';
-import { category, metric } from './test/events';
+import { category, metric, preflightCompleted } from './test/events';
 import type { TelemetryPoint } from './useRunStream';
 
 describe('MetricTable', () => {
@@ -11,18 +11,35 @@ describe('MetricTable', () => {
     expect(screen.getByText('No measurements yet.')).toBeTruthy();
   });
 
-  it('marks live values and flags a coefficient of variation above 15%', () => {
+  it('preserves the ordering of a narrow median interval across a scale change', () => {
+    const m = metric('probe', 1.00001);
+    render(<MetricTable metrics={[{
+      ...m, module: 'clock', cycle: 0,
+      summary: { ...m.summary, min: 0.99999, max: 1.00002, ci95: [0.99999, 1.00002] },
+    }]} />);
+    expect(screen.getByText('1.00001')).toBeTruthy();
+    expect(screen.getByText('0.99999 – 1.00002')).toBeTruthy();
+  });
+
+  it('shows module, cycle and precision without classifying stability from CV alone', () => {
     render(
       <MetricTable
-        metrics={[metric('steady', 100, 0.05), metric('noisy', 100, 0.2), { key: 'live.one', value: 3, unit: 'ms' }]}
+        metrics={[
+          { ...metric('startup.cold', 0.00001, 0.05), module: 'runtime.php', cycle: 0 },
+          { ...metric('startup.cold', 100, 0.2), module: 'runtime.node', cycle: 1 },
+          { module: 'runtime.node', cycle: null, key: 'live.one', value: 3, unit: 'ms' },
+        ]}
       />,
     );
 
     const row = (key: string) => screen.getByText(key).closest('tr')!;
     expect(within(row('live.one')).getByText('live')).toBeTruthy();
-    expect(within(row('steady')).queryByText('live')).toBeNull();
-    expect(within(row('noisy')).getByText('20.0%').className).toContain('alert');
-    expect(within(row('steady')).getByText('5.0%').className).not.toContain('alert');
+    expect(screen.getAllByText('startup.cold')).toHaveLength(2);
+    expect(within(row('runtime.php')).getByText('0')).toBeTruthy();
+    expect(within(row('runtime.php')).getByText('1.000e-5')).toBeTruthy();
+    expect(within(row('20.0%')).getByText('1')).toBeTruthy();
+    expect(screen.getByText('20.0%').className).not.toContain('alert');
+    expect(screen.getByText(/descriptive for adaptive sampling/)).toBeTruthy();
   });
 });
 
@@ -55,23 +72,38 @@ describe('ScoreBoard', () => {
       />,
     );
 
-    expect(screen.getAllByText(/^weight/)).toHaveLength(1);
-    expect(screen.getByText('weight 30%')).toBeTruthy();
+    expect(screen.getAllByText(/mean weight/)).toHaveLength(1);
+    expect(screen.getByText('Nominal 30% · mean weight 100.00%')).toBeTruthy();
+  });
+
+  it('renormalizes over scored categories as a provisional basket changes', () => {
+    const quick = [
+      category('compute', 400, 0.26), category('memory', 800, 0.12),
+      category('storage', 500, 0.2), category('multi_core', 1500, 0),
+    ];
+    const { rerender } = render(
+      <ScoreBoard total={500} categories={quick} provisional verdict={null} />,
+    );
+    expect(screen.getByText('Nominal 26% · mean weight 44.83%')).toBeTruthy();
+    const full = [...quick, category('web', 800, 0.18), category('network', 500, 0.08)];
+    rerender(<ScoreBoard total={600} categories={full} provisional={false} verdict="partial" />);
+    expect(screen.queryByText(/44.83%/)).toBeNull();
+    expect(screen.getByText('Nominal 26% · mean weight 30.95%')).toBeTruthy();
+    expect(screen.getByText('Nominal 18% · mean weight 21.43%')).toBeTruthy();
+    expect(screen.getByText('Nominal 8% · mean weight 9.52%')).toBeTruthy();
   });
 });
 
 describe('RiskPanel', () => {
-  it('renders nothing before preflight', () => {
-    const { container } = render(<RiskPanel risk={null} findings={[]} estimatedSeconds={null} />);
-    expect(container.innerHTML).toBe('');
-  });
-
   it('names the risk in words and marks blocking findings', () => {
     render(
       <RiskPanel
-        risk="production_risk"
-        findings={[{ check: 'web.listeners', severity: 'error', message: 'nginx is serving', blocking: true }]}
-        estimatedSeconds={90}
+        heading="Preflight"
+        check={{
+          ...preflightCompleted(0, false),
+          findings: [{ check: 'web.listeners', severity: 'error', message: 'nginx is serving', blocking: true }],
+          estimated_duration_s: 90,
+        }}
       />,
     );
 
@@ -97,20 +129,33 @@ describe('Telemetry', () => {
     ...overrides,
   });
 
-  it('warns, in words, when something else is competing for the CPU', () => {
-    render(<Telemetry latest={point({ cpuExternal: 12 })} history={[point()]} />);
-    expect(screen.getByText(/Something other than this benchmark/)).toBeTruthy();
+  it('distinguishes a large residual from evidence of another workload', () => {
+    render(<Telemetry latest={point({ cpuBusy: 100, cpuExternal: 100 })} history={[point()]} />);
+    const tile = screen.getByText('Residual CPU').parentElement!;
+    expect(within(tile).getByText('100.0%').classList.contains('alert')).toBe(false);
+    expect(within(tile).getByText(/benchmark containers/)).toBeTruthy();
+    expect(screen.queryByText('Other work')).toBeNull();
   });
 
-  it('stays quiet when the run has the machine to itself', () => {
+  it('keeps the residual label even on quiet intervals', () => {
     render(<Telemetry latest={point({ cpuExternal: 2 })} history={[point()]} />);
-    expect(screen.queryByText(/Something other than this benchmark/)).toBeNull();
-    expect(screen.queryByText(/Hypervisor/)).toBeNull();
+    expect(screen.getByText('Residual CPU')).toBeTruthy();
+    expect(screen.queryByText(/benchmark containers/)).toBeNull();
+    expect(screen.queryByText(/elevated CPU steal/)).toBeNull();
   });
 
   it('flags steal above 1%', () => {
     render(<Telemetry latest={point({ cpuSteal: 3 })} history={[point()]} />);
-    expect(screen.getByText(/Hypervisor is taking CPU/)).toBeTruthy();
+    expect(screen.getByText(/elevated CPU steal/)).toBeTruthy();
+  });
+
+  it('shows missing CPU samples as gaps and cgroup consumption independently', () => {
+    const missing = point({ cpuBusy: null, cpuExternal: null, cpuSteal: null, cgroupCpus: 1.25, throttledPeriods: 0 });
+    const { container } = render(<Telemetry latest={missing} history={[point(), missing, point()]} />);
+    expect(screen.getAllByText('—')).toHaveLength(3);
+    expect(screen.getByText('1.25 CPUs')).toBeTruthy();
+    expect(screen.getByText('0 throttled periods')).toBeTruthy();
+    expect(container.querySelector('svg path')?.getAttribute('d')).toMatch(/^M[^L]+M/);
   });
 
   it('says n/a for what the host does not expose', () => {

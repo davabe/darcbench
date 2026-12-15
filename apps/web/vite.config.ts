@@ -5,16 +5,15 @@ import react from '@vitejs/plugin-react';
  * The dashboard is compiled into the agent binary, so the build must produce a
  * fully self-contained bundle:
  *
- * - No code splitting. A dynamic import would 404 if a chunk were missed by the
- *   embedding step in `crates/darcbench-agent/build.rs`.
+ * - No code splitting. Update the three-file allowlist in
+ *   `crates/darcbench-agent/build.rs` if adding a new public asset.
  * - No inlined assets above a small threshold, and no external URLs, so the
  *   agent's `script-src 'self'` CSP holds without exemptions.
- * - Relative-free absolute base (`/`), because the agent serves the SPA from
- *   the site root and rewrites unknown paths to `index.html`.
+ * - Resolve assets beside the HTML, including under a reverse proxy prefix.
  */
 export default defineConfig({
   plugins: [react()],
-  base: '/',
+  base: './',
   build: {
     target: 'es2022',
     outDir: 'dist',

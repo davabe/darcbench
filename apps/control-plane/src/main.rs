@@ -47,7 +47,7 @@ enum Record<'a> {
 
 // An offline working-set limit, independent of any future HTTP upload policy.
 // Limit the actual read as well, even if a file grows after the metadata check.
-const MAX_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BYTES: u64 = darcbench_report::transfer::MAX_RESCORE_BYTES;
 
 fn read_bundle(path: &Path) -> Result<Bundle, Rejection> {
     let meta = path.metadata().map_err(|_| Rejection::Unreadable)?;
@@ -64,7 +64,7 @@ fn read_bundle(path: &Path) -> Result<Bundle, Rejection> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(Rejection::TooLarge);
     }
-    serde_json::from_slice(&bytes).map_err(|_| Rejection::Malformed)
+    Bundle::from_json(&bytes).map_err(|_| Rejection::Malformed)
 }
 
 fn main() -> io::Result<ExitCode> {
@@ -94,8 +94,8 @@ fn main() -> io::Result<ExitCode> {
         };
         if args.html {
             rows.push(match &job {
-                Ok(card) => serde_json::json!({"result":card}),
-                Err(error) => serde_json::json!({"status":"rejected","error":error}),
+                Ok(card) => serde_json::json!({"input":input,"result":card}),
+                Err(error) => serde_json::json!({"input":input,"status":"rejected","error":error}),
             });
             continue;
         }

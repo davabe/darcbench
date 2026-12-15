@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "php.runtime",
-  "version": "1.0.0",
+  "version": "2.0.1",
   "title": "PHP runtime",
   "purpose": "Measure how fast this machine runs PHP: JSON, arrays, templating, hashing and interpreter start-up, against the interpreter the operator installed, with its version, SAPI and OPcache state disclosed.",
   "category": "web",
@@ -112,6 +112,7 @@
   ],
   "derived_metrics": [],
   "repetitions": {
+    "kind": "profiled",
     "quick": { "warmup": 1, "measured": 5, "target_rep_ms": 200 },
     "standard": { "warmup": 2, "measured": 7, "target_rep_ms": 300 },
     "deep": { "warmup": 3, "measured": 11, "target_rep_ms": 500 },
@@ -119,8 +120,9 @@
     "note": "The module is not in the standard profile. It executes an interpreter the operator installed, and most machines have no PHP - a standard run that came back Partial on every machine that is not a PHP host would report the profile's own assumptions as a fault of the machine. It runs in `web` and `deep`, which an operator selects because they want it."
   },
   "validation": [
+    "Repeat the first probe reaching one quarter of the target. If the second is shorter than that threshold or the times differ by more than a factor of two, use the median of three. Otherwise use their mean. Record every probe and keep the selected batch fixed for all repetitions.",
     "The interpreter must be at an allow-listed path that is root-owned and writable only by root, along with every directory above it. A PHP that fails that check is refused and the reason is reported.",
-    "Every workload returns a checksum, and a repetition whose checksum differs from the first is rejected: it means the work performed was not the work that was measured.",
+    "Every repetition must match the first checksum. Each bcrypt probe and measured batch must also encode cost 08 and a 60-byte hash. The signed context records the batch size and checksum for a reported bcrypt rate.",
     "Every metric needs at least three successful repetitions; below that it is withheld rather than reported from noise.",
     "A debug or ZTS build of PHP is disclosed and degrades the result: neither is comparable with the ordinary NTS release build a host serves sites from."
   ],
@@ -131,7 +133,7 @@
     "the interpreter cannot run the description pass",
     "an invocation exceeds the 120-second timeout"
   ],
-  "cleanup": "The workload script is removed from the scratch directory when the module returns, on every path including cancellation and an error. It is not removed on a panic: the release profile sets panic = \"abort\" and destructors do not run on abort, so the next run removes it before writing its own - which is also what handles a machine that lost power mid-run. No configuration is read or altered and no PHP process outlives the run.",
+  "cleanup": "Each invocation of the module owns a private scratch directory. The agent stops the runtime process group and removes the directory on return, error or cancellation. A process abort or power loss can leave a private directory that subsequent runs never reuse.",
   "stability_cv_bound": 0.2,
   "comparability": [
     "module.version",
@@ -139,14 +141,15 @@
     "php.version",
     "php.sapi",
     "php.opcache_enabled",
-    "php.zts"
+    "php.zts",
+    "startup_wait_method"
   ],
   "limitations": [
     "This measures the PHP the operator installed, so results are comparable only between machines running the same major version, SAPI and OPcache state. Those fields are recorded in every bundle for exactly that reason.",
     "The CLI SAPI is what gets measured, because it is the only one that can be invoked without touching the operator's web server configuration. An FPM pool differs in worker model and usually in OPcache state; the SAPI actually used is recorded so nobody reads one as the other.",
     "OPcache is disclosed, not measured. A framework-free single-file workload compiles once and then loops, so an opcode cache barely touches it - putting a number on it here would put a number on something this workload cannot see. It becomes measurable with the multi-file application workloads in Phase 4.",
     "Password hashing is pinned to bcrypt cost 8 rather than the runtime's default. bcrypt cost is exponential, so comparing a cost-10 machine against a cost-12 one would compare the configurations rather than the machines.",
-    "`startup.cold` includes process creation as well as interpreter start-up, because that is what a request without a warm worker actually pays."
+    "`startup.cold` times eight sequential PHP launches including process creation, exit observation, output collection and validation. Compare runs with the same exit wait method."
   ],
   "scoring": {
     "category": "web",

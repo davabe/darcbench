@@ -5,22 +5,35 @@
 # detection -> serve -> API auth -> CSRF -> endurance cycles -> run index,
 # comparison and retention -> SSE -> cancel.
 #
-# Everything runs against a throwaway state directory, so this is safe to run
-# on a development machine. It is CPU-intensive for ~30 seconds.
+# Use an isolated development machine. Includes a quick storage workload and
+# at least two minutes of CPU load. All preflight protections remain enabled.
 set -euo pipefail
+umask 077
+
+if [[ $# -gt 1 || ( $# -eq 1 && $1 != --require-dashboard ) ]]; then
+  echo "usage: scripts/e2e.sh [--require-dashboard]" >&2
+  exit 2
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${DARCBENCH_BIN:-$ROOT/target/release/darcbench}"
+export DARCBENCH_BIN="$BIN"
 PORT="${DARCBENCH_E2E_PORT:-7899}"
+if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
+  echo "invalid test port" >&2
+  exit 2
+fi
 STATE="$(mktemp -d -t darcbench-e2e-XXXXXX)"
-export DARCBENCH_HOME="$STATE"
+export DARCBENCH_HOME="$STATE/agent"
+export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
+unset DARCBENCH_TOKEN DARCBENCH_TICKET
 
 pass=0; fail=0
 ok()   { printf '  \033[32mok\033[0m   %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 check(){ if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (expected '$3', got '$2')"; fi; }
 # Runs a python assertion block; a failure is reported, never silently skipped.
-pycheck(){ local label="$1"; shift; if python3 -c "$*" 2>"$STATE/pyerr"; then ok "$label"; else bad "$label"; sed 's/^/       /' "$STATE/pyerr" >&2; fi; }
+pycheck(){ local label="$1"; shift; if python3 -I - <<< "$*" 2>"$STATE/pyerr"; then ok "$label"; else bad "$label"; sed 's/^/       /' "$STATE/pyerr" >&2; fi; }
 # Runs a command; reports either way.
 #
 # This exists because `cmd && ok "label"` is a silent skip, not a check. Under
@@ -32,10 +45,111 @@ pycheck(){ local label="$1"; shift; if python3 -c "$*" 2>"$STATE/pyerr"; then ok
 try(){ local label="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$label"; else bad "$label"; fi; }
 
 cleanup() {
-  [ -n "${SERVE_PID:-}" ] && kill "$SERVE_PID" 2>/dev/null || true
+  if [ -n "${SERVE_PID:-}" ]; then
+    kill "$SERVE_PID" 2>/dev/null || true
+    wait "$SERVE_PID" 2>/dev/null || true
+  fi
   rm -rf "$STATE"
 }
 trap cleanup EXIT
+
+# Keep the original status, including 130 for cancellation. Only emit known
+# categories. A bundle can contain identifiers, local paths and free text.
+required_run() {
+  local file=$1 status=0
+  shift
+  "$@" > "$file" || status=$?
+  if (( status != 0 )); then
+    printf 'Required run exited %s\n' "$status" >&2
+    python3 -I - "$file" >&2 <<'PY' || echo "Run diagnostic unavailable" >&2
+import json,re,sys
+def known(value, allowed):
+    return value if value in allowed else "unknown"
+def memory_stop(bundle, reason):
+    # Distinguish a missing or exhausted live reading from an insufficient
+    # reserve. The reason itself and exact capacities must stay private.
+    fields=re.fullmatch(
+        r"Stopped before allocating ([0-9]{1,20}) bytes for memory\.bandwidth\. "
+        r"That would exceed the 25% limit with ([0-9]{1,20}) bytes currently available\.",
+        reason)
+    if not fields:
+        return ""
+    peak,live=map(int,fields.groups())
+    if not live:
+        return " live=zero"
+    inv=bundle.get("environment",{})
+    host=inv.get("memory",{}).get("available_bytes")
+    group=inv.get("platform",{}).get("cgroup_mem_available_bytes")
+    if type(host) is not int or (group is not None and type(group) is not int):
+        return " live=positive"
+    start=host if group is None else min(host,group)
+    if not 0 < start < 2**64 or not live < 4*peak <= start:
+        return " live=inconsistent"
+    def band(value):
+        for divisor in (256,128,64,32,16,8,4,2):
+            if value*divisor <= start:
+                return "le-1-"+str(divisor)
+        return "gt-half"
+    bound="cgroup" if group is not None and group < host else "host"
+    return f" bound={bound} initial_slack={band(start-4*peak)} lost={band(start-live)}"
+def describe():
+    with open(sys.argv[1],"rb") as stream:
+        limit=16*1024*1024
+        raw=stream.read(limit+1)
+    if len(raw)>limit:
+        return "Run diagnostic exceeds the size limit"
+    bundle=json.loads(raw)
+    run=bundle["run"]
+    state=known(run.get("state"),("completed","cancelled","failed"))
+    last=(bundle["modules"] or [{}])[-1]
+    module=known(last.get("module",{}).get("id"),("cpu.mixed","memory.bandwidth","storage.mixed"))
+    status=known(last.get("status"),("completed","degraded","cancelled","failed"))
+    reason=run.get("stopped_because") or ""
+    prefixes=(
+        ("Stopped before allocating ", "memory"),
+        ("CPU allocation check failed", "cpu-allocation"),
+        ("The watchdog stopped the run at the critical limit", "thermal-margin"),
+        ("The watchdog stopped the run after ", "thermal-limit"),
+        ("The watchdog stopped the run at the load ceiling", "load"),
+        ("The run reached its ", "time"),
+        ("The watchdog ", "watchdog"),
+        ("Another cycle would exceed ", "cycle-memory"),
+        ("Insufficient live memory ", "cycle-memory"),
+        ("Cannot confirm space for another cycle", "cycle-space"),
+    )
+    stop=next((label for prefix,label in prefixes if reason.startswith(prefix)),
+              "other" if reason else "unspecified")
+    info=memory_stop(bundle,reason) if stop=="memory" and module=="memory.bandwidth" else ""
+    return f"state={state} last={module} status={status} stop={stop}{info}"
+try:
+    print(describe())
+except (OSError,ValueError,KeyError,IndexError,TypeError,AttributeError,RecursionError):
+    print("Run diagnostic unavailable")
+PY
+    return "$status"
+  fi
+}
+
+check_required_run() {
+  local file="$STATE/refusal.json" message status=0
+  message=$(required_run "$file" bash -c 'cat; exit 130' 2>&1 <<'JSON'
+{"run":{"state":"cancelled","stopped_because":"Stopped before allocating PRIVATE"},
+ "modules":[{"module":{"id":"memory.bandwidth"},"status":"failed","error":"PRIVATE"}]}
+JSON
+  ) || status=$?
+  [[ "$status" == 130 && "$message" == $'Required run exited 130\nstate=cancelled last=memory.bandwidth status=failed stop=memory' ]] || return 1
+  status=0
+  message=$(required_run "$file" bash -c 'cat; exit 130' 2>&1 <<'JSON'
+{"run":{"state":"cancelled","stopped_because":"Stopped before allocating 255 bytes for memory.bandwidth. That would exceed the 25% limit with 993 bytes currently available."},
+ "environment":{"memory":{"available_bytes":8192},"platform":{"cgroup_mem_available_bytes":1024,"hostname":"PRIVATE"}},
+ "modules":[{"module":{"id":"memory.bandwidth"},"status":"failed"}]}
+JSON
+  ) || status=$?
+  [[ "$status" == 130 && "$message" == $'Required run exited 130\nstate=cancelled last=memory.bandwidth status=failed stop=memory bound=cgroup initial_slack=le-1-256 lost=le-1-32' ]] || return 1
+  status=0
+  message=$(required_run "$file" bash -c 'echo "{PRIVATE"; exit 1' 2>&1) || status=$?
+  [[ "$status" == 1 && "$message" == $'Required run exited 1\nRun diagnostic unavailable' ]]
+}
 
 if [ ! -x "$BIN" ]; then
   echo "darcbench binary not found at $BIN" >&2
@@ -50,9 +164,10 @@ echo
 
 # --- CLI ------------------------------------------------------------------
 echo "CLI"
+try "required runs preserve exit status and disclose only fixed diagnostic labels" check_required_run
 try "--version" "$BIN" --version
 if "$BIN" doctor --json > "$STATE/doctor.json"; then ok "doctor --json exits 0"; else bad "doctor --json exits 0"; fi
-pycheck "doctor reports uncalibrated model and zero writes" "
+pycheck "doctor reports uncalibrated model, storage wear and zero egress" "
 import json
 d=json.load(open('$STATE/doctor.json'))
 assert d['scoring_calibrated'] is False, 'model must report itself uncalibrated'
@@ -67,7 +182,27 @@ assert d['preflight']['estimated_network_bytes'] == 0, \
 assert not any(f['check']=='network.egress' for f in d['preflight']['findings']), \
     'nothing to disclose means nothing to say'
 "
+pycheck "doctor blocks an unsafe state directory without creating any files" "
+import json,os,pathlib,subprocess,tempfile
+assert not pathlib.Path(os.environ['DARCBENCH_HOME']).exists()
+with tempfile.TemporaryDirectory() as d:
+    env=dict(os.environ,DARCBENCH_HOME=d)
+    cmd=[os.path.abspath(os.environ['DARCBENCH_BIN']),'doctor','--json','--modules','cpu.mixed']
+    p=subprocess.run(cmd,cwd=d,env=env,capture_output=True,timeout=60)
+    assert p.returncode==2,p.stderr
+    result=json.loads(p.stdout)['preflight']
+    assert not result['passed']
+    assert any(f['blocking'] and f['check']=='state.directory' for f in result['findings'])
+    assert os.listdir(d)==[]
+"
 
+pycheck "run refuses a managed export before creating state or starting work" "
+import os,pathlib,subprocess
+root=pathlib.Path(os.environ['DARCBENCH_HOME'])
+p=subprocess.run([os.environ['DARCBENCH_BIN'],'run','--profile','quick','--modules','cpu.mixed',
+                  '--output',root/'export.json','--json'],capture_output=True,timeout=60)
+assert p.returncode==1 and b'--output' in p.stderr and not p.stdout and not root.exists()
+"
 "$BIN" inspect --json > "$STATE/inv.json"
 pycheck "inspect redacts identifying fields by default" "
 import json
@@ -75,21 +210,47 @@ i=json.load(open('$STATE/inv.json'))
 assert i['redacted'] is True
 assert i['inventory']['platform']['hostname'] == '[redacted]', 'hostname must redact'
 assert i['inventory']['cpu']['logical_cpus'] >= 1
+d=json.load(open('$STATE/doctor.json'))
+c=i['inventory']['cpu']
+p=i['inventory']['platform']
+assert d['worker_limit']==d['effective_cpus']==c['logical_cpus']
+assert d['affinity_cpus']==c.get('affinity_cpu_count')
+assert d['proc_stat_cpus']==c.get('proc_stat_cpu_count')
+assert d['cgroup_cpu_budgets']==p.get('cgroup_cpu_budgets')
+assert d['cgroup_cpu_quota']==p['cgroup_cpu_limit']
+capacity=i['memory_capacity']
+assert capacity['visible_total_bytes']==i['inventory']['memory']['total_bytes']
+assert d['memory_capacity']['cgroup_status']==capacity['cgroup_status']
+assert d['memory_capacity']['cgroup_limit_bytes']==capacity['cgroup_limit_bytes']==p['cgroup_mem_limit_bytes']
+if capacity['cgroup_status']=='limited' and capacity['cgroup_remaining_bytes'] is not None:
+    assert capacity['headroom_bytes']==min(i['inventory']['memory']['available_bytes'],p['cgroup_mem_available_bytes'])
+elif capacity['cgroup_status']=='no_visible_limit':
+    assert capacity['headroom_bytes']==i['inventory']['memory']['available_bytes']
+else:
+    assert capacity['headroom_bytes'] is None
 "
 
 # --- full run --------------------------------------------------------------
 echo
 echo "Benchmark run"
-"$BIN" run --profile quick --force --json > "$STATE/run.json"
+required_run "$STATE/run.json" "$BIN" run --profile quick --output "$STATE/extra.json" --json
+pycheck "the separate export is private and reproduces the signed result" "
+import os,json
+with open('$STATE/extra.json') as extra:
+    assert os.fstat(extra.fileno()).st_mode & 0o077 == 0
+    assert json.load(extra)==json.load(open('$STATE/run.json'))
+"
 pycheck "run produces a signed, correctly-labelled Partial bundle" "
 import json
 b=json.load(open('$STATE/run.json'))
 assert b['meta']['schema']=='darcbench.bundle/1'
 assert b['meta']['build_profile']=='release', 'e2e must run a release build'
 assert b['run']['state']=='completed'
-expected={'cpu.mixed':10,'memory.bandwidth':13,'storage.mixed':10}
 got={m['module']['id']: len(m['metrics']) for m in b['modules']}
-assert got==expected, f'expected {expected}, got {got}'
+# Check the signed data even if the separate release coverage gate will fail.
+assert len(b['modules'])==len(got)==3
+assert got['cpu.mixed']==10 and got['memory.bandwidth']==13
+assert 8<=got['storage.mixed']<=10
 assert b['scores']['uncalibrated'] is True
 assert b['scores']['total_is_standard'] is False, 'the quick profile omits network and web'
 assert b['verdict']['state']=='partial'
@@ -99,23 +260,156 @@ for mod in b['modules']:
         assert m['value']>0, m['key']
         assert m['summary']['n']==5, m['key']
         assert m['unit'], m['key']
-# Latency is the one inverted metric; getting its direction wrong would rank
-# the slowest machine first.
+# Lower latency should rank ahead of higher latency.
 directions={m['key']: m['direction'] for mod in b['modules'] for m in mod['metrics']}
 assert directions['latency_random.single']=='lower_is_better'
 assert directions['sequential_read.single']=='higher_is_better'
+workers=b['environment']['cpu']['logical_cpus']
+for mod in b['modules']:
+    mid=mod['module']['id']
+    if mid not in ['cpu.mixed','memory.bandwidth']: continue
+    c=mod['context']
+    assert c['threads_fixed'] and c['threads']==workers
+    assert c['calibration_policy']=='confirm_threshold_v1'
+    assert set(c['calibration_probes'])=={m['key'] for m in mod['metrics']}
+    for probes in c['calibration_probes'].values():
+        assert 1<=len(probes)<=25 and probes[0]['iterations']==1
+        for probe in probes:
+            times=probe['elapsed_ms']
+            assert all(t>0 for t in times)
+            if times[0]<c['target_rep_ms']/4:
+                assert len(times)==1
+            else:
+                assert len(times)==(3 if times[1]<c['target_rep_ms']/4 or max(times[:2])>2*min(times[:2]) else 2)
+    if mid=='cpu.mixed':
+        assert mod['module']['version']=='1.2.1'
+        flags=c['isa_dispatch']
+        assert c['darcbench.comparability']['facts']['isa_dispatch']==flags
+        arch=b['environment']['platform']['architecture']
+        if arch=='x86_64':
+            assert flags['sha256_acceleration_eligible']==all(flags[k] for k in ['sha','sse2','ssse3','sse4.1'])
+        elif arch=='aarch64':
+            assert isinstance(flags['sha2'],bool) and not flags['sha256_acceleration_eligible']
+    else:
+        assert mod['module']['version']=='4.0.0'
+        p=c['plan']
+        available=b['environment']['memory']['available_bytes']
+        remaining=b['environment']['platform'].get('cgroup_mem_available_bytes')
+        if remaining is not None:
+            available=min(available,remaining)
+        assert p['evidence_reserve_bytes'] > 0
+        assert p['budget_bytes']==(available-max(available//16,p['evidence_reserve_bytes']))//4
+        assert p['multi_bytes_per_thread']*workers==p['multi_bytes_aggregate']
+        assert 3*max(p['single_bytes'],p['multi_bytes_aggregate'])==p['peak_alloc_bytes']<=p['budget_bytes']
+        preview=json.load(open('$STATE/doctor.json'))['memory_plan']
+        domains=c['cache_domains']
+        review=c['cache_review']
+        assert preview['threads']==workers and preview['cache_domains']==domains
+        if domains is None:
+            assert review is None and 'darcbench.comparability' not in c
+            risk=True
+        else:
+            facts=c['darcbench.comparability']['facts']
+            assert facts['plan.l2_bytes']==p['l2_bytes'] and facts['cache_domains']==domains
+            for level in ['l2','last_level']:
+                assert sum(row['domains']*row['allowed_cpus'] for row in domains[level])==len(b['environment']['cpu']['affinity_cpu_ids'])
+            sizes=sorted([row['size_bytes'] for row in domains['last_level'] for i in range(row['domains'])],reverse=True)
+            limit=sum(sizes[:workers])
+            l2=max(row['size_bytes'] for row in domains['l2'])
+            share=min(row['size_bytes']//min(workers,row['allowed_cpus']) for row in domains['l2'])
+            assert review==dict(last_level_domains=len(sizes),largest_llc_bytes=sizes[0],concurrent_llc_bytes=limit,
+                largest_l2_bytes=l2,shared_l2_bytes_per_worker=share,single_small=p['single_bytes']<2*max(sizes[0],l2),
+                multi_small=p['multi_bytes_per_thread']<2*l2 or p['multi_bytes_aggregate']<2*limit,
+                cache_may_spill=p['cache_bytes']>share)
+            risk=any(review[k] for k in ('multi_small','single_small','cache_may_spill'))
+        signals=[w for w in mod['warnings'] if w['code']=='validation_failed' and w['message'].startswith('Cache domain ')]
+        assert len(signals)==int(risk) and (not risk or mod['status']=='degraded')
+contexts={m['module']['id']:m['context'] for m in b['modules']}
+storage=contexts['storage.mixed']
+missing=[]
+if contexts['memory.bandwidth']['cache_domains'] is None:
+    missing.append('memory.bandwidth/cache_domains')
+if storage['filesystem']=='unknown':
+    missing.append('storage.mixed/filesystem')
+if storage['scratch_mount'] is None:
+    missing.append('storage.mixed/scratch_mount')
+else:
+    assert storage['darcbench.comparability']['facts']['scratch_mount']==storage['scratch_mount']
+assert b['run'].get('comparability_not_recorded',[])==missing
 cats={c['key'] for c in b['scores']['categories']}
 assert {'compute','memory','storage'} <= cats, f'expected compute, memory and storage, got {cats}'
 # The storage module writes; the run must leave nothing behind.
 import os
-scratch = os.path.join('$STATE', 'scratch')
+scratch = os.path.join('$DARCBENCH_HOME', 'scratch')
 leftovers = os.listdir(scratch) if os.path.isdir(scratch) else []
 assert not leftovers, f'the storage fixture was not cleaned up: {leftovers}'
 "
 
-RUN_DIR=$(find "$STATE/runs" -mindepth 1 -maxdepth 1 -type d | head -1)
+RUN_DIR=$(find "$DARCBENCH_HOME/runs" -mindepth 1 -maxdepth 1 -type d | head -1)
+pycheck "QD1 latency ranks match observed counts and any withheld p99" "
+import json,math
+b=json.load(open('$RUN_DIR/bundle.json'))
+storage=next(m for m in b['modules'] if m['module']['id']=='storage.mixed')
+assert storage['module']['version']=='3.1.3'
+c=storage['context']
+mount=c['scratch_mount']
+if mount is not None:
+    assert set(mount)=={'filesystem','mount_options','super_options','device'}
+    assert mount['filesystem']==c['filesystem']
+    for key in ('mount_options','super_options'):
+        assert mount[key]==sorted(set(mount[key])) and 'rw' in mount[key]
+    if mount['device'] is not None:
+        device=mount['device']
+        assert [d['size_bytes'] for d in b['environment']['storage']['devices'] if d['name']==device['name']]==[device['disk_bytes']]
+        if 'raid1' in device:
+            assert device['metadata_version']=='1.2'
+            legs=device['raid1']
+            assert len(legs)==len({m['extent']['name'] for m in legs})==2
+            for leg in legs:
+                e=leg['extent']
+                assert [d['size_bytes'] for d in b['environment']['storage']['devices'] if d['name']==e['name']]==[e['disk_bytes']]
+                assert e['start_bytes']+e['size_bytes']<=e['disk_bytes']
+                assert device['disk_bytes']<=leg['usable_bytes']<=e['size_bytes']-leg['offset_bytes']
+        else:
+            assert device['start_bytes']+device['size_bytes']<=device['disk_bytes']
+else:
+    assert c['filesystem'] in ('unknown','tmpfs','ramfs','hugetlbfs')
+withheld=0
+for op in ('read','write'):
+    row=c['io_counts'][f'random_{op}_4k.qd1']
+    n=row['operations_per_repetition']
+    assert type(n) is int and 0<n<=row['phase_operation_limit']<=131072
+    assert row['synchronous_jobs']==1
+    rank=(n*99+99)//100
+    assert row['p99_rank']==rank
+    key=f'latency_{op}_4k.p99'
+    metrics=[m for m in storage['metrics'] if m['key']==key]
+    tails=row['tail_observations']
+    assert len(tails)==5
+    for tail in tails:
+        assert math.isfinite(tail['p99_ms']) and tail['p99_ms']>=0
+        assert 0<=tail['less']<rank<=tail['less']+tail['equal']<=n
+        qs=tail['quantiles']
+        assert [q['permille'] for q in qs]==[p for p,k in [(500,2),(950,20),(999,1000)] if n>=k]
+        values={990:tail['p99_ms']}
+        for q in qs:
+            r=(n*q['permille']+999)//1000
+            assert q['rank']==r and 0<=q['less']<r<=q['less']+q['equal']<=n
+            assert math.isfinite(q['value_ms']) and q['value_ms']>=0
+            values[q['permille']]=q['value_ms']
+        assert [values[p] for p in sorted(values)]==sorted(values.values())
+    if n>=100 and all(t['p99_ms']>0 for t in tails):
+        assert len(metrics)==1
+        assert [s['value'] for s in metrics[0]['samples']]==[t['p99_ms'] for t in tails]
+    else:
+        withheld+=1
+        assert not metrics and storage['status']=='degraded'
+        assert any(w['code']=='validation_failed' and w.get('metric_key')==key for w in storage['warnings'])
+assert len(storage['metrics'])==10-withheld
+assert '<th>p99.9</th>' in open('$RUN_DIR/report.html').read()
+"
 for f in bundle.json report.html events.ndjson; do
-  [ -s "$RUN_DIR/$f" ] && ok "artifact $f written" || bad "artifact $f missing"
+  if [ -s "$RUN_DIR/$f" ]; then ok "artifact $f written"; else bad "artifact $f missing"; fi
 done
 
 pycheck "event stream is gapless, complete and terminal" "
@@ -129,14 +423,164 @@ for k in ['run.created','run.preflight.completed','module.started','module.sampl
 assert lines[-1]['type']=='run.completed', 'log must end with run.completed, ended with '+lines[-1]['type']
 "
 
+pycheck "load, memory and swap peaks reproduce from independently available ticks" "
+import json
+summary=json.load(open('$RUN_DIR/bundle.json'))['telemetry']
+ticks=[e for e in map(json.loads,open('$RUN_DIR/events.ndjson')) if e['type']=='module.telemetry']
+assert ticks and len(ticks)==summary['samples']
+for field,key in [('load1','load1'),('memory','mem_used_bytes'),('swap','swap_used_bytes')]:
+    valid=[e[key] for e in ticks if e['procfs'][field]]
+    assert summary['procfs_samples'][field]==len(valid)
+    assert summary[key+'_max']==max(valid,default=0)
+    assert all(e[key]==0 for e in ticks if not e['procfs'][field])
+assert all(e['procfs']['memory']==(e['mem_total_bytes']>0) for e in ticks)
+"
+
+pycheck "CPU counters independently reproduce machine and residual shares" "
+import json, math, os
+events=[json.loads(l) for l in open('$RUN_DIR/events.ndjson')]
+ticks=[e for e in events if e['type']=='module.telemetry']
+available=[e for e in ticks if not e.get('cpu_external_unavailable')]
+assert available and len(available)==sum('cpu_time' in e for e in ticks)
+for e in available:
+    t=e['cpu_time']
+    assert e['cpu_interval_ticks']>=1 and t['ticks_per_second']==os.sysconf('SC_CLK_TCK')
+    busy=100*t['busy_ticks']/t['total_ticks']
+    agent=100*t['process_ticks']*10**9/(t['elapsed_ns']*t['online_cpus']*t['ticks_per_second'])
+    for k in ['busy','steal','iowait']:
+        assert math.isclose(e['cpu_'+k+'_pct'],100*t[k+'_ticks']/t['total_ticks'],abs_tol=1e-11)
+    assert math.isclose(e['cpu_external_busy_pct'],max(0,busy-agent),abs_tol=1e-11)
+"
 try "report carries the uncalibrated banner" grep -q "Provisional scores" "$RUN_DIR/report.html"
-grep -qE 'https?://' "$RUN_DIR/report.html" && bad "report references an external URL" \
-  || ok "report is self-contained"
+pycheck "Quick shows the weights used in its mean and the recorded stability adjustment" "
+import json
+s=json.load(open('$RUN_DIR/bundle.json'))['scores']
+text=open('$RUN_DIR/report.html',encoding='utf-8').read()
+assert 'Standard categories 3/5' in text and 'mean weight 44.83%' in text
+w=sum(c['weight'] for c in s['categories'])
+for c in s['categories']:
+    assert 'nominal {:.0f}% · mean weight {:.2f}%'.format(c['weight']*100,c['weight']/w*100) in text
+assert 'factor ×{:.4f}'.format(s['stability_multiplier']) in text
+assert ('Weak-link cap applied.' in text)==s['weak_link_applied']
+"
+pycheck "rendered medians, extrema and intervals retain their recorded order" "
+import json, re
+b=json.load(open('$RUN_DIR/bundle.json'))
+metrics=[m for module in b['modules'] for m in module['metrics']]
+text=open('$RUN_DIR/report.html',encoding='utf-8').read()
+tables=re.findall('<table class=\"metrics\">(.*?)</table>',text,re.S)
+rows=[re.findall('<td[^>]*>(.*?)</td>',row,re.S) for table in tables
+      for row in re.findall('<tr>(<td>.*?)</tr>',table,re.S)]
+assert len(metrics)==len(rows)>0
+for m,(key,value,unit,n,cv,lo,hi,ci,evidence) in zip(metrics,rows):
+    assert key==m['key'] and int(n)==m['summary']['n']
+    raw=[m['value'],m['summary']['min'],m['summary']['max']]+list(m['summary'].get('ci95') or [])
+    printed=[float(value),float(lo),float(hi)]+([] if ci=='-' else list(map(float,ci.split(' - '))))
+    assert len(printed)==len(raw)
+    assert all(abs(a-b)<=0.001*abs(a) for a,b in zip(raw,printed)),(key,raw,printed)
+    assert all((a<c)==(b<d) for a,b in zip(raw,printed) for c,d in zip(raw,printed)),(key,raw,printed)
+"
+if grep -qE 'https?://' "$RUN_DIR/report.html"; then
+  bad "report references an external URL"
+else
+  ok "report is self-contained"
+fi
 
 # --- verification -----------------------------------------------------------
 echo
 echo "Verification"
 try "honest bundle verifies" "$BIN" verify "$RUN_DIR/bundle.json"
+"$BIN" verify --json "$RUN_DIR/bundle.json" --events "$RUN_DIR/events.ndjson" > "$STATE/audit.json"
+pycheck "independent evidence agrees with all quick metrics" "
+import json
+checked=json.load(open('$STATE/audit.json'))
+assert checked['signature_valid'] and checked['scores_recomputed_match']
+assert checked['score_card_matched'] and checked['score_card_mismatch_field'] is None
+unobserved=json.load(open('$STATE/doctor.json'))['memory_plan']['cache_domains'] is None
+quick_bundle=json.load(open('$RUN_DIR/bundle.json'))
+storage=next(m for m in quick_bundle['modules'] if m['module']['id']=='storage.mixed')
+gaps={g['field'] for g in quick_bundle['environment']['gaps']}
+mount=storage['context']['scratch_mount']
+rows=storage['context']['io_counts']
+qd1={op:rows[f'random_{op}_4k.qd1'] for op in ('read','write')}
+short={op for op,row in qd1.items() if row['operations_per_repetition']<100}
+zero={op for op,row in qd1.items() if any(t['p99_ms']==0 for t in row['tail_observations'])}
+assert checked['evidence']==dict(consistent=True, sampled_metrics=33-len(short|zero), summary_only_metrics=0,
+    contract_checked_modules=3, unknown_contract_modules=0, missing_comparability_records=int(unobserved)+int(mount is None),
+    unresolved_storage_targets=int(mount is None or mount['device'] is None),
+    undersampled_storage_tails=len(short),
+    changed_comparability_modules=0, cpu_allocation_gaps=0, unresolved_storage_tails=len(zero), unresolved_cache_latencies=0,
+    system_inventory_gaps=int('storage.devices' in gaps),
+    unresolved_network_paths=0, empty_web_capacity_windows=0, unresolved_web_latencies=0, incomplete_modules=0,
+    unattempted_modules=0), checked['evidence']
+log=checked['event_log']
+assert log['consistent'] and log['telemetry_recomputed']
+assert log['signed_prefix']+2==log['events']==sum(1 for _ in open('$RUN_DIR/events.ndjson'))
+"
+# A consistent partial record is useful evidence. Shipping still requires
+# both QD1 p99 series on every target, in the original run.
+pycheck "Quick release coverage requires 33 metrics and both resolved QD1 p99 series" "
+import json
+modules=json.load(open('$RUN_DIR/bundle.json'))['modules']
+storage=next(m for m in modules if m['module']['id']=='storage.mixed')
+rows=storage['context']['io_counts']
+counts={op:rows[f'random_{op}_4k.qd1']['operations_per_repetition'] for op in ('read','write')}
+assert all(type(n) is int and 0<n<=131072 for n in counts.values())
+assert min(counts.values())>=100, ('QD1 operations per repetition',counts)
+keys={m['key'] for m in storage['metrics']}
+assert all(f'latency_{op}_4k.p99' in keys for op in counts), ('unresolved QD1 p99',counts)
+assert {m['module']['id']:len(m['metrics']) for m in modules}=={'cpu.mixed':10,'memory.bandwidth':13,'storage.mixed':10}
+evidence=json.load(open('$STATE/audit.json'))['evidence']
+assert evidence['sampled_metrics']==33
+assert evidence['undersampled_storage_tails']==evidence['unresolved_storage_tails']==0
+"
+"$BIN" report --diagnostics > "$STATE/diagnostics.json"
+pycheck "the signed memory plan appears in the offline diagnostics" "
+import json
+b=json.load(open('$RUN_DIR/bundle.json'))
+m=next(m for m in b['modules'] if m['module']['id']=='memory.bandwidth')
+c=m['context']
+details=json.load(open('$STATE/diagnostics.json'))
+assert details['verdict']==json.load(open('$STATE/audit.json'))['verdict']
+plan=details['diagnostics']['cycles'][0]['memory_plan']
+assert plan['threads']==c['threads'] and plan['domain_check_supported']
+for key in ['single_bytes','multi_bytes_per_thread','multi_bytes_aggregate','cache_bytes']:
+    assert plan[key]==c['plan'][key]
+assert plan['cache_review']==c['cache_review']
+html=open('$RUN_DIR/report.html').read()
+assert 'Memory working sets' in html and 'Simultaneous LLC' in html
+assert ('Incomplete cache coverage' in html)==(c['cache_domains'] is None)
+"
+pycheck "Quick storage keeps the workload screen separate from the wider diagnostic" "
+import json, math, statistics
+b=json.load(open('$RUN_DIR/bundle.json'))
+m=next(m for m in b['modules'] if m['module']['id']=='storage.mixed')
+signed=m['context']['short_run_retention_ratio']
+rows=json.load(open('$STATE/diagnostics.json'))['diagnostics']['cycles'][0]['storage_write_windows']
+assert len(rows)==len(signed)==5 and set(signed)=={r['key'] for r in rows}
+for r in rows:
+    key=r['key']
+    metric=next(v for v in m['metrics'] if v['key']==key)
+    values=[s['value'] for s in metric['samples'] if not s['warmup']]
+    assert len(values)==r['repetitions']==5 and (r['workload_width'],r['diagnostic_width'])==(1,2)
+    early,late=statistics.median(values[:2]),statistics.median(values[-2:])
+    ratio=early/late if key=='latency_fsync.mean' else late/early
+    assert r['workload_ratio']==signed[key] and math.isclose(r['diagnostic_ratio'],ratio)
+    assert r['threshold_disagreement']==((signed[key]<0.70)!=(ratio<0.70))
+    assert r['opposite_directions']==((signed[key]-1)*(ratio-1)<0)
+assert 'Storage write windows' in open('$RUN_DIR/report.html').read()
+"
+head -n -1 "$RUN_DIR/events.ndjson" > "$STATE/incomplete.ndjson"
+if "$BIN" verify --json "$RUN_DIR/bundle.json" --events "$STATE/incomplete.ndjson" > "$STATE/truncated.json"; then
+  bad "incomplete event stream was accepted"
+else
+  check "a missing notification rejects an otherwise valid log" "$?" "3"
+  pycheck "bundle and event verification are separate checks" "
+import json
+checked=json.load(open('$STATE/truncated.json'))
+assert checked['signature_valid'] and not checked['event_log']['consistent']
+"
+fi
 try "NO_COLOR=1 accepts a signed bundle" env NO_COLOR=1 "$BIN" verify "$RUN_DIR/bundle.json"
 
 python3 -c "
@@ -145,8 +589,13 @@ b=json.load(open('$RUN_DIR/bundle.json')); b['scores']['total']=99999.0
 json.dump(b,open('$STATE/tampered-score.json','w'))
 b=json.load(open('$RUN_DIR/bundle.json')); b['modules'][0]['metrics'][0]['value']*=10
 json.dump(b,open('$STATE/tampered-metric.json','w'))
+b=json.load(open('$RUN_DIR/bundle.json'))
+json.dump(b,open('$STATE/reordered.json','w'),sort_keys=True)
+b['modules'][0]['metrics'][0]['test_annotation']=True
+json.dump(b,open('$STATE/unrecorded-field.json','w'))
 "
-for t in tampered-score tampered-metric; do
+try "a reordered JSON bundle verifies" "$BIN" verify "$STATE/reordered.json"
+for t in tampered-score tampered-metric unrecorded-field; do
   if "$BIN" verify "$STATE/$t.json" >/dev/null 2>&1; then
     bad "$t was accepted"
   else
@@ -154,17 +603,116 @@ for t in tampered-score tampered-metric; do
   fi
 done
 
+# Carry the secret through a pipe between two unprivileged CLI processes.
+# No token or ticket is written to the test log or passed on the command line.
+if python3 -I - "$BIN" "$STATE/external" <<'PY'
+import json, os, select, subprocess, sys
+binary, state = sys.argv[1:]
+command = [binary, '--json', '--home', state]
+target = subprocess.Popen(command + ['web-target','--bind','127.0.0.1','--tls','--minutes','1'],
+                          stdout=subprocess.PIPE, text=True)
+try:
+    assert select.select([target.stdout], [], [], 15)[0], 'target startup timeout'
+    offer = json.loads(target.stdout.readline())
+    assert offer['origin'].startswith('127.0.0.1:') and offer['tls'] is True
+    driver = subprocess.run(command + ['web-drive','--ticket','-','--shape','requests.small_keepalive',
+                                       '--rate','2','--seconds','1','--connections','1'],
+                            input=offer['ticket']+'\n',text=True,stdout=subprocess.PIPE,timeout=30,check=True)
+    result = json.loads(driver.stdout)
+    assert result['tls'] is True, 'web-drive must record the TLS transport'
+    assert result['planned_body_bytes']==3*1024 and result['body_limit_bytes']==512*1024**2
+    assert target.wait(timeout=15)==0
+    verdict = json.loads(target.stdout.readline())
+    assert verdict['tls'] is True, 'web-target must record the TLS transport'
+    assert verdict['served']==3 and verdict['refused']==0
+    assert verdict['reserved_body_bytes']==result['planned_body_bytes']
+    assert verdict['report']['protocol']=='darcbench.external/2'
+    assert verdict['report']['shapes']==result['shapes']
+    assert len(os.listdir(os.path.join(state,'external')))==1
+finally:
+    if target.poll() is None:
+        target.terminate()
+        target.wait(timeout=5)
+PY
+then ok "external TLS requires live consent and reconciles measured and warm-up bodies"
+else bad "external TLS consent and report reconciliation"; fi
+
 # --- server -----------------------------------------------------------------
 echo
 echo "Agent API"
-TOKEN=$(python3 -c "print('e'*64)")
-"$BIN" serve --port "$PORT" --token "$TOKEN" --json > "$STATE/serve.json" 2>&1 &
+pycheck "supervised startup keeps fixed credentials private and accepts the bearer" "
+import json,os,secrets,select,subprocess,urllib.request
+secret=secrets.token_hex(32)
+base='http://127.0.0.1:$PORT/'
+credential='$STATE/dashboard.token'
+with os.fdopen(os.open(credential,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w') as f:
+    print(secret,file=f)
+for options,env in [(['--json'],dict(os.environ,DARCBENCH_TOKEN=secret)),(['--token-file',credential],os.environ)]:
+    # An unbuffered readline keeps subsequent lines available to communicate.
+    with subprocess.Popen([os.environ['DARCBENCH_BIN'],'serve','--port','$PORT',*options],
+            env=env,bufsize=0,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as service:
+        try:
+            assert select.select([service.stdout],[],[],45)[0], 'startup timeout'
+            line=service.stdout.readline()
+            assert secret.encode() not in line and service.poll() is None
+            if '--json' in options:
+                info=json.loads(line)
+                assert info['url']==base and info['token_generated'] is False
+            req=urllib.request.Request(base+'api/v1/runs',headers={'Authorization':'Bearer '+secret})
+            with urllib.request.urlopen(req,timeout=30) as response:
+                assert response.status==200
+        finally:
+            service.terminate()
+            rest,err=service.communicate(timeout=45)
+        assert service.returncode==0 and secret.encode() not in line+rest and secret.encode() not in err
+os.unlink(credential)
+"
+"$BIN" serve --port "$PORT" --json > "$STATE/serve.json" &
 SERVE_PID=$!
 B="http://127.0.0.1:$PORT"
 for _ in $(seq 1 100); do
-  curl -sf "$B/healthz" >/dev/null 2>&1 && break
+  kill -0 "$SERVE_PID" || exit 1
+  [ -s "$STATE/serve.json" ] && break
   sleep 0.1
 done
+TOKEN=$(python3 - "$STATE/serve.json" "$PORT" <<'PY'
+import json, sys, urllib.parse
+state = json.load(open(sys.argv[1]))
+assert state['listening']=='127.0.0.1:'+sys.argv[2] and state['loopback_only']
+assert state['token_generated'] is True
+url = urllib.parse.urlsplit(state['url'])
+assert not url.query
+print(urllib.parse.parse_qs(url.fragment)['token'][0])
+PY
+)
+# Only the private directory holds credentials. Pass curl file paths and give
+# Python source on stdin so subprocess arguments cannot disclose a bearer.
+[[ "$TOKEN" =~ ^[a-f0-9]{64}$ ]] || exit 1
+printf 'Authorization: Bearer %s\n' "$TOKEN" > "$STATE/auth"
+printf 'url = "%s/api/v1/runs?token=%s"\n' "$B" "$TOKEN" > "$STATE/query-auth"
+
+pycheck "CLI, signed run, executable and public API identify the same build and model" "
+import hashlib, json, os, pathlib, platform, subprocess, urllib.request
+binary=pathlib.Path(os.environ['DARCBENCH_BIN']).resolve()
+doctor=json.load(open('$STATE/doctor.json'))
+result=json.load(open('$RUN_DIR/bundle.json'))
+meta=result['meta']
+with urllib.request.urlopen('$B/api/v1/meta',timeout=10) as response:
+    api=json.load(response)
+assert meta['agent_build_hash']=='sha256:'+hashlib.sha256(binary.read_bytes()).hexdigest()
+version=meta['agent_version']
+assert subprocess.check_output([binary,'--version'],text=True).strip()=='darcbench '+version
+assert version==doctor['agent_version']==api['agent_version']
+assert api['bundle_schema']==meta['schema'] and api['protocol']==meta['protocol']
+assert api['scoring_model']==doctor['scoring_model']==result['scores']['scoring_model']
+assert api['scoring_calibrated'] is doctor['scoring_calibrated'] is False
+assert result['scores']['uncalibrated'] is True
+assert api['loopback_only'] is api['authentication_required'] is True
+target=meta['build_target']
+assert target.startswith(platform.machine()+'-') and '-linux-' in target, target
+if 'DARCBENCH_EXPECTED_TARGET' in os.environ:
+    assert target==os.environ['DARCBENCH_EXPECTED_TARGET'], target
+"
 
 # The run above was made by a *previous* process. Every per-run endpoint used to
 # resolve only through the in-memory run list, so `serve` listed this run and
@@ -174,8 +722,21 @@ done
 RUN_ID=$(basename "$RUN_DIR")
 for ep in "" "/bundle" "/report"; do
   check "serve answers ${ep:-/} for a run from an earlier process" \
-    "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/$RUN_ID$ep")" "200"
+    "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" "$B/api/v1/runs/$RUN_ID$ep")" "200"
 done
+pycheck "the historical run retains the original times, module IDs and progress" "
+import json, urllib.request
+original=json.load(open('$RUN_DIR/bundle.json'))['run']
+def fetch(endpoint):
+    req=urllib.request.Request('$B/api/v1/runs'+endpoint, headers={'Authorization':'Bearer $TOKEN'})
+    return json.load(urllib.request.urlopen(req,timeout=30))
+summary=fetch('/$RUN_ID')['summary']
+assert summary in fetch('')['runs']
+assert summary['created_at']==original['started_at']
+assert summary['finished_at']==original['finished_at']
+assert summary['modules']==[m['id'] for m in original['modules']]
+assert summary['progress']==1.0
+"
 pycheck "the replayed event stream is the recorded log, gapless and terminal" "
 import json, urllib.request
 req = urllib.request.Request('$B/api/v1/runs/$RUN_ID/events',
@@ -187,21 +748,63 @@ for block in body.split('\n\n'):
         if line.startswith('id:'):   seqs.append(int(line[3:].strip()))
         if line.startswith('event:'): kinds.append(line[6:].strip())
 assert seqs, 'the replay delivered no events'
-assert seqs == sorted(seqs) and len(seqs) == len(set(seqs)), 'replay must be ordered and gapless'
+assert seqs == list(range(len(seqs))), 'replay must be ordered and gapless'
 assert kinds[-1] == 'run.completed', 'replay must end where the log ends, got ' + kinds[-1]
 on_disk = sum(1 for _ in open('$RUN_DIR/events.ndjson'))
 assert len(seqs) == on_disk, f'replayed {len(seqs)} of {on_disk} recorded events'
 "
 check "a cancel against a finished run is still refused" \
-  "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/$RUN_ID/cancel")" "404"
-check "an unknown run id is still 404"  "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/run_$(printf '0%.0s' $(seq 32))/bundle")" "404"
+  "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H "@$STATE/auth" "$B/api/v1/runs/$RUN_ID/cancel")" "404"
+check "an unknown run id is still 404"  "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" "$B/api/v1/runs/run_$(printf '0%.0s' $(seq 32))/bundle")" "404"
 
-check "healthz is unauthenticated"      "$(curl -s -o /dev/null -w '%{http_code}' "$B/healthz")" "200"
-check "inventory requires a token"      "$(curl -s -o /dev/null -w '%{http_code}' "$B/api/v1/inventory")" "401"
-check "cookie auth cannot start a run"  "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Cookie: darcbench_session=$TOKEN" -H 'Content-Type: application/json' -d '{}' "$B/api/v1/runs")" "403"
-check "query auth cannot start a run"   "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' "$B/api/v1/runs?token=$TOKEN")" "403"
-check "malformed run id is rejected"    "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/..%2f..%2fetc%2fpasswd")" "400"
-check "unknown profile is rejected"     "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"profile":"nonsense"}' "$B/api/v1/runs")" "400"
+check "healthz is unauthenticated"      "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/healthz")" "200"
+check "inventory requires a token"      "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/inventory")" "401"
+curl -q -fsS -o /dev/null -c "$STATE/cookies" -X POST -H "@$STATE/auth" "$B/api/v1/session"
+SESSION=$(awk '$6 == "darcbench_session" {print $7}' "$STATE/cookies")
+if [[ -n "$SESSION" && "$SESSION" != "$TOKEN" ]]; then ok "session is a separate credential"; else bad "session separation"; fi
+printf 'Authorization: Bearer %s\n' "$SESSION" > "$STATE/session-as-bearer"
+check "cookie auth reads inventory" "$(curl -q -s -o /dev/null -w '%{http_code}' -b "$STATE/cookies" "$B/api/v1/inventory")" "200"
+check "cookie cannot reveal identifying fields" "$(curl -q -fsS -b "$STATE/cookies" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "True"
+check "loopback bearer can request identifying fields" "$(curl -q -fsS -H "@$STATE/auth" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "False"
+check "cookie auth cannot start a run" "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -b "$STATE/cookies" -H 'Content-Type: application/json' -d '{}' "$B/api/v1/runs")" "403"
+check "session cannot be replayed as bearer" "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/session-as-bearer" "$B/api/v1/inventory")" "401"
+curl -q -fsS -H "@$STATE/auth" -H 'Content-Type: application/json' -d '{"profile":"quick"}' "$B/api/v1/preflight" > "$STATE/preview.json"
+pycheck "preview discloses quick costs without executing" "
+import json
+p=json.load(open('$STATE/preview.json'))
+assert p['estimated_write_volume_bytes'] > 0
+assert p['estimated_network_bytes'] == 0
+assert type(p['passed']) is bool
+"
+"$BIN" doctor --profile standard-local --json > "$STATE/local.json"
+curl -q -fsS -H "@$STATE/auth" -H 'Content-Type: application/json' -d '{"profile":"standard_local"}' "$B/api/v1/preflight" > "$STATE/local-api.json"
+pycheck "standard-local uses the same local plan in CLI and API" "
+import json
+d=json.load(open('$STATE/local.json'))
+assert d['profile']=='custom' and d['workload_profile']=='standard'
+assert d['modules']==['cpu.mixed','memory.bandwidth','storage.mixed','web.static']
+p=json.load(open('$STATE/local-api.json'))
+assert p['estimated_network_bytes']==d['preflight']['estimated_network_bytes']==0
+for key in ('estimated_duration_s','estimated_bytes_written','estimated_write_volume_bytes'):
+    assert p[key]==d['preflight'][key] and p[key]>0
+"
+# Use only the read-only planner for egress tests, even if validation regresses.
+for plan in '{"profile":"endurance","modules":["network.transfer"]}' '{"profile":"endurance","duration_minutes":2,"modules":["network.transfer"]}' '{"profile":"quick","modules":["network.transfer","network.transfer"]}'; do
+  check "preflight rejects a repeated transfer budget" "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" -H 'Content-Type: application/json' -d "$plan" "$B/api/v1/preflight")" "400"
+done
+for api in runs preflight; do
+  # Keep the launch case inert even if the decoder ever ignores unknown
+  # fields again. The deliberately unknown profile also blocks scheduling.
+  check "$api rejects misspelled limits before planning" "$(curl -q -s -o "$STATE/rejected-$api.json" -w '%{http_code}' -H "@$STATE/auth" -H 'Content-Type: application/json' -d '{"profile":"invalid-plan","durationMinutes":2}' "$B/api/v1/$api")" "422"
+  pycheck "$api reports the request format error" "import json; assert json.load(open('$STATE/rejected-$api.json'))['code']=='invalid_run_request'"
+  check "$api rejects duplicate modules" "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" -H 'Content-Type: application/json' -d '{"profile":"quick","modules":["cpu.mixed","cpu.mixed"]}' "$B/api/v1/$api")" "400"
+done
+for plan in '{"profile":"standard","module":["cpu.mixed"]}' '{"profile":"endurance","durationMinutes":2}'; do
+  check "preflight refuses ambiguous workload scope" "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" -H 'Content-Type: application/json' -d "$plan" "$B/api/v1/preflight")" "422"
+done
+check "query auth cannot start a run"   "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"profile":"quick"}' --config "$STATE/query-auth")" "403"
+check "malformed run id is rejected"    "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" "$B/api/v1/runs/..%2f..%2fetc%2fpasswd")" "400"
+check "unknown profile is rejected"     "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H "@$STATE/auth" -H 'Content-Type: application/json' -d '{"profile":"nonsense"}' "$B/api/v1/runs")" "400"
 # The web profile used to resolve to nothing and be refused. It now runs
 # `web.static`, so the catalogue is what proves it - starting it here would run
 # a second benchmark inside the API phase.
@@ -215,15 +818,72 @@ assert web['modules'] == ['web.static', 'php.runtime', 'node.runtime'], web['mod
 assert 'web.static' in profiles['standard']['modules'], profiles['standard']['modules']
 "
 
-curl -sI "$B/" | grep -qi 'content-security-policy' && ok "CSP header present" || bad "CSP header missing"
-curl -sI "$B/" | grep -qi 'x-frame-options: DENY'   && ok "X-Frame-Options DENY" || bad "X-Frame-Options missing"
+curl -q -fsSI "$B/" > "$STATE/response-headers"
+try "CSP header present" grep -qi 'content-security-policy' "$STATE/response-headers"
+try "X-Frame-Options DENY" grep -qi 'x-frame-options: DENY' "$STATE/response-headers"
+
+# The SPA also returns 200 for a missing asset. Verify the live entry point,
+# relative URLs and actual response types without following links or redirects.
+if python3 -I - "$PORT" "$STATE/doctor.json" "${1:-}" "$ROOT/apps/web/dist" <<'PY'
+import http.client, json, sys
+from html.parser import HTMLParser
+from pathlib import Path
+
+def fetch(path, mime):
+    conn = http.client.HTTPConnection('127.0.0.1', int(sys.argv[1]), timeout=10)
+    try:
+        conn.request('GET', path)
+        response = conn.getresponse()
+        assert response.status == 200, (path, response.status)
+        assert response.headers.get_content_type() == mime, (path, response.getheader('Content-Type'))
+        body = response.read()
+        assert body.strip(), f'empty response for {path}'
+        if sys.argv[3] == '--require-dashboard':
+            asset = 'index.html' if path == '/' else path.lstrip('/')
+            expected = Path(sys.argv[4], asset)
+            assert expected.is_file() and not expected.is_symlink(), f'missing build asset {asset}'
+            assert body == expected.read_bytes(), f'served bytes differ from tested build for {asset}'
+        return body
+    finally:
+        conn.close()
+
+class EntryPoint(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.scripts, self.styles = [], []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == 'script':
+            self.scripts.append((attrs.get('type'), attrs.get('src')))
+        if tag == 'link' and attrs.get('rel') == 'stylesheet':
+            self.styles.append(attrs.get('href'))
+
+bundled = json.load(open(sys.argv[2]))['ui_bundled']
+assert type(bundled) is bool
+if sys.argv[3] == '--require-dashboard':
+    assert bundled, 'the tested agent must embed the full dashboard'
+entry = EntryPoint()
+entry.feed(fetch('/', 'text/html').decode())
+entry.close()
+if bundled:
+    assert entry.scripts == [('module', './assets/app.js')], entry.scripts
+    assert entry.styles == ['./assets/index.css'], entry.styles
+    fetch('/assets/app.js', 'text/javascript')
+    fetch('/assets/index.css', 'text/css')
+else:
+    assert entry.scripts == [(None, './__darcbench/fallback.js')], entry.scripts
+    fetch('/__darcbench/fallback.js', 'text/javascript')
+PY
+then ok "the embedded UI serves its linked assets with the correct media types"
+else bad "embedded UI or linked assets"; fi
 
 # The network module is checked by inspecting the catalogue, never by running
 # it. This script executes on every change; a benchmark suite whose test suite
 # pulls megabytes from a third party on every commit is exactly the traffic
 # amplifier the threat model forbids.
-curl -s -H "Authorization: Bearer $TOKEN" "$B/api/v1/profiles" > "$STATE/profiles.json"
-curl -s -H "Authorization: Bearer $TOKEN" "$B/api/v1/modules"  > "$STATE/modules.json"
+curl -q -s -H "@$STATE/auth" "$B/api/v1/profiles" > "$STATE/profiles.json"
+curl -q -s -H "@$STATE/auth" "$B/api/v1/modules"  > "$STATE/modules.json"
 pycheck "quick is egress-free and standard declares its traffic" "
 import json
 p={e['key']: e for e in json.load(open('$STATE/profiles.json'))['profiles']}
@@ -263,19 +923,29 @@ assert p['endurance']['nominal_minutes'][0] >= 60, p['endurance']['nominal_minut
 # two cycles complete even though the target elapses during the first.
 echo
 echo "Endurance cycles"
-"$BIN" run --profile endurance --duration-minutes 2 --modules cpu.mixed --force --json \
-  > "$STATE/endurance.json"
+required_run "$STATE/endurance.json" "$BIN" run --profile endurance --duration-minutes 2 --modules cpu.mixed --json
+CYCLING_ID=$(python3 -c "import json; print(json.load(open('$STATE/endurance.json'))['run']['run_id'])")
+try "independent replay reconstructs Endurance telemetry and diagnosis" \
+  "$BIN" verify "$STATE/endurance.json" --events "$DARCBENCH_HOME/runs/$CYCLING_ID/events.ndjson"
 pycheck "a cycling run repeats, tags its cycles and reports what it retained" "
 import json
 b=json.load(open('$STATE/endurance.json'))
 assert b['run']['state']=='completed', b['run']['state']
 # An overridden duration is never a standard run: it was given less time to decline.
 assert b['run']['profile']=='custom', b['run']['profile']
+assert b['run']['workload_profile']=='endurance'
+assert b['run']['cycle_target_minutes']==2
 assert b['run'].get('stopped_because') is None, b['run']['stopped_because']
 
 cycles=[m['cycle'] for m in b['modules']]
 assert len(cycles) >= 2, f'a cycling run must complete at least two cycles, got {len(cycles)}'
 assert cycles==list(range(len(cycles))), f'cycles must be tagged in order: {cycles}'
+windows=b['telemetry']['cycle_windows']
+assert [w['cycle'] for w in windows]==cycles
+end=0
+for w in windows:
+    assert end <= w['start'] <= w['end'] <= b['telemetry']['samples']
+    end=w['end']
 
 s=b['scores']['sustained']
 assert s['cycles']==len(cycles), (s['cycles'], len(cycles))
@@ -285,10 +955,35 @@ assert s['score'] <= 1000.0, 'the score is capped even when a machine speeds up'
 assert s['by_metric'], 'per-metric retention is what localises a decline'
 
 d=b['sustained_diagnosis']
-assert d['cause'] in ('sustained','thermal_throttling','burst_credit_exhaustion',
-                      'noisy_neighbour','undiagnosed'), d['cause']
+assert d['cause']==('undiagnosed' if s['retention']<0.95 else 'sustained'), d['cause']
 assert d['explanation']
 assert d['evidence']['samples'] > 0, 'a diagnosis must rest on telemetry actually taken'
+"
+"$BIN" report "$CYCLING_ID" --diagnostics > "$STATE/within.json"
+pycheck "Endurance distinguishes within-cycle drift from changes in the cycle medians" "
+import json,math,statistics
+b=json.load(open('$STATE/endurance.json'))
+d=json.load(open('$STATE/within.json'))['diagnostics']
+expected={}
+for module in b['modules']:
+    for metric in module['metrics']:
+        values=[s['value'] for s in metric['samples'] if not s['warmup']]
+        assert len(values)==5 and min(values)>0
+        opening=statistics.median(values[:2])
+        closing=statistics.median(values[-2:])
+        ratio=opening/closing if metric['direction']=='lower_is_better' else closing/opening
+        expected.setdefault('cpu.mixed/'+metric['key'],[]).append(ratio)
+assert len(d['metrics'])==len(expected)==10
+for metric in d['metrics']:
+    ratios=expected[metric['key']]
+    summary=metric['within_cycle_retention']
+    assert summary['compared_cycles']==len(ratios)
+    assert summary['below_floor']==sum(v<0.95 for v in ratios)
+    for key,func in [('minimum',min),('median',statistics.median),('maximum',max)]:
+        assert math.isclose(summary[key],func(ratios),rel_tol=1e-12)
+    assert metric['before_first_complete'] is None
+    assert metric['retention']==b['scores']['sustained']['by_metric'][metric['key']]
+assert 'Within-cycle retention median' in open('$DARCBENCH_HOME/runs/$CYCLING_ID/report.html').read()
 "
 pycheck "a non-cycling run claims no retention it did not measure" "
 import json
@@ -296,18 +991,18 @@ b=json.load(open('$STATE/run.json'))
 assert 'sustained' not in b['scores'] or b['scores']['sustained'] is None, \
     'a run never given time to decline has not shown that it would not'
 assert b.get('sustained_diagnosis') is None
+assert 'cycle_windows' not in b['telemetry']
 assert all(m.get('cycle',0)==0 for m in b['modules'])
 "
 
 # --- the PHP runtime module ----------------------------------------------------
 #
-# Worth its own leg because it is the only module that executes a program the
-# agent did not build. The interesting assertions are about disclosure and about
-# the module declining to run rather than reporting zeroes.
+# The interpreter can be unavailable. Check its identity and every retained
+# calibration decision on hosts with an approved CLI.
 echo
 echo "Runtime modules"
 if [ -x /usr/bin/php ] || [ -x /usr/local/bin/php ]; then
-  "$BIN" run --profile web --modules php.runtime --force --json > "$STATE/php.json" 2>/dev/null \
+  "$BIN" run --profile web --modules php.runtime --json > "$STATE/php.json" 2>/dev/null \
     || true
   pycheck "the PHP module measures the interpreter and discloses exactly which one" "
 import json
@@ -316,19 +1011,26 @@ mods={m['module']['id']: m for m in b['modules']}
 assert 'php.runtime' in mods, list(mods)
 php=mods['php.runtime']
 assert php['status'] in ('completed','degraded'), php['status']
+assert php['module']['version']=='2.0.1'
+assert php['context']['startup_wait_method'] in ('pidfd_poll','waitid_250us','mixed')
 
 keys={m['key'] for m in php['metrics']}
 expected={'json.encode','json.decode','array.ops','template.render','hash.sha256',
           'hash.password','startup.cold'}
 assert keys == expected, f'expected {expected}, got {keys}'
+assert set(php['context']['calibration'])==expected-{'startup.cold'}
 for m in php['metrics']:
     assert m['value'] > 0, m['key']
     assert m['unit'], m['key']
 
-# bcrypt is deliberately expensive and must dominate every cheap workload. If it
-# does not, the pinned cost is not being applied.
-rate={m['key']: m['value'] for m in php['metrics']}
-assert rate['json.encode'] > rate['hash.password'] * 100, rate
+# Check the length and both cost digits in every successful hash instead
+# of assuming a speed ratio between unrelated operations.
+import math
+check=php['context']['bcrypt_check']
+assert check['iterations'] > 0 and check['checksum'] == check['iterations']*(60+256*ord('0')+ord('8'))
+for s in next(m for m in php['metrics'] if m['key']=='hash.password')['samples']:
+    if s['value']>0:
+        assert math.isclose(s['value']*s['duration_ms']/1000,check['iterations'],rel_tol=1e-12)
 assert next(m for m in php['metrics'] if m['key']=='startup.cold')['direction'] == 'lower_is_better'
 
 # Disclosure is part of the deliverable: a PHP number whose runtime cannot be
@@ -341,8 +1043,9 @@ assert php['context']['bcrypt_cost'] == 8
 
 # The module writes one script and must not leave it behind.
 import os, glob
-assert not glob.glob(os.path.join('$STATE','scratch','*.php')), 'the workload script survived'
+assert not glob.glob(os.path.join('$DARCBENCH_HOME','scratch','*.php')), 'the workload script survived'
 "
+  try "independent verification of the PHP runtime" "$BIN" verify "$STATE/php.json"
 else
   ok "no PHP on this host; the module's own precondition path is unit-tested"
 fi
@@ -360,7 +1063,7 @@ for runtime in ('php.runtime', 'node.runtime'):
 # The Node module refuses a runtime it cannot vouch for, which is the case on
 # any host whose Node came from a version manager or a user-unpacked tarball.
 # Both outcomes are correct; what must never happen is silence.
-"$BIN" run --profile web --modules node.runtime --force --json > "$STATE/node.json" 2>"$STATE/node.err" || true
+"$BIN" run --profile web --modules node.runtime --json > "$STATE/node.json" 2>"$STATE/node.err" || true
 pycheck "the Node module either measures its runtime or refuses it with a reason" "
 import json
 try:
@@ -377,14 +1080,35 @@ else:
         expected={'json.stringify','json.parse','ssr.render','crypto.hash','async.fileio',
                   'module.load','startup.cold'}
         assert keys == expected, f'expected {expected}, got {keys}'
-        rate={m['key']: m['value'] for m in node['metrics']}
-        assert rate['json.stringify'] > rate['module.load'] * 100, rate
+        import math, os, subprocess
+        context=node['context']
+        assert node['module']['version']=='3.0.1' and context['module_tree_size']==64
+        assert context['startup_wait_method'] in ('pidfd_poll','waitid_250us','mixed')
+        check=context['module_load_check']
+        assert check['iterations']>0 and check['checksum']==check['iterations']*64*48
+        io=context['async_fileio']
+        probes=io['calibration']
+        assert 1<=len(probes)<=14 and all(1<=p['iterations']<=8192 for p in probes)
+        assert 1<=io['iterations_per_rep']<=8192 and io['payload_bytes']==4096
+        for m in node['metrics']:
+            assert m['value']>0 and m['summary']['n']>=3 and m['unit']
+            if m['key'] in ('module.load','async.fileio'):
+                n=check['iterations'] if m['key']=='module.load' else io['iterations_per_rep']
+                for s in m['samples']:
+                    if s['value']>0:
+                        assert math.isclose(s['value']*s['duration_ms']/1000,n,rel_tol=1e-12)
+                if m['key']=='async.fileio':
+                    assert io['planned_payload_bytes']==4096*(n*len(m['samples'])+sum(p['iterations'] for p in probes))
+        audit=json.loads(subprocess.check_output([os.environ['DARCBENCH_BIN'],'verify','--json','$STATE/node.json']))
+        assert audit['signature_valid'] and audit['scores_recomputed_match']
+        assert audit['evidence']['contract_checked_modules']==1
+        assert audit['evidence']['missing_comparability_records']==0
         d=node['context']['node']
         assert d['path'].startswith('/') and d['version'] and d['v8'], d
         assert d['jitless'] is False, d
         assert node['context']['dependency_install'].startswith('not performed'), node['context']
     else:
-        assert node.get('error'), node
+        assert node['status']=='failed' and any(s in (node.get('error') or '') for s in ('no Node.js','T-EXEC')), node
 "
 
 # --- run index, comparison and retention ---------------------------------------
@@ -396,14 +1120,21 @@ else:
 echo
 echo "Run index"
 "$BIN" status --json > "$STATE/status.json"
+"$BIN" status --no-color > "$STATE/status.txt"
 pycheck "the index lists runs written by processes that have exited" "
 import json
 runs=json.load(open('$STATE/status.json'))['runs']
+text=open('$STATE/status.txt').read()
+assert 'MODEL' in text and 'SAVED STATE' in text and '█' not in text
+assert all(r['scoring_model'] in text for r in runs)
+assert 'provisional' in text
 assert len(runs) >= 2, f'expected the quick and endurance runs, got {len(runs)}'
 ids=[r['run_id'] for r in runs]
 assert len(set(ids))==len(ids), 'a run must appear once'
-finished=[r['finished_at'] for r in runs]
-assert finished==sorted(finished, reverse=True), 'newest first'
+def finish(r):
+    whole,_,frac=r['finished_at'].removesuffix('Z').partition('.')
+    return (whole,frac.ljust(9,'0'))
+assert runs==sorted(sorted(runs,key=lambda r:r['run_id']),key=finish,reverse=True), 'newest first'
 for r in runs:
     assert r['run_id'].startswith('run_'), r['run_id']
     assert r['bundle_digest'].startswith('sha256:'), r['bundle_digest']
@@ -417,8 +1148,21 @@ endurance=json.load(open('$STATE/endurance.json'))['run']['run_id']
 assert quick in ids and endurance in ids, (quick, endurance, ids)
 open('$STATE/ids.txt','w').write(quick + chr(10) + endurance)
 "
-[ -f "$STATE/index.db" ] && ok "the index is a file under the state directory" \
-  || bad "no index.db under the state directory"
+try "the index is a file under the state directory" test -f "$DARCBENCH_HOME/index.db"
+pycheck "report uses signed completion order even after a restore" "
+import json,os,pathlib,subprocess
+runs=json.load(open('$STATE/status.json'))['runs']
+latest=next(r['run_id'] for r in runs if r['run_state']=='Completed')
+older=next(r['run_id'] for r in reversed(runs) if r['run_id']!=latest)
+path=pathlib.Path('$DARCBENCH_HOME')/'runs'/older/'bundle.json'
+saved=path.stat()
+try:
+    os.utime(path,None)
+    actual=json.loads(subprocess.check_output([os.environ['DARCBENCH_BIN'],'report','--diagnostics']))
+    assert actual['run_id']==latest,(actual['run_id'],latest)
+finally:
+    os.utime(path,ns=(saved.st_atime_ns,saved.st_mtime_ns))
+"
 
 # The quick run and the endurance run: different profiles and different module
 # sets, so the comparison has both matched and unmatched metrics to report.
@@ -427,6 +1171,8 @@ open('$STATE/ids.txt','w').write(quick + chr(10) + endurance)
 # the phase below, and shadowing it silently pointed every later curl at a run id.
 INDEX_A="$(sed -n 1p "$STATE/ids.txt")"; INDEX_B="$(sed -n 2p "$STATE/ids.txt")"
 "$BIN" compare "$INDEX_A" "$INDEX_B" --json > "$STATE/compare.json"
+"$BIN" compare "$INDEX_A" "$INDEX_B" --no-color > "$STATE/compare.txt"
+curl -q -fsS -H "@$STATE/auth" "$B/api/v1/runs/$INDEX_A/compare/$INDEX_B" > "$STATE/compare-api.json"
 pycheck "comparison is direction-adjusted and names what it could not match" "
 import json
 c=json.load(open('$STATE/compare.json'))
@@ -442,13 +1188,40 @@ for m in c['metrics']:
 # The quick run measured memory and storage too; the endurance run did not.
 assert c['unmatched'], 'metrics only one run has must be named, not dropped'
 "
-"$BIN" compare "$INDEX_A" run_00000000000000000000000000000000 --json > /dev/null 2>&1 \
-  && bad "comparing an unknown run must fail" || ok "comparing an unknown run fails cleanly"
-"$BIN" compare not-a-run-id "$INDEX_B" --json > /dev/null 2>&1 \
-  && bad "a malformed run id must be rejected" || ok "a malformed run id is rejected"
+pycheck "comparison shows verified context and withholds incompatible percentage changes" "
+import json
+cli=json.load(open('$STATE/compare.json'))
+api=json.load(open('$STATE/compare-api.json'))
+text=open('$STATE/compare.txt').read()
+assert api['comparability_status']==cli['comparability_status']=='incomparable'
+assert api['metrics']==cli['metrics'] and all(m['change_available'] is False for m in api['metrics'])
+assert api['web_latency']==cli['web_latency']==dict(baseline=None,candidate=None)
+assert 'NOT COMPARABLE' in text and 'n/a' in text
+for key in ('incomparable_reasons','comparability_unknown_reasons'):
+    assert cli[key]==api[key]
+    assert all(reason in text for reason in cli[key])
+for side in ('baseline','candidate'):
+    info=api[side]
+    assert info==cli[side+'_info'] and info['run_id']==cli[side]
+    assert info['scoring_model'] in text and info['uncalibrated']
+    assert info['result_state'] in ('partial','self_reported','custom'), info
+assert api['candidate']['result_state']=='custom' and api['candidate']['cycle_target_minutes']==2
+for row in text.splitlines():
+    if 'cpu.mixed/' in row and 'n/a' in row:
+        assert '%' not in row
+        break
+else:
+    raise AssertionError('no raw CPU comparison')
+"
+if "$BIN" compare "$INDEX_A" run_00000000000000000000000000000000 --json > /dev/null 2>&1; then
+  bad "comparing an unknown run must fail"
+else ok "comparing an unknown run fails cleanly"; fi
+if "$BIN" compare not-a-run-id "$INDEX_B" --json > /dev/null 2>&1; then
+  bad "a malformed run id must be rejected"
+else ok "a malformed run id is rejected"; fi
 
-"$BIN" prune --json > /dev/null 2>&1 \
-  && bad "a prune with no policy must refuse" || ok "a prune with no policy refuses"
+if "$BIN" prune --json > /dev/null 2>&1; then bad "a prune with no policy must refuse"
+else ok "a prune with no policy refuses"; fi
 "$BIN" prune --keep-last 1 --json > "$STATE/prune-dry.json"
 pycheck "a prune without --confirm reports and deletes nothing" "
 import json, os
@@ -456,11 +1229,11 @@ p=json.load(open('$STATE/prune-dry.json'))
 assert p['applied'] is False
 assert p['removed'], 'keeping one of several runs must select the rest'
 for run_id in p['removed']:
-    assert os.path.isdir(os.path.join('$STATE','runs',run_id)), \\
+    assert os.path.isdir(os.path.join('$DARCBENCH_HOME','runs',run_id)), \\
         f'{run_id} was deleted by a dry run'
 "
-"$BIN" prune --keep-last 0 --json > /dev/null 2>&1 \
-  && bad "a policy of zero must refuse" || ok "a policy of zero refuses"
+if "$BIN" prune --keep-last 0 --json > /dev/null 2>&1; then bad "a policy of zero must refuse"
+else ok "a policy of zero refuses"; fi
 "$BIN" prune --keep-last 1 --confirm --json > "$STATE/prune.json"
 # Re-listed *after* the prune: asserting against the pre-prune listing would
 # pass whatever the prune actually did, which is the failure mode this check
@@ -472,7 +1245,7 @@ p=json.load(open('$STATE/prune.json'))
 assert p['applied'] is True
 assert not p['failed'], p['failed']
 for run_id in p['removed']:
-    assert not os.path.exists(os.path.join('$STATE','runs',run_id)), run_id
+    assert not os.path.exists(os.path.join('$DARCBENCH_HOME','runs',run_id)), run_id
 remaining=json.load(open('$STATE/status-after-prune.json'))['runs']
 ids=[r['run_id'] for r in remaining]
 assert ids, 'a prune must never empty the directory it was told to keep one of'
@@ -483,25 +1256,112 @@ for run_id in p['removed']:
 # --- live run, SSE and cancellation -------------------------------------------
 echo
 echo "Live run and cancellation"
-RID=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-      -d '{"profile":"quick","force":true}' "$B/api/v1/runs" \
+RID=$(curl -q -s -X POST -H "@$STATE/auth" -H 'Content-Type: application/json' \
+      -d '{"profile":"quick"}' "$B/api/v1/runs" \
       | python3 -c "import json,sys; print(json.load(sys.stdin)['run_id'])")
 if [ -n "$RID" ]; then ok "run accepted ($RID)"; else bad "the API did not return a run id"; fi
 
-check "concurrent run refused" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"profile":"quick","force":true}' "$B/api/v1/runs")" "409"
+check "concurrent run refused" "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H "@$STATE/auth" -H 'Content-Type: application/json' -d '{"profile":"quick"}' "$B/api/v1/runs")" "409"
 
-timeout 8 curl -sN -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/$RID/events" > "$STATE/sse.txt" 2>/dev/null || true
-[ "$(grep -c '^data:' "$STATE/sse.txt")" -gt 5 ] && ok "SSE stream delivers events" || bad "SSE stream produced too few events"
-grep -q '^id: ' "$STATE/sse.txt" && ok "SSE events carry replay ids" || bad "SSE events missing id"
+timeout 8 curl -q -sN -H "@$STATE/auth" "$B/api/v1/runs/$RID/events" > "$STATE/sse.txt" 2>/dev/null || true
+try "SSE stream delivers events" test "$(grep -c '^data:' "$STATE/sse.txt")" -gt 5
+try "SSE events carry replay ids" grep -q '^id: ' "$STATE/sse.txt"
 
-curl -s -X POST -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/$RID/cancel" >/dev/null
+curl -q -s -X POST -H "@$STATE/auth" "$B/api/v1/runs/$RID/cancel" >/dev/null
 for _ in $(seq 1 200); do
-  STATE_NOW=$(curl -s -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/$RID" \
+  STATE_NOW=$(curl -q -s -H "@$STATE/auth" "$B/api/v1/runs/$RID" \
     | python3 -c "import json,sys; print(json.load(sys.stdin)['summary']['state'])")
   case "$STATE_NOW" in completed|failed|cancelled) break;; esac
   sleep 0.25
 done
 check "cancellation reaches a terminal state" "$STATE_NOW" "cancelled"
+pycheck "the signed cancellation preserves every started attempt" "
+import json
+base='$DARCBENCH_HOME/runs/$RID/'
+b=json.load(open(base+'bundle.json'))
+events=[json.loads(line) for line in open(base+'events.ndjson')]
+assert b['run']['state']=='cancelled' and b['verdict']['state']=='invalid'
+assert b['signature']['algorithm']=='ed25519'
+starts=[e['module'] for e in events if e['type']=='module.started']
+assert starts and starts==[m['module'] for m in b['modules']]
+stops=[e['module'] for e in events if e['type']=='module.cancelled']
+assert stops==[m['module'] for m in b['modules'] if m['status']=='cancelled']
+assert all(not m['metrics'] for m in b['modules'] if m['status']=='cancelled')
+assert b['telemetry']['samples']==sum(e['type']=='module.telemetry' for e in events)
+"
+if "$BIN" verify --json "$DARCBENCH_HOME/runs/$RID/bundle.json" \
+    --events "$DARCBENCH_HOME/runs/$RID/events.ndjson" > "$STATE/cancel-check.json"; then
+  bad "the cancelled run was accepted"
+else
+  check "a cancellation remains invalid after log verification" "$?" "3"
+  pycheck "the interrupted run has a consistent log" "
+import json
+c=json.load(open('$STATE/cancel-check.json'))
+assert c['signature_valid'] and c['event_log']['consistent'] and c['event_log']['telemetry_recomputed']
+"
+fi
+
+# Wait for a real module start so a fast failure at preflight cannot pass.
+# Only the child we created receives a signal. Each case has its own state.
+if python3 -I - "$BIN" "$STATE" <<'PY'
+import hashlib, json, os, pathlib, select, shutil, signal, subprocess, sys, time
+binary, root = sys.argv[1:]
+expected_hash = 'sha256:' + hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest()
+for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM), ('pipe', None)):
+    home = pathlib.Path(root) / case
+    executable = pathlib.Path(binary)
+    if case == 'terminate':
+        # Simulate an atomic upgrade using a private executable copy only.
+        executable = pathlib.Path(root) / 'agent-copy'
+        shutil.copyfile(binary, executable)
+        executable.chmod(0o700)
+    child = subprocess.Popen(
+        [executable, 'run', '--profile', 'quick', '--modules', 'cpu.mixed', '--no-tui'],
+        env=dict(os.environ, DARCBENCH_HOME=str(home), NO_COLOR='1'),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 90
+        header = b''
+        while b'start  cpu.mixed' not in header:
+            left = max(0, deadline - time.monotonic())
+            assert select.select([child.stdout], [], [], left)[0], (case, 'start timeout')
+            chunk = os.read(child.stdout.fileno(), 4096)
+            assert chunk and len(header) < 65536, (case, 'missing start')
+            header += chunk
+        if case == 'terminate':
+            replacement = pathlib.Path(root) / 'replacement'
+            replacement.write_bytes(b'new file')
+            replacement.replace(executable)
+            # A literal filename must never be confused with a kernel suffix.
+            (pathlib.Path(root) / 'agent-copy (deleted)').write_bytes(b'unrelated file')
+        if sig is None:
+            child.stdout.close()
+        else:
+            child.send_signal(sig)
+        _, err = child.communicate(timeout=90)
+        assert child.returncode == (130 if sig else 1), (case, child.returncode)
+        assert b'panicked' not in err
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=90)
+    bundle, = (home/'runs').glob('run_*/bundle.json')
+    run = json.loads(bundle.read_bytes())
+    assert run['meta']['agent_build_hash'] == expected_hash, case
+    assert run['run']['state'] == 'cancelled' and run['verdict']['state'] == 'invalid'
+    assert [m['status'] for m in run['modules']] == ['cancelled']
+    assert not list((home/'scratch').iterdir())
+    checked = subprocess.run([binary, 'verify', '--json', str(bundle), '--events',
+                              str(bundle.with_name('events.ndjson'))], stdout=subprocess.PIPE, timeout=90)
+    assert checked.returncode == 3
+    result = json.loads(checked.stdout)
+    assert result['signature_valid'] and result['scores_recomputed_match']
+    assert result['evidence']['consistent'] and result['event_log']['consistent']
+    assert result['event_log']['telemetry_recomputed']
+PY
+then ok "CLI signals and a closed progress pipe preserve verifiable cancelled runs"
+else bad "CLI cancellation, output failure or scratch cleanup"; fi
 
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"

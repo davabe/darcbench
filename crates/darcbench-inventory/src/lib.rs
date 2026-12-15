@@ -8,11 +8,12 @@
 //! * **No shell.** Every fact is read from `/proc`, `/sys` or a small set of
 //!   well-known files. There is no string interpolation into a command line
 //!   anywhere in this crate, which removes an entire injection class.
-//! * **Privacy by construction.** Values that identify a machine or its owner
-//!   (hostname, serial numbers, MAC and IP addresses, cloud instance ids) are
-//!   captured into fields marked [`Sensitive`] and are redacted by default on
-//!   any code path that leaves the machine. See `docs/PRIVACY.md`.
+//! * **Redaction.** [`Sensitive`] protects hostname and interface MAC addresses
+//!   by default. Mount fields have their own allow-lists. Other facts, names
+//!   and diagnostics can identify a host. Review `docs/PRIVACY.md` before
+//!   sharing an inventory.
 
+mod cgroup;
 pub mod cpu;
 pub mod memory;
 pub mod network;
@@ -24,6 +25,7 @@ pub mod telemetry;
 
 use serde::{Deserialize, Serialize};
 
+pub use cgroup::sandbox::{ContainerCgroup, ContainerCounters, ContainerLimits};
 pub use redact::{RedactionPolicy, Sensitive};
 pub use telemetry::{TelemetrySampler, TelemetrySnapshot};
 
@@ -31,7 +33,7 @@ pub use telemetry::{TelemetrySampler, TelemetrySnapshot};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Inventory {
     pub schema: String,
-    pub collected_at: chrono::DateTime<chrono::Utc>,
+    pub collected_at: darcbench_protocol::Timestamp,
     pub platform: platform::Platform,
     pub cpu: cpu::CpuInfo,
     pub memory: memory::MemoryInfo,
@@ -53,12 +55,51 @@ pub struct Gap {
 }
 
 impl Inventory {
+    /// Keep an explicit failed read distinct from older inventories
+    /// without a recorded quota chain. No limit can refer only to visible
+    /// ancestors. Small positive limits must stay positive on display.
+    pub fn cpu_quota_description(&self) -> String {
+        use cpu::CpuQuota;
+        match CpuQuota::from_inventory(self) {
+            CpuQuota::Unresolved => "unresolved".into(),
+            CpuQuota::Limited(rate) => format!("{rate} CPU"),
+            CpuQuota::NoVisibleLimit if self.platform.cgroup_cpu_budgets.is_none() => {
+                "not recorded".into()
+            }
+            CpuQuota::NoVisibleLimit => "no visible limit".into(),
+        }
+    }
+
+    /// Older signed inventories can contain mount paths, network identities
+    /// and options that cannot be removed without changing signed bytes.
+    /// Refuse export of these artifacts instead of sending a broken signature.
+    pub fn has_private_mount_data(&self) -> bool {
+        self.storage.mounts.iter().any(storage::Mount::is_private)
+    }
+
+    /// Minimize a new artifact before signing, including one built by hand
+    /// or explicitly re-signed from an older inventory.
+    pub fn redact_for_signing(&mut self) {
+        self.platform.hostname = Sensitive::new(redact::REDACTED.into());
+        for interface in &mut self.network.interfaces {
+            interface.mac = Sensitive::new(redact::REDACTED.into());
+        }
+        for mount in &mut self.storage.mounts {
+            mount.redact();
+        }
+    }
+
     /// Collects the full inventory. Never fails as a whole: individual
     /// collectors degrade into [`Inventory::gaps`] entries.
     pub fn collect() -> Self {
         let mut gaps = Vec::new();
         let platform = platform::Platform::collect(&mut gaps);
-        let cpu = cpu::CpuInfo::collect(&mut gaps);
+        let mut cpu = cpu::CpuInfo::collect(&mut gaps);
+        cpu.logical_cpus = worker_limit(
+            cpu.logical_cpus,
+            cpu.affinity_cpu_count,
+            platform.cgroup_cpu_limit,
+        );
         let memory = memory::MemoryInfo::collect(&mut gaps);
         let storage = storage::StorageInfo::collect(&mut gaps);
         let network = network::NetworkInfo::collect(&mut gaps);
@@ -66,7 +107,7 @@ impl Inventory {
 
         Self {
             schema: INVENTORY_SCHEMA.to_string(),
-            collected_at: chrono::Utc::now(),
+            collected_at: darcbench_protocol::Timestamp::now(),
             platform,
             cpu,
             memory,
@@ -81,32 +122,24 @@ impl Inventory {
     ///
     /// Used to detect a machine changing materially mid-run (a hot-added vCPU,
     /// a live migration to different hardware). Deliberately excludes volatile
-    /// values such as free memory, and excludes identifying values so the
-    /// digest itself is safe to publish.
+    /// values such as free memory and omits hostnames and MAC addresses.
+    /// Repeated values can still link a machine across runs.
     ///
-    /// It must cover every subsystem that is *scored*, and for a long time it
-    /// covered three of the five. Storage and network were absent, and that was
-    /// found the way such things are: one machine's NIC renegotiated from 1000
-    /// to 100 Mbit/s between runs, `download.single` fell from 305 to 76
-    /// Mbit/s, a fourfold move in a scored category, and the digest came out
-    /// byte-identical. Two runs that the digest called the same environment
-    /// differed by a factor of four in Network.
+    /// An earlier digest missed an observed change in reported link speed
+    /// between two series. The available inventory does not establish which
+    /// path carried a transfer or why throughput changed. See FIELD-EVIDENCE.
     ///
     /// What goes in is chosen to be stable across two runs on an unchanged
     /// machine, which is the only property that makes the digest usable:
     ///
-    /// * The link speed of the *primary* interface only. Secondary interfaces
-    ///   flap, containers come and go with veth pairs, and none of that is what
-    ///   `network.transfer` measures over.
+    /// * The link speed of a unique IPv4 default interface, when known.
+    ///   It is an inventory hint. A particular connection can take another path.
     /// * Block devices by model, size, transport and rotational flag, sorted by
     ///   name. Not free space, which is volatile by definition, and not the
     ///   scheduler, which an administrator may retune without the hardware
     ///   changing - though that is a judgement call rather than an obvious one.
     /// * The root filesystem type, because ext4 and ZFS are not the same
     ///   machine as far as `storage.mixed` is concerned.
-    ///
-    /// Device models are already in the visible column of `docs/PRIVACY.md`, so
-    /// including them keeps the digest publishable.
     pub fn performance_digest(&self) -> String {
         use sha2::{Digest, Sha256};
 
@@ -142,7 +175,7 @@ impl Inventory {
             .find(|m| m.target == "/")
             .map(|m| m.fstype.clone());
 
-        let material = serde_json::json!({
+        let mut material = serde_json::json!({
             "cpu_model": self.cpu.model,
             "physical_cores": self.cpu.physical_cores,
             "logical_cpus": self.cpu.logical_cpus,
@@ -159,6 +192,15 @@ impl Inventory {
             "storage_devices": devices,
             "root_fstype": root_fstype,
         });
+        // Preserve the historical digest when the inventory predates affinity
+        // collection. Equal counts can describe entirely different core sets.
+        if let Some(ids) = &self.cpu.affinity_cpu_ids {
+            material["affinity_cpu_ids"] = serde_json::json!(ids);
+            material["cpu_governor"] = serde_json::json!(self.cpu.governor);
+        }
+        if let Some(budgets) = &self.platform.cgroup_cpu_budgets {
+            material["cgroup_cpu_budgets"] = serde_json::json!(budgets);
+        }
         let bytes = serde_json::to_vec(&material).unwrap_or_default();
         format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
     }
@@ -168,6 +210,16 @@ impl Inventory {
 /// never abort because one `/proc` entry is unreadable in a container.
 pub(crate) fn read_file(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
+}
+
+/// A fractional allowance can use part of one additional worker. Keep
+/// smaller OS parallelism estimates, including a one-thread fallback.
+fn worker_limit(reported: usize, affinity: Option<usize>, quota: Option<f64>) -> usize {
+    let allowed = reported.min(affinity.unwrap_or(reported));
+    let capped = quota
+        .map(|q| allowed.min(q.ceil() as usize))
+        .unwrap_or(allowed);
+    capped.max(1)
 }
 
 /// Reads a file into a caller-owned buffer, returning `false` on any error.
@@ -233,12 +285,58 @@ mod tests {
     }
 
     #[test]
+    fn visible_quota_and_affinity_can_only_lower_the_worker_count() {
+        assert_eq!(worker_limit(72, Some(18), Some(1.5)), 2);
+        assert_eq!(worker_limit(72, Some(18), Some(0.25)), 1);
+        assert_eq!(worker_limit(72, Some(18), Some(20.0)), 18);
+        assert_eq!(worker_limit(2, None, Some(4.0)), 2);
+        assert_eq!(worker_limit(1, None, None), 1);
+    }
+
+    #[test]
     fn collect_never_panics_and_reports_gaps() {
         let inv = Inventory::collect();
         assert_eq!(inv.schema, INVENTORY_SCHEMA);
         // On any Linux host the logical CPU count must be discoverable.
         assert!(inv.cpu.logical_cpus >= 1, "gaps: {:?}", inv.gaps);
         assert!(inv.memory.total_bytes > 0, "gaps: {:?}", inv.gaps);
+    }
+
+    #[test]
+    fn equal_counts_do_not_hide_different_affinity_or_governor_choices() {
+        let mut inv = Inventory::collect();
+        inv.cpu.affinity_cpu_ids = Some(vec![1, 4]);
+        inv.cpu.governor = Some("schedutil".into());
+        let initial = inv.performance_digest();
+        inv.cpu.affinity_cpu_ids = Some(vec![2, 5]);
+        assert_ne!(initial, inv.performance_digest());
+        inv.cpu.affinity_cpu_ids = Some(vec![1, 4]);
+        inv.cpu.governor = Some("performance".into());
+        assert_ne!(initial, inv.performance_digest());
+    }
+
+    #[test]
+    fn equal_cpu_rates_with_different_periods_have_different_digests() {
+        let mut inv = Inventory::collect();
+        inv.platform.cgroup_cpu_limit = Some(0.5);
+        inv.platform.cgroup_cpu_budgets = None;
+        let legacy = inv.performance_digest();
+        let raw = serde_json::to_value(&inv).unwrap();
+        assert!(raw["platform"].get("cgroup_cpu_budgets").is_none());
+        let restored: Inventory = serde_json::from_value(raw).unwrap();
+        assert_eq!(restored.performance_digest(), legacy);
+        let mut budget = cpu::CpuBudget {
+            quota_us: 50_000,
+            period_us: 100_000,
+            burst_us: Some(0),
+        };
+        inv.platform.cgroup_cpu_budgets = Some(vec![budget]);
+        let before = inv.performance_digest();
+        assert_ne!(before, legacy);
+        budget.quota_us *= 10;
+        budget.period_us *= 10;
+        inv.platform.cgroup_cpu_budgets = Some(vec![budget]);
+        assert_ne!(before, inv.performance_digest());
     }
 
     #[test]
@@ -253,10 +351,25 @@ mod tests {
     #[test]
     fn performance_digest_ignores_volatile_and_identifying_values() {
         let mut inv = Inventory::collect();
+        inv.platform.cgroup_mem_limit_bytes = Some(1 << 30);
+        inv.platform.cgroup_mem_available_bytes = Some(512 << 20).into();
         let before = inv.performance_digest();
         inv.memory.available_bytes = inv.memory.available_bytes.saturating_sub(1_000_000);
+        inv.platform.cgroup_mem_available_bytes = Some(128 << 20).into();
+        inv.platform.load1 = Some(12.75);
+        inv.platform.uptime_seconds = Some(20_000);
         inv.platform.hostname = Sensitive::new("a-totally-different-host".to_string());
         assert_eq!(before, inv.performance_digest());
+        let recorded = serde_json::to_value(&inv).expect("inventory");
+        assert_eq!(
+            recorded["platform"]["cgroup_mem_available_bytes"],
+            128 << 20
+        );
+        inv.platform.cgroup_mem_available_bytes = platform::PresenceTracked::Missing;
+        assert_eq!(before, inv.performance_digest());
+        inv.platform.cgroup_mem_limit_bytes = Some(2 << 30);
+        assert_ne!(before, inv.performance_digest());
+        inv.platform.cgroup_mem_limit_bytes = Some(1 << 30);
 
         // A real hardware change must move it.
         inv.cpu.logical_cpus += 1;

@@ -150,13 +150,14 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use darcbench_protocol::external::SessionToken;
 use rustls_pki_types::CertificateDer;
 
+use crate::session_consent::{Challenge, Consent};
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
 /// Prefix of every object path. `path_for(65536)` is `/o/65536`.
@@ -383,6 +384,7 @@ impl Origin {
             bodies,
             tls,
             token: config.token,
+            consent: OnceLock::new(),
         });
 
         let accept_shared = Arc::clone(&shared);
@@ -402,6 +404,15 @@ impl Origin {
     /// The bound address, with the OS-assigned port.
     pub fn address(&self) -> SocketAddr {
         self.address
+    }
+
+    /// Both assigned ports must be known before the offer can be bound.
+    pub(crate) fn install_consent(&self, consent: Consent) -> bool {
+        self.shared.consent.set(consent).is_ok()
+    }
+
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.shared.consent.get().map_or(0, Consent::reserved_bytes)
     }
 
     /// Path serving a body of exactly `bytes`, e.g. `/o/65536`. `None` for a
@@ -602,6 +613,21 @@ fn generate_master(bytes: usize) -> Vec<u8> {
 // TLS
 // ---------------------------------------------------------------------------
 
+/// An offline guest without an RTC can boot at the Unix epoch. Refuse TLS
+/// before creating an offer if the clock cannot validate our own certificate.
+/// The peer still verifies the pinned certificate and IP address normally.
+pub(crate) fn check_tls_clock(now: std::time::SystemTime) -> Result<(), OriginError> {
+    let params = rcgen::CertificateParams::default();
+    if now.duration_since(std::time::UNIX_EPOCH).is_ok_and(|time| {
+        (i128::from(params.not_before.unix_timestamp())
+            ..=i128::from(params.not_after.unix_timestamp()))
+            .contains(&i128::from(time.as_secs()))
+    }) {
+        return Ok(());
+    }
+    Err(OriginError::Tls("system UTC is outside the run certificate validity period. Check the machine clock before starting TLS".into()))
+}
+
 /// Generates the per-run certificate and the `rustls` server configuration.
 fn server_tls(
     listen_ip: IpAddr,
@@ -616,6 +642,7 @@ fn server_tls(
     // origin whose certificate named loopback would hand every generator a
     // certificate that cannot verify - and the failure would arrive as a TLS
     // error in the middle of a benchmark rather than at start-up.
+    check_tls_clock(std::time::SystemTime::now())?;
     let mut params = rcgen::CertificateParams::new(vec![listen_ip.to_string()])
         .map_err(|error| OriginError::Tls(error.to_string()))?;
     let mut name = rcgen::DistinguishedName::new();
@@ -669,6 +696,7 @@ struct Shared {
     tls: Option<Arc<rustls::ServerConfig>>,
     /// `None` means every request is served. See [`OriginConfig::token`].
     token: Option<SessionToken>,
+    consent: OnceLock<Consent>,
 }
 
 impl Shared {
@@ -795,6 +823,7 @@ fn connection(stream: TcpStream, shared: &Shared) {
 /// One request, as understood.
 #[derive(Debug)]
 struct Request {
+    challenge: Option<Challenge>,
     /// False for any method other than `GET`.
     get: bool,
     /// The object size named by the target, if the target named one at all.
@@ -859,6 +888,17 @@ fn serve<S: Read + Write>(stream: &mut S, shared: &Shared) -> std::io::Result<()
                 return Ok(());
             }
             Head::Request(request) => {
+                // A proof is authenticated separately. It never counts as an
+                // object request and never carries a reusable credential.
+                if request.get && request.token.is_none() {
+                    if let Some(proof) = request
+                        .challenge
+                        .as_ref()
+                        .and_then(|challenge| shared.consent.get()?.answer(challenge))
+                    {
+                        return write_response(stream, STATUS_OK, &proof, true);
+                    }
+                }
                 // Before the method, before the target, before the body table.
                 // An unauthorised request must not be able to learn which
                 // object sizes exist, or even whether this is an origin that
@@ -887,6 +927,14 @@ fn serve<S: Read + Write>(stream: &mut S, shared: &Shared) -> std::io::Result<()
                 // have reconciled perfectly against a machine that did
                 // essentially nothing.
                 if status == STATUS_OK {
+                    if shared.token.is_some()
+                        && shared
+                            .consent
+                            .get()
+                            .is_some_and(|session| !session.reserve(body.len() as u64))
+                    {
+                        return write_response(stream, "429 Too Many Requests", &[], true);
+                    }
                     shared.served.fetch_add(1, Ordering::Release);
                 } else {
                     shared.unmatched.fetch_add(1, Ordering::Release);
@@ -1098,6 +1146,11 @@ fn parse_head(head: &[u8]) -> Option<Request> {
     }
 
     Some(Request {
+        challenge: if target.starts_with("/.") {
+            Challenge::parse(target)
+        } else {
+            None
+        },
         get: method == "GET",
         object: object_size(target),
         close,
@@ -1107,7 +1160,7 @@ fn parse_head(head: &[u8]) -> Option<Request> {
 
 /// The object size a request target names, if it names one.
 ///
-/// This is the *only* thing derived from a request, and it is a number. There
+/// This is the only value used to choose a body, and it is a number. There
 /// is no string here that could become a path, a host or an argument - which is
 /// what makes the traversal question in `docs/THREAT-MODEL.md` (T-PATH) not
 /// arise for this module rather than merely be handled by it.
@@ -1137,17 +1190,24 @@ fn write_response<S: Write>(
     body: &[u8],
     close: bool,
 ) -> std::io::Result<()> {
-    let connection = if close { "close" } else { "keep-alive" };
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\n\
-         Connection: {connection}\r\n\r\n",
-        body.len()
-    );
+    let head = response_head(status, body.len(), close);
     stream.write_all(head.as_bytes())?;
     if !body.is_empty() {
         stream.write_all(body)?;
     }
     stream.flush()
+}
+
+pub(crate) fn success_head(bytes: usize, close: bool) -> String {
+    response_head(STATUS_OK, bytes, close)
+}
+
+fn response_head(status: &str, bytes: usize, close: bool) -> String {
+    let connection = if close { "close" } else { "keep-alive" };
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {bytes}\r\nContent-Type: application/octet-stream\r\n\
+         Connection: {connection}\r\n\r\n"
+    )
 }
 
 #[cfg(test)]
@@ -1530,6 +1590,14 @@ mod tests {
         );
         assert_eq!(client.get_with("/o/1024", Some(&header)).unwrap().0, 200);
         assert_eq!(origin.refused(), 0);
+    }
+
+    #[test]
+    fn tls_identifies_an_uninitialised_guest_clock_before_issuing_an_offer() {
+        let epoch = std::time::UNIX_EPOCH;
+        let error = check_tls_clock(epoch).unwrap_err();
+        assert!(error.to_string().contains("machine clock"));
+        assert!(check_tls_clock(epoch + Duration::from_secs(1_800_000_000)).is_ok());
     }
 
     #[test]

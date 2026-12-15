@@ -1,9 +1,9 @@
 {
   "schema": "darcbench.module/1",
   "id": "storage.mixed",
-  "version": "1.0.0",
+  "version": "3.1.3",
   "title": "Mixed storage workloads",
-  "purpose": "Measure sequential and 4K random read and write throughput at realistic queue depths, tail latency, and fsync durability cost, against a regular file opened with direct I/O so the result describes the device rather than the page cache.",
+  "purpose": "Measure sequential and random 4 KiB I/O on a private regular file, including single-worker p99 latency and the mean time per 4 KiB write plus data sync. Report logical throughput for one or sixteen synchronous workers.",
   "category": "storage",
   "safety_class": "writes_temporary_files",
   "supported_architectures": [
@@ -14,7 +14,7 @@
     "kind": "native",
     "crate": "darcbench-modules",
     "entry": "storage_mixed::StorageMixed",
-    "note": "Native rather than an fio adapter. fio's methodology is followed (direct=1, warm-up before recording, realistic queue depths) but not its binary: the product requires a single static binary that runs anywhere it is copied, and a storage module that only worked where fio happened to be installed would leave the Storage category empty on most hosts. An fio adapter remains worthwhile later as a cross-check and as a route to io_uring queue depths."
+    "note": "Native synchronous positional I/O. The methodology and differences from fio are documented in docs/experiments/2026-12-15-storage-evidence.md."
   },
   "dependencies": [],
   "max_bytes_written": 2147483648,
@@ -24,11 +24,11 @@
     "fixture_name": "storage-mixed.fixture",
     "regular_files_only": true,
     "open_flags": [
-      "O_NOFOLLOW",
-      "O_DIRECT (when the filesystem supports it)",
-      "O_EXCL|O_CREAT on creation"
+      "O_DIRECTORY|O_NOFOLLOW on each scratch component",
+      "O_EXCL|O_CREAT|O_NOFOLLOW and mode 0600 on the new file",
+      "O_DIRECT requested on the same descriptor after fill and sync"
     ],
-    "note": "The path is composed by the agent's StatePath and the module appends one compile-time constant name. O_NOFOLLOW means a symlink planted at that path cannot redirect the open at a block device, O_EXCL means a link that reappears after the stale-fixture removal aborts creation instead of being written through, and the open file is asserted to be a regular file before any byte is written. Never a raw block device, ever, by any flag."
+    "note": "The private scratch directory must belong to the invoking user. Refuse any existing fixture name. Recheck free space and the 2 GiB reserve on the open file before writing. Observe cancellation between fill chunks and between logical operations."
   },
   "sizing": {
     "preferred_fixture_bytes": 2147483648,
@@ -36,9 +36,9 @@
     "free_space_share": 0.125,
     "note": "The fixture is the smaller of the preferred size and a fraction of free space, rounded down to whole large blocks. Unknown free space yields the minimum and the run is refused, never treated as unlimited."
   },
-  "preparation": "Remove any fixture left by a crashed run, create the file exclusively, fill it with non-zero data so it is fully allocated rather than sparse, and fsync it before measuring. A sparse file would let reads be answered from a hole without the device being touched.",
-  "calibration": "Per workload, grow a probe from one operation by a bounded proportional step until a repetition exceeds a quarter of target_rep_ms, then extrapolate linearly. Capped at 2^24 operations.",
-  "warmup": "warmup_reps repetitions per metric, streamed and retained but excluded from statistics.",
+  "preparation": "Fill every block with a deterministic high-entropy stream, sync the fixture, then read back the first and last 4 KiB. Stamp each 4 KiB write region before timing individual requests. Each workload starts with a sync and up to 64 ramp operations.",
+  "calibration": "Scale whole batches of 1 or 16 operations. All calibration probes share one phase limit per workload. Each ramp and each repetition has its own limit. Per phase, sequential reads cap at 2 GiB and random reads at 131072 operations. Write quotas use the previous 600 MiB/s times target duration, with multipliers of 2 for sequential, 0.25 for random QD1, 1.5 for random QD16, 1 for mixed and 0.25 for write plus data sync. Mixed charges all operations against the write quota.",
+  "warmup": "Primary metrics retain warm-ups and exclude them from summaries. Derived p99 metrics retain one value per measured repetition.",
   "workloads": [
     {
       "key": "sequential_read.qd1",
@@ -65,7 +65,7 @@
       "key": "random_read_4k.qd16",
       "unit": "IOPS",
       "direction": "higher_is_better",
-      "description": "The same, with sixteen operations outstanding.",
+      "description": "Random 4 KiB reads across 16 synchronous workers. Each worker samples its own stripe with replacement.",
       "represents": "A busy server with many requests in flight"
     },
     {
@@ -79,49 +79,49 @@
       "key": "random_write_4k.qd16",
       "unit": "IOPS",
       "direction": "higher_is_better",
-      "description": "The same, with sixteen operations outstanding.",
+      "description": "Random 4 KiB writes across 16 synchronous workers. Each worker samples its own stripe with replacement.",
       "represents": "Concurrent small writes"
     },
     {
       "key": "random_mixed_4k.qd16",
       "unit": "IOPS",
       "direction": "higher_is_better",
-      "description": "70% reads, 30% writes, 4 KiB, sixteen outstanding. Different from running the two separately because a device's read and write paths contend.",
+      "description": "Random 4 KiB I/O across 16 synchronous workers with a 70% probability of reading. Each worker samples its own stripe with replacement. The result records actual write counts.",
       "represents": "A database under load"
     },
     {
       "key": "latency_read_4k.p99",
       "unit": "ms",
       "direction": "lower_is_better",
-      "description": "99th percentile of per-operation read latency, by nearest rank, captured from the QD1 random read repetitions.",
+      "description": "Median of per-repetition nearest-rank p99 times for single-worker random 4 KiB reads. The timer surrounds the positional I/O call.",
       "represents": "The slow 1% of reads, which is what a user notices"
     },
     {
       "key": "latency_write_4k.p99",
       "unit": "ms",
       "direction": "lower_is_better",
-      "description": "99th percentile of per-operation write latency, captured from the QD1 random write repetitions.",
+      "description": "Median of per-repetition nearest-rank p99 times for single-worker random 4 KiB writes. The timer surrounds the positional I/O call.",
       "represents": "The slow 1% of writes"
     },
     {
       "key": "latency_fsync.mean",
       "unit": "ms",
       "direction": "lower_is_better",
-      "description": "One 4 KiB write followed by fsync of the data, per operation.",
-      "represents": "What every database commit pays for durability"
+      "description": "Median across repetitions of elapsed milliseconds divided by the count of 4 KiB random write and fdatasync pairs. Includes thread and loop overhead.",
+      "represents": "Cost of requesting data durability on the configured stack"
     }
   ],
   "shapes": [
     {
       "key": "qd1",
       "queue_depth": 1,
-      "measures": "device response time with nothing to overlap it"
+      "measures": "One synchronous job issuing one operation at a time."
     },
     {
       "key": "qd16",
       "queue_depth": 16,
-      "measures": "throughput with concurrency",
-      "note": "Reached with one thread per outstanding operation, fio's numjobs model rather than its iodepth model: without io_uring or libaio, which are not reachable from safe Rust, concurrent threads are how a device is given more than one request. Depth 16 rather than a vanity 256, because a web server does not run 256 outstanding I/Os."
+      "measures": "Logical throughput of sixteen synchronous jobs.",
+      "note": "Workers start together and operate on disjoint interleaved stripes. The actual device depth depends on scheduling and the I/O stack."
     }
   ],
   "metrics": [
@@ -138,12 +138,13 @@
   ],
   "derived_metrics": [
     {
-      "key": "steady_state_ratio",
-      "formula": "median(last third of measured reps) / median(first third)",
-      "note": "Reported per write workload. Below 0.70 the run visibly slowed as it went, which is the shape of an SLC cache filling up, a burst allowance running out or a thermal limit. Published rather than averaged away, because the opening figure is then not the device's sustained speed."
+      "key": "short_run_retention_ratio",
+      "formula": "Use floor(n / 3) measured repetitions per end. For throughput divide the last median by the first. For write plus data sync divide the first by the last.",
+      "note": "Reported per write workload. Below 0.70 the run visibly slowed during this short experiment, which can indicate an SLC cache filling, a burst allowance running out or a thermal limit. It is not evidence that the device reached steady state."
     }
   ],
   "repetitions": {
+    "kind": "profiled",
     "quick": {
       "warmup": 1,
       "measured": 5,
@@ -160,18 +161,21 @@
       "target_rep_ms": 500
     },
     "endurance": {
-      "warmup": 2,
-      "measured": 31,
-      "target_rep_ms": 500
+      "warmup": 1,
+      "measured": 5,
+      "target_rep_ms": 200
     }
   },
   "validation": [
-    "Every workload must produce at least 5 measured repetitions.",
-    "Repetitions shorter than 20 ms are rejected as timer-noise dominated.",
-    "A filesystem that refuses direct I/O downgrades the result: the figures then describe the page cache as well as the device.",
-    "Throughput falling below 70% of its opening level across the repetitions is reported as a steady-state failure, not averaged away.",
-    "A percentile is withheld when any repetition completed fewer than 100 operations, because a p99 from a handful of observations is a number wearing a statistical name.",
-    "Coefficient of variation above 0.20 raises a high-variance warning and downgrades the result to Degraded."
+    "Every workload requires at least five measured repetitions. Repetitions shorter than 20 ms are retained with a validation warning.",
+    "Refusing direct I/O, reporting an unknown filesystem or using memory-backed storage downgrades the result.",
+    "The fixture must be an unlinked regular file of the expected length. Its first and last 4 KiB blocks must match the generated data before measurement.",
+    "Write limits cover preparation, all probes, warm-ups and measurements. The first I/O error aborts the module.",
+    "The direct I/O probe requires one full 4 KiB read. A short read aborts the module.",
+    "Each QD1 p99 requires at least 100 operations and a positive nearest rank latency in every measured repetition. Retain unresolved ranks in the observation trace.",
+    "For QD1 random reads and writes, record diagnostic p50, p95 and p99.9 at nearest rank from at least 2, 20 and 1000 operations per repetition, respectively. Include ties and exclude warm-ups.",
+    "Write workloads report direction-adjusted short-run retention. A ratio below 0.70 raises a validation warning.",
+    "Primary metrics trigger a high-variance warning when both CV and scaled relative MAD exceed 0.20. A p99 CV above 0.60 is informational."
   ],
   "abort_conditions": [
     "operator cancellation",
@@ -180,21 +184,23 @@
     "an I/O error during measurement",
     "measurement produced no usable samples"
   ],
-  "cleanup": "The single fixture file is removed when the module returns, on every exit path including errors and cancellation, and a fixture left behind by a crashed run is removed before a new one is created.",
+  "cleanup": "The agent exclusively creates one empty file, unlinks it before filling, and uses the same descriptor throughout. Closing the last descriptor releases the file after success, failure, cancellation or process exit. Existing paths are refused and left intact.",
   "stability_cv_bound": 0.2,
   "comparability": [
     "module.version",
     "agent.build_target",
-    "storage.filesystem",
+    "filesystem",
     "plan.fixture_bytes",
-    "plan.direct_io"
+    "plan.direct_io",
+    "scratch_mount"
   ],
   "limitations": [
-    "Measures the filesystem and the storage stack as configured, not the bare device: RAID, LVM, ZFS, virtio and the mount options all sit in the path and are recorded in the environment snapshot for that reason.",
-    "Queue depth is reached with one thread per outstanding operation rather than an asynchronous submission queue, so a small amount of scheduling overhead is charged to the result at depth 16.",
-    "No SSD preconditioning is performed. A drive that has been idle will report its burst behaviour in the first repetitions; the steady-state ratio is published so that is visible rather than hidden, but a full preconditioning pass would take hours and write far more than a benchmark should.",
-    "The fixture is a fraction of free space, so a nearly-full disk is measured over a smaller offset range than an empty one. The size used is recorded.",
-    "fsync latency depends on whether the device or its controller honours cache flushes. A drive that lies about flushing will report an excellent number here, and no benchmark run from userspace can detect that."
+    "Results include the configured filesystem and storage stack. A successful direct I/O probe cannot prove that all caches were bypassed.",
+    "Device evidence describes visible slots and supported two-member Linux RAID1 mirrors at observation time. Physical independence and data equality are unproven.",
+    "QD16 describes sixteen synchronous workers with disjoint block stripes. Actual device queue depth is unobserved. Throughput includes thread creation, scheduling and buffer preparation.",
+    "The short-run retention ratio measures drift during this test. There is no SSD preconditioning or steady-state claim.",
+    "Free space determines the offset range. A workload can hit its operation limit before the target duration on fast storage.",
+    "The historical latency_fsync.mean key includes one random write and one data-only sync per operation, plus repetition overhead. This cannot demonstrate survival of power loss."
   ],
   "scoring": {
     "category": "storage",
@@ -212,7 +218,7 @@
       "latency_fsync.mean": 1.5
     },
     "reference_profile": "DARC-REF-1",
-    "note": "Random I/O and durability outweigh streaming, because a web server almost never streams a whole file but pays fsync on every write its database commits. Reference anchors are declared targets, not measurements. See docs/SCORING-SYSTEM.md."
+    "note": "The ten metric keys and weights are unchanged. The storage workload major version changes because calibration, budgets and offset selection changed. Compare only matching workload versions and compatible storage plans."
   },
   "licence": "Apache-2.0"
 }

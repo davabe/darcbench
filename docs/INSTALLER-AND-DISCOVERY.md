@@ -1,129 +1,203 @@
-# Installer and discovery
+# Installation and discovery
 
-The governing assumption: **the machine is already doing something.** The likely
-host is a production web server with customer sites on it. Everything here
-follows from refusing to damage that.
+This guide covers the local Linux candidate `0.3.0-rc.1`. It has no published
+release or tag. The examples use a source checkout. The distribution plan and
+publication checks are in [Release strategy](RELEASE-STRATEGY.md).
 
-## Discovery — read-only, always
+## Build and inspect
 
-Before anything is bound or written, the agent inspects the host. Detection is
-filesystem existence checks and `/proc` reads only. **A discovered binary is
-never executed to ask for its version** — running arbitrary binaries found on a
-possibly-compromised host is not behaviour a benchmark tool should have.
+Use the pinned Rust toolchain from the repository root. For the React dashboard,
+build the web assets first. The web project pins pnpm 11.20.0 and accepts Node
+`^22.13.0 || ^24.0.0 || >=26.0.0`.
 
-**Detected:** Plesk, cPanel/WHM, DirectAdmin, CloudPanel, CyberPanel, HestiaCP,
-VestaCP, ISPConfig, aaPanel, Webmin, Virtualmin, Coolify, CapRover · nginx,
-Apache, Caddy, LiteSpeed, OpenLiteSpeed, HAProxy, Traefik · Docker, Podman,
-containerd, Kubernetes, K3s · MySQL, MariaDB, PostgreSQL, Redis, Valkey,
-MongoDB · PHP-FPM, PHP CLI, Node.js, Python, Java · ufw, firewalld, nftables,
-iptables, CSF, fail2ban · listening TCP ports from `/proc/net/tcp{,6}` ·
-SELinux/AppArmor · virtualization and container scope with evidence · cgroup CPU
-and memory limits · storage stack (RAID, LVM, ZFS, virtio, network-attached).
+```bash
+(cd apps/web && pnpm install --frozen-lockfile && pnpm build)
+cargo build --release --locked -p darcbench-agent
+./target/release/darcbench --version
+./target/release/darcbench inspect
+./target/release/darcbench doctor --profile quick
+```
 
-Every detection carries its evidence (`path exists: /usr/local/psa`), so a claim
-about the machine can be checked rather than believed.
+Without `apps/web/dist` the Rust build embeds a small fallback console.
+`doctor --json` reports `ui_bundled`. Neither dashboard needs Node on the
+machine running the agent. The optional `node.runtime` workload uses the
+machine's installed interpreter.
 
-**Cloud platform is inferred from DMI strings only.** DARCBench never queries a
-metadata endpoint — those responses carry credentials, and an SSRF-shaped read
-is not something a benchmark should perform. DMI serial numbers and UUIDs are
-never collected at all.
+For a static binary, run one of these commands on an x86-64 Linux build host.
+The script can install the Rust target with rustup and download the pinned Zig
+archive. It checks the archive hash and the static link. The output is
+`target/<target>/release/darcbench`.
 
-## Production likelihood
+```bash
+scripts/build-static.sh --target x86_64-unknown-linux-musl
+scripts/build-static.sh --target aarch64-unknown-linux-musl
+```
 
-| Level | Signals |
+The remaining examples assume that the chosen executable is on `PATH`.
+Run the agent as an ordinary user with a dedicated state directory. Bare
+`darcbench` prints guidance. It starts neither a benchmark nor a listener.
+
+## Read-only discovery and preflight
+
+`inspect` collects local inventory and redacts identifying fields by default.
+Use `inspect --include-sensitive` only for local review. Discovery checks
+installation markers and system data including `/proc` and `/sys`. It does
+not execute detected software to get version strings. Cloud detection uses
+local DMI evidence and avoids cloud metadata endpoints.
+
+Evidence includes detected panels, web servers, runtimes, databases, container
+tools, security software and listening TCP ports. A file marker alone does
+not establish that a service runs, that the user can access it or that a
+workload can start. Missing information appears in `gaps` where detected.
+
+| Production likelihood | Signals |
 |---|---|
-| `Likely` | A hosting panel is installed, or port 80/443 has a listener |
-| `Possible` | A web server is installed, or `/var/www` is non-empty |
-| `Unlikely` | None of the above |
+| `Likely` | A hosting panel or a TCP listener on port 80 or 443 |
+| `Possible` | Installed web server, non-empty `/var/www` or incomplete TCP listener coverage without a stronger signal |
+| `Unlikely` | No production signals and complete TCP listener tables |
 
-Combined with the highest module safety class, this produces the `RiskClass`
-shown before every run. Anything above observational on a `Likely` machine is
-`ProductionRisk` and will not start unattended.
+Preview the exact selection with `doctor` before using `run`. Both accept
+`--profile`, `--modules` and `--duration-minutes` subject to the same planning
+rules. An explicit module list produces a custom run. The fixed
+`standard-local` preset uses Standard sampling without external transfers.
 
-## Exposure hierarchy
+Preflight reports resource estimates, warnings and blockers. A non-observational
+workload on a likely production host or a one-minute load above twice the
+effective logical CPU count raises `ProductionRisk`. With warnings at that
+risk level, proceeding requires `run --force`. A blocker always stops the run.
+Review [workload prerequisites](ARCHITECTURE.md#workload-prerequisites) before
+selecting PHP, Node or container workloads. Runtime discovery, image checks
+and execution can still fail after preflight.
 
-Preference order. The installer picks the **least invasive option that works**
-and explains what it chose.
-
-1. **Loopback service (default).** `127.0.0.1:7842`, token-authenticated.
-   Nothing on the network can reach it.
-2. **SSH tunnel.** The recommended remote path. The agent prints the exact
-   command: `ssh -N -L 7842:127.0.0.1:7842 user@server`. No firewall change, no
-   new exposure, authentication already solved by SSH.
-3. **Temporary public listener.** Opt-in, explicit, high-entropy token, loud
-   warning that the token travels in clear over plain HTTP. Never the default.
-4. **Existing reverse proxy integration.** ⏳ Phase 3. Must generate the config,
-   **preview it**, validate it with the server's own syntax checker, back up the
-   original, and offer a tested rollback — before activation.
-5. **DARCBench-controlled subdomain / tunnel provider.** ⏳ Later, and only as an
-   explicit user choice.
-
-**Absolute rules, enforced in code:**
-
-- The dashboard is **never** exposed without authentication, on any interface.
-- Ports 80, 443, 22, 21, 25, 3306, 5432, 6379 and 8443 are hard-blocked
-  regardless of flags.
-- Privileged ports (<1024) are refused.
-- A port that already has a listener is refused, not raced.
-- No existing web server is ever restarted.
-- No existing virtual host is ever altered "for convenience".
-- Docker-published ports must not bypass host firewall rules — the agent binds
-  the host directly rather than publishing through a container.
-
-## Ports
-
-Default **7842**: high, unusual, unlikely to collide with anything a hosting
-server runs. `--port` accepts anything not in the forbidden list and above 1023.
-
-## Privileges
-
-The agent **does not need root** for the modules in this build, and `doctor`
-says so when it detects uid 0. Phase 2+ modules that need elevated capabilities
-will use a small privileged helper with the unprivileged web/API process
-separated from it — never a single root process serving HTTP.
-
-## State directory
-
-Resolution order: `$DARCBENCH_HOME` → `$XDG_STATE_HOME/darcbench` →
-`$HOME/.local/state/darcbench` → `/var/lib/darcbench`.
-
-Never `/tmp`: the agent's signing key and result bundles live here, and a
-world-writable location is not acceptable for either.
-
-Every write goes through `StatePath::join`, which rejects `.`, `..`, path
-separators and NUL, and asserts the result stays under the root.
-
-## Installation
-
-**Today (from source):**
-```bash
-git clone https://github.com/davabe/darcbench && cd darcbench
-(cd apps/web && pnpm install && pnpm build)   # optional
-cargo build --release
-```
-
-**Phase 8 (packages):** Debian and RPM packages, a container image, a standalone
-binary archive, and an install script.
-
-The install script will **not** be a bare `curl … | sh`. It will print what it is
-about to do, and the documentation will lead with the verifiable alternative:
+## Dashboard access
 
 ```bash
-curl -fsSLO https://get.darcbench.io/darcbench-linux-amd64.tar.gz
-curl -fsSLO https://get.darcbench.io/darcbench-linux-amd64.tar.gz.sig
-cosign verify-blob --signature darcbench-linux-amd64.tar.gz.sig ...
-tar xzf darcbench-linux-amd64.tar.gz && ./darcbench doctor
+darcbench serve
 ```
 
-Checksums and signatures published for every artifact.
-
-## Uninstall
+The default is HTTP on `127.0.0.1:7842`. For access from a workstation,
+forward that port over SSH and open the printed loopback URL there.
 
 ```bash
-darcbench uninstall            # reports what it would remove
-darcbench uninstall --confirm  # removes it
+ssh -N -L 7842:127.0.0.1:7842 user@server
 ```
 
-Uninstall is trivial precisely because the agent only ever creates files inside
-its state directory. There is no configuration to undo, because none was ever
-made.
+`--bind` takes an IP address. Binding beyond loopback can expose the agent
+and credentials to other machines. Plain HTTP offers no transport encryption.
+Use a trusted tunnel or a dedicated HTTPS origin with a loopback upstream.
+`--port` rejects zero, privileged ports, 3306, 5432, 6379 and 8443. The agent
+checks for existing listeners and also requires the actual bind to succeed.
+
+The generated bearer contains 256 random bits. Treat the complete startup URL,
+including the `--json` output, as a secret. A fixed `DARCBENCH_TOKEN` or
+`--token` must contain at least 32 printable ASCII bytes without surrounding
+whitespace. A command-line value may appear in process listings and shell
+history. With a fixed credential the startup URL contains no token. Add
+the URL-encoded fragment privately before opening it in a trusted browser.
+For a supervised service use [a private token file](OPERATIONS.md#as-a-systemd-service).
+
+- The UI shell, assets, `/healthz` and `/api/v1/meta` are public.
+- The dashboard reads `#token=…` from the URL fragment and exchanges it via
+  `POST /api/v1/session` using `Authorization: Bearer …`. The fragment stays
+  out of the HTTP request target. Keep the URL private even after first use.
+- The distinct `darcbench_session` credential is shared by sessions of one
+  serving process. Its cookie uses `HttpOnly`, `SameSite=Strict`, a maximum
+  age of 86400 seconds and a path scoped to the dashboard. It is marked
+  `Secure` when the forwarded client scheme is HTTPS. Restarting the agent
+  invalidates the read credential.
+- The cookie permits authenticated reads, including SSE. The legacy `?token=`
+  query also grants read access but can expose the bearer in logs. Use the
+  authorization header for API clients. Preflight, run creation and
+  cancellation require the bearer header.
+- `GET /api/v1/inventory?include_sensitive=true` reveals sensitive fields only
+  with the bearer header **and** a loopback bind. A reverse proxy can still
+  reach such a listener. Treat the proxy and its origin as trusted.
+
+## Reverse proxy
+
+[ADR-0014](adr/0014-reverse-proxy-integration.md) describes the opt-in design.
+Use panel-managed integration on panel hosts. Discovery of a hosting panel
+blocks preview, apply and verification. These operations require a recognised
+server layout. The agent leaves virtual hosts, reloads and firewall policy
+under operator control.
+
+1. Keep `serve` on `127.0.0.1`. Preview the exact prefix and upstream port.
+
+   ```bash
+   darcbench proxy preview --server nginx --port 7842 --location /darcbench/
+   ```
+
+2. Inspect the proposed file and include directive. For staging and rollback,
+   the configuration directory and proxy state root must belong to the
+   caller and exclude group and other writes. Use the same account and state
+   directory for subsequent proxy operations. The dashboard can run under a
+   separate unprivileged account.
+
+   ```bash
+   darcbench proxy apply --server nginx --port 7842 --location /darcbench/ --confirm
+   darcbench proxy status
+   ```
+
+3. Review the validation result. Apply attempts an isolated nginx syntax
+   check. Apache fragment validation is unavailable. An unavailable validator
+   can leave a staged snippet. A reported validation failure triggers rollback.
+   Add the printed include inside the chosen server or virtual host, then
+   check the complete configuration before reloading it yourself.
+
+   ```bash
+   darcbench proxy verify --server nginx
+   ```
+
+Use `--server apache` throughout for Apache. The target is
+`/etc/nginx/darcbench-location.conf`, `/etc/apache2/darcbench-location.conf`
+or `/etc/httpd/darcbench-location.conf`. The generated configuration redirects
+the exact non-root mount to its trailing-slash URL, strips the prefix upstream
+and replaces client-supplied `X-Forwarded-Proto` and `X-Forwarded-Prefix`.
+Open the public HTTPS URL with the same private token fragment. Keep the
+dashboard on an origin isolated from untrusted site content. Exclude
+credentials from logs and preserve streaming responses.
+
+Apply records `proxy.json` before displacing an existing file. It can move
+the original to a sibling with suffix `.darcbench-backup`. Preserve both the
+receipt and any backup. To undo the integration, remove the include from the
+virtual host first, inspect the proposed rollback and then confirm it.
+
+```bash
+darcbench proxy rollback
+darcbench proxy rollback --confirm
+darcbench proxy verify --server nginx
+```
+
+Reload only after the complete configuration passes. Rollback checks the
+recorded destination, expected snippet and backup before restoration.
+The search for remaining includes is bounded and skips links. Check the
+active configuration yourself. `--force` bypasses this search and a dangling
+include can break the next reload. If recovery stops, inspect the files and
+receipt before making any further changes.
+
+## State and removal
+
+Choose `--home` or `DARCBENCH_HOME` for an explicit location. The defaults
+are `$XDG_STATE_HOME/darcbench`, `$HOME/.local/state/darcbench` and finally
+`/var/lib/darcbench`. Use a dedicated absolute path protected from other
+users' writes. The agent rejects symlinks, unexpected top-level entries,
+unsafe ownership, overly broad paths and repository roots. New directories
+use mode `0700`. A root-owned sticky directory may be an ancestor of a
+private state directory. See [Data model](DATA-MODEL.md#on-disk-layout).
+
+Stop processes using the state, roll back any proxy receipt and preserve
+needed evidence before removal. Both commands check the managed state marker,
+key, recognised database and run files where present.
+
+```bash
+darcbench uninstall
+darcbench uninstall --confirm
+```
+
+The first command previews removal. Confirmation deletes recognised state,
+including the signing key and eligible run directories, subject to ownership
+and artifact checks. Unrecognised files, runs signed by a different key or
+non-empty `scratch` or `external` directories can block removal. A state root
+must have at least three normal path components for removal. The executable,
+separate exports and any manually added server directives remain under
+operator control.

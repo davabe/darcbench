@@ -2,7 +2,7 @@
 //! this path. No remote commands, redirects or network addresses are accepted.
 use anyhow::{ensure, Context, Result};
 use darcbench_report::{
-    transfer::{enrolment_message, transfer_id, CHUNK, MAX_UPLOAD},
+    transfer::{enrolment_message, transfer_id, CHUNK, MAX_LOCAL_JSON, MAX_UPLOAD},
     AgentKey, Bundle,
 };
 use http_body_util::{BodyExt, Full, Limited};
@@ -15,6 +15,8 @@ use std::{
     time::Duration,
 };
 use tokio::net::UnixStream;
+
+use crate::config;
 
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum Action {
@@ -60,6 +62,10 @@ async fn request(socket: &Path, token: &str, req: Request<Full<Bytes>>) -> Resul
     parts.headers.insert("authorization", bearer);
     tokio::time::timeout(Duration::from_secs(35), async {
         let stream = UnixStream::connect(socket).await?;
+        // The private service uses a per-user directory. Authenticate the
+        // connected peer before sending an enrolment or upload credential.
+        ensure!(stream.peer_cred()?.uid() == rustix::process::geteuid().as_raw(),
+            "the private service must run under this user's account");
         let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(async move {
             let _ = connection.await;
@@ -89,11 +95,15 @@ async fn request(socket: &Path, token: &str, req: Request<Full<Bytes>>) -> Resul
 pub(crate) async fn run(action: Action, home: &Path) -> Result<Value> {
     let key_path = home.join("agent.key");
     if matches!(action, Action::Identity) {
+        config::prepare_state_dir(home).context("refusing unsafe agent state directory")?;
+        let _state = crate::artifacts::state_lock(home, false)?;
         let key = AgentKey::load_or_create(&key_path)?;
+        config::mark_state_dir(home).context("could not mark the agent state directory")?;
         return Ok(json!({"public_key":key.public_key_b64(),"key_id":key.key_id()}));
     }
-    ensure!(key_path.is_file(), "use connect identity before enrolment");
-    let key = AgentKey::load_or_create(&key_path)?;
+    let _state = crate::artifacts::state_lock(home, false)?;
+    let key = AgentKey::load(&key_path).context("use connect identity before enrolment")?;
+    config::mark_state_dir(home).context("could not mark the agent state directory")?;
     let token = token()?;
     let cancel = matches!(action, Action::Cancel { .. });
     match action {
@@ -113,12 +123,16 @@ pub(crate) async fn run(action: Action, home: &Path) -> Result<Value> {
             let mut data = Vec::new();
             let file = std::fs::File::open(path)?;
             ensure!(file.metadata()?.is_file(), "expected a regular bundle file");
-            file.take(MAX_UPLOAD as u64 + 1).read_to_end(&mut data)?;
+            // Pretty-printed local JSON can be larger than its wire encoding.
+            // Keep both reads and uploads bounded, with distinct ceilings.
+            file.take(MAX_LOCAL_JSON as u64 + 1)
+                .read_to_end(&mut data)?;
             ensure!(
-                data.len() <= MAX_UPLOAD,
-                "bundle exceeds the private upload limit"
+                data.len() <= MAX_LOCAL_JSON,
+                "bundle exceeds the local input limit"
             );
-            let bundle: Bundle = serde_json::from_slice(&data)?;
+            let bundle = Bundle::from_json(&data)?;
+            drop(data);
             bundle.verify_signature()?;
             ensure!(
                 bundle
@@ -127,14 +141,27 @@ pub(crate) async fn run(action: Action, home: &Path) -> Result<Value> {
                     .is_some_and(|s| s.public_key == key.public_key_b64()),
                 "bundle belongs to a different installation"
             );
-            // Never transmit arbitrary input bytes. Re-serialisation drops
-            // unknown fields and reapplies the inventory's redaction policy.
-            let data = serde_json::to_vec(&bundle)?;
+            // Never transmit arbitrary input bytes. Re-serialize the checked
+            // document with the inventory's redaction policy.
             if cancel {
+                // Only the digest travels on cancellation. Old transfer ids
+                // require the exact legacy representation.
+                let data = darcbench_inventory::redact::with_legacy_mounts(|| {
+                    serde_json::to_vec(&bundle)
+                })?;
                 let req = Request::delete(format!("/v1/uploads/{}", transfer_id(&data)))
                     .body(Full::new(Bytes::new()))?;
                 return request(&socket, &token, req).await;
             }
+            ensure!(
+                !bundle.environment.has_private_mount_data(),
+                "this historical bundle signs private mount data and cannot be uploaded"
+            );
+            let data = serde_json::to_vec(&bundle)?;
+            ensure!(
+                data.len() <= MAX_UPLOAD,
+                "bundle exceeds the private upload limit"
+            );
             upload(&socket, &token, data.into(), bundle.run.run_id.as_str()).await
         }
     }

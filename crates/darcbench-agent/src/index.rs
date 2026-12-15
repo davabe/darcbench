@@ -30,13 +30,13 @@
 //! Deleting them would hide evidence, and the reason a run failed is often more
 //! informative than the run succeeding would have been."*
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use darcbench_protocol::metrics::Direction;
 use darcbench_protocol::{ResultState, RunId};
-use darcbench_report::Bundle;
+use darcbench_report::{effective_comparability_record, Bundle};
 use rusqlite::{Connection, OptionalExtension};
 
 /// Schema version, stored in SQLite's own `user_version` pragma.
@@ -45,7 +45,9 @@ use rusqlite::{Connection, OptionalExtension};
 /// alternative is an older binary silently reading columns that have since
 /// changed meaning. Rebuilding from the bundles is cheap, so refusing is
 /// affordable in a way that guessing is not.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 7;
+/// SQLite file identifier for DARCBench's disposable local index.
+const APPLICATION_ID: i64 = 0x4441_5243;
 
 /// File name under the state directory. Sibling of `runs/`, not inside it, so
 /// the run directories stay exactly what the on-disk layout documents.
@@ -57,6 +59,8 @@ pub(crate) enum IndexError {
     Sqlite(#[from] rusqlite::Error),
     #[error("run index: {0}")]
     Io(#[from] std::io::Error),
+    #[error("refusing to change an unrecognised database at {0}")]
+    ForeignDatabase(PathBuf),
     #[error(
         "run index: {unreadable} row(s) could not be read, so the retention window cannot be \
          computed from a complete list. Nothing was deleted. The index is rebuilt from the \
@@ -81,6 +85,10 @@ pub(crate) enum IndexError {
 pub(crate) struct IndexedRun {
     pub(crate) run_id: String,
     pub(crate) profile: String,
+    pub(crate) workload_profile: Option<String>,
+    pub(crate) cycle_target_minutes: Option<u32>,
+    pub(crate) build_profile: String,
+    pub(crate) uncalibrated: bool,
     /// Lifecycle state as recorded in the bundle: `Completed`, `Cancelled`,
     /// `Failed`. Carried because a run stopped by the watchdog and a run that
     /// finished are different facts, and reporting every historical run as
@@ -90,7 +98,9 @@ pub(crate) struct IndexedRun {
     /// Why the run stopped early, when it did.
     pub(crate) stopped_because: Option<String>,
     pub(crate) result_state: ResultState,
-    pub(crate) finished_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) started_at: darcbench_protocol::Timestamp,
+    pub(crate) finished_at: darcbench_protocol::Timestamp,
+    pub(crate) progress: f64,
     pub(crate) duration_ms: u64,
     pub(crate) total_score: Option<f64>,
     pub(crate) total_is_standard: bool,
@@ -105,6 +115,24 @@ pub(crate) struct IndexedRun {
     pub(crate) modules: Vec<String>,
 }
 
+impl IndexedRun {
+    /// Shared CLI and API projection of a freshly verified comparison side.
+    pub(crate) fn comparison_summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "run_id": self.run_id,
+            "profile": self.profile,
+            "workload_profile": self.workload_profile,
+            "cycle_target_minutes": self.cycle_target_minutes,
+            "uncalibrated": self.uncalibrated,
+            "finished_at": self.finished_at,
+            "total_score": self.total_score,
+            "total_is_standard": self.total_is_standard,
+            "scoring_model": self.scoring_model,
+            "result_state": self.result_state,
+        })
+    }
+}
+
 /// One metric compared across two runs.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MetricDelta {
@@ -113,11 +141,51 @@ pub(crate) struct MetricDelta {
     pub(crate) unit: String,
     pub(crate) baseline: f64,
     pub(crate) candidate: f64,
-    /// Candidate relative to baseline, **direction-adjusted**: above 1.0 always
-    /// means the candidate is better, whether the metric counts throughput or
-    /// latency. A raw ratio would report a doubled fsync latency as a 2x
-    /// improvement, which is the one reading a comparison must never allow.
+    /// Direction-adjusted quotient. Interpret only when change_available
+    /// permits it. A doubled fsync latency has a quotient of 0.5.
     pub(crate) ratio: f64,
+}
+
+impl MetricDelta {
+    pub(crate) fn is_web_latency(&self) -> bool {
+        self.module == "web.static" && self.metric_key.starts_with("latency.")
+    }
+}
+
+/// An open-loop offer can differ even when the signed *fraction* of
+/// keep-alive capacity is identical. Keep the observed range per window.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(crate) struct WebOffer {
+    pub(crate) offered_rate_per_s: f64,
+    pub(crate) load_share: f64,
+    pub(crate) successes_min: u64,
+    pub(crate) successes_max: u64,
+}
+
+impl WebOffer {
+    fn from_module(module: &darcbench_protocol::metrics::ModuleResult) -> Option<Self> {
+        let load = darcbench_report::web_latency_diagnostics(module)?;
+        let counts = load.repetitions.iter().map(|window| window.completed);
+        Some(Self {
+            offered_rate_per_s: load.offered_rate_per_s,
+            load_share: load.load_share,
+            successes_min: counts.clone().min()?,
+            successes_max: counts.max()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub(crate) struct WebLatencyPair {
+    pub(crate) baseline: Option<WebOffer>,
+    pub(crate) candidate: Option<WebOffer>,
+}
+
+impl WebLatencyPair {
+    pub(crate) fn same_offer(&self) -> bool {
+        matches!((&self.baseline, &self.candidate), (Some(a), Some(b))
+            if a.offered_rate_per_s == b.offered_rate_per_s && a.load_share == b.load_share)
+    }
 }
 
 /// The result of comparing two runs.
@@ -126,6 +194,7 @@ pub(crate) struct Comparison {
     pub(crate) baseline: IndexedRun,
     pub(crate) candidate: IndexedRun,
     pub(crate) metrics: Vec<MetricDelta>,
+    pub(crate) web_latency: WebLatencyPair,
     /// Metrics present in one run and not the other, named rather than dropped.
     ///
     /// A comparison that silently ignores what it could not line up looks
@@ -133,17 +202,61 @@ pub(crate) struct Comparison {
     /// failed, or a version whose metric set changed - is the more interesting
     /// finding.
     pub(crate) unmatched: Vec<String>,
-    /// True when the two runs disagree about anything that makes their numbers
-    /// non-comparable. The comparison is still produced; it is labelled.
+    /// True only when both runs pass every comparison check. The raw
+    /// measurements remain available even when this is false.
     pub(crate) comparable: bool,
+    pub(crate) comparability_status: ComparabilityStatus,
     pub(crate) incomparable_reasons: Vec<String>,
+    pub(crate) comparability_unknown_reasons: Vec<String>,
+}
+
+impl Comparison {
+    pub(crate) fn change_available(&self, metric: &MetricDelta) -> bool {
+        self.comparable && (!metric.is_web_latency() || self.web_latency.same_offer())
+    }
+
+    /// Shared by the terminal's JSON output and the read-only dashboard.
+    pub(crate) fn metric_summaries(&self) -> Vec<serde_json::Value> {
+        self.metrics
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "module": d.module,
+                    "metric_key": d.metric_key,
+                    "unit": d.unit,
+                    "baseline": d.baseline,
+                    "candidate": d.candidate,
+                    "ratio": d.ratio,
+                    "change_available": self.change_available(d),
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComparabilityStatus {
+    Comparable,
+    Incomparable,
+    Unknown,
+}
+
+impl ComparabilityStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Comparable => "comparable",
+            Self::Incomparable => "incomparable",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// What a prune would do, or did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct PruneOutcome {
     pub(crate) removed: Vec<String>,
-    /// Runs the policy selected but that could not be removed, with the reason.
+    /// Runs for which cleanup failed. An index failure after successful
+    /// removal also appears in `removed`, reflecting the filesystem outcome.
     ///
     /// Collected rather than raised, because a prune that stops on the first
     /// failure has already deleted everything before it and then reports only
@@ -206,7 +319,17 @@ impl RunIndex {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let connection = Connection::open(&path)?;
+        match crate::config::new_private_file(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                crate::config::validate_regular_file(&path).map_err(std::io::Error::other)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let connection = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         Self::prepare(&connection, &path)?;
         Ok(Self {
             connection: Some(Mutex::new(connection)),
@@ -252,7 +375,80 @@ impl RunIndex {
         self.connection.as_ref()?.lock().ok()
     }
 
+    /// Check identity *before* changing journal mode, migrating or uninstalling.
+    /// Older agents wrote user_version alone. For those files require the
+    /// legacy run, category and metric tables and their identifying columns.
+    fn inspect_schema(
+        connection: &Connection,
+        path: &Path,
+        allow_empty: bool,
+    ) -> Result<i64, IndexError> {
+        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        let id: i64 = connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
+        let unrecognised = || IndexError::ForeignDatabase(path.to_path_buf());
+        if id != 0 && id != APPLICATION_ID {
+            return Err(unrecognised());
+        }
+        if version > SCHEMA_VERSION {
+            return Err(IndexError::FutureSchema {
+                path: path.to_path_buf(),
+                found: version,
+                expected: SCHEMA_VERSION,
+            });
+        }
+        let mut schema = connection
+            .prepare("SELECT type, name FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'")?;
+        let mut tables = Vec::new();
+        for entry in schema.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            let (kind, name) = entry?;
+            match (kind.as_str(), name.as_str()) {
+                ("index", "runs_by_finish" | "runs_by_machine") => {}
+                ("table", "runs" | "metrics" | "categories" | "module_comparability") => {
+                    tables.push(name)
+                }
+                _ => return Err(unrecognised()),
+            }
+        }
+        if allow_empty && version == 0 && id == 0 && tables.is_empty() {
+            return Ok(0);
+        }
+        if version <= 0
+            || (version >= 5 && id != APPLICATION_ID)
+            || tables.len() != if version >= 4 { 4 } else { 3 }
+        {
+            return Err(unrecognised());
+        }
+        for query in [
+            "SELECT run_id, environment_digest, bundle_digest, scoring_model FROM runs LIMIT 0",
+            "SELECT run_id, module, metric_key, direction FROM metrics LIMIT 0",
+            "SELECT run_id, key, score, weight FROM categories LIMIT 0",
+        ] {
+            connection.prepare(query).map_err(|_| unrecognised())?;
+        }
+        if version >= 4 {
+            connection
+                .prepare(
+                    "SELECT run_id, fingerprint, module_major FROM module_comparability LIMIT 0",
+                )
+                .map_err(|_| unrecognised())?;
+        }
+        Ok(version)
+    }
+
+    pub(crate) fn inspect_for_removal(path: &Path) -> Result<(), IndexError> {
+        let connection = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        Self::inspect_schema(&connection, path, false)?;
+        Ok(())
+    }
+
     fn prepare(connection: &Connection, path: &Path) -> Result<(), IndexError> {
+        connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        Self::inspect_schema(connection, path, true)?;
         // WAL so a `serve` process writing a run does not block a `status`
         // command reading one. `NORMAL` rather than `FULL`: the bundles are the
         // durable copy, and an index that loses its last write to a power cut
@@ -267,17 +463,16 @@ impl RunIndex {
         // and since index writes are deliberately best-effort that failure is
         // silent: the run just never appears in the history. Five seconds is far
         // longer than any write here takes and far shorter than a human waits.
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
-
-        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > SCHEMA_VERSION {
-            return Err(IndexError::FutureSchema {
-                path: path.to_path_buf(),
-                found: version,
-                expected: SCHEMA_VERSION,
-            });
-        }
+        // Take the writer lock and check again in the same transaction that
+        // changes both the tables and their version. A racing reader must
+        // never see an empty schema with the old version.
+        let transaction = rusqlite::Transaction::new_unchecked(
+            connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let version = Self::inspect_schema(&transaction, path, true)?;
         if version == SCHEMA_VERSION {
+            transaction.commit()?;
             return Ok(());
         }
         if version > 0 {
@@ -287,20 +482,21 @@ impl RunIndex {
             // and it costs a directory scan on one startup. A real `ALTER
             // TABLE` path becomes worth writing when the index holds something
             // the bundles do not, which is never, by design.
-            connection.execute_batch(
-                "BEGIN;
-                 DROP TABLE IF EXISTS metrics;
+            transaction.execute_batch(
+                "DROP TABLE IF EXISTS metrics;
                  DROP TABLE IF EXISTS categories;
-                 DROP TABLE IF EXISTS runs;
-                 COMMIT;",
+                 DROP TABLE IF EXISTS module_comparability;
+                 DROP TABLE IF EXISTS runs;",
             )?;
         }
 
-        connection.execute_batch(
-            "BEGIN;
-             CREATE TABLE IF NOT EXISTS runs (
+        transaction.execute_batch(
+            "CREATE TABLE IF NOT EXISTS runs (
                  run_id             TEXT PRIMARY KEY,
                  profile            TEXT NOT NULL,
+                 workload_profile   TEXT,
+                 cycle_target_minutes INTEGER,
+                 progress           REAL NOT NULL CHECK (progress BETWEEN 0 AND 1),
                  run_state          TEXT NOT NULL,
                  result_state       TEXT NOT NULL,
                  started_at         TEXT NOT NULL,
@@ -317,13 +513,8 @@ impl RunIndex {
                  bundle_digest      TEXT NOT NULL,
                  modules            TEXT NOT NULL,
                  stopped_because    TEXT,
-                 -- Identity of the bundle file this row was built from, so
-                 -- `reconcile` can tell a row that is merely known from a row
-                 -- that is still true. Size and mtime rather than a digest,
-                 -- because a digest costs parsing every bundle on every
-                 -- startup, which is the scan the index exists to replace.
-                 bundle_size        INTEGER NOT NULL DEFAULT 0,
-                 bundle_mtime       INTEGER NOT NULL DEFAULT 0
+                 -- NULL means the source needs to be read on the next scan.
+                 bundle_identity    TEXT
              );
              CREATE INDEX IF NOT EXISTS runs_by_finish ON runs (finished_at DESC);
              CREATE INDEX IF NOT EXISTS runs_by_machine ON runs (environment_digest);
@@ -352,9 +543,20 @@ impl RunIndex {
                  modules TEXT NOT NULL DEFAULT '',
                  PRIMARY KEY (run_id, key)
              );
-             COMMIT;",
+             CREATE TABLE IF NOT EXISTS module_comparability (
+                 run_id       TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+                 module       TEXT NOT NULL,
+                 cycle        INTEGER NOT NULL,
+                 schema       TEXT NOT NULL,
+                 module_major INTEGER NOT NULL,
+                 fingerprint  TEXT NOT NULL,
+                 facts        TEXT NOT NULL,
+                 PRIMARY KEY (run_id, module, cycle)
+             );",
         )?;
-        connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -364,13 +566,24 @@ impl RunIndex {
     /// produces a new bundle for a run that already exists, and the index has
     /// to follow the file rather than argue with it.
     pub(crate) fn record(&self, bundle: &Bundle, source: &Path) -> Result<(), IndexError> {
-        self.record_with_source(bundle, Some(source))
+        self.record_with_source(bundle, file_identity(source).as_deref())
     }
 
     /// [`Self::record`], additionally stamping the row with the identity of the
     /// file it came from so [`Self::reconcile`] can detect it going stale.
-    fn record_with_source(&self, bundle: &Bundle, source: Option<&Path>) -> Result<(), IndexError> {
-        let (bundle_size, bundle_mtime) = source.map_or((0, 0), file_identity);
+    fn record_with_source(&self, bundle: &Bundle, source: Option<&str>) -> Result<(), IndexError> {
+        self.record_as(bundle, source, bundle.verdict.state)
+    }
+
+    // The persistent history mirrors the file for reconciliation and
+    // retention. The temporary comparison index uses the independent
+    // verdict while keeping the original bytes, signature and digest.
+    fn record_as(
+        &self,
+        bundle: &Bundle,
+        source: Option<&str>,
+        result_state: ResultState,
+    ) -> Result<(), IndexError> {
         // A missing or poisoned index is not a failed run: the bundle is
         // already on disk, and `reconcile` picks it up on the next start.
         let Some(mut connection) = self.connection() else {
@@ -380,6 +593,8 @@ impl RunIndex {
         let model = darcbench_scoring::ScoringModel::current();
         let run_id = bundle.run.run_id.as_str();
         let digest = bundle.digest().unwrap_or_default();
+        let signature_verified = bundle.verify_signature().is_ok();
+        let environment = bundle.comparison_environment();
         let modules: Vec<String> = bundle
             .run
             .modules
@@ -387,20 +602,25 @@ impl RunIndex {
             .map(|m| format!("{}@{}", m.id, m.version))
             .collect();
 
+        let cycle = bundle.telemetry.cycle_windows.last().map_or_else(
+            || bundle.modules.iter().map(|m| m.cycle).max().unwrap_or(0),
+            |window| window.cycle,
+        );
+        let progress = crate::runner::cycle_progress(&bundle.modules, modules.len(), cycle);
         transaction.execute(
             "INSERT OR REPLACE INTO runs (
                  run_id, profile, run_state, result_state, started_at, finished_at, duration_ms,
                  total_score, total_is_standard, scoring_model, uncalibrated, agent_version,
                  build_target, build_profile, environment_digest, bundle_digest, modules,
                  stopped_because,
-                 bundle_size, bundle_mtime
+                 bundle_identity, workload_profile, cycle_target_minutes, progress
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                       ?17, ?18, ?19, ?20)",
+                       ?17, ?18, ?19, ?20, ?21, ?22)",
             rusqlite::params![
                 run_id,
                 bundle.run.profile.as_str(),
                 format!("{:?}", bundle.run.state),
-                result_state_key(bundle.verdict.state),
+                result_state_key(result_state),
                 bundle.run.started_at.to_rfc3339(),
                 bundle.run.finished_at.to_rfc3339(),
                 bundle.run.duration_ms,
@@ -415,8 +635,10 @@ impl RunIndex {
                 digest,
                 serde_json::to_string(&modules).unwrap_or_else(|_| "[]".into()),
                 bundle.run.stopped_because,
-                bundle_size,
-                bundle_mtime,
+                source,
+                bundle.run.workload_profile.map(|profile| profile.as_str()),
+                bundle.run.cycle_target_minutes,
+                progress,
             ],
         )?;
 
@@ -425,8 +647,32 @@ impl RunIndex {
         // behind would invent measurements the run does not contain.
         transaction.execute("DELETE FROM metrics WHERE run_id = ?1", [run_id])?;
         transaction.execute("DELETE FROM categories WHERE run_id = ?1", [run_id])?;
+        transaction.execute(
+            "DELETE FROM module_comparability WHERE run_id = ?1",
+            [run_id],
+        )?;
 
         for module in &bundle.modules {
+            if signature_verified {
+                if let Ok(Some(record)) =
+                    effective_comparability_record(module, &bundle.meta, &environment)
+                {
+                    transaction.execute(
+                        "INSERT OR REPLACE INTO module_comparability
+                         (run_id, module, cycle, schema, module_major, fingerprint, facts)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        rusqlite::params![
+                            run_id,
+                            module.module.id.as_str(),
+                            module.cycle,
+                            record.schema,
+                            record.module_major as i64,
+                            record.fingerprint,
+                            serde_json::to_string(&record.facts).unwrap_or_else(|_| "{}".into()),
+                        ],
+                    )?;
+                }
+            }
             for metric in &module.metrics {
                 transaction.execute(
                     "INSERT OR REPLACE INTO metrics
@@ -492,7 +738,7 @@ impl RunIndex {
             return Ok((Vec::new(), 0));
         };
         let mut statement = connection.prepare(&format!(
-            "SELECT {COLUMNS} FROM runs ORDER BY finished_at DESC LIMIT ?1"
+            "SELECT {COLUMNS} FROM runs ORDER BY finished_at DESC, run_id ASC LIMIT ?1"
         ))?;
         let rows = statement.query_map([limit as i64], row_to_run)?;
         let mut runs = Vec::new();
@@ -523,13 +769,125 @@ impl RunIndex {
         Ok(count.max(0) as usize)
     }
 
+    /// A comparison makes a claim about the signed workload and measurements.
+    /// Reconstruct just this pair, independent of cached mtime or mutable rows.
+    pub(crate) fn compare_saved(
+        runs: &Path,
+        baseline: &RunId,
+        candidate: &RunId,
+    ) -> Result<Option<Comparison>, IndexError> {
+        if !runs.try_exists()? {
+            return Ok(None);
+        }
+        crate::config::validate_directory(runs, true).map_err(std::io::Error::other)?;
+        let pair = Self::in_memory()?;
+        let mut problems = Vec::new();
+        let mut unknown = Vec::new();
+        let mut baseline_paths = std::collections::BTreeMap::new();
+        let mut web_latency = WebLatencyPair::default();
+        for (side, id) in [("baseline", baseline), ("candidate", candidate)] {
+            if !runs.join(id.as_str()).try_exists()? {
+                return Ok(None);
+            }
+            let bundle = crate::artifacts::read_bundle(runs, id)?;
+            let validation = darcbench_report::verify_offline(&bundle);
+            if validation.signature_valid != Some(true) {
+                return Err(
+                    std::io::Error::other(format!("the {side} signature is invalid")).into(),
+                );
+            }
+            if validation.evidence.is_err()
+                || validation.recomputation_matched != Some(true)
+                || validation.verdict.state == ResultState::Invalid
+            {
+                problems.push(format!("The {side} failed independent validation."));
+            } else if let Ok(counts) = validation.evidence {
+                comparison_evidence_gaps(side, &counts, &mut problems, &mut unknown);
+                if !bundle.run.comparability_not_recorded.is_empty() {
+                    unknown.push(format!("The {side} lists unrecorded comparison facts."));
+                }
+            }
+            if bundle
+                .modules
+                .iter()
+                .any(|m| m.status != darcbench_protocol::metrics::ModuleStatus::Completed)
+            {
+                problems.push(format!(
+                    "The {side} includes degraded or incomplete modules."
+                ));
+            }
+            if bundle.verdict.state == ResultState::Invalid
+                && validation.verdict.state != ResultState::Invalid
+            {
+                problems.push(format!("The {side} was marked invalid at the source."));
+            }
+            // A completed module can exceed the independent variance limit.
+            // Use the verifier's reasons even if the signed verdict omitted them.
+            if validation.verdict.state != ResultState::Invalid {
+                problems.extend(comparison_validation_gaps(
+                    side,
+                    bundle.run.profile,
+                    &validation.verdict.reasons,
+                ));
+            }
+            if validation.evidence.is_ok() {
+                for module in bundle.modules.iter().filter(|m| m.cycle == 0) {
+                    if let Some(load) = WebOffer::from_module(module) {
+                        if side == "baseline" {
+                            web_latency.baseline = Some(load);
+                        } else {
+                            web_latency.candidate = Some(load);
+                        }
+                    }
+                    for (key, routes) in darcbench_report::measured_network_paths(module) {
+                        let Some(routes) = routes else {
+                            unknown.push(format!(
+                                "The {side} mixes responding endpoints or IP families for network.transfer/{key}."
+                            ));
+                            continue;
+                        };
+                        let identity = (module.module.version.clone(), key);
+                        if side == "baseline" {
+                            baseline_paths.insert(identity, routes);
+                        } else if baseline_paths
+                            .get(&identity)
+                            .is_some_and(|first| *first != routes)
+                        {
+                            problems.push(format!(
+                                "The measured endpoints or IP families differ for network.transfer/{key}."
+                            ));
+                        }
+                    }
+                }
+            }
+            pair.record_as(&bundle, None, validation.verdict.state)?;
+        }
+        let mut comparison = pair.compare(baseline.as_str(), candidate.as_str())?;
+        if let Some(view) = &mut comparison {
+            view.web_latency = web_latency;
+            if !unknown.is_empty() {
+                view.comparable = false;
+                if view.comparability_status == ComparabilityStatus::Comparable {
+                    view.comparability_status = ComparabilityStatus::Unknown;
+                }
+                view.comparability_unknown_reasons.extend(unknown);
+            }
+            if !problems.is_empty() {
+                view.comparable = false;
+                view.comparability_status = ComparabilityStatus::Incomparable;
+                view.incomparable_reasons.extend(problems);
+            }
+        }
+        Ok(comparison)
+    }
+
     /// Compares two indexed runs metric by metric.
     ///
     /// Only cycle 0 is compared. An endurance run's later cycles measure a
     /// machine that has been under load for an hour, and lining cycle 7 of one
     /// run up against cycle 2 of another would compare two different questions;
     /// what a *cycling* run retained is already its own published number.
-    pub(crate) fn compare(
+    fn compare(
         &self,
         baseline_id: &str,
         candidate_id: &str,
@@ -544,11 +902,21 @@ impl RunIndex {
 
         let mut metrics = Vec::new();
         let mut unmatched = Vec::new();
+        let mut incomparable_reasons = comparability_gaps(&baseline, &candidate);
+        let mut comparability_unknown_reasons = Vec::new();
+        if !baseline_metrics.keys().eq(candidate_metrics.keys()) {
+            incomparable_reasons.push("The two runs measured different sets of metrics.".into());
+        }
         for (key, left) in &baseline_metrics {
             let Some(right) = candidate_metrics.get(key) else {
                 unmatched.push(format!("{key} (baseline only)"));
                 continue;
             };
+            if left.unit != right.unit || left.direction != right.direction {
+                unmatched.push(format!("{key} (different units or directions)"));
+                incomparable_reasons.push(format!("{key} changed its unit or direction."));
+                continue;
+            }
             // A ratio needs both sides positive: a zero baseline has no
             // multiple, and a negative value is not a measurement.
             if left.value <= 0.0 || right.value <= 0.0 {
@@ -559,8 +927,10 @@ impl RunIndex {
                 Direction::HigherIsBetter => right.value / left.value,
                 Direction::LowerIsBetter => left.value / right.value,
             };
-            if !ratio.is_finite() {
-                unmatched.push(format!("{key} (ratio is not finite)"));
+            if !ratio.is_finite() || ratio <= 0.0 {
+                unmatched.push(format!(
+                    "{key} (ratio is outside the positive finite range)"
+                ));
                 continue;
             }
             metrics.push(MetricDelta {
@@ -579,7 +949,12 @@ impl RunIndex {
         }
         unmatched.sort();
 
-        let mut incomparable_reasons = comparability_gaps(&baseline, &candidate);
+        if metrics.is_empty() {
+            comparability_unknown_reasons
+                .push("No shared positive measurements are available.".into());
+        } else if !unmatched.is_empty() && incomparable_reasons.is_empty() {
+            comparability_unknown_reasons.push("Some measurements have no usable ratio.".into());
+        }
         // A category computed from different workloads is not the same
         // measurement, however identical the two machines are. The Web category
         // is the live case: `php.runtime` is scored into it and only exists on a
@@ -590,13 +965,13 @@ impl RunIndex {
         // renders the other.
         let baseline_baskets = self.baskets_of(baseline_id)?;
         let candidate_baskets = self.baskets_of(candidate_id)?;
+        if !baseline_baskets.keys().eq(candidate_baskets.keys()) {
+            incomparable_reasons.push("The two runs report different sets of categories.".into());
+        }
         for (key, before) in &baseline_baskets {
             let Some(after) = candidate_baskets.get(key) else {
                 continue;
             };
-            if before == after {
-                continue;
-            }
             // An empty basket means the bundle predates the field, not that the
             // category was computed from no modules. Absence of the record is
             // not evidence of a difference, and reporting it as one would put
@@ -605,6 +980,11 @@ impl RunIndex {
             // most common comparison there is. The same discipline the rest of
             // this codebase applies to unmeasured facts.
             if before.is_empty() || after.is_empty() {
+                comparability_unknown_reasons
+                    .push(format!("The source modules of {key} are unrecorded."));
+                continue;
+            }
+            if before == after {
                 continue;
             }
             let named = |ids: &std::collections::BTreeSet<String>| {
@@ -617,9 +997,90 @@ impl RunIndex {
             ));
         }
 
+        let shared_modules: std::collections::BTreeSet<String> =
+            metrics.iter().map(|metric| metric.module.clone()).collect();
+        let baseline_versions = module_major_versions(&baseline.modules);
+        let candidate_versions = module_major_versions(&candidate.modules);
+        let baseline_comparability = self.comparability_of(baseline_id)?;
+        let candidate_comparability = self.comparability_of(candidate_id)?;
+        if !baseline_versions.keys().eq(candidate_versions.keys()) {
+            incomparable_reasons.push("Different module sets were scheduled.".into());
+        }
+        for module in baseline_versions
+            .keys()
+            .chain(candidate_versions.keys())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if !shared_modules.contains(module) {
+                comparability_unknown_reasons
+                    .push(format!("{module} has no shared usable measurement."));
+            }
+        }
+        for module in shared_modules {
+            match (
+                baseline_versions.get(&module),
+                candidate_versions.get(&module),
+            ) {
+                (Some(before), Some(after)) if before != after => {
+                    incomparable_reasons.push(format!(
+                        "{module} uses different workload major versions ({before} then {after})"
+                    ));
+                    continue;
+                }
+                (Some(_), Some(_)) => {}
+                _ => {
+                    comparability_unknown_reasons.push(format!(
+                        "{module} does not record a parseable workload major version in both runs"
+                    ));
+                    continue;
+                }
+            }
+
+            match (
+                baseline_comparability.get(&module),
+                candidate_comparability.get(&module),
+            ) {
+                (Some(before), Some(after)) if before.fingerprint == after.fingerprint => {}
+                (Some(before), Some(after)) => {
+                    let (changed, missing) = fact_gaps(&module, &before.facts, &after.facts);
+                    if !missing.is_empty() {
+                        comparability_unknown_reasons.push(format!(
+                            "{module} lacks matching coverage for {}",
+                            missing.join(", ")
+                        ));
+                    }
+                    if !changed.is_empty() {
+                        incomparable_reasons.push(format!(
+                            "{module} has different signed facts for {}",
+                            changed.join(", ")
+                        ));
+                    } else if missing.is_empty() {
+                        incomparable_reasons
+                            .push(format!("{module} has different signed fingerprints"));
+                    }
+                }
+                _ => comparability_unknown_reasons.push(format!(
+                    "{module} lacks a verified comparability fingerprint in one or both runs"
+                )),
+            }
+        }
+
+        let comparability_status = if incomparable_reasons.is_empty() {
+            if comparability_unknown_reasons.is_empty() {
+                ComparabilityStatus::Comparable
+            } else {
+                ComparabilityStatus::Unknown
+            }
+        } else {
+            ComparabilityStatus::Incomparable
+        };
+
         Ok(Some(Comparison {
-            comparable: incomparable_reasons.is_empty(),
+            comparable: comparability_status == ComparabilityStatus::Comparable,
+            web_latency: WebLatencyPair::default(),
+            comparability_status,
             incomparable_reasons,
+            comparability_unknown_reasons,
             baseline,
             candidate,
             metrics,
@@ -658,6 +1119,32 @@ impl RunIndex {
                         .collect(),
                 )
             })
+            .collect())
+    }
+
+    /// Verified cycle-0 comparability records, keyed by module id.
+    fn comparability_of(
+        &self,
+        run_id: &str,
+    ) -> Result<BTreeMap<String, IndexedComparability>, IndexError> {
+        let Some(connection) = self.connection() else {
+            return Ok(BTreeMap::new());
+        };
+        let mut statement = connection.prepare(
+            "SELECT module, fingerprint, facts FROM module_comparability
+             WHERE run_id = ?1 AND cycle = 0",
+        )?;
+        let rows = statement.query_map([run_id], |row| {
+            let facts: String = row.get(2)?;
+            Ok(IndexedComparability {
+                module: row.get(0)?,
+                fingerprint: row.get(1)?,
+                facts: serde_json::from_str(&facts).unwrap_or_default(),
+            })
+        })?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .map(|record| (record.module.clone(), record))
             .collect())
     }
 
@@ -703,9 +1190,11 @@ impl RunIndex {
     pub(crate) fn reconcile(&self, runs_dir: &Path) -> Result<ReconcileOutcome, IndexError> {
         let mut outcome = ReconcileOutcome::default();
 
-        let mut on_disk: Vec<String> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(runs_dir) {
-            for entry in entries.filter_map(Result::ok) {
+        let mut on_disk = BTreeSet::new();
+        if runs_dir.try_exists()? {
+            crate::config::validate_directory(runs_dir, true).map_err(std::io::Error::other)?;
+            for entry in std::fs::read_dir(runs_dir)? {
+                let entry = entry?;
                 let name = entry.file_name().to_string_lossy().to_string();
                 // Parsed rather than trusted: a directory whose name is not a
                 // run id was not written by this agent, and indexing it would
@@ -713,41 +1202,65 @@ impl RunIndex {
                 if name.parse::<RunId>().is_err() {
                     continue;
                 }
-                if !entry.path().join("bundle.json").is_file() {
+                if crate::config::validate_directory(&entry.path(), true).is_err() {
+                    outcome.unreadable.push(name);
+                    continue;
+                }
+                let path = entry.path().join("bundle.json");
+                if let Err(error) = std::fs::symlink_metadata(&path) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        return Err(error.into());
+                    }
                     // A run that was interrupted before it wrote a bundle. Not
                     // an error and not indexable: there is nothing to index.
                     continue;
                 }
-                on_disk.push(name);
+                if crate::config::validate_regular_file(&path).is_err() {
+                    outcome.unreadable.push(name);
+                    continue;
+                }
+                on_disk.insert(name);
             }
         }
 
         for run_id in &on_disk {
             let path = runs_dir.join(run_id).join("bundle.json");
             // Known is not the same as still true. A row is refreshed when the
-            // file behind it has changed size or mtime, so a rewritten bundle -
+            // file behind it has changed identity, so a rewritten bundle -
             // a rescore, or an edit by hand - does not leave the index serving
             // a digest and a result state that no longer describe it. `prune`
             // reads `result_state` from the row, so a stale row is not merely
             // cosmetic: it decides what gets deleted.
-            if self.is_current(run_id, &path)? {
+            let Some(identity) = file_identity(&path) else {
+                outcome.unreadable.push(run_id.clone());
+                continue;
+            };
+            if self.is_current(run_id, &identity)? {
                 continue;
             }
             match std::fs::read(&path)
                 .ok()
-                .and_then(|raw| serde_json::from_slice::<Bundle>(&raw).ok())
+                .and_then(|raw| Bundle::from_json(&raw).ok())
             {
-                Some(bundle) => {
-                    self.record_with_source(&bundle, Some(&path))?;
+                Some(bundle)
+                    if bundle.run.run_id.as_str() == run_id
+                        && file_identity(&path).as_ref() == Some(&identity) =>
+                {
+                    self.record_with_source(&bundle, Some(&identity))?;
                     outcome.indexed.push(run_id.clone());
                 }
                 // A bundle this build cannot parse is left alone rather than
                 // deleted: it is still the operator's evidence, and a newer or
                 // older agent may well read it.
-                None => outcome.unreadable.push(run_id.clone()),
+                _ => outcome.unreadable.push(run_id.clone()),
             }
         }
 
+        // A prior projection of an unreadable bundle is stale. Re-check it
+        // along with missing files before discarding only the cached row.
+        for id in &outcome.unreadable {
+            on_disk.remove(id);
+        }
         let known: Vec<String> = self
             .list(usize::MAX)?
             .into_iter()
@@ -762,7 +1275,12 @@ impl RunIndex {
             // above can take seconds on a large directory, and another process
             // finishing a run in that window would otherwise have its row
             // deleted by this one.
-            if runs_dir.join(&run_id).join("bundle.json").is_file() {
+            let id = run_id.parse::<RunId>().map_err(std::io::Error::other)?;
+            if let Ok(bundle) = crate::artifacts::read_bundle(runs_dir, &id) {
+                // The source appeared or changed during the scan. Refresh the
+                // projection now, then require a stable read on the next pass.
+                self.record_with_source(&bundle, None)?;
+                outcome.indexed.push(run_id);
                 continue;
             }
             self.forget(&run_id)?;
@@ -771,38 +1289,16 @@ impl RunIndex {
         Ok(outcome)
     }
 
-    /// True when the indexed row was built from the file that is there now.
-    fn is_current(&self, run_id: &str, bundle_path: &Path) -> Result<bool, IndexError> {
+    /// A quick cache check. Readers of signed evidence verify the file itself.
+    fn is_current(&self, run_id: &str, identity: &str) -> Result<bool, IndexError> {
         let Some(connection) = self.connection() else {
             return Ok(false);
         };
-        let stored: Option<(i64, i64)> = connection
-            .query_row(
-                "SELECT bundle_size, bundle_mtime FROM runs WHERE run_id = ?1",
-                [run_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let Some(stored) = stored else {
-            return Ok(false);
-        };
-        // A row stamped (0, 0) carries no identity, so nothing about it can be
-        // compared to the file on disk. It is treated as **stale** and re-read.
-        //
-        // It used to be treated as current, on the reasoning that `record`
-        // wrote it straight from the bundle it had just persisted. That is true
-        // at the instant of writing and false forever afterwards: the row then
-        // claimed to be current for the life of the index, so a bundle edited
-        // or replaced later kept serving its old verdict, metrics and digest -
-        // and `prune`, which refuses to delete an `Invalid` run, would consult
-        // that stale row and delete a bundle that had since become invalid.
-        //
-        // `record` now stamps the real identity, so this branch only sees rows
-        // written by an older build. Re-reading one costs a parse once.
-        if stored == (0, 0) {
-            return Ok(false);
-        }
-        Ok(stored == file_identity(bundle_path))
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id = ?1 AND bundle_identity = ?2)",
+            [run_id, identity],
+            |row| row.get(0),
+        )?)
     }
 
     fn forget(&self, run_id: &str) -> Result<(), IndexError> {
@@ -840,9 +1336,49 @@ impl RunIndex {
         }
         let cutoff = policy
             .older_than_days
-            .map(|days| chrono::Utc::now() - chrono::Duration::days(i64::from(days)));
+            .map(|days| {
+                darcbench_protocol::Timestamp::now()
+                    .checked_sub(std::time::Duration::from_secs(u64::from(days) * 86_400))
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "retention age is too large",
+                        )
+                    })
+            })
+            .transpose()?;
 
-        for (position, run) in all.iter().enumerate() {
+        // An mtime/size cache is never deletion authority. Verify every
+        // position, including runs inside the keep window, before acting.
+        let root = runs_dir
+            .parent()
+            .ok_or_else(|| std::io::Error::other("missing state directory"))?;
+        let owner = darcbench_report::AgentKey::load(&root.join("agent.key"))
+            .map_err(std::io::Error::other)?
+            .public_key_b64();
+        let mut checked = Vec::with_capacity(all.len());
+        for run in all {
+            let id = run.run_id.parse::<RunId>().map_err(std::io::Error::other)?;
+            let (files, bundle) = crate::artifacts::RunFiles::inspect(runs_dir, &id)?;
+            if bundle
+                .signature
+                .as_ref()
+                .is_none_or(|signature| signature.public_key != owner)
+                || bundle.run.finished_at != run.finished_at
+                || bundle.verdict.state != run.result_state
+                || bundle.digest().map_err(std::io::Error::other)? != run.bundle_digest
+            {
+                return Err(IndexError::PartialView { unreadable: 1 });
+            }
+            checked.push((run, files));
+        }
+        // Compare timestamps as instants, including mixed legacy precisions.
+        checked.sort_by(|a, b| {
+            b.0.finished_at
+                .cmp(&a.0.finished_at)
+                .then_with(|| a.0.run_id.cmp(&b.0.run_id))
+        });
+        for (position, (run, files)) in checked.into_iter().enumerate() {
             let too_old = cutoff.is_some_and(|cutoff| run.finished_at < cutoff);
             // `all` is newest first, so everything at or past `keep_last` is
             // outside the window.
@@ -858,20 +1394,18 @@ impl RunIndex {
                 outcome.retained_as_evidence.push(run.run_id.clone());
                 continue;
             }
-            let directory = runs_dir.join(&run.run_id);
-            let bytes = directory_bytes(&directory);
+            let bytes = files.bytes;
             if !dry_run {
-                if let Err(error) = std::fs::remove_dir_all(&directory) {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        outcome.failed.push((run.run_id.clone(), error.to_string()));
-                        continue;
-                    }
+                if let Err(error) = files.remove() {
+                    outcome.failed.push((run.run_id.clone(), error.to_string()));
+                    continue;
                 }
                 // The row goes only once the directory is actually gone, so a
                 // failure leaves the run listed rather than invisible-but-present.
                 if let Err(error) = self.forget(&run.run_id) {
-                    outcome.failed.push((run.run_id.clone(), error.to_string()));
-                    continue;
+                    outcome.failed.push((run.run_id.clone(), format!(
+                        "Artifacts removed but the index update failed. Reconcile the index before pruning again. {error}"
+                    )));
                 }
             }
             outcome.bytes_freed += bytes;
@@ -904,22 +1438,86 @@ struct IndexedMetric {
     direction: Direction,
 }
 
+#[derive(Clone, Debug)]
+struct IndexedComparability {
+    module: String,
+    fingerprint: String,
+    facts: BTreeMap<String, serde_json::Value>,
+}
+
+fn module_major_versions(modules: &[String]) -> BTreeMap<String, u64> {
+    modules
+        .iter()
+        .filter_map(|module| {
+            let (id, version) = module.rsplit_once('@')?;
+            let major = version.split('.').next()?.parse().ok()?;
+            Some((id.to_string(), major))
+        })
+        .collect()
+}
+
+fn fact_gaps(
+    module: &str,
+    before: &BTreeMap<String, serde_json::Value>,
+    after: &BTreeMap<String, serde_json::Value>,
+) -> (Vec<String>, Vec<String>) {
+    let before = darcbench_report::comparison_fields(before.clone());
+    let after = darcbench_report::comparison_fields(after.clone());
+    let keys: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    let mut changed = Vec::new();
+    let mut missing = Vec::new();
+    for key in keys {
+        match (before.get(key), after.get(key)) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(_), Some(_)) => changed.push(key.clone()),
+            // The first threshold crossing selected the batch in CPU 1.1
+            // and memory 3.0. The next minor versions require confirmation.
+            _ if key == "calibration_policy"
+                && matches!(module, "cpu.mixed" | "memory.bandwidth") =>
+            {
+                changed.push(key.clone());
+            }
+            _ => missing.push(key.clone()),
+        }
+    }
+    (changed, missing)
+}
 const COLUMNS: &str = "run_id, profile, result_state, finished_at, duration_ms, total_score, \
                        total_is_standard, scoring_model, agent_version, build_target, \
-                       environment_digest, bundle_digest, modules, run_state, stopped_because";
+                       environment_digest, bundle_digest, modules, run_state, stopped_because, \
+                       workload_profile, cycle_target_minutes, build_profile, uncalibrated, \
+                       started_at, progress";
 
 fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedRun> {
-    let finished: String = row.get(3)?;
+    let run_id: String = row.get(0)?;
+    run_id.parse::<RunId>().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let timestamp = |index: usize| {
+        row.get::<_, String>(index)?
+            .parse::<darcbench_protocol::Timestamp>()
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    index,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+    };
     let modules: String = row.get(12)?;
     Ok(IndexedRun {
-        run_id: row.get(0)?,
+        run_id,
         profile: row.get(1)?,
+        workload_profile: row.get(15)?,
+        cycle_target_minutes: row.get(16)?,
+        build_profile: row.get(17)?,
+        uncalibrated: row.get(18)?,
         run_state: row.get(13)?,
         stopped_because: row.get(14)?,
         result_state: result_state_from_key(&row.get::<_, String>(2)?),
-        finished_at: chrono::DateTime::parse_from_rfc3339(&finished)
-            .map(|t| t.with_timezone(&chrono::Utc))
-            .unwrap_or_else(|_| chrono::DateTime::UNIX_EPOCH),
+        started_at: timestamp(19)?,
+        finished_at: timestamp(3)?,
+        progress: row.get(20)?,
         duration_ms: row.get::<_, i64>(4)?.max(0) as u64,
         total_score: row.get(5)?,
         total_is_standard: row.get(6)?,
@@ -928,8 +1526,119 @@ fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedRun> {
         build_target: row.get(9)?,
         environment_digest: row.get(10)?,
         bundle_digest: row.get(11)?,
-        modules: serde_json::from_str(&modules).unwrap_or_default(),
+        modules: serde_json::from_str(&modules).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                12,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
     })
+}
+
+/// Coverage findings are independent. A known conflict cannot conceal an
+/// unrecorded target or a second issue on the same side.
+fn comparison_evidence_gaps(
+    side: &str,
+    counts: &darcbench_report::EvidenceCounts,
+    problems: &mut Vec<String>,
+    unknown: &mut Vec<String>,
+) {
+    for (count, explanation) in [
+        (
+            counts.unresolved_cache_latencies,
+            "contains Valkey PING latencies reported as zero at the client timer resolution",
+        ),
+        (
+            counts.unresolved_web_latencies,
+            "contains a zero Web latency despite successful responses",
+        ),
+        (
+            counts.undersampled_storage_tails,
+            "has fewer than 100 operations per repetition for a QD1 p99 series",
+        ),
+        (
+            counts.unresolved_storage_tails,
+            "contains QD1 p99 observations below timer resolution",
+        ),
+        (
+            counts.changed_comparability_modules,
+            "changed workload settings between cycles",
+        ),
+        (
+            counts.empty_web_capacity_windows,
+            "contains Web capacity windows with no requests dispatched",
+        ),
+    ] {
+        if count != 0 {
+            problems.push(format!("The {side} {explanation}."));
+        }
+    }
+    if counts.cpu_allocation_gaps != 0 {
+        unknown.push(format!(
+            "The {side} could not establish CPU quota, affinity or worker count."
+        ));
+    }
+    if counts.system_inventory_gaps != 0 {
+        unknown.push(format!(
+            "The {side} has gaps in the system inventory needed by the measured modules."
+        ));
+    }
+    if counts.unresolved_storage_targets != 0 {
+        unknown.push(format!(
+            "The {side} lacks a verified scratch device for storage.mixed."
+        ));
+    }
+    // Network path gaps carry metric names in the per-module check.
+    if !counts.all_contracts_checked() || counts.missing_comparability_records != 0 {
+        unknown.push(format!(
+            "The {side} lacks a complete, verified workload and comparison contract."
+        ));
+    }
+}
+
+/// Missing categories outside a plan are expected for local comparisons.
+/// Other independent validation findings can rule out a comparison even
+/// when fingerprints, module statuses and raw values line up perfectly.
+fn comparison_validation_gaps(
+    side: &str,
+    profile: darcbench_protocol::Profile,
+    reasons: &[darcbench_protocol::VerdictReason],
+) -> Vec<String> {
+    use darcbench_protocol::VerdictReason as Reason;
+    reasons
+        .iter()
+        .filter_map(|reason| match reason {
+            Reason::ExcessiveVariance { module } => {
+                Some(format!("The {side} has a variance warning for {module}."))
+            }
+            Reason::MissingMetadata { field } => {
+                Some(format!("The {side} lacks required metadata in {field}."))
+            }
+            Reason::RequiredModuleMissing { module } => profile
+                .module_ids_v1()
+                .contains(&module.as_str())
+                .then(|| format!("The {side} lacks a required contribution from {module}.")),
+            Reason::ModuleDegraded { module, .. } => Some(format!(
+                "Independent validation found degraded measurements in {module} on the {side}."
+            )),
+            Reason::ErrorRateExceeded => Some(format!("The {side} exceeds the error rate limit.")),
+            Reason::LoadGeneratorSaturated { module } => Some(format!(
+                "The {side} has a load generation or response warning for {module}."
+            )),
+            // Covered by the verified state, lifecycle, build and profile checks.
+            Reason::CustomProfile
+            | Reason::ModuleFailed { .. }
+            | Reason::IncompatibleBenchmarkVersion { .. }
+            | Reason::SignatureInvalid
+            | Reason::ScoreRecomputationMismatch
+            | Reason::InsufficientDiskSpace
+            | Reason::Interrupted
+            | Reason::ClockAnomaly
+            | Reason::ReplayDetected
+            | Reason::EnvironmentChangedMidRun => None,
+        })
+        .collect()
 }
 
 /// Everything that makes two runs' numbers not directly comparable.
@@ -950,8 +1659,7 @@ fn comparability_gaps(baseline: &IndexedRun, candidate: &IndexedRun) -> Vec<Stri
     }
     if baseline.scoring_model != candidate.scoring_model {
         gaps.push(format!(
-            "Scored by different models ({} and {}). Raw metrics remain comparable; the scores \
-             do not.",
+            "Scored by different models ({} and {}).",
             baseline.scoring_model, candidate.scoring_model
         ));
     }
@@ -967,11 +1675,47 @@ fn comparability_gaps(baseline: &IndexedRun, candidate: &IndexedRun) -> Vec<Stri
     // last complete cycle, so on a cycling run the two halves of the output
     // describe different moments. Reading flat metric rows under a large score
     // gap as "the totals are noise" is exactly the wrong conclusion.
-    if baseline.profile == "endurance" || candidate.profile == "endurance" {
+    let workload = |run: &IndexedRun| {
+        run.workload_profile
+            .clone()
+            .unwrap_or_else(|| run.profile.clone())
+    };
+    if workload(baseline) != workload(candidate) {
+        gaps.push("The workload profiles use different sampling plans.".into());
+    }
+    if baseline.cycle_target_minutes != candidate.cycle_target_minutes {
+        gaps.push("The target cycling durations differ.".into());
+    }
+    if baseline.cycle_target_minutes.is_some()
+        || candidate.cycle_target_minutes.is_some()
+        || workload(baseline) == "endurance"
+        || workload(candidate) == "endurance"
+    {
         gaps.push(
-            "One of these runs cycled. The metric rows below are its opening cycle, while the              total scores are taken from its last complete one - so a flat row under a moved              total is the machine declining over the run, not noise. What a cycling run retained              is its own published Sustained Performance Score."
+            "A cycling run reports opening-cycle metrics and last-complete-cycle scores. Check the sustained performance report for changes over time."
                 .to_string(),
         );
+    }
+    if baseline.build_profile != "release" || candidate.build_profile != "release" {
+        gaps.push("At least one result comes from a non-release build.".into());
+    }
+    if baseline.uncalibrated != candidate.uncalibrated {
+        gaps.push("The scoring models differ in calibration status.".into());
+    }
+    if [baseline, candidate].iter().any(|run| {
+        run.run_state != "Completed"
+            || run.stopped_because.is_some()
+            || run.result_state == ResultState::Invalid
+    }) {
+        gaps.push("At least one run was interrupted or invalid.".into());
+    }
+    if [baseline, candidate].iter().any(|run| {
+        run.profile
+            .parse::<darcbench_protocol::Profile>()
+            .is_ok_and(|p| !p.is_standard())
+            || run.result_state == ResultState::Custom
+    }) {
+        gaps.push("A custom profile has no standard comparison contract.".into());
     }
     if baseline.build_target != candidate.build_target {
         gaps.push(format!(
@@ -981,42 +1725,32 @@ fn comparability_gaps(baseline: &IndexedRun, candidate: &IndexedRun) -> Vec<Stri
     }
     if baseline.agent_version != candidate.agent_version {
         gaps.push(format!(
-            "Different agent versions ({} and {}); a workload may have changed between them.",
+            "Different agent versions ({} and {}).",
             baseline.agent_version, candidate.agent_version
         ));
     }
     gaps
 }
 
-/// Size and modification time of a file, as the cheapest available statement
-/// that it is the same file it was.
-///
-/// Not a digest: hashing every bundle at every startup is precisely the scan
-/// the index replaces. Not a proof either - a rewrite that preserves both is
-/// possible - but a bundle is rewritten only by this agent, and it is the
-/// bundle rather than the index that anything authoritative reads.
-fn file_identity(path: &Path) -> (i64, i64) {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return (0, 0);
-    };
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|since| since.as_nanos() as i64)
-        .unwrap_or(0);
-    (meta.len() as i64, mtime)
-}
+/// Catch a restored mtime after an in-place edit and a same-size replacement
+/// by another inode. Coarse timestamps can still collide. This is only a cache
+/// hint, never an authority for verification, comparison or removal.
+fn file_identity(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
 
-fn directory_bytes(path: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.metadata().ok())
-        .map(|meta| if meta.is_dir() { 0 } else { meta.len() })
-        .sum()
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.is_file().then(|| {
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        )
+    })
 }
 
 /// The direction the *reference profile* declares for a metric, falling back to
@@ -1082,10 +1816,13 @@ mod tests {
     use darcbench_protocol::metrics::{Metric, ModuleResult, ModuleStatus};
     use darcbench_protocol::stats::Summary;
     use darcbench_protocol::{ModuleId, ModuleRef, Profile, RunState, Verdict};
-    use darcbench_report::bundle::{BundleMeta, RunRecord, TelemetrySummary};
+    use darcbench_report::bundle::{
+        attach_comparability_records, BundleMeta, RunRecord, TelemetrySummary,
+    };
+    use darcbench_report::AgentKey;
 
     fn bundle(total: Option<f64>, state: ResultState, metrics: Vec<Metric>) -> Bundle {
-        let now = chrono::Utc::now();
+        let now = darcbench_protocol::Timestamp::now();
         let module = ModuleRef {
             id: ModuleId::new("cpu.mixed").unwrap(),
             version: "1.0.0".into(),
@@ -1097,6 +1834,8 @@ mod tests {
         Bundle {
             meta,
             run: RunRecord {
+                workload_profile: None,
+                cycle_target_minutes: None,
                 run_id: RunId::try_new().unwrap(),
                 profile: Profile::Quick,
                 state: RunState::Completed,
@@ -1154,6 +1893,40 @@ mod tests {
         }
     }
 
+    fn fingerprint(bundle: &mut Bundle) {
+        fingerprint_with(bundle, &[]);
+    }
+
+    fn fingerprint_with(bundle: &mut Bundle, keys: &[&str]) {
+        let environment = serde_json::to_value(&bundle.environment).unwrap();
+        let declared = keys
+            .iter()
+            .map(|key| (*key).to_string())
+            .collect::<Vec<_>>();
+        let missing =
+            attach_comparability_records(&mut bundle.modules, &bundle.meta, &environment, &|_| {
+                declared.clone()
+            });
+        assert!(
+            missing.is_empty(),
+            "missing comparability facts: {missing:?}"
+        );
+        bundle
+            .sign(&AgentKey::generate().expect("key generation"))
+            .expect("bundle signing");
+    }
+
+    #[test]
+    fn list_and_retention_share_the_tie_break_for_simultaneous_finishes() {
+        let index = RunIndex::in_memory().unwrap();
+        let mut b = bundle(None, ResultState::Partial, Vec::new());
+        for n in [3, 2, 1] {
+            b.run.run_id = format!("run_{n:032x}").parse().unwrap();
+            index.record_with_source(&b, None).unwrap();
+        }
+        assert_eq!(index.list(1).unwrap()[0].run_id, b.run.run_id.as_str());
+    }
+
     #[test]
     fn a_recorded_bundle_comes_back_without_opening_the_file() {
         let index = RunIndex::in_memory().unwrap();
@@ -1208,12 +1981,437 @@ mod tests {
         );
     }
 
+    fn compare_pair(mut a: Bundle, mut b: Bundle) -> Comparison {
+        let index = RunIndex::in_memory().unwrap();
+        b.run.run_id = RunId::try_new().unwrap();
+        for run in [&mut a, &mut b] {
+            fingerprint(run);
+            index.record_with_source(run, None).unwrap();
+        }
+        index
+            .compare(a.run.run_id.as_str(), b.run.run_id.as_str())
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn history_preserves_start_time_and_progress_in_the_last_pass() {
+        let index = RunIndex::in_memory().unwrap();
+        let mut b = bundle(None, ResultState::Invalid, vec![]);
+        b.run.started_at = "2026-01-01T00:00:00.010Z".parse().unwrap();
+        b.run.finished_at = "2026-01-01T00:02:00.000Z".parse().unwrap();
+        b.run.state = RunState::Cancelled;
+        b.run.modules.push(ModuleRef {
+            id: ModuleId::new("memory.bandwidth").unwrap(),
+            version: "3.0.0".into(),
+        });
+        let mut measured = b.modules[0].clone();
+        measured.cycle = 1;
+        measured.status = ModuleStatus::Degraded;
+        let mut interrupted = measured.clone();
+        interrupted.module = b.run.modules[1].clone();
+        interrupted.status = ModuleStatus::Cancelled;
+        b.modules.extend([measured, interrupted]);
+        index.record_with_source(&b, None).unwrap();
+        let row = index.get(b.run.run_id.as_str()).unwrap().unwrap();
+        assert_eq!(row.started_at, b.run.started_at);
+        assert_eq!(row.finished_at, b.run.finished_at);
+        assert_eq!(row.progress, 0.5);
+        assert_eq!(row.run_state, "Cancelled");
+        assert_eq!(crate::runner::cycle_progress(&b.modules, 2, 2), 0.0);
+    }
+
+    #[test]
+    fn signed_fingerprints_cannot_turn_missing_or_mismatched_metrics_green() {
+        let mut a = bundle(None, ResultState::Partial, vec![]);
+        let empty = compare_pair(a.clone(), a.clone());
+        assert_eq!(empty.comparability_status, ComparabilityStatus::Unknown);
+        a.modules[0]
+            .metrics
+            .push(metric("one", 4.0, Direction::HigherIsBetter));
+        let mut b = a.clone();
+        b.modules[0].metrics[0].key = "another".into();
+        let different = compare_pair(a.clone(), b);
+        assert_eq!(
+            different.comparability_status,
+            ComparabilityStatus::Incomparable
+        );
+        assert_eq!(different.unmatched.len(), 2);
+        for change_unit in [true, false] {
+            let mut b = a.clone();
+            let m = &mut b.modules[0].metrics[0];
+            if change_unit {
+                m.unit = "bytes".into();
+            } else {
+                m.direction = Direction::LowerIsBetter;
+            }
+            let result = compare_pair(a.clone(), b);
+            assert!(result.metrics.is_empty());
+            assert_eq!(
+                result.comparability_status,
+                ComparabilityStatus::Incomparable
+            );
+        }
+    }
+
+    #[test]
+    fn comparisons_retain_profile_and_lifecycle_evidence() {
+        let a = bundle(
+            None,
+            ResultState::Partial,
+            vec![metric("one", 4.0, Direction::HigherIsBetter)],
+        );
+        for change in 0..6 {
+            let mut b = a.clone();
+            match change {
+                0 => b.meta.build_profile = "debug".into(),
+                1 => b.run.state = RunState::Failed,
+                2 => b.verdict.state = ResultState::Invalid,
+                3 => b.run.workload_profile = Some(Profile::Deep),
+                4 => b.run.cycle_target_minutes = Some(2),
+                _ => b.run.profile = Profile::Custom,
+            }
+            let result = compare_pair(a.clone(), b);
+            assert_eq!(
+                result.comparability_status,
+                ComparabilityStatus::Incomparable
+            );
+            assert_eq!(result.metrics.len(), 1);
+        }
+    }
+
+    #[test]
+    fn signed_network_comparisons_use_measured_families_instead_of_dns_availability() {
+        let mut b: Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        // A frozen synthetic module from the v3 offline transport double.
+        // No public measurement or original signature enters this comparison.
+        b.modules = vec![serde_json::from_str(include_str!(
+            "../../darcbench-report/tests/fixtures/network-v3-module.json"
+        ))
+        .unwrap()];
+        b.run.profile = Profile::Custom;
+        b.run.workload_profile = Some(Profile::Quick);
+        b.run.modules = vec![b.modules[0].module.clone()];
+        b.run.environment_digest = b.environment.performance_digest();
+        b.scores = darcbench_scoring::ScoringModel::current().score_run(b.run.profile, &b.modules);
+        let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        let runs = root.join("runs");
+        crate::config::prepare_state_dir(&root).unwrap();
+        crate::config::create_private_directory(&runs).unwrap();
+        let save = |b: &mut Bundle| {
+            let id = RunId::try_new().unwrap();
+            b.run.run_id = id.clone();
+            b.modules[0]
+                .context
+                .remove(darcbench_report::bundle::COMPARABILITY_CONTEXT_KEY);
+            fingerprint_with(
+                b,
+                &[
+                    "module.version",
+                    "agent.build_target",
+                    "endpoints",
+                    "ipv6_available",
+                ],
+            );
+            let outcome = darcbench_report::verify_offline(b);
+            assert!(outcome.evidence.is_ok(), "{outcome:?}");
+            assert_eq!(outcome.signature_valid, Some(true));
+            assert_eq!(outcome.recomputation_matched, Some(true));
+            let dir = runs.join(id.as_str());
+            crate::config::create_private_directory(&dir).unwrap();
+            crate::artifacts::write_new(&dir.join("bundle.json"), &serde_json::to_vec(&b).unwrap())
+                .unwrap();
+            id
+        };
+        let baseline = save(&mut b);
+        let mut measured = b.modules[0].context["download_attempts"]["download.single"].clone();
+        measured[0]["streams"][0]["ipv6"] = true.into();
+        let compare = |b: &mut Bundle, attempts: &serde_json::Value| {
+            b.modules[0].context.get_mut("download_attempts").unwrap()["download.single"] =
+                attempts.clone();
+            let candidate = save(b);
+            RunIndex::compare_saved(&runs, &baseline, &candidate)
+                .unwrap()
+                .unwrap()
+        };
+        let warmup = compare(&mut b, &measured);
+        let mut unreadable = b.clone();
+        unreadable.environment.gaps.push(darcbench_inventory::Gap {
+            field: "platform.cgroup_cpu_limit".into(),
+            reason: "quota unavailable".into(),
+        });
+        let unknown_budget = compare(&mut unreadable, &measured);
+        assert!(unknown_budget
+            .comparability_unknown_reasons
+            .iter()
+            .any(|r| { r.contains("candidate") && r.contains("CPU quota") }));
+        assert!(!unknown_budget.comparable);
+        assert_eq!(unknown_budget.metrics, warmup.metrics);
+        measured[1]["streams"][0]["ipv6"] = true.into();
+        let mixed = compare(&mut b, &measured);
+        for record in measured.as_array_mut().unwrap() {
+            record["streams"][0]["ipv6"] = true.into();
+        }
+        let changed = compare(&mut b, &measured);
+        std::fs::remove_dir_all(root).unwrap();
+        let mentions_family = |s: &String| s.contains("download.single") && s.contains("IP famil");
+        assert!(!warmup.incomparable_reasons.iter().any(mentions_family));
+        assert!(!warmup
+            .comparability_unknown_reasons
+            .iter()
+            .any(mentions_family));
+        assert!(mixed
+            .comparability_unknown_reasons
+            .iter()
+            .any(mentions_family));
+        assert!(changed.incomparable_reasons.iter().any(mentions_family));
+        assert_eq!(changed.metrics, warmup.metrics);
+    }
+
+    #[test]
+    fn comparisons_bind_legacy_runtime_flags_without_replacing_the_signed_record() {
+        let index = RunIndex::in_memory().unwrap();
+        let mut template = bundle(
+            None,
+            ResultState::Partial,
+            vec![metric(
+                "crypto_sha256.multi",
+                42.0,
+                Direction::HigherIsBetter,
+            )],
+        );
+        template.environment.platform.architecture = "x86_64".into();
+        template.meta.build_target = "x86_64-linux".into();
+        let record = |version: &str, ssse3: Option<bool>| {
+            let mut b = template.clone();
+            b.run.run_id = RunId::try_new().unwrap();
+            b.run.modules[0].version = version.into();
+            b.modules[0].module.version = version.into();
+            let ctx = &mut b.modules[0].context;
+            ctx.insert("threads".into(), 2.into());
+            ctx.insert("calibration_policy".into(), "confirm_threshold_v1".into());
+            if let Some(ssse3) = ssse3 {
+                ctx.insert(
+                    "isa_dispatch".into(),
+                    serde_json::json!({
+                        "sha": true, "sse2": true, "ssse3": ssse3, "sse4.1": true,
+                        "aes": true, "avx2": true, "avx512f": false, "vaes": false,
+                        "pclmulqdq": true, "bmi2": true, "sha256_acceleration_eligible": ssse3
+                    }),
+                );
+            }
+            let mut keys = vec![
+                "module.version",
+                "platform.architecture",
+                "agent.build_target",
+                "threads",
+                "calibration_policy",
+            ];
+            if version == "1.2.1" {
+                keys.push("isa_dispatch");
+            }
+            fingerprint_with(&mut b, &keys);
+            index.record_with_source(&b, None).unwrap();
+            b.verify_signature().unwrap();
+            let original = darcbench_report::bundle::verified_comparability_record(&b.modules[0])
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                original.facts.contains_key("isa_dispatch"),
+                version == "1.2.1"
+            );
+            b.run.run_id
+        };
+        let baseline = record("1.2.0", Some(true));
+        let compare = |other: RunId| {
+            index
+                .compare(baseline.as_str(), other.as_str())
+                .unwrap()
+                .unwrap()
+        };
+        assert!(compare(record("1.2.1", Some(true))).comparable);
+        for version in ["1.2.0", "1.2.1"] {
+            let changed = compare(record(version, Some(false)));
+            assert_eq!(
+                changed.comparability_status,
+                ComparabilityStatus::Incomparable
+            );
+            assert!(changed
+                .incomparable_reasons
+                .iter()
+                .any(|s| s.contains("isa_dispatch")));
+        }
+        assert_eq!(
+            compare(record("1.2.0", None)).comparability_status,
+            ComparabilityStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn a_structural_omission_is_profile_specific_and_does_not_mask_other_reasons() {
+        use darcbench_protocol::VerdictReason as Reason;
+        let mut reasons = vec![Reason::RequiredModuleMissing {
+            module: ModuleId::new("network.transfer").unwrap(),
+        }];
+        assert!(comparison_validation_gaps("baseline", Profile::Quick, &reasons).is_empty());
+        assert_eq!(
+            comparison_validation_gaps("baseline", Profile::Standard, &reasons).len(),
+            1
+        );
+        reasons.push(Reason::ExcessiveVariance {
+            module: ModuleId::new("cpu.mixed").unwrap(),
+        });
+        reasons.push(Reason::MissingMetadata {
+            field: "run.events_digest".into(),
+        });
+        let gaps = comparison_validation_gaps("candidate", Profile::Quick, &reasons);
+        assert_eq!(gaps.len(), 2);
+        assert!(gaps[0].contains("cpu.mixed"));
+        assert!(gaps[1].contains("run.events_digest"));
+    }
+
+    #[test]
+    fn saved_quick_pairs_keep_structural_omissions_separate_from_validation_failures() {
+        // Preserve the original signed bytes. Serializing a historical
+        // inventory for display redacts its legacy mount details.
+        let stable =
+            include_bytes!("../../../corpus/2026-08/run_50437d01997f7a2810a44842f0376235.json");
+        let unstable =
+            include_bytes!("../../../corpus/2026-08/run_80a1e5d06694a48bf4f64fa406993fd6.json");
+        let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        let runs = root.join("runs");
+        crate::config::prepare_state_dir(&root).unwrap();
+        crate::config::create_private_directory(&runs).unwrap();
+        let compare = |raw: &[u8]| {
+            let bundle: Bundle = serde_json::from_slice(raw).unwrap();
+            let checked = darcbench_report::verify_offline(&bundle);
+            assert_eq!(checked.verdict.state, ResultState::Partial);
+            assert_eq!(checked.signature_valid, Some(true));
+            assert_eq!(checked.recomputation_matched, Some(true));
+            assert!(bundle
+                .modules
+                .iter()
+                .all(|m| m.status == ModuleStatus::Completed));
+            let id = &bundle.run.run_id;
+            let dir = runs.join(id.as_str());
+            crate::config::create_private_directory(&dir).unwrap();
+            crate::artifacts::write_new(&dir.join("bundle.json"), raw).unwrap();
+            RunIndex::compare_saved(&runs, id, id).unwrap().unwrap()
+        };
+        let clean = compare(stable);
+        let variance = compare(unstable);
+        let mut missing: Bundle = serde_json::from_slice(stable).unwrap();
+        missing.run.run_id = RunId::try_new().unwrap();
+        missing.run.events_digest.clear();
+        missing.verdict.reasons.clear();
+        missing.verdict.state = ResultState::SelfReported;
+        missing.sign(&AgentKey::generate().unwrap()).unwrap();
+        let metadata = compare(&serde_json::to_vec(&missing).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+
+        // Historical workloads have no checked fingerprint. Required
+        // categories outside Quick alone must not add a conflict.
+        assert_eq!(clean.comparability_status, ComparabilityStatus::Unknown);
+        assert!(
+            clean.incomparable_reasons.is_empty(),
+            "{:?}",
+            clean.incomparable_reasons
+        );
+        for (view, reason) in [(&variance, "variance"), (&metadata, "run.events_digest")] {
+            assert!(!view.comparable);
+            assert_eq!(view.comparability_status, ComparabilityStatus::Incomparable);
+            for side in ["baseline", "candidate"] {
+                assert!(view
+                    .incomparable_reasons
+                    .iter()
+                    .any(|s| s.contains(side) && s.contains(reason)));
+            }
+            assert!(!view.metrics.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_signed_claim_cannot_promote_a_read_only_comparison() {
+        let mut b: Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        // Reuse the historical observations. Change the experiment, sign
+        // it ourselves and deliberately claim a more permissive verdict.
+        b.run.run_id = RunId::try_new().unwrap();
+        b.run.profile = Profile::ReadOnly;
+        b.modules.retain(|m| {
+            Profile::ReadOnly
+                .module_ids_v1()
+                .contains(&m.module.id.as_str())
+        });
+        b.run.modules = b.modules.iter().map(|m| m.module.clone()).collect();
+        b.run.environment_digest = b.environment.performance_digest();
+        b.scores = darcbench_scoring::ScoringModel::current().score_run(b.run.profile, &b.modules);
+        b.verdict.state = ResultState::SelfReported;
+        b.sign(&AgentKey::generate().unwrap()).unwrap();
+        let outcome = darcbench_report::verify_offline(&b);
+        assert_eq!(outcome.verdict.state, ResultState::Custom, "{outcome:?}");
+        assert_eq!(outcome.signature_valid, Some(true));
+        assert_eq!(outcome.recomputation_matched, Some(true));
+
+        let id = &b.run.run_id;
+        let root = std::env::temp_dir().join(id.as_str());
+        let runs = root.join("runs");
+        crate::config::prepare_state_dir(&root).unwrap();
+        crate::config::create_private_directory(&runs).unwrap();
+        let dir = runs.join(id.as_str());
+        crate::config::create_private_directory(&dir).unwrap();
+        crate::artifacts::write_new(&dir.join("bundle.json"), &serde_json::to_vec(&b).unwrap())
+            .unwrap();
+        let view = RunIndex::compare_saved(&runs, id, id).unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(view.baseline.result_state, ResultState::Custom);
+        assert_eq!(view.candidate.result_state, ResultState::Custom);
+        assert_eq!(view.baseline.bundle_digest, b.digest().unwrap());
+        assert!(view
+            .incomparable_reasons
+            .iter()
+            .any(|r| r.contains("custom profile")));
+        assert!(!view.comparable);
+    }
+
+    #[test]
+    fn comparison_uses_signed_files_even_if_a_replacement_has_the_same_size() {
+        let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        let runs = root.join("runs");
+        crate::config::prepare_state_dir(&root).unwrap();
+        crate::config::create_private_directory(&runs).unwrap();
+        let mut a = bundle(
+            None,
+            ResultState::Partial,
+            vec![metric("one", 4.0, Direction::HigherIsBetter)],
+        );
+        fingerprint(&mut a);
+        let id = &a.run.run_id;
+        let dir = runs.join(id.as_str());
+        crate::config::create_private_directory(&dir).unwrap();
+        let file = dir.join("bundle.json");
+        let raw = serde_json::to_vec(&a).unwrap();
+        crate::artifacts::write_new(&file, &raw).unwrap();
+        assert!(RunIndex::compare_saved(&runs, id, id).unwrap().is_some());
+        a.modules[0].metrics[0].value = 5.0;
+        let modified = serde_json::to_vec(&a).unwrap();
+        assert_eq!(modified.len(), raw.len());
+        std::fs::write(&file, modified).unwrap();
+        assert!(RunIndex::compare_saved(&runs, id, id).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The comparison's one non-obvious rule: a doubled latency is a
     /// regression, however the arithmetic falls out.
     #[test]
     fn comparison_ratios_are_direction_adjusted() {
         let index = RunIndex::in_memory().unwrap();
-        let baseline = bundle(
+        let mut baseline = bundle(
             Some(500.0),
             ResultState::Local,
             vec![
@@ -1230,6 +2428,8 @@ mod tests {
             ],
         );
         candidate.run.environment_digest = baseline.run.environment_digest.clone();
+        fingerprint(&mut baseline);
+        fingerprint(&mut candidate);
         index
             .record(&baseline, std::path::Path::new("/nonexistent/bundle.json"))
             .unwrap();
@@ -1260,6 +2460,389 @@ mod tests {
             "{:?}",
             comparison.incomparable_reasons
         );
+    }
+
+    #[test]
+    fn historical_runs_without_fingerprints_have_unknown_comparability() {
+        let index = RunIndex::in_memory().unwrap();
+        let baseline = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        let mut candidate = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        candidate.run.environment_digest = baseline.run.environment_digest.clone();
+        for bundle in [&baseline, &candidate] {
+            index
+                .record(bundle, std::path::Path::new("/nonexistent/bundle.json"))
+                .unwrap();
+        }
+
+        let comparison = index
+            .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            comparison.comparability_status,
+            ComparabilityStatus::Unknown
+        );
+        assert!(!comparison.comparable);
+        assert_eq!(comparison.comparability_unknown_reasons.len(), 1);
+        assert!(comparison.incomparable_reasons.is_empty());
+    }
+
+    #[test]
+    fn different_workload_major_versions_are_incomparable_without_fingerprints() {
+        let index = RunIndex::in_memory().unwrap();
+        let baseline = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        let mut candidate = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        candidate.run.environment_digest = baseline.run.environment_digest.clone();
+        candidate.run.modules[0].version = "2.0.0".into();
+        candidate.modules[0].module.version = "2.0.0".into();
+        for bundle in [&baseline, &candidate] {
+            index
+                .record(bundle, std::path::Path::new("/nonexistent/bundle.json"))
+                .unwrap();
+        }
+
+        let comparison = index
+            .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            comparison.comparability_status,
+            ComparabilityStatus::Incomparable
+        );
+        assert!(!comparison.comparable);
+        assert!(comparison.incomparable_reasons[0].contains("major versions"));
+    }
+
+    #[test]
+    fn loopback_latency_only_compares_at_the_same_relative_load() {
+        use serde_json::json;
+        let index = RunIndex::in_memory().unwrap();
+        let registry = darcbench_modules::Registry::builtin();
+        let id = ModuleId::new("web.static").unwrap();
+        let module = registry.get(&id).unwrap();
+        let manifest = module.manifest();
+        let keys: Vec<_> = manifest.comparability.iter().map(String::as_str).collect();
+        let build = |share: f64, capacity: f64| {
+            let mut b = bundle(
+                Some(500.0),
+                ResultState::Local,
+                vec![metric("latency.small_p99", 1.0, Direction::LowerIsBetter)],
+            );
+            b.modules[0].module = ModuleRef {
+                id: id.clone(),
+                version: manifest.version.to_string(),
+            };
+            b.run.modules[0] = b.modules[0].module.clone();
+            b.modules[0].context = json!({
+                "connections":4, "object_sizes":[1024,65536,1048576], "measured_reps":5,
+                "protocol":"HTTP/1.1", "tls_resumption":false,
+                "latency_load_share":share, "latency_offered_rate_per_s": capacity * share
+            })
+            .as_object()
+            .unwrap()
+            .clone();
+            fingerprint_with(&mut b, &keys);
+            index.record_with_source(&b, None).unwrap();
+            b
+        };
+        let baseline = build(0.25, 4000.);
+        let compare = |candidate: &Bundle| {
+            index
+                .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
+                .unwrap()
+                .unwrap()
+        };
+        let lower = build(0.125, 4000.);
+        let mismatch = compare(&lower);
+        assert_eq!(
+            mismatch.comparability_status,
+            ComparabilityStatus::Incomparable
+        );
+        assert!(mismatch
+            .incomparable_reasons
+            .iter()
+            .any(|s| s.contains("latency_load_share")));
+        let mut same_share = compare(&build(0.25, 2000.));
+        assert!(same_share.comparable);
+        // The index only knows the relative workload contract. A paired
+        // latency claim needs the offers from both original bundles.
+        let offer = WebOffer {
+            offered_rate_per_s: 1000.,
+            load_share: 0.25,
+            successes_min: 298,
+            successes_max: 300,
+        };
+        let available = |pair: &Comparison| {
+            let metrics = pair.metric_summaries();
+            assert_eq!(metrics[0]["ratio"], 1.0);
+            metrics[0]["change_available"].as_bool().unwrap()
+        };
+        assert!(!available(&same_share));
+        same_share.web_latency.baseline = Some(offer.clone());
+        assert!(!available(&same_share));
+        same_share.web_latency.candidate = Some(WebOffer {
+            offered_rate_per_s: 500.,
+            ..offer.clone()
+        });
+        assert!(!available(&same_share));
+        same_share.web_latency.candidate = Some(WebOffer {
+            load_share: 0.125,
+            ..offer.clone()
+        });
+        assert!(!available(&same_share));
+        same_share.web_latency.candidate = Some(WebOffer {
+            successes_min: 299,
+            ..offer
+        });
+        assert!(available(&same_share));
+        same_share.comparable = false;
+        assert!(!available(&same_share));
+        let mut stale = lower.clone();
+        stale.modules[0]
+            .context
+            .insert("latency_load_share".into(), json!(0.25));
+        stale.sign(&AgentKey::generate().unwrap()).unwrap();
+        index.record_with_source(&stale, None).unwrap();
+        assert_eq!(
+            compare(&stale).comparability_status,
+            ComparabilityStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn unmatched_web_offers_leave_capacity_and_unrelated_latency_visible() {
+        let run = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("other", 1., Direction::HigherIsBetter)],
+        );
+        let mut pair = compare_pair(run.clone(), run);
+        assert!(pair.comparable);
+        for (module, key, visible) in [
+            ("web.static", "latency.small_mean", false),
+            ("web.static", "latency.small_p99", false),
+            ("web.static", "requests.small_keepalive", true),
+            ("storage.mixed", "latency.random_read_p99", true),
+        ] {
+            pair.metrics[0].module = module.into();
+            pair.metrics[0].metric_key = key.into();
+            assert_eq!(pair.metric_summaries()[0]["change_available"], visible);
+        }
+    }
+
+    #[test]
+    fn comparison_coverage_reports_each_conflict_and_missing_fact() {
+        let counts = darcbench_report::EvidenceCounts {
+            contract_checked_modules: 4,
+            cpu_allocation_gaps: 2,
+            system_inventory_gaps: 1,
+            unresolved_storage_targets: 1,
+            undersampled_storage_tails: 1,
+            unresolved_storage_tails: 1,
+            changed_comparability_modules: 1,
+            unresolved_web_latencies: 1,
+            ..Default::default()
+        };
+        let (mut conflicts, mut gaps) = (vec![], vec![]);
+        comparison_evidence_gaps("candidate", &counts, &mut conflicts, &mut gaps);
+        assert_eq!(conflicts.len(), 4);
+        assert!(conflicts
+            .iter()
+            .any(|message| message.contains("100 operations")));
+        assert_eq!(gaps.len(), 3);
+        assert!(
+            gaps[0].contains("CPU quota")
+                && gaps[1].contains("system inventory")
+                && gaps[2].contains("scratch device")
+        );
+        let common = BTreeMap::from([("threads".into(), 2.into())]);
+        let mut current = common.clone();
+        current.insert("cache_domains".into(), serde_json::json!({}));
+        let (changed, missing) = fact_gaps("memory.bandwidth", &common, &current);
+        assert!(changed.is_empty());
+        assert_eq!(missing, ["cache_domains"]);
+        current.insert("calibration_policy".into(), "confirm_threshold_v1".into());
+        let (changed, missing) = fact_gaps("memory.bandwidth", &common, &current);
+        assert_eq!(changed, ["calibration_policy"]);
+        assert_eq!(missing, ["cache_domains"]);
+    }
+
+    #[test]
+    fn storage_comparisons_distinguish_a_missing_binding_from_a_different_disk() {
+        let index = RunIndex::in_memory().unwrap();
+        let template = bundle(
+            None,
+            ResultState::Partial,
+            vec![metric(
+                "sequential_read.qd1",
+                100.0,
+                Direction::HigherIsBetter,
+            )],
+        );
+        let record = |atime: &str, device: Option<&str>, direct: bool, legacy: bool| {
+            let mut b = template.clone();
+            b.run.run_id = RunId::try_new().unwrap();
+            let m = &mut b.modules[0];
+            m.module.id = ModuleId::new("storage.mixed").unwrap();
+            m.module.version = if legacy { "3.1.1" } else { "3.1.2" }.into();
+            b.run.modules[0] = m.module.clone();
+            m.context
+                .insert("filesystem".into(), serde_json::json!("ext4"));
+            m.context.insert(
+                "plan".into(),
+                serde_json::json!({"fixture_bytes": 536870912, "direct_io":direct}),
+            );
+            let mut keys = vec![
+                "module.version",
+                "agent.build_target",
+                "filesystem",
+                "plan.fixture_bytes",
+                "plan.direct_io",
+            ];
+            if !legacy {
+                m.context.insert(
+                    "scratch_mount".into(),
+                    serde_json::json!({
+                        "filesystem":"ext4","mount_options":[atime,"rw"],"super_options":["rw"],
+                        "device":device.map(|name| serde_json::json!({
+                            "name":name,"disk_bytes":4294967296_u64,"partition":null,
+                            "start_bytes":0, "size_bytes":4294967296_u64,
+                        }))
+                    }),
+                );
+                keys.push("scratch_mount");
+            }
+            fingerprint_with(&mut b, &keys);
+            index.record_with_source(&b, None).unwrap();
+            b.run.run_id
+        };
+        let a = record("relatime", Some("vda"), true, false);
+        let compare = |other: RunId| index.compare(a.as_str(), other.as_str()).unwrap().unwrap();
+        assert!(compare(record("relatime", Some("vda"), true, false)).comparable);
+        for legacy in [true, false] {
+            let gap = compare(record("relatime", None, true, legacy));
+            assert_eq!(gap.comparability_status, ComparabilityStatus::Unknown);
+            assert!(gap.incomparable_reasons.is_empty());
+            assert!(gap
+                .comparability_unknown_reasons
+                .iter()
+                .any(|s| s.contains("scratch_mount")));
+            let change = compare(record("relatime", None, false, legacy));
+            assert_eq!(
+                change.comparability_status,
+                ComparabilityStatus::Incomparable
+            );
+            assert!(change
+                .incomparable_reasons
+                .iter()
+                .any(|s| s.contains("plan.direct_io")));
+            assert!(!change.comparability_unknown_reasons.is_empty());
+        }
+        for (id, key) in [
+            (record("noatime", None, true, false), "scratch_mount"),
+            (
+                record("relatime", Some("vdb"), true, false),
+                "scratch_mount.device",
+            ),
+        ] {
+            let changed = compare(id);
+            assert_eq!(
+                changed.comparability_status,
+                ComparabilityStatus::Incomparable
+            );
+            assert!(changed.incomparable_reasons.iter().any(|s| s.contains(key)));
+        }
+    }
+
+    #[test]
+    fn different_signed_workload_facts_name_the_changed_fact() {
+        let index = RunIndex::in_memory().unwrap();
+        let mut baseline = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        let mut candidate = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        candidate.run.environment_digest = baseline.run.environment_digest.clone();
+        baseline.modules[0]
+            .context
+            .insert("threads".into(), serde_json::json!(1));
+        candidate.modules[0]
+            .context
+            .insert("threads".into(), serde_json::json!(2));
+        fingerprint_with(&mut baseline, &["threads"]);
+        fingerprint_with(&mut candidate, &["threads"]);
+        for bundle in [&baseline, &candidate] {
+            index
+                .record(bundle, std::path::Path::new("/nonexistent/bundle.json"))
+                .unwrap();
+        }
+
+        let comparison = index
+            .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            comparison.comparability_status,
+            ComparabilityStatus::Incomparable
+        );
+        assert_eq!(comparison.incomparable_reasons.len(), 1);
+        assert!(comparison.incomparable_reasons[0].contains("threads"));
+    }
+
+    #[test]
+    fn an_invalid_bundle_signature_cannot_authorise_a_fingerprint() {
+        let index = RunIndex::in_memory().unwrap();
+        let mut baseline = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        let mut candidate = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        candidate.run.environment_digest = baseline.run.environment_digest.clone();
+        fingerprint(&mut baseline);
+        fingerprint(&mut candidate);
+        candidate.scores.total = Some(501.0);
+        assert!(candidate.verify_signature().is_err());
+        for bundle in [&baseline, &candidate] {
+            index
+                .record(bundle, std::path::Path::new("/nonexistent/bundle.json"))
+                .unwrap();
+        }
+
+        let comparison = index
+            .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            comparison.comparability_status,
+            ComparabilityStatus::Unknown
+        );
+        assert!(!comparison.comparable);
     }
 
     /// A retention window computed from an incomplete list would delete the
@@ -1440,6 +3023,8 @@ mod tests {
             metric_count: 4,
             modules: vec!["web.static".to_string()],
         }];
+        fingerprint(&mut baseline);
+        fingerprint(&mut candidate);
 
         let index = RunIndex::in_memory().unwrap();
         for b in [&baseline, &candidate] {
@@ -1451,11 +3036,15 @@ mod tests {
             .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
             .unwrap()
             .unwrap();
-        assert!(
-            comparison.comparable,
-            "an unrecorded basket must not be reported as a differing one: {:?}",
-            comparison.incomparable_reasons
+        assert_eq!(
+            comparison.comparability_status,
+            ComparabilityStatus::Unknown
         );
+        assert!(comparison.incomparable_reasons.is_empty());
+        assert!(comparison
+            .comparability_unknown_reasons
+            .iter()
+            .any(|s| s.contains("unrecorded")));
     }
 
     /// Two runs whose baskets agree stay comparable.
@@ -1483,6 +3072,8 @@ mod tests {
         );
         candidate.run.environment_digest = baseline.run.environment_digest.clone();
         candidate.scores.categories = vec![basket];
+        fingerprint(&mut baseline);
+        fingerprint(&mut candidate);
 
         let index = RunIndex::in_memory().unwrap();
         for b in [&baseline, &candidate] {
@@ -1609,25 +3200,26 @@ mod tests {
                 .unwrap_or_default()
         ));
         let runs = root.join("runs");
-        std::fs::create_dir_all(&runs).unwrap();
-
+        crate::config::prepare_state_dir(&root).unwrap();
+        crate::config::ensure_private_directory(&runs).unwrap();
         let bundle = bundle(
             Some(321.0),
             ResultState::Local,
             vec![metric("single", 5.0, Direction::HigherIsBetter)],
         );
         let dir = runs.join(bundle.run.run_id.as_str());
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("bundle.json"),
-            serde_json::to_vec(&bundle).unwrap(),
+        crate::config::create_private_directory(&dir).unwrap();
+        crate::artifacts::write_new(
+            &dir.join("bundle.json"),
+            &serde_json::to_vec(&bundle).unwrap(),
         )
         .unwrap();
 
         // A directory that is not a run id, and a run with no bundle yet: both
         // are ordinary and neither may end up in the index.
-        std::fs::create_dir_all(runs.join("not-a-run-id")).unwrap();
-        std::fs::create_dir_all(runs.join("run_00000000000000000000000000000000")).unwrap();
+        crate::config::create_private_directory(&runs.join("not-a-run-id")).unwrap();
+        crate::config::create_private_directory(&runs.join("run_00000000000000000000000000000000"))
+            .unwrap();
 
         let index = RunIndex::in_memory().unwrap();
         let outcome = index.reconcile(&runs).unwrap();
@@ -1666,7 +3258,8 @@ mod tests {
                 .unwrap_or_default()
         ));
         let runs = root.join("runs");
-        std::fs::create_dir_all(&runs).unwrap();
+        crate::config::prepare_state_dir(&root).unwrap();
+        crate::config::ensure_private_directory(&runs).unwrap();
 
         let first = bundle(
             Some(100.0),
@@ -1674,9 +3267,9 @@ mod tests {
             vec![metric("single", 1.0, Direction::HigherIsBetter)],
         );
         let dir = runs.join(first.run.run_id.as_str());
-        std::fs::create_dir_all(&dir).unwrap();
+        crate::config::create_private_directory(&dir).unwrap();
         let path = dir.join("bundle.json");
-        std::fs::write(&path, serde_json::to_vec(&first).unwrap()).unwrap();
+        crate::artifacts::write_new(&path, &serde_json::to_vec(&first).unwrap()).unwrap();
 
         // Recorded the way a finished run is: straight from memory, with the
         // path of the file just written.
@@ -1713,8 +3306,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn restored_timestamps_and_unreadable_files_do_not_resurrect_old_scores() {
+        let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&root).unwrap();
+        let runs = root.join("runs");
+        crate::config::ensure_private_directory(&runs).unwrap();
+        let mut original = bundle(Some(321.0), ResultState::Local, Vec::new());
+        let id = original.run.run_id.to_string();
+        let dir = runs.join(&id);
+        crate::config::create_private_directory(&dir).unwrap();
+        let path = dir.join("bundle.json");
+        let bytes = serde_json::to_vec(&original).unwrap();
+        crate::artifacts::write_new(&path, &bytes).unwrap();
+        let index = RunIndex::in_memory().unwrap();
+        index.reconcile(&runs).unwrap();
+        assert_eq!(index.get(&id).unwrap().unwrap().total_score, Some(321.0));
+
+        // Restoring a file can preserve its exact size and modification time.
+        original.scores.total = Some(123.0);
+        let replacement = serde_json::to_vec(&original).unwrap();
+        assert_eq!(bytes.len(), replacement.len());
+        let incoming = dir.join("replacement");
+        crate::artifacts::write_new(&incoming, &replacement).unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        std::fs::File::open(&incoming)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(incoming, &path).unwrap();
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+        assert_eq!(index.reconcile(&runs).unwrap().indexed, [id.as_str()]);
+        assert_eq!(index.get(&id).unwrap().unwrap().total_score, Some(123.0));
+
+        let mut extended = serde_json::to_value(&original).unwrap();
+        extended["meta"]["annotation"] = true.into();
+        for broken in [
+            bytes[..100].to_vec(),
+            serde_json::to_vec(&extended).unwrap(),
+        ] {
+            std::fs::write(&path, &broken).unwrap();
+            let outcome = index.reconcile(&runs).unwrap();
+            assert_eq!(outcome.unreadable, [id.as_str()]);
+            assert_eq!(outcome.forgotten, [id.as_str()]);
+            assert!(index.get(&id).unwrap().is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), broken);
+            assert_eq!(index.reconcile(&runs).unwrap().unreadable, [id.as_str()]);
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(index.reconcile(&runs).unwrap().indexed, [id.as_str()]);
+            assert_eq!(index.get(&id).unwrap().unwrap().total_score, Some(321.0));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// Retention never deletes evidence of a failure, and never deletes
     /// anything at all without being told what to select.
+    #[test]
+    fn a_failed_index_delete_keeps_the_filesystem_outcome_visible() {
+        let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&root).unwrap();
+        let key = AgentKey::load_or_create(&root.join("agent.key")).unwrap();
+        let manager = crate::runner::RunManager::new(root.clone(), std::sync::Arc::new(key));
+        let old = manager.publish_test_run(60);
+        let newest = manager.publish_test_run(0);
+        let index = manager.index();
+        index
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON runs
+             BEGIN SELECT RAISE(ABORT, 'test index failure'); END;",
+            )
+            .unwrap();
+        let outcome = index
+            .prune(
+                &root.join("runs"),
+                RetentionPolicy {
+                    keep_last: Some(1),
+                    older_than_days: None,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(!manager.run_dir(&old).exists());
+        assert!(manager.run_dir(&newest).exists());
+        assert!(index.get(old.as_str()).unwrap().is_some());
+        drop(manager);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(outcome.failed.len(), 1);
+        assert_eq!(outcome.failed[0].0, old.to_string());
+        assert!(outcome.failed[0].1.contains("test index failure"));
+        assert_eq!(outcome.removed, [old.to_string()]);
+        assert!(outcome.bytes_freed > 0);
+        for json in [false, true] {
+            let mut output = Vec::new();
+            let status =
+                crate::report_prune(&crate::Style::new(false), &outcome, true, json, &mut output)
+                    .unwrap();
+            assert_eq!(status, 1);
+            if json {
+                let document: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(document["removed"][0], old.as_str());
+                assert_eq!(document["failed"][0]["run_id"], old.as_str());
+                assert_eq!(document["bytes_freed"], outcome.bytes_freed);
+            }
+        }
+    }
+
     #[test]
     fn pruning_keeps_invalid_runs_and_refuses_an_empty_policy() {
         let root = std::env::temp_dir().join(format!(
@@ -1725,8 +3423,10 @@ mod tests {
                 .unwrap_or_default()
         ));
         let runs = root.join("runs");
-        std::fs::create_dir_all(&runs).unwrap();
+        crate::config::prepare_state_dir(&root).unwrap();
+        crate::config::ensure_private_directory(&runs).unwrap();
 
+        let key = AgentKey::load_or_create(&root.join("agent.key")).unwrap();
         let index = RunIndex::in_memory().unwrap();
         let mut ids = Vec::new();
         for (position, state) in [
@@ -1741,10 +3441,14 @@ mod tests {
             let mut b = bundle(Some(1.0), state, vec![]);
             // Newest first in `list`, so descending timestamps make the order
             // deterministic regardless of how fast the loop runs.
-            b.run.finished_at = chrono::Utc::now() - chrono::Duration::minutes(position as i64);
+            b.run.finished_at = darcbench_protocol::Timestamp::now()
+                .checked_sub(std::time::Duration::from_secs(position as u64 * 60))
+                .unwrap();
             let dir = runs.join(b.run.run_id.as_str());
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("bundle.json"), b"{}").unwrap();
+            crate::config::create_private_directory(&dir).unwrap();
+            b.sign(&key).unwrap();
+            crate::artifacts::write_new(&dir.join("bundle.json"), &serde_json::to_vec(&b).unwrap())
+                .unwrap();
             index
                 .record(&b, std::path::Path::new("/nonexistent/bundle.json"))
                 .unwrap();
@@ -1796,5 +3500,32 @@ mod tests {
             "got {error:?}"
         );
         assert!(error.to_string().contains("source of truth"));
+    }
+
+    #[test]
+    fn a_legacy_index_migrates_once_and_carries_an_application_id() {
+        let db = Connection::open_in_memory().unwrap();
+        let path = Path::new(":memory:");
+        RunIndex::prepare(&db, path).unwrap();
+        db.execute_batch(
+            "DROP TABLE module_comparability;
+            ALTER TABLE runs DROP COLUMN workload_profile;
+            ALTER TABLE runs DROP COLUMN cycle_target_minutes;
+            PRAGMA application_id = 0;
+            PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        RunIndex::prepare(&db, path).unwrap();
+        RunIndex::prepare(&db, path).unwrap();
+        assert_eq!(
+            RunIndex::inspect_schema(&db, path, false).unwrap(),
+            SCHEMA_VERSION
+        );
+        assert_eq!(
+            db.pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            APPLICATION_ID
+        );
+        db.prepare(&format!("SELECT {COLUMNS} FROM runs")).unwrap();
     }
 }

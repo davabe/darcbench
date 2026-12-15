@@ -124,14 +124,31 @@ pub(crate) enum ProxyCommand {
     Status,
 }
 
+/// The same workload arguments are accepted by the planner and the executor.
+#[derive(Debug, clap::Args)]
+pub(crate) struct PlanArgs {
+    /// quick, standard, standard-local, deep, endurance, read-only, web or custom.
+    /// standard-local uses Standard sampling without external transfers.
+    #[arg(long, default_value = "quick")]
+    pub(crate) profile: crate::runner::PlanProfile,
+
+    /// Explicit module list. The result is classified as custom.
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) modules: Option<Vec<darcbench_protocol::ModuleId>>,
+
+    /// Endurance cycle target in minutes. A duration override is custom.
+    #[arg(long)]
+    pub(crate) duration_minutes: Option<u32>,
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Opt in to a private history service over a local Unix socket.
     #[command(subcommand)]
     Connect(crate::connected::Action),
 
-    /// Check that this machine can run DARCBench, and report what it found.
-    Doctor,
+    /// Check the proposed run and its resource costs without starting it.
+    Doctor(PlanArgs),
 
     /// Print the system inventory without running anything.
     Inspect {
@@ -152,31 +169,28 @@ pub(crate) enum Command {
         bind: String,
 
         /// Reuse a fixed access token instead of generating one per start.
-        /// Intended for supervised services; a generated token is safer.
-        #[arg(long, env = "DARCBENCH_TOKEN")]
+        /// Supply at least 32 printable ASCII bytes without surrounding
+        /// whitespace. Startup output omits configured credentials.
+        #[arg(long, env = "DARCBENCH_TOKEN", hide_env_values = true)]
         token: Option<String>,
+
+        /// Read one fixed bearer of up to 4096 bytes from a private
+        /// regular file owned by the service user.
+        #[arg(long, conflicts_with = "token")]
+        token_file: Option<std::path::PathBuf>,
     },
 
     /// Run a benchmark to completion on the command line.
     Run {
-        /// quick, standard, deep, endurance, read-only, web.
-        #[arg(long, default_value = "quick")]
-        profile: String,
-
-        /// Explicit module list. Forces the run to be non-standard.
-        #[arg(long, value_delimiter = ',')]
-        modules: Option<Vec<String>>,
+        #[command(flatten)]
+        plan: PlanArgs,
 
         /// Proceed despite non-blocking preflight warnings.
         #[arg(long)]
         force: bool,
 
-        /// Minutes an endurance run keeps cycling. Forces the run to be
-        /// non-standard: a shorter run has had less time to decline.
-        #[arg(long)]
-        duration_minutes: Option<u32>,
-
-        /// Write the result bundle here in addition to the state directory.
+        /// Write an additional bundle to a new file in an existing directory
+        /// outside the managed agent state. Existing paths are refused.
         #[arg(long)]
         output: Option<std::path::PathBuf>,
     },
@@ -211,18 +225,23 @@ pub(crate) enum Command {
 
     /// Generate load against a DARCBench target on another machine.
     ///
-    /// This is the generator. It refuses to send load anywhere that did not
-    /// give it a ticket, which is what keeps it from being a tool for loading
-    /// somebody else's server - see T-AMPLIFY in docs/THREAT-MODEL.md. There
-    /// is no way to give it a bare URL, and there will not be one.
+    /// Requires live consent from the target. A session can request up to
+    /// 512 MiB of object bodies, including warm-ups. Headers, TLS records
+    /// and retransmissions add traffic. Use only on authorised networks.
     WebDrive {
-        /// The ticket printed by `darcbench web-target` on the other machine.
-        #[arg(long, env = "DARCBENCH_TICKET")]
+        /// Pass "-" to read one private ticket from stdin. Direct values
+        /// appear in process listings and shell history.
+        #[arg(long, env = "DARCBENCH_TICKET", hide_env_values = true)]
         ticket: String,
+
+        /// Limit the run to requests.small_keepalive, connections.per_request,
+        /// throughput.medium or throughput.large. The default runs all four.
+        #[arg(long)]
+        shape: Option<String>,
 
         /// Requests per second to offer. The target may clamp it, and every
         /// clamp is reported rather than applied silently.
-        #[arg(long, default_value_t = 5000.0)]
+        #[arg(long, default_value_t = 32.0)]
         rate: f64,
 
         /// Seconds to hold each shape.
@@ -258,8 +277,8 @@ pub(crate) enum Command {
 
     /// Compare two runs metric by metric.
     ///
-    /// Ratios are direction-adjusted, so above 1.0 always means the second run
-    /// did better - whether the metric counts throughput or latency.
+    /// Ratios account for metric direction. Interpret a change only when
+    /// change_available is true. Web latency also requires matching offers.
     Compare {
         /// The run to measure against.
         baseline: String,
@@ -295,12 +314,20 @@ pub(crate) enum Command {
         /// Emit the HTML report instead of the JSON bundle.
         #[arg(long)]
         html: bool,
+
+        /// Print derived performance diagnostics as JSON, separate from the signed bundle.
+        #[arg(long, conflicts_with = "html")]
+        diagnostics: bool,
     },
 
     /// Verify a stored bundle's signature and revalidate it.
     Verify {
         /// Path to a bundle.json.
         path: std::path::PathBuf,
+
+        /// Also check a local events.ndjson against the signed bundle.
+        #[arg(long)]
+        events: Option<std::path::PathBuf>,
     },
 
     /// Describe what an uninstall would remove, and optionally do it.
@@ -411,13 +438,35 @@ mod tests {
     fn serve_defaults_to_loopback_and_the_default_port() {
         let cli = Cli::parse_from(["darcbench", "serve"]);
         match cli.command {
-            Some(Command::Serve { port, bind, token }) => {
+            Some(Command::Serve {
+                port,
+                bind,
+                token,
+                token_file,
+            }) => {
                 assert_eq!(port, DEFAULT_PORT);
                 assert_eq!(bind, "127.0.0.1");
                 assert!(token.is_none());
+                assert!(token_file.is_none());
             }
             other => panic!("expected serve, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn supplying_both_bearer_sources_never_echoes_the_credential() {
+        let secret = "a".repeat(64);
+        let error = Cli::try_parse_from([
+            "darcbench",
+            "serve",
+            "--token",
+            &secret,
+            "--token-file",
+            "credential",
+        ])
+        .unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert!(!error.to_string().contains(&secret));
     }
 
     #[test]
@@ -429,20 +478,47 @@ mod tests {
             "cpu.mixed,memory.bandwidth",
         ]);
         match cli.command {
-            Some(Command::Run {
-                modules, profile, ..
-            }) => {
+            Some(Command::Run { plan, .. }) => {
                 assert_eq!(
-                    modules,
-                    Some(vec![
-                        "cpu.mixed".to_string(),
-                        "memory.bandwidth".to_string()
-                    ])
+                    plan.modules
+                        .unwrap()
+                        .iter()
+                        .map(|id| id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["cpu.mixed", "memory.bandwidth"]
                 );
-                assert_eq!(profile, "quick");
+                assert_eq!(
+                    plan.profile,
+                    crate::runner::PlanProfile::Builtin(darcbench_protocol::Profile::Quick)
+                );
             }
             other => panic!("expected run, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn doctor_parses_the_same_endurance_plan_as_run_without_an_override() {
+        let args = [
+            "--profile",
+            "endurance",
+            "--duration-minutes",
+            "2",
+            "--modules",
+            "cpu.mixed",
+        ];
+        let parse =
+            |command| Cli::try_parse_from(["darcbench", command].into_iter().chain(args)).unwrap();
+        let Some(Command::Doctor(preview)) = parse("doctor").command else {
+            panic!("expected doctor")
+        };
+        let Some(Command::Run { plan, .. }) = parse("run").command else {
+            panic!("expected run")
+        };
+        assert_eq!(preview.profile, plan.profile);
+        assert_eq!(preview.modules, plan.modules);
+        assert_eq!(preview.duration_minutes, plan.duration_minutes);
+        assert!(Cli::try_parse_from(["darcbench", "doctor", "--force"]).is_err());
+        assert!(Cli::try_parse_from(["darcbench", "report", "--diagnostics", "--html"]).is_err());
     }
 
     #[test]

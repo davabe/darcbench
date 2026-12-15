@@ -11,7 +11,8 @@ authors.workspace = true
 [dependencies]
 darcbench-protocol.workspace = true
 darcbench-core.workspace = true
-chrono.workspace = true
+# Recheck host and cgroup headroom when an open fixture is memory-backed.
+darcbench-inventory.workspace = true
 # For `O_DIRECT` and `statvfs` through safe wrappers; the workspace forbids
 # `unsafe_code`, so raw libc calls are not an option.
 #
@@ -20,8 +21,12 @@ chrono.workspace = true
 # feature rather than a dev-dependency because rustix is already a normal
 # dependency here and cargo would unify them anyway. Both are `linux_raw`
 # syscalls on x86_64, so neither reaches libc and the musl build is unaffected.
-rustix = { version = "1", features = ["fs", "process"] }
+# Nonblocking loopback connect makes WordPress cancellation observable
+# during connection setup without opening another connection per poll.
+# Process CPU time for the load generator without a fixed tick frequency.
+rustix = { version = "1", features = ["event", "fs", "net", "process", "time"] }
 rcgen.workspace = true
+ring.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-pki-types.workspace = true
@@ -31,6 +36,9 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+darcbench-report.workspace = true
 
 [lints]
 workspace = true

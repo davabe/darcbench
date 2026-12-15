@@ -73,6 +73,8 @@ export interface Warning {
 
 export interface ModuleResult {
   module: ModuleRef;
+  /** Zero-based. Older, single-pass results omitted this field. */
+  cycle?: number;
   status: 'completed' | 'degraded' | 'failed' | 'cancelled' | 'skipped';
   duration_ms: number;
   metrics: Metric[];
@@ -86,6 +88,18 @@ export interface PreflightFinding {
   severity: Severity;
   message: string;
   blocking: boolean;
+}
+
+/** Both POST /preflight and the check repeated at run start return these fields. */
+export interface PreflightCompleted {
+  risk: RiskClass;
+  passed: boolean;
+  findings: PreflightFinding[];
+  estimated_duration_s: number;
+  estimated_bytes_written: number;
+  estimated_network_bytes: number;
+  estimated_peak_memory_bytes: number;
+  estimated_write_volume_bytes: number;
 }
 
 export interface CategoryScore {
@@ -114,17 +128,7 @@ export type DarcEvent =
       environment_digest: string;
     })
   | (Base & { type: 'run.preflight.started'; checks: string[] })
-  | (Base & {
-      type: 'run.preflight.completed';
-      risk: RiskClass;
-      passed: boolean;
-      findings: PreflightFinding[];
-      estimated_duration_s: number;
-      estimated_bytes_written: number;
-      estimated_network_bytes: number;
-      estimated_peak_memory_bytes: number;
-      estimated_write_volume_bytes: number;
-    })
+  | (Base & PreflightCompleted & { type: 'run.preflight.completed' })
   | (Base & {
       type:
         | 'module.queued'
@@ -153,15 +157,40 @@ export type DarcEvent =
       module: string | null;
       cpu_busy_pct: number;
       cpu_external_busy_pct: number;
+      cpu_unavailable?: boolean;
+      cpu_external_unavailable?: boolean;
+      cpu_interval_ticks?: number;
+      cpu_time?: {
+        total_ticks: number;
+        busy_ticks: number;
+        steal_ticks: number;
+        iowait_ticks: number;
+        process_ticks: number;
+        elapsed_ns: number;
+        online_cpus: number;
+        ticks_per_second: number;
+      };
+      cgroup_cpu?: {
+        elapsed_usec: number;
+        usage_usec: number;
+        periods?: number;
+        throttled_periods?: number;
+        throttled_usec?: number;
+      };
       cpu_steal_pct: number;
       cpu_iowait_pct: number;
+      procfs?: { load1: boolean; memory: boolean; swap: boolean };
       load1: number;
       mem_used_bytes: number;
       mem_total_bytes: number;
       swap_used_bytes: number;
       cpu_freq_mhz: number | null;
       cpu_temp_c: number | null;
+      cpu_critical_margin_c?: number;
+      cpu_critical_margin_partial?: boolean;
       psi_cpu_some_avg10: number | null;
+      disk_unavailable?: boolean;
+      net_unavailable?: boolean;
       disk_read_bytes_per_s: number;
       disk_write_bytes_per_s: number;
       net_rx_bytes_per_s: number;
@@ -251,7 +280,7 @@ export interface RunListEntry {
   created_at: string;
   finished_at?: string | null;
   modules: string[];
-  /** Fraction in `[0, 1]`, derived from completed modules rather than elapsed time. */
+  /** Fraction of modules completed or degraded in the current or last pass. */
   progress: number;
   total_score?: number | null;
   result_state?: ResultState | null;
@@ -261,6 +290,12 @@ export interface RunListEntry {
 export interface ComparedRun {
   run_id: string;
   profile: string;
+  workload_profile: string | null;
+  cycle_target_minutes: number | null;
+  uncalibrated: boolean;
+  total_is_standard: boolean;
+  scoring_model: string;
+  result_state: ResultState;
   finished_at: string;
   total_score: number | null;
 }
@@ -272,26 +307,30 @@ export interface MetricDelta {
   unit: string;
   baseline: number;
   candidate: number;
-  /**
-   * Candidate relative to baseline, **already direction-adjusted by the agent**:
-   * above 1.0 always means the candidate did better, whether the metric counts
-   * throughput or latency. Mirrors `MetricDelta::ratio` in
-   * `crates/darcbench-agent/src/index.rs`, which inverts the quotient itself for
-   * lower-is-better metrics. Re-inverting it here would report a doubled fsync
-   * latency as a 2x improvement, which is the single reading a comparison must
-   * never allow.
-   */
+  /** Direction-adjusted quotient. A doubled fsync latency gives 0.5. */
   ratio: number;
+  /** The pair and the conditions of this measurement permit a change. */
+  change_available: boolean;
+}
+
+export interface WebOffer {
+  offered_rate_per_s: number;
+  load_share: number;
+  successes_min: number;
+  successes_max: number;
 }
 
 /** The body of `GET /api/v1/runs/{baseline}/compare/{candidate}`. */
 export interface RunComparison {
   baseline: ComparedRun;
   candidate: ComparedRun;
-  /** False when the two runs disagree about anything that makes their numbers
-   *  non-comparable. The comparison is still produced; it is labelled. */
+  /** True only when the available signed evidence proves comparability. The
+   *  comparison is still produced for false/unknown cases; it is labelled. */
   comparable: boolean;
+  comparability_status: 'comparable' | 'incomparable' | 'unknown';
   incomparable_reasons: string[];
+  comparability_unknown_reasons: string[];
+  web_latency: { baseline: WebOffer | null; candidate: WebOffer | null };
   metrics: MetricDelta[];
   /** Metrics present in one run only, or not a positive measurement in both. */
   unmatched: string[];
@@ -305,6 +344,14 @@ export interface ProfileInfo {
   available: boolean;
 }
 
+export interface MemoryCapacity {
+  visible_total_bytes: number | null;
+  cgroup_status: 'limited' | 'no_visible_limit' | 'unresolved' | 'not_recorded';
+  cgroup_limit_bytes: number | null;
+  cgroup_remaining_bytes: number | null;
+  headroom_bytes: number | null;
+}
+
 export interface Inventory {
   platform: {
     scope: string;
@@ -314,6 +361,7 @@ export interface Inventory {
     distribution_version: string | null;
     architecture: string;
     cgroup_cpu_limit: number | null;
+    cgroup_cpu_budgets?: { quota_us: number; period_us: number; burst_us?: number | null }[];
     load1: number | null;
     running_as_root: boolean;
     cloud_hint: string | null;
@@ -322,6 +370,8 @@ export interface Inventory {
     model: string | null;
     vendor: string | null;
     logical_cpus: number;
+    affinity_cpu_count?: number;
+    proc_stat_cpu_count?: number;
     physical_cores: number | null;
     sockets: number | null;
     governor: string | null;

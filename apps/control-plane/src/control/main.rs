@@ -4,16 +4,15 @@ mod access;
 mod api;
 mod evidence;
 mod history;
+mod local;
 mod recovery;
 
 use anyhow::{ensure, Context};
 use clap::{Parser, Subcommand};
+use local::{private_dir, Access};
 use serde_json::{json, Value};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Semaphore;
 use tokio_postgres::{Client, Config, NoTls, Transaction};
 
@@ -85,11 +84,35 @@ struct Service {
     quota_bytes: i64,
 }
 
-async fn connect(config: &Config) -> Result<Client, tokio_postgres::Error> {
+async fn connect(config: &Config, initializing: bool) -> anyhow::Result<Client> {
     let (client, connection) = config.connect(NoTls).await?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
+    // The API opens a fresh session for each request. Enforce the same
+    // restrictions on every session, including the one creating the schema.
+    let settings = client
+        .query_one(
+            "SELECT rolsuper OR rolbypassrls, current_setting('server_encoding')
+             FROM pg_catalog.pg_roles WHERE rolname=current_user",
+            &[],
+        )
+        .await?;
+    ensure!(
+        !settings.try_get::<_, bool>(0)?,
+        "use a PostgreSQL role without SUPERUSER or BYPASSRLS"
+    );
+    ensure!(
+        settings.try_get::<_, &str>(1)? == "UTF8",
+        "use a UTF-8 PostgreSQL database"
+    );
+    if !initializing {
+        let version: i32 = client
+            .query_one("SELECT v FROM darc.version", &[])
+            .await?
+            .try_get(0)?;
+        ensure!(version == 1, "unsupported control plane schema");
+    }
     Ok(client)
 }
 
@@ -117,16 +140,6 @@ async fn audit(
     Ok(())
 }
 
-fn private_dir(path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = path.symlink_metadata()?;
-    ensure!(
-        path.is_absolute() && meta.is_dir() && meta.mode() & 0o077 == 0,
-        "use an absolute, private directory (mode 0700)"
-    );
-    Ok(())
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
@@ -139,29 +152,16 @@ async fn main() -> anyhow::Result<()> {
         .user(args.user)
         .dbname(args.database)
         .options("-c search_path=pg_catalog,darc -c statement_timeout=10000 -c lock_timeout=3000");
-    let mut client = connect(&db).await.context("connect to private database")?;
-    let privileged: bool = client
-        .query_one(
-            "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname=current_user",
-            &[],
-        )
-        .await?
-        .get(0);
-    ensure!(
-        !privileged,
-        "use a PostgreSQL role without SUPERUSER or BYPASSRLS"
-    );
-    if matches!(args.action, Action::Init) {
+    let initializing = matches!(args.action, Action::Init);
+    let mut client = connect(&db, initializing)
+        .await
+        .context("connect to private database")?;
+    if initializing {
         client
             .batch_execute(include_str!("../../migrations/001.sql"))
             .await?;
         return Ok(());
     }
-    let version: i32 = client
-        .query_one("SELECT v FROM darc.version", &[])
-        .await?
-        .get(0);
-    ensure!(version == 1, "unsupported control plane schema");
     match args.action {
         Action::Init => unreachable!(),
         Action::Provision { org, team, owner } => {
@@ -190,9 +190,15 @@ async fn main() -> anyhow::Result<()> {
             objects,
             team_quota_mib,
         } => {
-            private_dir(socket.parent().context("missing socket directory")?)?;
-            private_dir(&objects)?;
+            private_dir(
+                socket.parent().context("missing socket directory")?,
+                Access::Bind,
+            )?;
+            private_dir(&objects, Access::Persist)?;
+            let mut terminate = signal(SignalKind::terminate())?;
+            let mut interrupt = signal(SignalKind::interrupt())?;
             let listener = tokio::net::UnixListener::bind(&socket)?;
+            let identity = local::socket_identity(&socket)?;
             let service = Arc::new(Service {
                 db,
                 objects,
@@ -203,15 +209,19 @@ async fn main() -> anyhow::Result<()> {
             let router = axum::Router::new()
                 .fallback(api::handle)
                 .with_state(service);
-            axum::serve(listener, router)
-                .with_graceful_shutdown(async {
-                    let _ = tokio::signal::ctrl_c().await;
+            let result = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    tokio::select! {
+                        _ = interrupt.recv() => {},
+                        _ = terminate.recv() => {},
+                    }
                 })
-                .await?;
-            std::fs::remove_file(socket)?;
+                .await;
+            local::remove_socket(&socket, identity)?;
+            result?;
         }
         Action::Work { objects, watch } => {
-            private_dir(&objects)?;
+            private_dir(&objects, Access::Search)?;
             loop {
                 let count = history::process_round(&mut client, &objects).await?;
                 if count == 0 {

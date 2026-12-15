@@ -1,8 +1,13 @@
 //! Local database administrator operation. No API route or bearer can invoke it.
-use super::{access, audit, private_dir, scope};
+use super::{access, audit, private_dir, scope, Access};
 use anyhow::{ensure, Context};
 use serde_json::{json, Value};
-use std::{fs, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
 use tokio_postgres::Client;
 
 pub(super) async fn recover(
@@ -45,7 +50,7 @@ pub(super) async fn recover(
         "owner changed or confirmation invalid, preview again"
     );
     let parent = output.parent().context("missing credential directory")?;
-    private_dir(parent)?;
+    private_dir(parent, Access::Persist)?;
     scope(&tx, team_id).await?;
     let token = access::secret()?;
     tx.execute(
@@ -76,6 +81,7 @@ pub(super) async fn recover(
         .mode(0o600)
         .open(output)
         .context("choose a new private credential file")?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     writeln!(file, "{credential}")?;
     file.sync_all()?;
     fs::File::open(parent)?.sync_all()?;

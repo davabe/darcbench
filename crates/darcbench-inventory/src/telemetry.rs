@@ -6,15 +6,22 @@
 //! measurement. The sampler is therefore built to be cheap and boring: a fixed
 //! set of small `/proc` reads, no allocation-heavy parsing, no per-core
 //! expansion, and a caller-controlled interval that defaults to 1 Hz. At that
-//! rate the sampler costs well under a millisecond of CPU per second on the
-//! hosts DARCBench targets.
+//! rate even changes in sampler cost can shift observed throughput.
+//! Test the observer separately on each development host.
 //!
-//! Everything here is a *delta* between two reads, which is why the sampler is
-//! stateful: `/proc/stat` and the per-device counters are monotonic totals, and
-//! reporting them raw would be meaningless.
+//! Frequency and temperature are point readings. CPU fractions and
+//! device rates require two consistent reads of cumulative counters.
 
-use std::path::PathBuf;
+mod interpreter;
+mod io;
 
+#[cfg(test)]
+use interpreter::read_self_cpu_jiffies;
+pub use interpreter::InterpreterCpu;
+
+use std::path::{Path, PathBuf};
+
+use darcbench_protocol::events::{CgroupCpuInterval, CpuTimeInterval, ProcfsReadings};
 use serde::{Deserialize, Serialize};
 
 use crate::read_into;
@@ -23,39 +30,32 @@ use crate::read_into;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
     pub cpu_busy_pct: f64,
-    /// Busy CPU time this process did not consume, as a percentage of the
-    /// machine's whole CPU capacity.
+    /// Residual busy share of whole-machine capacity. Machine and process
+    /// deltas both use USER_HZ ticks. The agent includes reaped children and
+    /// can track a single live PHP or Node interpreter through its supervisor.
     ///
-    /// This is the signal a benchmark needs and `cpu_busy_pct` cannot give: a
-    /// benchmark drives the machine to 100% busy by design, so total busy time
-    /// says nothing about whether anything *else* is competing for the CPU.
-    /// Subtracting this process's own consumption leaves exactly the
-    /// competition.
-    ///
-    /// Both terms come from the same clock-tick unit - `/proc/stat` counts the
-    /// machine in USER_HZ jiffies and `/proc/self/stat` counts this process's
-    /// threads in the same jiffies - so no conversion, and no assumption about
-    /// the value of USER_HZ, enters the calculation.
-    ///
-    /// Two limits are worth knowing. Kernel work done *on behalf of* this
-    /// process outside its own time accounting (softirq for the network module,
-    /// for instance) is charged here as external. Child processes the agent
-    /// spawns and reaps - `php.runtime` executes an interpreter, and its whole
-    /// workload runs in them - are *not*: they are counted as ours. And inside a container whose
-    /// `/proc` is not namespaced, `/proc/stat` describes the host, so this
-    /// figure includes other tenants - exactly as `cpu_busy_pct` already does.
-    /// Callers that act on the value rather than merely reporting it must take
-    /// the execution scope into account.
+    /// Software interrupts, untracked children, skew between reads and a host
+    /// procfs visible inside a container can all affect this estimate. It
+    /// cannot establish which workload or tenant caused the residual.
     #[serde(default)]
     pub cpu_external_busy_pct: f64,
     pub cpu_steal_pct: f64,
     pub cpu_iowait_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procfs: Option<ProcfsReadings>,
     pub load1: f64,
     pub mem_used_bytes: u64,
     pub mem_total_bytes: u64,
     pub swap_used_bytes: u64,
     pub cpu_freq_mhz: Option<f64>,
     pub cpu_temp_c: Option<f64>,
+    /// Smallest critical limit minus input among matched CPU channels.
+    /// The channel with least headroom can differ from the hottest channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_critical_margin_c: Option<f64>,
+    /// At least one discovered package or die channel lacks a usable pair.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_critical_margin_partial: bool,
     pub psi_cpu_some_avg10: Option<f64>,
     pub psi_io_some_avg10: Option<f64>,
     pub psi_mem_some_avg10: Option<f64>,
@@ -79,6 +79,24 @@ pub struct TelemetrySnapshot {
     /// means "sampled", which is what they were.
     #[serde(default)]
     pub cpu_unavailable: bool,
+    /// The process counter was missing in one endpoint of the CPU interval.
+    #[serde(default)]
+    pub cpu_external_unavailable: bool,
+    /// Number of sampler intervals covered by this CPU delta, including gaps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_interval_ticks: Option<u32>,
+    /// Counter and clock inputs for every observed residual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_time: Option<CpuTimeInterval>,
+    /// Delta for this cgroup subtree, including other members of the group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_cpu: Option<CgroupCpuInterval>,
+    /// False preserves legacy v1 events. On unavailable ticks both rates for
+    /// this source are placeholders and must be excluded from analysis.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disk_unavailable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub net_unavailable: bool,
     pub disk_read_bytes_per_s: u64,
     pub disk_write_bytes_per_s: u64,
     pub net_rx_bytes_per_s: u64,
@@ -93,24 +111,209 @@ struct CpuTotals {
     total: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct IoTotals {
-    disk_read_bytes: u64,
-    disk_write_bytes: u64,
-    net_rx_bytes: u64,
-    net_tx_bytes: u64,
+#[derive(Clone, Copy, Debug)]
+struct ProcessTime {
+    at: std::time::Instant,
+    ticks: u64,
+    online_cpus: u32,
+    ticks_per_second: u32,
+}
+
+impl ProcessTime {
+    fn interval(self, before: Self, machine: CpuTotals, busy: u64) -> Option<CpuTimeInterval> {
+        if self.online_cpus != before.online_cpus
+            || self.ticks_per_second != before.ticks_per_second
+        {
+            return None;
+        }
+        Some(CpuTimeInterval {
+            total_ticks: machine.total,
+            busy_ticks: busy,
+            iowait_ticks: machine.iowait,
+            steal_ticks: machine.steal,
+            process_ticks: self.ticks.checked_sub(before.ticks)?,
+            elapsed_ns: self
+                .at
+                .checked_duration_since(before.at)?
+                .as_nanos()
+                .try_into()
+                .ok()?,
+            online_cpus: self.online_cpus,
+            ticks_per_second: self.ticks_per_second,
+        })
+    }
+}
+
+/// Subtract shares. Linux can adjust process times to scheduler runtime
+/// even when /proc/stat has undercounted timer ticks. Subtracting raw ticks
+/// in that case credits the process with too much of the machine.
+fn residual_pct(interval: CpuTimeInterval) -> Option<f64> {
+    let capacity = u128::from(interval.elapsed_ns)
+        .checked_mul(interval.online_cpus.into())?
+        .checked_mul(interval.ticks_per_second.into())?;
+    let total = u128::from(interval.total_ticks);
+    let denominator = total.checked_mul(capacity)?;
+    if denominator == 0 {
+        return None;
+    }
+    let busy = u128::from(interval.busy_ticks).checked_mul(capacity)?;
+    let ours = u128::from(interval.process_ticks)
+        .checked_mul(1_000_000_000)?
+        .checked_mul(total)?;
+    // Subtract before rounding. Subtracting two floating-point percentages
+    // can put a value exactly on a watchdog threshold one ulp below it.
+    let scaled = busy.saturating_sub(ours).checked_mul(100)?;
+    Some((scaled / denominator) as f64 + (scaled % denominator) as f64 / denominator as f64)
+}
+
+/// Keep the process and machine baselines together across missing ticks.
+/// A valid multi-tick delta still supplies the external-load watchdog.
+/// Cycle comparisons also need to know where the interval started.
+#[derive(Debug, Default)]
+struct CpuAccounting {
+    previous: Option<(CpuTotals, Option<ProcessTime>)>,
+    missed: u32,
+}
+
+impl CpuAccounting {
+    fn sample(
+        &mut self,
+        totals: Option<CpuTotals>,
+        process: Option<ProcessTime>,
+    ) -> TelemetrySnapshot {
+        let mut snapshot = TelemetrySnapshot {
+            cpu_unavailable: true,
+            cpu_external_unavailable: true,
+            ..Default::default()
+        };
+        let Some(current) = totals else {
+            self.missed = self.missed.saturating_add(1);
+            return snapshot;
+        };
+        let ticks = std::mem::take(&mut self.missed).saturating_add(1);
+        let Some((previous, previous_process)) = self.previous.replace((current, process)) else {
+            return snapshot;
+        };
+        let Some(delta) = current.delta(previous) else {
+            return snapshot;
+        };
+        let pct = |v: u64| v as f64 / delta.total as f64 * 100.0;
+        // Neither steal nor I/O wait is time spent executing our workload.
+        let busy = delta.total - delta.idle - delta.iowait - delta.steal;
+        snapshot.cpu_unavailable = false;
+        snapshot.cpu_interval_ticks = Some(ticks);
+        snapshot.cpu_busy_pct = pct(busy);
+        snapshot.cpu_iowait_pct = pct(delta.iowait);
+        snapshot.cpu_steal_pct = pct(delta.steal);
+        if let Some((interval, residual)) = process
+            .zip(previous_process)
+            .and_then(|(a, b)| a.interval(b, delta, busy))
+            .and_then(|i| Some((i, residual_pct(i)?)))
+        {
+            snapshot.cpu_time = Some(interval);
+            snapshot.cpu_external_unavailable = false;
+            snapshot.cpu_external_busy_pct = residual.min(snapshot.cpu_busy_pct);
+        }
+        snapshot
+    }
+}
+
+impl CpuTotals {
+    fn delta(self, before: Self) -> Option<Self> {
+        // Linux documents possible decreases in iowait. A negative or
+        // inconsistent interval has no interpretable component shares.
+        let delta = Self {
+            total: self.total.checked_sub(before.total)?,
+            idle: self.idle.checked_sub(before.idle)?,
+            iowait: self.iowait.checked_sub(before.iowait)?,
+            steal: self.steal.checked_sub(before.steal)?,
+        };
+        let inactive = delta
+            .idle
+            .checked_add(delta.iowait)?
+            .checked_add(delta.steal)?;
+        (delta.total > 0 && delta.total >= inactive).then_some(delta)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CgroupTotals {
+    usage: u64,
+    periods: Option<u64>,
+    throttled: Option<u64>,
+    throttled_usec: Option<u64>,
+}
+
+impl CgroupTotals {
+    fn parse(raw: &str) -> Option<Self> {
+        let field = |name: &str| {
+            let mut rows = raw
+                .lines()
+                .map(str::split_whitespace)
+                .filter_map(|mut row| (row.next()? == name).then_some(row));
+            let mut row = rows.next()?;
+            let value = row.next()?.parse::<u64>().ok()?;
+            (row.next().is_none() && rows.next().is_none()).then_some(value)
+        };
+        Some(Self {
+            usage: field("usage_usec")?,
+            periods: field("nr_periods"),
+            throttled: field("nr_throttled"),
+            throttled_usec: field("throttled_usec"),
+        })
+    }
+
+    fn delta(self, before: Self, elapsed_usec: u64) -> Option<CgroupCpuInterval> {
+        if elapsed_usec == 0 {
+            return None;
+        }
+        let diff = |end: Option<u64>, start: Option<u64>| end?.checked_sub(start?);
+        Some(CgroupCpuInterval {
+            elapsed_usec,
+            usage_usec: self.usage.checked_sub(before.usage)?,
+            periods: diff(self.periods, before.periods),
+            throttled_periods: diff(self.throttled, before.throttled),
+            throttled_usec: diff(self.throttled_usec, before.throttled_usec),
+        })
+    }
 }
 
 /// Where this host's CPU frequency can be read from, resolved once.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum FrequencySource {
-    /// `scaling_cur_freq`: a few bytes, and the accurate answer.
-    Cpufreq,
-    /// The first block of `/proc/cpuinfo`. Usual case inside a VM.
-    CpuInfo,
+    /// The scaling driver's reported frequency for an allowed CPU.
+    Cpufreq(String),
+    CpuInfo(usize),
     /// Neither exists. Frequency is genuinely not observable here, which is
     /// reported as `None` rather than as a fabricated 0 MHz.
     Unavailable,
+}
+
+/// Absolute temperatures and paired headroom require no baseline interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CpuThermals {
+    /// Hottest valid package, die or CPU-related thermal-zone input.
+    pub cpu_temp_c: Option<f64>,
+    /// Minimum signed margin in degrees Celsius among usable hwmon pairs.
+    pub cpu_critical_margin_c: Option<f64>,
+    /// At least one discovered hwmon package or die lacks a usable pair.
+    /// With no identified channels the margin is absent and this is false.
+    pub cpu_critical_margin_partial: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ThermalSource {
+    Zone(PathBuf),
+    Package {
+        input: PathBuf,
+        critical: PathBuf,
+        label: PathBuf,
+        expected_label: String,
+        driver: PathBuf,
+        expected_driver: String,
+        fault: PathBuf,
+        enabled: PathBuf,
+    },
 }
 
 /// Stateful sampler. Call [`TelemetrySampler::sample`] on a fixed interval.
@@ -125,17 +328,13 @@ enum FrequencySource {
 /// resolved in [`TelemetrySampler::new`] and reused.
 #[derive(Debug)]
 pub struct TelemetrySampler {
-    previous_cpu: Option<CpuTotals>,
-    /// Cumulative user+system jiffies of *this* process, for the external-load
-    /// subtraction. Same unit as [`CpuTotals`], which is the point.
-    previous_self_cpu: Option<u64>,
-    previous_io: Option<(IoTotals, std::time::Instant)>,
-    /// Sector size assumed for `/proc/diskstats`, which always counts in
-    /// 512-byte units regardless of the device's physical block size.
-    sector_bytes: u64,
+    cpu: CpuAccounting,
+    previous_cgroup: Option<(PathBuf, CgroupTotals, std::time::Instant)>,
+    sampled_budgets: Option<Vec<crate::cpu::CpuBudget>>,
+    io: io::IoSampler,
     frequency: FrequencySource,
-    /// `temp` files of the CPU-ish thermal zones present at construction.
-    thermal_zones: Vec<PathBuf>,
+    /// Channel identities and paths are discovered once. Values are live.
+    thermal_zones: Vec<ThermalSource>,
     /// Reused across samples so a run does not allocate a fresh buffer per
     /// `/proc` file per second.
     buffer: String,
@@ -150,15 +349,14 @@ impl Default for TelemetrySampler {
 impl TelemetrySampler {
     /// Builds a sampler, resolving the host's frequency and thermal sources.
     ///
-    /// This is the expensive part of sampling and it happens exactly once; the
-    /// run loop discards the first sample anyway, because a rate needs two
-    /// readings.
+    /// Resolve sensors once before loading the host. Absolute readings are
+    /// useful immediately. Rates need two observations.
     pub fn new() -> Self {
         Self {
-            previous_cpu: None,
-            previous_self_cpu: None,
-            previous_io: None,
-            sector_bytes: 512,
+            cpu: CpuAccounting::default(),
+            previous_cgroup: None,
+            sampled_budgets: None,
+            io: io::IoSampler::default(),
             frequency: resolve_frequency_source(),
             thermal_zones: resolve_thermal_zones(),
             // Comfortably covers /proc/stat and /proc/meminfo without growing.
@@ -168,148 +366,165 @@ impl TelemetrySampler {
 
     /// Current CPU frequency in MHz, from the source resolved at construction.
     fn current_mhz(&self) -> Option<f64> {
-        match self.frequency {
-            FrequencySource::Cpufreq => {
-                crate::read_parse::<f64>(crate::cpu::SCALING_CUR_FREQ).map(|khz| khz / 1000.0)
-            }
-            FrequencySource::CpuInfo => crate::cpu::cpuinfo_mhz(),
+        match &self.frequency {
+            FrequencySource::Cpufreq(path) => crate::read_parse::<f64>(path)
+                .filter(|khz| khz.is_finite() && *khz > 0.0)
+                .map(|khz| khz / 1000.0),
+            FrequencySource::CpuInfo(cpu) => crate::cpu::cpuinfo_mhz(*cpu),
             FrequencySource::Unavailable => None,
         }
     }
 
-    /// Highest temperature across the CPU-ish thermal zones, in Celsius.
-    fn cpu_temperature(&self) -> Option<f64> {
-        let mut best: Option<f64> = None;
-        for zone in &self.thermal_zones {
-            let Ok(raw) = std::fs::read_to_string(zone) else {
-                continue;
-            };
-            let Ok(millidegrees) = raw.trim().parse::<f64>() else {
-                continue;
-            };
-            let celsius = millidegrees / 1000.0;
-            // Reject implausible readings rather than reporting a 0 C CPU.
-            if (0.0..=150.0).contains(&celsius) {
-                best = Some(best.map_or(celsius, |b: f64| b.max(celsius)));
+    /// Highest temperature across the CPU-related sources, in Celsius.
+    pub fn cpu_temperature(&self) -> Option<f64> {
+        self.cpu_thermals().cpu_temp_c
+    }
+
+    /// Read current thermals before loading the host or during a sample,
+    /// without advancing CPU, disk or network delta baselines.
+    pub fn cpu_thermals(&self) -> CpuThermals {
+        let mut hottest: Option<i32> = None;
+        let mut minimum: Option<i32> = None;
+        let mut partial = false;
+        for source in &self.thermal_zones {
+            let (input, critical) = source.read();
+            if let Some(value) = input {
+                hottest = Some(hottest.map_or(value, |old| old.max(value)));
+            }
+            if let Some((value, limit)) = input.zip(critical) {
+                let margin = limit - value;
+                minimum = Some(minimum.map_or(margin, |old| old.min(margin)));
+            } else if matches!(source, ThermalSource::Package { .. }) {
+                partial = true;
             }
         }
-        best
+        let celsius = |raw: i32| f64::from(raw) / 1000.0;
+        CpuThermals {
+            cpu_temp_c: hottest.map(celsius),
+            cpu_critical_margin_c: minimum.map(celsius),
+            cpu_critical_margin_partial: partial,
+        }
+    }
+
+    fn sample_cgroup(&mut self) -> Option<CgroupCpuInterval> {
+        // Resolve membership on every tick so migration cannot splice the
+        // counter histories of two different groups. No path is published.
+        let previous = self.previous_cgroup.take();
+        let (budgets, source) = crate::cgroup::cpu_observation();
+        self.sampled_budgets = budgets;
+        let path = source?;
+        if !read_into(path.to_str()?, &mut self.buffer) {
+            return None;
+        }
+        let current = CgroupTotals::parse(&self.buffer)?;
+        let now = std::time::Instant::now();
+        let interval = previous.and_then(|(old_path, before, time)| {
+            if old_path != path {
+                return None;
+            }
+            current.delta(
+                before,
+                now.duration_since(time).as_micros().try_into().ok()?,
+            )
+        });
+        self.previous_cgroup = Some((path, current, now));
+        interval
+    }
+
+    /// Visible CPU budgets from the most recent counter read. Quota
+    /// distinguishes an unreadable hierarchy from no visible limits.
+    pub fn cpu_budget(&self) -> (crate::cpu::CpuQuota, &[crate::cpu::CpuBudget]) {
+        let budgets = self.sampled_budgets.as_deref();
+        (
+            crate::cpu::CpuQuota::from_budgets(budgets),
+            budgets.unwrap_or_default(),
+        )
+    }
+
+    /// Quota resolved with the most recent sample. Affinity belongs to
+    /// the calling thread, so read it on the sampler's worker.
+    pub fn cpu_allocation(&self) -> crate::cpu::CpuAllocation {
+        crate::cpu::CpuAllocation::with_budgets(self.sampled_budgets.clone())
     }
 
     /// Takes one observation.
     ///
     /// The first call after construction cannot produce rates (there is no
-    /// previous reading to subtract), so rate fields are zero and CPU
-    /// percentages fall back to cumulative-since-boot values. Callers should
-    /// discard the first sample; the run loop does.
+    /// previous reading to subtract). CPU percentages are marked unavailable.
     pub fn sample(&mut self) -> TelemetrySnapshot {
-        let mut snapshot = TelemetrySnapshot::default();
+        self.sample_with_interpreter(&InterpreterCpu::default())
+    }
 
-        // --- CPU ----------------------------------------------------------
-        //
-        // Read before the machine totals, so the two windows overlap as closely
-        // as the two reads allow. Any skew between them shows up as external
-        // load that is not there, and the guard that consumes this figure is
-        // one that stops runs.
-        let current_self_cpu = read_self_cpu_jiffies(&mut self.buffer);
+    /// Include a supervised interpreter in the process CPU counter. Use
+    /// the same tracker throughout a run, including between invocations.
+    pub fn sample_with_interpreter(&mut self, interpreter: &InterpreterCpu) -> TelemetrySnapshot {
+        // Keep the process and machine counter reads as close as possible.
+        let start = std::time::Instant::now();
+        let ticks = interpreter.read(&mut self.buffer);
+        let end = std::time::Instant::now();
         let totals = read_cpu_totals(&mut self.buffer);
-        // Declared before the percentages are computed, so every early exit
-        // below still leaves the snapshot describing itself honestly.
-        snapshot.cpu_unavailable = totals.is_none();
-        if let Some(current) = totals {
-            if let Some(previous) = self.previous_cpu {
-                let total = current.total.saturating_sub(previous.total);
-                if total > 0 {
-                    let idle = current.idle.saturating_sub(previous.idle);
-                    let iowait = current.iowait.saturating_sub(previous.iowait);
-                    let steal = current.steal.saturating_sub(previous.steal);
-                    let pct = |v: u64| (v as f64 / total as f64) * 100.0;
-                    // `busy` deliberately excludes iowait and steal: neither is
-                    // this workload making progress, and folding them into a
-                    // single "CPU used" number is how monitoring tools hide
-                    // noisy neighbours.
-                    let busy = total
-                        .saturating_sub(idle)
-                        .saturating_sub(iowait)
-                        .saturating_sub(steal);
-                    snapshot.cpu_busy_pct = pct(busy).clamp(0.0, 100.0);
-                    snapshot.cpu_iowait_pct = pct(iowait).clamp(0.0, 100.0);
-                    snapshot.cpu_steal_pct = pct(steal).clamp(0.0, 100.0);
-
-                    // Busy time minus our own. `saturating_sub` rather than a
-                    // signed difference because the two files are read a few
-                    // microseconds apart and the accounting is quantised to a
-                    // jiffy: a self total marginally ahead of the machine total
-                    // is ordinary skew, not negative external load.
-                    if let (Some(current_self), Some(previous_self)) =
-                        (current_self_cpu, self.previous_self_cpu)
-                    {
-                        let ours = current_self.saturating_sub(previous_self);
-                        snapshot.cpu_external_busy_pct =
-                            pct(busy.saturating_sub(ours)).clamp(0.0, 100.0);
-                    }
-                }
-            }
-            self.previous_cpu = Some(current);
-            // Advanced only alongside the machine totals, so the two deltas
-            // always span the same interval. Updating it unconditionally meant
-            // that a single failed `/proc/stat` read left a two-interval
-            // machine delta facing a one-interval self delta, overstating
-            // external load for that sample - on a signal that stops runs.
-            if let Some(current_self) = current_self_cpu {
-                self.previous_self_cpu = Some(current_self);
-            }
-        }
+        let process = ticks.and_then(|ticks| {
+            // Date the process read itself. Slow sensor or cgroup reads
+            // elsewhere in the sample must not determine this interval.
+            let at = start.checked_add(end.checked_duration_since(start)? / 2)?;
+            let online_cpus = crate::cpu::proc_stat_count(&self.buffer)?.try_into().ok()?;
+            let ticks_per_second = rustix::param::clock_ticks_per_second().try_into().ok()?;
+            Some(ProcessTime {
+                at,
+                ticks,
+                online_cpus,
+                ticks_per_second,
+            })
+        });
+        let mut snapshot = self.cpu.sample(totals, process);
+        snapshot.cgroup_cpu = self.sample_cgroup();
 
         // --- load / memory ------------------------------------------------
-        snapshot.load1 = if read_into("/proc/loadavg", &mut self.buffer) {
+        let load1 = if read_into("/proc/loadavg", &mut self.buffer) {
             self.buffer
                 .split_whitespace()
                 .next()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0.0)
+                .and_then(crate::platform::parse_load)
         } else {
-            0.0
+            None
         };
+        snapshot.load1 = load1.unwrap_or(0.0);
 
         // Only the four fields a snapshot carries, parsed in place. The full
         // `MemoryInfo` collector reads two extra files and allocates two owned
         // strings per `/proc/meminfo` key, which is not a per-second cost worth
         // paying for four numbers.
-        if read_into("/proc/meminfo", &mut self.buffer) {
-            let memory = crate::memory::MemoryUsage::parse(&self.buffer);
+        let memory = if read_into("/proc/meminfo", &mut self.buffer) {
+            crate::memory::MemoryUsage::parse(&self.buffer)
+        } else {
+            crate::memory::MemoryUsage::default()
+        };
+        snapshot.procfs = Some(ProcfsReadings {
+            load1: load1.is_some(),
+            memory: memory.memory_observed,
+            swap: memory.swap_observed,
+        });
+        if memory.memory_observed {
             snapshot.mem_total_bytes = memory.total_bytes;
             snapshot.mem_used_bytes = memory.used_bytes();
+        }
+        if memory.swap_observed {
             snapshot.swap_used_bytes = memory.swap_used_bytes();
         }
 
         // --- frequency / thermals ------------------------------------------
         snapshot.cpu_freq_mhz = self.current_mhz();
-        snapshot.cpu_temp_c = self.cpu_temperature();
+        let thermals = self.cpu_thermals();
+        snapshot.cpu_temp_c = thermals.cpu_temp_c;
+        snapshot.cpu_critical_margin_c = thermals.cpu_critical_margin_c;
+        snapshot.cpu_critical_margin_partial = thermals.cpu_critical_margin_partial;
 
         // --- pressure stall information -------------------------------------
         snapshot.psi_cpu_some_avg10 = read_psi("/proc/pressure/cpu", &mut self.buffer);
         snapshot.psi_io_some_avg10 = read_psi("/proc/pressure/io", &mut self.buffer);
         snapshot.psi_mem_some_avg10 = read_psi("/proc/pressure/memory", &mut self.buffer);
 
-        // --- I/O rates -------------------------------------------------------
-        let now = std::time::Instant::now();
-        let current_io = read_io_totals(self.sector_bytes, &mut self.buffer);
-        if let Some((previous, at)) = self.previous_io {
-            let elapsed = now.duration_since(at).as_secs_f64();
-            if elapsed > 0.0 {
-                let rate = |current: u64, previous: u64| {
-                    (current.saturating_sub(previous) as f64 / elapsed) as u64
-                };
-                snapshot.disk_read_bytes_per_s =
-                    rate(current_io.disk_read_bytes, previous.disk_read_bytes);
-                snapshot.disk_write_bytes_per_s =
-                    rate(current_io.disk_write_bytes, previous.disk_write_bytes);
-                snapshot.net_rx_bytes_per_s = rate(current_io.net_rx_bytes, previous.net_rx_bytes);
-                snapshot.net_tx_bytes_per_s = rate(current_io.net_tx_bytes, previous.net_tx_bytes);
-            }
-        }
-        self.previous_io = Some((current_io, now));
+        self.io.sample(&mut self.buffer, &mut snapshot);
 
         snapshot
     }
@@ -317,10 +532,14 @@ impl TelemetrySampler {
 
 /// Resolves the cheapest working frequency source for this host.
 fn resolve_frequency_source() -> FrequencySource {
-    if crate::read_parse::<f64>(crate::cpu::SCALING_CUR_FREQ).is_some() {
-        FrequencySource::Cpufreq
-    } else if crate::cpu::cpuinfo_mhz().is_some() {
-        FrequencySource::CpuInfo
+    let Some(cpu) = crate::cpu::frequency_cpu() else {
+        return FrequencySource::Unavailable;
+    };
+    let path = crate::cpu::scaling_cur_freq(cpu);
+    if crate::read_parse::<f64>(&path).is_some_and(|v| v.is_finite() && v > 0.0) {
+        FrequencySource::Cpufreq(path)
+    } else if crate::cpu::cpuinfo_mhz(cpu).is_some() {
+        FrequencySource::CpuInfo(cpu)
     } else {
         FrequencySource::Unavailable
     }
@@ -331,11 +550,11 @@ fn resolve_frequency_source() -> FrequencySource {
 /// Many virtualised hosts expose no thermal zone at all, so an empty list is
 /// the correct and common answer - and must be reported as "not observable",
 /// never as 0 degrees.
-fn resolve_thermal_zones() -> Vec<PathBuf> {
+fn resolve_thermal_zones() -> Vec<ThermalSource> {
+    let mut zones = package_sensors(std::path::Path::new("/sys/class/hwmon"));
     let Ok(entries) = std::fs::read_dir("/sys/class/thermal") else {
-        return Vec::new();
+        return zones;
     };
-    let mut zones = Vec::new();
     for entry in entries.filter_map(Result::ok) {
         if !entry
             .file_name()
@@ -353,10 +572,127 @@ fn resolve_thermal_zones() -> Vec<PathBuf> {
             || zone_type.contains("x86")
             || zone_type.contains("soc")
         {
-            zones.push(entry.path().join("temp"));
+            zones.push(ThermalSource::Zone(entry.path().join("temp")));
         }
     }
     zones
+}
+
+fn valid_millicelsius(path: &Path, minimum: i32) -> Option<i32> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|v| (minimum..=150_000).contains(v))
+}
+
+fn optional_flag(path: &Path, expected: &str) -> bool {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => raw.trim() == expected,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+impl ThermalSource {
+    fn read(&self) -> (Option<i32>, Option<i32>) {
+        match self {
+            Self::Zone(path) => (valid_millicelsius(path, 1), None),
+            Self::Package {
+                input,
+                critical,
+                driver,
+                expected_driver,
+                label,
+                expected_label,
+                fault,
+                enabled,
+            } => {
+                // hwmon numbers can be reused after a device disappears.
+                let unchanged = |path: &Path, expected: &str| {
+                    std::fs::read_to_string(path).is_ok_and(|v| v.trim() == expected)
+                };
+                if !unchanged(driver, expected_driver)
+                    || !unchanged(label, expected_label)
+                    || !optional_flag(fault, "0")
+                    || !optional_flag(enabled, "1")
+                {
+                    return (None, None);
+                }
+                // Keep a negative margin when the input exceeds the limit.
+                // Reject sentinel and whole-degree limits on this millidegree ABI.
+                (
+                    valid_millicelsius(input, 1),
+                    valid_millicelsius(critical, 40_000),
+                )
+            }
+        }
+    }
+}
+
+/// Resolve both paths from a single device and channel stem. A Tctl
+/// threshold is not a Tdie threshold, even when both belong to one die.
+fn package_sensors(root: &Path) -> Vec<ThermalSource> {
+    let mut inputs = Vec::new();
+    let Ok(devices) = std::fs::read_dir(root) else {
+        return inputs;
+    };
+    for device in devices.flatten() {
+        let dir = device.path();
+        let driver = dir.join("name");
+        let Ok(name) = std::fs::read_to_string(&driver) else {
+            continue;
+        };
+        let name = name.trim();
+        if !matches!(name, "coretemp" | "k10temp" | "zenpower") {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in files.flatten() {
+            let file = entry.file_name();
+            let Some(stem) = file.to_str().and_then(|s| s.strip_suffix("_label")) else {
+                continue;
+            };
+            let Some(index) = stem.strip_prefix("temp") else {
+                continue;
+            };
+            if index.starts_with('0')
+                || !index.bytes().all(|b| b.is_ascii_digit())
+                || index.parse::<u16>().is_err()
+            {
+                continue;
+            }
+            let Ok(label) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            let label = label.trim();
+            let selected = match name {
+                "coretemp" => {
+                    index == "1"
+                        && label.strip_prefix("Package id ").is_some_and(|n| {
+                            n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok()
+                        })
+                }
+                "k10temp" => index == "2" && label == "Tdie",
+                _ => label == "Tdie",
+            };
+            if selected {
+                inputs.push(ThermalSource::Package {
+                    input: dir.join(format!("{stem}_input")),
+                    critical: dir.join(format!("{stem}_crit")),
+                    label: entry.path(),
+                    expected_label: label.to_string(),
+                    driver: driver.clone(),
+                    expected_driver: name.to_string(),
+                    fault: dir.join(format!("{stem}_fault")),
+                    enabled: dir.join(format!("{stem}_enable")),
+                });
+            }
+        }
+    }
+    inputs
 }
 
 fn read_cpu_totals(buffer: &mut String) -> Option<CpuTotals> {
@@ -380,54 +716,8 @@ fn read_cpu_totals(buffer: &mut String) -> Option<CpuTotals> {
         idle: fields[3],
         iowait: fields[4],
         steal: fields[7],
-        total: fields.iter().sum(),
+        total: fields.into_iter().try_fold(0u64, u64::checked_add)?,
     })
-}
-
-/// This process's cumulative user+system time, in the same USER_HZ jiffies
-/// `/proc/stat` uses.
-///
-/// `utime` and `stime` are summed over every thread in the process, which is
-/// what makes the machine-minus-self subtraction hold for a benchmark that runs
-/// its workloads on a thread pool.
-///
-/// **Reaped children are included**, via `cutime`/`cstime`. They were excluded
-/// on the grounds that no module forks - true when this was written, and false
-/// the moment `php.runtime` shipped. A module that measures an interpreter by
-/// executing it does all of its work in child processes, so excluding them made
-/// the runtime load ceiling see the benchmark's own workload as somebody else's
-/// and degrade every single run.
-///
-/// The kernel only folds a child's time into these fields when it is *reaped*,
-/// so the attribution arrives in one lump at `wait()` rather than as the child
-/// runs. That makes a single sample understate external load and the next one
-/// overstate it. Both are absorbed by the guard's twenty-consecutive-sample
-/// requirement, and the direction of the residual error is toward *under*
-/// reporting contention - the safe one for a guard that stops runs.
-fn read_self_cpu_jiffies(buffer: &mut String) -> Option<u64> {
-    if !read_into("/proc/self/stat", buffer) {
-        return None;
-    }
-    // The `comm` field is the executable name in parentheses and may itself
-    // contain spaces and parentheses, so field 3 onwards is found from the
-    // *last* `)`, never by splitting the whole line on whitespace.
-    let after_comm = &buffer[buffer.rfind(')')? + 1..];
-    let mut fields = after_comm.split_whitespace();
-    // state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt
-    // are fields 3..=13; then utime 14, stime 15, cutime 16, cstime 17.
-    let utime: u64 = fields.nth(11)?.parse().ok()?;
-    let stime: u64 = fields.next()?.parse().ok()?;
-    // Children's fields are signed in the kernel's own format and can be
-    // negative in exotic cases, which parse as an error here and are treated as
-    // zero rather than as a wrapped enormous number.
-    let cutime: u64 = fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let cstime: u64 = fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    Some(
-        utime
-            .saturating_add(stime)
-            .saturating_add(cutime)
-            .saturating_add(cstime),
-    )
 }
 
 /// Reads the `some ... avg10=` value from a PSI file.
@@ -442,77 +732,464 @@ fn read_psi(path: &str, buffer: &mut String) -> Option<f64> {
         .find_map(|token| token.strip_prefix("avg10=")?.parse().ok())
 }
 
-fn read_io_totals(sector_bytes: u64, buffer: &mut String) -> IoTotals {
-    let mut totals = IoTotals::default();
-
-    if read_into("/proc/diskstats", buffer) {
-        for line in buffer.lines() {
-            // Fields are taken positionally off the iterator rather than
-            // collected: a busy host has dozens of block devices and this runs
-            // once a second for the whole run.
-            let mut fields = line.split_whitespace();
-            let Some(name) = fields.nth(2) else { continue };
-            if !is_whole_storage_device(name) {
-                continue;
-            }
-            // From `name`: reads_completed, reads_merged, sectors_read.
-            let sectors_read: u64 = fields.nth(2).and_then(|v| v.parse().ok()).unwrap_or(0);
-            // Then: ms_reading, writes_completed, writes_merged, sectors_written.
-            let sectors_written: u64 = fields.nth(3).and_then(|v| v.parse().ok()).unwrap_or(0);
-            totals.disk_read_bytes = totals
-                .disk_read_bytes
-                .saturating_add(sectors_read.saturating_mul(sector_bytes));
-            totals.disk_write_bytes = totals
-                .disk_write_bytes
-                .saturating_add(sectors_written.saturating_mul(sector_bytes));
-        }
-    }
-
-    if read_into("/proc/net/dev", buffer) {
-        for line in buffer.lines().skip(2) {
-            let Some((iface, counters)) = line.split_once(':') else {
-                continue;
-            };
-            if iface.trim() == "lo" {
-                continue;
-            }
-            let mut values = counters.split_whitespace();
-            let rx: u64 = values.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            // rx: bytes packets errs drop fifo frame compressed multicast,
-            // then tx bytes.
-            let tx: u64 = values.nth(7).and_then(|v| v.parse().ok()).unwrap_or(0);
-            totals.net_rx_bytes = totals.net_rx_bytes.saturating_add(rx);
-            totals.net_tx_bytes = totals.net_tx_bytes.saturating_add(tx);
-        }
-    }
-
-    totals
-}
-
-/// Whole block devices only: partitions double-count their parent, and
-/// loop/ram devices are not the machine's storage.
-fn is_whole_storage_device(name: &str) -> bool {
-    if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") {
-        return false;
-    }
-    let is_partition = name.chars().last().is_some_and(|c| c.is_ascii_digit())
-        && !name.starts_with("nvme")
-        && !name.starts_with("md")
-        && !name.starts_with("dm-");
-    let is_nvme_partition = name.starts_with("nvme") && name.contains('p');
-    !is_partition && !is_nvme_partition
-}
-
 #[cfg(test)]
 // In tests, `unwrap`/`expect` panicking *is* the failure signal.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
 
+    struct Clock {
+        cpu: CpuAccounting,
+        at: std::time::Instant,
+        online_cpus: u32,
+    }
+
+    impl Clock {
+        fn new(online_cpus: u32) -> Self {
+            Self {
+                cpu: CpuAccounting::default(),
+                at: std::time::Instant::now(),
+                online_cpus,
+            }
+        }
+
+        fn sample(&mut self, machine: Option<CpuTotals>, ticks: Option<u64>) -> TelemetrySnapshot {
+            self.at += std::time::Duration::from_secs(1);
+            self.cpu.sample(
+                machine,
+                ticks.map(|ticks| ProcessTime {
+                    at: self.at,
+                    ticks,
+                    online_cpus: self.online_cpus,
+                    ticks_per_second: 100,
+                }),
+            )
+        }
+    }
+
+    #[test]
+    fn a_tick_deficit_must_not_erase_a_seven_percent_peer() {
+        let mut cpu = Clock::new(2);
+        cpu.sample(Some(CpuTotals::default()), Some(0));
+        // One second, two CPUs at 100 Hz. The machine supplied 176 ticks.
+        // The agent spent 111 ticks of the nominal 200 on its own work.
+        let tick = cpu.sample(
+            Some(CpuTotals {
+                total: 176,
+                idle: 66,
+                ..Default::default()
+            }),
+            Some(111),
+        );
+        assert_eq!(tick.cpu_busy_pct, 62.5);
+        assert_eq!(tick.cpu_external_busy_pct, 7.0);
+    }
+
+    #[test]
+    fn the_exact_load_thresholds_do_not_round_down_or_change_with_cadence() {
+        let time = CpuTimeInterval {
+            total_ticks: 200,
+            busy_ticks: 130,
+            process_ticks: 110,
+            steal_ticks: 0,
+            iowait_ticks: 0,
+            elapsed_ns: 1_000_000_000,
+            online_cpus: 2,
+            ticks_per_second: 100,
+        };
+        for (busy_ticks, pct) in [(130, 10.0), (190, 40.0)] {
+            let sample = CpuTimeInterval { busy_ticks, ..time };
+            assert_eq!(residual_pct(sample), Some(pct));
+            assert_eq!(
+                residual_pct(CpuTimeInterval {
+                    elapsed_ns: 500_000_000,
+                    process_ticks: 55,
+                    ..sample
+                }),
+                Some(pct)
+            );
+            assert_eq!(
+                residual_pct(CpuTimeInterval {
+                    ticks_per_second: 250,
+                    process_ticks: 275,
+                    ..sample
+                }),
+                Some(pct)
+            );
+        }
+        for bad in [
+            CpuTimeInterval {
+                online_cpus: 0,
+                ..time
+            },
+            CpuTimeInterval {
+                elapsed_ns: 0,
+                ..time
+            },
+            CpuTimeInterval {
+                total_ticks: 0,
+                ..time
+            },
+            CpuTimeInterval {
+                ticks_per_second: 0,
+                ..time
+            },
+            CpuTimeInterval {
+                total_ticks: u64::MAX,
+                elapsed_ns: u64::MAX,
+                online_cpus: u32::MAX,
+                ..time
+            },
+        ] {
+            assert_eq!(residual_pct(bad), None);
+        }
+    }
+
+    #[test]
+    fn a_clock_reset_or_cpu_count_change_disables_only_the_affected_delta() {
+        let mut clock = Clock::new(2);
+        let machine = |n| {
+            Some(CpuTotals {
+                total: n,
+                ..Default::default()
+            })
+        };
+        clock.sample(machine(0), Some(0));
+        clock.online_cpus = 1;
+        let first = clock.sample(machine(100), Some(60));
+        assert!(
+            first.cpu_external_unavailable && first.cpu_time.is_none() && !first.cpu_unavailable
+        );
+        clock.at -= std::time::Duration::from_secs(1);
+        assert!(
+            clock
+                .sample(machine(200), Some(120))
+                .cpu_external_unavailable
+        );
+        let clean = clock.sample(machine(300), Some(180));
+        assert_eq!(clean.cpu_external_busy_pct, 40.0);
+        assert_eq!(clean.cpu_time.unwrap().elapsed_ns, 1_000_000_000);
+    }
+
+    #[test]
+    fn interpreter_time_is_charged_in_the_interval_where_it_was_spent() {
+        // Every interval has 100 ticks, 80 busy, 60 for the benchmark.
+        // In the third interval wait(2) transfers 180 ticks to the agent.
+        let mut cpu = Clock::new(1);
+        let mut residuals = Vec::new();
+        let tracker = InterpreterCpu::default();
+        for (i, (parent, live)) in [(10, None), (10, Some(60)), (10, Some(120)), (190, None)]
+            .into_iter()
+            .enumerate()
+        {
+            if i == 1 {
+                tracker.started(42);
+            } else if i == 3 {
+                tracker.reaping();
+                tracker.finished();
+            }
+            let current = tracker.total(|pid| match pid {
+                None => Some(parent),
+                Some(42) => live,
+                _ => panic!("an unrelated PID was read"),
+            });
+            let snapshot = cpu.sample(
+                Some(CpuTotals {
+                    total: (i as u64 + 1) * 100,
+                    idle: i as u64 * 20,
+                    ..Default::default()
+                }),
+                current,
+            );
+            if i > 0 {
+                assert!(!snapshot.cpu_external_unavailable, "{live:?}");
+                residuals.push(snapshot.cpu_external_busy_pct);
+            }
+        }
+        assert_eq!(residuals, [20.0, 20.0, 20.0]);
+    }
+
+    #[test]
+    fn a_missing_interpreter_tick_cannot_reset_the_residual_to_zero_on_recovery() {
+        let tracker = InterpreterCpu::default();
+        tracker.started(42);
+        let mut cpu = Clock::new(1);
+        let mut read = |i: u64, ticks: Option<u64>| {
+            let machine = CpuTotals {
+                total: (i + 1) * 100,
+                idle: i * 20,
+                ..Default::default()
+            };
+            let process = tracker.total(|pid| if pid.is_some() { ticks } else { Some(10) });
+            cpu.sample(Some(machine), process)
+        };
+        assert!(read(0, Some(0)).cpu_external_unavailable);
+        assert_eq!(read(1, Some(60)).cpu_external_busy_pct, 20.0);
+        for tick in [read(2, None), read(3, Some(180))] {
+            assert_eq!(tick.cpu_busy_pct, 80.0);
+            assert!(tick.cpu_external_unavailable);
+            assert!(!tick.cpu_unavailable);
+        }
+        let clean = read(4, Some(240));
+        assert!(!clean.cpu_external_unavailable);
+        assert_eq!(clean.cpu_external_busy_pct, 20.0);
+        assert!(tracker.incomplete());
+    }
+
+    #[test]
+    fn cpu_gaps_keep_watchdog_counters_aligned_and_disclose_the_span() {
+        let mut cpu = Clock::new(1);
+        let counter = |total, steal| {
+            Some(CpuTotals {
+                total,
+                steal,
+                ..Default::default()
+            })
+        };
+        assert!(cpu.sample(counter(100, 0), Some(10)).cpu_unavailable);
+        let missing = cpu.sample(None, Some(70));
+        assert!(missing.cpu_unavailable && missing.cpu_external_unavailable);
+        assert_eq!(missing.cpu_interval_ticks, None);
+        let recovered = cpu.sample(counter(300, 50), Some(110));
+        assert_eq!(recovered.cpu_interval_ticks, Some(2));
+        assert_eq!(recovered.cpu_steal_pct, 25.0);
+        assert!(!recovered.cpu_external_unavailable);
+        assert_eq!(recovered.cpu_external_busy_pct, 25.0);
+        let clean = cpu.sample(counter(400, 50), None);
+        assert_eq!(clean.cpu_interval_ticks, Some(1));
+        assert_eq!(clean.cpu_steal_pct, 0.0);
+        assert!(clean.cpu_external_unavailable);
+        assert!(
+            cpu.sample(counter(500, 50), Some(120))
+                .cpu_external_unavailable
+        );
+        assert_eq!(
+            cpu.sample(counter(600, 50), Some(130))
+                .cpu_external_busy_pct,
+            90.0
+        );
+    }
+
+    #[test]
+    fn invalid_cpu_deltas_rebase_instead_of_reporting_zero_load() {
+        let mut cpu = CpuAccounting::default();
+        let prior = CpuTotals {
+            total: 100,
+            iowait: 20,
+            ..Default::default()
+        };
+        for next in [
+            CpuTotals {
+                total: 120,
+                iowait: 19,
+                ..prior
+            },
+            CpuTotals {
+                total: 110,
+                steal: 20,
+                ..prior
+            },
+            CpuTotals { total: 99, ..prior },
+            prior,
+        ] {
+            cpu.sample(Some(prior), None);
+            let reset = cpu.sample(Some(next), None);
+            assert!(reset.cpu_unavailable);
+            assert!(reset.cpu_interval_ticks.is_none());
+            let fresh = cpu.sample(
+                Some(CpuTotals {
+                    total: next.total + 100,
+                    ..next
+                }),
+                None,
+            );
+            assert_eq!(fresh.cpu_interval_ticks, Some(1));
+        }
+    }
+
+    #[test]
+    fn a_sampled_budget_keeps_the_full_chain_and_an_explicit_unknown_state() {
+        use crate::cpu::{CpuBudget, CpuQuota};
+        let mut sampler = TelemetrySampler::new();
+        assert_eq!(sampler.cpu_budget(), (CpuQuota::Unresolved, &[][..]));
+        sampler.sampled_budgets = Some(Vec::new());
+        assert_eq!(sampler.cpu_budget(), (CpuQuota::NoVisibleLimit, &[][..]));
+        let leaf = CpuBudget {
+            quota_us: 200_000,
+            period_us: 100_000,
+            burst_us: Some(0),
+        };
+        let parent = CpuBudget {
+            quota_us: 750_000,
+            period_us: 500_000,
+            burst_us: None,
+        };
+        sampler.sampled_budgets = Some(vec![leaf, parent]);
+        assert_eq!(
+            sampler.cpu_budget(),
+            (CpuQuota::Limited(1.5), &[leaf, parent][..])
+        );
+    }
+
+    #[test]
+    fn cgroup_cpu_deltas_keep_missing_quota_counters_distinct_from_zero() {
+        let before = CgroupTotals::parse(
+            "usage_usec 100\nnr_periods 4\nnr_throttled 3\nthrottled_usec 30\n",
+        )
+        .unwrap();
+        let after = CgroupTotals::parse(
+            "usage_usec 3100\nnr_periods 8\nnr_throttled 5\nthrottled_usec 3030\n",
+        )
+        .unwrap();
+        let delta = after.delta(before, 1000).unwrap();
+        assert_eq!(delta.usage_usec, 3000);
+        assert_eq!(delta.periods, Some(4));
+        assert_eq!(delta.throttled_periods, Some(2));
+        assert_eq!(delta.throttled_usec, Some(3000));
+        assert!(before.delta(after, 1000).is_none());
+        assert!(after.delta(before, 0).is_none());
+        let partial = CgroupTotals::parse("usage_usec 200\nuser_usec 120\n").unwrap();
+        assert_eq!(partial.delta(before, 200).unwrap().throttled_usec, None);
+        assert!(CgroupTotals::parse("usage_usec broken").is_none());
+        assert!(CgroupTotals::parse("usage_usec 1\nusage_usec 2").is_none());
+    }
+
+    #[test]
+    fn hwmon_margins_match_channels_and_refresh_before_sampling() {
+        use std::fs::{create_dir, remove_file, write};
+        let root =
+            std::env::temp_dir().join(darcbench_protocol::RunId::try_new().unwrap().as_str());
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&root).unwrap();
+        for (id, input, critical) in [(0, "85000", "100000"), (1, "84000", "88000")] {
+            let dir = root.join(format!("hwmon{id}"));
+            create_dir(&dir).unwrap();
+            write(dir.join("name"), "coretemp").unwrap();
+            write(dir.join("temp1_label"), format!("Package id {id}")).unwrap();
+            write(dir.join("temp1_input"), input).unwrap();
+            write(dir.join("temp1_crit"), critical).unwrap();
+        }
+        let amd = root.join("hwmon2");
+        create_dir(&amd).unwrap();
+        for (name, raw) in [
+            ("name", "k10temp"),
+            ("temp1_label", "Tctl"),
+            ("temp1_input", "101000"),
+            ("temp1_crit", "80000"),
+            ("temp2_label", "Tdie"),
+            ("temp2_input", "81000"),
+            ("temp2_max", "82000"),
+            ("temp2_crit_hyst", "83000"),
+            ("temp2_crit", "90000"),
+        ] {
+            write(amd.join(name), raw).unwrap();
+        }
+        let sampler = TelemetrySampler {
+            cpu: CpuAccounting::default(),
+            previous_cgroup: None,
+            sampled_budgets: None,
+            io: io::IoSampler::default(),
+            frequency: FrequencySource::Unavailable,
+            thermal_zones: package_sensors(&root),
+            buffer: String::new(),
+        };
+        assert_eq!(sampler.thermal_zones.len(), 3);
+        assert_eq!(
+            sampler.cpu_thermals(),
+            CpuThermals {
+                cpu_temp_c: Some(85.0),
+                cpu_critical_margin_c: Some(4.0),
+                cpu_critical_margin_partial: false,
+            }
+        );
+        remove_file(amd.join("temp2_crit")).unwrap();
+        let status = sampler.cpu_thermals();
+        assert_eq!(status.cpu_critical_margin_c, Some(4.0));
+        assert!(status.cpu_critical_margin_partial);
+        let package = root.join("hwmon1");
+        write(package.join("temp1_input"), "88500").unwrap();
+        assert_eq!(sampler.cpu_thermals().cpu_critical_margin_c, Some(-0.5));
+        write(package.join("temp1_fault"), "1").unwrap();
+        assert_eq!(sampler.cpu_thermals().cpu_critical_margin_c, Some(15.0));
+        write(package.join("temp1_fault"), "0").unwrap();
+        for value in ["88", "0", "-88000", "NaN", "150001", "88000.0"] {
+            write(package.join("temp1_crit"), value).unwrap();
+            assert_eq!(sampler.cpu_thermals().cpu_critical_margin_c, Some(15.0));
+        }
+        write(package.join("temp1_crit"), "88500").unwrap();
+        assert_eq!(sampler.cpu_thermals().cpu_critical_margin_c, Some(0.0));
+        write(package.join("temp1_enable"), "0").unwrap();
+        write(root.join("hwmon0/temp1_label"), "Core 0").unwrap();
+        assert_eq!(sampler.cpu_thermals().cpu_critical_margin_c, None);
+        assert_eq!(sampler.cpu_temperature(), Some(81.0));
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(sampler.cpu_thermals().cpu_critical_margin_partial);
+        assert_eq!(sampler.cpu_temperature(), None);
+    }
+
+    #[test]
+    fn hwmon_missing_fields_are_omitted_when_reserializing_older_snapshots() {
+        let baseline = serde_json::to_value(TelemetrySnapshot::default()).unwrap();
+        for field in ["cpu_critical_margin_c", "cpu_critical_margin_partial"] {
+            assert!(baseline.get(field).is_none());
+        }
+        let mut restored: TelemetrySnapshot = serde_json::from_value(baseline.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&restored).unwrap(), baseline);
+        restored.cpu_critical_margin_c = Some(-1.5);
+        restored.cpu_critical_margin_partial = true;
+        let value = serde_json::to_value(&restored).unwrap();
+        assert_eq!(value["cpu_critical_margin_c"], -1.5);
+        assert_eq!(value["cpu_critical_margin_partial"], true);
+    }
+
+    #[test]
+    fn hwmon_selects_the_hottest_package_and_excludes_unrelated_sensors() {
+        let root =
+            std::env::temp_dir().join(darcbench_protocol::RunId::try_new().unwrap().as_str());
+        std::fs::create_dir(&root).unwrap();
+        for (i, (driver, label, value)) in [
+            ("coretemp", "Package id 0", "37500"),
+            ("coretemp", "Package id 1", "43500"),
+            ("coretemp", "Core 12", "50000"),
+            ("k10temp", "Tdie", "38500"),
+            ("k10temp", "Tctl", "80000"),
+            ("nvme", "Package id 0", "89000"),
+            ("coretemp", "Package id 2", "999000"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let device = root.join(format!("hwmon{i}"));
+            std::fs::create_dir(&device).unwrap();
+            let (label_path, input_path) = if label == "Tdie" {
+                ("temp2_label", "temp2_input")
+            } else {
+                ("temp1_label", "temp1_input")
+            };
+            for (name, raw) in [("name", driver), (label_path, label), (input_path, value)] {
+                std::fs::write(device.join(name), raw).unwrap();
+            }
+        }
+        let mut sampler = TelemetrySampler::new();
+        sampler.thermal_zones = package_sensors(&root);
+        assert_eq!(sampler.thermal_zones.len(), 4);
+        assert_eq!(sampler.cpu_temperature(), Some(43.5));
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(sampler.cpu_temperature(), None);
+    }
+
     #[test]
     fn first_sample_has_no_rates_second_sample_does() {
         let mut sampler = TelemetrySampler::new();
         let first = sampler.sample();
+        assert!(first.cpu_unavailable && first.cpu_external_unavailable);
+        assert!(first.disk_unavailable && first.net_unavailable);
+        assert!(first.cgroup_cpu.is_none());
         assert_eq!(
             first.disk_read_bytes_per_s, 0,
             "no previous reading to diff against"
@@ -558,7 +1235,7 @@ mod tests {
     #[test]
     fn host_capabilities_are_resolved_once_not_per_sample() {
         let sampler = TelemetrySampler::new();
-        let resolved = sampler.frequency;
+        let resolved = sampler.frequency.clone();
         let zones = sampler.thermal_zones.clone();
 
         let mut sampler = sampler;
@@ -604,22 +1281,6 @@ mod tests {
         }
         assert_eq!(fields.iter().sum::<u64>(), 360);
         assert_eq!((fields[3], fields[4], fields[7]), (40, 50, 80));
-    }
-
-    #[test]
-    fn only_whole_block_devices_are_counted() {
-        for whole in ["sda", "nvme0n1", "vda", "md0", "dm-0"] {
-            assert!(
-                is_whole_storage_device(whole),
-                "`{whole}` is a whole device"
-            );
-        }
-        for skip in ["sda1", "nvme0n1p2", "vda3", "loop0", "ram0", "zram0"] {
-            assert!(
-                !is_whole_storage_device(skip),
-                "`{skip}` must not be double-counted"
-            );
-        }
     }
 
     /// The whole point of the external figure: this process's own load must
@@ -693,7 +1354,7 @@ mod tests {
     }
 
     #[test]
-    fn self_cpu_jiffies_are_monotonic_and_survive_a_comm_with_spaces() {
+    fn self_cpu_jiffies_are_monotonic() {
         let mut buffer = String::new();
         let first = read_self_cpu_jiffies(&mut buffer).expect("/proc/self/stat is real");
         let mut acc = 0u64;
@@ -703,22 +1364,6 @@ mod tests {
         assert!(acc > 0);
         let second = read_self_cpu_jiffies(&mut buffer).expect("/proc/self/stat is real");
         assert!(second >= first, "cumulative CPU time cannot go backwards");
-
-        // A process named `(evil) 1 2 3 4 5 6 7 8 9 10 11 12` would break any
-        // parser that split the whole line on whitespace: the fake fields sit
-        // where the real ones are expected. Parsing from the last `)` is what
-        // makes the offsets hold.
-        let mut hostile =
-            String::from("7 ((evil) 1 2 3 4 5 6 7 8 9 10 11 12) S 1 7 7 0 -1 0 0 0 0 0 ");
-        // Fields 14..=17 of the real record: utime, stime, cutime, cstime.
-        hostile.push_str("111 222 33 44 20 0 1 0 0");
-        let after_comm = &hostile[hostile.rfind(')').unwrap() + 1..];
-        let mut fields = after_comm.split_whitespace();
-        let utime: u64 = fields.nth(11).unwrap().parse().unwrap();
-        let stime: u64 = fields.next().unwrap().parse().unwrap();
-        let cutime: u64 = fields.next().unwrap().parse().unwrap();
-        let cstime: u64 = fields.next().unwrap().parse().unwrap();
-        assert_eq!((utime, stime, cutime, cstime), (111, 222, 33, 44));
     }
 
     #[test]

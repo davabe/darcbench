@@ -29,15 +29,27 @@ function run(id: string, finishedAt: string, overrides: Partial<RunListEntry> = 
 }
 
 function delta(metric_key: string, ratio: number, baseline = 100, candidate = 100): MetricDelta {
-  return { module: 'cpu.mixed', metric_key, unit: 'MB/s', baseline, candidate, ratio };
+  return { module: 'cpu.mixed', metric_key, unit: 'MB/s', baseline, candidate, ratio, change_available: true };
 }
 
 function comparison(overrides: Partial<RunComparison> = {}): RunComparison {
+  const base = {
+    profile: 'standard',
+    workload_profile: 'standard',
+    cycle_target_minutes: null,
+    uncalibrated: true,
+    total_is_standard: true,
+    scoring_model: 'dbs/0.2.0-dev',
+    result_state: 'self_reported' as const,
+  };
   return {
-    baseline: { run_id: 'run_old', profile: 'standard', finished_at: '2026-10-01T00:00:00Z', total_score: 1000 },
-    candidate: { run_id: 'run_new', profile: 'standard', finished_at: '2026-10-02T00:00:00Z', total_score: 900 },
+    baseline: { ...base, run_id: 'run_old', finished_at: '2026-10-01T00:00:00Z', total_score: 1000 },
+    candidate: { ...base, run_id: 'run_new', finished_at: '2026-10-02T00:00:00Z', total_score: 900 },
     comparable: true,
+    comparability_status: 'comparable',
     incomparable_reasons: [],
+    comparability_unknown_reasons: [],
+    web_latency: { baseline: null, candidate: null },
     metrics: [],
     unmatched: [],
     ...overrides,
@@ -156,6 +168,60 @@ describe('a comparison', () => {
     expect(rows[0]?.textContent).toContain('-50.0%');
     expect(rows[0]?.textContent).toContain('worse');
     expect(screen.getByText(/1 better/).textContent).toContain('4 metrics lined up — 1 better, 2 worse, 1 unchanged');
+    expect(screen.queryByText(/same machine/i)).toBeNull();
+    expect(screen.getByText(/without testing statistical significance/)).toBeTruthy();
+  });
+
+  it('keeps unequal Web offers out of the ranking and the tally', async () => {
+    const load = { offered_rate_per_s: 500, load_share: 0.25, successes_min: 148, successes_max: 150 };
+    await compareWith(comparison({
+      web_latency: {
+        baseline: load,
+        candidate: { ...load, offered_rate_per_s: 625, successes_min: 187, successes_max: 187 },
+      },
+      metrics: [
+        { ...delta('latency.small_p99', 0.25, 1, 4), module: 'web.static', unit: 'ms', change_available: false },
+        { ...delta('requests.small_keepalive', 1.25, 2000, 2500), module: 'web.static', unit: 'req/s' },
+      ],
+    }));
+    expect(screen.getByText(/500.00 requests\/s/).textContent).toContain('148–150 successes');
+    expect(screen.getByText(/625.00 requests\/s/).textContent).toContain('187 successes');
+    expect(screen.getByText(/matching offered rates/i)).toBeTruthy();
+    expect(screen.getByText(/1 better/).textContent).toContain('0 worse, 0 unchanged');
+    const rows = within(screen.getByRole('table')).getAllByRole('row').slice(1);
+    expect(rows[0]?.textContent).toContain('+25.0%');
+    expect(rows[1]?.textContent).toContain('latency.small_p99');
+    expect(rows[1]?.textContent).toContain('—');
+    expect(rows[1]?.textContent).not.toContain('-75.0%');
+  });
+
+  it('does not round distinct offers to the same displayed rate', async () => {
+    const load = { offered_rate_per_s: 500.001, load_share: 0.25, successes_min: 150, successes_max: 150 };
+    await compareWith(comparison({
+      web_latency: { baseline: load, candidate: { ...load, offered_rate_per_s: 500.002 } },
+      metrics: [{ ...delta('latency.small_mean', 0.7), module: 'web.static', change_available: false }],
+    }));
+    expect(screen.getByText(/500\.001 requests\/s/)).toBeTruthy();
+    expect(screen.getByText(/500\.002 requests\/s/)).toBeTruthy();
+  });
+
+  it('keeps an unverified Web offer unknown instead of inferring it from capacity', async () => {
+    await compareWith(comparison({
+      metrics: [{ ...delta('latency.small_mean', 1.5), module: 'web.static', change_available: false }],
+    }));
+    expect(screen.getByText(/Baseline offer unavailable/)).toBeTruthy();
+    expect(screen.getByText(/Candidate offer unavailable/)).toBeTruthy();
+    expect(screen.queryByText('+50.0%')).toBeNull();
+  });
+
+  it('shows an eligible latency change at the same verified offer', async () => {
+    const load = { offered_rate_per_s: 500, load_share: 0.25, successes_min: 149, successes_max: 150 };
+    await compareWith(comparison({
+      web_latency: { baseline: load, candidate: load },
+      metrics: [{ ...delta('latency.small_p99', 1.5, 3, 2), module: 'web.static', unit: 'ms' }],
+    }));
+    expect(screen.getAllByText(/500.00 requests\/s/)).toHaveLength(2);
+    expect(screen.getByText('+50.0%')).toBeTruthy();
   });
 
   // A change that displays as 0.0% must not be captioned as a finding.
@@ -175,15 +241,33 @@ describe('a comparison', () => {
 
     const table = screen.getByRole('table');
     expect(within(table).getAllByText('0.4100')).toHaveLength(2);
-    expect(within(table).getAllByText('12400')).toHaveLength(2);
-    expect(within(table).getAllByText('1.50e-5')).toHaveLength(2);
+    expect(within(table).getAllByText('12400.0')).toHaveLength(2);
+    expect(within(table).getAllByText('1.500e-5')).toHaveLength(2);
+  });
+
+  it('keeps the raw difference visible when ordinary rounding would hide it', async () => {
+    await compareWith(comparison({ metrics: [delta('tight', 1.003, 1, 1.003)] }));
+    const row = within(screen.getByRole('table')).getAllByRole('row')[1]!;
+    expect(row.textContent).toContain('+0.3%');
+    expect(within(row).getByText('1.003')).toBeTruthy();
   });
 
   it('states why two runs are not directly comparable, above the numbers', async () => {
     await compareWith(
       comparison({
         comparable: false,
+        comparability_status: 'incomparable',
         incomparable_reasons: ['different scoring model'],
+        comparability_unknown_reasons: ['missing path family'],
+        candidate: {
+          ...comparison().candidate,
+          profile: 'custom',
+          workload_profile: 'endurance',
+          cycle_target_minutes: 12,
+          scoring_model: 'dbs/0.1.0-dev',
+          result_state: 'custom',
+          total_is_standard: false,
+        },
         metrics: [delta('a', 1.1)],
       }),
     );
@@ -191,7 +275,34 @@ describe('a comparison', () => {
     const banner = screen.getByRole('note');
     expect(banner.textContent).toContain('Not directly comparable');
     expect(banner.textContent).toContain('different scoring model');
+    expect(banner.textContent).toContain('missing path family');
+    expect(screen.getByText(/endurance · 12 min/)).toBeTruthy();
+    expect(screen.getByText(/dbs\/0\.1\.0-dev/).textContent).toContain('provisional');
+    expect(screen.queryByText('+10.0%')).toBeNull();
+    expect(screen.getByText(/A score change requires comparable runs/)).toBeTruthy();
+    expect(screen.queryByText('better')).toBeNull();
+    expect(screen.queryByText('-10.0%')).toBeNull();
     expect(banner.compareDocumentPosition(screen.getByRole('table')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('does not claim comparability or a total change without shared metrics', async () => {
+    await compareWith(comparison());
+    expect(screen.getByText('Comparability unknown.')).toBeTruthy();
+    expect(screen.queryByText('-10.0%')).toBeNull();
+  });
+
+  it('labels historical comparisons whose workload facts cannot be proven', async () => {
+    await compareWith(
+      comparison({
+        comparable: false,
+        comparability_status: 'unknown',
+        comparability_unknown_reasons: ['cpu.mixed lacks a verified fingerprint'],
+      }),
+    );
+
+    const banner = screen.getByRole('note');
+    expect(banner.textContent).toContain('Comparability unknown');
+    expect(banner.textContent).toContain('lacks a verified fingerprint');
   });
 
   it('names the metrics it could not line up instead of dropping them', async () => {
@@ -218,6 +329,25 @@ describe('a comparison', () => {
   });
 
   // Two selects and a button can outrun a request on a busy machine.
+  it.each(['complete', 'pending'])('invalidates a %s comparison on refresh even with the same IDs', async (stage) => {
+    await renderWithHistory();
+    let answer!: (value: RunComparison) => void;
+    compare.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
+    const result = comparison({ metrics: [delta('stale', 2)] });
+    if (stage === 'complete') {
+      await act(async () => answer(result));
+      expect(screen.getByRole('table')).toBeTruthy();
+    }
+
+    runs.mockResolvedValueOnce(HISTORY.map((r) => ({ ...r, result_state: 'invalid', total_score: null })));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+    await screen.findByRole('button', { name: 'Compare' });
+    if (stage === 'pending') await act(async () => answer(result));
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe('not compared yet');
+  });
+
   it('discards the answer for a pair that is no longer selected', async () => {
     await renderWithHistory([...HISTORY, run('run_third', '2026-09-30T00:00:00Z')]);
     let answer!: (value: RunComparison) => void;

@@ -42,9 +42,16 @@ pub enum CanonicalError {
 
 /// Serialises `value` to canonical bytes.
 pub fn canonical_json<T: Serialize>(value: &T) -> Result<Vec<u8>, CanonicalError> {
+    Ok(serde_json::to_vec(&canonical_value(value)?)?)
+}
+
+/// Normalize a single subtree before writing it in a larger DCJ/1 document.
+pub(crate) fn canonical_value<T: Serialize>(
+    value: &T,
+) -> Result<serde_json::Value, CanonicalError> {
     let json = serde_json::to_value(value)?;
     reject_non_finite(&json)?;
-    Ok(serde_json::to_vec(&json)?)
+    Ok(json)
 }
 
 /// Walks a `Value` rejecting any non-finite number.

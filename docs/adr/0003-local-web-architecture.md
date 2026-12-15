@@ -13,8 +13,11 @@ Plesk or cPanel on ports 80 and 443, and DARCBench must not disturb any of it.
 The agent embeds the built SPA in its own binary and serves it from a
 DARCBench-owned port, bound to `127.0.0.1` by default, behind a 256-bit token.
 
-`crates/darcbench-agent/build.rs` walks `apps/web/dist` and emits an
-`include_bytes!` table. When that directory does not exist, the table is empty
+`crates/darcbench-agent/build.rs` emits an `include_bytes!` table from
+the three public Vite outputs under `apps/web/dist`. As of 0.3.0-rc.1
+the build checks that these are nonempty regular files, refuses symlinks
+in the output layout and ignores unlisted files. When the directory
+does not exist, the table is empty
 and the agent serves a small built-in console instead — so a Rust-only checkout,
 a minimal container image and a distribution package all still produce a working
 agent.

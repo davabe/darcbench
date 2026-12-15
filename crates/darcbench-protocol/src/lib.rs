@@ -24,12 +24,17 @@
 //! report on a *run built from an allow-listed module set*. This is a security
 //! property, not an oversight - see `docs/THREAT-MODEL.md` (T-AGENT-RCE).
 
+pub mod cache;
+pub mod deployment;
 pub mod events;
 pub mod external;
 pub mod ids;
 pub mod metrics;
 pub mod run;
 pub mod stats;
+mod timestamp;
+
+pub use timestamp::Timestamp;
 
 pub use events::{Envelope, Event};
 pub use ids::{ModuleId, ModuleRef, RunId};

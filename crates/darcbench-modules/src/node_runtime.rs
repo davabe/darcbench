@@ -58,25 +58,45 @@
 //! - **TypeScript compilation.** It needs a toolchain this module would have to
 //!   install, which is the thing the methodology says not to fold in.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
-use darcbench_protocol::stats::{outlier_indices, summarize};
+use crate::registry::MetricSpec;
+use darcbench_protocol::metrics::{Warning, WarningCode};
 use darcbench_protocol::ModuleId;
 
-use crate::harness::{calibrate_with, time_reps};
+use crate::harness::{try_calibrate_with, try_calibrate_with_limit};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
-    SafetyClass,
+    RepetitionPolicy, SafetyClass,
 };
 use crate::runtime_exec::{self, Interpreter, ScriptFile};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "3.0.1";
+const FILE_BYTES: u64 = 4096;
+const FILE_OPS: u64 = 8192;
+const MODULE_TREE_LIMIT: u64 = 64 * 1024;
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
 pub const MODULE_ID: &str = "node.runtime";
+
+const STARTUP: MetricSpec = MetricSpec::lower("startup.cold", "ms");
+
+impl Workload {
+    const fn metric(&self) -> MetricSpec {
+        MetricSpec::higher(self.key, "ops/s")
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn metric_specs() -> Vec<MetricSpec> {
+    WORKLOADS
+        .iter()
+        .map(Workload::metric)
+        .chain([STARTUP])
+        .collect()
+}
 
 /// The workload script, compiled into the binary.
 const BENCH_JS: &str = include_str!("../js/bench.cjs");
@@ -166,7 +186,7 @@ const WORKLOADS: &[Workload] = &[
 #[derive(Debug, serde::Deserialize)]
 struct Measurement {
     elapsed_ms: f64,
-    checksum: f64,
+    checksum: u64,
     #[serde(default)]
     heap_used_bytes: u64,
 }
@@ -198,18 +218,17 @@ impl NodeRuntime {
                           start-up, against the runtime the operator installed, with its Node \
                           and V8 versions disclosed."
                     .into(),
+                repetition_policy: RepetitionPolicy::Profiled,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec!["a Node.js binary at an allow-listed, root-owned path".into()],
                 // The script, plus a 64-module tree and the small files the
                 // async workload cycles through.
                 max_bytes_written: 1024 * 1024,
                 max_network_bytes: 0,
-                cleanup: "The workload script and everything it generated are removed when the \
-                          module returns, on every path including cancellation and an error. They \
-                          are not removed on a panic, because the release profile sets \
-                          `panic = \"abort\"` and destructors do not run on abort; the next run \
-                          removes them before writing its own. No configuration is read or \
-                          altered and no Node process outlives the run."
+                cleanup: "Each invocation of the module owns a private scratch directory. The agent \
+                          stops the runtime process group and removes the directory on return, error \
+                          or cancellation. A process abort or power loss can leave a private directory \
+                          that subsequent runs never reuse."
                     .into(),
                 validation: vec![
                     "The runtime must be at an allow-listed path that is root-owned and writable \
@@ -252,9 +271,7 @@ impl NodeRuntime {
                      a web server is one process per core behind a load balancer, which is a \
                      deployment property rather than a machine one."
                         .into(),
-                    "`startup.cold` includes process creation as well as V8 start-up, because \
-                     that is what an invocation without a warm worker actually pays."
-                        .into(),
+                    "`startup.cold` times eight sequential Node.js launches including process creation, exit observation, output collection and validation. Compare runs with the same exit wait method.".into(),
                 ],
                 comparability: vec![
                     "module.version".into(),
@@ -262,6 +279,7 @@ impl NodeRuntime {
                     "node.version".into(),
                     "node.v8".into(),
                     "node.jitless".into(),
+                    "startup_wait_method".into(),
                 ],
                 // The methodology's `web.*` row: warn above 0.20.
                 stability_cv_bound: 0.20,
@@ -270,15 +288,6 @@ impl NodeRuntime {
     }
 
     /// Measures against an interpreter that has already been checked.
-    ///
-    /// Split from [`BenchmarkModule::run`] so the measurement path can be
-    /// tested on a host whose Node fails the safe-path check - which is not a
-    /// hypothetical: a machine whose only Node came from a tarball unpacked by
-    /// an ordinary user is exactly the case the check exists for, and it is
-    /// also a machine where nothing would otherwise exercise this code.
-    ///
-    /// The security boundary is [`runtime_exec::discover`], and it stays on the
-    /// production path unconditionally.
     fn measure(
         &self,
         interpreter: &Interpreter,
@@ -294,32 +303,12 @@ impl NodeRuntime {
             )
         })?;
         let script = ScriptFile::write(scratch, SCRIPT_NAME, BENCH_JS)?;
-        let script_path = script.path.display().to_string();
-
-        // Disclosure before measurement: a number whose runtime cannot be
-        // described is not a number anyone can compare, and a Node that cannot
-        // run `describe` will not produce a usable measurement either.
-        let described =
-            runtime_exec::run(interpreter, &[&script_path, "describe"], INVOCATION_TIMEOUT)
-                .map_err(|error| {
-                    ModuleError::Precondition(format!("Node could not be interrogated: {error}"))
-                })?;
-        if !described.succeeded() {
-            return Err(ModuleError::Precondition(format!(
-                "`{} {script_path} describe` exited with {:?}: {}",
-                interpreter.path.display(),
-                described.status,
-                described.stderr.trim()
-            )));
-        }
-        let description: serde_json::Value =
-            parse_last_line(&described.stdout).ok_or_else(|| {
-                ModuleError::Precondition(format!(
-                    "Node produced no usable description. Its output was: {}",
-                    described.stdout.trim()
-                ))
-            })?;
-
+        let invocation =
+            runtime_exec::Invocation::new(interpreter, &script, INVOCATION_TIMEOUT, reporter);
+        let description = invocation.describe(
+            &["version", "v8", "uv", "arch"],
+            &["jitless", "pointer_compression"],
+        )?;
         let mut warnings = Vec::new();
         for rejection in rejections {
             warnings.push(Warning {
@@ -355,6 +344,8 @@ impl NodeRuntime {
         let mut completed_units = 0.0;
         let mut metrics = Vec::new();
         let mut peak_heap = 0u64;
+        let mut file_budget = None;
+        let mut load_check = None;
 
         for workload in WORKLOADS {
             if reporter.is_cancelled() {
@@ -362,58 +353,53 @@ impl NodeRuntime {
             }
 
             let measure_once = |iterations: u64| -> Result<Measurement, ModuleError> {
-                let count = iterations.to_string();
-                let output = runtime_exec::run(
-                    interpreter,
-                    &[&script_path, workload.arg, &count],
-                    INVOCATION_TIMEOUT,
-                )
-                .map_err(|error| ModuleError::Workload(error.to_string()))?;
-                if !output.succeeded() {
-                    return Err(ModuleError::Workload(format!(
-                        "`{}` exited with {:?}: {}",
-                        workload.arg,
-                        output.status,
-                        output.stderr.trim()
-                    )));
+                let measurement: Measurement = invocation.measure(workload.arg, iterations)?;
+                if workload.arg == "async_fileio" && measurement.checksum != iterations * FILE_BYTES
+                {
+                    return Err(ModuleError::Workload("incomplete file readback".into()));
                 }
-                parse_last_line(&output.stdout).ok_or_else(|| {
-                    ModuleError::Workload(format!(
-                        "`{}` produced no usable result. Its output was: {}",
-                        workload.arg,
-                        output.stdout.trim()
-                    ))
-                })
+                if workload.arg == "module_load" && measurement.checksum != iterations * 64 * 48 {
+                    return Err(ModuleError::Workload("incomplete Node module tree".into()));
+                }
+                Ok(measurement)
             };
-
             // Calibrated on the script's *internal* elapsed time, so process
             // start-up does not enter the search. A machine with a slow fork
             // would otherwise be calibrated to do less work per repetition and
             // then reported as slow at JavaScript, which is a different claim.
-            let mut calibration_error = None;
-            let iterations = calibrate_with(params.target_rep_ms, reporter, |n| {
-                match measure_once(n) {
-                    Ok(result) => result.elapsed_ms,
-                    Err(error) => {
-                        calibration_error.get_or_insert(error);
-                        // Above any plausible target, so the search stops on the
-                        // first probe rather than growing the workload while
-                        // every invocation fails.
-                        f64::from(u32::MAX)
-                    }
-                }
-            })?;
-            if let Some(error) = calibration_error {
-                return Err(error);
-            }
-
-            let mut expected_checksum: Option<f64> = None;
+            let iterations = if workload.arg == "async_fileio" {
+                let mut probes = Vec::new();
+                let mut probe_ops = 0;
+                let selected =
+                    try_calibrate_with_limit(params.target_rep_ms, reporter, FILE_OPS, |n| {
+                        let result = measure_once(n)?;
+                        probe_ops += n;
+                        probes.push(
+                            serde_json::json!({"iterations": n, "elapsed_ms": result.elapsed_ms}),
+                        );
+                        Ok(result.elapsed_ms)
+                    })?;
+                let reps = u64::from(params.warmup_reps) + u64::from(params.measured_reps);
+                file_budget = Some(serde_json::json!({
+                    "payload_bytes": FILE_BYTES,
+                    "max_ops_per_invocation": FILE_OPS,
+                    "iterations_per_rep": selected,
+                    "calibration": probes,
+                    "planned_payload_bytes": (probe_ops + reps * selected) * FILE_BYTES,
+                }));
+                selected
+            } else {
+                try_calibrate_with(params.target_rep_ms, reporter, |n| {
+                    measure_once(n).map(|result| result.elapsed_ms)
+                })?
+            };
+            let mut expected_checksum = None;
             let mut mismatched = false;
-            let outcome = time_reps(
+            let spec = workload.metric();
+            let outcome = invocation.repetitions(
                 params,
-                reporter,
-                workload.key,
-                "ops/s",
+                spec.key,
+                spec.unit,
                 completed_units,
                 total_units,
                 |_rep| match measure_once(iterations) {
@@ -435,9 +421,14 @@ impl NodeRuntime {
                 },
             )?;
             completed_units += 1.0;
-            warnings.extend(outcome.warnings.clone());
+            if workload.arg == "module_load" {
+                load_check = Some(serde_json::json!({
+                    "iterations": iterations, "checksum": expected_checksum,
+                }));
+            }
 
             if mismatched {
+                warnings.extend(outcome.warnings);
                 let warning = Warning {
                     code: WarningCode::ValidationFailed,
                     message: format!(
@@ -452,15 +443,14 @@ impl NodeRuntime {
                 continue;
             }
 
-            push_metric(
+            runtime_exec::push_metric(
                 &mut metrics,
                 &mut warnings,
-                workload.key,
+                spec.key,
                 workload.label,
-                "ops/s",
-                Direction::HigherIsBetter,
-                &outcome.measured,
-                outcome.samples,
+                spec.unit,
+                spec.direction,
+                outcome,
             );
         }
 
@@ -468,47 +458,22 @@ impl NodeRuntime {
         if reporter.is_cancelled() {
             return Err(ModuleError::Cancelled);
         }
-        const INVOCATIONS: u32 = 8;
-        let startup = time_reps(
+        let startup = invocation.repetitions(
             params,
-            reporter,
-            "startup.cold",
-            "ms",
+            STARTUP.key,
+            STARTUP.unit,
             completed_units,
             total_units,
-            |_rep| {
-                let started = Instant::now();
-                let mut ok = 0u32;
-                for _ in 0..INVOCATIONS {
-                    if runtime_exec::run(interpreter, &[&script_path, "noop"], INVOCATION_TIMEOUT)
-                        .map(|o| o.succeeded())
-                        .unwrap_or(false)
-                    {
-                        ok += 1;
-                    }
-                }
-                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-                // Every invocation must have succeeded, or the repetition is
-                // discarded: dividing by the successful count alone would fold
-                // a timeout into the average and publish it as a slow machine.
-                let per_start = if ok == INVOCATIONS {
-                    elapsed_ms / f64::from(INVOCATIONS)
-                } else {
-                    0.0
-                };
-                (per_start, elapsed_ms)
-            },
+            |_rep| invocation.cold_start(),
         )?;
-        warnings.extend(startup.warnings.clone());
-        push_metric(
+        runtime_exec::push_metric(
             &mut metrics,
             &mut warnings,
-            "startup.cold",
+            STARTUP.key,
             "Process and V8 cold start",
-            "ms",
-            Direction::LowerIsBetter,
-            &startup.measured,
-            startup.samples,
+            STARTUP.unit,
+            STARTUP.direction,
+            startup,
         );
 
         // --- variance sweep -------------------------------------------------
@@ -535,6 +500,7 @@ impl NodeRuntime {
 
         let mut context = serde_json::Map::new();
         context.insert("workload_version".into(), VERSION.into());
+        invocation.record_startup_wait(&mut context, &mut warnings);
         context.insert(
             "build_target".into(),
             format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS).into(),
@@ -542,7 +508,7 @@ impl NodeRuntime {
         context.insert(
             "node".into(),
             serde_json::json!({
-                "path": interpreter.path.display().to_string(),
+                "path": interpreter.reported_path(),
                 "version": description.get("version"),
                 "v8": description.get("v8"),
                 "uv": description.get("uv"),
@@ -553,8 +519,14 @@ impl NodeRuntime {
                 "heap_size_limit_bytes": description.get("heap_size_limit_bytes"),
             }),
         );
+        if let Some(budget) = file_budget {
+            context.insert("async_fileio".into(), budget);
+        }
         context.insert("peak_node_heap_bytes".into(), peak_heap.into());
         context.insert("module_tree_size".into(), serde_json::json!(64));
+        if let Some(check) = load_check {
+            context.insert("module_load_check".into(), check);
+        }
         context.insert(
             "dependency_install".into(),
             "not performed; module.load generates its own tree, so package download is \
@@ -578,34 +550,35 @@ impl NodeRuntime {
 }
 
 impl BenchmarkModule for NodeRuntime {
+    fn estimated_peak_memory_bytes(&self, _params: &ModuleParams) -> u64 {
+        // One interpreter, including V8, libuv and generated module objects.
+        // This is an admission estimate, not a limit on the V8 heap.
+        256 << 20
+    }
+
     fn manifest(&self) -> &ModuleManifest {
         &self.manifest
     }
 
     fn estimated_duration_s(&self, params: &ModuleParams) -> u64 {
-        let reps = u64::from(params.warmup_reps + params.measured_reps);
-        let units = WORKLOADS.len() as u64 + 1;
-        // 250 ms of process overhead per repetition: Node cold start is 30-60 ms
-        // on an idle machine and routinely far more on a loaded shared host,
-        // `startup.cold` pays it eight times per repetition, and calibration
-        // spends a handful of spawns per workload.
-        let per_rep_ms = params.target_rep_ms + 250;
-        (reps * units * per_rep_ms / 1000) + 10
+        runtime_exec::estimated_seconds(params, WORKLOADS.len(), 0)
     }
 
     fn estimated_write_volume_bytes(&self, params: &ModuleParams) -> u64 {
-        // `async.fileio` cycles 4 KiB files for a whole repetition. Deliberately
-        // generous: an estimate that understates flash wear is worse than one
-        // that overstates it.
-        let reps = u64::from(params.warmup_reps + params.measured_reps);
-        reps * 32 * 1024 * 1024
+        // Every file-I/O probe together costs less than three invocations at
+        // the cap. Also count the script and the 64-file source tree written
+        // once per module.load probe (1 to 2^24, >= doubling) and repetition.
+        let reps = u64::from(params.warmup_reps) + u64::from(params.measured_reps);
+        (reps + 3) * FILE_BYTES * FILE_OPS + (reps + 25) * MODULE_TREE_LIMIT + BENCH_JS.len() as u64
     }
-
     fn run(
         &self,
         params: &ModuleParams,
         reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
+        if reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
         let (interpreter, rejections) = runtime_exec::discover(NODE_CANDIDATES);
         let Some(interpreter) = interpreter else {
             let refused = rejections
@@ -631,65 +604,13 @@ impl BenchmarkModule for NodeRuntime {
     }
 }
 
-/// The last JSON object on a stream, ignoring anything before it.
-///
-/// Node writes warnings - deprecations, experimental-feature notices - to
-/// stderr rather than stdout, so this is less load-bearing than the PHP
-/// equivalent. It is here anyway because a `console.log` added to the workload
-/// script during debugging should degrade the result rather than destroy it.
-fn parse_last_line<T: serde::de::DeserializeOwned>(stdout: &str) -> Option<T> {
-    stdout
-        .lines()
-        .rev()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .find_map(|line| serde_json::from_str(line).ok())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_metric(
-    metrics: &mut Vec<Metric>,
-    warnings: &mut Vec<Warning>,
-    key: &str,
-    label: &str,
-    unit: &str,
-    direction: Direction,
-    samples: &[f64],
-    raw: Vec<darcbench_protocol::metrics::MetricSample>,
-) {
-    let usable: Vec<f64> = samples.iter().copied().filter(|v| *v > 0.0).collect();
-    match summarize(&usable) {
-        Some(summary) if usable.len() >= 3 => metrics.push(Metric {
-            key: key.into(),
-            label: label.into(),
-            value: summary.median,
-            unit: unit.into(),
-            direction,
-            outliers: outlier_indices(&usable, 3.5),
-            summary,
-            samples: raw,
-            measures_dispersion: false,
-            tail_quantile: false,
-        }),
-        _ => warnings.push(Warning {
-            code: WarningCode::ValidationFailed,
-            message: format!(
-                "`{key}` produced {} usable repetitions, below the three needed to report a \
-                 value; it is withheld rather than published from noise.",
-                usable.len()
-            ),
-            metric_key: Some(key.to_string()),
-        }),
-    }
-}
-
 #[cfg(test)]
 // In tests, `unwrap`/`expect` panicking *is* the failure signal.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
     use crate::module::NullReporter;
-    use darcbench_protocol::Profile;
+    use darcbench_protocol::{Direction, Profile};
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -719,24 +640,6 @@ mod tests {
         params.with_scratch_dir(dir)
     }
 
-    /// Any Node this host has, safe or not.
-    ///
-    /// The measurement path is worth testing even where the safe-path check
-    /// refuses the only Node available - which is the case on a machine whose
-    /// Node came from a tarball unpacked by an ordinary user, and is the case
-    /// here. `discover` is the security boundary and it is exercised by its own
-    /// tests and by `run`; this only bypasses *which* binary, never how it is
-    /// invoked.
-    fn any_node() -> Option<Interpreter> {
-        NODE_CANDIDATES
-            .iter()
-            .map(std::path::Path::new)
-            .find(|path| path.is_file())
-            .map(|path| Interpreter {
-                path: path.to_path_buf(),
-            })
-    }
-
     #[test]
     fn module_id_constant_satisfies_the_grammar() {
         assert!(ModuleId::new(MODULE_ID).is_ok());
@@ -747,6 +650,20 @@ mod tests {
     fn manifest_is_well_formed() {
         let module = NodeRuntime::new();
         let manifest = module.manifest();
+        let published: serde_json::Value =
+            serde_json::from_str(include_str!("../../../benchmarks/web/node.runtime.json"))
+                .unwrap();
+        let compiled = serde_json::to_value(manifest).unwrap();
+        for key in [
+            "id",
+            "version",
+            "cleanup",
+            "stability_cv_bound",
+            "validation",
+            "comparability",
+        ] {
+            assert_eq!(published[key], compiled[key], "manifest mismatch in {key}");
+        }
         assert_eq!(manifest.version, VERSION);
         assert_eq!(manifest.safety_class, SafetyClass::ProvisionsServices);
         assert_eq!(manifest.max_network_bytes, 0, "nothing is downloaded");
@@ -767,6 +684,26 @@ mod tests {
             text.contains("nvm"),
             "the version-manager refusal is a real gap"
         );
+    }
+
+    #[test]
+    fn file_budget_includes_the_search_warmups_and_generated_sources() {
+        let module = NodeRuntime::new();
+        for profile in [
+            Profile::Quick,
+            Profile::Standard,
+            Profile::Deep,
+            Profile::WebOnly,
+        ] {
+            let params = ModuleParams::for_profile(profile);
+            let total = module.estimated_write_volume_bytes(&params);
+            let reps = u64::from(params.warmup_reps + params.measured_reps);
+            assert_eq!(
+                total,
+                ((reps + 3) << 25) + ((reps + 25) << 16) + BENCH_JS.len() as u64
+            );
+            assert!(total <= 548 << 20);
+        }
     }
 
     #[test]
@@ -817,8 +754,7 @@ mod tests {
 
     #[test]
     fn metric_keys_are_unique_and_in_the_reference_alphabet() {
-        let mut keys: Vec<&str> = WORKLOADS.iter().map(|w| w.key).collect();
-        keys.push("startup.cold");
+        let keys: Vec<_> = metric_specs().iter().map(|s| s.key).collect();
         let unique: std::collections::BTreeSet<&&str> = keys.iter().collect();
         assert_eq!(unique.len(), keys.len());
         for key in &keys {
@@ -855,20 +791,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The full measurement path, against whatever Node this host has.
+    /// Even a test must never run a binary rejected by discovery.
     #[test]
     fn a_full_run_measures_every_workload_and_discloses_the_runtime() {
-        let Some(node) = any_node() else { return };
+        if runtime_exec::discover(NODE_CANDIDATES).0.is_none() {
+            return;
+        }
         let dir = scratch("full");
         let output = NodeRuntime::new()
-            .measure(
-                &node,
-                &[],
-                &fast_params(dir.clone()),
-                &NullReporter::default(),
-            )
-            .expect("a host with a Node must produce a measurement");
-
+            .run(&fast_params(dir.clone()), &NullReporter::default())
+            .expect("a host with a safe Node must produce a measurement");
         for workload in WORKLOADS {
             let metric = output
                 .metric(workload.key)
@@ -881,26 +813,23 @@ mod tests {
         assert_eq!(startup.direction, Direction::LowerIsBetter);
         assert!(startup.value > 0.0);
 
-        // Requiring a 64-module tree is thousands of times more expensive than
-        // serialising one small object. If it is not, `module.load` is not
-        // loading anything.
-        let stringify = output.metric_value("json.stringify").unwrap();
-        let modules = output.metric_value("module.load").unwrap();
-        assert!(
-            stringify > modules * 100.0,
-            "a 64-module tree must dominate a single stringify: {stringify} vs {modules}"
-        );
-
+        let check = &output.context["module_load_check"];
+        let iterations = check["iterations"].as_u64().unwrap();
+        assert!(iterations > 0);
+        assert_eq!(check["checksum"], iterations * 64 * 48);
+        let io = &output.context["async_fileio"];
+        assert!((1..=8192).contains(&io["iterations_per_rep"].as_u64().unwrap()));
+        assert!(io["planned_payload_bytes"].as_u64().unwrap() <= (6 << 25));
         let node = &output.context["node"];
-        assert!(node["path"].as_str().unwrap().starts_with('/'));
+        let path = node["path"].as_str().unwrap();
+        assert!(path.starts_with('/') || path == "[redacted]");
         assert!(!node["version"].as_str().unwrap().is_empty());
         assert!(!node["v8"].as_str().unwrap().is_empty());
         assert_eq!(node["jitless"], false);
         assert_eq!(output.context["module_tree_size"], 64);
 
         // Everything the workload generated is gone, script included.
-        assert!(!dir.join(SCRIPT_NAME).exists());
-        assert!(!dir.join("darcbench-node-work").exists());
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -912,10 +841,8 @@ mod tests {
         let error = NodeRuntime::new()
             .run(&fast_params(dir.clone()), &reporter)
             .expect_err("a cancelled module must not return a measurement");
-        assert!(
-            matches!(error, ModuleError::Cancelled | ModuleError::Precondition(_)),
-            "{error:?}"
-        );
+        assert!(matches!(error, ModuleError::Cancelled), "{error:?}");
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

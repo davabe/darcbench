@@ -23,6 +23,54 @@ pub enum SafetyClass {
     ProvisionsServices,
 }
 
+/// How a module turns profile parameters into measured observations.
+///
+/// This is part of the executable catalogue contract. It prevents a module's
+/// documentation from claiming a repetition table that the implementation
+/// ignores, or from hiding that it can extend an unstable first batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepetitionPolicy {
+    /// Uses the profile's warm-up, measured and target-duration parameters.
+    Profiled,
+    /// Uses the profile parameters and may append one equal measured batch.
+    AdaptiveCpuMemory,
+    /// Owns a module-specific fixed schedule independent of the profile.
+    Fixed,
+}
+
+/// Effective repetition schedule a profiled module executes.
+///
+/// `target_rep_ms` is absent when duration is not an input to the workload,
+/// as in the bounded network transfer module. Keeping the effective schedule
+/// here also exposes module-specific floors instead of merely repeating the
+/// raw profile parameters in documentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepetitionPlan {
+    pub warmup: u32,
+    pub measured: u32,
+    pub max_measured: Option<u32>,
+    pub target_rep_ms: Option<u64>,
+}
+
+impl RepetitionPlan {
+    pub fn for_profile(profile: Profile, policy: RepetitionPolicy) -> Option<Self> {
+        if policy == RepetitionPolicy::Fixed {
+            return None;
+        }
+        let params = ModuleParams::for_profile(profile);
+        let max_measured = (policy == RepetitionPolicy::AdaptiveCpuMemory
+            && params.adaptive_cpu_memory)
+            .then_some(params.measured_reps.saturating_mul(2));
+        Some(Self {
+            warmup: params.warmup_reps,
+            measured: params.measured_reps,
+            max_measured,
+            target_rep_ms: Some(params.target_rep_ms),
+        })
+    }
+}
+
 /// Everything a module declares about itself.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleManifest {
@@ -32,16 +80,18 @@ pub struct ModuleManifest {
     pub version: String,
     pub title: String,
     pub purpose: String,
+    pub repetition_policy: RepetitionPolicy,
     pub safety_class: SafetyClass,
     /// External binaries or services required. Empty means self-contained.
     pub dependencies: Vec<String>,
-    /// Upper bound on bytes written to disk, for the disk-space guard.
+    /// Declared storage allowance for one pass, including runtime-owned
+    /// space and staging. Repeated writes have a separate volume budget.
     pub max_bytes_written: u64,
-    /// Upper bound on bytes transferred over the network.
+    /// External response byte allowance at the workload boundary.
     pub max_network_bytes: u64,
     /// What the module removes when it finishes or is cancelled.
     pub cleanup: String,
-    /// Conditions under which this module's results must not be scored.
+    /// Measurement, withholding and degradation rules.
     pub validation: Vec<String>,
     /// Known measurement limitations, surfaced in reports.
     pub limitations: Vec<String>,
@@ -78,12 +128,16 @@ pub struct MachineFacts {
     pub last_level_cache_bytes: Option<u64>,
     /// L2 size in bytes, used to size the cache-resident working set.
     pub l2_cache_bytes: Option<u64>,
-    /// `MemAvailable`: what a fresh allocation can realistically get. Used as
-    /// a ceiling so a benchmark never pushes a live host into swap.
+    /// Effective headroom after the agent's planning reserves. This is a
+    /// ceiling, separate from the live checks before an allocation.
     pub available_bytes: Option<u64>,
+    /// Forecast resident evidence for the full plan, included in the
+    /// reserve above. Standalone kernels have no agent journal.
+    pub evidence_reserve_bytes: u64,
     /// NUMA nodes visible to this process.
     pub numa_nodes: Option<usize>,
-    /// Free space on the filesystem backing [`ModuleParams::scratch_dir`].
+    /// Space available for payloads on [`ModuleParams::scratch_dir`],
+    /// after the agent's allowance for directory metadata.
     ///
     /// `None` means it could not be determined, which a module must treat as
     /// unsafe rather than as unlimited - the same rule preflight applies.
@@ -125,6 +179,10 @@ pub struct ModuleParams {
     /// `None` means no scratch space was provided, and a module that needs one
     /// must fail rather than pick a directory of its own.
     pub scratch_dir: Option<std::path::PathBuf>,
+    /// Disk names and byte sizes from the run inventory. Storage must
+    /// withhold a device binding if the matching disk is missing or
+    /// ambiguous. The same immutable inventory applies in every cycle.
+    pub scratch_disks: std::sync::Arc<[(String, u64)]>,
 }
 
 impl ModuleParams {
@@ -157,11 +215,12 @@ impl ModuleParams {
             threads: 0,
             facts: MachineFacts::default(),
             scratch_dir: None,
+            scratch_disks: Default::default(),
         }
     }
 
     /// Budget for one CPU or memory shape, including warm-up and any extension.
-    pub(crate) fn cpu_memory_rep_budget(&self) -> u64 {
+    pub fn cpu_memory_rep_budget(&self) -> u64 {
         u64::from(self.warmup_reps)
             + u64::from(self.measured_reps) * if self.adaptive_cpu_memory { 2 } else { 1 }
     }
@@ -189,6 +248,17 @@ impl ModuleParams {
     }
 }
 
+/// Transient notifications for one supervised interpreter at a time.
+/// The ID is local to this process namespace and must never enter a report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InterpreterEvent {
+    Started(u32),
+    Reaping,
+    Finished,
+    /// The supervisor cannot establish that a consuming wait succeeded.
+    Unconfirmed,
+}
+
 /// The channel a running module uses to report progress.
 ///
 /// Implemented by the agent's run loop. Modules must call
@@ -211,11 +281,27 @@ pub trait ModuleReporter: Send + Sync {
 
     fn warn(&self, warning: Warning);
 
-    /// True once the operator has asked for the run to stop.
+    /// Synchronous, non-blocking local accounting only. Implementations
+    /// must leave process control to the module that created the child.
+    fn interpreter_event(&self, _event: InterpreterEvent) {}
+
+    /// Give the hosting agent an opportunity to reject a planned peak
+    /// before allocating large buffers. The workload must still enforce
+    /// its frozen plan. Call only on the coordinator, outside timing.
+    fn check_memory(&self, _peak_bytes: u64) -> Result<(), ModuleError> {
+        Ok(())
+    }
+
+    /// A failed safety check can make later work unsafe, even when the
+    /// operator did not request cancellation. A multi-module runner should
+    /// persist the reason and close admission for the rest of this run.
+    fn request_stop(&self, _reason: &str) {}
+
+    /// True once the operator or a safety check has asked the run to stop.
     fn is_cancelled(&self) -> bool;
 }
 
-/// A reporter that discards everything. Used by tests and `--dry-run`.
+/// A reporter that discards events. Used by tests and offline diagnostics.
 #[derive(Debug, Default)]
 pub struct NullReporter {
     cancelled: std::sync::atomic::AtomicBool,
@@ -267,22 +353,52 @@ pub enum ModuleError {
     Workload(String),
     #[error("measurement produced no usable samples for `{0}`")]
     NoSamples(String),
+    /// Bounded, public diagnostics recorded before a failed or cancelled
+    /// attempt stopped. These observations can never become scored metrics.
+    #[error("{source}")]
+    WithEvidence {
+        source: Box<ModuleError>,
+        context: serde_json::Map<String, serde_json::Value>,
+    },
+}
+
+impl ModuleError {
+    pub fn with_evidence(self, key: &str, value: serde_json::Value) -> Self {
+        let (error, mut context) = self.into_parts();
+        context.insert(key.to_owned(), value);
+        Self::WithEvidence {
+            source: Box::new(error),
+            context,
+        }
+    }
+
+    pub fn into_parts(self) -> (Self, serde_json::Map<String, serde_json::Value>) {
+        match self {
+            Self::WithEvidence { source, context } => (*source, context),
+            other => (other, serde_json::Map::new()),
+        }
+    }
 }
 
 /// A benchmark module.
 pub trait BenchmarkModule: Send + Sync {
     fn manifest(&self) -> &ModuleManifest;
 
+    /// Effective schedule for a profile, or `None` for a fixed module.
+    fn repetition_plan(&self, profile: Profile) -> Option<RepetitionPlan> {
+        RepetitionPlan::for_profile(profile, self.manifest().repetition_policy)
+    }
+
     /// Estimated wall-clock duration for the given parameters, in seconds.
     /// Used by preflight; does not have to be exact, but must not be optimistic.
     fn estimated_duration_s(&self, params: &ModuleParams) -> u64;
 
-    /// Peak heap this module expects to hold at once, in bytes.
+    /// Estimated peak memory reservation in bytes, including child workloads.
     ///
     /// Unlike `max_bytes_written`, this cannot be a manifest constant: how much
     /// memory a module needs depends on the machine it is sizing itself
-    /// against. Preflight sums it across the selected modules and shows the
-    /// operator the total before anything runs.
+    /// against. Modules run sequentially. Preflight shows the largest
+    /// estimated peak before anything runs.
     ///
     /// Defaults to zero, which is the honest answer for a module whose
     /// allocations are negligible next to the machine it is measuring. A module
@@ -301,26 +417,20 @@ pub trait BenchmarkModule: Send + Sync {
     /// what the disk guard checks; volume is what an operator deciding whether
     /// to run this on a production SSD needs to see.
     ///
-    /// Defaults to zero, which is correct for any module that writes nothing.
+    /// Reserve at least one footprint for unmodelled scratch writes. Modules
+    /// rewriting a file repeatedly must override this with their full budget.
     fn estimated_write_volume_bytes(&self, _params: &ModuleParams) -> u64 {
-        0
+        self.manifest().max_bytes_written
     }
 
     /// Whether this module's work happens where the agent's own CPU accounting
     /// cannot see it.
     ///
-    /// The runtime load ceiling asks "is anything other than this benchmark
-    /// using the CPU" by subtracting this process's own consumption from the
-    /// machine's. `/proc/self/stat` sums every thread of this process **and
-    /// its reaped children**, so a module that forks an interpreter is counted
-    /// correctly - which is why `php.runtime` and `node.runtime` return `false`
-    /// here despite doing all their work in child processes.
-    ///
-    /// A container is different in kind. It is started by a daemon and is not
-    /// this process's child at any remove, so nothing it burns can ever be
-    /// attributed to this run. The subtraction then leaves the benchmark's own
-    /// workload sitting in the "somebody else" column, and the ceiling fires on
-    /// an idle machine.
+    /// The agent estimates residual CPU after subtracting its own threads,
+    /// reaped children and the currently supervised interpreter. PHP and
+    /// Node publish short-lived interpreter observations and keep the
+    /// guard active. A container service may run under a separate daemon
+    /// and its CPU consumption cannot be attributed in the same way.
     ///
     /// That is not hypothetical: the first `darcbench run` over the database
     /// modules reported `database.oltp` **degraded** on a quiet host, with
@@ -353,6 +463,21 @@ pub trait BenchmarkModule: Send + Sync {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_evidence_does_not_change_a_cancellation_into_a_failure() {
+        let error = ModuleError::Cancelled
+            .with_evidence("first", 42.into())
+            .with_evidence("next", 7.into());
+        assert_eq!(error.to_string(), ModuleError::Cancelled.to_string());
+        let (cause, context) = error.into_parts();
+        assert!(matches!(cause, ModuleError::Cancelled));
+        assert_eq!(context["first"], 42);
+        assert_eq!(context["next"], 7);
+        let (cause, context) = ModuleError::Workload("failure".into()).into_parts();
+        assert!(context.is_empty());
+        assert!(matches!(cause, ModuleError::Workload(_)));
+    }
 
     #[test]
     fn profile_parameters_scale_with_depth() {
@@ -394,6 +519,7 @@ mod tests {
             threads: 0,
             facts: MachineFacts::default(),
             scratch_dir: None,
+            scratch_disks: Default::default(),
         };
         assert!(p.effective_threads() >= 1);
         let fixed = ModuleParams { threads: 3, ..p };

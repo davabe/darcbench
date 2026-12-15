@@ -77,28 +77,76 @@ impl AgentKey {
         })
     }
 
-    /// Loads the key at `path`, creating it with mode `0600` if absent.
-    pub fn load_or_create(path: &std::path::Path) -> Result<Self, SigningError> {
+    /// Inspect the opened descriptor so a path change cannot invalidate
+    /// the ownership, size or file type checks.
+    fn open_checked(path: &std::path::Path) -> Result<std::fs::File, SigningError> {
         let io_err = |source: std::io::Error| SigningError::KeyIo {
             path: path.display().to_string(),
             source,
         };
-
-        if path.exists() {
-            let raw = std::fs::read(path).map_err(io_err)?;
-            if raw.len() != 32 {
-                return Err(SigningError::MalformedKey {
-                    expected: 32,
-                    found: raw.len(),
-                });
-            }
-            let mut seed = [0u8; 32];
-            seed.copy_from_slice(&raw);
-            return Ok(Self {
-                signing: SigningKey::from_bytes(&seed),
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{open, Mode, OFlags};
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            std::fs::File::from(open(path, flags, Mode::empty()).map_err(|e| io_err(e.into()))?)
+        };
+        #[cfg(not(unix))]
+        let file = std::fs::File::open(path).map_err(io_err)?;
+        let metadata = file.metadata().map_err(io_err)?;
+        if !metadata.is_file() || metadata.len() != 32 {
+            return Err(SigningError::MalformedKey {
+                expected: 32,
+                found: usize::try_from(metadata.len()).unwrap_or(usize::MAX),
             });
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.uid() != rustix::process::geteuid().as_raw()
+                || metadata.nlink() != 1
+                || metadata.mode() & 0o077 != 0
+            {
+                return Err(io_err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "the signing key must be private, owned by this user and have exactly one link",
+                )));
+            }
+        }
+        Ok(file)
+    }
 
+    /// Validate an existing key for preflight without reading its contents.
+    pub fn check_file(path: &std::path::Path) -> Result<(), SigningError> {
+        Self::open_checked(path).map(drop)
+    }
+
+    /// Load one private key. The descriptor is checked again at use time.
+    pub fn load(path: &std::path::Path) -> Result<Self, SigningError> {
+        use std::io::Read;
+
+        let mut file = Self::open_checked(path)?;
+        let mut seed = [0u8; 32];
+        file.read_exact(&mut seed)
+            .map_err(|source| SigningError::KeyIo {
+                path: path.display().to_string(),
+                source,
+            })?;
+        Ok(Self {
+            signing: SigningKey::from_bytes(&seed),
+        })
+    }
+
+    /// Loads the key at `path`, creating it with mode `0600` only if absent.
+    pub fn load_or_create(path: &std::path::Path) -> Result<Self, SigningError> {
+        match Self::load(path) {
+            Err(SigningError::KeyIo { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound => {}
+            other => return other,
+        }
+        let io_err = |source: std::io::Error| SigningError::KeyIo {
+            path: path.display().to_string(),
+            source,
+        };
         let key = Self::generate()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(io_err)?;
@@ -121,14 +169,18 @@ impl AgentKey {
     /// Signs the canonical form of `payload`.
     pub fn sign<T: Serialize>(&self, payload: &T) -> Result<Signature, SigningError> {
         let bytes = crate::canonical::canonical_json(payload)?;
-        let signature = self.signing.sign(&bytes);
-        Ok(Signature {
+        Ok(self.sign_canonical(&bytes))
+    }
+
+    pub(crate) fn sign_canonical(&self, bytes: &[u8]) -> Signature {
+        let signature = self.signing.sign(bytes);
+        Signature {
             algorithm: "ed25519".into(),
             canonicalization: crate::canonical::CANONICALIZATION.into(),
             public_key: self.public_key_b64(),
             value: base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()),
             key_id: self.key_id(),
-        })
+        }
     }
 }
 
@@ -161,6 +213,14 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `signature.public_key` signed exactly these bytes. Whether that key belongs
 /// to a trustworthy agent is a separate question the control plane answers.
 pub fn verify<T: Serialize>(payload: &T, signature: &Signature) -> Result<(), SigningError> {
+    verify_canonical(signature, || crate::canonical::canonical_json(payload))
+}
+
+/// Check the key and signature encoding before allocating the full message.
+pub(crate) fn verify_canonical(
+    signature: &Signature,
+    encode: impl FnOnce() -> Result<Vec<u8>, crate::canonical::CanonicalError>,
+) -> Result<(), SigningError> {
     if signature.algorithm != "ed25519" {
         return Err(SigningError::BadSignature);
     }
@@ -193,7 +253,7 @@ pub fn verify<T: Serialize>(payload: &T, signature: &Signature) -> Result<(), Si
         .map_err(|_| SigningError::BadSignature)?;
     let sig = ed25519_dalek::Signature::from_bytes(&sig_array);
 
-    let payload_bytes = crate::canonical::canonical_json(payload)?;
+    let payload_bytes = encode()?;
     verifying
         .verify_strict(&payload_bytes, &sig)
         .map_err(|_| SigningError::BadSignature)
@@ -339,6 +399,28 @@ mod tests {
         verify(&payload(), &sig).expect("verify across reload");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn key_loading_rejects_shared_files_links_and_special_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir =
+            std::env::temp_dir().join(format!("darcbench-private-key-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("agent.key");
+        let link = dir.join("alias");
+        AgentKey::load_or_create(&path).unwrap();
+        symlink(&path, &link).unwrap();
+        assert!(AgentKey::load_or_create(&link).is_err());
+        std::fs::remove_file(&link).unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+        assert!(AgentKey::load_or_create(&path).is_err());
+        std::fs::remove_file(&link).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(AgentKey::load_or_create(&path).is_err());
+        assert!(AgentKey::load_or_create(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

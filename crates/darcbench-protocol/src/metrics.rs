@@ -29,7 +29,8 @@ pub enum Direction {
 /// One timed repetition of one workload.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MetricSample {
-    /// 0-based repetition index within the measured (non-warm-up) phase.
+    /// 0-based repetition index within its phase. Measured repetitions restart
+    /// at zero after warm-up; `warmup` disambiguates the two phase-local ranges.
     pub rep: u32,
     pub value: f64,
     /// Wall-clock duration of the repetition, in milliseconds.
@@ -119,8 +120,8 @@ pub struct Metric {
 #[serde(rename_all = "snake_case")]
 pub enum ModuleStatus {
     Completed,
-    /// Ran, but a validation check failed; metrics exist and are retained but
-    /// must not contribute to a standard score.
+    /// Completed with a quality warning. The development models may include
+    /// these metrics in their totals. Validation prevents public ranking.
     Degraded,
     Failed,
     Cancelled,
@@ -144,8 +145,8 @@ pub struct ModuleResult {
     /// still deserialises, and reads as the single-pass run it was.
     #[serde(default)]
     pub cycle: u32,
-    pub started_at: chrono::DateTime<chrono::Utc>,
-    pub finished_at: chrono::DateTime<chrono::Utc>,
+    pub started_at: crate::Timestamp,
+    pub finished_at: crate::Timestamp,
     pub duration_ms: f64,
     pub metrics: Vec<Metric>,
     /// Non-fatal observations: high CV, detected throttling, steal time, etc.
@@ -209,7 +210,8 @@ pub enum WarningCode {
     ContainerScoped,
     /// A module-declared validation check failed.
     ValidationFailed,
-    /// The load generator, not the system under test, was the bottleneck.
+    /// The phase missed its dispatch or completion target. The cause may
+    /// involve the generator, the service, or resources shared by both.
     GeneratorSaturated,
     /// Something the module wants a human to read, with no automated meaning.
     Informational,

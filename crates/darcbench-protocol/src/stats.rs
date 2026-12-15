@@ -15,6 +15,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::metrics::MetricSample;
+
 /// Descriptive statistics over a set of repetition samples.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
@@ -30,11 +32,8 @@ pub struct Summary {
     pub ci95: Option<(f64, f64)>,
     /// Median absolute deviation: the median of `|value - median|`.
     ///
-    /// The robust counterpart to [`Summary::stddev`], and the one
-    /// [`Summary::is_unstable`] asks. A standard deviation is moved a long way
-    /// by one distant sample; a MAD is not moved at all until half of them
-    /// move, which is the property that matters when the number being judged is
-    /// a median.
+    /// The robust counterpart to [`Summary::stddev`]. A tight majority can
+    /// keep this small even when a second performance band is far away.
     ///
     /// `None` for fewer than three samples, where a median of deviations says
     /// nothing. Skipped when absent so that adding it left the canonical form -
@@ -78,35 +77,15 @@ impl Summary {
         Some((1.4826 * mad / self.median).abs())
     }
 
-    /// Whether these repetitions were too unsteady for the value to be compared
-    /// against another machine's.
+    /// Whether dispersion crosses the module's stability threshold.
     ///
-    /// The coefficient of variation alone was answering a different question.
-    /// It is `stddev / mean`, so a single slow repetition out of eleven moves it
-    /// enormously - while the median the metric actually reports does not move
-    /// at all. Measured on the published corpus: `latency_read_4k.p99` came back
-    /// with a CV of 137% and a median determined to within 5.3%, and that run
-    /// was downgraded to `Partial` on the strength of the 137%.
+    /// A high CV must be corroborated by scaled relative MAD (n >= 3), or
+    /// by the relative median interval for older records without MAD. Use
+    /// CV alone when neither is available. Missing CV cannot trip the rule.
     ///
-    /// So a metric is unstable only when *both* say so: the spread is wide and
-    /// the median is genuinely poorly determined. A wide spread around a
-    /// well-determined median is a distribution with a tail, which is a fact
-    /// about the device or the network and not a reason to refuse the
-    /// measurement.
-    ///
-    /// This is deliberately a narrowing: every metric it clears was already
-    /// being flagged, and each is cleared for the stated reason that the
-    /// reported value is solid. It never flags anything the CV bound did not.
-    ///
-    /// The interval needs `n >= 6`, so short profiles fall back to the CV
-    /// alone: the old behaviour, applied where there is not enough evidence to
-    /// do better rather than everywhere.
-    ///
-    /// Checked against the corpus in `docs/FIELD-EVIDENCE.md`: it clears
-    /// `latency_read_4k.p99` (CV 137%, CI 5.3%) and `throughput.medium`
-    /// (CV 23%, CI 1.7%), and still flags `ttfb.mean` on a host where the whole
-    /// distribution is wide (CV 53%, CI 56%) rather than one repetition being
-    /// slow.
+    /// A negative result does not establish stationarity or precision.
+    /// A tightly clustered majority can mask another band of observations.
+    /// See [`separated_band_switches`] for a separate descriptive screen.
     pub fn is_unstable(&self, bound: f64) -> bool {
         let Some(cv) = self.cv else {
             return false;
@@ -118,11 +97,11 @@ impl Summary {
         // written before the MAD existed.
         //
         // The interval turned out to be a poor robust statistic at the sample
-        // counts the profiles actually use. `median_ci95` trims
-        // `floor(n/2 - 0.98*sqrt(n))` from each end, which is *zero* at n = 6
-        // and n = 7 - so for a `standard` run the interval is min to max, wider
-        // than the CV, and clears nothing. It only begins trimming at n = 8 and
-        // does real work at the eleven repetitions `deep` uses. Measured:
+        // counts the profiles actually use. The exact sign-test interval trims
+        // nothing at n = 6 and n = 7, so for a `standard` run the interval is
+        // min to max, wider than the CV, and clears nothing. It only begins
+        // trimming at n = 8 and does real work at the eleven repetitions
+        // `deep` uses. Measured:
         // `triad.single` over seven repetitions had a CV of 36%, an interval of
         // 42%, and a relative MAD of 0.3% - one wild sample around a median
         // that barely moved.
@@ -133,6 +112,42 @@ impl Summary {
             None => true,
         }
     }
+}
+
+/// Minimum series length for the exploratory spread screens.
+pub const MIN_SPREAD_SAMPLES: usize = 5;
+/// Lower bound on the gap between two bands, also used to flag wide middles.
+pub const WIDE_RATIO: f64 = 1.25;
+
+/// Count transitions between two separated bands in consecutive observations.
+///
+/// Each band needs at least two values and a quarter of the series. Its
+/// maximum may exceed its minimum by at most 15%. The high band must start
+/// at least 25% above the top of the low band. These exploratory thresholds
+/// describe the observed sequence only. They do not change the score or
+/// establish a population model. Callers must exclude warm-ups and withhold
+/// the label across failed attempts or missing observations.
+pub fn separated_band_switches(values: &[f64]) -> Option<usize> {
+    let n = values.len();
+    if n < MIN_SPREAD_SAMPLES || values.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+        return None;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let support = n.div_ceil(4).max(2);
+    for split in support..=n - support {
+        let low = sorted[split - 1];
+        let high = sorted[split];
+        if high / low >= WIDE_RATIO && low / sorted[0] <= 1.15 && sorted[n - 1] / high <= 1.15 {
+            return Some(
+                values
+                    .windows(2)
+                    .filter(|w| (w[0] >= high) != (w[1] >= high))
+                    .count(),
+            );
+        }
+    }
+    None
 }
 
 pub fn summarize(samples: &[f64]) -> Option<Summary> {
@@ -180,6 +195,32 @@ pub fn summarize(samples: &[f64]) -> Option<Summary> {
     })
 }
 
+/// Checks a retained summary against its raw measured samples.
+///
+/// The exact sign-test interval replaced an older normal approximation without
+/// changing the bundle schema. Both intervals are deterministic descriptions
+/// of the same signed samples, so readers must accept either representation
+/// when validating historical bundles. Every scoring-relevant field and all
+/// other descriptive fields still have to match exactly.
+pub fn summary_matches_samples(recorded: &Summary, samples: &[f64]) -> bool {
+    let Some(mut current) = summarize(samples) else {
+        return false;
+    };
+    // MAD was added as an omitted optional field. Preserve the existing
+    // compatibility rule for producers that predate it.
+    if recorded.mad.is_none() {
+        current.mad = None;
+    }
+    if &current == recorded {
+        return true;
+    }
+
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    current.ci95 = legacy_median_ci95(&sorted);
+    &current == recorded
+}
+
 fn median_of_sorted(sorted: &[f64]) -> f64 {
     let n = sorted.len();
     if n % 2 == 1 {
@@ -191,23 +232,58 @@ fn median_of_sorted(sorted: &[f64]) -> f64 {
 
 /// Order-statistic (sign-test) confidence interval for the median.
 ///
-/// The interval is `[x_(k), x_(n+1-k)]` where `k` is the largest index such
-/// that the binomial tail probability is <= 0.025. We approximate `k` with the
-/// standard normal formula `k = floor(n/2 - 0.98 * sqrt(n))`, valid enough for
-/// the n we use; below n = 6 no interval exists at 95% and we return `None`.
+/// The interval is `[x_(k+1), x_(n-k)]`, where `k` is the largest zero-based
+/// endpoint index for which `P(Binomial(n, 0.5) <= k) <= 0.025`. Its coverage
+/// is therefore `1 - 2 * tail` and is never below 95% for a fixed sample size.
+/// Below n = 6 no non-trivial interval has 95% coverage, so we return `None`.
 fn median_ci95(sorted: &[f64]) -> Option<(f64, f64)> {
     let n = sorted.len();
     if n < 6 {
         return None;
     }
-    let nf = n as f64;
-    let k = (nf / 2.0 - 0.98 * nf.sqrt()).floor();
-    let lo = k.max(0.0) as usize;
+
+    // Accumulate the lower binomial tail in log space. Starting from 2^-n in
+    // ordinary floating point underflows for large retained sample vectors;
+    // log-add-exp keeps the selection stable without integer overflow.
+    let mut log_term = -(n as f64) * std::f64::consts::LN_2;
+    let mut log_tail = log_term;
+    let log_alpha = 0.025_f64.ln();
+    let mut lo = None;
+    for k in 0..(n / 2) {
+        if log_tail <= log_alpha + 16.0 * f64::EPSILON {
+            lo = Some(k);
+        } else {
+            break;
+        }
+
+        let numerator = (n - k) as f64;
+        let denominator = (k + 1) as f64;
+        log_term += numerator.ln() - denominator.ln();
+        let upper = log_tail.max(log_term);
+        log_tail = upper + ((log_tail - upper).exp() + (log_term - upper).exp()).ln();
+    }
+
+    let lo = lo?;
     let hi = n.saturating_sub(lo + 1);
     if lo >= hi {
         return None;
     }
     Some((sorted[lo], sorted[hi]))
+}
+
+/// Median interval emitted before the exact sign-test implementation.
+///
+/// Kept only for validation compatibility; new summaries must use
+/// [`median_ci95`].
+fn legacy_median_ci95(sorted: &[f64]) -> Option<(f64, f64)> {
+    let n = sorted.len();
+    if n < 6 {
+        return None;
+    }
+    let nf = n as f64;
+    let lo = (nf / 2.0 - 0.98 * nf.sqrt()).floor().max(0.0) as usize;
+    let hi = n.saturating_sub(lo + 1);
+    (lo < hi).then(|| (sorted[lo], sorted[hi]))
 }
 
 /// Geometric mean of strictly positive values.
@@ -275,6 +351,28 @@ pub fn outlier_indices(samples: &[f64], threshold: f64) -> Vec<usize> {
         .enumerate()
         .filter(|(_, v)| (0.6745 * (*v - med) / mad).abs() > threshold)
         .map(|(i, _)| i)
+        .collect()
+}
+
+/// MAD outlier indices mapped back into a metric's retained evidence.
+///
+/// [`outlier_indices`] returns positions in the slice it receives. A metric's
+/// summary excludes warm-ups and unusable non-positive measurements, while
+/// `Metric::samples` retains them. Publishing the former positions as indices
+/// into the latter silently points at the wrong observations. This function
+/// performs the same filtering as reportable physical-rate and latency metrics
+/// and returns indices in the original `samples` vector.
+pub fn metric_outlier_indices(samples: &[MetricSample], threshold: f64) -> Vec<usize> {
+    let usable: Vec<(usize, f64)> = samples
+        .iter()
+        .enumerate()
+        .filter(|(_, sample)| !sample.warmup && sample.value.is_finite() && sample.value > 0.0)
+        .map(|(index, sample)| (index, sample.value))
+        .collect();
+    let values: Vec<f64> = usable.iter().map(|(_, value)| *value).collect();
+    outlier_indices(&values, threshold)
+        .into_iter()
+        .filter_map(|index| usable.get(index).map(|(sample_index, _)| *sample_index))
         .collect()
 }
 
@@ -529,6 +627,31 @@ mod tests {
     }
     use super::*;
 
+    #[test]
+    fn separated_bands_keep_order_and_require_support_on_both_sides() {
+        let copy = [18.108, 17.797, 37.929, 18.597, 39.722, 18.755, 18.963];
+        assert!(!summarize(&copy).unwrap().is_unstable(0.15));
+        assert_eq!(separated_band_switches(&copy), Some(4));
+        assert_eq!(
+            separated_band_switches(&[125., 125., 100., 100., 100.]),
+            Some(1)
+        );
+        assert_eq!(separated_band_switches(&[10., 20., 10., 20.]), None);
+        assert_eq!(separated_band_switches(&[10., 20., 10., 10., 10.]), None);
+        assert_eq!(separated_band_switches(&[10., 20., 10., 20., 12.]), None);
+        assert_eq!(separated_band_switches(&[10., 12., 10., 12., 10.]), None);
+        assert_eq!(
+            separated_band_switches(&[10., 20., 10., 20., 10., 10., 10., 10., 10.]),
+            None
+        );
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                separated_band_switches(&[10., 20., 10., 20., invalid]),
+                None
+            );
+        }
+    }
+
     fn approx(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-9, "{a} != {b}");
     }
@@ -565,7 +688,67 @@ mod tests {
     #[test]
     fn ci_appears_at_n6() {
         let s = summarize(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).expect("summary");
-        assert!(s.ci95.is_some());
+        assert_eq!(s.ci95, Some((1.0, 6.0)));
+    }
+
+    #[test]
+    fn median_interval_uses_exact_coverage_at_profile_sample_counts() {
+        for (n, expected) in [
+            (5, None),
+            (6, Some((0.0, 5.0))),
+            (7, Some((0.0, 6.0))),
+            (11, Some((1.0, 9.0))),
+            (14, Some((2.0, 11.0))),
+            (22, Some((5.0, 16.0))),
+        ] {
+            let samples: Vec<f64> = (0..n).map(|value| value as f64).collect();
+            assert_eq!(median_ci95(&samples), expected, "n={n}");
+        }
+    }
+
+    #[test]
+    fn sample_validation_accepts_current_and_historical_median_intervals_only() {
+        let samples: Vec<f64> = (1..=11).map(f64::from).collect();
+        let current = summarize(&samples).expect("summary");
+        assert!(summary_matches_samples(&current, &samples));
+
+        let mut historical = current.clone();
+        let mut sorted = samples.clone();
+        sorted.sort_by(f64::total_cmp);
+        historical.ci95 = legacy_median_ci95(&sorted);
+        assert_ne!(historical.ci95, current.ci95);
+        assert!(summary_matches_samples(&historical, &samples));
+
+        historical.mean += 1.0;
+        assert!(!summary_matches_samples(&historical, &samples));
+    }
+
+    #[test]
+    fn median_interval_never_claims_less_than_95_percent_fixed_sample_coverage() {
+        for n in 1..=256 {
+            let samples: Vec<f64> = (0..n).map(|value| value as f64).collect();
+            let Some((lower, _)) = median_ci95(&samples) else {
+                assert!(n < 6, "n={n} unexpectedly lacks an interval");
+                continue;
+            };
+            let k = lower as usize;
+
+            // Independent ordinary-space recurrence is exact enough over this
+            // range and checks both coverage and maximality of the endpoint.
+            let mut term = 2.0_f64.powi(-(n as i32));
+            let mut tail = term;
+            for i in 0..k {
+                term *= (n - i) as f64 / (i + 1) as f64;
+                tail += term;
+            }
+            assert!(1.0 - 2.0 * tail >= 0.95 - 1e-12, "n={n}, k={k}");
+
+            let next_term = term * (n - k) as f64 / (k + 1) as f64;
+            assert!(
+                1.0 - 2.0 * (tail + next_term) < 0.95 + 1e-12,
+                "n={n}, k={k} was not the narrowest valid interval"
+            );
+        }
     }
 
     #[test]
@@ -621,5 +804,47 @@ mod tests {
     #[test]
     fn outliers_none_when_stable() {
         assert!(outlier_indices(&[10.0, 10.1, 9.9, 10.05, 10.02], 3.5).is_empty());
+    }
+
+    #[test]
+    fn metric_outliers_point_into_retained_samples_not_the_filtered_slice() {
+        let sample = |rep, value, warmup| MetricSample {
+            rep,
+            value,
+            duration_ms: 50.0,
+            warmup,
+        };
+        let samples = vec![
+            sample(0, 1_000.0, true),
+            sample(1, 0.0, false),
+            sample(2, 100.0, false),
+            sample(3, 101.0, false),
+            sample(4, 99.0, false),
+            sample(5, 12.0, false),
+            sample(6, 100.2, false),
+        ];
+
+        assert_eq!(metric_outlier_indices(&samples, 3.5), vec![5]);
+    }
+
+    #[test]
+    fn first_measured_outlier_follows_retained_warmups() {
+        let sample = |rep, value, warmup| MetricSample {
+            rep,
+            value,
+            duration_ms: 50.0,
+            warmup,
+        };
+        let samples = vec![
+            sample(0, 500.0, true),
+            sample(1, 600.0, true),
+            sample(0, 12.0, false),
+            sample(1, 100.0, false),
+            sample(2, 101.0, false),
+            sample(3, 99.0, false),
+            sample(4, 100.2, false),
+        ];
+
+        assert_eq!(metric_outlier_indices(&samples, 3.5), vec![2]);
     }
 }
