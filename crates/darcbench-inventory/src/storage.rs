@@ -53,7 +53,10 @@ pub struct Mount {
 // Mount options form an open-ended, filesystem-specific language. Even a
 // bare word can be part of a credential or a path split at a comma. Keep
 // only complete, known flags. Never copy arbitrary key/value pairs.
-const PUBLIC_OPTIONS: &[&str] = &[
+// Versioned because storage.mixed 3.1.2 serializes these flags into
+// comparison records. Expanding ordinary inventory must not change them.
+const PUBLIC_OPTIONS: &[&str] = PUBLIC_OPTIONS_V1;
+const PUBLIC_OPTIONS_V1: &[&str] = &[
     "ro",
     "rw",
     "sync",
@@ -438,7 +441,9 @@ fn collect_mounts() -> Vec<Mount> {
 
 fn parse_mounts(raw: &str) -> impl Iterator<Item = (&str, Mount)> {
     raw.lines().filter_map(|line| {
-        let mut fields = line.split_whitespace();
+        // Linux uses literal spaces. Other whitespace can occur inside
+        // a name and must never move the filesystem into another column.
+        let mut fields = line.split(' ');
         fields.next()?; // discard the source before allocating
         let target = fields.next()?;
         let fstype = fields.next()?;
@@ -485,6 +490,18 @@ mod tests {
         assert!(!mounts.iter().any(|m| m.fstype == "proc"));
         assert!(!mounts.iter().any(|m| m.fstype == "sysfs"));
         assert!(!mounts.iter().any(|m| m.fstype.starts_with("cgroup")));
+    }
+
+    #[test]
+    fn embedded_whitespace_cannot_change_mount_classification() {
+        for separator in ["\r", "\x0c", "\u{00a0}"] {
+            let raw = format!("dev{separator}/ /private{separator}ext4 nfs4 rw,hard 0 0\n");
+            let (target, mount) = parse_mounts(&raw).next().unwrap();
+            assert_eq!(target, format!("/private{separator}ext4"));
+            assert!(mount.network_backed);
+            assert_eq!(mount.fstype, "nfs4");
+            assert_eq!(mount.options, ["rw", "hard"]);
+        }
     }
 
     #[test]

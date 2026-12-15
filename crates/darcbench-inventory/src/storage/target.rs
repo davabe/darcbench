@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::{BlockDevice, PUBLIC_OPTIONS};
+use super::{BlockDevice, PUBLIC_OPTIONS_V1};
 
 /// Public subset of the mount that holds the open file. Keep the mount flags
 /// separate from superblock options, especially for bind mounts.
@@ -39,17 +39,20 @@ impl ScratchMount {
         let dev = file.metadata().ok()?.dev();
         let device = format!("{}:{}", rustix::fs::major(dev), rustix::fs::minor(dev));
         let info = read_bounded(format!("/proc/self/fdinfo/{}", file.as_raw_fd()), 16 * 1024)?;
-        let table = read_bounded("/proc/self/mountinfo", 4 << 20)?;
+        let table = read_bounded("/proc/self/mountinfo", 2 << 20)?;
         resolve(&info, &table, &device, Path::new("/sys"))
     }
 
     /// Validate untrusted, decoded evidence without consulting this host.
     pub fn is_canonical(&self) -> bool {
         let valid_options = |items: &[String]| {
-            items.iter().all(|o| PUBLIC_OPTIONS.contains(&o.as_str()))
+            items
+                .iter()
+                .all(|o| PUBLIC_OPTIONS_V1.contains(&o.as_str()))
                 && items.windows(2).all(|pair| pair[0] < pair[1])
                 && items.iter().any(|o| o == "rw")
                 && !items.iter().any(|o| o == "ro")
+                && no_conflicts(items)
         };
         public_filesystem(&self.filesystem)
             && valid_options(&self.mount_options)
@@ -78,14 +81,55 @@ impl ScratchMount {
 }
 
 fn read_bounded(path: impl AsRef<Path>, limit: usize) -> Option<String> {
-    let mut data = Vec::new();
-    File::open(path)
-        .ok()?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut data)
-        .ok()?;
-    // A private filename need not be UTF-8. It is never used for matching.
-    (data.len() <= limit).then(|| String::from_utf8_lossy(&data).into_owned())
+    let mut file = File::open(path).ok()?;
+    let mut chunk = [0; 8192];
+    let mut data = Vec::with_capacity(limit.min(chunk.len()));
+    loop {
+        let n = file.read(&mut chunk).ok()?;
+        if n == 0 {
+            break;
+        }
+        if n > limit - data.len() {
+            return None;
+        }
+        data.extend_from_slice(&chunk[..n]);
+    }
+    // Only ASCII fields are used. A private name can contain arbitrary
+    // bytes. Avoid a second copy of the full table for lossy conversion.
+    for byte in &mut data {
+        if !byte.is_ascii() {
+            *byte = b'?';
+        }
+    }
+    String::from_utf8(data).ok()
+}
+
+fn no_conflicts(items: &[String]) -> bool {
+    const EXCLUSIVE: &[&[&str]] = &[
+        &["atime", "noatime", "relatime", "strictatime"],
+        &["data=ordered", "data=journal", "data=writeback"],
+        &["discard", "discard=async", "nodiscard"],
+        &["sync", "async"],
+        &["barrier", "nobarrier"],
+        &["hard", "soft"],
+        &["tcp", "udp"],
+    ];
+    EXCLUSIVE.iter().all(|group| {
+        items
+            .iter()
+            .filter(|o| group.contains(&o.as_str()))
+            .nth(1)
+            .is_none()
+    })
+}
+
+fn auxiliary_device(raw: &str) -> bool {
+    raw.split(',').any(|flag| {
+        matches!(
+            flag.split('=').next(),
+            Some("logdev" | "rtdev" | "journal_dev" | "journal_path")
+        )
+    })
 }
 
 fn public_filesystem(kind: &str) -> bool {
@@ -128,13 +172,13 @@ fn single_device(kind: &str) -> bool {
 }
 
 fn options(raw: &str) -> Vec<String> {
-    let mut flags: Vec<_> = raw
-        .split(',')
-        .filter(|s| PUBLIC_OPTIONS.contains(s))
-        .map(str::to_owned)
-        .collect();
+    let mut flags = Vec::new();
+    for flag in raw.split(',') {
+        if PUBLIC_OPTIONS_V1.contains(&flag) && !flags.iter().any(|s| s == flag) {
+            flags.push(flag.to_string());
+        }
+    }
     flags.sort_unstable();
-    flags.dedup();
     flags
 }
 
@@ -144,26 +188,31 @@ fn resolve(info: &str, table: &str, dev: &str, sys: &Path) -> Option<ScratchMoun
     if id == 0 || ids.next().is_some() {
         return None;
     }
-    let mut rows = table.lines().filter(|row| {
-        row.split_ascii_whitespace()
-            .next()
-            .and_then(|s| s.parse::<u64>().ok())
-            == Some(id)
-    });
+    let mut rows = table
+        .lines()
+        .filter(|row| row.split(' ').next().and_then(|s| s.parse::<u64>().ok()) == Some(id));
     let (before, after) = rows.next()?.split_once(" - ")?;
-    let mut fields = before.split_ascii_whitespace();
+    // Escaped spaces delimit neither mount paths nor sources. Carriage
+    // returns and form feeds inside them are ordinary filename bytes.
+    let mut fields = before.split(' ');
     if rows.next().is_some() || fields.nth(2)? != dev {
         return None;
     }
-    let mount_options = options(fields.nth(2)?);
-    let mut tail = after.split_ascii_whitespace();
+    let mount_flags = fields.nth(2)?;
+    let mut tail = after.split(' ');
     let kind = tail.next()?;
-    let super_options = options(tail.nth(1)?);
+    let super_flags = tail.nth(1)?;
+    if !public_filesystem(kind) || tail.next().is_some() {
+        return None;
+    }
+    // Detect visible auxiliary devices *before* dropping private values.
+    let eligible =
+        single_device(kind) && !auxiliary_device(mount_flags) && !auxiliary_device(super_flags);
     let target = ScratchMount {
         filesystem: kind.into(),
-        mount_options,
-        super_options,
-        device: if single_device(kind) {
+        mount_options: options(mount_flags),
+        super_options: options(super_flags),
+        device: if eligible {
             block_extent(sys, dev)
         } else {
             None
@@ -295,6 +344,53 @@ mod tests {
     }
 
     #[test]
+    fn private_fields_cannot_change_the_mount_policy() {
+        let sys = Sandbox::new();
+        let expected = resolve(INFO, TABLE, "253:0", &sys.0).unwrap();
+        for separator in ["\r", "\x0c", "\u{00a0}"] {
+            let table = TABLE
+                .replace("/alice", &format!("/alice{separator}rw,relatime"))
+                .replace("/dev/secret", &format!("/dev/secret{separator}rw,discard"));
+            assert_eq!(
+                resolve(INFO, &table, "253:0", &sys.0).as_ref(),
+                Some(&expected)
+            );
+        }
+        for options in [
+            "ro,rw",
+            "noatime,relatime",
+            "data=journal,data=ordered",
+            "data=writeback,data=ordered",
+            "discard,nodiscard",
+            "sync,async",
+            "barrier,nobarrier",
+            "hard,soft",
+            "tcp,udp",
+        ] {
+            let table = TABLE.replace("data=ordered", options);
+            assert!(
+                resolve(INFO, &table, "253:0", &sys.0).is_none(),
+                "{options}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_reads_accept_private_non_utf8_names_and_refuse_truncated_tables() {
+        let root = Sandbox::new();
+        let path = root.0.join("table");
+        let mut raw = TABLE.as_bytes().to_vec();
+        raw[TABLE.find("alice").unwrap()] = 0xff;
+        fs::write(&path, &raw).unwrap();
+        let table = read_bounded(&path, raw.len()).unwrap();
+        assert_eq!(
+            resolve(INFO, &table, "253:0", &root.0),
+            resolve(INFO, TABLE, "253:0", &root.0)
+        );
+        assert!(read_bounded(&path, raw.len() - 1).is_none());
+    }
+
+    #[test]
     fn only_unambiguous_block_extents_can_be_bound() {
         let root = Sandbox::new();
         let sys = &root.0;
@@ -329,6 +425,22 @@ mod tests {
         assert_eq!(region.disk_bytes, drive.disk_bytes);
         let overlay = resolve(INFO, &TABLE.replace("ext4", "overlay"), "253:0", sys).unwrap();
         assert!(!overlay.has_device());
+        for (fs, key) in [
+            ("xfs", "logdev"),
+            ("xfs", "rtdev"),
+            ("ext4", "journal_dev"),
+            ("ext4", "journal_path"),
+        ] {
+            for flag in ["nosuid", "data=ordered"] {
+                let table = TABLE
+                    .replace("ext4", fs)
+                    .replace(flag, &format!("{key}=/dev/private"));
+                let mount = resolve(INFO, &table, "253:0", sys).unwrap();
+                assert!(!mount.has_device(), "{key}");
+                let public = serde_json::to_string(&mount).unwrap();
+                assert!(!public.contains("private") && !public.contains(key));
+            }
+        }
         for start in ["-1", "x", "2049", "18446744073709551615"] {
             fs::write(part.join("start"), start).unwrap();
             assert!(block_extent(sys, "253:1").is_none());
