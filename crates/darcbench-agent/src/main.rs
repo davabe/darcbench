@@ -617,16 +617,16 @@ async fn serve(
     );
     config::mark_state_dir(&state_dir).context("could not mark the agent state directory")?;
 
+    let generated = token.is_none();
     let access_token = match token {
-        Some(value) if value.len() >= 32 => AccessToken::from_string(value),
-        Some(_) => anyhow::bail!("--token must be at least 32 characters"),
+        Some(value) => AccessToken::configured(value)?,
         None => AccessToken::generate().context("could not generate an access token")?,
     };
 
     let config = AgentConfig {
         bind: address,
         state_dir: state_dir.clone(),
-        token: access_token.clone(),
+        bootstrap: generated.then(|| access_token.clone()),
         non_loopback_requested: !ip.is_loopback(),
     };
     tracing::info!(
@@ -660,6 +660,7 @@ async fn serve(
             serde_json::to_string(&serde_json::json!({
                 "listening": address.to_string(),
                 "url": config.dashboard_url(),
+                "token_generated": generated,
                 "loopback_only": config.is_loopback(),
                 "ui_bundled": ui::has_bundled_ui(),
             }))?
@@ -667,7 +668,13 @@ async fn serve(
     } else {
         writeln!(out, "{}", style.bold("DARC//BENCH agent"))?;
         writeln!(out)?;
-        writeln!(out, "  Open: {}", style.cyan(&config.dashboard_url()))?;
+        writeln!(out, "  Dashboard  {}", style.cyan(&config.dashboard_url()))?;
+        if !generated {
+            writeln!(
+                out,
+                "  Append #token= with your URL-encoded fixed token in a trusted browser."
+            )?;
+        }
         writeln!(out)?;
         if config.is_loopback() {
             writeln!(

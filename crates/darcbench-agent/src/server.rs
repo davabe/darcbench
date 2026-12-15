@@ -3,8 +3,8 @@
 //! # Security posture
 //!
 //! * Binds `127.0.0.1` unless explicitly told otherwise.
-//! * Every endpoint except `/healthz` and `/api/v1/meta` requires the access
-//!   token. There is no unauthenticated dashboard, on any interface.
+//! * The UI shell, its assets, `/healthz` and `/api/v1/meta` are public.
+//!   Inventory, runs, event streams and reports require authentication.
 //! * **Mutating endpoints require the `Authorization` header specifically**,
 //!   never the cookie alone. A browser attaches cookies to cross-site requests
 //!   but cannot attach a custom header without a successful CORS preflight,
@@ -83,7 +83,7 @@ pub(crate) fn router(state: AppState) -> Router {
 enum Auth {
     /// Presented the token in the `Authorization` header. Permitted to mutate.
     Header,
-    /// Presented the token in the session cookie or query string. Read-only.
+    /// Presented a session cookie or legacy query credential. Read-only.
     Ambient,
 }
 
@@ -1000,11 +1000,11 @@ mod tests {
     }
 
     fn token() -> AccessToken {
-        AccessToken::from_string("a".repeat(64))
+        AccessToken::configured("a".repeat(64)).expect("valid test bearer")
     }
 
     fn session() -> AccessToken {
-        AccessToken::from_string("c".repeat(64))
+        AccessToken::configured("c".repeat(64)).expect("valid test session")
     }
 
     fn headers_with(name: header::HeaderName, value: &str) -> HeaderMap {

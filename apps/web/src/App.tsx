@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, ApiError, bootstrapToken, scrubUrl } from './api';
+import { api, ApiError, AUTH_HELP, bootstrapToken, scrubUrl } from './api';
 import {
   Brand,
   CalibrationBanner,
@@ -68,7 +68,7 @@ export default function App() {
         if (cancelled) return;
         const message =
           caught instanceof ApiError && caught.status === 401
-            ? 'Not authenticated. Open the URL the agent printed, including its #token= fragment.'
+            ? AUTH_HELP
             : caught instanceof Error
               ? caught.message
               : 'Could not reach the agent.';

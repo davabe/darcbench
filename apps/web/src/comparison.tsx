@@ -39,7 +39,7 @@
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, ApiError } from './api';
+import { api, ApiError, AUTH_HELP } from './api';
 import type { ComparedRun, MetricDelta, RunComparison, RunListEntry, RunState, WebOffer } from './types';
 import { formatMeasurements } from './format';
 
@@ -78,7 +78,7 @@ function describeFailure(caught: unknown, fallback: string): string {
     );
   }
   if (caught instanceof ApiError && caught.status === 401) {
-    return 'Not authenticated. Open the URL the agent printed, including its #token= fragment.';
+    return AUTH_HELP;
   }
   return caught instanceof Error ? caught.message : fallback;
 }

@@ -434,6 +434,26 @@ else bad "external TLS consent and report reconciliation"; fi
 # --- server -----------------------------------------------------------------
 echo
 echo "Agent API"
+pycheck "supervised startup keeps fixed credentials private and accepts the bearer" "
+import json,os,secrets,select,subprocess,urllib.request
+secret=secrets.token_hex(32)
+base='http://127.0.0.1:$PORT/'
+with subprocess.Popen([os.environ['DARCBENCH_BIN'],'serve','--port','$PORT','--json'],
+        env=dict(os.environ,DARCBENCH_TOKEN=secret),stdout=subprocess.PIPE,stderr=subprocess.PIPE) as service:
+    try:
+        assert select.select([service.stdout],[],[],45)[0], 'startup timeout'
+        line=service.stdout.readline()
+        assert secret.encode() not in line
+        info=json.loads(line)
+        assert info['url']==base and info['token_generated'] is False
+        req=urllib.request.Request(base+'api/v1/runs',headers={'Authorization':'Bearer '+secret})
+        with urllib.request.urlopen(req,timeout=30) as response:
+            assert response.status==200
+    finally:
+        service.terminate()
+        rest,err=service.communicate(timeout=45)
+    assert service.returncode==0 and secret.encode() not in rest+err
+"
 "$BIN" serve --port "$PORT" --json > "$STATE/serve.json" &
 SERVE_PID=$!
 B="http://127.0.0.1:$PORT"
@@ -446,6 +466,7 @@ TOKEN=$(python3 - "$STATE/serve.json" "$PORT" <<'PY'
 import json, sys, urllib.parse
 state = json.load(open(sys.argv[1]))
 assert state['listening']=='127.0.0.1:'+sys.argv[2] and state['loopback_only']
+assert state['token_generated'] is True
 url = urllib.parse.urlsplit(state['url'])
 assert not url.query
 print(urllib.parse.parse_qs(url.fragment)['token'][0])

@@ -3,7 +3,8 @@
  *
  * Auth, mirroring `crates/darcbench-agent/src/server.rs`:
  *
- * 1. The agent prints a URL containing a `#token=` fragment.
+ * 1. A generated URL includes a `#token=` fragment. With a fixed
+ *    credential, the operator adds the encoded fragment privately.
  * 2. On load the UI POSTs it to `/api/v1/session`, which returns an HttpOnly,
  *    SameSite=Strict cookie, then strips the token from the address bar.
  * 3. The token is kept in memory and sent as `Authorization: Bearer` on every
@@ -18,6 +19,7 @@ import type { AgentMeta, Inventory, PreflightCompleted, ProfileInfo, RunComparis
 // The proxy strips its mount path upstream. Resolve every endpoint, including
 // SSE and downloads, relative to the page so it stays inside that mount.
 const API = './api/v1';
+export const AUTH_HELP = 'Not authenticated. Open the dashboard URL with its private #token= fragment. For a fixed token, add the encoded value yourself.';
 
 export class ApiError extends Error {
   constructor(

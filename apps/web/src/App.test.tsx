@@ -111,7 +111,10 @@ describe('startup', () => {
 
     await renderApp();
 
-    expect((await screen.findByRole('alert')).textContent).toContain('Not authenticated');
+    const message = (await screen.findByRole('alert')).textContent;
+    expect(message).toContain('Not authenticated');
+    expect(message).toContain('fixed token');
+    expect(message).not.toContain('wrong');
     expect(window.location.search).toBe('?token=wrong');
   });
 

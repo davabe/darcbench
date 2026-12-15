@@ -169,7 +169,8 @@ pub(crate) enum Command {
         bind: String,
 
         /// Reuse a fixed access token instead of generating one per start.
-        /// Intended for supervised services; a generated token is safer.
+        /// Supply at least 32 printable ASCII bytes without surrounding
+        /// whitespace. Startup output omits configured credentials.
         #[arg(long, env = "DARCBENCH_TOKEN", hide_env_values = true)]
         token: Option<String>,
     },

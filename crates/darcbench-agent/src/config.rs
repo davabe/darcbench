@@ -1,7 +1,7 @@
 //! Agent configuration, state directory and access tokens.
 
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
 
 /// Default port. Chosen high and unusual so it is unlikely to collide with
@@ -28,8 +28,8 @@ pub(crate) const FORBIDDEN_PORTS: &[u16] = &[80, 443, 22, 21, 25, 3306, 5432, 63
 pub(crate) struct AgentConfig {
     pub(crate) bind: SocketAddr,
     pub(crate) state_dir: PathBuf,
-    /// Bearer token required for every API call.
-    pub(crate) token: AccessToken,
+    /// Only a freshly generated bearer may appear in a bootstrap URL.
+    pub(crate) bootstrap: Option<AccessToken>,
     /// When true, the agent was explicitly asked to listen on a non-loopback
     /// address. This raises additional warnings and is never the default.
     pub(crate) non_loopback_requested: bool,
@@ -40,26 +40,25 @@ impl AgentConfig {
         self.bind.ip().is_loopback()
     }
 
-    /// URL an operator should open, including the process-bound token.
-    ///
-    /// A fragment stays out of HTTP request targets and proxy access logs.
-    /// The dashboard exchanges it for a separate read-only HttpOnly cookie.
+    /// Include a fragment only when the operator needs a new credential.
     pub(crate) fn dashboard_url(&self) -> String {
-        let host = if self.bind.ip().is_unspecified() {
-            IpAddr::V4(Ipv4Addr::LOCALHOST).to_string()
-        } else if self.bind.is_ipv6() {
-            format!("[{}]", self.bind.ip())
-        } else {
-            self.bind.ip().to_string()
+        let host = match self.bind.ip() {
+            IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            ip => ip,
         };
-        format!(
-            "http://{host}:{}/#token={}",
-            self.bind.port(),
-            percent_encoding::utf8_percent_encode(
-                self.token.expose(),
-                percent_encoding::NON_ALPHANUMERIC
-            )
-        )
+        let mut url = format!("http://{}/", SocketAddr::new(host, self.bind.port()));
+        if let Some(token) = &self.bootstrap {
+            url.push_str("#token=");
+            url.push_str(
+                &percent_encoding::utf8_percent_encode(
+                    token.expose(),
+                    percent_encoding::NON_ALPHANUMERIC,
+                )
+                .to_string(),
+            );
+        }
+        url
     }
 }
 
@@ -79,8 +78,17 @@ impl AccessToken {
         Ok(Self(hex::encode(raw)))
     }
 
-    pub(crate) fn from_string(value: String) -> Self {
-        Self(value)
+    pub(crate) fn configured(value: String) -> std::io::Result<Self> {
+        // The HTTP reader accepts a textual header and trims the bearer.
+        // Reject an unusable secret without quoting it in a diagnostic.
+        if value.len() < 32
+            || value.trim() != value
+            || !value.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "a fixed dashboard token requires at least 32 printable ASCII bytes without surrounding whitespace"));
+        }
+        Ok(Self(value))
     }
 
     pub(crate) fn expose(&self) -> &str {
@@ -94,9 +102,7 @@ impl AccessToken {
     pub(crate) fn matches(&self, candidate: &str) -> bool {
         let expected = self.0.as_bytes();
         let actual = candidate.as_bytes();
-        // The token length is fixed and public (64 hex characters), so
-        // rejecting a length mismatch early leaks nothing. What must not
-        // short-circuit is the byte comparison below.
+        // Length is observable. Compare all bytes for equal-length inputs.
         if expected.len() != actual.len() {
             return false;
         }
@@ -675,7 +681,7 @@ mod tests {
         let config = AgentConfig {
             bind: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
             state_dir: PathBuf::from("/tmp/darcbench"),
-            token: AccessToken::from_string("deadbeef".into()),
+            bootstrap: Some(AccessToken("deadbeef".into())),
             non_loopback_requested: false,
         };
         assert_eq!(
@@ -693,6 +699,32 @@ mod tests {
         assert!(wildcard
             .dashboard_url()
             .starts_with("http://127.0.0.1:9000/"));
+        let supervised = AgentConfig {
+            bind: SocketAddr::from(([0_u16; 8], 9000)),
+            bootstrap: None,
+            ..wildcard
+        };
+        assert_eq!(supervised.dashboard_url(), "http://[::1]:9000/");
+    }
+
+    #[test]
+    fn fixed_tokens_must_survive_bearer_parsing_and_stay_out_of_errors() {
+        let secret = "s".repeat(32);
+        assert!(AccessToken::configured(secret.clone())
+            .unwrap()
+            .matches(&secret));
+        for invalid in [
+            "x".repeat(31),
+            format!(" {secret}"),
+            format!("{secret} "),
+            format!("{secret}\n"),
+            format!("{secret}é"),
+            format!("{secret}\rx"),
+        ] {
+            let error = AccessToken::configured(invalid.clone()).unwrap_err();
+            assert!(!error.to_string().contains(&invalid));
+            assert!(!error.to_string().contains(&secret));
+        }
     }
 
     #[test]
