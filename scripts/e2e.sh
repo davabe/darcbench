@@ -219,7 +219,8 @@ checked=json.load(open('$STATE/audit.json'))
 assert checked['signature_valid'] and checked['scores_recomputed_match']
 assert checked['evidence']==dict(consistent=True, sampled_metrics=33, summary_only_metrics=0,
     contract_checked_modules=3, unknown_contract_modules=0, missing_comparability_records=0,
-    changed_comparability_modules=0, incomplete_modules=0, unattempted_modules=0)
+    changed_comparability_modules=0, unresolved_storage_tails=0, incomplete_modules=0,
+    unattempted_modules=0), checked['evidence']
 log=checked['event_log']
 assert log['consistent'] and log['telemetry_recomputed']
 assert log['signed_prefix']+2==log['events']==sum(1 for _ in open('$RUN_DIR/events.ndjson'))
@@ -311,6 +312,29 @@ PY
 [[ "$TOKEN" =~ ^[a-f0-9]{64}$ ]] || exit 1
 printf 'Authorization: Bearer %s\n' "$TOKEN" > "$STATE/auth"
 printf 'url = "%s/api/v1/runs?token=%s"\n' "$B" "$TOKEN" > "$STATE/query-auth"
+
+pycheck "CLI, signed run, executable and public API identify the same build and model" "
+import hashlib, json, os, pathlib, platform, subprocess, urllib.request
+binary=pathlib.Path(os.environ['DARCBENCH_BIN']).resolve()
+doctor=json.load(open('$STATE/doctor.json'))
+result=json.load(open('$RUN_DIR/bundle.json'))
+meta=result['meta']
+with urllib.request.urlopen('$B/api/v1/meta',timeout=10) as response:
+    api=json.load(response)
+assert meta['agent_build_hash']=='sha256:'+hashlib.sha256(binary.read_bytes()).hexdigest()
+version=meta['agent_version']
+assert subprocess.check_output([binary,'--version'],text=True).strip()=='darcbench '+version
+assert version==doctor['agent_version']==api['agent_version']
+assert api['bundle_schema']==meta['schema'] and api['protocol']==meta['protocol']
+assert api['scoring_model']==doctor['scoring_model']==result['scores']['scoring_model']
+assert api['scoring_calibrated'] is doctor['scoring_calibrated'] is False
+assert result['scores']['uncalibrated'] is True
+assert api['loopback_only'] is api['authentication_required'] is True
+target=meta['build_target']
+assert target.startswith(platform.machine()+'-') and '-linux-' in target, target
+if 'DARCBENCH_EXPECTED_TARGET' in os.environ:
+    assert target==os.environ['DARCBENCH_EXPECTED_TARGET'], target
+"
 
 # The run above was made by a *previous* process. Every per-run endpoint used to
 # resolve only through the in-memory run list, so `serve` listed this run and

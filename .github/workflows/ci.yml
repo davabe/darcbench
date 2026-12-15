@@ -224,7 +224,7 @@ jobs:
         run: ./scripts/check-manifests.sh
 
       - name: End-to-end
-        run: ./scripts/e2e.sh --require-dashboard
+        run: DARCBENCH_EXPECTED_TARGET=x86_64-unknown-linux-gnu ./scripts/e2e.sh --require-dashboard
 
       - name: Private history with temporary PostgreSQL
         run: ./scripts/check-private.sh

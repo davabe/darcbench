@@ -220,7 +220,7 @@ jobs:
       - name: Exercise the shipped agent end to end
         run: |
           ./scripts/check-manifests.sh
-          ./scripts/e2e.sh --require-dashboard
+          DARCBENCH_EXPECTED_TARGET="$TARGET" ./scripts/e2e.sh --require-dashboard
 
   # All compilation, execution of repository code and native testing happen on
   # separate read-only runners. This job has no checkout and runs no binaries
