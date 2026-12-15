@@ -27,8 +27,9 @@ revision. The model remains `dbs/0.2.0-dev` and uncalibrated.
   host to reach idle temperature before the first measurement. Remain
   available to stop the study with Ctrl-C. A terminal disconnect can end it.
 - Use Linux x86-64 or AArch64, Python 3.11 or later, readable CPU temperature
-  sensors, unrestricted CPU visibility and at least 3 GiB free in a private
-  local directory. Record cooling or sensor limitations. Preserve gaps.
+  sensors, unrestricted CPU visibility, observable L2 and last-level cache
+  sharing and at least 3 GiB free in a private local directory. Record
+  cooling or sensor limitations. Preserve gaps.
 - Obtain the `candidate-<full-commit>` artifact from the successful **main**
   CI run on `davabe/darcbench` or an authenticated offline copy. Use the
   supplied full commit, tarball SHA-256 and agent SHA-256 from the reviewed
@@ -88,6 +89,11 @@ The helper requires a clean service inventory and successful preflight before
 each run. It allows warnings for the governor, memory allocation and load
 ceiling. Review them before collection. It also checks the actual signed
 preflight afterwards. The agent's own safety controls remain active.
+
+Missing cache domains make a memory comparison impossible. The helper
+checks coverage before placing load, compares the domains with the first
+attempt and checks each signed observation against its preview. Keep
+working-set size warnings when the topology itself is known.
 
 The study starts below 80 °C with more than 10 °C of reported critical margin
 where available. Later starts must be within 5 °C above the first. An

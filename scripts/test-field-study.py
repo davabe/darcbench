@@ -20,6 +20,12 @@ HASH = "f" * 64
 
 
 def readiness():
+    domains = {
+        "l2": [{"level": 2, "kind": "unified", "size_bytes": 1 << 20, "shared_by": 2,
+                "allowed_cpus": 2, "domains": 4}],
+        "last_level": [{"level": 3, "kind": "unified", "size_bytes": 16 << 20, "shared_by": 8,
+                        "allowed_cpus": 8, "domains": 1}],
+    }
     inspect = {"redacted": True, "inventory": {
         "platform": {"scope": "bare_metal", "running_as_root": False},
         "software": {"production_likelihood": "unlikely"},
@@ -32,7 +38,8 @@ def readiness():
                       "estimated_network_bytes": 0, "estimated_bytes_written": 0,
                       "estimated_write_volume_bytes": 0},
         "effective_cpus": 8, "worker_limit": 8, "affinity_cpus": 8, "proc_stat_cpus": 8,
-        "cgroup_cpu_quota": None, "memory_plan": {"threads": 8, **dict.fromkeys(kit["SHAPE"], 512)},
+        "cgroup_cpu_quota": None, "memory_plan": {"threads": 8, "cache_domains": domains,
+                                                 **dict.fromkeys(kit["SHAPE"], 512)},
     }
     return inspect, doctor
 
@@ -106,6 +113,19 @@ class FieldStudy(unittest.TestCase):
             with self.subTest(key=key), patch.dict(item, {key: value}), self.assertRaises(Stop):
                 kit["admit"](inspect, doctor, baseline)
 
+    def test_cache_coverage_is_required_before_any_load(self):
+        inspect, doctor = readiness()
+        plan = doctor["memory_plan"]
+        plan["cache_review"] = {"multi_small": True}
+        self.assertEqual(kit["admit"](inspect, doctor, None), "bare_metal")
+        baseline = copy.deepcopy(doctor)
+        plan["cache_domains"]["l2"][0]["size_bytes"] *= 2
+        with self.assertRaisesRegex(Stop, "Cache domains changed"):
+            kit["admit"](inspect, doctor, baseline)
+        for invalid in [None, {}, {"l2": [], "last_level": []}]:
+            with patch.dict(plan, cache_domains=invalid), self.assertRaisesRegex(Stop, "Cache domain coverage"):
+                kit["admit"](inspect, doctor, None)
+
     def test_thermal_stop(self):
         with tempfile.TemporaryDirectory() as tmp:
             temp = Path(tmp) / "temp1_input"
@@ -167,6 +187,8 @@ class FieldStudy(unittest.TestCase):
                 "calibration": {f"{key}.{suffix}": 2 for key in keys},
                 "darcbench.comparability": {"fingerprint": name},
             }
+            if name == "memory.bandwidth":
+                context["cache_domains"] = doctor["memory_plan"]["cache_domains"]
             modules.append({"module": {"id": name, "version": version}, "status": "completed",
                             "warnings": [], "context": context,
                             "metrics": [dict(measured(7), key=key) for key in keys]})
@@ -183,13 +205,16 @@ class FieldStudy(unittest.TestCase):
         self.assertEqual(len(result["metrics"]), 23)
         self.assertRaises(Stop, kit["analyse"], bundle, doctor, "e" * 64, TARGET)
         self.assertRaises(Stop, kit["analyse"], bundle, doctor, HASH, "other")
+        with patch.dict(modules[1]["context"], cache_domains=None):
+            with self.assertRaisesRegex(Stop, "Actual cache domains changed"):
+                kit["analyse"](bundle, doctor, HASH, TARGET)
         modules[1]["context"]["plan"]["single_bytes"] += 1
         self.assertRaises(Stop, kit["analyse"], bundle, doctor, HASH, TARGET)
 
     def test_five_local_attempts_or_an_early_stop(self):
         inspect, doctor = readiness()
         metric = observation()
-        for case in ("preview", "complete", "drift", "refused", "cancelled"):
+        for case in ("preview", "complete", "drift", "refused", "cancelled", "missing domains"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 args = argparse.Namespace(binary=Path(tmp) / "agent", output=Path(tmp),
                                           collect=case != "preview", sha256=HASH, target=TARGET)
@@ -205,6 +230,8 @@ class FieldStudy(unittest.TestCase):
                         self.assertEqual(arguments, kit["PLAN"])
                         if case == "refused":
                             raise Stop("refused")
+                        if case == "missing domains":
+                            return {**doctor, "memory_plan": {**doctor["memory_plan"], "cache_domains": None}}
                         return doctor
                     if action == "verify":
                         self.assertTrue(all(p.is_file() for p in arguments[::2]))
@@ -235,7 +262,8 @@ class FieldStudy(unittest.TestCase):
                     else:
                         self.assertRaises(Stop, kit["study"], args, report)
                         self.assertNotIn("summary", report)
-                n = {"preview": 0, "complete": 5, "drift": 2, "refused": 0, "cancelled": 1}[case]
+                n = {"preview": 0, "complete": 5, "drift": 2, "refused": 0,
+                     "cancelled": 1, "missing domains": 0}[case]
                 self.assertEqual(waits, [1800] * max(n - 1, 0))
                 self.assertEqual((calls.count("run"), calls.count("verify")), (n, n))
 

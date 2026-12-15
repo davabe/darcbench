@@ -99,9 +99,15 @@ def admit(inspect, doctor, baseline):
             "Missing or high starting CPU temperature")
     margin = doctor["cpu_critical_margin_c"]
     require(margin is None or margin > 10, "Insufficient starting thermal margin")
+    # A missing domain prevents signing the memory comparability record.
+    # Discover that before putting a load on the first host.
+    domains = doctor["memory_plan"].get("cache_domains")
+    require(isinstance(domains, dict) and all(domains.get(k) for k in ("l2", "last_level")),
+            "Cache domain coverage is incomplete")
     if baseline is not None:
         require(temperature <= baseline["cpu_temp_c"] + 5, "Host has not cooled down")
         require(workers == baseline["effective_cpus"], "Worker count changed")
+        require(domains == baseline["memory_plan"]["cache_domains"], "Cache domains changed")
         # The free-memory budget changes naturally. Compare actual allocation.
         for key in SHAPE:
             require(doctor["memory_plan"][key] == baseline["memory_plan"][key],
@@ -270,6 +276,8 @@ def analyse(bundle, doctor, expected_hash, target):
         flags[name] = {"status": module["status"], "warnings": len(module["warnings"])}
         require(context["threads"] == doctor["effective_cpus"], "Actual worker count changed")
         if name == "memory.bandwidth":
+            require(context.get("cache_domains") == doctor["memory_plan"]["cache_domains"],
+                    "Actual cache domains changed")
             for key in SHAPE:
                 require(context["plan"][key] == doctor["memory_plan"][key], "Actual plan changed")
         sampling = context["sampling"]

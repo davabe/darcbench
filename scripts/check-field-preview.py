@@ -55,11 +55,15 @@ def check(agent, commit):
                     "The field preview must explicitly exclude guests")
         else:
             # Some hosted runners cannot identify their hypervisor or read a CPU sensor.
-            ready = result.returncode == 0 and report["status"] == "preview"
+            domains = doctor["memory_plan"]["cache_domains"]
+            ready = result.returncode == 0 and report["status"] == "preview" and domains is not None
             missing = (result.returncode == 2 and report["status"] == "incomplete"
                        and doctor["cpu_temp_c"] is None
                        and report.get("stop") == "Missing or high starting CPU temperature")
-            require(ready or missing, "Unexpected field preview outcome")
+            no_cache = (result.returncode == 2 and report["status"] == "incomplete"
+                        and domains is None
+                        and report.get("stop") == "Cache domain coverage is incomplete")
+            require(ready or missing or no_cache, "Unexpected field preview outcome")
         print("Packaged field preview checked without collecting measurements")
 
 
