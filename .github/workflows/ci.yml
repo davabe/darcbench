@@ -230,7 +230,9 @@ jobs:
         run: cargo build --locked --release -p darcbench-agent
 
       - name: Protocol parity (Rust enum vs TypeScript)
-        run: ./scripts/check-protocol-parity.sh
+        run: |
+          ./scripts/check-protocol-parity.sh
+          python3 -I scripts/test-protocol-parity.py
 
       - name: Module manifests match the compiled registry
         run: ./scripts/check-manifests.sh
