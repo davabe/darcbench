@@ -17,6 +17,7 @@ import statistics
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 
 VERSION = "0.3.0-rc.1"
 MODEL = "dbs/0.2.0-dev"
@@ -115,46 +116,82 @@ def admit(inspect, doctor, baseline):
     return scope
 
 
-def monitors():
-    """Additional read-only guard on labelled CPU package/die or thermal zone inputs."""
-    paths = []
-    for folder in Path("/sys/class/hwmon").glob("hwmon*"):
+class Sensor(NamedTuple):
+    path: Path
+    identity: tuple[tuple[Path, str], ...]
+    critical_mc: int | None
+
+
+def optional_read(path):
+    try:
+        return path.read_text().strip()
+    except FileNotFoundError:
+        return None
+
+
+def critical_limit(path):
+    raw = optional_read(path.with_name(path.name.removesuffix("input") + "crit"))
+    if raw is None:
+        return None
+    require(raw.isdecimal() and 40_000 <= int(raw) <= 150_000, "Invalid CPU critical limit")
+    return int(raw)
+
+
+def monitors(root=Path("/sys/class")):
+    """Freeze the identity of each CPU sensor and its initial critical limit."""
+    sensors = []
+    for folder in sorted((root / "hwmon").glob("hwmon*")):
         name = folder / "name"
-        if not name.is_file():
+        driver = optional_read(name)
+        if driver not in {"coretemp", "k10temp", "zenpower"}:
             continue
-        driver = name.read_text().strip()
-        for label in folder.glob("temp*_label"):
-            if driver not in {"coretemp", "k10temp", "zenpower"}:
-                continue
+        for label in sorted(folder.glob("temp*_label")):
             sensor = label.read_text().strip()
             if ((driver == "coretemp" and label.name == "temp1_label"
                  and re.fullmatch(r"Package id [0-9]+", sensor))
                     or (driver == "k10temp" and label.name == "temp2_label" and sensor == "Tdie")
                     or (driver == "zenpower" and sensor == "Tdie")):
-                paths.append(label.with_name(label.name.removesuffix("label") + "input"))
-    for zone in Path("/sys/class/thermal").glob("thermal_zone*"):
-        if re.search("cpu|pkg|x86|soc", (zone / "type").read_text(), re.I):
-            paths.append(zone / "temp")
-    require(paths, "Independent CPU temperature observation unavailable")
-    return paths
+                path = label.with_name(label.name.removesuffix("label") + "input")
+                sensors.append(Sensor(path, ((name, driver), (label, sensor)), critical_limit(path)))
+    for zone in sorted((root / "thermal").glob("thermal_zone*")):
+        kind = zone / "type"
+        value = kind.read_text().strip()
+        if re.search("cpu|pkg|x86|soc", value, re.I):
+            sensors.append(Sensor(zone / "temp", ((kind, value),), None))
+    require(sensors, "Independent CPU temperature observation unavailable")
+    return sensors
 
 
-def temperature(paths):
-    peak = 0
-    for path in paths:
-        value = int(path.read_text()) / 1000
-        require(0 < value < MAX_C, "Lost sensor or reached study temperature limit")
+def observe(sensors):
+    peak, margins = 0, []
+    for path, identity, critical in sensors:
+        # Linux can reuse hwmon and thermal zone numbers after device removal.
+        for source, expected in identity:
+            require(source.read_text().strip() == expected, "CPU sensor identity changed")
+        value = int(path.read_text())
+        require(value > 0, "Lost CPU temperature reading")
         if path.name.endswith("_input"):
-            base = str(path).removesuffix("input")
+            prefix = path.name.removesuffix("input")
             for suffix, expected in (("fault", "0"), ("enable", "1")):
-                flag = Path(base + suffix)
-                require(not flag.exists() or flag.read_text().strip() == expected,
-                        "CPU sensor disabled or faulty")
-            critical = Path(base + "crit")
-            if critical.exists():
-                require(int(critical.read_text()) / 1000 - value > 5, "Low thermal margin")
+                flag = optional_read(path.with_name(prefix + suffix))
+                require(flag is None or flag == expected, "CPU sensor disabled or faulty")
+            require(critical_limit(path) == critical, "CPU critical limit changed")
+            if critical is not None:
+                margins.append(critical - value)
         peak = max(peak, value)
-    return peak
+    require(peak, "Independent CPU temperature observation unavailable")
+    return {"max_c": peak / 1000, "min_critical_margin_c": min(margins) / 1000 if margins else None,
+            "sensors": len(sensors), "critical_limits": len(margins)}
+
+
+def check_temperature(reading, *, baseline_c=None):
+    starting = baseline_c is not None
+    limit, margin = (MAX_C - 5, 10) if starting else (MAX_C, 5)
+    require(reading["max_c"] < limit, "Study temperature limit reached")
+    headroom = reading["min_critical_margin_c"]
+    require(headroom is None or headroom > margin, "Insufficient CPU thermal margin")
+    if starting:
+        require(reading["max_c"] <= baseline_c + 5, "Host has not cooled down")
 
 
 def interrupt(process):
@@ -188,8 +225,9 @@ def invoke(binary, folder, action, arguments=(), sensors=None):
                         while process.poll() is None:
                             elapsed = time.monotonic() - started
                             require(elapsed < MAX_RUN_SECONDS, "Study wall time limit reached")
-                            print(json.dumps({"seconds": elapsed, "max_c": temperature(sensors)}),
-                                  file=output, flush=True)
+                            reading = observe(sensors)
+                            print(json.dumps({"seconds": elapsed, **reading}), file=output, flush=True)
+                            check_temperature(reading)
                             try:
                                 process.wait(timeout=2)
                             except subprocess.TimeoutExpired:
@@ -353,7 +391,7 @@ def collect(args, folder, doctor, sensors, scope):
 
 
 def study(args, report):
-    baseline = fingerprints = None
+    baseline = fingerprints = initial_sensors = None
     for number in range(1, (ATTEMPTS if args.collect else 1) + 1):
         if number > 1:
             print("Waiting 30 minutes before the next attempt.", flush=True)
@@ -371,11 +409,16 @@ def study(args, report):
         require(scope == report["scope"], "Scope changed")
         require(shutil.disk_usage(folder).free >= MIN_FREE, "Less than 3 GiB free")
         sensors = monitors()
-        require(temperature(sensors) < MAX_C - 5, "High starting temperature")
+        if initial_sensors is None:
+            initial_sensors = sensors
+        require(sensors == initial_sensors, "CPU sensors changed between attempts")
         warnings = [f["check"] for f in doctor["preflight"]["findings"]
                     if f["severity"] != "info"]
         if warnings:
             print(f"Preflight warnings: {', '.join(warnings)}", flush=True)
+        reading = observe(sensors)
+        document(folder / "starting-temperatures.json", reading)
+        check_temperature(reading, baseline_c=baseline["cpu_temp_c"])
         if not args.collect:
             report["status"] = "preview"
             return

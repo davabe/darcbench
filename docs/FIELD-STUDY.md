@@ -95,13 +95,24 @@ checks coverage before placing load, compares the domains with the first
 attempt and checks each signed observation against its preview. Keep
 working-set size warnings when the topology itself is known.
 
-The study starts below 80 °C with more than 10 °C of reported critical margin
-where available. Later starts must be within 5 °C above the first. An
-additional observer samples readable CPU package, die or CPU thermal-zone
-temperatures roughly every two seconds. A lost reading, a reading at 85 °C
-or above, at most 5 °C to an observed hwmon critical limit or a wall-time
-overrun requests cancellation. These are conservative study limits. Sensors
-can miss short peaks. The observer adds a small amount of host activity.
+Both doctor and an independent reading just before starting must be below
+80 °C with more than 10 °C of reported critical margin where available.
+The last check and later starts must be within 5 °C above the first
+doctor reading. The observer samples readable CPU package, die or CPU
+thermal-zone temperatures roughly every two seconds. It checks the
+driver and channel label or the thermal zone type at each reading.
+It uses limits from the same hwmon channel in millidegrees. Missing
+limits at discovery remain visible in the coverage counts. A present
+limit outside 40,000 to 150,000 millidegrees is invalid and blocks
+this supervised study. Do not repair the value or disable the channel.
+
+Loss of a reading, a change of identity or critical limit, a reading at
+85 °C or above, at most 5 °C to an observed hwmon critical limit or a
+wall-time overrun requests cancellation. The same sensors must be
+available at the next start. The helper saves valid observations in
+`starting-temperatures.json` and `temperatures.ndjson` before testing
+the thresholds, including a reading that causes a stop.
+Sensors can miss short peaks. The observer adds some host activity.
 Allow up to 90 seconds for a cancelled agent to finalise its files. A hard
 termination can leave an incomplete record. Do not restart automatically.
 

@@ -126,31 +126,115 @@ class FieldStudy(unittest.TestCase):
             with patch.dict(plan, cache_domains=invalid), self.assertRaisesRegex(Stop, "Cache domain coverage"):
                 kit["admit"](inspect, doctor, None)
 
+    @staticmethod
+    def package(root):
+        folder = root / "hwmon/hwmon1"
+        folder.mkdir(parents=True)
+        (folder / "name").write_text("coretemp")
+        (folder / "temp1_label").write_text("Package id 0")
+        (folder / "temp1_input").write_text("40000")
+        return folder
+
     def test_thermal_stop(self):
         with tempfile.TemporaryDirectory() as tmp:
-            temp = Path(tmp) / "temp1_input"
-            for value in (0, 85000, 91000):
+            root = Path(tmp)
+            folder = self.package(root)
+            sensors = kit["monitors"](root)
+            temp = folder / "temp1_input"
+            temp.write_text("0")
+            self.assertRaises(Stop, kit["observe"], sensors)
+            for value in (85000, 91000):
                 temp.write_text(str(value))
-                self.assertRaises(Stop, kit["temperature"], [temp])
+                self.assertRaises(Stop, kit["check_temperature"], kit["observe"](sensors))
             temp.write_text("80000")
-            self.assertEqual(kit["temperature"]([temp]), 80)
-            for suffix, value in (("crit", "85000"), ("fault", "1"), ("enable", "0")):
+            warm = kit["observe"](sensors)
+            self.assertEqual(warm["max_c"], 80)
+            self.assertIsNone(warm["min_critical_margin_c"])
+            kit["check_temperature"](warm)
+            self.assertRaises(Stop, kit["check_temperature"], warm, baseline_c=76)
+            for suffix, value in (("fault", "1"), ("enable", "0")):
                 flag = temp.with_name("temp1_" + suffix)
                 flag.write_text(value)
-                self.assertRaises(Stop, kit["temperature"], [temp])
+                self.assertRaises(Stop, kit["observe"], sensors)
                 flag.unlink()
+
+    def test_last_start_check_stays_stricter_than_the_running_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = self.package(root)
+            (folder / "temp1_crit").write_text("80000")
+            sensors = kit["monitors"](root)
+            for value, baseline, start, running in [
+                (69000, 64, True, True),     # Exactly 5 C above the first start.
+                (69001, 64, False, True),
+                (69999, 66, True, True),
+                (70000, 66, False, True),    # Exactly 10 C of headroom.
+                (73000, 66, False, True),
+                (75000, 66, False, False),   # Exactly 5 C of headroom.
+            ]:
+                (folder / "temp1_input").write_text(str(value))
+                reading = kit["observe"](sensors)
+                self.assertEqual(reading["min_critical_margin_c"], (80000 - value) / 1000)
+                for base, allowed in [(baseline, start), (None, running)]:
+                    with self.subTest(value=value, base=base):
+                        if allowed:
+                            kit["check_temperature"](reading, baseline_c=base)
+                        else:
+                            self.assertRaises(Stop, kit["check_temperature"], reading, baseline_c=base)
+
+    def test_observer_rejects_reused_channels_and_lost_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = self.package(root)
+            crit = folder / "temp1_crit"
+            for value in ("0", "88", "150001"):
+                crit.write_text(value)
+                self.assertRaises(Stop, kit["monitors"], root)
+            crit.write_text("88000")
+            zone = root / "thermal/thermal_zone0"
+            zone.mkdir(parents=True)
+            (zone / "type").write_text("x86_pkg_temp")
+            (zone / "temp").write_text("50000")
+            sensors = kit["monitors"](root)
+            self.assertEqual(kit["observe"](sensors), dict(max_c=50, min_critical_margin_c=48,
+                                                           sensors=2, critical_limits=1))
+            for path, replacement in [(folder / "name", "other"), (folder / "temp1_label", "Core 0"),
+                                      (zone / "type", "other"), (crit, "90000")]:
+                old = path.read_text()
+                path.write_text(replacement)
+                self.assertRaises(Stop, kit["observe"], sensors)
+                path.write_text(old)
+            crit.unlink()
+            self.assertRaises(Stop, kit["observe"], sensors)
 
     def test_guard_interrupts_and_waits_for_the_agent(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "Popen") as spawn:
             directory = Path(tmp)
-            sensor = directory / "temp"
-            sensor.write_text("86000")
+            folder = self.package(directory)
+            (folder / "temp1_input").write_text("86000")
+            sensors = kit["monitors"](directory)
             proc = spawn.return_value
             proc.poll.return_value = None
             proc.returncode = 130
-            self.assertRaises(Stop, kit["invoke"], "agent", directory, "run", kit["PLAN"], [sensor])
+            self.assertRaises(Stop, kit["invoke"], "agent", directory, "run", kit["PLAN"], sensors)
             proc.send_signal.assert_called_once_with(signal.SIGINT)
             proc.wait.assert_called_once()
+            self.assertEqual(json.loads((directory / "temperatures.ndjson").read_text())["max_c"], 86)
+            self.assertEqual(json.loads((directory / "run.status.json").read_bytes())["exit"], 130)
+
+    def test_channel_replacement_interrupts_the_agent(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "Popen") as spawn:
+            directory = Path(tmp)
+            folder = self.package(directory)
+            sensors = kit["monitors"](directory)
+            (folder / "temp1_label").write_text("Core 0")
+            proc = spawn.return_value
+            proc.poll.return_value = None
+            proc.returncode = 130
+            with self.assertRaisesRegex(Stop, "CPU sensor identity changed"):
+                kit["invoke"]("agent", directory, "run", kit["PLAN"], sensors)
+            proc.send_signal.assert_called_once_with(signal.SIGINT)
+            proc.wait.assert_called_once_with(timeout=90)
             self.assertEqual(json.loads((directory / "run.status.json").read_bytes())["exit"], 130)
 
     def test_summary_weights_runs_equally_and_retains_extensions(self):
@@ -214,7 +298,8 @@ class FieldStudy(unittest.TestCase):
     def test_five_local_attempts_or_an_early_stop(self):
         inspect, doctor = readiness()
         metric = observation()
-        for case in ("preview", "complete", "drift", "refused", "cancelled", "missing domains"):
+        for case in ("preview", "complete", "drift", "refused", "cancelled", "missing domains",
+                     "not cooled", "low margin", "replaced sensor"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 args = argparse.Namespace(binary=Path(tmp) / "agent", output=Path(tmp),
                                           collect=case != "preview", sha256=HASH, target=TARGET)
@@ -253,8 +338,10 @@ class FieldStudy(unittest.TestCase):
 
                 with patch.dict(kit["study"].__globals__, {
                     "digest": lambda _: HASH, "invoke": invoke, "analyse": analyse,
-                    "verified": lambda _: None, "monitors": lambda: ["sensor"],
-                    "temperature": lambda _: 50, "MIN_FREE": 0,
+                    "verified": lambda _: None, "MIN_FREE": 0,
+                    "monitors": lambda: ["other" if case == "replaced sensor" and waits else "sensor"],
+                    "observe": lambda _: {"max_c": 46 if case == "not cooled" else 45,
+                                          "min_critical_margin_c": 10 if case == "low margin" else 11},
                 }), patch.object(kit["time"], "sleep", side_effect=waits.append):
                     if case in ("preview", "complete"):
                         kit["study"](args, report)
@@ -263,8 +350,9 @@ class FieldStudy(unittest.TestCase):
                         self.assertRaises(Stop, kit["study"], args, report)
                         self.assertNotIn("summary", report)
                 n = {"preview": 0, "complete": 5, "drift": 2, "refused": 0,
-                     "cancelled": 1, "missing domains": 0}[case]
-                self.assertEqual(waits, [1800] * max(n - 1, 0))
+                     "cancelled": 1, "missing domains": 0, "not cooled": 0, "low margin": 0,
+                     "replaced sensor": 1}[case]
+                self.assertEqual(waits, [1800] * (1 if case == "replaced sensor" else max(n - 1, 0)))
                 self.assertEqual((calls.count("run"), calls.count("verify")), (n, n))
 
     def test_reject_unverified_evidence(self):

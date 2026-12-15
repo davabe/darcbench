@@ -38,6 +38,11 @@ qualification. No reference calibration or public ranking is claimed.
   physical study and [DARC-REF-1 qualification](CALIBRATION-RUNBOOK.md) are
   outstanding. Treat missing sensors, limited CPU visibility and findings
   about active services as reasons to investigate before placing load.
+- The field helper checks for cache domains before starting, then
+  compares the signed topology with the preview. It records the last
+  thermal check before load and stops if a sensor identity or critical
+  limit changes. The [field protocol](FIELD-STUDY.md#stop-conditions-and-retained-evidence)
+  distinguishes startup limits from the runtime cancellation thresholds.
 - Recheck [the CI workflow](../.github/workflows/ci.yml) on the exact
   revision before distribution. It reconstructs each archive on a matching
   native runner before testing it. A GitHub Actions artifact is temporary.
