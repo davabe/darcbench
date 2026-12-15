@@ -67,7 +67,7 @@ use crate::workloads::{SplitMix64, CORPUS_SEED};
 use darcbench_inventory::storage::{memory_filesystem, target::ScratchMount, StorageInfo};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "3.1.2";
+pub const VERSION: &str = "3.1.3";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -1114,6 +1114,8 @@ impl StorageMixed {
                 limitations: vec![
                     "Results include the configured filesystem and storage stack. A successful \
                      direct I/O probe cannot prove that all caches were bypassed.".into(),
+                    "Device evidence describes visible slots and supported two-member Linux RAID1 \
+                     mirrors at observation time. Physical independence and data equality are unproven.".to_string(),
                     "QD16 describes sixteen synchronous workers with disjoint block stripes. Actual \
                      device queue depth is unobserved. Throughput includes thread creation, \
                      scheduling and buffer preparation.".into(),

@@ -11,6 +11,32 @@ use serde::{Deserialize, Serialize};
 
 use super::PUBLIC_OPTIONS_V1;
 
+mod raid1;
+
+/// Preserve the exact JSON representation of the original leaf extent.
+/// Both variants reject unknown fields and require distinct device shapes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Backing {
+    Leaf(BlockExtent),
+    Mirror(Box<raid1::Mirror>),
+}
+
+impl Backing {
+    fn observe(sys: &Path, dev: &str) -> Option<Self> {
+        block_extent(sys, dev).map(Self::Leaf).or_else(|| {
+            raid1::Mirror::observe(sys, dev).map(|mirror| Self::Mirror(Box::new(mirror)))
+        })
+    }
+
+    fn is_canonical(&self) -> bool {
+        match self {
+            Self::Leaf(disk) => disk.is_canonical(),
+            Self::Mirror(array) => array.is_canonical(),
+        }
+    }
+}
+
 /// Public subset of the mount that holds the open file. Keep the mount flags
 /// separate from superblock options, especially for bind mounts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,7 +45,7 @@ pub struct ScratchMount {
     pub filesystem: String,
     mount_options: Vec<String>,
     super_options: Vec<String>,
-    device: Option<BlockExtent>,
+    device: Option<Backing>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,9 +93,17 @@ impl ScratchMount {
         self.device.is_some()
     }
 
-    /// The partition length when partitioned, the disk length otherwise.
+    /// Admission to the signed evidence contract starts with storage.mixed 3.1.3.
+    pub fn is_mirror(&self) -> bool {
+        matches!(self.device, Some(Backing::Mirror(_)))
+    }
+
+    /// Count a mirror's logical capacity once, never sum the two members.
     pub fn extent_bytes(&self) -> Option<u64> {
-        self.device.as_ref().map(|d| d.size_bytes)
+        match self.device.as_ref()? {
+            Backing::Leaf(disk) => Some(disk.size_bytes),
+            Backing::Mirror(array) => Some(array.disk_bytes),
+        }
     }
 
     /// Retain the mount policy when the device claim cannot be supported.
@@ -78,16 +112,23 @@ impl ScratchMount {
         self
     }
 
-    /// Require a unique inventory entry and check the containing disk size.
+    /// Each required slot must occur exactly once with the observed capacity.
     pub fn matches_inventory<'a>(&self, devices: impl IntoIterator<Item = (&'a str, u64)>) -> bool {
-        let Some(target) = &self.device else {
-            return false;
+        let required: &[(&str, u64)] = match &self.device {
+            Some(Backing::Leaf(disk)) => &[(disk.name.as_str(), disk.disk_bytes)],
+            Some(Backing::Mirror(array)) => &array.inventory(),
+            None => return false,
         };
-        let mut matches = devices.into_iter().filter(|(name, _)| *name == target.name);
-        matches
-            .next()
-            .is_some_and(|(_, bytes)| bytes == target.disk_bytes)
-            && matches.next().is_none()
+        let mut seen = [false; 3];
+        for (name, size) in devices {
+            if let Some(index) = required.iter().position(|(slot, _)| *slot == name) {
+                if seen[index] || size != required[index].1 {
+                    return false;
+                }
+                seen[index] = true;
+            }
+        }
+        seen[..required.len()].iter().all(|matched| *matched)
     }
 }
 
@@ -224,7 +265,7 @@ fn resolve(info: &str, table: &str, dev: &str, sys: &Path) -> Option<ScratchMoun
         mount_options: options(mount_flags),
         super_options: options(super_flags),
         device: if eligible {
-            block_extent(sys, dev)
+            Backing::observe(sys, dev)
         } else {
             None
         },
@@ -307,6 +348,8 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{symlink, DirBuilderExt};
     use std::path::PathBuf;
+
+    mod mirrors;
 
     const INFO: &str = "pos:\t0\nmnt_id:\t42\nino:\t12345\n";
     const TABLE: &str = concat!(
@@ -425,7 +468,9 @@ mod tests {
         fs::write(part.join("start"), "1024\n").unwrap();
         fs::write(part.join("partition"), "1\n").unwrap();
         let whole = resolve(INFO, TABLE, "253:0", sys).unwrap();
-        let drive = whole.device.unwrap();
+        let Backing::Leaf(drive) = whole.device.unwrap() else {
+            panic!("expected a direct device");
+        };
         assert_eq!(drive.name, "vda");
         assert_eq!(drive.partition, None);
         assert_eq!(drive.size_bytes, 4096 * 512);

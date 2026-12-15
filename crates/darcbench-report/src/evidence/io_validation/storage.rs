@@ -356,8 +356,10 @@ impl Shape {
             if let Some(key) = self.tail {
                 let t = &c.tail_observations[rep as usize];
                 if !fits(t.sum_ms, duration_ms)
-                    || (matches!(m.module.version.as_str(), "3.1.0" | "3.1.1" | "3.1.2")
-                        && !t.consistent_quantiles(ops, duration_ms))
+                    || (matches!(
+                        m.module.version.as_str(),
+                        "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3"
+                    ) && !t.consistent_quantiles(ops, duration_ms))
                     || !plausible_tail(ops, t.p99_ms, t.less, t.equal, t.sum_ms, duration_ms)
                 {
                     return Err((key, COUNTS));
@@ -379,7 +381,7 @@ impl Shape {
                 true,
                 &tails,
                 ops >= 100
-                    && (!matches!(m.module.version.as_str(), "3.1.1" | "3.1.2")
+                    && (!matches!(m.module.version.as_str(), "3.1.1" | "3.1.2" | "3.1.3")
                         || tails.iter().all(|p| p.value > 0.0)),
             )?;
         }
@@ -481,7 +483,7 @@ pub(in crate::evidence) fn scratch_mount(
 ) -> Result<Option<darcbench_inventory::storage::target::ScratchMount>> {
     use darcbench_inventory::storage::target::ScratchMount;
 
-    if module.module.version != "3.1.2" {
+    if !matches!(module.module.version.as_str(), "3.1.2" | "3.1.3") {
         return Ok(None);
     }
     let invalid = ("", "context.scratch_mount");
@@ -513,6 +515,7 @@ pub(in crate::evidence) fn scratch_mount(
     // Explicit nulls distinguish a probe without a device from a malformed
     // producer that failed to record the field at all.
     if mount.filesystem != fs
+        || (mount.is_mirror() && module.module.version != "3.1.3")
         || !mount.is_canonical()
         || serde_json::to_value(&mount).as_ref().ok() != Some(raw)
     {

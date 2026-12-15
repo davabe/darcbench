@@ -243,7 +243,7 @@ pycheck "QD1 latency ranks match the observed counts and reported p99" "
 import json
 b=json.load(open('$RUN_DIR/bundle.json'))
 storage=next(m for m in b['modules'] if m['module']['id']=='storage.mixed')
-assert storage['module']['version']=='3.1.2'
+assert storage['module']['version']=='3.1.3'
 c=storage['context']
 mount=c['scratch_mount']
 if mount is not None:
@@ -254,7 +254,17 @@ if mount is not None:
     if mount['device'] is not None:
         device=mount['device']
         assert [d['size_bytes'] for d in b['environment']['storage']['devices'] if d['name']==device['name']]==[device['disk_bytes']]
-        assert device['start_bytes']+device['size_bytes']<=device['disk_bytes']
+        if 'raid1' in device:
+            assert device['metadata_version']=='1.2'
+            legs=device['raid1']
+            assert len(legs)==len({m['extent']['name'] for m in legs})==2
+            for leg in legs:
+                e=leg['extent']
+                assert [d['size_bytes'] for d in b['environment']['storage']['devices'] if d['name']==e['name']]==[e['disk_bytes']]
+                assert e['start_bytes']+e['size_bytes']<=e['disk_bytes']
+                assert device['disk_bytes']<=leg['usable_bytes']<=e['size_bytes']-leg['offset_bytes']
+        else:
+            assert device['start_bytes']+device['size_bytes']<=device['disk_bytes']
 else:
     assert c['filesystem'] in ('unknown','tmpfs','ramfs','hugetlbfs')
 for op in ('read','write'):

@@ -433,7 +433,7 @@ fn storage_write_windows(module: &ModuleResult) -> impl Iterator<Item = StorageW
     // the signed screening ratio. Wider windows are an unscored sensitivity
     // check. Keep the same direction and original measurement order.
     let ratios = match (module.module.id.as_str(), module.module.version.as_str()) {
-        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2") => {
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
             module.context.get("short_run_retention_ratio")
         }
         _ => None,
@@ -496,8 +496,10 @@ fn storage_tails(module: &ModuleResult) -> impl Iterator<Item = StorageTail> + '
             .filter(|_| !crate::evidence::unresolved_storage_tails(module).any(|k| k == key))
             .map(|metric| metric.value);
         let diagnostic = |level: u64, minimum| {
-            if !matches!(module.module.version.as_str(), "3.1.0" | "3.1.1" | "3.1.2")
-                || operations_per_repetition < minimum
+            if !matches!(
+                module.module.version.as_str(),
+                "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3"
+            ) || operations_per_repetition < minimum
             {
                 return None;
             }

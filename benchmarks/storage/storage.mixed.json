@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "storage.mixed",
-  "version": "3.1.2",
+  "version": "3.1.3",
   "title": "Mixed storage workloads",
   "purpose": "Measure sequential and random 4 KiB I/O on a private regular file, including single-worker p99 latency and the mean time per 4 KiB write plus data sync. Report logical throughput for one or sixteen synchronous workers.",
   "category": "storage",
@@ -196,6 +196,7 @@
   ],
   "limitations": [
     "Results include the configured filesystem and storage stack. A successful direct I/O probe cannot prove that all caches were bypassed.",
+    "Device evidence describes visible slots and supported two-member Linux RAID1 mirrors at observation time. Physical independence and data equality are unproven.",
     "QD16 describes sixteen synchronous workers with disjoint block stripes. Actual device queue depth is unobserved. Throughput includes thread creation, scheduling and buffer preparation.",
     "The short-run retention ratio measures drift during this test. There is no SSD preconditioning or steady-state claim.",
     "Free space determines the offset range. A workload can hit its operation limit before the target duration on fast storage.",

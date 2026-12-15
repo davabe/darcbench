@@ -872,7 +872,10 @@ fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Resu
     }
     let Some(storage) = run.modules.iter().find(|m| {
         m.id.as_str() == "storage.mixed"
-            && matches!(m.version.as_str(), "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2")
+            && matches!(
+                m.version.as_str(),
+                "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3"
+            )
     }) else {
         return Ok(());
     };
@@ -907,7 +910,7 @@ fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Resu
             // second per shape, storage adds fixture fill at 600 MiB/s.
             ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1") => 16,
             ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2") => 34,
-            ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2") => {
+            ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
                 13 + (fixture >> 20).div_ceil(600)
             }
             _ => return None,

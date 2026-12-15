@@ -209,7 +209,9 @@ pub(crate) fn storage_tail_rows(
     module: &ModuleResult,
 ) -> impl Iterator<Item = (&'static str, &serde_json::Value)> {
     let counts = match (module.module.id.as_str(), module.module.version.as_str()) {
-        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2") => module.context.get("io_counts"),
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
+            module.context.get("io_counts")
+        }
         _ => None,
     };
     STORAGE_TAIL_KEYS
@@ -531,7 +533,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "endpoints",
             "ipv6_available",
         ],
-        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2") => {
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
             const KEYS: &[&str] = &[
                 "module.version",
                 "agent.build_target",
@@ -540,7 +542,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 "plan.direct_io",
                 "scratch_mount",
             ];
-            if version == "3.1.2" {
+            if matches!(version, "3.1.2" | "3.1.3") {
                 KEYS
             } else {
                 &KEYS[..5]
@@ -968,7 +970,7 @@ fn check(
                 Ok(())
             }
             ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1")
-            | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2") => {
+            | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
                 io_validation::check(module, profile, workload_profile)
             }
             _ => {
@@ -2224,7 +2226,7 @@ pub(crate) mod contract_tests {
                 m.context.insert("workload_version".into(), json!("2.1.1"));
                 return m;
             }
-            "storage.mixed" => return io_tests::bound_storage(100),
+            "storage.mixed" => return io_tests::bound_storage_at(100, "3.1.3"),
             _ => {}
         }
         let mut module = result(
@@ -2415,7 +2417,7 @@ pub(crate) mod contract_tests {
                 }));
             } else {
                 let module = fixture(id);
-                assert_eq!(module.module.version, version);
+                assert_eq!(module.module.version, version, "{id}");
                 inspect(&module).unwrap();
                 description.extend(
                     module
@@ -3635,9 +3637,13 @@ pub(crate) mod io_tests {
     }
 
     pub(crate) fn bound_storage(n: u64) -> ModuleResult {
+        bound_storage_at(n, "3.1.2")
+    }
+
+    pub(super) fn bound_storage_at(n: u64, version: &str) -> ModuleResult {
         let mut m = quantile_fixture(n);
-        m.module.version = "3.1.2".into();
-        m.context.insert("workload_version".into(), json!("3.1.2"));
+        m.module.version = version.into();
+        m.context.insert("workload_version".into(), json!(version));
         // Both NVMe namespaces in the fixture inventory have the same size.
         m.context.insert(
             "scratch_mount".into(),
@@ -3791,6 +3797,15 @@ pub(crate) mod io_tests {
     }
 
     #[test]
+    fn ordinary_disks_remain_verifiable_across_the_raid1_version_boundary() {
+        for version in ["3.1.2", "3.1.3"] {
+            let mut b = quick_bundle(bound_storage_at(100, version));
+            bind_cycles(&mut b);
+            assert!(check_bundle(&b, None).unwrap().comparison_facts_checked());
+        }
+    }
+
+    #[test]
     fn storage_requires_canonical_policy_and_a_consistent_inventory_binding() {
         let b = quick_bundle(bound_storage(100));
         check_bundle(&b, None).unwrap();
@@ -3866,6 +3881,96 @@ pub(crate) mod io_tests {
         check(required).unwrap();
         for bytes in [512, 512 << 20, required - 512] {
             assert_eq!(check(bytes).unwrap_err().field, "context.scratch_mount");
+        }
+    }
+
+    fn mirrored_cycles() -> crate::Bundle {
+        let mut b = comparable_cycles();
+        let array_bytes = 4_u64 << 30;
+        let mut array = b.environment.storage.devices[0].clone();
+        array.name = "md0".into();
+        array.transport = "md".into();
+        array.size_bytes = array_bytes;
+        b.environment.storage.devices.push(array);
+        b.run.environment_digest = b.environment.performance_digest();
+        b.run.modules[0].version = "3.1.3".into();
+        for m in b.modules.iter_mut().step_by(2) {
+            m.module.version = "3.1.3".into();
+            m.context.insert("workload_version".into(), json!("3.1.3"));
+            let device = &mut m.context.get_mut("scratch_mount").unwrap()["device"];
+            let mut other = device.clone();
+            other["name"] = json!("nvme1n1");
+            *device = json!({
+                "name":"md0", "disk_bytes":array_bytes, "metadata_version":"1.2",
+                "bitmap_chunk_bytes":null,
+                "raid1":[
+                    {"extent":device,"offset_bytes":1<<20,"usable_bytes":array_bytes},
+                    {"extent":other,"offset_bytes":2<<20,"usable_bytes":array_bytes}
+                ]
+            });
+        }
+        bind_cycles(&mut b);
+        b
+    }
+
+    #[test]
+    fn raid1_requires_current_evidence_and_all_three_inventory_slots() {
+        let b = mirrored_cycles();
+        assert!(check_bundle(&b, None).unwrap().comparison_facts_checked());
+        for (path, value) in [
+            ("/name", json!("md000")),
+            ("/disk_bytes", json!(8_u64 << 30)),
+            ("/metadata_version", json!("external:/private")),
+            ("/bitmap_chunk_bytes", json!(511)),
+            ("/raid1/0/extent/name", json!("nvme1n1")),
+            ("/raid1/1/extent/name", json!("nvme2n1")),
+            ("/raid1/1/extent/disk_bytes", json!(960197124608_u64)),
+            ("/raid1/0/offset_bytes", json!(u64::MAX - 511)),
+            ("/raid1/1/usable_bytes", json!((4_u64 << 30) - 1024)),
+        ] {
+            let mut bad = b.clone();
+            let device = &mut bad.modules[0].context.get_mut("scratch_mount").unwrap()["device"];
+            *device.pointer_mut(path).unwrap() = value;
+            bind_cycles(&mut bad);
+            assert_eq!(
+                check_bundle(&bad, None).unwrap_err().field,
+                "context.scratch_mount",
+                "{path}"
+            );
+        }
+        let mut legacy = b;
+        legacy.run.modules[0].version = "3.1.2".into();
+        for m in legacy.modules.iter_mut().step_by(2) {
+            m.module.version = "3.1.2".into();
+            m.context.insert("workload_version".into(), json!("3.1.2"));
+        }
+        bind_cycles(&mut legacy);
+        assert_eq!(
+            check_bundle(&legacy, None).unwrap_err().field,
+            "context.scratch_mount"
+        );
+    }
+
+    #[test]
+    fn raid1_policy_changes_survive_an_intermediate_unknown_target() {
+        let mut b = mirrored_cycles();
+        b.modules[2].context.get_mut("scratch_mount").unwrap()["device"] = Value::Null;
+        bind_cycles(&mut b);
+        let counts = check_bundle(&b, None).unwrap();
+        assert_eq!(counts.unresolved_storage_targets, 1);
+        assert_eq!(counts.changed_comparability_modules, 0);
+        assert!(!counts.comparison_facts_checked());
+        for path in ["/bitmap_chunk_bytes", "/raid1/0/offset_bytes"] {
+            let mut changed = b.clone();
+            for i in [4, 6] {
+                let device =
+                    &mut changed.modules[i].context.get_mut("scratch_mount").unwrap()["device"];
+                *device.pointer_mut(path).unwrap() = json!(65536);
+            }
+            bind_cycles(&mut changed);
+            let changed_counts = check_bundle(&changed, None).unwrap();
+            assert_eq!(changed_counts.changed_comparability_modules, 1);
+            assert_eq!(changed_counts.unresolved_storage_targets, 1);
         }
     }
 
