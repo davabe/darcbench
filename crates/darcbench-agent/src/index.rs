@@ -745,7 +745,7 @@ impl RunIndex {
             return Ok((Vec::new(), 0));
         };
         let mut statement = connection.prepare(&format!(
-            "SELECT {COLUMNS} FROM runs ORDER BY finished_at DESC LIMIT ?1"
+            "SELECT {COLUMNS} FROM runs ORDER BY finished_at DESC, run_id ASC LIMIT ?1"
         ))?;
         let rows = statement.query_map([limit as i64], row_to_run)?;
         let mut runs = Vec::new();
@@ -1923,6 +1923,17 @@ mod tests {
         bundle
             .sign(&AgentKey::generate().expect("key generation"))
             .expect("bundle signing");
+    }
+
+    #[test]
+    fn list_and_retention_share_the_tie_break_for_simultaneous_finishes() {
+        let index = RunIndex::in_memory().unwrap();
+        let mut b = bundle(None, ResultState::Partial, Vec::new());
+        for n in [3, 2, 1] {
+            b.run.run_id = format!("run_{n:032x}").parse().unwrap();
+            index.record_with_source(&b, None).unwrap();
+        }
+        assert_eq!(index.list(1).unwrap()[0].run_id, b.run.run_id.as_str());
     }
 
     #[test]

@@ -919,8 +919,10 @@ assert 'provisional' in text
 assert len(runs) >= 2, f'expected the quick and endurance runs, got {len(runs)}'
 ids=[r['run_id'] for r in runs]
 assert len(set(ids))==len(ids), 'a run must appear once'
-finished=[r['finished_at'] for r in runs]
-assert finished==sorted(finished, reverse=True), 'newest first'
+def finish(r):
+    whole,_,frac=r['finished_at'].removesuffix('Z').partition('.')
+    return (whole,frac.ljust(9,'0'))
+assert runs==sorted(sorted(runs,key=lambda r:r['run_id']),key=finish,reverse=True), 'newest first'
 for r in runs:
     assert r['run_id'].startswith('run_'), r['run_id']
     assert r['bundle_digest'].startswith('sha256:'), r['bundle_digest']
@@ -935,6 +937,20 @@ assert quick in ids and endurance in ids, (quick, endurance, ids)
 open('$STATE/ids.txt','w').write(quick + chr(10) + endurance)
 "
 try "the index is a file under the state directory" test -f "$DARCBENCH_HOME/index.db"
+pycheck "report uses signed completion order even after a restore" "
+import json,os,pathlib,subprocess
+runs=json.load(open('$STATE/status.json'))['runs']
+latest=next(r['run_id'] for r in runs if r['run_state']=='Completed')
+older=next(r['run_id'] for r in reversed(runs) if r['run_id']!=latest)
+path=pathlib.Path('$DARCBENCH_HOME')/'runs'/older/'bundle.json'
+saved=path.stat()
+try:
+    os.utime(path,None)
+    actual=json.loads(subprocess.check_output([os.environ['DARCBENCH_BIN'],'report','--diagnostics']))
+    assert actual['run_id']==latest,(actual['run_id'],latest)
+finally:
+    os.utime(path,ns=(saved.st_atime_ns,saved.st_mtime_ns))
+"
 
 # The quick run and the endurance run: different profiles and different module
 # sets, so the comparison has both matched and unmatched metrics to report.

@@ -150,6 +150,14 @@ pub(crate) fn read_bundle(runs: &Path, id: &RunId) -> io::Result<Bundle> {
     Ok(bundle)
 }
 
+pub(crate) fn read_signed_bundle(runs: &Path, id: &RunId) -> io::Result<Bundle> {
+    let bundle = read_bundle(runs, id)?;
+    bundle
+        .verify_signature()
+        .map_err(|_| invalid("the stored result has an invalid signature"))?;
+    Ok(bundle)
+}
+
 pub(crate) struct RunFiles {
     dir: PathBuf,
     files: Vec<PathBuf>,
@@ -158,8 +166,7 @@ pub(crate) struct RunFiles {
 
 impl RunFiles {
     pub(crate) fn inspect(runs: &Path, id: &RunId) -> io::Result<(Self, Bundle)> {
-        let bundle = read_bundle(runs, id)?;
-        bundle.verify_signature().map_err(io::Error::other)?;
+        let bundle = read_signed_bundle(runs, id)?;
         let dir = runs.join(id.as_str());
         let mut files = Vec::new();
         let mut bytes = 0;

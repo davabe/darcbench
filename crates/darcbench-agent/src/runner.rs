@@ -1527,9 +1527,7 @@ impl RunManager {
     /// it is the hierarchy ADR-0005 sets: the bundles are the source of truth,
     /// the index is a cache over them, and memory is a cache over that.
     pub(crate) fn stored_bundle(&self, id: &RunId) -> Option<Bundle> {
-        let bundle = crate::artifacts::read_bundle(&self.state_dir.join("runs"), id).ok()?;
-        bundle.verify_signature().ok()?;
-        Some(bundle)
+        crate::artifacts::read_signed_bundle(&self.state_dir.join("runs"), id).ok()
     }
 
     /// The recorded event log for a run this process did not execute.

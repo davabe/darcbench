@@ -1453,36 +1453,37 @@ fn load_bundle(
 ) -> Result<darcbench_report::Bundle> {
     let _state = artifacts::state_lock(state_dir, false)?;
     let runs_dir = state_dir.join("runs");
-    let id = match run_id {
-        Some(raw) => raw.parse::<darcbench_protocol::RunId>()?,
-        None => {
-            let mut newest = None;
-            for entry in std::fs::read_dir(&runs_dir)? {
-                let entry = entry?;
-                let Ok(id) = entry
-                    .file_name()
-                    .to_string_lossy()
-                    .parse::<darcbench_protocol::RunId>()
-                else {
-                    continue;
-                };
-                config::validate_directory(&entry.path(), true)?;
-                let path = entry.path().join("bundle.json");
-                if !path.try_exists()? {
-                    continue;
-                }
-                config::validate_regular_file(&path)?;
-                let timestamp = std::fs::symlink_metadata(path)?.modified()?;
-                newest = newest.max(Some((timestamp, id)));
-            }
-            newest.map(|(_, id)| id).context("no runs found")?
+    if let Some(raw) = run_id {
+        return Ok(artifacts::read_signed_bundle(&runs_dir, &raw.parse()?)?);
+    }
+
+    // Restoring or copying a run changes filesystem timestamps. The signed
+    // finish time is independent of the cache and retains nanosecond precision.
+    config::validate_directory(&runs_dir, true)?;
+    let mut newest: Option<darcbench_report::Bundle> = None;
+    for entry in std::fs::read_dir(&runs_dir)? {
+        let Ok(id) = entry?
+            .file_name()
+            .to_string_lossy()
+            .parse::<darcbench_protocol::RunId>()
+        else {
+            continue;
+        };
+        let Ok(bundle) = artifacts::read_signed_bundle(&runs_dir, &id) else {
+            eprintln!("warning: skipping unreadable or unverified run {id}");
+            continue;
+        };
+        if bundle.run.state == RunState::Completed
+            && newest.as_ref().is_none_or(|previous| {
+                bundle.run.finished_at > previous.run.finished_at
+                    || (bundle.run.finished_at == previous.run.finished_at
+                        && id < previous.run.run_id)
+            })
+        {
+            newest = Some(bundle);
         }
-    };
-    let bundle = artifacts::read_bundle(&runs_dir, &id)?;
-    bundle
-        .verify_signature()
-        .context("the stored result has an invalid signature")?;
-    Ok(bundle)
+    }
+    newest.context("no signed completed runs found")
 }
 
 fn verify(
@@ -1697,6 +1698,80 @@ fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: boo
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_uses_signed_completion_order_and_preserves_explicit_interrupted_runs() {
+        use darcbench_protocol::RunId;
+        use std::fs;
+
+        let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        config::prepare_state_dir(&root).unwrap();
+        let key = AgentKey::load_or_create(&root.join("agent.key")).unwrap();
+        config::mark_state_dir(&root).unwrap();
+        config::create_private_directory(&root.join("runs")).unwrap();
+        let save = |i, state, at: &str, modified, invalid| {
+            let mut b: darcbench_report::Bundle = serde_json::from_str(include_str!(
+                "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+            ))
+            .unwrap();
+            let id = format!("run_{i:032x}");
+            b.run.run_id = id.parse().unwrap();
+            b.run.state = state;
+            b.run.finished_at = at.parse().unwrap();
+            b.sign(&key).unwrap();
+            if invalid {
+                b.run.duration_ms += 1;
+            }
+            let dir = root.join("runs").join(&id);
+            config::create_private_directory(&dir).unwrap();
+            let path = dir.join("bundle.json");
+            artifacts::write_new(&path, &serde_json::to_vec(&b).unwrap()).unwrap();
+            fs::File::open(path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(modified))
+                .unwrap();
+            id
+        };
+        let interrupted = save(3, RunState::Cancelled, "2026-12-16T00:00:00Z", 1000, false);
+        assert!(load_bundle(&root, None).is_err());
+        assert_eq!(
+            load_bundle(&root, Some(interrupted)).unwrap().run.state,
+            RunState::Cancelled
+        );
+        let winner = save(
+            1,
+            RunState::Completed,
+            "2026-12-15T00:00:00.001Z",
+            10,
+            false,
+        );
+        save(
+            2,
+            RunState::Completed,
+            "2026-12-15T00:00:00.001Z",
+            700,
+            false,
+        );
+        save(4, RunState::Completed, "2026-12-15T00:00:00Z", 900, false);
+        let bad = save(5, RunState::Completed, "2026-12-17T00:00:00Z", 1100, true);
+        assert!(load_bundle(&root, Some(bad)).is_err());
+        assert_eq!(
+            load_bundle(&root, None).unwrap().run.run_id.as_str(),
+            winner
+        );
+        let even_later = save(
+            6,
+            RunState::Completed,
+            "2026-12-15T00:00:00.001000001Z",
+            5,
+            false,
+        );
+        assert_eq!(
+            load_bundle(&root, None).unwrap().run.run_id.as_str(),
+            even_later
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn terminal_summary_keeps_grade_coverage_and_stability_evidence_separate() {
