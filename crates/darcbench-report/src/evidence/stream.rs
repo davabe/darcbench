@@ -1,0 +1,250 @@
+//! Compare live observations to the corresponding signed measurements.
+//! A harness invocation emits one stream. Derived metrics computed from
+//! those same invocations do not add events.
+
+use darcbench_protocol::{
+    events::{Envelope, Event, ModuleSampleEvent},
+    MetricSample, ModuleResult, Profile,
+};
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::{contracts, io_validation::web::SHAPES, schedule};
+
+pub(crate) fn matches_attempt(
+    result: &ModuleResult,
+    profile: Profile,
+    events: &[Envelope],
+) -> bool {
+    let mut stream = Observations(events.iter());
+    stream.check(result, profile).is_some() && stream.next().is_none()
+}
+
+struct Observations<'a>(std::slice::Iter<'a, Envelope>);
+
+impl<'a> Iterator for Observations<'a> {
+    type Item = &'a ModuleSampleEvent;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.find_map(|e| match &e.event {
+            Event::ModuleSample(s) => Some(s),
+            _ => None,
+        })
+    }
+}
+
+impl Observations<'_> {
+    fn check(&mut self, m: &ModuleResult, profile: Profile) -> Option<()> {
+        let id = m.module.id.as_str();
+        let version = m.module.version.as_str();
+        let (warmups, measured, _) = schedule(profile);
+        let count = warmups + measured;
+        match (id, version) {
+            ("cpu.mixed", "1.1.1")
+            | ("memory.bandwidth", "3.0.0")
+            | ("storage.mixed", "3.0.0" | "3.1.0") => {
+                // This includes the complete adaptive batch. The QD1 read
+                // and write invocations also yield derived p99 metrics.
+                for metric in &m.metrics {
+                    if matches!(
+                        metric.key.as_str(),
+                        "latency_read_4k.p99" | "latency_write_4k.p99"
+                    ) {
+                        continue;
+                    }
+                    for (i, sample) in metric.samples.iter().enumerate() {
+                        self.point(&metric.key, &metric.unit, i, sample)?;
+                    }
+                }
+            }
+            ("web.static", "2.0.0") => self.web(m, count)?,
+            ("network.transfer", "3.0.0") => self.network(m, count)?,
+            _ => {
+                let Some(rules) = contracts::rules(id, version) else {
+                    // Unknown versions have no frozen stream contract.
+                    self.by_ref().for_each(drop);
+                    return Some(());
+                };
+                // The container-backed workloads do not use the repetition harness.
+                for &(key, unit, _, kind) in rules {
+                    if !matches!(kind, contracts::Observation::Runtime) {
+                        continue;
+                    }
+                    if let Some(metric) = m.metric(key) {
+                        (metric.samples.len() == count).then_some(())?;
+                        for (i, sample) in metric.samples.iter().enumerate() {
+                            self.point(key, unit, i, sample)?;
+                        }
+                    } else {
+                        // A failed checksum or too few usable invocations can
+                        // withhold a runtime metric after the complete stream
+                        // was emitted. No second copy of these values exists.
+                        contracts::withheld(m, key).then_some(())?;
+                        for i in 0..count {
+                            self.header(key, unit, i, i < warmups)?;
+                        }
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    // Events use the absolute position. MetricSample.rep restarts after
+    // warm-up and is checked separately in the bundle's sampling contract.
+    fn header(
+        &mut self,
+        key: &str,
+        unit: &str,
+        i: usize,
+        warmup: bool,
+    ) -> Option<&ModuleSampleEvent> {
+        self.next().filter(|s| {
+            s.metric_key == key && s.unit == unit && s.rep as usize == i && s.warmup == warmup
+        })
+    }
+
+    fn point(&mut self, key: &str, unit: &str, i: usize, sample: &MetricSample) -> Option<()> {
+        let event = self.header(key, unit, i, sample.warmup)?;
+        (event.duration_ms == sample.duration_ms && event.value == sample.value).then_some(())
+    }
+
+    // Check even the series that could not support a published metric.
+    fn web(&mut self, m: &ModuleResult, count: usize) -> Option<()> {
+        let capacity = m.context.get("capacity_attempts")?;
+        for (key, unit, factor) in SHAPES {
+            let attempts = capacity.get(key)?.as_array()?;
+            (attempts.len() == count).then_some(())?;
+            self.http_series(key, unit, attempts, |row, n| {
+                Some(n as f64 / row.get("seconds")?.as_f64()? * factor)
+            })?;
+        }
+        let latency = m.context.get("latency_attempts")?.as_array()?;
+        if latency.is_empty() {
+            // No usable small-object capacity to set the offered load.
+            return m.metric("latency.small_mean").is_none().then_some(());
+        }
+        (latency.len() == count).then_some(())?;
+        self.http_series("latency.small_mean", "ms", latency, |row, n| {
+            if n == 0 {
+                Some(0.0)
+            } else {
+                Some(row.get("response_sum_ms")?.as_f64()? / n as f64)
+            }
+        })
+    }
+
+    fn http_series(
+        &mut self,
+        key: &str,
+        unit: &str,
+        attempts: &[Value],
+        value: impl Fn(&Value, u64) -> Option<f64>,
+    ) -> Option<()> {
+        for (i, row) in attempts.iter().enumerate() {
+            let event = self.header(key, unit, i, row.get("warmup")?.as_bool()?)?;
+            (event.duration_ms == row.get("duration_ms")?.as_f64()?
+                && event.value == value(row, row.get("completed")?.as_u64()?)?)
+            .then_some(())?;
+        }
+        Some(())
+    }
+
+    fn network(&mut self, m: &ModuleResult, count: usize) -> Option<()> {
+        let downloads = m.context.get("download_attempts")?.as_object()?;
+        for (key, unit, series) in [
+            ("tcp_connect.mean", "ms", m.context.get("latency_attempts")),
+            (
+                "download.single",
+                "Mbit/s",
+                downloads.get("download.single"),
+            ),
+            ("download.multi", "Mbit/s", downloads.get("download.multi")),
+        ] {
+            // Reaching the byte ceiling can skip a transfer before it starts.
+            // The independent network evidence check reconstructs that budget.
+            let Some(series) = series else {
+                (key.starts_with("download.") && m.metric(key).is_none()).then_some(())?;
+                continue;
+            };
+            let attempts = series.as_array()?;
+            (attempts.len() == count).then_some(())?;
+            for (i, row) in attempts.iter().enumerate() {
+                let sample = MetricSample::deserialize(row.get("sample")?).ok()?;
+                self.point(key, unit, i, &sample)?;
+            }
+        }
+        Some(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::evidence::io_tests::{quick_bundle, result};
+    use serde_json::json;
+
+    #[test]
+    fn transfer_events_preserve_failures_and_stop_at_the_byte_ceiling() {
+        // Isolate the stream projection from the separate endpoint, timing
+        // and transfer budget checks. No external requests are needed.
+        let mut m = result("network.transfer", "3.0.0");
+        let b = quick_bundle(m.clone());
+        let mut events = Vec::new();
+        let mut downloads = json!({});
+        for (key, unit) in [
+            ("tcp_connect.mean", "ms"),
+            ("download.single", "Mbit/s"),
+            ("download.multi", "Mbit/s"),
+        ] {
+            let mut rows = Vec::new();
+            for rep in 0..6_u32 {
+                let warmup = rep == 0;
+                let value = if rep == 2 { 0.0 } else { 150.0 };
+                rows.push(json!({"sample":{
+                    "rep":rep.saturating_sub(1), "warmup":warmup,
+                    "value":value, "duration_ms":200.0,
+                }}));
+                events.push(Envelope {
+                    protocol: b.meta.protocol.clone(),
+                    run_id: b.run.run_id.clone(),
+                    seq: events.len() as u64,
+                    mono_ms: events.len() as u64 * 200,
+                    ts: b.run.started_at,
+                    event: Event::ModuleSample(ModuleSampleEvent {
+                        module: m.module.id.clone(),
+                        metric_key: key.into(),
+                        unit: unit.into(),
+                        rep,
+                        warmup,
+                        value,
+                        duration_ms: 200.0,
+                        module_progress: 0.5,
+                    }),
+                });
+            }
+            if unit == "ms" {
+                m.context.insert("latency_attempts".into(), rows.into());
+            } else {
+                downloads[key] = rows.into();
+            }
+        }
+        m.context.insert("download_attempts".into(), downloads);
+        let replay =
+            |m: &ModuleResult, events: &[Envelope]| matches_attempt(m, Profile::Quick, events);
+        assert!(replay(&m, &events));
+        assert!(!replay(&m, &events[..12]));
+        let downloads = m
+            .context
+            .get_mut("download_attempts")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        downloads.remove("download.multi");
+        assert!(!replay(&m, &events));
+        assert!(replay(&m, &events[..12]));
+        m.context.get_mut("latency_attempts").unwrap()[2]["sample"]["value"] = json!(150.0);
+        assert!(!replay(&m, &events[..12]));
+    }
+}

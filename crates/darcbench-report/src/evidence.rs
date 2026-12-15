@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+pub(crate) mod stream;
+
 use darcbench_protocol::{
     metrics::ModuleStatus, stats::summary_matches_samples, Metric, ModuleResult, Profile,
 };
@@ -708,7 +710,7 @@ mod contracts {
         Some(rules)
     }
 
-    fn withheld(module: &ModuleResult, key: &str) -> bool {
+    pub(super) fn withheld(module: &ModuleResult, key: &str) -> bool {
         module.status == ModuleStatus::Degraded
             && module.warnings.iter().any(|w| {
                 w.code == WarningCode::ValidationFailed && w.metric_key.as_deref() == Some(key)
@@ -1732,14 +1734,14 @@ mod io_validation {
         Ok(())
     }
 
-    mod web {
+    pub(super) mod web {
         use super::*;
         use std::{collections::BTreeMap, time::Duration};
 
         const SMALL: &str = "requests.small_keepalive";
         const MEAN: &str = "latency.small_mean";
         const TAIL: &str = "latency.small_p99";
-        const SHAPES: [(&str, &str, f64); 5] = [
+        pub(in crate::evidence) const SHAPES: [(&str, &str, f64); 5] = [
             (SMALL, "req/s", 1.0),
             ("connections.plaintext", "conn/s", 1.0),
             ("connections.tls", "conn/s", 1.0),
@@ -2853,7 +2855,7 @@ mod network_v3 {
 
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
-mod contract_tests {
+pub(crate) mod contract_tests {
     use super::{
         contracts::{rules, Observation::*},
         io_tests::{constant, inspect, quantile_fixture, result, warn, web_fixture},
@@ -2884,7 +2886,7 @@ mod contract_tests {
         metric.summary.cv = None;
     }
 
-    fn fixture(id: &str) -> ModuleResult {
+    pub(crate) fn fixture(id: &str) -> ModuleResult {
         match id {
             "cpu.mixed" | "memory.bandwidth" => return quick_fixture(id),
             "web.static" => return web_fixture(),
@@ -3526,7 +3528,7 @@ pub(crate) mod io_tests {
         check(std::slice::from_ref(module), None, Profile::Quick, None)
     }
 
-    fn quick_bundle(module: ModuleResult) -> crate::Bundle {
+    pub(crate) fn quick_bundle(module: ModuleResult) -> crate::Bundle {
         let mut b: crate::Bundle = serde_json::from_str(include_str!(
             "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
         ))

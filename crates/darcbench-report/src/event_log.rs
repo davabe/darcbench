@@ -6,7 +6,7 @@
 
 use darcbench_inventory::TelemetrySnapshot;
 use darcbench_protocol::events::{Envelope, Event, RunCompleted};
-use darcbench_protocol::metrics::{ModuleResult, ModuleStatus};
+use darcbench_protocol::metrics::ModuleStatus;
 use darcbench_protocol::Profile;
 use sha2::{Digest, Sha256};
 
@@ -268,7 +268,11 @@ fn check_attempts(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> 
                             result.status,
                             ModuleStatus::Completed | ModuleStatus::Degraded
                         ) && info.result == expected
-                            && samples_match(result, &events[start + 1..index])
+                            && crate::evidence::stream::matches_attempt(
+                                result,
+                                bundle.run.workload_profile.unwrap_or(bundle.run.profile),
+                                &events[start + 1..index],
+                            )
                     }
                     ModuleFailed(info) => {
                         result.module == info.module
@@ -300,51 +304,6 @@ fn check_attempts(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> 
         return Err(LogError::Attempts);
     }
     Ok(())
-}
-
-/// Harness events number all observations from zero. Result repetitions
-/// restart after warm-up. Match by position through both phases, including
-/// adaptive extensions. A QD1 repetition also yields a derived latency
-/// metric without another invocation of the harness.
-fn samples_match(result: &ModuleResult, events: &[Envelope]) -> bool {
-    let samples = events.iter().filter_map(|event| match &event.event {
-        Event::ModuleSample(s) => Some(s),
-        _ => None,
-    });
-    match (result.module.id.as_str(), result.module.version.as_str()) {
-        ("cpu.mixed", "1.1.1")
-        | ("memory.bandwidth", "3.0.0")
-        | ("storage.mixed", "3.0.0" | "3.1.0") => {
-            let expected = result
-                .metrics
-                .iter()
-                .filter(|m| {
-                    !matches!(
-                        m.key.as_str(),
-                        "latency_read_4k.p99" | "latency_write_4k.p99"
-                    )
-                })
-                .flat_map(|m| {
-                    m.samples
-                        .iter()
-                        .enumerate()
-                        .map(move |(i, s)| (&m.key, &m.unit, i, s.warmup, s.value, s.duration_ms))
-                });
-            samples
-                .map(|s| {
-                    (
-                        &s.metric_key,
-                        &s.unit,
-                        s.rep as usize,
-                        s.warmup,
-                        s.value,
-                        s.duration_ms,
-                    )
-                })
-                .eq(expected)
-        }
-        _ => true,
-    }
 }
 
 /// Storage v3 is the sole writer in the current Endurance catalogue. The
@@ -703,6 +662,65 @@ mod tests {
             });
             assert_eq!(result.unwrap_err(), LogError::Attempts);
         }
+    }
+
+    #[test]
+    fn service_series_require_only_the_observations_emitted_by_the_harness() {
+        use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
+        for id in ["web.static", "php.runtime", "node.runtime"] {
+            let b = quick_bundle(fixture(id));
+            signed_replay(b.clone(), &[]).unwrap();
+            for last in [false, true] {
+                let changed = signed_replay_with(b.clone(), &[], |events| {
+                    let mut samples = events.iter_mut().filter_map(|(_, e)| match e {
+                        Event::ModuleSample(s) => Some(s),
+                        _ => None,
+                    });
+                    let sample = if last {
+                        samples.next_back()
+                    } else {
+                        samples.next()
+                    }
+                    .unwrap();
+                    sample.value += 1.0;
+                });
+                assert_eq!(changed.map(|_| ()), Err(LogError::Attempts), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_withheld_runtime_metric_does_not_erase_the_observations() {
+        use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
+        let mut b = quick_bundle(fixture("php.runtime"));
+        let log = signed_replay(b.clone(), &[]).unwrap();
+        let original: Vec<_> = log
+            .events
+            .into_iter()
+            .filter_map(|e| match e.event {
+                Event::ModuleSample(s) if s.metric_key == "json.encode" => {
+                    Some((e.mono_ms, Event::ModuleSample(s)))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(original.len(), 6);
+        let m = &mut b.modules[0];
+        m.metrics.remove(0);
+        m.status = ModuleStatus::Degraded;
+        m.warnings.push(darcbench_protocol::metrics::Warning {
+            code: darcbench_protocol::metrics::WarningCode::ValidationFailed,
+            message: "checksum mismatch".into(),
+            metric_key: Some("json.encode".into()),
+        });
+        assert_eq!(
+            signed_replay(b.clone(), &[]).map(|_| ()),
+            Err(LogError::Attempts)
+        );
+        signed_replay_with(b, &[], |events| {
+            events.splice(5..5, original);
+        })
+        .unwrap();
     }
 
     #[test]
