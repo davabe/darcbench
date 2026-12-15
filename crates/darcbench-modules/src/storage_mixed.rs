@@ -13,14 +13,10 @@
 //! | `random_mixed_4k.qd16` | IOPS | 70/30 read/write, the shape a database under load actually makes |
 //! | `latency_read_4k.p99` | ms | The slow 1% of reads - what a user notices |
 //! | `latency_write_4k.p99` | ms | The slow 1% of writes |
-//! | `latency_fsync.mean` | ms | Durability: what every database commit pays |
+//! | `latency_fsync.mean` | ms | Mean time per random write and data sync, including loop overhead |
 //!
-//! Queue depth is reported in the metric key rather than blended away, because
-//! the two answers are genuinely different: a device can be excellent at
-//! QD16 and mediocre at QD1, and a single-threaded application only ever feels
-//! the second one. Depths are 1 and 16 rather than a vanity 256 -
-//! `docs/BENCHMARK-METHODOLOGY.md` calls for realistic depths, and a web server
-//! does not run 256 outstanding I/Os.
+//! The historical QD labels denote one or sixteen synchronous jobs. A worker
+//! can issue at most one call at once. Device depth is unobserved.
 //!
 //! # Why this is a native implementation and not an fio adapter
 //!
@@ -41,31 +37,28 @@
 //! `docs/BENCHMARK-METHODOLOGY.md` are enforced mechanically rather than by
 //! convention:
 //!
-//! * **Regular files only, never a block device.** The path is composed by the
-//!   agent's `StatePath` and this module appends one fixed, compile-time name
-//!   to it. The file is opened `O_NOFOLLOW`, so a symlink planted at that path
-//!   cannot redirect the open at a device, and the open file is then asserted
-//!   to be a regular file before a single byte is written.
+//! * **Regular files only, never a block device.** The module creates one
+//!   fixed name under the agent's private scratch descriptor. It requires
+//!   `O_EXCL` and `O_NOFOLLOW` and checks file type before writing.
 //! * **Only under the DARCBench state directory.** The module has no other
 //!   path and constructs none.
 //! * **Bounded by free space.** The fixture is a fraction of what is actually
 //!   free, and unknown free space is treated as unsafe rather than unlimited.
-//! * **Cleanup on every exit path.** The fixture removes itself on `Drop`, so
-//!   an error, a panic or a cancellation all leave the disk as they found it. A
-//!   stale fixture from a previous crashed run is removed before a new one is
-//!   created.
+//! * **Cleanup before filling.** The exclusive file is unlinked while empty.
+//!   The same descriptor serves every phase and is closed on exit.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use darcbench_protocol::metrics::{Direction, Metric, MetricSample, Warning, WarningCode};
 use darcbench_protocol::stats::{metric_outlier_indices, outlier_indices, summarize};
 use darcbench_protocol::ModuleId;
 
-use crate::harness::{calibrate_with, time_reps};
+use crate::harness::{calibrate_with, try_time_reps};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
     RepetitionPolicy, SafetyClass,
@@ -73,7 +66,7 @@ use crate::module::{
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "3.0.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -120,10 +113,9 @@ const DEEP_QUEUE: usize = 16;
 /// device's read path and write path contend.
 const MIXED_READ_SHARE: u64 = 70;
 
-/// Assumed throughput used only to *estimate* write volume before the run, for
-/// the preflight wear disclosure. Deliberately generous, because an estimate
-/// that understates flash wear is worse than one that overstates it.
+/// Keep the v2 preflight envelope and enforce it per module pass.
 const ASSUMED_WRITE_MIB_S: u64 = 600;
+const FREE_MARGIN: u64 = 2 << 30;
 
 // ---------------------------------------------------------------------------
 // Access patterns
@@ -171,6 +163,30 @@ struct Workload {
     /// but not the device's response time. Reporting it under a name that says
     /// "latency" would invite exactly the wrong reading.
     latency_key: Option<&'static str>,
+}
+
+const TAIL_UNIT: &str = "ms";
+const TAIL_DIRECTION: Direction = Direction::LowerIsBetter;
+
+#[cfg(test)]
+pub(crate) fn metric_specs() -> Vec<crate::registry::MetricSpec> {
+    use crate::registry::MetricSpec;
+    let mut metrics = Vec::new();
+    for workload in WORKLOADS {
+        metrics.push(MetricSpec {
+            key: workload.key,
+            unit: workload.unit,
+            direction: workload.direction,
+        });
+        if let Some(key) = workload.latency_key {
+            metrics.push(MetricSpec {
+                key,
+                unit: TAIL_UNIT,
+                direction: TAIL_DIRECTION,
+            });
+        }
+    }
+    metrics
 }
 
 const WORKLOADS: &[Workload] = &[
@@ -243,7 +259,7 @@ const WORKLOADS: &[Workload] = &[
         key: "latency_fsync.mean",
         unit: "ms",
         direction: Direction::LowerIsBetter,
-        label: "fsync latency",
+        label: "4 KiB random write + data sync (mean per pair)",
         latency_key: None,
     },
 ];
@@ -303,156 +319,149 @@ impl AlignedBuffer {
 // Fixture
 // ---------------------------------------------------------------------------
 
-/// The test file, and the promise to remove it.
-///
-/// `Drop` is what makes the cleanup guarantee hold on *every* exit path: an
-/// early return, a cancellation, a propagated I/O error and a panic all unwind
-/// through it. Explicit cleanup at the end of `run` would cover only the happy
-/// path, which is the one that never needed it.
+/// Ownership is by descriptor only. Neither cleanup nor a later change of
+/// access mode ever looks up the filename again.
 struct Fixture {
-    path: PathBuf,
     file: File,
     bytes: u64,
-    /// False when the filesystem refused `O_DIRECT` and the module fell back to
-    /// buffered I/O. The result is then describing the page cache as much as
-    /// the device, and says so.
     direct: bool,
+    memory_filesystem: Option<&'static str>,
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        remove_fixture(&self.path);
-    }
+fn interrupted() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "storage module cancelled")
 }
 
-fn remove_fixture(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path) {
-        // Nothing useful can be done here, but leaving gigabytes behind
-        // silently would be worse than a log line.
-        if error.kind() != io::ErrorKind::NotFound {
-            eprintln!(
-                "darcbench: could not remove the storage fixture at {}: {error}",
-                crate::runtime_exec::elide_home(path)
-            );
-        }
+fn check_cancelled(reporter: &dyn ModuleReporter) -> io::Result<()> {
+    if reporter.is_cancelled() {
+        return Err(interrupted());
     }
-}
-
-/// Removes a path on drop unless it is disarmed first.
-///
-/// [`Fixture`]'s own `Drop` cannot cover the window between the file appearing
-/// on disk and the `Fixture` being constructed - and that window contains the
-/// expensive part, filling gigabytes. A `fill` that fails on ENOSPC part-way
-/// through, which is what happens when a co-tenant fills the disk during a long
-/// run, would otherwise leave everything it had written behind until some later
-/// storage run's stale-fixture sweep. The manifest promises removal "on every
-/// exit path including errors and cancellation", and this is what makes the
-/// error paths part of that promise.
-struct PathGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl PathGuard {
-    fn arm(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    /// Hands ownership of the file over to something else that will remove it.
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PathGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            remove_fixture(&self.path);
-        }
-    }
+    Ok(())
 }
 
 impl Fixture {
-    /// Creates the fixture under an already-validated scratch directory.
-    fn create(scratch: &Path, bytes: u64) -> io::Result<Self> {
-        std::fs::create_dir_all(scratch)?;
-        let path = scratch.join(FIXTURE_NAME);
-
-        // A fixture left by a crashed run is stale by definition: it may be the
-        // wrong size and its contents are unknown. Remove it rather than
-        // reusing it.
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-
-        // `O_NOFOLLOW`: if anything has planted a symlink at this path between
-        // the removal above and now, the open fails rather than following it -
-        // which is the difference between writing to our own scratch file and
-        // writing to whatever the link points at.
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&path)?;
-
-        // The file exists from here on, so every failure below has to remove
-        // it. `Fixture::drop` cannot: there is no `Fixture` yet.
-        let mut guard = PathGuard::arm(path.clone());
-
-        // Belt and braces: assert the thing now open really is a regular file.
-        // "Never a raw block device, ever, by any flag" is an absolute rule, so
-        // it gets an assertion and not just a careful path.
-        let kind = file.metadata()?.file_type();
-        if !kind.is_file() {
-            return Err(io::Error::new(
+    fn create(scratch: &Path, bytes: u64, reporter: &dyn ModuleReporter) -> io::Result<Self> {
+        use rustix::fs::{open, openat, unlinkat, AtFlags, Mode, OFlags};
+        use std::path::Component;
+        check_cancelled(reporter)?;
+        let invalid = || {
+            io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "storage fixture is not a regular file; refusing to write",
+                "invalid private scratch directory or fixture size",
+            )
+        };
+        if !scratch.is_absolute()
+            || scratch.file_name().is_none()
+            || bytes < SMALL_BLOCK as u64
+            || !bytes.is_multiple_of(SMALL_BLOCK as u64)
+            || bytes > PREFERRED_FIXTURE_BYTES
+        {
+            return Err(invalid());
+        }
+        // The agent already owns the path. Pin the directory and refuse
+        // links anywhere in the walk, including the final component.
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut dir = File::from(open("/", flags, Mode::empty())?);
+        for component in scratch.components() {
+            match component {
+                Component::RootDir => continue,
+                Component::Normal(name) => {
+                    dir = File::from(openat(&dir, name, flags, Mode::empty())?)
+                }
+                _ => return Err(invalid()),
+            }
+        }
+        let metadata = dir.metadata()?;
+        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
+            return Err(invalid());
+        }
+        let file = File::from(openat(
+            &dir,
+            FIXTURE_NAME,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        // A pre-existing regular file, link or stale fixture is not ours.
+        // Remove only the new, still empty name, before the expensive fill.
+        unlinkat(&dir, FIXTURE_NAME, AtFlags::empty())?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.nlink() != 0 {
+            return Err(io::Error::other(
+                "storage fixture is not an unlinked regular file",
             ));
         }
-
-        fill(&mut file, bytes)?;
-        drop(file);
-
-        // Reopen for measurement, requesting O_DIRECT so reads and writes go to
-        // the device instead of the page cache. Several filesystems - tmpfs,
-        // some overlay and network mounts - refuse it, so the fallback is
-        // buffered I/O with the result marked as describing the cache too.
-        let (file, direct) = match Self::open_measuring(&path, true) {
-            Ok(file) => (file, true),
-            Err(_) => (Self::open_measuring(&path, false)?, false),
-        };
-
-        // The `Fixture` about to be returned owns the removal from now on.
-        guard.disarm();
+        // Recheck the actual filesystem after preflight and before filling.
+        let stat = rustix::fs::fstatvfs(&file)?;
+        let available = stat.f_bavail.checked_mul(stat.f_frsize);
+        if !fits_space(bytes, available) {
+            return Err(io::Error::other(
+                "insufficient scratch space for storage fixture and safety margin",
+            ));
+        }
+        // A tmpfs capacity is a filesystem quota, independent of available
+        // process memory. Check the open file and live headroom before writing.
+        let memory_filesystem = memory_filesystem(rustix::fs::fstatfs(&file)?.f_type as u32);
+        if memory_filesystem.is_some() {
+            require_fixture_memory(bytes, darcbench_inventory::platform::available_memory_now())?;
+        }
+        let expected = fill(&file, bytes, reporter)?;
+        check_cancelled(reporter)?;
+        if file.metadata()?.len() != bytes {
+            return Err(io::Error::other("wrong storage fixture length"));
+        }
+        let direct = enable_direct(&file)?;
+        verify_edges(&file, bytes, &expected)?;
         Ok(Self {
-            path,
             file,
             bytes,
             direct,
+            memory_filesystem,
         })
     }
+}
 
-    fn open_measuring(path: &Path, direct: bool) -> io::Result<File> {
-        let mut flags = rustix::fs::OFlags::NOFOLLOW;
-        if direct {
-            flags |= rustix::fs::OFlags::DIRECT;
+/// Only unsupported direct I/O can trigger a buffered fallback. A failed
+/// read or a short probe must never be hidden by retrying through the cache.
+fn enable_direct(file: &File) -> io::Result<bool> {
+    use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+    let previous = fcntl_getfl(file)?;
+    let probe = || -> io::Result<()> {
+        fcntl_setfl(file, previous | OFlags::DIRECT)?;
+        if !fcntl_getfl(file)?.contains(OFlags::DIRECT) {
+            return Err(rustix::io::Errno::OPNOTSUPP.into());
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(flags.bits() as i32)
-            .open(path)?;
-        if direct {
-            // Opening can succeed on a filesystem that then rejects the first
-            // aligned transfer, so prove O_DIRECT works before trusting it.
-            let mut probe = AlignedBuffer::new(ALIGN, 0);
-            file.read_at(probe.as_mut_slice(), 0)?;
+        let mut block = AlignedBuffer::new(SMALL_BLOCK, 0);
+        file.read_exact_at(block.as_mut_slice(), 0)
+    };
+    match probe() {
+        Ok(()) => Ok(true),
+        Err(error)
+            if [rustix::io::Errno::INVAL, rustix::io::Errno::OPNOTSUPP]
+                .iter()
+                .any(|errno| error.raw_os_error() == Some(errno.raw_os_error())) =>
+        {
+            fcntl_setfl(file, previous)?;
+            Ok(false)
         }
-        Ok(file)
+        Err(error) => Err(error),
     }
+}
+
+fn verify_edges(file: &File, bytes: u64, expected: &[u8]) -> io::Result<()> {
+    let mut block = AlignedBuffer::new(SMALL_BLOCK, 0);
+    for (offset, data) in [
+        (0, &expected[..SMALL_BLOCK]),
+        (bytes - SMALL_BLOCK as u64, &expected[SMALL_BLOCK..]),
+    ] {
+        file.read_exact_at(block.as_mut_slice(), offset)?;
+        if block.as_slice() != data {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "storage fixture verification failed",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Fills a buffer with deterministic high-entropy bytes.
@@ -489,20 +498,27 @@ fn stamp_write(buffer: &mut [u8], seed: u64, generation: u64, offset: u64) {
 /// A sparse file would let reads be answered from a hole without the device
 /// being touched at all, which would report a storage speed the machine does
 /// not have.
-fn fill(file: &mut File, bytes: u64) -> io::Result<()> {
+fn fill(file: &File, bytes: u64, reporter: &dyn ModuleReporter) -> io::Result<Vec<u8>> {
     let mut rng = SplitMix64::new(CORPUS_SEED ^ 0x5707_4A6E);
     let mut block = vec![0u8; LARGE_BLOCK];
-
+    let mut expected = Vec::with_capacity(2 * SMALL_BLOCK);
     let mut written = 0u64;
     while written < bytes {
-        fill_random(&mut block, &mut rng);
-        let take = ((bytes - written) as usize).min(block.len());
+        check_cancelled(reporter)?;
+        let take = (bytes - written).min(block.len() as u64) as usize;
+        fill_random(&mut block[..take], &mut rng);
         file.write_all_at(&block[..take], written)?;
+        if written == 0 {
+            expected.extend_from_slice(&block[..SMALL_BLOCK]);
+        }
         written += take as u64;
+        if written == bytes {
+            expected.extend_from_slice(&block[take - SMALL_BLOCK..take]);
+        }
     }
-    // Durable before measuring, so the first timed workload is not competing
-    // with writeback of the fixture it is about to read.
-    file.sync_all()
+    check_cancelled(reporter)?;
+    file.sync_all()?;
+    Ok(expected)
 }
 
 // ---------------------------------------------------------------------------
@@ -543,172 +559,321 @@ impl Plan {
         }
     }
 
-    /// True when there is not even room for the minimum fixture.
+    /// The free-space share and the safety margin must both hold.
     pub fn fits_in(self, free_bytes: Option<u64>) -> bool {
-        match free_bytes {
-            Some(free) => self.fixture_bytes < free,
-            None => false,
-        }
+        fits_space(self.fixture_bytes, free_bytes)
     }
+}
+
+fn fits_space(bytes: u64, free: Option<u64>) -> bool {
+    free.is_some_and(|n| bytes <= n / 8 && bytes <= n.saturating_sub(FREE_MARGIN))
+}
+
+// Linux UAPI magic.h. Use the statfs type from the file descriptor for
+// enforcement even if the mount table is absent, stale or ambiguous.
+fn memory_filesystem(magic: u32) -> Option<&'static str> {
+    match magic {
+        0x0102_1994 => Some("tmpfs"),
+        0x8584_58f6 => Some("ramfs"),
+        0x9584_58f6 => Some("hugetlbfs"),
+        _ => None,
+    }
+}
+
+fn peak_memory_bytes(fixture_bytes: u64, memory_backed: bool) -> u64 {
+    // Include aligned I/O, latency observations, workers and results.
+    let buffers = 4 << 20;
+    if memory_backed {
+        fixture_bytes.saturating_add(buffers)
+    } else {
+        buffers
+    }
+}
+
+fn require_fixture_memory(bytes: u64, available: u64) -> io::Result<()> {
+    let peak = peak_memory_bytes(bytes, true);
+    if available == 0 || peak as f64 / available as f64 > crate::MEMORY_BLOCK_SHARE {
+        return Err(io::Error::other(format!(
+            "memory-backed storage needs {peak} bytes including buffers, above the RAM budget with {available} bytes available"
+        )));
+    }
+    Ok(())
+}
+
+fn storage_warning(direct: bool, filesystem: &str) -> Option<Warning> {
+    if direct && !matches!(filesystem, "tmpfs" | "ramfs" | "hugetlbfs" | "unknown") {
+        return None;
+    }
+    Some(Warning {
+        code: WarningCode::ValidationFailed,
+        message: format!(
+            "Storage results require review (filesystem {filesystem}, direct I/O probe passed {direct}). Buffered, memory-backed or unidentified storage cannot establish device performance."
+        ),
+        metric_key: None,
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Execution
 // ---------------------------------------------------------------------------
 
-/// What one timed repetition performed.
+/// Logical payload counts include only completed requests. The operating
+/// system and storage stack can turn one request into several physical I/Os.
+#[derive(Default, Debug)]
 struct Completed {
     ops: u64,
-    bytes: u64,
-    /// Per-operation latencies in milliseconds, only when asked for.
+    writes: u64,
     latencies: Vec<f64>,
 }
 
-/// Runs `ops` operations of `workload` against the fixture.
-///
-/// Queue depth is reached with one thread per outstanding operation, each doing
-/// synchronous positional I/O. That is `fio`'s `numjobs` model rather than its
-/// `iodepth` model: without `io_uring` or `libaio` - neither of which is
-/// reachable from safe Rust - concurrent threads are how a device is given more
-/// than one request to work on, and the device sees the same thing either way.
-/// It is charged honestly: thread spawn is inside the timed region.
-fn run_ops(
-    fixture: &Fixture,
-    workload: &Workload,
-    ops: u64,
-    capture_latency: bool,
-    seed: u64,
-) -> io::Result<Completed> {
-    let threads = workload.queue_depth.max(1);
-    let block = workload.access.block_bytes();
-    let per_thread = ops.div_ceil(threads as u64).max(1);
-    // Offsets are drawn from whole blocks inside the fixture.
-    let blocks = (fixture.bytes / block as u64).max(1);
-
-    let results: Vec<io::Result<Completed>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|thread| {
-                let thread_seed = seed ^ (thread as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                scope.spawn(move || {
-                    thread_ops(
-                        fixture,
-                        workload,
-                        per_thread,
-                        blocks,
-                        capture_latency,
-                        thread_seed,
-                    )
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err(io::Error::other("a storage worker thread panicked")))
-            })
-            .collect()
-    });
-
-    let mut total = Completed {
-        ops: 0,
-        bytes: 0,
-        latencies: Vec::new(),
-    };
-    for result in results {
-        let part = result?;
-        total.ops += part.ops;
-        total.bytes += part.bytes;
-        total.latencies.extend(part.latencies);
+impl Completed {
+    fn add(&mut self, part: Self) {
+        self.ops += part.ops;
+        self.writes += part.writes;
+        if !part.latencies.is_empty() {
+            self.latencies = part.latencies; // Only one QD1 worker captures latency.
+        }
     }
-    Ok(total)
 }
 
-fn thread_ops(
-    fixture: &Fixture,
+#[derive(Clone, Copy)]
+enum Phase {
+    Ramp,
+    Probe,
+    Repetition,
+}
+
+/// An independent, deterministic stream per phase, attempt and synchronous
+/// worker. Do not replay a calibration prefix as the first warm-up.
+fn stream_seed(index: usize, phase: Phase, attempt: u32, worker: usize) -> u64 {
+    let tag =
+        ((index as u64) << 56) | ((phase as u64) << 48) | (u64::from(attempt) << 8) | worker as u64;
+    SplitMix64::new(CORPUS_SEED ^ tag).next_u64()
+}
+
+impl Workload {
+    /// One share each for the ramp, all calibration probes combined and
+    /// each repetition. Mixed I/O is charged as if every operation writes.
+    fn operation_limit(&self, target_ms: u64) -> u64 {
+        let quarter_shares = match self.access {
+            Access::SequentialRead => return PREFERRED_FIXTURE_BYTES / LARGE_BLOCK as u64,
+            Access::RandomRead => return 1 << 17,
+            Access::SequentialWrite => 8,
+            Access::RandomWrite if self.queue_depth == DEEP_QUEUE => 6,
+            Access::RandomMixed => 4,
+            Access::RandomWrite | Access::Fsync => 1,
+        };
+        let bytes = write_share(target_ms).saturating_mul(quarter_shares) / 4;
+        let depth = self.queue_depth as u64;
+        let max_ops = if self.access == Access::SequentialWrite {
+            PREFERRED_FIXTURE_BYTES / LARGE_BLOCK as u64
+        } else {
+            1 << 17
+        };
+        let ops = (bytes / self.access.block_bytes() as u64).min(max_ops);
+        ops / depth * depth
+    }
+}
+
+fn write_share(target_ms: u64) -> u64 {
+    (ASSUMED_WRITE_MIB_S << 20).saturating_mul(target_ms) / 1000
+}
+
+struct Calibration {
+    operations: u64,
+    probe_ops: u64,
+    probes: u32,
+    limited: bool,
+}
+
+fn calibrate_batches(
     workload: &Workload,
-    ops: u64,
-    blocks: u64,
-    capture_latency: bool,
-    seed: u64,
-) -> io::Result<Completed> {
-    let block = workload.access.block_bytes();
-    let mut buffer = AlignedBuffer::new(block, 0);
-    if !buffer.is_aligned() {
-        return Err(io::Error::other(
-            "could not obtain an aligned buffer for direct I/O",
+    target_ms: u64,
+    reporter: &dyn ModuleReporter,
+    mut probe: impl FnMut(u32, u64) -> io::Result<f64>,
+) -> Result<Calibration, ModuleError> {
+    let depth = workload.queue_depth as u64;
+    let limit = workload.operation_limit(target_ms);
+    if limit < depth {
+        return Err(ModuleError::Precondition(
+            "storage operation budget is empty".into(),
         ));
     }
-    let mut rng = SplitMix64::new(seed);
-    fill_random(buffer.as_mut_slice(), &mut rng);
-    let mut latencies = if capture_latency {
-        Vec::with_capacity(ops as usize)
-    } else {
-        Vec::new()
-    };
-
-    // Sequential shapes start at a per-thread stripe so concurrent threads do
-    // not all replay the same offsets.
-    let mut cursor = seed % blocks;
-    let mut bytes = 0u64;
-
-    for generation in 0..ops {
-        let offset = match workload.access {
-            Access::SequentialRead | Access::SequentialWrite => {
-                let at = cursor * block as u64;
-                cursor = (cursor + 1) % blocks;
-                at
+    let mut probes = 0;
+    let mut remaining = limit;
+    let mut error = None;
+    let batches = calibrate_with(target_ms, reporter, |batches| {
+        let requested = batches * depth;
+        let actual = requested.min(remaining);
+        let elapsed = probe(probes, actual);
+        remaining -= actual;
+        probes += 1;
+        match elapsed {
+            Ok(ms) if remaining == 0 => {
+                // Stop the search. Extrapolate from the actual number of
+                // batches even if only a partial probe budget remained.
+                (ms * requested as f64 / actual as f64).max(target_ms as f64 / 4.0)
             }
-            _ => (rng.next_u64() % blocks) * block as u64,
-        };
+            Ok(ms) => ms,
+            Err(problem) => {
+                error = Some(problem);
+                f64::MAX
+            }
+        }
+    })?;
+    if reporter.is_cancelled() {
+        return Err(ModuleError::Cancelled);
+    }
+    if let Some(error) = error {
+        return Err(ModuleError::Workload(format!(
+            "{} calibration: {error}",
+            workload.key
+        )));
+    }
+    Ok(Calibration {
+        operations: (batches * depth).min(limit),
+        probe_ops: limit - remaining,
+        probes,
+        limited: batches * depth >= limit || remaining == 0,
+    })
+}
 
-        let mixed_write =
-            workload.access == Access::RandomMixed && rng.next_u64() % 100 >= MIXED_READ_SHARE;
-        if matches!(
-            workload.access,
-            Access::SequentialWrite | Access::RandomWrite | Access::Fsync
-        ) || mixed_write
+/// QD16 is a target of sixteen synchronous jobs, at most one outstanding
+/// request per job. Start together, and stripe block ownership across workers
+/// so two writes to a block can never race. No device depth is inferred.
+struct Batch<'a> {
+    fixture: &'a Fixture,
+    workload: &'a Workload,
+    reporter: &'a dyn ModuleReporter,
+    index: usize,
+    phase: Phase,
+    attempt: u32,
+}
+
+impl Batch<'_> {
+    fn run(&self, ops: u64) -> io::Result<Completed> {
+        use std::sync::{Barrier, RwLock};
+        let threads = self.workload.queue_depth;
+        let depth = threads as u64;
+        let blocks = self.fixture.bytes / self.workload.access.block_bytes() as u64;
+        if ops == 0 || !ops.is_multiple_of(depth) || blocks < depth || !blocks.is_multiple_of(depth)
         {
-            stamp_write(buffer.as_mut_slice(), seed, generation, offset);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "incomplete storage batch or stripe",
+            ));
         }
-
-        let started = capture_latency.then(Instant::now);
-        match workload.access {
-            Access::SequentialRead | Access::RandomRead => {
-                fixture.file.read_exact_at(buffer.as_mut_slice(), offset)?;
+        check_cancelled(self.reporter)?;
+        let failed = AtomicBool::new(false);
+        let start = Barrier::new(threads);
+        let launched = RwLock::new(false);
+        std::thread::scope(|scope| {
+            // Do not let any worker enter the barrier until every spawn
+            // succeeded. On a spawn error the guard drops with false.
+            let mut ready = launched
+                .write()
+                .map_err(|_| io::Error::other("storage launch failed"))?;
+            let mut handles = Vec::with_capacity(threads);
+            for worker in 0..threads {
+                let (launched, start, failed) = (&launched, &start, &failed);
+                handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    if !*launched
+                        .read()
+                        .map_err(|_| io::Error::other("storage launch failed"))?
+                    {
+                        return Ok(Completed::default());
+                    }
+                    start.wait();
+                    let result = self.worker(worker, ops / depth, blocks / depth, failed);
+                    if result.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    result
+                })?);
             }
-            Access::SequentialWrite | Access::RandomWrite => {
-                fixture.file.write_all_at(buffer.as_slice(), offset)?;
+            *ready = true;
+            drop(ready);
+            let mut total = Completed::default();
+            for handle in handles {
+                total.add(
+                    handle
+                        .join()
+                        .map_err(|_| io::Error::other("storage worker panicked"))??,
+                );
             }
-            Access::RandomMixed => {
-                if mixed_write {
-                    fixture.file.write_all_at(buffer.as_slice(), offset)?;
-                } else {
-                    fixture.file.read_exact_at(buffer.as_mut_slice(), offset)?;
-                }
+            if total.ops != ops {
+                return Err(io::Error::other("incomplete storage operation count"));
             }
-            Access::Fsync => {
-                // The durability cost, measured the way a database pays it:
-                // one small write followed by the barrier that makes it
-                // survive a power cut. `sync_data` rather than `sync_all`
-                // because a database fsyncs data, not metadata, on the commit
-                // path.
-                fixture.file.write_all_at(buffer.as_slice(), offset)?;
-                fixture.file.sync_data()?;
-            }
-        }
-        if let Some(started) = started {
-            latencies.push(started.elapsed().as_secs_f64() * 1000.0);
-        }
-        bytes += block as u64;
+            Ok(total)
+        })
     }
 
-    Ok(Completed {
-        ops,
-        bytes,
-        latencies,
-    })
+    fn worker(
+        &self,
+        worker: usize,
+        ops: u64,
+        blocks: u64,
+        failed: &AtomicBool,
+    ) -> io::Result<Completed> {
+        let seed = stream_seed(self.index, self.phase, self.attempt, worker);
+        let workload = self.workload;
+        let block = workload.access.block_bytes();
+        let mut buffer = AlignedBuffer::new(block, 0);
+        if !buffer.is_aligned() {
+            return Err(io::Error::other(
+                "could not obtain an aligned buffer for direct I/O",
+            ));
+        }
+        let mut rng = SplitMix64::new(seed);
+        fill_random(buffer.as_mut_slice(), &mut rng);
+        let capture = workload.latency_key.is_some() && matches!(self.phase, Phase::Repetition);
+        let mut result = Completed::default();
+        if capture {
+            result.latencies.reserve_exact(ops as usize);
+        }
+        let mut cursor = seed % blocks;
+        for generation in 0..ops {
+            check_cancelled(self.reporter)?;
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let local = match workload.access {
+                Access::SequentialRead | Access::SequentialWrite => {
+                    let at = cursor;
+                    cursor = (cursor + 1) % blocks;
+                    at
+                }
+                _ => rng.next_u64() % blocks,
+            };
+            let offset = (local * workload.queue_depth as u64 + worker as u64) * block as u64;
+            let write = match workload.access {
+                Access::RandomMixed => rng.next_u64() % 100 >= MIXED_READ_SHARE,
+                access => access.writes(),
+            };
+            if write {
+                stamp_write(buffer.as_mut_slice(), seed, generation, offset);
+            }
+            let started = capture.then(Instant::now);
+            if write {
+                self.fixture.file.write_all_at(buffer.as_slice(), offset)?;
+                if workload.access == Access::Fsync {
+                    self.fixture.file.sync_data()?;
+                }
+            } else {
+                self.fixture
+                    .file
+                    .read_exact_at(buffer.as_mut_slice(), offset)?;
+            }
+            if let Some(started) = started {
+                result
+                    .latencies
+                    .push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            result.ops += 1;
+            result.writes += u64::from(write);
+        }
+        Ok(result)
+    }
 }
 
 /// The `p`-th percentile of `values`, by nearest rank.
@@ -721,7 +886,11 @@ fn percentile(values: &mut [f64], p: f64) -> Option<f64> {
         return None;
     }
     values.sort_by(f64::total_cmp);
-    let rank = ((p / 100.0) * values.len() as f64).ceil() as usize;
+    let rank = if p == TAIL_PERCENTILE {
+        (99 * values.len()).div_ceil(100)
+    } else {
+        ((p / 100.0) * values.len() as f64).ceil() as usize
+    };
     values
         .get(rank.saturating_sub(1).min(values.len() - 1))
         .copied()
@@ -746,18 +915,14 @@ fn tail_samples(sources: &[MetricSample], tails: &[f64]) -> Vec<MetricSample> {
 /// How much the last third of the measured repetitions gave up against the
 /// first third.
 ///
-/// `docs/BENCHMARK-METHODOLOGY.md`: *"short random-write tests on consumer SSDs
-/// measure the SLC cache, not the drive. Steady-state behaviour must be
-/// reported separately from burst."* A full preconditioning pass is not
-/// affordable inside a benchmark run, but the *drift* within one is cheap to
-/// measure and is the signal that the cache ran out - so it is reported instead
-/// of the burst number being quietly published as the drive's speed.
+/// A short run can observe drift but cannot establish steady state or
+/// distinguish cache exhaustion from thermal limits or competing workloads.
 /// The ratio is **direction-adjusted**, so it always means "fraction of the
 /// opening performance still there at the end", whatever the metric counts. A
 /// bare `last / first` only means that for a throughput metric; on
 /// `latency_fsync.mean`, where the numbers grow as the device gets worse, it
-/// inverts. An fsync that degraded from 0.4 ms to 1.6 ms - exactly the SLC
-/// cache filling that this check exists to catch - would score 4.0 and pass
+/// inverts. A write and sync pair that degraded from 0.4 ms to 1.6 ms
+/// would score 4.0 and pass
 /// silently, while a device that *warmed up* would score 0.25 and be degraded
 /// for improving. `darcbench-scoring::sustained` makes the same adjustment for
 /// the same reason.
@@ -771,17 +936,13 @@ fn short_run_retention_ratio(measured: &[f64], direction: Direction) -> Option<f
         return None;
     }
     let third = (measured.len() / 3).max(1);
-    let median = |slice: &[f64]| -> Option<f64> {
-        let mut v = slice.to_vec();
-        v.sort_by(f64::total_cmp);
-        v.get(v.len() / 2).copied()
-    };
+    let median = |slice: &[f64]| summarize(slice).map(|summary| summary.median);
     let first = median(&measured[..third])?;
     let last = median(&measured[measured.len() - third..])?;
     // Both ends must be positive: the inverted direction divides by `last`, and
     // a zero or a NaN on either side makes the ratio meaningless rather than
     // merely extreme.
-    if first <= 0.0 || last <= 0.0 || first.is_nan() || last.is_nan() {
+    if first <= 0.0 || last <= 0.0 || !first.is_finite() || !last.is_finite() {
         return None;
     }
     let retained = match direction {
@@ -797,9 +958,8 @@ const STEADY_STATE_FLOOR: f64 = 0.70;
 
 /// Operations run and discarded before calibrating each workload.
 ///
-/// Enough to clear the queue and let the device settle into the access pattern
-/// about to be measured, cheap enough not to be a measurable part of the run's
-/// flash wear.
+/// The ramp is charged to the write quota. Its brevity cannot establish
+/// steady state or guarantee that all controller caches are cold.
 const RAMP_OPS: u64 = 64;
 
 // ---------------------------------------------------------------------------
@@ -829,67 +989,48 @@ impl StorageMixed {
                 id,
                 version: VERSION.to_string(),
                 title: "Mixed storage workloads".to_string(),
-                purpose: "Measure sequential and 4K random read and write throughput at realistic \
-                          queue depths, tail latency, and fsync durability cost, against a \
-                          regular file opened with direct I/O so the result describes the device \
-                          rather than the page cache."
-                    .to_string(),
+                purpose: "Measure sequential and random 4 KiB I/O on a private regular file, \
+                          including single-worker p99 latency and the mean time per 4 KiB write \
+                          plus data sync. Report logical throughput for one or sixteen synchronous \
+                          workers.".into(),
                 repetition_policy: RepetitionPolicy::Profiled,
                 safety_class: SafetyClass::WritesTemporaryFiles,
                 dependencies: vec![],
                 max_bytes_written: PREFERRED_FIXTURE_BYTES,
                 max_network_bytes: 0,
-                cleanup: "The single fixture file is removed when the module returns, on every \
-                          exit path including errors and cancellation, and a fixture left behind \
-                          by a crashed run is removed before a new one is created."
-                    .to_string(),
+                cleanup: "The agent exclusively creates one empty file, unlinks it before filling, \
+                          and uses the same descriptor throughout. Closing the last descriptor \
+                          releases the file after success, failure, cancellation or process exit. \
+                          Existing paths are refused and left intact.".into(),
                 validation: vec![
-                    "Every workload must produce at least 5 measured repetitions.".to_string(),
-                    "Repetitions shorter than 20 ms are rejected as timer-noise dominated."
-                        .to_string(),
-                    "A filesystem that refuses direct I/O downgrades the result: the figures then \
-                     describe the page cache as well as the device."
-                        .to_string(),
-                    "Fixture creation and measured writes use distinct high-entropy data so \
-                     transparent compression or fixed-block deduplication cannot manufacture \
-                     bandwidth."
-                        .to_string(),
-                    "Tail-latency metrics retain one auditable p99 observation per measured \
-                     repetition."
-                        .to_string(),
-                    "Throughput falling below 70% of its opening level across the repetitions is \
-                     reported as short-run degradation, not averaged away."
-                        .to_string(),
-                    "A percentile is withheld when any repetition completed fewer than 100 \
-                     operations, because a p99 from a handful of observations is a number \
-                     wearing a statistical name."
-                        .to_string(),
-                    "Coefficient of variation above 0.20 raises a high-variance warning and \
-                     downgrades the result to Degraded."
-                        .to_string(),
+                    "Every workload requires at least five measured repetitions. Repetitions \
+                     shorter than 20 ms are retained with a validation warning.".into(),
+                    "Refusing direct I/O, reporting an unknown filesystem or using memory-backed \
+                     storage downgrades the result.".into(),
+                    "The fixture must be an unlinked regular file of the expected length. Its first \
+                     and last 4 KiB blocks must match the generated data before measurement.".into(),
+                    "Write limits cover preparation, all probes, warm-ups and measurements. The \
+                     first I/O error aborts the module.".into(),
+                    "Each QD1 p99 requires at least 100 operations per measured repetition. Each \
+                     retained p99 is an observed latency at nearest rank.".into(),
+                    "Write workloads report direction-adjusted short-run retention. A ratio below \
+                     0.70 raises a validation warning.".into(),
+                    "Primary metrics trigger a high-variance warning when both CV and scaled \
+                     relative MAD exceed 0.20. A p99 CV above 0.60 is informational.".into(),
                 ],
                 limitations: vec![
-                    "Measures the filesystem and the storage stack as configured, not the bare \
-                     device: RAID, LVM, ZFS, virtio and the mount options all sit in the path and \
-                     are recorded in the environment snapshot for that reason."
-                        .to_string(),
-                    "Queue depth is reached with one thread per outstanding operation rather than \
-                     an asynchronous submission queue, so a small amount of scheduling overhead is \
-                     charged to the result at depth 16."
-                        .to_string(),
-                    "No SSD preconditioning is performed. A drive that has been idle will report \
-                     its burst behaviour in the first repetitions; the short-run retention ratio \
-                     makes immediate drift visible but does not establish steady state. A full \
-                     preconditioning pass would take hours and write far more than a benchmark \
-                     should."
-                        .to_string(),
-                    "The fixture is a fraction of free space, so a nearly-full disk is measured \
-                     over a smaller offset range than an empty one. The size used is recorded."
-                        .to_string(),
-                    "fsync latency depends on whether the device or its controller honours cache \
-                     flushes. A drive that lies about flushing will report an excellent number \
-                     here, and no benchmark run from userspace can detect that."
-                        .to_string(),
+                    "Results include the configured filesystem and storage stack. A successful \
+                     direct I/O probe cannot prove that all caches were bypassed.".into(),
+                    "QD16 describes sixteen synchronous workers with disjoint block stripes. Actual \
+                     device queue depth is unobserved. Throughput includes thread creation, \
+                     scheduling and buffer preparation.".into(),
+                    "The short-run retention ratio measures drift during this test. There is no SSD \
+                     preconditioning or steady-state claim.".into(),
+                    "Free space determines the offset range. A workload can hit its operation limit \
+                     before the target duration on fast storage.".into(),
+                    "The historical latency_fsync.mean key includes one random write and one \
+                     data-only sync per operation, plus repetition overhead. This cannot \
+                     demonstrate survival of power loss.".into(),
                 ],
                 comparability: vec![
                     "module.version".to_string(),
@@ -918,24 +1059,39 @@ impl BenchmarkModule for StorageMixed {
 
     fn estimated_duration_s(&self, params: &ModuleParams) -> u64 {
         let shapes = WORKLOADS.len() as u64;
-        let reps = (params.warmup_reps + params.measured_reps) as u64;
-        let measuring = (shapes * (reps + 2) * params.target_rep_ms).div_ceil(1000);
+        let reps = u64::from(params.warmup_reps) + u64::from(params.measured_reps);
+        let measuring = (shapes * (reps + 2))
+            .saturating_mul(params.target_rep_ms)
+            .div_ceil(1000);
         // Plus creating and flushing the fixture before anything is measured.
         let plan = Plan::for_free_space(params.facts.free_scratch_bytes);
         let fill_s = (plan.fixture_bytes / (1 << 20)).div_ceil(ASSUMED_WRITE_MIB_S);
         measuring + fill_s
     }
 
+    fn estimated_peak_memory_bytes(&self, params: &ModuleParams) -> u64 {
+        let bytes = Plan::for_free_space(params.facts.free_scratch_bytes).fixture_bytes;
+        let filesystem = params
+            .scratch_dir
+            .as_deref()
+            .and_then(darcbench_inventory::storage::StorageInfo::existing_directory_or_ancestor)
+            .and_then(|dir| rustix::fs::statfs(dir).ok());
+        // Unknown backing is budgeted conservatively. The descriptor check
+        // sees the actual mount even if the directory changes after preview.
+        peak_memory_bytes(
+            bytes,
+            filesystem.is_none_or(|fs| memory_filesystem(fs.f_type as u32).is_some()),
+        )
+    }
+
     fn estimated_write_volume_bytes(&self, params: &ModuleParams) -> u64 {
         let plan = Plan::for_free_space(params.facts.free_scratch_bytes);
-        let reps = (params.warmup_reps + params.measured_reps + 2) as u64;
-        let write_shapes = WORKLOADS.iter().filter(|w| w.access.writes()).count() as u64;
-        // Each write repetition runs for roughly `target_rep_ms`, so the volume
-        // is that duration times an assumed rate. Random and fsync shapes write
-        // far less than this; overstating is the safe direction for a wear
-        // disclosure.
-        let per_rep = (ASSUMED_WRITE_MIB_S << 20) * params.target_rep_ms / 1000;
-        plan.fixture_bytes + write_shapes * reps * per_rep
+        let phases = u64::from(params.warmup_reps) + u64::from(params.measured_reps) + 2;
+        plan.fixture_bytes.saturating_add(
+            write_share(params.target_rep_ms)
+                .saturating_mul(5)
+                .saturating_mul(phases),
+        )
     }
 
     fn run(
@@ -949,36 +1105,45 @@ impl BenchmarkModule for StorageMixed {
             ));
         };
 
-        let plan = Plan::for_free_space(params.facts.free_scratch_bytes);
-        if !plan.fits_in(params.facts.free_scratch_bytes) {
-            return Err(ModuleError::Precondition(format!(
-                "a {} MiB fixture does not fit in the free space reported for {}",
-                plan.fixture_bytes >> 20,
-                crate::runtime_exec::elide_home(scratch)
-            )));
-        }
         if reporter.is_cancelled() {
             return Err(ModuleError::Cancelled);
         }
-
-        // From here on the fixture exists, and its `Drop` owns removing it.
-        let fixture = Fixture::create(scratch, plan.fixture_bytes)
-            .map_err(|e| ModuleError::Precondition(format!("could not create the fixture: {e}")))?;
+        let plan = Plan::for_free_space(params.facts.free_scratch_bytes);
+        if !plan.fits_in(params.facts.free_scratch_bytes) {
+            return Err(ModuleError::Precondition(format!(
+                "insufficient scratch space for the {} MiB fixture and safety margin",
+                plan.fixture_bytes >> 20,
+            )));
+        }
+        if params.measured_reps < 5
+            || WORKLOADS
+                .iter()
+                .any(|w| w.operation_limit(params.target_rep_ms) == 0)
+        {
+            return Err(ModuleError::Precondition(
+                "storage needs five repetitions and a positive operation budget".into(),
+            ));
+        }
+        let fixture = Fixture::create(scratch, plan.fixture_bytes, reporter).map_err(|e| {
+            if reporter.is_cancelled() {
+                ModuleError::Cancelled
+            } else {
+                ModuleError::Precondition(format!("could not create the fixture: {e}"))
+            }
+        })?;
+        let filesystem = fixture
+            .memory_filesystem
+            .map(str::to_owned)
+            .unwrap_or_else(|| filesystem_of(scratch));
+        let mut writes = plan.fixture_bytes;
+        let mut counts = serde_json::Map::new();
 
         let mut metrics = Vec::new();
         let mut warnings = Vec::new();
         let mut calibration = serde_json::Map::new();
         let mut short_run_retention = serde_json::Map::new();
 
-        if !fixture.direct {
-            let warning = Warning {
-                code: WarningCode::ValidationFailed,
-                message: "This filesystem refused direct I/O, so reads and writes went through \
-                          the page cache. The figures describe the cache as much as the device \
-                          and must not be compared with a run that reached the disk."
-                    .to_string(),
-                metric_key: None,
-            };
+        if let Some(warning) = storage_warning(fixture.direct, &filesystem) {
             reporter.warn(warning.clone());
             warnings.push(warning);
         }
@@ -990,74 +1155,47 @@ impl BenchmarkModule for StorageMixed {
             if reporter.is_cancelled() {
                 return Err(ModuleError::Cancelled);
             }
-            let seed = CORPUS_SEED ^ (index as u64).wrapping_mul(0x2545_F491_4F6C_DD1D);
-            let value_of = |done: &Completed, seconds: f64| -> f64 {
-                match workload.access {
-                    Access::SequentialRead | Access::SequentialWrite => {
-                        done.bytes as f64 / (1024.0 * 1024.0) / seconds
-                    }
-                    // fsync is reported as the cost of one barrier.
-                    Access::Fsync => seconds * 1000.0 / done.ops.max(1) as f64,
-                    _ => done.ops as f64 / seconds,
-                }
+            let batch = |phase, attempt| Batch {
+                fixture: &fixture,
+                workload,
+                reporter,
+                index,
+                phase,
+                attempt,
             };
-
-            // Settle before calibrating. The previous workload leaves dirty
-            // pages and an in-flight queue behind, and the first probe would
-            // otherwise be charged for flushing them - which is not a
-            // measurement of this workload at all. It poisons calibration
-            // rather than just adding noise: one slow probe makes the search
-            // extrapolate *downwards*, and an `fsync` shape calibrated from a
-            // probe that absorbed the previous workload's writeback ends up
-            // asking for a single operation per repetition. This is the ramp
-            // period `docs/BENCHMARK-METHODOLOGY.md` calls for, and it is why
-            // fio has one too.
-            if let Err(error) = fixture.file.sync_all() {
-                return Err(ModuleError::Workload(format!(
+            let block = workload.access.block_bytes() as u64;
+            let limit = workload.operation_limit(params.target_rep_ms);
+            let ramp_ops = RAMP_OPS.min(limit);
+            fixture.file.sync_all().map_err(|error| {
+                ModuleError::Workload(format!(
                     "{}: could not quiesce before calibrating: {error}",
                     workload.key
-                )));
-            }
-            if let Err(error) = run_ops(&fixture, workload, RAMP_OPS, false, seed) {
-                return Err(ModuleError::Workload(format!(
-                    "{}: ramp failed: {error}",
-                    workload.key
-                )));
-            }
-            if reporter.is_cancelled() {
-                return Err(ModuleError::Cancelled);
-            }
-
-            let mut io_error: Option<io::Error> = None;
-            let ops = calibrate_with(params.target_rep_ms, reporter, |ops| {
-                let started = Instant::now();
-                match run_ops(&fixture, workload, ops, false, seed) {
-                    Ok(_) => started.elapsed().as_secs_f64() * 1000.0,
-                    Err(error) => {
-                        io_error = Some(error);
-                        // Report the target so the search stops immediately;
-                        // the error is surfaced below.
-                        params.target_rep_ms as f64
-                    }
+                ))
+            })?;
+            let mut totals = batch(Phase::Ramp, 0).run(ramp_ops).map_err(|error| {
+                if reporter.is_cancelled() {
+                    ModuleError::Cancelled
+                } else {
+                    ModuleError::Workload(format!("{} ramp: {error}", workload.key))
                 }
             })?;
-            if let Some(error) = io_error {
-                return Err(ModuleError::Workload(format!("{}: {error}", workload.key)));
-            }
-            calibration.insert(
-                format!("{}.operations", workload.key),
-                serde_json::Value::from(ops),
-            );
+            let mut probe_batches = Vec::new();
+            let calibration_plan =
+                calibrate_batches(workload, params.target_rep_ms, reporter, |probe, ops| {
+                    let started = Instant::now();
+                    let done = batch(Phase::Probe, probe).run(ops)?;
+                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    probe_batches.push(done.ops);
+                    totals.add(done);
+                    Ok(ms)
+                })?;
+            let ops = calibration_plan.operations;
+            calibration.insert(format!("{}.operations", workload.key), ops.into());
 
-            // The QD1 shapes also produce a tail-latency metric, captured from
-            // the same repetitions rather than by running the workload twice -
-            // which would double both the time and the flash wear.
-            let capture = workload.latency_key.is_some();
-            let tail_per_rep = std::cell::RefCell::new(Vec::<f64>::new());
-            let sample_counts = std::cell::RefCell::new(Vec::<usize>::new());
-            let failure = std::cell::RefCell::new(Option::<io::Error>::None);
-
-            let outcome = time_reps(
+            let mut tail_per_rep = Vec::new();
+            let mut measured_writes = Vec::new();
+            let mut tail_observations = Vec::new();
+            let outcome = try_time_reps(
                 params,
                 reporter,
                 workload.key,
@@ -1066,32 +1204,73 @@ impl BenchmarkModule for StorageMixed {
                 total_units,
                 |rep| {
                     let started = Instant::now();
-                    let done = match run_ops(&fixture, workload, ops, capture, seed ^ rep as u64) {
-                        Ok(done) => done,
-                        Err(error) => {
-                            *failure.borrow_mut() = Some(error);
-                            return (0.0, 0.0);
+                    let mut done = batch(Phase::Repetition, rep).run(ops).map_err(|error| {
+                        if reporter.is_cancelled() {
+                            ModuleError::Cancelled
+                        } else {
+                            ModuleError::Workload(format!("{}: {error}", workload.key))
                         }
-                    };
-                    let elapsed = started.elapsed();
-                    let seconds = elapsed.as_secs_f64().max(f64::EPSILON);
-                    if capture && rep >= params.warmup_reps {
-                        let mut latencies = done.latencies.clone();
-                        sample_counts.borrow_mut().push(latencies.len());
-                        if let Some(tail) = percentile(&mut latencies, TAIL_PERCENTILE) {
-                            tail_per_rep.borrow_mut().push(tail);
+                    })?;
+                    let seconds = started.elapsed().as_secs_f64();
+                    if seconds == 0.0 {
+                        return Err(ModuleError::Workload(
+                            "storage batch clock did not advance".into(),
+                        ));
+                    }
+                    if rep >= params.warmup_reps {
+                        measured_writes.push(done.writes);
+                        if let Some(tail) = percentile(&mut done.latencies, TAIL_PERCENTILE) {
+                            tail_per_rep.push(tail);
+                            // Outside the batch clock. The strict lower and
+                            // inclusive upper ranks bracket ties at p99.
+                            let less = done.latencies.partition_point(|&value| value < tail);
+                            let upper = done.latencies.partition_point(|&value| value <= tail);
+                            tail_observations.push(serde_json::json!({
+                                "p99_ms": tail,
+                                "less": less,
+                                "equal": upper - less,
+                                "sum_ms": done.latencies.iter().sum::<f64>(),
+                            }));
                         }
                     }
-                    (value_of(&done, seconds), elapsed.as_secs_f64() * 1000.0)
+                    totals.ops += done.ops;
+                    totals.writes += done.writes;
+                    let value = match workload.access {
+                        Access::SequentialRead | Access::SequentialWrite => {
+                            (done.ops * block) as f64 / (1024.0 * 1024.0) / seconds
+                        }
+                        Access::Fsync => seconds * 1000.0 / done.ops as f64,
+                        _ => done.ops as f64 / seconds,
+                    };
+                    Ok((value, seconds * 1000.0))
                 },
             )?;
-            if let Some(error) = failure.into_inner() {
-                return Err(ModuleError::Workload(format!("{}: {error}", workload.key)));
+            if reporter.is_cancelled() {
+                return Err(ModuleError::Cancelled);
             }
             warnings.extend(outcome.warnings);
-
             let summary = summarize(&outcome.measured)
                 .ok_or_else(|| ModuleError::NoSamples(workload.key.to_string()))?;
+            writes += totals.writes * block;
+            counts.insert(
+                workload.key.into(),
+                serde_json::json!({
+                    "synchronous_jobs": workload.queue_depth,
+                    "ramp_operations": ramp_ops,
+                    "probe_count": calibration_plan.probes,
+                    "probe_operations": calibration_plan.probe_ops,
+                    "probe_batches": probe_batches,
+                    "tail_observations": tail_observations,
+                    "operations_per_repetition": ops,
+                    "phase_operation_limit": limit,
+                    "budget_limited": calibration_plan.limited,
+                    "operations_all_phases": totals.ops,
+                    "writes_all_phases": totals.writes,
+                    "measured_write_counts": measured_writes,
+                    "logical_write_bytes": totals.writes * block,
+                    "p99_rank": workload.latency_key.map(|_| (99 * ops).div_ceil(100)),
+                }),
+            );
 
             if let Some(cv) = summary.cv {
                 if summary.is_unstable(self.manifest.stability_cv_bound) {
@@ -1122,7 +1301,7 @@ impl BenchmarkModule for StorageMixed {
                         let warning = Warning {
                             code: WarningCode::ValidationFailed,
                             message: format!(
-                                "`{}` finished at {:.0}% of the throughput it started at. That is \
+                                "`{}` finished at {:.0}% of its opening performance. That is \
                                  the shape of an SLC cache filling up, a burst allowance running \
                                  out or a thermal limit - the opening figure is not this device's \
                                  short-run retained speed.",
@@ -1139,7 +1318,7 @@ impl BenchmarkModule for StorageMixed {
 
             let retained_tail_samples = workload
                 .latency_key
-                .map(|_| tail_samples(&outcome.samples, &tail_per_rep.borrow()));
+                .map(|_| tail_samples(&outcome.samples, &tail_per_rep));
 
             metrics.push(Metric {
                 key: workload.key.to_string(),
@@ -1155,9 +1334,9 @@ impl BenchmarkModule for StorageMixed {
             });
 
             if let Some(latency_key) = workload.latency_key {
-                let tails = tail_per_rep.into_inner();
-                let counts = sample_counts.into_inner();
-                let thin = counts.iter().any(|n| *n < MIN_LATENCY_SAMPLES);
+                let tails = tail_per_rep;
+                let thin =
+                    ops < MIN_LATENCY_SAMPLES as u64 || tails.len() != outcome.measured.len();
                 match (summarize(&tails), thin) {
                     (Some(tail_summary), false) => {
                         let samples = retained_tail_samples.unwrap_or_default();
@@ -1184,13 +1363,8 @@ impl BenchmarkModule for StorageMixed {
                                     code: WarningCode::Informational,
                                     message: format!(
                                         "`{latency_key}` varied by {:.0}% between repetitions. \
-                                         The slow 1% of operations on this device is not \
-                                         reproducible, which is itself a finding about the \
-                                         device - worn flash, an unstable controller, or a \
-                                         neighbour competing for it. The run stays \
-                                         comparable: a tail quantile is not evidence about \
-                                         the machine's steadiness the way a throughput \
-                                         median is.",
+                                         Tail percentiles are sensitive to rare events. Review \
+                                         each observation before comparing these results.",
                                         cv * 100.0
                                     ),
                                     metric_key: Some(latency_key.to_string()),
@@ -1200,8 +1374,8 @@ impl BenchmarkModule for StorageMixed {
                         metrics.push(Metric {
                             key: latency_key.to_string(),
                             label: format!("{} p{TAIL_PERCENTILE:.0} latency", workload.label),
-                            unit: "ms".to_string(),
-                            direction: Direction::LowerIsBetter,
+                            unit: TAIL_UNIT.to_string(),
+                            direction: TAIL_DIRECTION,
                             value: tail_summary.median,
                             outliers: outlier_indices(&tails, 3.5),
                             summary: tail_summary,
@@ -1230,6 +1404,9 @@ impl BenchmarkModule for StorageMixed {
             completed_units += 1.0;
         }
 
+        if reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
         let mut context = serde_json::Map::new();
         context.insert("workload_version".into(), serde_json::Value::from(VERSION));
         context.insert(
@@ -1250,6 +1427,14 @@ impl BenchmarkModule for StorageMixed {
                 "large_block_bytes": LARGE_BLOCK,
                 "deep_queue_depth": DEEP_QUEUE,
                 "mixed_read_share_pct": MIXED_READ_SHARE,
+                "queue_model": "synchronous_workers",
+                "offset_policy": "interleaved_stripes_with_replacement",
+                "durability_operation": "random_write_4k_then_fdatasync",
+                "tail_statistic": "median_of_repetition_nearest_rank_p99",
+                "minimum_tail_operations": MIN_LATENCY_SAMPLES,
+                "target_rep_ms": params.target_rep_ms,
+                "warmup_reps": params.warmup_reps,
+                "measured_reps": params.measured_reps,
             }),
         );
         // The single most important comparability fact this module has, and it
@@ -1259,9 +1444,12 @@ impl BenchmarkModule for StorageMixed {
         // the storage stack. The inventory records *devices*; what decides
         // whether two of these results mean the same thing is the filesystem
         // the fixture was written on, and nothing was recording that.
+        context.insert("filesystem".into(), serde_json::Value::from(filesystem));
+        context.insert("io_counts".into(), serde_json::Value::Object(counts));
+        context.insert("logical_write_bytes".into(), writes.into());
         context.insert(
-            "filesystem".into(),
-            serde_json::Value::from(filesystem_of(scratch)),
+            "logical_write_limit_bytes".into(),
+            self.estimated_write_volume_bytes(params).into(),
         );
         context.insert("calibration".into(), serde_json::Value::Object(calibration));
         context.insert(
@@ -1277,53 +1465,37 @@ impl BenchmarkModule for StorageMixed {
     }
 }
 
-/// The filesystem type a path is on, from `/proc/self/mountinfo`.
-///
-/// Read rather than asked, because asking means `statfs` and that means either
-/// `libc` or `unsafe`, and this workspace forbids the second and has avoided
-/// the first. `mountinfo` names the type directly and needs no lookup table
-/// from a magic number.
-///
-/// The answer is the mount point with the **longest** prefix of the path, which
-/// is what makes a scratch directory on its own mount report that mount rather
-/// than `/`.
-///
-/// `"unknown"` when it cannot be determined, never a guess. A wrong filesystem
-/// in a comparability key is worse than an absent one: it would let two results
-/// from different stacks be compared as though they matched.
-fn filesystem_of(path: &std::path::Path) -> String {
-    let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
-        return "unknown".to_string();
-    };
-    let path = path.to_string_lossy();
-    let mut best: Option<(usize, String)> = None;
-    for line in mountinfo.lines() {
-        // `36 35 98:0 /mnt1 /mnt2 rw,noatime - ext3 /dev/root rw,errors=continue`
-        // The fields before ` - ` are variable in number; the filesystem type is
-        // the first field after it, and the mount point is field five before it.
-        let Some((before, after)) = line.split_once(" - ") else {
-            continue;
-        };
-        let mount_point = before.split_whitespace().nth(4).unwrap_or_default();
-        let fs_type = after.split_whitespace().next().unwrap_or_default();
-        if mount_point.is_empty() || fs_type.is_empty() {
-            continue;
-        }
-        // A prefix match on the string is not enough: `/var` is a prefix of
-        // `/variable` and is not its mount point.
-        let is_parent = path == mount_point
-            || (path.starts_with(mount_point)
-                && (mount_point == "/" || path.as_bytes().get(mount_point.len()) == Some(&b'/')));
-        if is_parent
-            && best
-                .as_ref()
-                .is_none_or(|(len, _)| mount_point.len() > *len)
-        {
-            best = Some((mount_point.len(), fs_type.to_string()));
-        }
+/// Longest whole-component match. Mountinfo escapes whitespace and
+/// backslashes. A FUSE subtype can include private user-chosen text.
+fn filesystem_of(path: &Path) -> String {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .ok()
+        .and_then(|table| filesystem_from(path, &table).map(str::to_owned))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn filesystem_from<'a>(path: &Path, table: &'a str) -> Option<&'a str> {
+    let (_, kind) = table
+        .lines()
+        .filter_map(|line| {
+            let (before, after) = line.split_once(" - ")?;
+            let mount = before
+                .split_whitespace()
+                .nth(4)?
+                .replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\012", "\n")
+                .replace("\\134", "\\");
+            let kind = after.split_whitespace().next()?;
+            path.starts_with(&mount).then_some((mount.len(), kind))
+        })
+        .max_by_key(|(len, _)| *len)?;
+    match kind {
+        "ext2" | "ext3" | "ext4" | "xfs" | "btrfs" | "zfs" | "overlay" | "tmpfs" | "ramfs"
+        | "vfat" | "exfat" | "ntfs" | "ntfs3" | "f2fs" | "fuseblk" | "bcachefs" | "jfs"
+        | "reiserfs" | "nfs" | "nfs4" | "cifs" | "smb3" | "ceph" | "9p" => Some(kind),
+        _ => None,
     }
-    best.map(|(_, fs)| fs)
-        .unwrap_or_else(|| "unknown".to_string())
 }
 
 #[cfg(test)]
@@ -1333,20 +1505,16 @@ mod tests {
     use super::*;
     use crate::module::{MachineFacts, NullReporter};
     use darcbench_protocol::Profile;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
 
-    /// A scratch directory that removes itself, so a failing test never leaves
-    /// a fixture behind either.
     struct Scratch(PathBuf);
 
     impl Scratch {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "darcbench-storage-{name}-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
+            let nonce = darcbench_protocol::RunId::try_new().unwrap();
+            let dir = std::env::temp_dir().join(format!("darcbench-storage-{name}-{nonce}"));
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
             Self(dir)
         }
     }
@@ -1366,8 +1534,7 @@ mod tests {
             target_rep_ms: 25,
             threads: 2,
             facts: MachineFacts {
-                // Sized so the fixture lands on MIN_FIXTURE_BYTES.
-                free_scratch_bytes: Some(1 << 30),
+                free_scratch_bytes: Some(3 << 30),
                 ..Default::default()
             },
             scratch_dir: Some(scratch.0.clone()),
@@ -1386,6 +1553,19 @@ mod tests {
     fn manifest_is_well_formed() {
         let module = StorageMixed::new();
         let m = module.manifest();
+        let published: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../benchmarks/storage/storage.mixed.json"
+        ))
+        .unwrap();
+        let compiled = serde_json::to_value(m).unwrap();
+        for (key, value) in compiled.as_object().unwrap() {
+            let expected = if key == "repetition_policy" {
+                &published["repetitions"]["kind"]
+            } else {
+                &published[key]
+            };
+            assert_eq!(expected, value, "manifest mismatch in {key}");
+        }
         assert_eq!(m.id.as_str(), MODULE_ID);
         assert_eq!(m.version, VERSION);
         assert_eq!(
@@ -1412,13 +1592,7 @@ mod tests {
 
     #[test]
     fn metric_keys_are_unique_and_in_the_reference_alphabet() {
-        let mut keys: Vec<&str> = Vec::new();
-        for workload in WORKLOADS {
-            keys.push(workload.key);
-            if let Some(latency) = workload.latency_key {
-                keys.push(latency);
-            }
-        }
+        let keys: Vec<_> = metric_specs().iter().map(|spec| spec.key).collect();
         let unique: std::collections::BTreeSet<&&str> = keys.iter().collect();
         assert_eq!(keys.len(), unique.len(), "duplicate metric key");
         for key in keys {
@@ -1438,157 +1612,76 @@ mod tests {
 
     // --- safety ------------------------------------------------------------
 
-    /// The absolute rule: the module writes one file, under the directory it
-    /// was given, and takes it away again.
     #[test]
-    fn the_fixture_lives_only_under_the_scratch_directory_and_is_removed() {
-        let scratch = Scratch::new("cleanup");
-        let bytes = 1 << 20;
-        let path = {
-            let fixture = Fixture::create(&scratch.0, bytes).expect("fixture");
-            assert_eq!(
-                fixture.path.parent(),
-                Some(scratch.0.as_path()),
-                "the fixture must sit directly in the scratch directory"
-            );
-            assert_eq!(
-                fixture.path.file_name().and_then(|n| n.to_str()),
-                Some(FIXTURE_NAME)
-            );
-            assert!(fixture.path.is_file());
-            assert_eq!(
-                std::fs::metadata(&fixture.path).expect("metadata").len(),
-                bytes,
-                "the fixture must be fully allocated, not sparse"
-            );
-            fixture.path.clone()
-        };
-        assert!(
-            !path.exists(),
-            "dropping the fixture must remove it; a benchmark that leaves gigabytes behind is a \
-             benchmark nobody runs twice"
-        );
-    }
-
-    /// Cleanup must survive the unhappy paths, which are the ones that need it.
-    #[test]
-    fn the_fixture_is_removed_even_when_the_run_fails() {
-        let scratch = Scratch::new("panic");
+    fn fixture_is_private_unlinked_and_independent_of_later_path_changes() {
+        let scratch = Scratch::new("unlink");
         let path = scratch.0.join(FIXTURE_NAME);
-
-        let result = std::panic::catch_unwind(|| {
-            let _fixture = Fixture::create(&scratch.0, 1 << 20).expect("fixture");
-            panic!("simulated workload failure");
-        });
-        assert!(result.is_err(), "the panic must actually have happened");
-        assert!(
-            !path.exists(),
-            "a fixture must not survive a panic; Drop is what makes the cleanup promise hold"
-        );
+        let fixture =
+            Fixture::create(&scratch.0, SMALL_BLOCK as u64, &NullReporter::default()).unwrap();
+        let metadata = fixture.file.metadata().unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.nlink(), 0);
+        assert_eq!(metadata.mode() & 0o077, 0);
+        assert_eq!(metadata.len(), SMALL_BLOCK as u64);
+        assert!(!path.exists());
+        std::fs::write(&path, b"replacement").unwrap();
+        let block = AlignedBuffer::new(SMALL_BLOCK, 1);
+        fixture.file.write_all_at(block.as_slice(), 0).unwrap();
+        drop(fixture);
+        assert_eq!(std::fs::read(path).unwrap(), b"replacement");
     }
 
-    /// The promise covers the window *before* the `Fixture` exists, too.
-    ///
-    /// `Drop` only runs on something that was constructed, and the expensive
-    /// part - writing gigabytes - happens first. A `create` that fails on the
-    /// way, which is what ENOSPC looks like when a co-tenant fills the disk
-    /// mid-run, must not leave what it had already written behind.
     #[test]
-    fn a_failed_create_leaves_nothing_behind() {
-        let scratch = Scratch::new("create-fail");
+    fn fixture_refuses_foreign_data_links_and_nonprivate_roots() {
+        let scratch = Scratch::new("ownership");
         let path = scratch.0.join(FIXTURE_NAME);
-
-        // Nothing on a real filesystem reliably fails `fill` on demand, so the
-        // guard is exercised directly: it is the whole mechanism, and this
-        // pins that it removes what it was armed on.
-        std::fs::create_dir_all(&scratch.0).expect("scratch");
-        std::fs::write(&path, b"partially written fixture").expect("write");
-        {
-            let _guard = PathGuard::arm(path.clone());
-            assert!(path.exists());
-        }
-        assert!(
-            !path.exists(),
-            "an armed guard must remove the file it was armed on"
-        );
-
-        // ...and a disarmed guard must not, or a successful `create` would
-        // delete the fixture it just built.
-        std::fs::write(&path, b"handed over to the Fixture").expect("write");
-        {
-            let mut guard = PathGuard::arm(path.clone());
-            guard.disarm();
-        }
-        assert!(path.exists(), "a disarmed guard must leave the file alone");
-        let _ = std::fs::remove_file(&path);
+        let decoy = scratch.0.join("other");
+        let reporter = NullReporter::default();
+        let create = || Fixture::create(&scratch.0, SMALL_BLOCK as u64, &reporter);
+        std::fs::write(&decoy, b"preserve").unwrap();
+        std::fs::hard_link(&decoy, &path).unwrap();
+        assert!(create().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"preserve");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&decoy, &path).unwrap();
+        assert!(create().is_err());
+        assert!(path.is_symlink());
+        assert_eq!(std::fs::read(decoy).unwrap(), b"preserve");
+        std::fs::remove_file(path).unwrap();
+        let alias = scratch.0.join("alias");
+        std::os::unix::fs::symlink(&scratch.0, &alias).unwrap();
+        assert!(Fixture::create(&alias, SMALL_BLOCK as u64, &reporter).is_err());
+        std::fs::set_permissions(
+            &scratch.0,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(create().is_err());
     }
 
-    /// A symlink planted at the fixture path must never redirect a write.
-    ///
-    /// This is the mechanism behind "never a raw block device, ever, by any
-    /// flag". Two things enforce it together: the stale-fixture removal unlinks
-    /// the *symlink itself* rather than its target, and `create_new` then
-    /// refuses to proceed if anything - including a freshly re-planted link -
-    /// reappeared at the path. Either a brand-new regular file is created, or
-    /// nothing is.
     #[test]
-    fn a_symlink_at_the_fixture_path_never_redirects_the_write() {
-        let scratch = Scratch::new("symlink");
-        std::fs::create_dir_all(&scratch.0).expect("scratch");
-        let decoy = scratch.0.join("decoy-target");
-        std::fs::write(&decoy, b"must not be overwritten").expect("decoy");
-        std::os::unix::fs::symlink(&decoy, scratch.0.join(FIXTURE_NAME)).expect("symlink");
-
-        {
-            let fixture = Fixture::create(&scratch.0, 1 << 20).expect("fixture");
-            assert!(
-                fixture
-                    .file
-                    .metadata()
-                    .expect("metadata")
-                    .file_type()
-                    .is_file(),
-                "the measured handle must be a regular file"
-            );
-        }
-
+    fn truncated_and_corrupt_fixtures_fail_closed() {
+        let scratch = Scratch::new("integrity");
+        let fixture = Fixture::create(
+            &scratch.0,
+            (2 * SMALL_BLOCK) as u64,
+            &NullReporter::default(),
+        )
+        .unwrap();
+        let bad = vec![0; 2 * SMALL_BLOCK];
         assert_eq!(
-            std::fs::read(&decoy).expect("decoy still readable"),
-            b"must not be overwritten",
-            "the symlink target must be untouched: the link was unlinked, never followed"
+            verify_edges(&fixture.file, fixture.bytes, &bad)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
         );
+        fixture.file.set_len(0).unwrap();
         assert_eq!(
-            std::fs::metadata(&decoy).expect("decoy metadata").len(),
-            "must not be overwritten".len() as u64
+            verify_edges(&fixture.file, fixture.bytes, &bad)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
         );
-    }
-
-    /// The reopen between filling and measuring is guarded by `O_NOFOLLOW`.
-    ///
-    /// The fixture is created, filled, closed and reopened. If anything
-    /// replaced it with a symlink in that window, following the link would put
-    /// direct writes somewhere the module never chose - so the reopen refuses
-    /// links outright.
-    #[test]
-    fn reopening_refuses_to_follow_a_symlink() {
-        let scratch = Scratch::new("nofollow");
-        std::fs::create_dir_all(&scratch.0).expect("scratch");
-        let target = scratch.0.join("real-file");
-        std::fs::write(&target, vec![0u8; ALIGN]).expect("target");
-        let link = scratch.0.join("link-to-target");
-        std::os::unix::fs::symlink(&target, &link).expect("symlink");
-
-        for direct in [true, false] {
-            let error = Fixture::open_measuring(&link, direct)
-                .expect_err("O_NOFOLLOW must refuse a symlink");
-            assert_eq!(
-                error.raw_os_error(),
-                Some(rustix::io::Errno::LOOP.raw_os_error()),
-                "expected ELOOP from O_NOFOLLOW, got {error}"
-            );
-        }
-        // The same open against the real path is fine, direct I/O permitting.
-        assert!(Fixture::open_measuring(&target, false).is_ok());
     }
 
     #[test]
@@ -1638,6 +1731,40 @@ mod tests {
     }
 
     #[test]
+    fn buffered_and_volatile_storage_always_degrade_the_result() {
+        for (direct, filesystem) in [
+            (false, "ext4"),
+            (true, "unknown"),
+            (true, "tmpfs"),
+            (true, "ramfs"),
+            (true, "hugetlbfs"),
+        ] {
+            let warning = storage_warning(direct, filesystem).unwrap();
+            assert_eq!(warning.code, WarningCode::ValidationFailed);
+            assert!(warning.metric_key.is_none());
+            assert!(warning.code.degrades_result());
+        }
+        assert!(storage_warning(true, "ext4").is_none());
+    }
+
+    #[test]
+    fn memory_backed_fixtures_need_host_and_cgroup_headroom_before_fill() {
+        let bytes = Plan::for_free_space(Some(16 << 30)).fixture_bytes;
+        assert_eq!(bytes, 2 << 30);
+        assert_eq!(memory_filesystem(0xef53), None);
+        assert_eq!(peak_memory_bytes(bytes, false), 4 << 20);
+        for magic in [0x0102_1994, 0x8584_58f6, 0x9584_58f6] {
+            assert!(memory_filesystem(magic).is_some());
+        }
+        assert_eq!(peak_memory_bytes(bytes, true), bytes + (4 << 20));
+        assert!(require_fixture_memory(bytes, 0).is_err());
+        assert!(require_fixture_memory(bytes, 256 << 20).is_err());
+        assert!(require_fixture_memory(bytes, 4 << 30).is_ok());
+        assert!(require_fixture_memory(596 << 20, 1000 << 20).is_ok());
+        assert!(require_fixture_memory(597 << 20, 1000 << 20).is_err());
+    }
+
+    #[test]
     fn preflight_estimates_cover_both_space_and_wear() {
         let module = StorageMixed::new();
         let scratch = Scratch::new("estimates");
@@ -1652,7 +1779,193 @@ mod tests {
         );
     }
 
+    #[test]
+    fn calibration_and_all_phases_fit_the_previous_profile_envelopes() {
+        let module = StorageMixed::new();
+        for (profile, mib) in [
+            (Profile::Quick, 6848),
+            (Profile::Standard, 11948),
+            (Profile::Deep, 26048),
+            (Profile::Endurance, 6848),
+        ] {
+            let mut params = ModuleParams::for_profile(profile);
+            params.facts.free_scratch_bytes = Some(1 << 40);
+            let envelope = module.estimated_write_volume_bytes(&params);
+            assert_eq!(envelope, mib << 20);
+            let mut max_written = PREFERRED_FIXTURE_BYTES;
+            for shape in WORKLOADS {
+                let limit = shape.operation_limit(params.target_rep_ms);
+                let depth = shape.queue_depth as u64;
+                let mut probe_ops = 0;
+                let plan = calibrate_batches(
+                    shape,
+                    params.target_rep_ms,
+                    &NullReporter::default(),
+                    |_, ops| {
+                        assert!(ops > 0 && ops.is_multiple_of(depth));
+                        probe_ops += ops;
+                        Ok(0.0) // an infinitely fast synthetic device
+                    },
+                )
+                .unwrap();
+                assert_eq!(plan.operations, limit);
+                assert!(plan.limited);
+                assert_eq!(probe_ops, plan.probe_ops);
+                assert!(plan.probe_ops <= limit);
+                assert!(limit.is_multiple_of(depth));
+                if shape.access.writes() {
+                    let repetitions = u64::from(params.warmup_reps + params.measured_reps);
+                    let ops = RAMP_OPS.min(limit) + probe_ops + plan.operations * repetitions;
+                    max_written += ops * shape.access.block_bytes() as u64;
+                }
+            }
+            assert!(
+                max_written <= envelope,
+                "{profile}: {max_written} > {envelope}"
+            );
+        }
+        assert!(!fits_space(MIN_FIXTURE_BYTES, Some(FREE_MARGIN)));
+        assert!(fits_space(
+            MIN_FIXTURE_BYTES,
+            Some(FREE_MARGIN + MIN_FIXTURE_BYTES)
+        ));
+        assert!(!fits_space(PREFERRED_FIXTURE_BYTES, Some(8 << 30)));
+    }
+
+    #[test]
+    fn failed_probe_is_never_retried_and_never_yields_a_workload() {
+        let mut calls = 0;
+        let result = calibrate_batches(&WORKLOADS[1], 200, &NullReporter::default(), |_, _| {
+            calls += 1;
+            Err(io::Error::other("synthetic I/O error"))
+        });
+        assert_eq!(calls, 1);
+        assert!(matches!(result, Err(ModuleError::Workload(_))));
+    }
+
+    struct CancelAfter(std::sync::atomic::AtomicUsize);
+
+    impl ModuleReporter for CancelAfter {
+        fn is_cancelled(&self) -> bool {
+            self.0
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
+                .is_err()
+        }
+        fn sample(&self, _: &str, _: &str, _: u32, _: bool, _: f64, _: f64, _: f64) {}
+        fn warn(&self, _: Warning) {}
+    }
+
+    #[test]
+    fn cancellation_interrupts_fill_and_the_operations_inside_a_batch() {
+        let scratch = Scratch::new("stop");
+        let result = Fixture::create(&scratch.0, 2 * LARGE_BLOCK as u64, &CancelAfter(2.into()));
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::Interrupted));
+        assert!(std::fs::read_dir(&scratch.0).unwrap().next().is_none());
+        let fixture =
+            Fixture::create(&scratch.0, SMALL_BLOCK as u64, &NullReporter::default()).unwrap();
+        let control = CancelAfter(2.into());
+        let batch = Batch {
+            fixture: &fixture,
+            workload: &WORKLOADS[4],
+            reporter: &control,
+            index: 4,
+            phase: Phase::Repetition,
+            attempt: 0,
+        };
+        assert_eq!(batch.run(4).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        // The first write completed. A subsequent write to this one-block
+        // fixture would have replaced its generation-zero stamp.
+        let mut block = AlignedBuffer::new(SMALL_BLOCK, 0);
+        fixture.file.read_exact_at(block.as_mut_slice(), 0).unwrap();
+        let mut expected = [0; 16];
+        stamp_write(&mut expected, stream_seed(4, Phase::Repetition, 0, 0), 0, 0);
+        assert_eq!(&block.as_slice()[..16], &expected);
+    }
+
+    #[test]
+    fn each_synchronous_job_owns_one_stripe_and_incomplete_batches_are_rejected() {
+        let scratch = Scratch::new("stripes");
+        let reporter = NullReporter::default();
+        let fixture =
+            Fixture::create(&scratch.0, (SMALL_BLOCK * DEEP_QUEUE) as u64, &reporter).unwrap();
+        let batch = Batch {
+            fixture: &fixture,
+            workload: &WORKLOADS[5],
+            reporter: &reporter,
+            index: 5,
+            phase: Phase::Repetition,
+            attempt: 0,
+        };
+        assert!(batch.run(1).is_err());
+        assert!(batch.run(17).is_err());
+        let result = batch.run(16).unwrap();
+        assert_eq!((result.ops, result.writes), (16, 16));
+        let mut block = AlignedBuffer::new(SMALL_BLOCK, 0);
+        let mut seeds = std::collections::BTreeSet::new();
+        for worker in 0..DEEP_QUEUE {
+            let offset = (worker * SMALL_BLOCK) as u64;
+            fixture
+                .file
+                .read_exact_at(block.as_mut_slice(), offset)
+                .unwrap();
+            let mut expected = [0; 16];
+            stamp_write(
+                &mut expected,
+                stream_seed(5, Phase::Repetition, 0, worker),
+                0,
+                offset,
+            );
+            assert_eq!(&block.as_slice()[..16], &expected);
+            for phase in [Phase::Ramp, Phase::Probe, Phase::Repetition] {
+                for attempt in 0..3 {
+                    assert!(seeds.insert(stream_seed(5, phase, attempt, worker)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn filesystem_matching_handles_escaped_paths_and_hides_private_subtypes() {
+        let table = "1 2 3 / / rw - ext4 dev rw\n2 3 4 / /a\\040b rw - xfs dev rw\n3 4 5 / /private rw - fuse.secret dev rw";
+        assert_eq!(filesystem_from(Path::new("/a b/state"), table), Some("xfs"));
+        assert_eq!(
+            filesystem_from(Path::new("/a b2/state"), table),
+            Some("ext4")
+        );
+        assert_eq!(filesystem_from(Path::new("/private/state"), table), None);
+    }
+
+    #[test]
+    fn seven_repetitions_use_the_midpoint_of_each_outer_pair() {
+        let samples = [2.0, 8.0, 5.0, 5.0, 5.0, 1.0, 3.0];
+        assert_eq!(
+            short_run_retention_ratio(&samples, Direction::HigherIsBetter),
+            Some(0.4)
+        );
+        assert_eq!(
+            short_run_retention_ratio(&samples, Direction::LowerIsBetter),
+            Some(2.5)
+        );
+    }
+
     // --- statistics --------------------------------------------------------
+
+    #[test]
+    fn the_median_of_per_repetition_p99_values_can_differ_from_a_pooled_p99() {
+        let mut pooled = Vec::new();
+        let mut tails = Vec::new();
+        for rep in 0..5 {
+            let mut observations = [1.0; 100];
+            if rep < 2 {
+                observations[..4].fill(100.0);
+            }
+            pooled.extend(observations);
+            tails.push(percentile(&mut observations, TAIL_PERCENTILE).unwrap());
+        }
+        assert_eq!(tails, [100.0, 100.0, 1.0, 1.0, 1.0]);
+        assert_eq!(summarize(&tails).unwrap().median, 1.0);
+        assert_eq!(percentile(&mut pooled, TAIL_PERCENTILE), Some(100.0));
+    }
 
     #[test]
     fn percentiles_report_an_observation_not_an_interpolation() {
@@ -1667,10 +1980,14 @@ mod tests {
     #[test]
     fn fixture_blocks_are_distinct_and_not_a_repeated_compression_pattern() {
         let scratch = Scratch::new("distinct-corpus");
-        let fixture = Fixture::create(&scratch.0, 2 * LARGE_BLOCK as u64).expect("fixture");
-        let readable = File::open(&fixture.path).expect("open fixture without direct I/O");
-        let mut bytes = vec![0u8; 2 * LARGE_BLOCK];
-        readable.read_exact_at(&mut bytes, 0).expect("read fixture");
+        let fixture = Fixture::create(&scratch.0, 2 * LARGE_BLOCK as u64, &NullReporter::default())
+            .expect("fixture");
+        let mut buffer = AlignedBuffer::new(2 * LARGE_BLOCK, 0);
+        fixture
+            .file
+            .read_exact_at(buffer.as_mut_slice(), 0)
+            .expect("read fixture");
+        let bytes = buffer.as_slice();
 
         assert_ne!(
             &bytes[..LARGE_BLOCK],
@@ -1895,7 +2212,7 @@ mod tests {
                 output
                     .warnings
                     .iter()
-                    .any(|w| w.message.contains("direct I/O")),
+                    .any(|w| w.code == WarningCode::ValidationFailed && w.metric_key.is_none()),
                 "a buffered fallback must be disclosed, not passed off as a device measurement"
             );
         }
