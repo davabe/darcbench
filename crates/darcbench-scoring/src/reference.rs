@@ -316,42 +316,17 @@ pub(crate) fn reference_dbs_0_2_0_dev() -> ReferenceProfile {
 
     // --- network.transfer ---------------------------------------------------
     //
-    // DARC-REF-1 specifies a 1 Gbit/s symmetric unmetered port in a European
-    // datacenter. A single TCP stream on such a link reaches roughly 800 Mbit/s
-    // once window scaling settles; four streams get close to line rate. The
-    // latency anchors assume a major CDN edge a few milliseconds away, which is
-    // what a European datacenter actually has.
+    // The 800 and 940 Mbit/s targets are provisional hypotheses for the
+    // 1 Gbit/s reference port. Payload rates depend on timing, path,
+    // provider and client. An interface inventory cannot validate them.
     //
-    // These anchors describe a particular path to the test provider. The
-    // nominal category weight is 0.08, renormalised over observed categories.
-    // The weakest category may also set the total's upper bound.
-    // **Only throughput is scored.** The latency metrics are still measured and
-    // still published; they are simply not anchored, so they land in
-    // `ScoreCard::unreferenced_metrics` - reported, and not part of any score.
-    //
-    // They were scored, at 4.0 of the category's 7.0 weight, until a machine's
-    // NIC renegotiated from 1000 to 100 Mbit/s between two runs. Throughput
-    // moved by four to five times, as it should. Not one latency metric moved:
-    // `tcp_connect.mean` 24.3 ms to 24.3 ms, `ttfb.mean` 61.4 to 59.5, DNS 0.29
-    // to 0.37. They cannot be measuring this machine's networking, because its
-    // networking got ten times slower and they did not notice.
-    //
-    // What they measure is where the machine is. `tcp_connect.mean` reads 2.09,
-    // 4.92 and 24.32 ms across three hosts, and the second and third have the
-    // *same* 1 Gbit link - that twelvefold spread is distance and transit to
-    // Cloudflare, Google and Quad9.
-    //
-    // Which breaks comparability at its root. `docs/BENCHMARK-METHODOLOGY.md`
-    // says two runs may be compared when their profile and scoring model match.
-    // Location is not in that key and cannot be, for a leaderboard that ranks
-    // hardware: two identical machines in Frankfurt and Sao Paulo would rank
-    // differently, and the difference would be reported as a property of the
-    // machines. A scored metric has to respond to the thing it claims to score.
-    //
-    // The measurements stay because they are genuinely useful to the operator
-    // who ran them - a machine that cannot resolve DNS or reach a CDN has a
-    // problem worth seeing - and `docs/FIELD-EVIDENCE.md` records the
-    // experiment. What they are not is comparable between machines.
+    // The nominal category weight is 0.08, renormalised over observed
+    // categories. The weakest category may also set the total's upper bound.
+    // Five path metrics had 4 of 7 weight in the previous model. Here they
+    // remain visible in unreferenced_metrics. The field observations cannot
+    // isolate server processing from network and endpoint effects.
+    // See docs/FIELD-EVIDENCE.md for a legacy rate above the interface
+    // speed in all 11 measured repetitions and the timing sensitivity test.
     points.insert(
         "network.transfer/download.single".into(),
         point(800.0, 1.5, CategoryKey::Network, None),
@@ -1163,20 +1138,8 @@ mod tests {
         }
     }
 
-    /// Network is scored on throughput, and deliberately not on latency.
-    ///
-    /// The second half is the part worth a test. Anchoring a latency metric
-    /// again would be a one-line change that looks like an improvement -
-    /// "network.transfer measures five latencies and scores none of them" reads
-    /// like an oversight - and it would silently put geography back into the
-    /// score.
-    ///
-    /// The evidence is in `docs/FIELD-EVIDENCE.md`: a machine whose link
-    /// renegotiated from 1000 to 100 Mbit/s moved every throughput metric by
-    /// four to five times and not one latency metric at all. They do not
-    /// measure this machine's networking. Across hosts they track distance to
-    /// the endpoint - 2.09, 4.92 and 24.32 ms, with the last two on identical
-    /// 1 Gbit links.
+    /// Version 0.2 keeps path latency diagnostic. A change to this basket
+    /// requires a new model and replay of the historical bundles.
     #[test]
     fn the_network_category_is_scored_on_throughput_and_not_on_latency() {
         let r = provisional_reference();
