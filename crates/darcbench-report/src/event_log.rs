@@ -287,6 +287,7 @@ enum Stage {
 /// of extra time per sample. Derived metrics have no additional events.
 struct SampleClock {
     earliest_ns: u128,
+    latest_start_ns: u128,
     work_ns: u128,
 }
 
@@ -296,6 +297,7 @@ impl SampleClock {
     fn new(start_ms: u64) -> Self {
         Self {
             earliest_ns: u128::from(start_ms) * Self::NS_PER_MS,
+            latest_start_ns: u128::MAX,
             work_ns: 0,
         }
     }
@@ -309,7 +311,17 @@ impl SampleClock {
         }
         self.earliest_ns = end.max(reported);
         self.work_ns += duration;
+        // Emission happens before the module returns. Every prefix must
+        // have started early enough to fit all work up to that timestamp.
+        let latest = reported + Self::NS_PER_MS - 1 - self.work_ns;
+        self.latest_start_ns = self.latest_start_ns.min(latest);
         Ok(())
+    }
+
+    fn fits(&self, duration_ms: f64) -> bool {
+        let available = (duration_ms * Self::NS_PER_MS as f64).round() as u128;
+        self.work_ns <= available
+            && self.earliest_ns.saturating_sub(self.latest_start_ns) <= available
     }
 }
 
@@ -417,7 +429,17 @@ impl Attempts {
                     return Err(LogError::Attempts);
                 }
                 if let Some(clock) = &mut self.sample_clock {
-                    clock.observe(event.mono_ms, sample.duration_ms)?;
+                    let setup = if sample.warmup && sample.rep == 0 && self.sample_limit.is_some() {
+                        let result = current.ok_or(LogError::Attempts)?;
+                        crate::evidence::calibration_floor_ms(
+                            result,
+                            &sample.metric_key,
+                            bundle.run.workload_profile.unwrap_or(bundle.run.profile),
+                        )
+                    } else {
+                        0
+                    };
+                    clock.observe(event.mono_ms, sample.duration_ms + setup as f64)?;
                 }
                 // A failed or cancelled attempt may still have streamed a
                 // partial series. Keep that evidence inside its own attempt.
@@ -444,10 +466,10 @@ impl Attempts {
                 // this envelope. Both envelope clocks truncate to whole ms.
                 let elapsed = event.mono_ms - start;
                 if !(0.0..=elapsed as f64 + 1.0).contains(&result.duration_ms)
-                    || self.sample_clock.take().is_some_and(|clock| {
-                        clock.work_ns
-                            > (result.duration_ms * SampleClock::NS_PER_MS as f64).round() as u128
-                    })
+                    || self
+                        .sample_clock
+                        .take()
+                        .is_some_and(|clock| !clock.fits(result.duration_ms))
                 {
                     return Err(LogError::Attempts);
                 }
@@ -785,6 +807,10 @@ mod tests {
                 ) {
                     continue;
                 }
+                if matches!(m.module.id.as_str(), "cpu.mixed" | "memory.bandwidth") {
+                    // These fixtures use Quick-sized targets, including in Endurance.
+                    work_ms += 50.0;
+                }
                 for (rep, point) in metric.samples.iter().enumerate() {
                     work_ms += point.duration_ms;
                     events.push((
@@ -1089,6 +1115,62 @@ mod tests {
         replay("storage.mixed", 250).unwrap();
         assert_eq!(replay("cpu.mixed", 250), Err(LogError::Attempts));
         assert!(replay("storage.mixed", 0).is_err());
+    }
+
+    #[test]
+    fn each_uncapped_search_precedes_its_first_sample() {
+        for id in ["cpu.mixed", "memory.bandwidth"] {
+            // Leave the closing clock unchanged. Total module duration alone
+            // would accept this time borrowed from an earlier metric.
+            let result = signed_replay_with(endurance_bundle(2), &[preflight()], |events| {
+                let (clock,_) = events.iter_mut().filter(|(_,event)|
+                    matches!(event,Event::ModuleSample(s) if s.module.as_str() == id && s.warmup && s.rep == 0)
+                ).nth(1).unwrap();
+                *clock -= 50;
+            });
+            assert_eq!(result.unwrap_err(), LogError::Attempts, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_pause_between_synchronous_samples_must_fit_inside_the_attempt() {
+        let mut b = endurance_bundle(1);
+        b.run.state = RunState::Cancelled;
+        b.modules.truncate(1);
+        let attempt = &mut b.modules[0];
+        attempt.status = ModuleStatus::Cancelled;
+        attempt.duration_ms = 250.0;
+        attempt.metrics.clear();
+        attempt.warnings.clear();
+        attempt.context.clear();
+        let replay = |second| {
+            signed_replay_with(b.clone(), &[preflight()], |events| {
+                events[7].0 = 5_000;
+                for (rep, clock) in [150, second].into_iter().enumerate() {
+                    events.insert(
+                        7 + rep,
+                        (
+                            clock,
+                            Event::ModuleSample(darcbench_protocol::events::ModuleSampleEvent {
+                                module: "storage.mixed".parse().unwrap(),
+                                metric_key: "sequential_read.qd1".into(),
+                                unit: "MiB/s".into(),
+                                rep: 0,
+                                value: 100.0,
+                                warmup: rep == 0,
+                                duration_ms: 100.0,
+                                module_progress: 0.01,
+                            }),
+                        ),
+                    );
+                }
+            })
+            .map(|_| ())
+        };
+        // A delay after the second event could lie outside the timer.
+        replay(300).unwrap();
+        assert_eq!(replay(301), Err(LogError::Attempts));
+        assert_eq!(replay(5_000), Err(LogError::Attempts));
     }
 
     #[test]

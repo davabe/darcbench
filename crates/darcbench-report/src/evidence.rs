@@ -1423,6 +1423,28 @@ fn allows_summary_only(module: &ModuleResult, metric: &Metric) -> bool {
     }
 }
 
+/// For these versions the final search probe takes at least one quarter
+/// of the target, unless the search reaches its iteration ceiling. A
+/// count below that ceiling proves the duration branch was taken. A count
+/// at the ceiling alone proves no lower bound.
+pub(crate) fn calibration_floor_ms(m: &ModuleResult, key: &str, workload: Profile) -> u64 {
+    let suffix = match (m.module.id.as_str(), m.module.version.as_str()) {
+        ("cpu.mixed", "1.1.1" | "1.1.2") => "iterations",
+        ("memory.bandwidth", "3.0.0" | "3.0.1") => "passes",
+        _ => return 0,
+    };
+    let count = m
+        .context
+        .get("calibration")
+        .and_then(|map| map.get(format!("{key}.{suffix}")))
+        .and_then(serde_json::Value::as_u64);
+    if count.is_some_and(|n| (1..1 << 24).contains(&n)) {
+        schedule(workload).2 / 4
+    } else {
+        0
+    }
+}
+
 /// Replay the schedule for complete CPU and memory results. The publication
 /// profile can be Custom when a subset of a named workload was requested.
 /// These schedules are pinned to their producing versions. The reporting
@@ -1505,6 +1527,7 @@ fn check_sampling(
         {
             return Err(mismatch("samples"));
         }
+        sampled_ms += calibration_floor_ms(module, &metric.key, workload) as f64;
         sampled_ms += samples.iter().map(|sample| sample.duration_ms).sum::<f64>();
         let initial: Vec<_> = samples[warmups..warmups + base]
             .iter()
@@ -5006,6 +5029,41 @@ mod tests {
             check_bundle(&b, None).unwrap_err().field,
             "context.isa_dispatch"
         );
+    }
+
+    #[test]
+    fn fixed_workloads_require_room_for_every_uncapped_calibration() {
+        for (id, suffix, n) in [
+            ("cpu.mixed", "iterations", 10),
+            ("memory.bandwidth", "passes", 13),
+        ] {
+            let mut m = frozen_fixture(id);
+            let sampled_ms: f64 = m
+                .metrics
+                .iter()
+                .flat_map(|x| &x.samples)
+                .map(|s| s.duration_ms)
+                .sum();
+            let check =
+                |m: &ModuleResult| check_sampling(m, 0, Profile::Quick, Some(Profile::Quick));
+            m.duration_ms = sampled_ms + f64::from(n) * 50.0;
+            check(&m).unwrap();
+            m.duration_ms -= 0.001;
+            assert_eq!(check(&m).unwrap_err().field, "duration_ms", "{id}");
+            m.duration_ms = sampled_ms;
+            assert_eq!(check(&m).unwrap_err().field, "duration_ms", "{id}");
+            // The last probe can hit the work ceiling before reaching T/4.
+            let calibration = m
+                .context
+                .get_mut("calibration")
+                .unwrap()
+                .as_object_mut()
+                .unwrap();
+            for key in m.metrics.iter().map(|m| format!("{}.{suffix}", m.key)) {
+                calibration.insert(key, serde_json::json!(1 << 24));
+            }
+            check(&m).unwrap();
+        }
     }
 
     #[test]
