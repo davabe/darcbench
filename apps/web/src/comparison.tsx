@@ -40,7 +40,7 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from './api';
-import type { MetricDelta, RunComparison, RunListEntry, RunState } from './types';
+import type { ComparedRun, MetricDelta, RunComparison, RunListEntry, RunState } from './types';
 import { formatMeasurement } from './format';
 
 /**
@@ -250,30 +250,24 @@ function TotalChangeTile({ comparison }: { comparison: RunComparison }) {
   );
 }
 
-function RunTile({
-  role,
-  runId,
-  profile,
-  finishedAt,
-  totalScore,
-}: {
-  role: string;
-  runId: string;
-  profile: string;
-  finishedAt: string;
-  totalScore: number | null;
-}) {
+function RunTile({ role, run }: { role: string; run: ComparedRun }) {
+  const workload = run.workload_profile && run.workload_profile !== run.profile;
   return (
     <div className="tile">
       <div className="tile-label">{role}</div>
-      <div className="tile-value">{totalScore === null ? '—' : Math.round(totalScore)}</div>
+      <div className="tile-value">{run.total_score === null ? '—' : Math.round(run.total_score)}</div>
       <div className="muted">
-        {profile} · {formatTimestamp(finishedAt)}
+        {run.profile}{workload && ` · ${run.workload_profile}`}
+        {run.cycle_target_minutes != null && ` · ${run.cycle_target_minutes} min target`}
+        {' · '}{formatTimestamp(run.finished_at)}
       </div>
-      {/* The full id, not the short one: this is the value that identifies the
-          run in the bundle, in the CLI and in a bug report. */}
       <div className="muted">
-        <code>{runId}</code>
+        {run.scoring_model}{run.uncalibrated && ' · provisional'}
+        {run.total_score !== null && !run.total_is_standard && ' · nonstandard total'}
+      </div>
+      <div className="muted">Offline verdict · {run.result_state}</div>
+      <div className="muted">
+        <code>{run.run_id}</code>
       </div>
     </div>
   );
@@ -295,7 +289,7 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
         <div className="banner" role="note">
           <strong>Not directly comparable.</strong> Differences in the run conditions may affect the measurements.
           <ul className="reasons">
-            {comparison.incomparable_reasons.map((reason) => (
+            {[...comparison.incomparable_reasons, ...comparison.comparability_unknown_reasons].map((reason) => (
               <li key={reason}>{reason}</li>
             ))}
           </ul>
@@ -317,34 +311,21 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
       )}
 
       <div className="tile-grid">
-        <RunTile
-          role="Baseline total"
-          runId={comparison.baseline.run_id}
-          profile={comparison.baseline.profile}
-          finishedAt={comparison.baseline.finished_at}
-          totalScore={comparison.baseline.total_score}
-        />
-        <RunTile
-          role="Candidate total"
-          runId={comparison.candidate.run_id}
-          profile={comparison.candidate.profile}
-          finishedAt={comparison.candidate.finished_at}
-          totalScore={comparison.candidate.total_score}
-        />
+        <RunTile role="Baseline total" run={comparison.baseline} />
+        <RunTile role="Candidate total" run={comparison.candidate} />
         <TotalChangeTile comparison={comparison} />
       </div>
 
       <p className="muted">
-        Changes are <strong>direction-adjusted</strong>. Positive values indicate higher throughput
-        or lower latency. These percentages describe the observed values without testing statistical
-        significance.
-        {comparable && (
+        {comparable ? (
           <>
-            {' '}
+            Changes are <strong>direction-adjusted</strong>. Positive values indicate higher throughput
+            or lower latency. These percentages describe the observed values without testing statistical
+            significance.{' '}
             {rows.length} {rows.length === 1 ? 'metric' : 'metrics'} lined up — {better} better,{' '}
             {worse} worse, {unchanged} unchanged at the displayed precision.
           </>
-        )}
+        ) : 'Raw measurements are shown for inspection. Changes require comparable runs.'}
       </p>
 
       <div className="table-scroll">
@@ -382,7 +363,7 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
                 <td className="num">{formatMeasurement(row.baseline)}</td>
                 <td className="num">{formatMeasurement(row.candidate)}</td>
                 <td className="num">
-                  {comparable ? <ChangeCell reading={row.reading} /> : row.reading.text}
+                  {comparable ? <ChangeCell reading={row.reading} /> : '—'}
                 </td>
                 <td>{row.unit}</td>
               </tr>
@@ -507,14 +488,12 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
     );
   }, [selectable]);
 
-  // A displayed comparison belongs to the pair that produced it, so changing
-  // either side clears it rather than leaving numbers under freshly changed
-  // labels. Bumping the ticket in the same place means an in-flight request for
-  // the old pair is discarded when it lands.
+  // A refresh can replace the contents of either bundle without changing
+  // its run ID. Discard both displayed and pending results on each reload.
   useEffect(() => {
     requestTicket.current += 1;
     setComparison({ status: 'idle' });
-  }, [baselineId, candidateId]);
+  }, [baselineId, candidateId, completedRunId, reloads]);
 
   const compare = useCallback(async () => {
     if (!baselineId || !candidateId || baselineId === candidateId) return;

@@ -276,6 +276,12 @@ export interface RunListEntry {
 export interface ComparedRun {
   run_id: string;
   profile: string;
+  workload_profile: string | null;
+  cycle_target_minutes: number | null;
+  uncalibrated: boolean;
+  total_is_standard: boolean;
+  scoring_model: string;
+  result_state: ResultState;
   finished_at: string;
   total_score: number | null;
 }

@@ -33,9 +33,18 @@ function delta(metric_key: string, ratio: number, baseline = 100, candidate = 10
 }
 
 function comparison(overrides: Partial<RunComparison> = {}): RunComparison {
+  const base = {
+    profile: 'standard',
+    workload_profile: 'standard',
+    cycle_target_minutes: null,
+    uncalibrated: true,
+    total_is_standard: true,
+    scoring_model: 'dbs/0.2.0-dev',
+    result_state: 'self_reported' as const,
+  };
   return {
-    baseline: { run_id: 'run_old', profile: 'standard', finished_at: '2026-10-01T00:00:00Z', total_score: 1000 },
-    candidate: { run_id: 'run_new', profile: 'standard', finished_at: '2026-10-02T00:00:00Z', total_score: 900 },
+    baseline: { ...base, run_id: 'run_old', finished_at: '2026-10-01T00:00:00Z', total_score: 1000 },
+    candidate: { ...base, run_id: 'run_new', finished_at: '2026-10-02T00:00:00Z', total_score: 900 },
     comparable: true,
     comparability_status: 'comparable',
     incomparable_reasons: [],
@@ -189,6 +198,16 @@ describe('a comparison', () => {
         comparable: false,
         comparability_status: 'incomparable',
         incomparable_reasons: ['different scoring model'],
+        comparability_unknown_reasons: ['missing path family'],
+        candidate: {
+          ...comparison().candidate,
+          profile: 'custom',
+          workload_profile: 'endurance',
+          cycle_target_minutes: 12,
+          scoring_model: 'dbs/0.1.0-dev',
+          result_state: 'custom',
+          total_is_standard: false,
+        },
         metrics: [delta('a', 1.1)],
       }),
     );
@@ -196,6 +215,10 @@ describe('a comparison', () => {
     const banner = screen.getByRole('note');
     expect(banner.textContent).toContain('Not directly comparable');
     expect(banner.textContent).toContain('different scoring model');
+    expect(banner.textContent).toContain('missing path family');
+    expect(screen.getByText(/endurance · 12 min/)).toBeTruthy();
+    expect(screen.getByText(/dbs\/0\.1\.0-dev/).textContent).toContain('provisional');
+    expect(screen.queryByText('+10.0%')).toBeNull();
     expect(screen.getByText(/A score change requires comparable runs/)).toBeTruthy();
     expect(screen.queryByText('better')).toBeNull();
     expect(screen.queryByText('-10.0%')).toBeNull();
@@ -246,6 +269,25 @@ describe('a comparison', () => {
   });
 
   // Two selects and a button can outrun a request on a busy machine.
+  it.each(['complete', 'pending'])('invalidates a %s comparison on refresh even with the same IDs', async (stage) => {
+    await renderWithHistory();
+    let answer!: (value: RunComparison) => void;
+    compare.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
+    const result = comparison({ metrics: [delta('stale', 2)] });
+    if (stage === 'complete') {
+      await act(async () => answer(result));
+      expect(screen.getByRole('table')).toBeTruthy();
+    }
+
+    runs.mockResolvedValueOnce(HISTORY.map((r) => ({ ...r, result_state: 'invalid', total_score: null })));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+    await screen.findByRole('button', { name: 'Compare' });
+    if (stage === 'pending') await act(async () => answer(result));
+    expect(screen.queryByRole('table')).toBeNull();
+    expect(screen.getByRole('status').textContent).toBe('not compared yet');
+  });
+
   it('discards the answer for a pair that is no longer selected', async () => {
     await renderWithHistory([...HISTORY, run('run_third', '2026-09-30T00:00:00Z')]);
     let answer!: (value: RunComparison) => void;
