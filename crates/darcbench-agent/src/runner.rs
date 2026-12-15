@@ -2261,6 +2261,27 @@ impl RunManager {
 
         let runs = self.state_dir.join("runs");
         crate::config::ensure_private_directory(&runs)?;
+        let logged_bytes = {
+            let record = handle
+                .record
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if record.failed || handle.seq.load(Ordering::Relaxed) != bundle.run.event_count {
+                return Err(RunError::Internal("event stream is incomplete".into()));
+            }
+            record.ndjson.len() as u64
+        };
+        let digest = bundle
+            .digest()
+            .map_err(|error| RunError::Internal(format!("digest failed: {error}")))?;
+        let html = darcbench_report::html::render(bundle);
+        let expected = crate::evidence_cost::pretty_bytes(bundle)?;
+        crate::evidence_cost::ResultsSpace::at(&runs).check_commit(
+            expected,
+            html.len() as u64,
+            logged_bytes,
+            darcbench_inventory::platform::available_memory_now(),
+        )?;
         let dir = runs.join(format!(".{}.partial", handle.id));
         let final_dir = self.run_dir(&handle.id);
         crate::config::create_private_directory(&dir)?;
@@ -2272,9 +2293,11 @@ impl RunManager {
             writer.get_ref().sync_all()?;
             writer.get_ref().metadata()?.len()
         };
-        let digest = bundle
-            .digest()
-            .map_err(|error| RunError::Internal(format!("digest failed: {error}")))?;
+        if bytes != expected {
+            return Err(RunError::Internal(
+                "serialized bundle size changed during commit".into(),
+            ));
+        }
         let first = bundle.run.event_count;
         let tail = [
             handle.envelope(
@@ -2287,10 +2310,8 @@ impl RunManager {
             ),
             handle.envelope(first + 1, Self::completed(bundle, first + 1)),
         ];
-        write_new(
-            &dir.join("report.html"),
-            darcbench_report::html::render(bundle).as_bytes(),
-        )?;
+        write_new(&dir.join("report.html"), html.as_bytes())?;
+        drop(html);
         {
             let record = handle
                 .record
@@ -2609,6 +2630,10 @@ mod tests {
         assert_eq!(handle.record.lock().unwrap().ndjson.capacity(), 0);
         let bundle = manager.stored_bundle(&handle.id).unwrap();
         let persisted = manager.run_dir(&handle.id).join("bundle.json");
+        assert_eq!(
+            crate::evidence_cost::pretty_bytes(&bundle).unwrap(),
+            std::fs::metadata(&persisted).unwrap().len()
+        );
         assert_eq!(
             std::fs::read(persisted).unwrap(),
             serde_json::to_vec_pretty(&bundle).unwrap()

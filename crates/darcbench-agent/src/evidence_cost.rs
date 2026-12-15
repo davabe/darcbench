@@ -64,6 +64,55 @@ impl ResultsSpace {
             0
         }
     }
+
+    /// Recheck the actual output at commit, including after a cancellation.
+    /// The headroom check occurs while the HTML and event log are resident.
+    pub(crate) fn check_commit(
+        self,
+        pretty: u64,
+        html: u64,
+        events: u64,
+        live_memory: u64,
+    ) -> std::io::Result<()> {
+        // Keep an allowance for terminal events, metadata and small buffers.
+        let output = pretty
+            .saturating_add(html)
+            .saturating_add(events)
+            .saturating_add(MIB);
+        if self
+            .free
+            .is_none_or(|free| free.saturating_sub(crate::preflight::MIN_FREE_BYTES) < output)
+        {
+            return Err(std::io::Error::other(
+                "cannot confirm space to commit the run and preserve the results reserve",
+            ));
+        }
+        if self.resident_bytes(output) as f64
+            > live_memory as f64 * darcbench_modules::MEMORY_BLOCK_SHARE
+        {
+            return Err(std::io::Error::other(
+                "insufficient memory to commit the run on the results filesystem",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Measure the exact formatted JSON without allocating a second bundle.
+pub(crate) fn pretty_bytes(bundle: &darcbench_report::Bundle) -> std::io::Result<u64> {
+    struct Counter(u64);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len() as u64);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer_pretty(&mut counter, bundle).map_err(std::io::Error::other)?;
+    Ok(counter.0)
 }
 
 impl EvidencePlan {
@@ -275,6 +324,30 @@ mod tests {
         assert!(check(2, 12 * MIB, 256 * MIB, Some(u64::MAX)).is_err());
         assert!(check(100, 0, 256 * MIB, Some(u64::MAX)).is_err());
         assert!(check(2, 0, 256 * MIB, Some(u64::MAX)).is_ok());
+    }
+
+    #[test]
+    fn final_reserve_includes_files_still_in_memory_and_unexpected_growth() {
+        let output = 52 * MIB;
+        let free = crate::preflight::MIN_FREE_BYTES + output;
+        let disk = ResultsSpace {
+            free: Some(free),
+            memory_backed: false,
+        };
+        let ram = ResultsSpace {
+            memory_backed: true,
+            ..disk
+        };
+        let check = |space: ResultsSpace, live, extra| {
+            space.check_commit(10 * MIB, MIB, 40 * MIB + extra, live)
+        };
+        assert!(check(disk, 34 * MIB, 0).is_ok());
+        assert!(check(disk, 34 * MIB, 1).is_err());
+        assert!(check(ram, 34 * MIB, 0).is_err());
+        assert!(check(ram, 100 * MIB, 0).is_ok());
+        assert!(check(ram, 0, 0).is_err());
+        assert!(check(ResultsSpace { free: None, ..disk }, 100 * MIB, 0).is_err());
+        assert!(ram.check_commit(u64::MAX, 1, 1, 100 * MIB).is_err());
     }
 
     #[test]
