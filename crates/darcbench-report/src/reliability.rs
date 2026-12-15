@@ -90,7 +90,7 @@ pub struct MetricDiagnostics {
     pub observations: usize,
     pub usable_samples: usize,
     pub failed_samples: usize,
-    /// Failed attempts absent from a success-only, renumbered series.
+    /// Failures in a success-only series without verifiable positions.
     pub unlocated_failures: usize,
     pub summary_only_series: usize,
     pub degraded_cycles: usize,
@@ -195,6 +195,15 @@ fn spread(points: &[Point]) -> Option<SeriesSpread> {
         adjacent_ratio,
         separation,
     })
+}
+
+fn located_spread(points: &[Point], unknown_positions: bool) -> Option<SeriesSpread> {
+    let mut result = spread(points)?;
+    if unknown_positions {
+        result.adjacent_ratio = None;
+        result.separation = None;
+    }
+    Some(result)
 }
 
 fn performance_ratio(opening: f64, closing: f64, direction: Direction) -> Option<f64> {
@@ -402,13 +411,22 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         for (module, current) in entries {
             degraded_cycles += usize::from(module.status == ModuleStatus::Degraded);
             summary_only_series += usize::from(current.samples.is_empty());
-            let missing = crate::evidence::unlocated_attempts(module, current);
-            unlocated_failures += missing;
+            let (missing, positions) = crate::evidence::service_attempts(module, current);
+            let unknown = missing != 0 && positions.is_none();
+            if unknown {
+                unlocated_failures += missing;
+            }
             failed_samples += missing;
             let mut values = Vec::new();
             for sample in current.samples.iter().filter(|s| !s.warmup) {
                 if sample.value.is_finite() && sample.value > 0.0 {
-                    values.push((sample.rep as usize, sample.value));
+                    let rep = sample.rep as usize;
+                    let position = positions
+                        .as_ref()
+                        .and_then(|p| p.get(rep))
+                        .copied()
+                        .unwrap_or(rep);
+                    values.push((position, sample.value));
                 } else {
                     failed_samples += 1;
                 }
@@ -420,8 +438,9 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 }
                 if values.len() >= MIN_SERIES {
                     within_cycles_checked += 1;
-                    within_cycle_signals +=
-                        usize::from(spread(&values).is_some_and(|s| s.needs_review()));
+                    within_cycle_signals += usize::from(
+                        located_spread(&values, unknown).is_some_and(|s| s.needs_review()),
+                    );
                 }
             } else {
                 points = values;
@@ -470,13 +489,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             aggregate_without_metric,
             after_scored_cycle,
             spread: if consistent_series {
-                spread(&points).map(|mut summary| {
-                    if unknown_positions {
-                        summary.adjacent_ratio = None;
-                        summary.separation = None;
-                    }
-                    summary
-                })
+                located_spread(&points, unknown_positions)
             } else {
                 None
             },

@@ -188,6 +188,32 @@ fn matches_metrics(m: &ModuleResult, t: &DeploymentTrace) -> bool {
         )
 }
 
+pub(super) fn positions(module: &ModuleResult, key: &str) -> Option<Vec<usize>> {
+    if !consistent(module) {
+        return None;
+    }
+    let trace = decode(module.context.get("deployment_trace")?)?;
+    match key {
+        "startup.cold" => Some(
+            trace
+                .startup
+                .iter()
+                .enumerate()
+                .filter_map(|(i, op)| (op.outcome == Outcome::Success).then_some(i))
+                .collect(),
+        ),
+        "health.to_serving" => Some(
+            trace
+                .health
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| (a.outcome == HealthOutcome::Success).then_some(i))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
 pub(super) fn consistent(module: &ModuleResult) -> bool {
     let interrupted = matches!(
         module.status,
@@ -282,6 +308,53 @@ mod tests {
         let mut bad = m;
         bad.context.remove("deployment_trace");
         assert!(inspect(&bad).is_err());
+    }
+
+    #[test]
+    fn deployment_retention_respects_missing_starts_and_never_bridges_a_gap() {
+        use crate::evidence::io_tests::quick_bundle;
+        let mut m = series();
+        m.status = ModuleStatus::Degraded;
+        let key = "startup.cold";
+        warn(&mut m, Some(key), WarningCode::ValidationFailed);
+        // The only change in level is adjacent to a failed operation.
+        let mut samples = Vec::new();
+        for (i, ms) in [10, 10, 10, 0, 20, 20, 20].into_iter().enumerate() {
+            trace(&mut m)["startup"][i] = if ms == 0 {
+                json!({"elapsed_ns":1_000_000,"outcome":"runtime_error"})
+            } else {
+                samples.push(f64::from(ms));
+                json!({"elapsed_ns":ms*1_000_000,"outcome":"success"})
+            };
+        }
+        m.duration_ms += 100.0;
+        let Some(metric) = m.metrics.iter_mut().find(|k| k.key == key) else {
+            panic!("missing startup")
+        };
+        metric.samples.truncate(samples.len());
+        for (sample, &ms) in metric.samples.iter_mut().zip(&samples) {
+            sample.value = ms;
+            sample.duration_ms = ms;
+        }
+        let Some(summary) = summarize(&samples) else {
+            panic!("invalid timings")
+        };
+        metric.summary = summary;
+        metric.value = metric.summary.median;
+        let mut b = quick_bundle(m);
+        for located in [true, false] {
+            let diagnostics = crate::reliability::performance_diagnostics(&b);
+            let Some(d) = diagnostics.metrics.iter().find(|d| d.key.ends_with(key)) else {
+                panic!("missing diagnostic")
+            };
+            assert_eq!(d.failed_samples, 1);
+            assert_eq!(d.unlocated_failures, usize::from(!located));
+            assert_eq!(d.retention, located.then_some(0.5));
+            assert!(d.spread.as_ref().is_some_and(
+                |s| s.separation.is_none() && s.adjacent_ratio == located.then_some(1.0)
+            ));
+            trace(&mut b.modules[0])["startup"][0]["elapsed_ns"] = json!(1);
+        }
     }
 
     #[test]

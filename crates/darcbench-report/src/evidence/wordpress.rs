@@ -70,6 +70,23 @@ impl Capacity {
     }
 }
 
+pub(super) fn positions(module: &ModuleResult, key: &str) -> Option<Vec<usize>> {
+    check(module).ok()?;
+    let attempts = module.context.get("page_attempts")?.get(key)?.as_array()?;
+    let mut positions = Vec::new();
+    let mut rep = 0;
+    for raw in attempts {
+        let row = Attempt::deserialize(raw).ok()?;
+        if !row.warmup {
+            if row.usable() {
+                positions.push(rep);
+            }
+            rep += 1;
+        }
+    }
+    Some(positions)
+}
+
 pub(super) fn check(module: &ModuleResult) -> Result<(), Issue> {
     let capacity = module
         .context
@@ -212,6 +229,34 @@ mod tests {
         assert_eq!(check(&censored), Ok(()));
         censored.context["capacity"]["unfinished"] = json!(3);
         assert!(check(&censored).is_err());
+    }
+
+    #[test]
+    fn measured_page_positions_exclude_warmups_and_skip_the_failed_request() {
+        let mut m = site();
+        m.status = ModuleStatus::Degraded;
+        let key = "origin.warm";
+        crate::evidence::io_tests::warn(&mut m, Some(key), WarningCode::ValidationFailed);
+        m.context["page_attempts"][key][0]["status"] = json!(502);
+        m.context["page_attempts"][key][14]["status"] = json!(503);
+        let Some(metric) = m.metrics.iter_mut().find(|k| k.key == key) else {
+            panic!("missing page")
+        };
+        metric.samples.pop();
+        let Some(summary) = darcbench_protocol::stats::summarize(&[10.0; 8]) else {
+            panic!("invalid page times")
+        };
+        metric.summary = summary;
+        assert!(check(&m).is_ok());
+        let b = crate::evidence::io_tests::quick_bundle(m);
+        let diagnostics = crate::reliability::performance_diagnostics(&b);
+        let Some(d) = diagnostics.metrics.iter().find(|d| d.key.ends_with(key)) else {
+            panic!("missing diagnostic")
+        };
+        assert_eq!(
+            (d.failed_samples, d.unlocated_failures, d.observations),
+            (1, 0, 8)
+        );
     }
 
     #[test]
