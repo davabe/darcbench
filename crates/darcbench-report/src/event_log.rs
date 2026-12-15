@@ -193,6 +193,20 @@ fn check_stream(
 fn valid_counter_intervals(samples: &[TelemetrySnapshot]) -> bool {
     let mut missed = 0u32;
     for sample in samples {
+        let busy = sample.cpu_busy_pct;
+        let residual = sample.cpu_external_busy_pct;
+        let steal = sample.cpu_steal_pct;
+        let wait = sample.cpu_iowait_pct;
+        let rates = [busy, residual, steal, wait];
+        if rates.iter().any(|v| !(0.0..=100.0).contains(v))
+            || busy + steal + wait > 100.0 * (1.0 + 8.0 * f64::EPSILON)
+            || residual > busy
+            || (sample.cpu_unavailable && rates.iter().any(|&v| v != 0.0))
+            || (sample.cpu_external_unavailable && residual != 0.0)
+            || sample.mem_used_bytes > sample.mem_total_bytes
+        {
+            return false;
+        }
         if (sample.disk_unavailable
             && (sample.disk_read_bytes_per_s != 0 || sample.disk_write_bytes_per_s != 0))
             || (sample.net_unavailable
@@ -332,6 +346,7 @@ struct Attempts {
     completed: usize,
     first_queue_ms: Option<u64>,
     ticks: usize,
+    cgroup_elapsed_usec: u64,
     preflight: Option<(u64, PreflightCompleted)>,
     samples: Vec<ModuleSampleEvent>,
     sample_limit: Option<usize>,
@@ -539,7 +554,23 @@ impl Attempts {
                 self.stage = Stage::Idle;
                 valid
             }
-            ModuleTelemetry(_) => {
+            ModuleTelemetry(tick) => {
+                if let Some(interval) = tick.cgroup_cpu {
+                    let (setup, _) = self.preflight.as_ref().ok_or(LogError::Preflight)?;
+                    self.cgroup_elapsed_usec = self
+                        .cgroup_elapsed_usec
+                        .checked_add(interval.elapsed_usec)
+                        .ok_or(LogError::Telemetry)?;
+                    // The first observation follows admission. Subsequent
+                    // deltas are disjoint. Truncate only their sum so the
+                    // envelope clocks can hide at most 999 microseconds.
+                    if interval.elapsed_usec == 0
+                        || self.cgroup_elapsed_usec / 1000 > event.mono_ms - setup
+                        || bundle.telemetry.cgroup_cpu.is_none()
+                    {
+                        return Err(LogError::Telemetry);
+                    }
+                }
                 self.ticks += 1;
                 true
             }
@@ -798,6 +829,105 @@ mod tests {
         RunState,
     };
     use darcbench_scoring::ScoringModel;
+
+    #[test]
+    fn a_consistent_mean_cannot_hide_an_impossible_cpu_reading() {
+        let replay = |busy, residual, steal| {
+            let mut b = endurance_bundle(2);
+            b.telemetry.cycle_windows[0].end = 2;
+            b.telemetry.cycle_windows[1].start = 2;
+            b.telemetry.cycle_windows[1].end = 2;
+            signed_replay_with(b, &[preflight()], |events| {
+                let tick = |busy, residual, steal| {
+                    let sample = TelemetrySnapshot {
+                        cpu_busy_pct: busy,
+                        cpu_external_busy_pct: residual,
+                        cpu_steal_pct: steal,
+                        ..Default::default()
+                    };
+                    (
+                        0,
+                        Event::ModuleTelemetry(
+                            serde_json::from_value(serde_json::to_value(sample).unwrap()).unwrap(),
+                        ),
+                    )
+                };
+                events.splice(7..7, [tick(busy, residual, steal), tick(20.0, 0.0, 0.0)]);
+            })
+            .map(|_| ())
+        };
+        replay(80.0, 80.0, 20.0).unwrap();
+        assert_eq!(replay(80.0, 80.0, 30.0), Err(LogError::Telemetry));
+        assert_eq!(replay(80.0, 90.0, 20.0), Err(LogError::Telemetry));
+    }
+
+    #[test]
+    fn counter_placeholders_and_rounding_respect_the_available_capacity() {
+        let valid = |tick| valid_counter_intervals(&[tick]);
+        let mut sample = TelemetrySnapshot {
+            cpu_busy_pct: 100.0 / 3.0,
+            cpu_steal_pct: 100.0 / 3.0,
+            cpu_iowait_pct: 100.0 / 3.0,
+            ..Default::default()
+        };
+        assert!(valid(sample.clone()));
+        sample.cpu_unavailable = true;
+        assert!(!valid(sample));
+        for value in [-0.1, 100.1, f64::NAN, f64::INFINITY] {
+            assert!(!valid(TelemetrySnapshot {
+                cpu_busy_pct: value,
+                ..Default::default()
+            }));
+        }
+        assert!(!valid(TelemetrySnapshot {
+            cpu_busy_pct: 10.0,
+            cpu_external_busy_pct: 1.0,
+            cpu_external_unavailable: true,
+            ..Default::default()
+        }));
+        assert!(!valid(TelemetrySnapshot {
+            mem_total_bytes: 1024,
+            mem_used_bytes: 1025,
+            ..Default::default()
+        }));
+    }
+
+    #[test]
+    fn cgroup_observation_time_must_fit_before_emission_even_with_parallel_cpu_work() {
+        let replay = |first, second| {
+            let mut b = endurance_bundle(2);
+            b.telemetry.cycle_windows[0].end = 2;
+            b.telemetry.cycle_windows[1].start = 2;
+            b.telemetry.cycle_windows[1].end = 2;
+            signed_replay_with(b, &[preflight()], |events| {
+                let tick = |elapsed_usec| {
+                    let sample = TelemetrySnapshot {
+                        cgroup_cpu: Some(darcbench_protocol::events::CgroupCpuInterval {
+                            elapsed_usec,
+                            usage_usec: 4000,
+                            periods: None,
+                            throttled_periods: None,
+                            throttled_usec: Some(3000),
+                        }),
+                        ..Default::default()
+                    };
+                    (
+                        0,
+                        Event::ModuleTelemetry(
+                            serde_json::from_value(serde_json::to_value(sample).unwrap()).unwrap(),
+                        ),
+                    )
+                };
+                events.splice(7..7, [tick(first), tick(second)]);
+            })
+            .map(|_| ())
+        };
+        replay(400, 599).unwrap();
+        assert_eq!(replay(400, 600), Err(LogError::Telemetry));
+        // The total alone can cover two positive intervals. Only the
+        // original log exposes the individual zero-length observation.
+        assert_eq!(replay(0, 2), Err(LogError::Telemetry));
+    }
 
     #[test]
     fn unavailable_io_fields_cannot_claim_traffic() {

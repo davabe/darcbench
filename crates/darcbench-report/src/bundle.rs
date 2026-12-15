@@ -611,6 +611,16 @@ pub struct CgroupCpuSummary {
 }
 
 impl CgroupCpuSummary {
+    /// Wall intervals cover disjoint parts of the run. Each reported
+    /// interval has at least one microsecond. CPU usage and throttling
+    /// are cumulative across CPUs and can exceed elapsed wall time.
+    fn fits(&self, samples: usize, duration_ms: u64) -> bool {
+        self.intervals != 0
+            && self.intervals <= samples
+            && self.elapsed_usec >= self.intervals as u64
+            && self.elapsed_usec / 1000 <= duration_ms
+    }
+
     fn collect(samples: &[darcbench_inventory::TelemetrySnapshot]) -> Option<Self> {
         let mut intervals = samples.iter().filter_map(|s| s.cgroup_cpu);
         let first = intervals.next()?;
@@ -636,6 +646,33 @@ impl CgroupCpuSummary {
 }
 
 impl TelemetrySummary {
+    /// Busy, steal and I/O wait are disjoint shares over the same CPU
+    /// intervals. Residual load uses a subset of those intervals and only
+    /// has a maximum. It may exceed the mean busy share.
+    fn plausible_cpu(&self) -> bool {
+        let busy = self.cpu_busy_pct_mean;
+        let steal = self.cpu_steal_pct_mean;
+        let wait = self.cpu_iowait_pct_mean;
+        let peak = self.cpu_steal_pct_max;
+        let residual = self.cpu_external_busy_pct_max;
+        let rates = [busy, steal, wait, peak, residual];
+        let count = self.cpu_samples.unwrap_or(self.samples);
+        if count == 0 {
+            return rates.into_iter().all(|v| v == 0.0);
+        }
+        // Allow rounding in the counter ratios, summation and division.
+        // Cap the allowance even for untrusted counts far beyond the
+        // agent's maximum runtime at one observation per second.
+        let n = count as f64;
+        let slack = 1.0 + ((n + 8.0) * f64::EPSILON).min(1e-8);
+        rates.into_iter().all(|v| (0.0..=100.0).contains(&v))
+            && busy + steal + wait <= 100.0 * slack
+            && steal <= peak * slack
+            && peak <= steal * n * slack
+            && residual <= busy * n * slack
+            && (self.cpu_external_samples != Some(0) || residual == 0.0)
+    }
+
     /// Builds a summary from a telemetry series.
     pub fn from_samples(samples: &[darcbench_inventory::TelemetrySnapshot]) -> Self {
         if samples.is_empty() {
@@ -814,14 +851,15 @@ impl Bundle {
     /// Older runs have no per-cycle coordinates or CPU coverage counters.
     pub fn telemetry_consistent(&self) -> bool {
         let t = &self.telemetry;
-        if t.cpu_samples.is_some_and(|n| n > t.samples)
+        if (self.run.workload_profile.is_some() && !t.plausible_cpu())
+            || t.cpu_samples.is_some_and(|n| n > t.samples)
             || t.cpu_external_samples
                 .is_some_and(|n| n > t.cpu_samples.unwrap_or(t.samples))
             || t.cpu_critical_margin_samples
                 .is_some_and(|n| n > t.samples || (n > 0) != t.cpu_critical_margin_c_min.is_some())
             || t.cgroup_cpu
                 .as_ref()
-                .is_some_and(|c| c.intervals == 0 || c.intervals > t.samples || c.elapsed_usec == 0)
+                .is_some_and(|c| !c.fits(t.samples, self.run.duration_ms))
             || self
                 .sustained_diagnosis
                 .as_ref()
@@ -1344,10 +1382,75 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_interval_time_is_a_subset_of_the_run_clock() {
+        let mut b = crate::evidence::io_tests::endurance_bundle(2);
+        b.run.duration_ms = 1000;
+        b.telemetry.samples = 4;
+        for (elapsed_usec, valid) in [
+            (0, false),
+            (1, false),
+            (2, true),
+            (1_000_999, true),
+            (1_001_000, false),
+            (u64::MAX, false),
+        ] {
+            b.telemetry.cgroup_cpu = Some(CgroupCpuSummary {
+                intervals: 2,
+                elapsed_usec,
+                usage_usec: 2_000_000,
+                periods: None,
+                throttled_periods: None,
+                throttled_usec: None,
+            });
+            assert_eq!(b.telemetry_consistent(), valid, "{elapsed_usec}");
+        }
+    }
+
+    #[test]
+    fn cpu_summary_is_bounded_by_its_counter_coverage() {
+        use darcbench_inventory::TelemetrySnapshot;
+        let mut b = crate::evidence::io_tests::endurance_bundle(2);
+        let measured = TelemetrySnapshot {
+            cpu_busy_pct: 80.0,
+            cpu_external_busy_pct: 70.0,
+            cpu_steal_pct: 10.0,
+            cpu_iowait_pct: 10.0,
+            ..Default::default()
+        };
+        let windows = std::mem::take(&mut b.telemetry.cycle_windows);
+        b.telemetry = TelemetrySummary::from_samples(&[measured, TelemetrySnapshot::default()]);
+        b.telemetry.cycle_windows = windows;
+        assert!(b.telemetry_consistent());
+        // A peak can exceed the mean but cannot exceed the total over
+        // all observed intervals. A missing interval adds no capacity.
+        for case in [
+            "negative", "sum", "mean", "peak", "coverage", "residual", "empty",
+        ] {
+            let mut bad = b.clone();
+            let t = &mut bad.telemetry;
+            match case {
+                "negative" => t.cpu_busy_pct_mean = -1.0,
+                "sum" => t.cpu_iowait_pct_mean = 60.0,
+                "mean" => t.cpu_steal_pct_mean = 11.0,
+                "peak" => t.cpu_steal_pct_max = 10.001,
+                "coverage" => t.cpu_external_samples = Some(0),
+                "residual" => t.cpu_external_busy_pct_max = 80.001,
+                "empty" => {
+                    t.cpu_samples = Some(0);
+                    t.cpu_external_samples = Some(0);
+                    t.cpu_external_busy_pct_max = 0.0;
+                }
+                _ => unreachable!(),
+            }
+            assert!(!bad.telemetry_consistent(), "{case}");
+        }
+    }
+
+    #[test]
     fn an_unreadable_proc_stat_does_not_dilute_the_cpu_summary() {
         use darcbench_inventory::TelemetrySnapshot;
         let measured = TelemetrySnapshot {
-            cpu_busy_pct: 90.0,
+            cpu_busy_pct: 86.0,
             cpu_external_busy_pct: 40.0,
             cpu_steal_pct: 10.0,
             cpu_iowait_pct: 4.0,
