@@ -5894,7 +5894,9 @@ mod tests {
         b.run.duration_ms = 57_600_000;
         check_plan(&b).unwrap();
         b.run.modules.rotate_left(1);
-        for pass in b.modules.chunks_exact_mut(3) {
+        let (passes, remainder) = b.modules.as_chunks_mut::<3>();
+        assert!(remainder.is_empty());
+        for pass in passes {
             pass.rotate_left(1);
         }
         b.run.profile = Profile::Endurance;

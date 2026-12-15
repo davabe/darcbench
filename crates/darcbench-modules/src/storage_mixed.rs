@@ -2174,7 +2174,9 @@ mod tests {
             &bytes[LARGE_BLOCK..],
             "the old workload repeated one MiB across the entire fixture"
         );
-        let blocks: std::collections::BTreeSet<&[u8]> = bytes.chunks_exact(SMALL_BLOCK).collect();
+        let (regions, remainder) = bytes.as_chunks::<SMALL_BLOCK>();
+        assert!(remainder.is_empty());
+        let blocks: std::collections::BTreeSet<_> = regions.iter().collect();
         assert_eq!(
             blocks.len(),
             bytes.len() / SMALL_BLOCK,
@@ -2193,10 +2195,11 @@ mod tests {
         stamp_write(buffer.as_mut_slice(), 11, 1, 0);
         let second = buffer.as_slice();
 
-        for (before, after) in first
-            .chunks_exact(SMALL_BLOCK)
-            .zip(second.chunks_exact(SMALL_BLOCK))
-        {
+        let (before_blocks, before_tail) = first.as_chunks::<SMALL_BLOCK>();
+        let (after_blocks, after_tail) = second.as_chunks::<SMALL_BLOCK>();
+        assert!(before_tail.is_empty() && after_tail.is_empty());
+        assert_eq!(before_blocks.len(), after_blocks.len());
+        for (before, after) in before_blocks.iter().zip(after_blocks) {
             assert_ne!(
                 &before[..16],
                 &after[..16],

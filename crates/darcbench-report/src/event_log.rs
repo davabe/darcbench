@@ -2435,7 +2435,9 @@ mod tests {
         // The custom fixture visits storage first. The named profile has
         // a fixed CPU, memory, storage order in every pass.
         full.run.modules.rotate_left(1);
-        for pass in full.modules.chunks_exact_mut(3) {
+        let (passes, remainder) = full.modules.as_chunks_mut::<3>();
+        assert!(remainder.is_empty());
+        for pass in passes {
             pass.rotate_left(1);
         }
         // 3600 / 64 rounds down to 56 passes.
