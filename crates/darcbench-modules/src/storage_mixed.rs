@@ -1832,6 +1832,37 @@ mod tests {
     }
 
     #[test]
+    fn quick_qd1_keeps_the_calibrated_count_on_both_sides_of_the_p99_floor() {
+        let target = ModuleParams::for_profile(Profile::Quick).target_rep_ms;
+        let shapes: Vec<_> = WORKLOADS
+            .iter()
+            .filter(|w| w.latency_key.is_some())
+            .collect();
+        assert_eq!(shapes.len(), 2);
+        for shape in shapes {
+            for (last_ms, expected) in [(67.5, 95), (64.65, 99), (64.0, 100)] {
+                // Synthetic probe times. Do not pad a short series to
+                // satisfy the release coverage check.
+                let mut probes = Vec::new();
+                let plan =
+                    calibrate_batches(shape, target, &NullReporter::default(), |index, ops| {
+                        probes.push(ops);
+                        Ok([2.0, 32.0, last_ms][index as usize])
+                    })
+                    .unwrap();
+                assert_eq!(probes, [1, 16, 32]);
+                assert_eq!(plan.probe_ops, 49);
+                assert_eq!(plan.operations, expected, "{}", shape.key);
+                assert!(!plan.limited);
+                assert_eq!(
+                    tail_summary(plan.operations, 5, &[0.5; 5]).is_ok(),
+                    expected >= 100
+                );
+            }
+        }
+    }
+
+    #[test]
     fn calibration_and_all_phases_fit_the_previous_profile_envelopes() {
         let module = StorageMixed::new();
         for (profile, mib) in [

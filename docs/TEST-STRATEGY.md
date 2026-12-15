@@ -75,8 +75,12 @@ cluster. Check CI on the exact revision for current counts and results.
   real hardware change.
 
 ### Lifecycle
-- A full Quick run produces a signed bundle with 33 metrics across CPU
-  (10), memory (13) and storage (10).
+- The Quick release gate requires a signed bundle with all 33 metrics
+  across CPU (10), memory (13) and storage (10). Both QD1 p99 series
+  require at least 100 operations per repetition and five positive ranks.
+  A [short series](experiments/2026-12-15-storage-evidence.md#quick-release-coverage)
+  fails that gate. Check the ranks, warnings, evidence counters, score
+  card and event stream independently even in that case.
 - Both native Linux jobs exercise the packaged field helper from a private
   subdirectory with the documented sibling output path. Inspection and
   preflight must succeed. A recognised VM must then be excluded from the

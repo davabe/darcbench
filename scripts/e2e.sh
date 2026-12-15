@@ -246,9 +246,11 @@ b=json.load(open('$STATE/run.json'))
 assert b['meta']['schema']=='darcbench.bundle/1'
 assert b['meta']['build_profile']=='release', 'e2e must run a release build'
 assert b['run']['state']=='completed'
-expected={'cpu.mixed':10,'memory.bandwidth':13,'storage.mixed':10}
 got={m['module']['id']: len(m['metrics']) for m in b['modules']}
-assert got==expected, f'expected {expected}, got {got}'
+# Check the signed data even if the separate release coverage gate will fail.
+assert len(b['modules'])==len(got)==3
+assert got['cpu.mixed']==10 and got['memory.bandwidth']==13
+assert 8<=got['storage.mixed']<=10
 assert b['scores']['uncalibrated'] is True
 assert b['scores']['total_is_standard'] is False, 'the quick profile omits network and web'
 assert b['verdict']['state']=='partial'
@@ -344,8 +346,8 @@ assert not leftovers, f'the storage fixture was not cleaned up: {leftovers}'
 "
 
 RUN_DIR=$(find "$DARCBENCH_HOME/runs" -mindepth 1 -maxdepth 1 -type d | head -1)
-pycheck "QD1 latency ranks match the observed counts and reported p99" "
-import json
+pycheck "QD1 latency ranks match observed counts and any withheld p99" "
+import json,math
 b=json.load(open('$RUN_DIR/bundle.json'))
 storage=next(m for m in b['modules'] if m['module']['id']=='storage.mixed')
 assert storage['module']['version']=='3.1.3'
@@ -372,25 +374,38 @@ if mount is not None:
             assert device['start_bytes']+device['size_bytes']<=device['disk_bytes']
 else:
     assert c['filesystem'] in ('unknown','tmpfs','ramfs','hugetlbfs')
+withheld=0
 for op in ('read','write'):
     row=c['io_counts'][f'random_{op}_4k.qd1']
     n=row['operations_per_repetition']
-    assert n>=100 and row['synchronous_jobs']==1, (op, n, row['synchronous_jobs'])
+    assert type(n) is int and 0<n<=row['phase_operation_limit']<=131072
+    assert row['synchronous_jobs']==1
     rank=(n*99+99)//100
     assert row['p99_rank']==rank
-    metric=next(m for m in storage['metrics'] if m['key']==f'latency_{op}_4k.p99')
+    key=f'latency_{op}_4k.p99'
+    metrics=[m for m in storage['metrics'] if m['key']==key]
     tails=row['tail_observations']
-    assert len(tails)==len(metric['samples'])==5
-    for sample,tail in zip(metric['samples'],tails):
-        assert tail['p99_ms']==sample['value']>0
-        assert tail['less']<rank<=tail['less']+tail['equal']<=n
+    assert len(tails)==5
+    for tail in tails:
+        assert math.isfinite(tail['p99_ms']) and tail['p99_ms']>=0
+        assert 0<=tail['less']<rank<=tail['less']+tail['equal']<=n
         qs=tail['quantiles']
-        assert [q['permille'] for q in qs]==([500,950,999] if n>=1000 else [500,950])
+        assert [q['permille'] for q in qs]==[p for p,k in [(500,2),(950,20),(999,1000)] if n>=k]
+        values={990:tail['p99_ms']}
         for q in qs:
             r=(n*q['permille']+999)//1000
-            assert q['rank']==r and q['less']<r<=q['less']+q['equal']<=n
-        assert qs[0]['value_ms']<=qs[1]['value_ms']<=tail['p99_ms']
-        if n>=1000: assert tail['p99_ms']<=qs[2]['value_ms']
+            assert q['rank']==r and 0<=q['less']<r<=q['less']+q['equal']<=n
+            assert math.isfinite(q['value_ms']) and q['value_ms']>=0
+            values[q['permille']]=q['value_ms']
+        assert [values[p] for p in sorted(values)]==sorted(values.values())
+    if n>=100 and all(t['p99_ms']>0 for t in tails):
+        assert len(metrics)==1
+        assert [s['value'] for s in metrics[0]['samples']]==[t['p99_ms'] for t in tails]
+    else:
+        withheld+=1
+        assert not metrics and storage['status']=='degraded'
+        assert any(w['code']=='validation_failed' and w.get('metric_key')==key for w in storage['warnings'])
+assert len(storage['metrics'])==10-withheld
 assert '<th>p99.9</th>' in open('$RUN_DIR/report.html').read()
 "
 for f in bundle.json report.html events.ndjson; do
@@ -486,17 +501,38 @@ quick_bundle=json.load(open('$RUN_DIR/bundle.json'))
 storage=next(m for m in quick_bundle['modules'] if m['module']['id']=='storage.mixed')
 gaps={g['field'] for g in quick_bundle['environment']['gaps']}
 mount=storage['context']['scratch_mount']
-assert checked['evidence']==dict(consistent=True, sampled_metrics=33, summary_only_metrics=0,
+rows=storage['context']['io_counts']
+qd1={op:rows[f'random_{op}_4k.qd1'] for op in ('read','write')}
+short={op for op,row in qd1.items() if row['operations_per_repetition']<100}
+zero={op for op,row in qd1.items() if any(t['p99_ms']==0 for t in row['tail_observations'])}
+assert checked['evidence']==dict(consistent=True, sampled_metrics=33-len(short|zero), summary_only_metrics=0,
     contract_checked_modules=3, unknown_contract_modules=0, missing_comparability_records=int(unobserved)+int(mount is None),
     unresolved_storage_targets=int(mount is None or mount['device'] is None),
-    undersampled_storage_tails=0,
-    changed_comparability_modules=0, cpu_allocation_gaps=0, unresolved_storage_tails=0, unresolved_cache_latencies=0,
+    undersampled_storage_tails=len(short),
+    changed_comparability_modules=0, cpu_allocation_gaps=0, unresolved_storage_tails=len(zero), unresolved_cache_latencies=0,
     system_inventory_gaps=int('storage.devices' in gaps),
     unresolved_network_paths=0, empty_web_capacity_windows=0, unresolved_web_latencies=0, incomplete_modules=0,
     unattempted_modules=0), checked['evidence']
 log=checked['event_log']
 assert log['consistent'] and log['telemetry_recomputed']
 assert log['signed_prefix']+2==log['events']==sum(1 for _ in open('$RUN_DIR/events.ndjson'))
+"
+# A consistent partial record is useful evidence. Shipping still requires
+# both QD1 p99 series on every target, in the original run.
+pycheck "Quick release coverage requires 33 metrics and both resolved QD1 p99 series" "
+import json
+modules=json.load(open('$RUN_DIR/bundle.json'))['modules']
+storage=next(m for m in modules if m['module']['id']=='storage.mixed')
+rows=storage['context']['io_counts']
+counts={op:rows[f'random_{op}_4k.qd1']['operations_per_repetition'] for op in ('read','write')}
+assert all(type(n) is int and 0<n<=131072 for n in counts.values())
+assert min(counts.values())>=100, ('QD1 operations per repetition',counts)
+keys={m['key'] for m in storage['metrics']}
+assert all(f'latency_{op}_4k.p99' in keys for op in counts), ('unresolved QD1 p99',counts)
+assert {m['module']['id']:len(m['metrics']) for m in modules}=={'cpu.mixed':10,'memory.bandwidth':13,'storage.mixed':10}
+evidence=json.load(open('$STATE/audit.json'))['evidence']
+assert evidence['sampled_metrics']==33
+assert evidence['undersampled_storage_tails']==evidence['unresolved_storage_tails']==0
 "
 "$BIN" report --diagnostics > "$STATE/diagnostics.json"
 pycheck "the signed memory plan appears in the offline diagnostics" "

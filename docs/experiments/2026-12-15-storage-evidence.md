@@ -222,6 +222,31 @@ persistent physical identity, RAID layout or cache behavior below
 the guest. Earlier bundles remain verifiable. Missing device evidence
 cannot establish equivalence.
 
+## Quick release coverage
+
+In [GNU Linux CI](https://github.com/davabe/darcbench/actions/runs/49655935135/job/152941542279),
+one QD1 random read series used **95** operations per repetition. The
+agent recorded nine storage metrics and 32 overall. The verifier reported
+one undersampled series. The p99 rank would have been the maximum in
+each repetition. A count of 95 alone cannot identify the cause.
+
+At a 200 ms target, synthetic probe times of 2, 32 and 67.5 ms for
+1, 16 and 32 operations reproduce the count. A final time of 64.65 ms
+selects 99. A final time of 64 ms selects 100. The first two cases
+must retain all five rank observations and withhold the metric. These
+inputs exercise the arithmetic and do not reconstruct the CI timers.
+
+Run the [calibration test](../../crates/darcbench-modules/src/storage_mixed.rs)
+and [signed replay test](../../crates/darcbench-report/src/evidence.rs)
+with `cargo test --locked -p darcbench-modules --lib quick_qd1_keeps`
+and `cargo test --locked -p darcbench-report --lib quick_storage_replays`.
+The reader must reject altered ranks and missing warnings for either
+direction. [End-to-end tests](../../scripts/e2e.sh) distinguish a consistent
+partial record from release coverage. The release gate still requires
+both p99 series, all 33 metrics and zero unresolved or undersampled
+tails on each target. The original sample counts, workload version and
+write budget are unchanged. No run is repeated to replace a low count.
+
 ## Missing p99 in Endurance
 
 A Quick run under AArch64 TCG exposed a coverage problem. The static

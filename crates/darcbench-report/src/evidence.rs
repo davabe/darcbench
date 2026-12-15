@@ -3783,10 +3783,10 @@ pub(crate) mod io_tests {
         b
     }
 
-    fn one_short_storage_tail(read: bool) -> ModuleResult {
+    fn storage_counts(read: u64, write: u64, version: &str) -> ModuleResult {
         // Keep the write budget intact. Replace only the read shape.
-        let mut m = bound_storage(if read { 100 } else { 99 });
-        let other = bound_storage(if read { 99 } else { 100 });
+        let mut m = bound_storage_at(write, version);
+        let other = bound_storage_at(read, version);
         let primary = "random_read_4k.qd1";
         let tail = "latency_read_4k.p99";
         for (field, key) in [
@@ -3803,10 +3803,51 @@ pub(crate) mod io_tests {
                 .filter(|p| p.key == primary || p.key == tail),
         );
         m.warnings.retain(|w| w.metric_key.as_deref() != Some(tail));
-        if read {
+        if read < 100 {
             warn(&mut m, Some(tail), WarningCode::ValidationFailed);
         }
         m
+    }
+
+    fn one_short_storage_tail(read: bool) -> ModuleResult {
+        let (reads, writes) = if read { (99, 100) } else { (100, 99) };
+        storage_counts(reads, writes, "3.1.2")
+    }
+
+    #[test]
+    fn quick_storage_replays_the_95_operation_case_without_inventing_tail_coverage() {
+        let key = crate::AgentKey::generate().unwrap();
+        for (reads, writes) in [(95, 100), (100, 95), (95, 95), (99, 100), (100, 100)] {
+            let mut b = quick_bundle(storage_counts(reads, writes, "3.1.3"));
+            bind_cycles(&mut b);
+            b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+            b.sign(&key).unwrap();
+            let verified = crate::verify_offline(&b);
+            assert_eq!(verified.signature_valid, Some(true));
+            assert_eq!(verified.recomputation_matched, Some(true));
+            let counts = verified.evidence.unwrap();
+            let missing = usize::from(reads < 100) + usize::from(writes < 100);
+            assert_eq!(counts.sampled_metrics, 10 - missing);
+            assert_eq!(counts.undersampled_storage_tails, missing);
+            assert_eq!(counts.unresolved_storage_tails, 0);
+            assert_eq!(counts.comparison_facts_checked(), missing == 0);
+            for ((shape, tail), operations) in STORAGE_TAIL_KEYS.into_iter().zip([reads, writes]) {
+                assert_eq!(b.modules[0].metric(tail).is_some(), operations >= 100);
+                let mut wrong_rank = b.clone();
+                wrong_rank.modules[0].context["io_counts"][shape]["p99_rank"] = json!(0);
+                assert!(check_bundle(&wrong_rank, None).is_err());
+                if operations < 100 {
+                    let mut silent = b.clone();
+                    silent.modules[0]
+                        .warnings
+                        .retain(|w| w.metric_key.as_deref() != Some(tail));
+                    if silent.modules[0].warnings.is_empty() {
+                        silent.modules[0].status = ModuleStatus::Completed;
+                    }
+                    assert_eq!(check_bundle(&silent, None).unwrap_err().field, "samples");
+                }
+            }
+        }
     }
 
     #[test]
