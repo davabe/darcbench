@@ -69,6 +69,7 @@ use std::time::{Duration, Instant};
 use crate::runtime_exec::{self, ContainerClient, ExecError, Interpreter};
 
 mod credentials;
+mod podman;
 use credentials::Credentials;
 
 /// Container runtimes this agent will execute, in preference order.
@@ -554,6 +555,7 @@ impl Drop for Session {
 pub struct Runtime<'a> {
     exec: Interpreter,
     server_version: String,
+    client_paths: podman::Paths,
     session: Arc<Session>,
     reporter: &'a dyn ModuleReporter,
 }
@@ -595,6 +597,8 @@ pub enum ContainerError {
     UnsafeLoopback,
     #[error("database passwords must come from the private service environment")]
     PrivateEnvironment,
+    #[error("{0}")]
+    PodmanStore(&'static str),
     #[error("the container started but published no loopback port for {port}/tcp")]
     NoPort { port: u16 },
     #[error(
@@ -651,12 +655,18 @@ impl<'a> Runtime<'a> {
             });
         };
 
-        Self::connect(exec, reporter)
+        let paths = if exec.path.file_name().is_some_and(|n| n == "podman") {
+            podman::paths().map_err(ContainerError::PodmanStore)?
+        } else {
+            Vec::new()
+        };
+        Self::connect(exec, reporter, paths)
     }
 
     fn connect(
         exec: Interpreter,
         reporter: &'a dyn ModuleReporter,
+        client_paths: podman::Paths,
     ) -> Result<Self, ContainerError> {
         let session = Session::create().map_err(|error| ContainerError::RuntimeUnavailable {
             runtime: exec.reported_path().to_owned(),
@@ -665,6 +675,7 @@ impl<'a> Runtime<'a> {
         let mut runtime = Self {
             exec,
             server_version: String::new(),
+            client_paths,
             session: Arc::new(session),
             reporter,
         };
@@ -775,6 +786,7 @@ impl<'a> Runtime<'a> {
             ContainerClient {
                 home: &self.session.home,
                 credentials: &credentials,
+                paths: &self.client_paths,
             },
         )
         .map_err(|source| ContainerError::Exec {
@@ -1310,6 +1322,7 @@ fn valid_id(id: &str) -> bool {
 /// [`Sandbox::wait_ready`] now watches for the exit and puts the log in the
 /// error. Drop removes the container by ID.
 fn run_args(
+    podman: bool,
     image: &Image,
     owner: &str,
     reference: &str,
@@ -1383,11 +1396,22 @@ fn run_args(
         // Owned by the service account and `0700`, because the container is
         // not root and so cannot fix the ownership itself - and because the
         // default, root-owned and `1777`, is one PostgreSQL refuses outright.
-        args.push("--tmpfs".into());
-        args.push(format!(
-            "{}:rw,size={},mode=0700,uid={uid},gid={gid}",
-            image.data_dir, TMPFS_SIZE_BYTES
-        ));
+        if podman {
+            // Podman 4.9 rejects Docker's uid/gid options. U applies the
+            // --user mapping to this new tmpfs only. There is no source
+            // path, and no copy of any files from the image directory.
+            args.push("--mount".into());
+            args.push(format!(
+                "type=tmpfs,destination={},tmpfs-size={},tmpfs-mode=0700,notmpcopyup,U=true",
+                image.data_dir, TMPFS_SIZE_BYTES
+            ));
+        } else {
+            args.push("--tmpfs".into());
+            args.push(format!(
+                "{}:rw,size={},mode=0700,uid={uid},gid={gid}",
+                image.data_dir, TMPFS_SIZE_BYTES
+            ));
+        }
     }
     // The `else` is deliberately empty rather than mounting something. An
     // entry that is not on a tmpfs takes the image's own declared volume,
@@ -1625,7 +1649,14 @@ impl<'a> Sandbox<'a> {
             runtime.require_loopback()?;
         }
         let name = container_name(run_id, image.key);
-        let args = run_args(image, runtime.id(), reference, &name, options);
+        let args = run_args(
+            runtime.podman(),
+            image,
+            runtime.id(),
+            reference,
+            &name,
+            options,
+        );
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
 
         runtime.admit_work()?;
@@ -1947,6 +1978,7 @@ mod tests {
     fn args() -> Vec<String> {
         let env = ["PASSWORD=x".to_string()];
         run_args(
+            false,
             &TEST_IMAGE,
             "test-owner",
             TEST_REFERENCE,
@@ -2288,6 +2320,7 @@ mod tests {
             "X=a b --volume /:/host".to_string(),
         ];
         let args = run_args(
+            false,
             &TEST_IMAGE,
             "test-owner",
             TEST_REFERENCE,
@@ -2532,7 +2565,7 @@ esac
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         (
             dir,
-            Runtime::connect(Interpreter { path }, reporter).unwrap(),
+            Runtime::connect(Interpreter { path }, reporter, Vec::new()).unwrap(),
         )
     }
 
@@ -2731,11 +2764,47 @@ esac
             if key == "mariadb" {
                 options.network = Some("darcbench-private");
             }
-            let args = run_args(image, "owner", image.reference().unwrap(), "name", &options);
+            let args = run_args(
+                false,
+                image,
+                "owner",
+                image.reference().unwrap(),
+                "name",
+                &options,
+            );
             assert!(!args.iter().any(|a| a == "--publish"));
             assert!(args
                 .windows(2)
                 .any(|a| a[0] == "--network" && a[1] == options.network.unwrap_or("none")));
+        }
+    }
+
+    #[test]
+    fn only_an_empty_source_free_tmpfs_can_receive_podman_ownership_mapping() {
+        for image in ALLOWED_IMAGES {
+            let options = Launch::default();
+            let args = run_args(
+                true,
+                image,
+                "owner",
+                image.reference().unwrap(),
+                "name",
+                &options,
+            );
+            let mounts: Vec<_> = args.windows(2).filter(|w| w[0] == "--mount").collect();
+            assert_eq!(mounts.len(), usize::from(image.data_on_tmpfs));
+            if image.data_on_tmpfs {
+                assert_eq!(mounts[0][1], format!(
+                    "type=tmpfs,destination={},tmpfs-size=536870912,tmpfs-mode=0700,notmpcopyup,U=true", image.data_dir
+                ));
+            }
+            assert!(!args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--tmpfs" | "--volume" | "-v")));
+            assert_eq!(
+                args.iter().filter(|s| s.contains("U=true")).count(),
+                mounts.len()
+            );
         }
     }
 

@@ -885,11 +885,12 @@ fn run_cancellable(
     )
 }
 
-/// A container client inherits no operator settings. Only the credentials
-/// required by the specific service start belong in its environment.
+/// Only validated runtime paths and the credentials required by the
+/// specific service start belong in the private client environment.
 pub(crate) struct ContainerClient<'a> {
     pub(crate) home: &'a Path,
     pub(crate) credentials: &'a [(&'a str, &'a str)],
+    pub(crate) paths: &'a [(&'static str, std::ffi::OsString)],
 }
 
 /// Cleanup keeps the same private configuration after cancellation.
@@ -936,6 +937,7 @@ fn execute(
     if let Some(client) = client {
         let home = client.home;
         command
+            .envs(client.paths.iter().map(|(key, value)| (*key, value)))
             .envs(client.credentials.iter().copied())
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home)
@@ -1521,6 +1523,7 @@ mod tests {
         let client = ContainerClient {
             home,
             credentials: &[],
+            paths: &[],
         };
         let output = run_container(&env, &[], None, Duration::from_secs(2), None, client).unwrap();
         let mut variables: Vec<_> = output.stdout.lines().collect();
