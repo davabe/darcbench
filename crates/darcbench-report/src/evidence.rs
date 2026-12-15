@@ -578,6 +578,35 @@ pub(crate) fn could_finish_endurance(minutes: u32, cycles: usize, upper_ms: u64)
     n >= 2 && (u128::from(upper_ms) + 1) * (n + 1) > u128::from(minutes) * 60_000 * n
 }
 
+/// An interruption can race with dispatch between opening a telemetry
+/// window and starting the first attempt. That pass has no progress, so
+/// it must be the last one. Earlier agents omitted the workload profile.
+pub(crate) fn cycle_count_matches(bundle: &crate::Bundle) -> bool {
+    if bundle.run.workload_profile != Some(Profile::Endurance) {
+        return true;
+    }
+    let width = bundle.run.modules.len();
+    let intervals = bundle.telemetry.cycle_windows.len();
+    let attempts = &bundle.modules;
+    if width == 0 {
+        return intervals == 0;
+    }
+    let started = attempts.len().div_ceil(width);
+    if intervals == started {
+        return true;
+    }
+    bundle.run.state == darcbench_protocol::RunState::Cancelled
+        && intervals.checked_sub(1) == Some(started)
+        && attempts.len().is_multiple_of(width)
+        && attempts.rchunks(width).next().is_none_or(|previous| {
+            !previous.iter().any(|m| m.status == ModuleStatus::Cancelled)
+                && previous.iter().any(|m| {
+                    matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
+                        && !m.metrics.is_empty()
+                })
+        })
+}
+
 /// Each cycle attempts the declared set once, including failed and skipped
 /// attempts. An interruption can leave the last cycle unfinished. Never use
 /// an untrusted cycle number as an allocation size or loop bound.
@@ -706,9 +735,10 @@ fn check_plan(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
     {
         return Err(mismatch(0, "run.modules"));
     }
-    if complete
-        && !bundle.telemetry.cycle_windows.is_empty()
-        && bundle.telemetry.cycle_windows.len() != cycles
+    if !cycle_count_matches(bundle)
+        || (complete
+            && !bundle.telemetry.cycle_windows.is_empty()
+            && bundle.telemetry.cycle_windows.len() != cycles)
     {
         return Err(mismatch(0, "telemetry"));
     }
@@ -3280,6 +3310,44 @@ pub(crate) mod io_tests {
         assert!(check_plan(&three).is_err());
         three.run.duration_ms = 90_000;
         check_plan(&three).unwrap();
+    }
+
+    #[test]
+    fn only_cancellation_at_dispatch_can_open_one_unattempted_cycle() {
+        use darcbench_protocol::RunState;
+        let mut b = endurance_bundle(3);
+        b.run.state = RunState::Cancelled;
+        b.modules.truncate(6);
+        check_plan(&b).unwrap();
+
+        let rejected = |b: &crate::Bundle| {
+            assert_eq!(check_plan(b).unwrap_err().field, "telemetry");
+        };
+        let mut no_progress = b.clone();
+        for m in &mut no_progress.modules[3..] {
+            m.status = ModuleStatus::Failed;
+            m.metrics.clear();
+            m.error = Some("no result".into());
+        }
+        rejected(&no_progress);
+        b.run.state = RunState::Failed;
+        rejected(&b);
+        b.run.state = RunState::Cancelled;
+        let mut partial = b.clone();
+        partial.modules.pop();
+        rejected(&partial);
+        partial.telemetry.cycle_windows.pop();
+        check_plan(&partial).unwrap();
+        partial.telemetry.cycle_windows.pop();
+        rejected(&partial);
+        b.modules.truncate(3);
+        rejected(&b);
+        b.modules.clear();
+        rejected(&b);
+        b.telemetry.cycle_windows.truncate(1);
+        check_plan(&b).unwrap();
+        b.telemetry.cycle_windows.clear();
+        check_plan(&b).unwrap();
     }
 
     #[test]

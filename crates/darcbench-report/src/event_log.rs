@@ -508,7 +508,7 @@ impl Attempts {
             | ModuleWarmup(info)
             | ModuleStarted(info) => {
                 self.stage = match (&event.event, self.stage) {
-                    (ModuleQueued(_), Stage::Idle) => {
+                    (ModuleQueued(_), Stage::Idle) if info.phase.is_none() => {
                         self.first_queue_ms.get_or_insert(event.mono_ms);
                         // There is one sampler. It pushes each point before
                         // emitting its event and only then starts another.
@@ -517,9 +517,19 @@ impl Attempts {
                         }
                         Stage::Queued
                     }
-                    (ModulePreparing(_), Stage::Queued) => Stage::Preparing,
-                    (ModuleWarmup(_), Stage::Preparing) => Stage::Warmup,
-                    (ModuleStarted(_), Stage::Warmup) => {
+                    (ModulePreparing(_), Stage::Queued)
+                        if info.phase.as_deref() == Some("calibration") =>
+                    {
+                        Stage::Preparing
+                    }
+                    (ModuleWarmup(_), Stage::Preparing)
+                        if info.phase.as_deref() == Some("warmup") =>
+                    {
+                        Stage::Warmup
+                    }
+                    (ModuleStarted(_), Stage::Warmup)
+                        if info.phase.as_deref() == Some("measure") =>
+                    {
                         self.sample_clock = current
                             .filter(|r| crate::evidence::stream::sequential(r))
                             .map(|_| SampleClock::new(event.mono_ms));
@@ -623,6 +633,7 @@ impl Attempts {
                     }
                     ModuleCancelled(info) => {
                         positioned(info)
+                            && info.phase.is_none()
                             && result.status == ModuleStatus::Cancelled
                             && completed + 1 == bundle.modules.len()
                             && bundle.run.state == RunState::Cancelled
@@ -631,9 +642,10 @@ impl Attempts {
                 };
                 self.completed += 1;
                 if let Some(minutes) = bundle.run.cycle_target_minutes {
-                    if self.completed < bundle.modules.len()
-                        && width != 0
+                    if width != 0
                         && self.completed.is_multiple_of(width)
+                        && (self.completed < bundle.modules.len()
+                            || self.completed / width < bundle.telemetry.cycle_windows.len())
                         && !could_start_next_cycle(
                             minutes,
                             self.completed / width,
@@ -684,7 +696,7 @@ impl Attempts {
                 true
             }
             ModuleWarning(info) => planned(&info.module),
-            Heartbeat(info) => info.last_seq < event.seq,
+            Heartbeat(info) => info.state == RunState::Running && info.last_seq < event.seq,
             ScoreProvisional(actual) => {
                 if !matches!(self.stage, Stage::Idle) {
                     return Err(LogError::Provisional);
@@ -732,6 +744,9 @@ impl Attempts {
     }
 
     fn finish(self, bundle: &Bundle) -> Result<(), LogError> {
+        if !crate::evidence::cycle_count_matches(bundle) {
+            return Err(LogError::Telemetry);
+        }
         if !matches!(self.stage, Stage::Idle) || self.completed != bundle.modules.len() {
             return Err(LogError::Attempts);
         }
@@ -2156,6 +2171,14 @@ mod tests {
         replay(|_| {}).unwrap();
         assert_eq!(
             replay(|events| {
+                if let Event::ModulePreparing(info) = &mut events[4].1 {
+                    info.phase = Some("measure".into());
+                }
+            }),
+            Err(LogError::Attempts)
+        );
+        assert_eq!(
+            replay(|events| {
                 if let Event::ModuleStarted(info) = &mut events[6].1 {
                     info.index = 1;
                 }
@@ -2217,6 +2240,18 @@ mod tests {
         replay(1, 2).unwrap();
         assert_eq!(replay(2, 2), Err(LogError::Telemetry));
         assert_eq!(replay(0, 1), Err(LogError::Telemetry));
+        let mut b = endurance_bundle(2);
+        b.telemetry.cycle_windows[0].end = 1;
+        b.telemetry.cycle_windows[1].start = 1;
+        b.telemetry.cycle_windows[1].end = 1;
+        let result = signed_replay_with(b, &[preflight()], |events| {
+            let mut tick: Box<darcbench_protocol::events::TelemetryEvent> =
+                serde_json::from_value(serde_json::to_value(TelemetrySnapshot::default()).unwrap())
+                    .unwrap();
+            tick.module = Some(darcbench_protocol::ModuleId::new("network.transfer").unwrap());
+            events.insert(7, (0, Event::ModuleTelemetry(tick)));
+        });
+        assert_eq!(result.unwrap_err(), LogError::Telemetry);
     }
 
     #[test]
