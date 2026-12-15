@@ -27,7 +27,7 @@
 //!
 //! # Identical inputs on purpose
 //!
-//! `MachineFacts` is left at its default - "nothing known" - on every platform.
+//! Ordinary suite runs leave `MachineFacts` at its default on every platform.
 //! That is deliberate. Fact discovery is `/proc` and `/sys` on Linux and would
 //! have to be WMI on Windows, so populating it would feed the two runs
 //! *different* inputs and quietly fold the difference between two inventory
@@ -37,9 +37,12 @@
 //!
 //! The consequence, stated because it is a real limit: `memory.bandwidth` sizes
 //! its working set from an assumed cache rather than the real one, so its
-//! absolute figures are not comparable with a full agent run. The *delta*
-//! between two operating systems on one machine, which is what this measures,
-//! is unaffected, because both sides assume the same thing.
+//! absolute figures are not comparable with a full agent run. Compare thread
+//! counts and buffer sizes before interpreting any cross-OS delta.
+//!
+//! The optional Linux memory diagnostic isolates one kernel with a fixed
+//! buffer size and seed. It checks effective memory before allocation and
+//! retains the selected profile's calibration and sampling policy.
 //!
 //! # Usage
 //!
@@ -60,7 +63,7 @@
 use std::io::Write as _;
 
 use darcbench_core::cpu_mixed::CpuMixed;
-use darcbench_core::memory_bandwidth::MemoryBandwidth;
+use darcbench_core::memory_bandwidth::{MemoryBandwidth, MemoryDiagnostic};
 use darcbench_core::module::NullReporter;
 use darcbench_core::{BenchmarkModule, ModuleParams};
 use darcbench_protocol::metrics::Direction;
@@ -81,6 +84,16 @@ OPTIONS:
     --label <TEXT>                   Free text recorded in every row, e.g. the OS
     -h, --help                       Print this
 
+LINUX MEMORY DIAGNOSTIC:
+    --memory-metric <KEY>            One non-cache metric, e.g. random_read.single
+                                     .single uses one thread, .multi uses two
+    --memory-working-set-mib <M>     MiB per worker buffer, 1..=256 [default: 128]
+    --memory-min-passes <N>          Floor after calibration, 1..=4 [default: 1]
+    --memory-seed <U64>              Decimal permutation seed [default: corpus seed]
+    --memory-persistent-workers      Keep two .multi workers from first touch to finish
+    One suite pass only. Cooperative time limit of 60 seconds. Working buffers
+    may use up to 25% of effective available memory. No CPU suite is run.
+
 OUTPUT:
     CSV on stdout, one row per repetition. NDJSON provenance on stderr.
     Never a score: raw measurements in physical units only.
@@ -90,6 +103,7 @@ struct Options {
     profile: Profile,
     passes: u32,
     label: String,
+    diagnostic: Option<MemoryDiagnostic>,
 }
 
 fn main() -> std::process::ExitCode {
@@ -111,7 +125,11 @@ fn run() -> Result<(), String> {
     let params = ModuleParams::for_profile(options.profile);
     let cpu_mixed = CpuMixed::new();
     let memory_bandwidth = MemoryBandwidth::new();
-    let modules: [&dyn BenchmarkModule; 2] = [&cpu_mixed, &memory_bandwidth];
+    let modules: &[&dyn BenchmarkModule] = if options.diagnostic.is_some() {
+        &[&memory_bandwidth]
+    } else {
+        &[&cpu_mixed, &memory_bandwidth]
+    };
     let reporter = NullReporter::default();
 
     let stdout = std::io::stdout();
@@ -132,9 +150,16 @@ fn run() -> Result<(), String> {
         for module in modules {
             let manifest = module.manifest();
             let id = manifest.id.as_str();
-            let output = module
-                .run(&params, &reporter)
-                .map_err(|error| format!("`{id}` failed on pass {pass}: {error}"))?;
+            let output = match options.diagnostic {
+                Some(diagnostic) => memory_bandwidth.characterise(
+                    options.profile,
+                    diagnostic,
+                    effective_memory()?,
+                    &reporter,
+                ),
+                None => module.run(&params, &reporter),
+            }
+            .map_err(|error| format!("`{id}` failed on pass {pass}: {error}"))?;
 
             for metric in &output.metrics {
                 let direction = match metric.direction {
@@ -193,10 +218,32 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("flushing stdout: {error}"))
 }
 
+#[cfg(target_os = "linux")]
+fn effective_memory() -> Result<u64, String> {
+    use darcbench_inventory::{memory::MemoryInfo, platform::Platform};
+    let mut gaps = Vec::new();
+    let platform = Platform::collect(&mut gaps);
+    let memory = MemoryInfo::collect(&mut gaps);
+    match platform.effective_available_memory(memory.available_bytes) {
+        0 => Err("no verified memory headroom for the diagnostic".into()),
+        bytes => Ok(bytes),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn effective_memory() -> Result<u64, String> {
+    Err("the bounded memory diagnostic needs Linux memory accounting".into())
+}
+
 /// Parses the argument list. Returns `Ok(None)` when help was requested.
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, String> {
     let mut profile = Profile::Deep;
-    let mut passes = 3u32;
+    let mut passes = None;
+    let mut metric = None;
+    let mut working_set_mib = None;
+    let mut min_passes = None;
+    let mut persistent_workers = false;
+    let mut seed = None;
     let mut label = String::from("unlabelled");
     let mut args = args;
 
@@ -222,11 +269,40 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
             }
             "--passes" => {
                 let value = args.next().ok_or("`--passes` needs a value")?;
-                passes = value
+                let count = value
                     .parse::<u32>()
                     .map_err(|_| format!("`--passes` wants a number, got `{value}`"))?;
-                if !(1..=20).contains(&passes) {
-                    return Err(format!("`--passes` must be 1 to 20, got {passes}"));
+                if !(1..=20).contains(&count) {
+                    return Err(format!("`--passes` must be 1 to 20, got {count}"));
+                }
+                if passes.replace(count).is_some() {
+                    return Err("duplicate `--passes`".into());
+                }
+            }
+            "--memory-metric" => {
+                let key = args.next().ok_or("`--memory-metric` needs a value")?;
+                if metric.replace(key).is_some() {
+                    return Err("only one memory metric is allowed".into());
+                }
+            }
+            "--memory-persistent-workers" => {
+                if persistent_workers {
+                    return Err("duplicate `--memory-persistent-workers`".into());
+                }
+                persistent_workers = true;
+            }
+            "--memory-working-set-mib" | "--memory-min-passes" | "--memory-seed" => {
+                let value = args
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .ok_or_else(|| format!("`{arg}` needs an unsigned decimal integer"))?;
+                let slot = match arg.as_str() {
+                    "--memory-working-set-mib" => &mut working_set_mib,
+                    "--memory-min-passes" => &mut min_passes,
+                    _ => &mut seed,
+                };
+                if slot.replace(value).is_some() {
+                    return Err(format!("duplicate `{arg}`"));
                 }
             }
             "--label" => {
@@ -244,10 +320,35 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
         }
     }
 
+    let diagnostic = if let Some(metric) = metric {
+        if passes.is_some_and(|n| n != 1) {
+            return Err("a memory diagnostic permits only one suite pass".into());
+        }
+        let plan = MemoryDiagnostic::new(
+            &metric,
+            working_set_mib.unwrap_or(128),
+            min_passes.unwrap_or(1),
+            seed,
+        )
+        .map_err(|error| error.to_string())?;
+        Some(if persistent_workers {
+            plan.with_persistent_workers()
+                .map_err(|error| error.to_string())?
+        } else {
+            plan
+        })
+    } else {
+        if working_set_mib.is_some() || min_passes.is_some() || seed.is_some() || persistent_workers
+        {
+            return Err("memory options require `--memory-metric`".into());
+        }
+        None
+    };
     Ok(Some(Options {
         profile,
-        passes,
+        passes: passes.unwrap_or(if diagnostic.is_some() { 1 } else { 3 }),
         label,
+        diagnostic,
     }))
 }
 
@@ -267,6 +368,72 @@ mod tests {
         assert_eq!(options.profile.as_str(), "deep");
         assert_eq!(options.passes, 3, "one pass cannot show within-OS spread");
         assert_eq!(options.label, "unlabelled");
+        assert!(options.diagnostic.is_none());
+    }
+
+    #[test]
+    fn memory_options_isolate_one_metric_and_one_pass() {
+        for key in ["random_read.single", "triad.multi", "latency_random.single"] {
+            let options = parse(&[
+                "--memory-metric",
+                key,
+                "--memory-working-set-mib",
+                "180",
+                "--memory-min-passes",
+                "2",
+                "--memory-seed",
+                "18446744073709551615",
+            ])
+            .unwrap()
+            .unwrap();
+            assert_eq!(options.passes, 1);
+            assert!(options.diagnostic.is_some());
+        }
+        assert!(parse(&["--memory-metric", "sequential_copy.multi", "--passes", "1"]).is_ok());
+    }
+
+    #[test]
+    fn persistent_workers_require_a_bounded_pair() {
+        let flag = "--memory-persistent-workers";
+        assert!(parse(&[flag]).is_err());
+        assert!(parse(&[flag, "--memory-metric", "triad.single"]).is_err());
+        assert!(parse(&[flag, "--memory-metric", "triad.multi", flag]).is_err());
+        assert!(parse(&[flag, "--memory-metric", "triad.multi"]).is_ok());
+    }
+
+    #[test]
+    fn invalid_experiments_cannot_fall_through_to_the_suite() {
+        for arg in [
+            "--memory-seed",
+            "--memory-working-set-mib",
+            "--memory-min-passes",
+        ] {
+            assert!(parse(&[arg, "1"]).is_err());
+            assert!(parse(&["--memory-metric", "triad.single", arg]).is_err());
+            assert!(parse(&["--memory-metric", "triad.single", arg, "-1"]).is_err());
+            assert!(parse(&["--memory-metric", "triad.single", arg, "1", arg, "1"]).is_err());
+        }
+        for (arg, value) in [
+            ("--passes", "2"),
+            ("--memory-metric", "random_read.multi"),
+            ("--memory-seed", "18446744073709551616"),
+            ("--memory-working-set-mib", "0"),
+            ("--memory-working-set-mib", "257"),
+            ("--memory-min-passes", "0"),
+            ("--memory-min-passes", "5"),
+        ] {
+            assert!(parse(&["--memory-metric", "random_read.single", arg, value]).is_err());
+        }
+        for invalid in [
+            "",
+            "random_read",
+            "random_read.multi.extra",
+            "latency_random.multi",
+            "cache_read.single",
+            "unknown.single",
+        ] {
+            assert!(parse(&["--memory-metric", invalid]).is_err());
+        }
     }
 
     #[test]

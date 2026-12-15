@@ -1,9 +1,9 @@
 {
   "schema": "darcbench.module/1",
   "id": "memory.bandwidth",
-  "version": "2.0.1",
+  "version": "3.0.0",
   "title": "Memory bandwidth and latency",
-  "purpose": "Measure sequential, streaming and random memory throughput plus random-access latency, at working sets sized from the host's own cache topology so the result describes DRAM rather than cache.",
+  "purpose": "Measure streaming throughput, random gathers and dependent-load latency using working sets sized from reported cache capacity and constrained by available memory.",
   "category": "memory",
   "safety_class": "compute_intensive",
   "supported_architectures": [
@@ -26,10 +26,10 @@
     "max_working_set_bytes": 536870912,
     "memory_budget_fraction": 0.25,
     "min_credible_multiple": 2,
-    "note": "The documented multiple applies to what a shape actually streams. For the single-threaded shape that is one thread's buffer; for the multi-threaded shape it is the aggregate across threads, because the threads share the last-level cache and evict each other. Each thread's slice must also exceed l2_multiple times its private L2. Sizes are clamped to max_working_set_bytes and then to memory_budget_fraction of the smaller of host MemAvailable and effective cgroup availability, divided across threads. A shape whose working set falls below min_credible_multiple times cache is reported as cache-contaminated and downgrades the result to Degraded.",
+    "note": "Aim for 4x reported LLC in aggregate and 4x L2 per multi-thread worker. One worker uses the single-thread size. The 32 MiB floor applies to the single-thread target before the budget is enforced. Lengths use 4 KiB granularity. Working buffers are capped at 25% of effective available memory when known. An unknown budget allows 96 MiB per worker up to 384 MiB total. Abort if even the minimum buffers cannot fit.",
     "l2_multiple": 4
   },
-  "preparation": "Allocate and write one working set in each parallel preparation worker before any timing, so page faults and zero-page sharing are paid outside the measured region without forcing every page onto the coordinator's NUMA node. Preparation and timed workers remain unpinned under the operating system's default policy. A start barrier releases all timed workers together, and the clock stops at a completion barrier before thread teardown. Buffers are reused across repetitions.",
+  "preparation": "The coordinator prepares and executes single-thread shapes. For multi-thread shapes a separate unpinned team prepares one buffer set per worker. Each timed team waits for all workers to launch before starting. The interval spans the earliest worker start to the latest worker finish, excluding launch and joins. Buffers are reused across repetitions.",
   "calibration": "Per access pattern and shape, grow a probe from one pass by a bounded proportional step until a repetition exceeds a quarter of target_rep_ms, then extrapolate linearly. Capped at 2^24 passes.",
   "warmup": "warmup_reps repetitions per metric, streamed and retained but excluded from statistics.",
   "workloads": [
@@ -37,35 +37,35 @@
       "key": "sequential_read",
       "unit": "MiB/s",
       "direction": "higher_is_better",
-      "description": "Sum a DRAM-sized u64 buffer in order.",
+      "description": "Sum a u64 buffer in order.",
       "represents": "Scans: log processing, full-table reads, template rendering"
     },
     {
       "key": "sequential_write",
       "unit": "MiB/s",
       "direction": "higher_is_better",
-      "description": "Store a per-pass value across a DRAM-sized u64 buffer.",
+      "description": "Store a changing u64 value across the entire buffer on every pass.",
       "represents": "Buffer fills, response assembly, page-cache population"
     },
     {
       "key": "sequential_copy",
       "unit": "MiB/s",
       "direction": "higher_is_better",
-      "description": "Copy between two DRAM-sized buffers via the platform memcpy. Traffic counted in both directions, STREAM Copy style.",
+      "description": "Copy between two buffers using Rust slice copying. Count one logical read and one logical write.",
       "represents": "memcpy between buffers"
     },
     {
       "key": "triad",
       "unit": "MiB/s",
       "direction": "higher_is_better",
-      "description": "a = b + k*c across three DRAM-sized buffers. Traffic counted as two reads plus one write, STREAM Triad style.",
+      "description": "Compute a = b + 3*c over three u64 buffers. Count two logical reads and one logical write.",
       "represents": "Multi-stream traffic that saturates a memory controller"
     },
     {
       "key": "random_read",
       "unit": "MiB/s",
       "direction": "higher_is_better",
-      "description": "Independent gathers through a full-length random permutation.",
+      "description": "Gather every u64 payload once in permuted order. Exclude the sequential u32 index stream from reported throughput.",
       "represents": "Hash lookups, index probes, interpreter object graphs"
     },
     {
@@ -79,7 +79,7 @@
       "key": "latency_random",
       "unit": "ns",
       "direction": "lower_is_better",
-      "description": "Dependent pointer chase through a Sattolo-shuffled single cycle, so no access can be prefetched or overlapped. Chunked into 65536-load passes with a cursor that persists across repetitions: a full traversal of a bandwidth-sized working set takes tens of seconds at DRAM latency, and restarting each pass from the beginning would re-walk lines already in cache.",
+      "description": "Follow 65536 dependent u32 links per pass through a single cycle built from a Sattolo shuffle. The cursor advances through calibration, warm-ups and measured repetitions.",
       "represents": "Linked structures, B-tree descent, PHP array traversal"
     }
   ],
@@ -87,11 +87,11 @@
     {
       "key": "single",
       "threads": 1,
-      "measures": "per-core memory performance"
+      "measures": "single-thread throughput or dependent-load latency"
     },
     {
       "key": "multi",
-      "threads": "logical_cpus",
+      "threads": "effective_threads",
       "measures": "aggregate memory system throughput",
       "note": "latency_random has no multi shape: a threaded latency figure measures contention between cores, which is a different quantity."
     }
@@ -145,13 +145,15 @@
     }
   },
   "validation": [
-    "Every access pattern must produce at least 5 measured repetitions.",
-    "Repetitions shorter than 20 ms are rejected as timer-noise dominated.",
-    "A shape whose working set falls below twice the last-level cache is reported as cache-contaminated and downgrades the result to Degraded.",
-    "Coefficient of variation above 0.15 raises a high-variance warning and downgrades the result to Degraded."
+    "Each profile requests at least 5 measured repetitions per metric.",
+    "Measured repetitions below 20 ms are retained and flagged.",
+    "An aggregate below twice LLC or a worker slice below twice L2 raises a memory pressure warning.",
+    "High variance requires both CV and scaled relative MAD above 0.15."
   ],
   "abort_conditions": [
     "operator cancellation",
+    "insufficient memory budget",
+    "worker launch or allocation failure",
     "measurement produced no usable samples"
   ],
   "cleanup": "None required: the module allocates only heap memory, which is released when it returns, including on cancellation.",
@@ -163,14 +165,17 @@
     "threads",
     "plan.single_bytes",
     "plan.multi_bytes_per_thread",
-    "plan.llc_bytes"
+    "plan.llc_bytes",
+    "plan.cache_bytes",
+    "plan.llc_assumed",
+    "plan.l2_assumed"
   ],
   "limitations": [
-    "Working sets are sized from the cache topology the host reports. Inside a container or a hypervisor that exports none, a documented default is used instead and the result records that it was assumed.",
-    "Thread placement is left to the operating system. Single-thread buffers are first-touched by the coordinator that measures them. Each multi-thread preparation worker first-touches its own allocation in parallel; preparation and timed workers are distinct and unpinned. Multi-socket figures therefore describe default NUMA policy rather than an isolated per-node or explicitly interleaved best case.",
-    "The kernels are plain loops: no hand-written SIMD and no explicit non-temporal stores, so they measure what a normal optimised program achieves, including whatever the compiler auto-vectorises. `sequential_copy` is the exception - it delegates to the platform `memcpy`, which is what real software does and which may use non-temporal stores or other tricks the other kernels do not. That is why it can report more total traffic than a plain read of the same buffer.",
-    "Copy and Triad count traffic in both directions, as STREAM does, so their figures are roughly double and triple a one-way read of the same buffer.",
-    "Random-access latency includes TLB misses, which is what a real workload experiences but makes the figure sensitive to huge-page configuration."
+    "Cache sizes may be assumed. Aggregate sizing uses the reported LLC and cannot establish cache sharing across sockets or DRAM residency. Working buffer estimates exclude worker stacks and allocator overhead.",
+    "Single-thread buffers are prepared by the measuring thread. Multi-thread preparation and measurement use separate unpinned teams. NUMA locality and thread migration depend on the operating system.",
+    "Compiler vectorisation and the implementation of slice copying depend on the build and platform. The kernels use no explicit SIMD or non-temporal stores.",
+    "Throughput counts logical payload bytes. Copy counts two streams and Triad three. Gathers exclude index traffic. No hardware counters measure physical bus traffic.",
+    "Dependent-load latency includes loop overhead, cache hits and translation costs. Page size, placement and memory pressure can affect the result."
   ],
   "scoring": {
     "category": "memory",
