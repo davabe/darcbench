@@ -187,7 +187,7 @@ impl Shape {
 
     /// Validate all bounds before replaying the mixed sequence. Only
     /// the last probe can be clipped to the remaining phase budget.
-    fn check_counts(&self, c: &Counts, plan: &Plan<'_>) -> Result<f64> {
+    fn probe_floor_ms(&self, c: &Counts, plan: &Plan<'_>) -> Result<f64> {
         let issue = (self.key, COUNTS);
         let ops = c.operations_per_repetition;
         let ramp = self.limit.min(64);
@@ -240,20 +240,6 @@ impl Shape {
         {
             return Err(issue);
         }
-        let mut writes = self.writes(0, 0, ramp);
-        for (i, &batch) in c.probe_batches.iter().enumerate() {
-            writes += self.writes(1, i, batch);
-        }
-        for i in 0..plan.reps() {
-            let count = self.writes(2, i, ops);
-            if i >= plan.warmups && c.measured_write_counts[i - plan.warmups] != count {
-                return Err(issue);
-            }
-            writes += count;
-        }
-        if c.writes_all_phases != writes || c.logical_write_bytes != writes * self.block {
-            return Err(issue);
-        }
         // Only an exhausted probe budget can force the clock up to
         // target/4. Otherwise the final probe reached it on its own.
         // A forced reading selects at least four times the actual
@@ -269,6 +255,27 @@ impl Shape {
         Ok(minimum_ms)
     }
 
+    fn check_counts(&self, c: &Counts, plan: &Plan<'_>) -> Result<f64> {
+        let minimum_ms = self.probe_floor_ms(c, plan)?;
+        let issue = (self.key, COUNTS);
+        let ops = c.operations_per_repetition;
+        let ramp = c.ramp_operations;
+        let mut writes = self.writes(0, 0, ramp);
+        for (i, &batch) in c.probe_batches.iter().enumerate() {
+            writes += self.writes(1, i, batch);
+        }
+        for i in 0..plan.reps() {
+            let count = self.writes(2, i, ops);
+            if i >= plan.warmups && c.measured_write_counts[i - plan.warmups] != count {
+                return Err(issue);
+            }
+            writes += count;
+        }
+        if c.writes_all_phases != writes || c.logical_write_bytes != writes * self.block {
+            return Err(issue);
+        }
+        Ok(minimum_ms)
+    }
     fn check_samples(&self, c: &Counts, plan: &Plan<'_>) -> Result<f64> {
         let m = plan.module;
         let metric = m.metric(self.key).ok_or((self.key, "samples"))?;
@@ -391,6 +398,27 @@ fn mixed_writes(phase: u64, attempt: usize, ops: u64) -> u64 {
     writes
 }
 
+/// Charge setup before the first emitted sample without running the
+/// mixed write-count reconstruction a second time.
+pub(in crate::evidence) fn calibration_floor_ms(
+    module: &ModuleResult,
+    key: &str,
+    workload: Profile,
+) -> Option<f64> {
+    let shape_key = KEYS.iter().copied().find(|&k| k == key)?;
+    let (warmups, measured, target_ms) = crate::evidence::schedule(workload);
+    let plan = Plan {
+        module,
+        warmups,
+        measured,
+        target_ms,
+    };
+    let counts = Counts::deserialize(module.context.get("io_counts")?.get(key)?).ok()?;
+    Shape::new(shape_key, crate::evidence::storage_share(target_ms))
+        .probe_floor_ms(&counts, &plan)
+        .ok()
+}
+
 pub(super) fn check(plan: &Plan<'_>) -> Result<f64> {
     let m = plan.module;
     let ctx = &m.context;
@@ -489,8 +517,8 @@ pub(super) fn check(plan: &Plan<'_>) -> Result<f64> {
         return Err(("", "metrics"));
     }
 
-    let share = 600 * MIB * plan.target_ms / 1000;
-    let limit = fixture + 5 * share * (plan.reps() as u64 + 2);
+    let share = crate::evidence::storage_share(plan.target_ms);
+    let limit = fixture + crate::evidence::storage_phase_bytes(plan.target_ms, plan.reps());
     let mut spent = fixture;
     let mut elapsed = 0.0;
     for key in KEYS {

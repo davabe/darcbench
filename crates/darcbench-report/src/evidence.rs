@@ -898,11 +898,28 @@ fn schedule(profile: Profile) -> (usize, usize, u64) {
     }
 }
 
+/// Five write shares per phase, including two extra phases for probes.
+/// The preview includes the initial fixture fill separately.
+pub(crate) fn storage_rewrites(profile: Profile) -> u64 {
+    let (warmups, measured, target_ms) = schedule(profile);
+    storage_phase_bytes(target_ms, warmups + measured)
+}
+
+fn storage_phase_bytes(target_ms: u64, reps: usize) -> u64 {
+    5 * storage_share(target_ms) * (reps as u64 + 2)
+}
+
+fn storage_share(target_ms: u64) -> u64 {
+    (600 << 20) * target_ms / 1000
+}
+
 // Below the preferred 2 GiB size, a k MiB fixture requires both
 // 2048 + k <= free_MiB and free_MiB < 8 * (k + 1). The first whole MiB
 // satisfying both inequalities is 292, despite the planner's 64 MiB clamp.
+pub(crate) const MIN_STORAGE_FIXTURE: u64 = 292 << 20;
+
 pub(crate) fn valid_storage_fixture(bytes: u64) -> bool {
-    (292..=2048).contains(&(bytes >> 20)) && bytes.is_multiple_of(1 << 20)
+    (MIN_STORAGE_FIXTURE..=2048 << 20).contains(&bytes) && bytes.is_multiple_of(1 << 20)
 }
 
 /// Success-only distributions are numbered densely. Recover their true
@@ -1950,7 +1967,7 @@ mod io_validation {
         Ok(())
     }
 
-    mod storage;
+    pub(super) mod storage;
     pub(super) mod web;
 }
 

@@ -34,7 +34,7 @@ pub enum LogError {
     Attempts,
     #[error("the preflight sequence is inconsistent with the recorded run")]
     Preflight,
-    #[error("Endurance storage reservations disagree with the signed preflight")]
+    #[error("storage reservations disagree with the signed preflight")]
     StorageBudget,
     #[error("telemetry differs from the signed summary")]
     Telemetry,
@@ -626,30 +626,28 @@ fn check_disclosed_resources(
             .modules
             .iter()
             .any(|m| m.id.as_str() == "network.transfer" && m.version == "4.0.0")
+        && (preflight.estimated_network_bytes != 512 << 20
+            || !one_warning(preflight, "network.egress"))
     {
-        let mut notices = preflight
-            .findings
-            .iter()
-            .filter(|f| f.check == "network.egress");
-        if preflight.estimated_network_bytes != 512 << 20
-            || !notices
-                .next()
-                .is_some_and(|f| f.severity == darcbench_protocol::events::Severity::Warning)
-            || notices.next().is_some()
-        {
-            return Err(LogError::Preflight);
-        }
+        return Err(LogError::Preflight);
     }
     Ok(())
 }
 
-/// Storage v3 is the sole writer in the current Endurance catalogue. The
-/// signed preflight records the fixture footprint once and the logical write
-/// budget across all projected passes. A bundle alone lacks this prefix.
+fn one_warning(preflight: &PreflightCompleted, check: &str) -> bool {
+    let mut notices = preflight.findings.iter().filter(|f| f.check == check);
+    notices
+        .next()
+        .is_some_and(|f| f.severity == darcbench_protocol::events::Severity::Warning && !f.blocking)
+        && notices.next().is_none()
+}
+
+/// A passed preflight discloses the footprint once and logical writes
+/// across all projected passes, even if an attempt never starts. A bundle
+/// alone lacks this prefix.
 fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Result<(), LogError> {
-    let windows = &bundle.telemetry.cycle_windows;
     let run = &bundle.run;
-    if windows.is_empty() || run.workload_profile != Some(Profile::Endurance) {
+    if !preflight.passed {
         return Ok(());
     }
     let Some(storage) = run.modules.iter().find(|m| {
@@ -658,15 +656,28 @@ fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Resu
     }) else {
         return Ok(());
     };
-    let fixture = preflight.estimated_bytes_written;
-    if !preflight.passed || !crate::evidence::valid_storage_fixture(fixture) {
+    if !one_warning(preflight, "storage.wear") {
+        return Err(LogError::StorageBudget);
+    }
+    let profile = run.workload_profile.unwrap_or(run.profile);
+    let footprint = preflight.estimated_bytes_written;
+    let rewrites = crate::evidence::storage_rewrites(profile);
+    let reserve = footprint
+        .checked_add(rewrites)
+        .ok_or(LogError::StorageBudget)?;
+    let mut remaining = preflight.estimated_write_volume_bytes;
+    if profile != Profile::Endurance {
+        return check_single_storage_pass(bundle, footprint, reserve, remaining);
+    }
+    // Storage v3 is the sole writer in the Endurance catalogue.
+    let windows = &bundle.telemetry.cycle_windows;
+    let fixture = footprint;
+    if !crate::evidence::valid_storage_fixture(fixture) {
         return Err(LogError::StorageBudget);
     }
 
     // Five 120 MiB shares in each of eight phases. A forecast pays for
     // at least two passes. Only replay time estimates for known versions.
-    let reserve = fixture + ((5 * 120 * 8) << 20);
-    let mut remaining = preflight.estimated_write_volume_bytes;
     if !remaining.is_multiple_of(reserve) || remaining / reserve < 2 {
         return Err(LogError::StorageBudget);
     }
@@ -733,6 +744,47 @@ fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Resu
     Ok(())
 }
 
+fn check_single_storage_pass(
+    bundle: &Bundle,
+    footprint: u64,
+    reserve: u64,
+    volume: u64,
+) -> Result<(), LogError> {
+    // Other writers reserve at least their footprint. For a mixed
+    // selection the total does not reveal the fixture in isolation.
+    let sole_writer = bundle.run.modules.iter().all(|m| {
+        matches!(
+            m.id.as_str(),
+            "storage.mixed" | "cpu.mixed" | "memory.bandwidth" | "web.static" | "network.transfer"
+        )
+    });
+    if volume < reserve
+        || footprint < crate::evidence::MIN_STORAGE_FIXTURE
+        || (sole_writer
+            && (volume != reserve || !crate::evidence::valid_storage_fixture(footprint)))
+    {
+        return Err(LogError::StorageBudget);
+    }
+    for m in bundle.modules.iter().filter(|m| {
+        m.module.id.as_str() == "storage.mixed"
+            && matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
+    }) {
+        let fixture = m
+            .context
+            .get("plan")
+            .and_then(|p| p.get("fixture_bytes"))
+            .and_then(|v| v.as_u64())
+            .ok_or(LogError::StorageBudget)?;
+        if !crate::evidence::valid_storage_fixture(fixture)
+            || fixture > footprint
+            || (sole_writer && fixture != footprint)
+        {
+            return Err(LogError::StorageBudget);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic_in_result_fn)]
 mod tests {
@@ -741,7 +793,7 @@ mod tests {
     use darcbench_protocol::{
         events::{
             ModuleCompletedEvent, ModuleFailedEvent, ModuleLifecycle, PreflightCompleted,
-            ReportGenerated, RiskClass, RunCreated,
+            PreflightFinding, ReportGenerated, RiskClass, RunCreated, Severity,
         },
         RunState,
     };
@@ -810,7 +862,12 @@ mod tests {
         PreflightCompleted {
             risk: RiskClass::HeavyLoad,
             passed: true,
-            findings: vec![],
+            findings: vec![PreflightFinding {
+                check: "storage.wear".into(),
+                severity: Severity::Warning,
+                blocking: false,
+                message: "Estimated logical writes".into(),
+            }],
             estimated_duration_s: 128,
             estimated_bytes_written: 512 << 20,
             estimated_network_bytes: 0,
@@ -903,6 +960,15 @@ mod tests {
                 if matches!(m.module.id.as_str(), "cpu.mixed" | "memory.bandwidth") {
                     // These fixtures use Quick-sized targets, including in Endurance.
                     work_ms += 50.0;
+                } else if m.module.id.as_str() == "storage.mixed" {
+                    // An uncapped one-operation probe selecting one operation
+                    // needs more than 133 1/3 ms at the Quick target.
+                    work_ms += match metric.key.as_str() {
+                        "sequential_read.qd1" => 400.0 / 3.0,
+                        // The 1, 16, 64 probe series also has a lower
+                        // bound on the second timer. Allow a full target.
+                        _ => 200.0,
+                    };
                 }
                 for (rep, point) in metric.samples.iter().enumerate() {
                     work_ms += point.duration_ms;
@@ -1038,7 +1104,6 @@ mod tests {
 
     #[test]
     fn even_a_failed_network_request_needs_a_disclosed_allowance() {
-        use darcbench_protocol::events::{PreflightFinding, Severity};
         let mut m = endurance_bundle(2).modules.remove(0);
         m.module.id = darcbench_protocol::ModuleId::new("network.transfer").unwrap();
         m.module.version = "4.0.0".into();
@@ -1057,6 +1122,7 @@ mod tests {
         b.run.state = RunState::Failed;
         let mut check = preflight();
         check.estimated_network_bytes = 512 << 20;
+        check.findings.clear();
         check.findings.push(PreflightFinding {
             check: "network.egress".into(),
             severity: Severity::Warning,
@@ -1353,11 +1419,14 @@ mod tests {
             })
             .map(|_| ())
         };
-        replay(100, 200).unwrap();
-        // Correct final duration, but two 100 ms samples cannot fit in 101 ms.
-        assert!(replay(100, 101).is_err());
+        // The one-operation probe that selects one operation for a 200 ms
+        // target took at least 200 / 1.5 ms, before either 100 ms sample.
+        assert_eq!(replay(100, 200), Err(LogError::Attempts));
+        assert_eq!(replay(232, 333), Err(LogError::Attempts));
+        replay(233, 333).unwrap();
+        assert!(replay(233, 234).is_err());
         // Earlier setup time cannot count toward a later observation.
-        assert!(replay(190, 200).is_err());
+        assert!(replay(323, 333).is_err());
         // Clock fractions must carry across successive observations.
         let fractional = |second| {
             let mut b = endurance_bundle(2);
@@ -1373,8 +1442,8 @@ mod tests {
             })
             .map(|_| ())
         };
-        fractional(201).unwrap();
-        assert!(fractional(200).is_err());
+        fractional(334).unwrap();
+        assert!(fractional(333).is_err());
     }
 
     #[test]
@@ -1636,6 +1705,93 @@ mod tests {
         };
         setup(40_000).unwrap();
         assert!(setup(40_001).is_err());
+    }
+
+    #[test]
+    fn a_single_storage_pass_needs_its_fixture_write_budget_and_warning() {
+        use crate::evidence::io_tests::{quantile_fixture, quick_bundle};
+        let b = quick_bundle(quantile_fixture(100));
+        let mut check = preflight();
+        check.estimated_write_volume_bytes /= 2;
+        signed_replay(b.clone(), &[check.clone()]).unwrap();
+        for (footprint, volume) in [(0, 0), (511, 5311), (513, 5313), (512, 5311), (512, 5313)] {
+            let mut wrong = check.clone();
+            wrong.estimated_bytes_written = footprint << 20;
+            wrong.estimated_write_volume_bytes = volume << 20;
+            assert_eq!(
+                signed_replay(b.clone(), &[wrong]).map(|_| ()),
+                Err(LogError::StorageBudget)
+            );
+        }
+        let warning = check.findings[0].clone();
+        for findings in [
+            vec![],
+            vec![warning.clone(), warning.clone()],
+            vec![PreflightFinding {
+                severity: Severity::Info,
+                ..warning
+            }],
+        ] {
+            check.findings = findings;
+            assert_eq!(
+                signed_replay(b.clone(), &[check.clone()]).map(|_| ()),
+                Err(LogError::StorageBudget)
+            );
+        }
+    }
+
+    #[test]
+    fn storage_reservations_use_the_underlying_schedule_before_any_attempt() {
+        use crate::evidence::io_tests::{quantile_fixture, quick_bundle};
+        let mut b = quick_bundle(quantile_fixture(100));
+        b.run.state = RunState::Cancelled;
+        b.modules.clear();
+        for (profile, rewrites) in [
+            (Profile::Quick, 4800),
+            (Profile::Standard, 9900),
+            (Profile::WebOnly, 9900),
+            (Profile::Deep, 24000),
+        ] {
+            b.run.workload_profile = Some(profile);
+            let mut check = preflight();
+            check.estimated_write_volume_bytes = (512 + rewrites) << 20;
+            signed_replay(b.clone(), &[check.clone()]).unwrap();
+            check.estimated_write_volume_bytes -= 1;
+            assert_eq!(
+                signed_replay(b.clone(), &[check]).map(|_| ()),
+                Err(LogError::StorageBudget)
+            );
+        }
+        let mut check = preflight();
+        check.estimated_bytes_written = u64::MAX;
+        check.estimated_write_volume_bytes = u64::MAX;
+        assert_eq!(
+            check_storage_budget(&b, &check),
+            Err(LogError::StorageBudget)
+        );
+    }
+
+    #[test]
+    fn other_writers_can_increase_the_storage_preview() {
+        use crate::evidence::io_tests::{quantile_fixture, quick_bundle};
+        let mut b = quick_bundle(quantile_fixture(100));
+        b.run
+            .modules
+            .push(crate::evidence::contract_tests::fixture("php.runtime").module);
+        let mut check = preflight();
+        check.estimated_bytes_written += 64 << 10;
+        check.estimated_write_volume_bytes = (5312 << 20) + (64 << 10);
+        check_storage_budget(&b, &check).unwrap();
+        check.estimated_write_volume_bytes -= 1;
+        assert_eq!(
+            check_storage_budget(&b, &check),
+            Err(LogError::StorageBudget)
+        );
+        check.estimated_bytes_written = (512 << 20) - 1;
+        assert_eq!(
+            check_storage_budget(&b, &check),
+            Err(LogError::StorageBudget)
+        );
     }
 
     #[test]
