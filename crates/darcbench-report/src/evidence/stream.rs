@@ -52,7 +52,7 @@ pub(crate) fn limit(m: &ModuleResult, profile: Profile) -> Option<usize> {
     Some(match source(m)? {
         Source::Storage => storage::KEYS.len() * count,
         Source::Kernel(kernel) => kernel.limit(profile),
-        _ if interrupted(m) => return None,
+        Source::Network if interrupted(m) => return None,
         Source::Web => (SHAPES.len() + 1) * count,
         Source::Network => 3 * count,
         Source::Services(rules) => {
@@ -90,10 +90,60 @@ pub(crate) fn matches_attempt(
     }
     if interrupted(result) {
         // An interrupted invocation need not publish a metric or its plan.
-        return true;
+        return match source {
+            Source::Web => {
+                let phase = schedule(profile).2.max(300) as f64;
+                let shapes = SHAPES
+                    .into_iter()
+                    .map(|(key, unit, _)| (key, unit))
+                    .chain([("latency.small_mean", "ms")]);
+                fixed_prefix(samples, profile, shapes, |series| {
+                    series.iter().all(|s| {
+                        let elapsed = s.duration_ms * (1.0 + 1e-12);
+                        elapsed >= phase && (s.unit != "ms" || s.value <= elapsed)
+                    })
+                })
+            }
+            Source::Services(rules) => {
+                let shapes = rules.iter().filter_map(|&(key, unit, _, kind)| {
+                    matches!(kind, contracts::Observation::Runtime).then_some((key, unit))
+                });
+                fixed_prefix(samples, profile, shapes, |series| {
+                    let mut iterations = None;
+                    series.iter().all(|s| {
+                        contracts::runtime_sample(
+                            &s.metric_key,
+                            s.value,
+                            s.duration_ms,
+                            &mut iterations,
+                        )
+                    })
+                })
+            }
+            _ => true,
+        };
     }
     let mut stream = Observations(samples.iter());
     stream.check(source, result, profile).is_some() && stream.0.len() == 0
+}
+
+/// Fixed schedules can stop at any observation. They cannot switch
+/// series early or emit derived metrics as additional invocations.
+fn fixed_prefix(
+    samples: &[ModuleSampleEvent],
+    profile: Profile,
+    mut shapes: impl Iterator<Item = (&'static str, &'static str)>,
+    valid: impl Fn(&[ModuleSampleEvent]) -> bool,
+) -> bool {
+    let (warm, measured, _) = schedule(profile);
+    samples.chunks(warm + measured).all(|series| {
+        let Some((key, unit)) = shapes.next() else {
+            return false;
+        };
+        series.iter().enumerate().all(|(i, s)| {
+            s.metric_key == key && s.unit == unit && s.rep as usize == i && s.warmup == (i < warm)
+        }) && valid(series)
+    })
 }
 
 struct Observations<'a>(std::slice::Iter<'a, ModuleSampleEvent>);
@@ -136,8 +186,11 @@ impl Observations<'_> {
                         // withhold a runtime metric after the complete stream
                         // was emitted. No second copy of these values exists.
                         contracts::withheld(m, key).then_some(())?;
+                        let mut iterations = None;
                         for i in 0..count {
-                            self.header(key, unit, i, i < warmups)?;
+                            let s = self.header(key, unit, i, i < warmups)?;
+                            contracts::runtime_sample(key, s.value, s.duration_ms, &mut iterations)
+                                .then_some(())?;
                         }
                     }
                 }
@@ -384,6 +437,44 @@ mod tests {
         assert!(!accepts(&events));
         events[16] = make(0, 200.0, true);
         assert!(accepts(&events));
+    }
+
+    #[test]
+    fn service_prefixes_keep_failed_invocations_but_cannot_skip_workloads() {
+        for id in ["web.static", "node.runtime", "php.runtime"] {
+            let mut m = crate::evidence::contract_tests::fixture(id);
+            let mut events = direct_events(&m);
+            m.status = ModuleStatus::Failed;
+            m.context.clear();
+            m.metrics.clear();
+            let accepts = |s: &[ModuleSampleEvent]| matches_attempt(&m, Profile::Quick, 1, s);
+            assert_eq!(limit(&m, Profile::Quick), Some(events.len()));
+            for end in 0..=events.len() {
+                assert!(accepts(&events[..end]), "{id} prefix {end}");
+            }
+            assert!(!accepts(&events[1..]));
+            assert!(!accepts(&events[6..]));
+            events[0].value = 0.0;
+            assert!(accepts(&events));
+            if id == "web.static" {
+                events[1].duration_ms = 299.0;
+            } else {
+                events[1].value *= 2.0;
+                assert!(!accepts(&events[..3]));
+                events[1].value /= 2.0;
+                events.last_mut().unwrap().value *= 8.0;
+            }
+            assert!(!accepts(&events));
+            let mut container = result("database.cache", "2.2.0");
+            container.status = ModuleStatus::Cancelled;
+            assert_eq!(limit(&container, Profile::Quick), Some(0));
+            assert!(!matches_attempt(
+                &container,
+                Profile::Quick,
+                1,
+                &events[..1]
+            ));
+        }
     }
 
     #[test]

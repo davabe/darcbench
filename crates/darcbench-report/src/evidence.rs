@@ -1113,8 +1113,25 @@ mod contracts {
             && metric.outliers == outlier_indices(&values, 3.5)
     }
 
-    /// PHP and Node calibrate an integer operation count once, keep it
-    /// across all repetitions and time cold starts in batches of eight.
+    /// A failed script streams zero. Other invocations keep the calibrated
+    /// count across repetitions and time cold starts in batches of eight.
+    pub(super) fn runtime_sample(
+        key: &str,
+        value: f64,
+        duration_ms: f64,
+        iterations: &mut Option<f64>,
+    ) -> bool {
+        if value == 0.0 {
+            return true;
+        }
+        if key == "startup.cold" {
+            return close_positive(value, duration_ms / 8.0);
+        }
+        let count = value * (duration_ms / 1000.0);
+        let expected = *iterations.get_or_insert_with(|| count.round());
+        (1.0..=16_777_216.0).contains(&expected) && close_positive(count, expected)
+    }
+
     fn runtime(module: &ModuleResult, metric: &Metric, workload: Profile) -> bool {
         let (warm, reps, _) = schedule(workload);
         let samples = &metric.samples;
@@ -1132,19 +1149,8 @@ mod contracts {
             {
                 return false;
             }
-            if s.value == 0.0 {
-                continue;
-            }
-            if metric.key == "startup.cold" {
-                if !close_positive(s.value, s.duration_ms / 8.0) {
-                    return false;
-                }
-            } else {
-                let count = s.value * (s.duration_ms / 1000.0);
-                let expected = *iterations.get_or_insert_with(|| count.round());
-                if !(1.0..=16_777_216.0).contains(&expected) || !close_positive(count, expected) {
-                    return false;
-                }
+            if !runtime_sample(&metric.key, s.value, s.duration_ms, &mut iterations) {
+                return false;
             }
         }
         // The cost and amount of work are testable directly. There is no
