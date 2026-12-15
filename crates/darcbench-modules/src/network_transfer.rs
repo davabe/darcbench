@@ -1060,7 +1060,8 @@ impl NetworkTransfer {
                 |_| {
                     let before = budget.spent();
                     let started = Instant::now();
-                    let group = download(request, &budget, streams, per_stream, &invalid_responses);
+                    let group =
+                        download(request, &budget, streams, per_stream, &invalid_responses)?;
                     let elapsed = started.elapsed().as_secs_f64() * 1000.0;
                     if reporter.is_cancelled() {
                         return Err(ModuleError::Cancelled);
@@ -1257,33 +1258,67 @@ fn download(
     streams: usize,
     bytes: u64,
     invalid_responses: &AtomicU64,
-) -> Vec<Option<Phases>> {
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..streams)
-            .map(|_| {
-                scope.spawn(|| {
-                    if budget.exhausted() {
-                        return None;
-                    }
-                    let response = request(&THROUGHPUT_ENDPOINT, Some(bytes), budget);
-                    if response
-                        .as_ref()
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
-                    {
-                        invalid_responses.fetch_add(1, Ordering::Relaxed);
-                    }
-                    response.ok()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().ok().flatten())
-            .collect()
-    })
+) -> Result<Vec<Option<Phases>>, ModuleError> {
+    launch_group(
+        streams,
+        || Ok(std::thread::Builder::new()),
+        || {
+            if budget.exhausted() {
+                return None;
+            }
+            let response = request(&THROUGHPUT_ENDPOINT, Some(bytes), budget);
+            if response
+                .as_ref()
+                .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
+            {
+                invalid_responses.fetch_add(1, Ordering::Relaxed);
+            }
+            response.ok()
+        },
+    )
 }
 
-/// Relative monotonic times disclose the overlap without exposing a host clock.
+/// Keep every worker out of the request path until the whole group exists.
+/// A failed spawn drops the write guard with false and the scope joins all
+/// started workers. An incomplete group must never send a partial workload.
+fn launch_group<T: Send>(
+    streams: usize,
+    mut builder: impl FnMut() -> io::Result<std::thread::Builder>,
+    job: impl Fn() -> T + Sync,
+) -> Result<Vec<T>, ModuleError> {
+    let launched = std::sync::RwLock::new(false);
+    let failure = || ModuleError::Workload("download worker launch failed".into());
+    std::thread::scope(|scope| {
+        let mut ready = launched.write().map_err(|_| failure())?;
+        let mut handles = Vec::with_capacity(streams);
+        for _ in 0..streams {
+            let handle = builder()
+                .and_then(|thread| {
+                    thread.spawn_scoped(scope, || {
+                        let ready = *launched.read().ok()?;
+                        ready.then(&job)
+                    })
+                })
+                .map_err(|e| {
+                    ModuleError::Workload(format!("download worker creation failed: {e}"))
+                })?;
+            handles.push(handle);
+        }
+        *ready = true;
+        drop(ready);
+
+        let mut output = Vec::with_capacity(streams);
+        for handle in handles {
+            if let Ok(Some(value)) = handle.join() {
+                output.push(value);
+            }
+        }
+        if output.len() != streams {
+            return Err(failure());
+        }
+        Ok(output)
+    })
+}
 fn download_record(
     sample: &MetricSample,
     group: &[Option<Phases>],
@@ -2022,6 +2057,28 @@ mod tests {
     }
 
     #[test]
+    fn refusing_a_download_worker_joins_the_group_without_sending_a_request() {
+        for denied in [0, 2, 3] {
+            let attempts = AtomicU64::new(0);
+            let mut builders = 0;
+            let result = launch_group(
+                PARALLEL_STREAMS,
+                || {
+                    builders += 1;
+                    if builders == denied + 1 {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    Ok(std::thread::Builder::new())
+                },
+                || attempts.fetch_add(1, Ordering::Relaxed),
+            );
+            assert!(matches!(result, Err(ModuleError::Workload(_))));
+            assert_eq!(builders, denied + 1);
+            assert_eq!(attempts.into_inner(), 0);
+        }
+    }
+
+    #[test]
     fn a_timed_out_stream_keeps_its_slot_and_charge_and_invalidates_the_rate() {
         let budget = Budget::new(TRANSFER_CEILING_BYTES);
         let calls = AtomicU64::new(0);
@@ -2045,7 +2102,8 @@ mod tests {
             PARALLEL_STREAMS,
             MIN_DOWNLOAD_BYTES,
             &invalid,
-        );
+        )
+        .expect("all download workers launched");
         assert_eq!(invalid.into_inner(), 0);
         assert!(download_rate(&group).is_none());
         let sample = MetricSample {
