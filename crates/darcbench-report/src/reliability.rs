@@ -18,6 +18,8 @@ pub struct PerformanceDiagnostics {
     pub across_cycles: bool,
     /// All observed cycle indices, including partial cycles.
     pub observed_cycles: usize,
+    /// Modules whose verified comparison facts changed between cycles.
+    pub changed_modules: Vec<String>,
     /// Complete cycles in the scoring model's retention comparison, if available.
     pub retention_cycles: Option<usize>,
     /// Uncapped geometric mean over the scorer's observed metric set.
@@ -80,7 +82,7 @@ pub struct MetricDiagnostics {
     pub key: String,
     /// Only a metric anchored by the source model enters a category summary.
     pub category: Option<CategoryKey>,
-    /// False if version, unit or direction changed, or a cycle was duplicated.
+    /// False for inconsistent comparison facts, version, unit, direction or repeated cycles.
     pub consistent_series: bool,
     /// Measured repetitions on short runs, cycle medians on cycling runs.
     pub observations: usize,
@@ -351,11 +353,15 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
     // Reuse the scorer's exact complete-cycle windows for retention. Spread
     // also shows measured points in cycles that missed a different module.
     let sustained = sustained::analyse(&bundle.modules);
+    let coverage = crate::evidence::comparison_coverage(bundle);
+    let aggregate_comparable = coverage
+        .as_ref()
+        .is_ok_and(|(_, changed)| changed.is_empty());
     // One sum in the scorer's stable key order keeps this linear in the
     // number of metrics. Hold the observed module basket and windows fixed.
     let sensitivity = sustained
         .as_ref()
-        .filter(|s| s.by_metric.len() > 1)
+        .filter(|s| aggregate_comparable && s.by_metric.len() > 1)
         .map(|s| {
             let log_sum = s.by_metric.values().map(|v| v.ln()).sum::<f64>();
             (log_sum, (s.by_metric.len() - 1) as f64)
@@ -368,7 +374,10 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         let anchor = model
             .as_ref()
             .and_then(|model| model.reference.get(first.module.id.as_str(), &metric.key));
-        let consistent_series = anchor.is_none_or(|a| a.direction == metric.direction)
+        let consistent_series = coverage
+            .as_ref()
+            .is_ok_and(|(_, changed)| !changed.contains(first.module.id.as_str()))
+            && anchor.is_none_or(|a| a.direction == metric.direction)
             && entries.iter().all(|(m, k)| {
                 m.module.version == first.module.version
                     && k.unit == metric.unit
@@ -511,6 +520,11 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
     PerformanceDiagnostics {
         across_cycles,
         observed_cycles: cycles.len(),
+        changed_modules: coverage
+            .into_iter()
+            .flat_map(|(_, changed)| changed)
+            .map(str::to_owned)
+            .collect(),
         cycles: cycles
             .into_iter()
             .map(|(index, modules)| {
@@ -522,7 +536,10 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 )
             })
             .collect(),
-        aggregate_retention: sustained.as_ref().map(|s| s.retention),
+        aggregate_retention: sustained
+            .as_ref()
+            .filter(|_| aggregate_comparable)
+            .map(|s| s.retention),
         retention_cycles: sustained.map(|s| s.cycles),
         missing_modules: missing.into_iter().map(str::to_owned).collect(),
         categories,

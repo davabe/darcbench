@@ -56,8 +56,11 @@ function evidence(row) {
   const facts = Number.isSafeInteger(row.unverified) && row.unverified >= 0
     ? ' Modules without verified comparison facts · ' + row.unverified + '.'
     : ' Comparison coverage unavailable.';
+  const changed = Number.isSafeInteger(row.changed) && row.changed >= 0
+    ? ' Modules with changed settings across cycles · ' + row.changed + '.'
+    : ' Changes across cycles unchecked.';
   return metrics + ' Module slots · ' + row.checked + ' checked, ' + row.unknown +
-    ' unknown contract, ' + row.incomplete + ' incomplete, ' + row.unattempted + ' unattempted.' + facts;
+    ' unknown contract, ' + row.incomplete + ' incomplete, ' + row.unattempted + ' unattempted.' + facts + changed;
 }
 function paper(left, right) {
   const selected = compare ? [left, right] : [left];

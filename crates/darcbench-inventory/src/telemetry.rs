@@ -212,6 +212,7 @@ pub struct TelemetrySampler {
     /// subtraction. Same unit as [`CpuTotals`], which is the point.
     previous_self_cpu: Option<u64>,
     previous_cgroup: Option<(PathBuf, CgroupTotals, std::time::Instant)>,
+    sampled_quota: Option<f64>,
     previous_io: Option<(IoTotals, std::time::Instant)>,
     /// Sector size assumed for `/proc/diskstats`, which always counts in
     /// 512-byte units regardless of the device's physical block size.
@@ -241,6 +242,7 @@ impl TelemetrySampler {
             previous_cpu: None,
             previous_self_cpu: None,
             previous_cgroup: None,
+            sampled_quota: None,
             previous_io: None,
             sector_bytes: 512,
             frequency: resolve_frequency_source(),
@@ -296,7 +298,9 @@ impl TelemetrySampler {
         // Resolve membership on every tick so migration cannot splice the
         // counter histories of two different groups. No path is published.
         let previous = self.previous_cgroup.take();
-        let path = crate::cgroup::cpu_stat()?;
+        let (quota, source) = crate::cgroup::cpu_observation();
+        self.sampled_quota = quota;
+        let path = source?;
         if !read_into(path.to_str()?, &mut self.buffer) {
             return None;
         }
@@ -313,6 +317,12 @@ impl TelemetrySampler {
         });
         self.previous_cgroup = Some((path, current, now));
         interval
+    }
+
+    /// Quota resolved with the most recent sample. Affinity belongs to
+    /// the calling thread, so read it on the sampler's worker.
+    pub fn cpu_allocation(&self) -> crate::cpu::CpuAllocation {
+        crate::cpu::CpuAllocation::with_quota(self.sampled_quota)
     }
 
     /// Takes one observation.
@@ -815,6 +825,7 @@ mod tests {
             previous_cpu: None,
             previous_self_cpu: None,
             previous_cgroup: None,
+            sampled_quota: None,
             previous_io: None,
             sector_bytes: 512,
             frequency: FrequencySource::Unavailable,

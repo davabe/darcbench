@@ -710,6 +710,13 @@ impl RunIndex {
                 || validation.verdict.state == ResultState::Invalid
             {
                 problems.push(format!("The {side} failed independent validation."));
+            } else if validation
+                .evidence
+                .is_ok_and(|counts| counts.changed_comparability_modules != 0)
+            {
+                problems.push(format!(
+                    "The {side} changed workload settings between cycles."
+                ));
             } else if !validation
                 .evidence
                 .is_ok_and(|counts| counts.comparison_facts_checked())

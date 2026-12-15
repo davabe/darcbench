@@ -42,7 +42,7 @@ pub struct CpuInfo {
     pub family: Option<String>,
     pub stepping: Option<String>,
     pub microcode: Option<String>,
-    /// Effective worker count from available_parallelism, potentially quota-limited.
+    /// Worker count from available_parallelism, capped by known affinity and quota.
     pub logical_cpus: usize,
     /// Linux scheduling affinity, independent of the cgroup's CPU time budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -186,6 +186,27 @@ impl CpuInfo {
             .filter(|v| *v > 0)
             .map(|khz| khz as f64 / 1000.0)
             .or_else(|| cpuinfo_mhz(cpu))
+    }
+}
+
+/// Inputs to a fixed worker plan that an administrator can change at runtime.
+/// A cpuset can change physical placement without changing cardinality.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CpuAllocation {
+    pub quota: Option<f64>,
+    pub affinity: Option<Vec<usize>>,
+}
+
+impl CpuAllocation {
+    pub fn current() -> Self {
+        Self::with_quota(crate::cgroup::cpu_observation().0)
+    }
+
+    pub(crate) fn with_quota(quota: Option<f64>) -> Self {
+        Self {
+            quota,
+            affinity: affinity(),
+        }
     }
 }
 

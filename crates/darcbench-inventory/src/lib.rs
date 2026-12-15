@@ -78,7 +78,12 @@ impl Inventory {
     pub fn collect() -> Self {
         let mut gaps = Vec::new();
         let platform = platform::Platform::collect(&mut gaps);
-        let cpu = cpu::CpuInfo::collect(&mut gaps);
+        let mut cpu = cpu::CpuInfo::collect(&mut gaps);
+        cpu.logical_cpus = worker_limit(
+            cpu.logical_cpus,
+            cpu.affinity_cpu_count,
+            platform.cgroup_cpu_limit,
+        );
         let memory = memory::MemoryInfo::collect(&mut gaps);
         let storage = storage::StorageInfo::collect(&mut gaps);
         let network = network::NetworkInfo::collect(&mut gaps);
@@ -196,6 +201,16 @@ pub(crate) fn read_file(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+/// A fractional allowance can use part of one additional worker. Keep
+/// smaller OS parallelism estimates, including a one-thread fallback.
+fn worker_limit(reported: usize, affinity: Option<usize>, quota: Option<f64>) -> usize {
+    let allowed = reported.min(affinity.unwrap_or(reported));
+    let capped = quota
+        .map(|q| allowed.min(q.ceil() as usize))
+        .unwrap_or(allowed);
+    capped.max(1)
+}
+
 /// Reads a file into a caller-owned buffer, returning `false` on any error.
 ///
 /// Telemetry re-reads the same handful of `/proc` files once a second for the
@@ -256,6 +271,15 @@ mod tests {
         );
         assert_eq!(pairs.len(), 2);
         assert_eq!(pairs[0], ("MemTotal".into(), "16266152 kB".into()));
+    }
+
+    #[test]
+    fn visible_quota_and_affinity_can_only_lower_the_worker_count() {
+        assert_eq!(worker_limit(72, Some(18), Some(1.5)), 2);
+        assert_eq!(worker_limit(72, Some(18), Some(0.25)), 1);
+        assert_eq!(worker_limit(72, Some(18), Some(20.0)), 18);
+        assert_eq!(worker_limit(2, None, Some(4.0)), 2);
+        assert_eq!(worker_limit(1, None, None), 1);
     }
 
     #[test]

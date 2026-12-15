@@ -199,7 +199,7 @@ checked=json.load(open('$STATE/audit.json'))
 assert checked['signature_valid'] and checked['scores_recomputed_match']
 assert checked['evidence']==dict(consistent=True, sampled_metrics=33, summary_only_metrics=0,
     contract_checked_modules=3, unknown_contract_modules=0, missing_comparability_records=0,
-    incomplete_modules=0, unattempted_modules=0)
+    changed_comparability_modules=0, incomplete_modules=0, unattempted_modules=0)
 log=checked['event_log']
 assert log['consistent'] and log['telemetry_recomputed']
 assert log['signed_prefix']+2==log['events']==sum(1 for _ in open('$RUN_DIR/events.ndjson'))

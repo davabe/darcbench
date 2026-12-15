@@ -1395,6 +1395,7 @@ fn verify(
             "contract_checked_modules": counts.contract_checked_modules,
             "unknown_contract_modules": counts.unknown_contract_modules,
             "missing_comparability_records": counts.missing_comparability_records,
+            "changed_comparability_modules": counts.changed_comparability_modules,
             "incomplete_modules": counts.incomplete_modules,
             "unattempted_modules": counts.unattempted_modules,
         }),
@@ -1459,8 +1460,8 @@ fn verify(
                     counts.incomplete_modules, counts.unattempted_modules
                 );
                 println!(
-                    "  comparison       {} completed or degraded modules lack verified facts",
-                    counts.missing_comparability_records
+                    "  comparison       {} results lack verified facts, {} modules changed across cycles",
+                    counts.missing_comparability_records, counts.changed_comparability_modules
                 );
             }
             Err(error) => println!("  evidence         {}", style.red(&error.to_string())),

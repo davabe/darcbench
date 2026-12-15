@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::index::RunIndex;
+use darcbench_inventory::cpu::CpuAllocation;
 use darcbench_inventory::platform::Scope;
 use darcbench_inventory::{Inventory, TelemetrySampler, TelemetrySnapshot};
 use darcbench_modules::module::ModuleReporter;
@@ -231,11 +232,35 @@ enum WatchdogVerdict {
     Degrade(Warning),
 }
 
+/// A new quota changes how much CPU time a cycle can receive. Even a
+/// same-sized replacement affinity mask can move work to a different socket.
+fn allocation_change(initial: &CpuAllocation, live: &CpuAllocation) -> Option<Warning> {
+    let change = if initial.quota != live.quota {
+        let value = |quota: Option<f64>| {
+            quota.map_or_else(|| "no visible limit".into(), |v| format!("{v} CPUs"))
+        };
+        format!(
+            "the visible CPU quota changed from {} to {}",
+            value(initial.quota),
+            value(live.quota)
+        )
+    } else if initial.affinity != live.affinity {
+        "the observed CPU affinity changed".into()
+    } else {
+        return None;
+    };
+    Some(Warning {
+        code: WarningCode::ValidationFailed,
+        message: format!("Endurance stopped because {change}. A retention comparison requires a stable CPU allocation."),
+        metric_key: None,
+    })
+}
+
 /// The facts about this host that decide whether the load ceiling can be armed.
 #[derive(Clone, Copy, Debug)]
 struct HostView {
     scope: Scope,
-    /// Effective cgroup CPU quota in whole CPUs, when one is set.
+    /// Effective cgroup CPU quota in CPU equivalents, when one is set.
     cgroup_cpu_limit: Option<f64>,
     proc_stat_cpus: usize,
     affinity_cpus: Option<usize>,
@@ -625,7 +650,10 @@ impl RunPlan {
             // modules. Freeze the working sets once, including for Endurance.
             facts.available_bytes = facts.available_bytes.map(memory_planning_bytes);
         }
-        let params = ModuleParams::for_profile(self.workload).with_facts(facts);
+        // Preflight, allocation, calibration and every subsequent repetition
+        // must describe the same number of workers, including after migration.
+        let mut params = ModuleParams::for_profile(self.workload).with_facts(facts);
+        params.threads = inventory.cpu.logical_cpus.max(1);
         match scratch {
             Some(dir) => params.with_scratch_dir(dir.as_path().to_path_buf()),
             None => params,
@@ -1554,8 +1582,13 @@ impl RunManager {
 
         // --- telemetry ------------------------------------------------------
         handle.set_state(RunState::Running);
+        let allocation = handle.cycle_target.map(|_| CpuAllocation {
+            quota: inventory.platform.cgroup_cpu_limit,
+            affinity: inventory.cpu.affinity_cpu_ids.clone(),
+        });
         let telemetry_task = self.spawn_telemetry(
             handle.clone(),
+            allocation.clone(),
             HostView {
                 scope: inventory.platform.scope,
                 cgroup_cpu_limit: inventory.platform.cgroup_cpu_limit,
@@ -1581,6 +1614,13 @@ impl RunManager {
         let mut cycle_windows = Vec::new();
         let mut failed = false;
         loop {
+            if let Some(warning) = allocation
+                .as_ref()
+                .and_then(|initial| allocation_change(initial, &CpuAllocation::current()))
+            {
+                handle.stop_with_reason(&warning.message);
+                break;
+            }
             if write_budget
                 .as_mut()
                 .is_some_and(|budget| !budget.reserve())
@@ -1593,6 +1633,12 @@ impl RunManager {
             }
             let window_start = handle.cycle_target.map(|_| handle.telemetry_count());
             let progress = self.run_cycle(&handle, &plan.modules, &params, cycle).await;
+            if let Some(warning) = allocation
+                .as_ref()
+                .and_then(|initial| allocation_change(initial, &CpuAllocation::current()))
+            {
+                handle.stop_with_reason(&warning.message);
+            }
             if let Some(start) = window_start {
                 cycle_windows.push(CycleWindow {
                     cycle,
@@ -1849,6 +1895,7 @@ impl RunManager {
     fn spawn_telemetry(
         &self,
         handle: Arc<RunHandle>,
+        allocation: Option<CpuAllocation>,
         host: HostView,
     ) -> tokio::task::JoinHandle<()> {
         // Recorded before the task starts, not inside it: a short run could
@@ -1882,7 +1929,14 @@ impl RunManager {
                     series.push(snapshot.clone());
                 }
 
-                let verdict = watchdog.check(&handle, &snapshot);
+                let verdict = match watchdog.check(&handle, &snapshot) {
+                    abort @ Some(WatchdogVerdict::Abort(_)) => abort,
+                    other => allocation
+                        .as_ref()
+                        .and_then(|initial| allocation_change(initial, &sampler.cpu_allocation()))
+                        .map(WatchdogVerdict::Abort)
+                        .or(other),
+                };
                 // Include the sample that caused a stop in the signed event prefix.
                 let module = handle.current_module.read().ok().and_then(|m| m.clone());
                 handle.emit(Event::ModuleTelemetry(TelemetryEvent {
@@ -2390,6 +2444,42 @@ mod tests {
         assert!(matches!(&events.last().unwrap().event,
             Event::RunCompleted(end) if end.state == RunState::Failed));
         std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[test]
+    fn endurance_freezes_workers_and_detects_allocation_changes() {
+        let mut inventory = Inventory::collect();
+        inventory.cpu.logical_cpus = 8;
+        let plan = RunPlan::resolve(
+            &Registry::builtin(),
+            Profile::Endurance,
+            Some(vec![ModuleId::new("cpu.mixed").unwrap()]),
+            Some(2),
+        )
+        .unwrap();
+        let params = plan.parameters(None, &inventory);
+        assert_eq!(params.threads, 8);
+        inventory.cpu.logical_cpus = 2;
+        assert_eq!(params.effective_threads(), 8);
+        let original = CpuAllocation {
+            quota: Some(1.75),
+            affinity: Some(vec![1, 2]),
+        };
+        let mut now = original.clone();
+        assert!(allocation_change(&original, &now).is_none());
+        now.quota = Some(1.25);
+        assert!(allocation_change(&original, &now)
+            .unwrap()
+            .message
+            .contains("1.25 CPUs"));
+        now.quota = None;
+        assert!(allocation_change(&original, &now).is_some());
+        now.quota = original.quota;
+        now.affinity = Some(vec![3, 4]);
+        assert!(allocation_change(&original, &now)
+            .unwrap()
+            .message
+            .contains("affinity"));
     }
 
     #[test]

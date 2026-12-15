@@ -57,12 +57,13 @@ test('one usable record still prints and missing totals stay unranked', t => {
 });
 
 test('module coverage distinguishes missing checks from zero and follows both records', t => {
-  const a = { ...run('a'), checked: 0, unknown: 5, incomplete: 6, unattempted: 0, unverified: 5 };
+  const a = { ...run('a'), checked: 0, unknown: 5, incomplete: 6, unattempted: 0, unverified: 5, changed: 2 };
   const b = { ...run('b'), checked: null };
   const { get } = page(t, [a, b]);
   const evidence = () => get('evidence').textContent;
   assert.match(evidence(), /0 checked, 5 unknown contract, 6 incomplete, 0 unattempted/);
   assert.match(evidence(), /without verified comparison facts · 5/);
+  assert.match(evidence(), /changed settings across cycles · 2/);
   assert.doesNotMatch(evidence(), /unavailable/);
   get('pair').click();
   assert.match(evidence(), /5 unknown contract.*B · PARTIAL.*contract coverage unavailable/);

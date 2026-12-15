@@ -297,9 +297,18 @@ pub(crate) fn live_memory() -> io::Result<Memory> {
     Layout::current()?.memory()
 }
 
-pub(crate) fn cpu_stat() -> Option<PathBuf> {
-    let tree = Layout::current().ok()?.visible("cpu").ok()??;
-    (tree.version == Version::V2).then(|| tree.leaf.join("cpu.stat"))
+/// Resolve the quota and v2 counter source from the same membership snapshot.
+pub(crate) fn cpu_observation() -> (Option<f64>, Option<PathBuf>) {
+    let Some(tree) = Layout::current()
+        .ok()
+        .and_then(|l| l.visible("cpu").ok())
+        .flatten()
+    else {
+        return (None, None);
+    };
+    let limit = cpu_bounds(&tree, control).ok().flatten();
+    let stat = (tree.version == Version::V2).then(|| tree.leaf.join("cpu.stat"));
+    (limit, stat)
 }
 
 #[cfg(test)]

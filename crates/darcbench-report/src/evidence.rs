@@ -20,6 +20,8 @@ pub struct EvidenceCounts {
     pub unknown_contract_modules: usize,
     /// Completed or degraded results without a fully bound comparison record.
     pub missing_comparability_records: usize,
+    /// Distinct modules whose bound workload facts differ across cycles.
+    pub changed_comparability_modules: usize,
     /// Failed or cancelled attempts, irrespective of workload version.
     pub incomplete_modules: usize,
     /// Explicitly skipped modules and unstarted slots in an interrupted pass.
@@ -36,7 +38,9 @@ impl EvidenceCounts {
     }
 
     pub fn comparison_facts_checked(&self) -> bool {
-        self.all_contracts_checked() && self.missing_comparability_records == 0
+        self.all_contracts_checked()
+            && self.missing_comparability_records == 0
+            && self.changed_comparability_modules == 0
     }
 }
 
@@ -91,30 +95,9 @@ pub(crate) fn check_bundle(
         bundle.run.profile,
         bundle.run.workload_profile,
     )?;
-    let environment = bundle.comparison_environment();
-    for (module_index, module) in bundle.modules.iter().enumerate() {
-        if !matches!(
-            module.status,
-            ModuleStatus::Completed | ModuleStatus::Degraded
-        ) {
-            continue;
-        }
-        if comparability_keys(module.module.id.as_str(), &module.module.version).is_none() {
-            counts.missing_comparability_records += 1;
-            continue;
-        }
-        match crate::bundle::bound_comparability_record(module, &bundle.meta, &environment) {
-            Ok(Some(_)) => {}
-            Ok(None) => counts.missing_comparability_records += 1,
-            Err(_) => {
-                return Err(InconsistentMetric {
-                    module_index,
-                    metric_index: 0,
-                    field: "context.darcbench.comparability",
-                })
-            }
-        }
-    }
+    let (missing, changed) = comparison_coverage(bundle)?;
+    counts.missing_comparability_records = missing;
+    counts.changed_comparability_modules = changed.len();
     let width = bundle.run.modules.len();
     if width != 0 {
         // A cancellation can arrive before the first module or immediately
@@ -128,6 +111,50 @@ pub(crate) fn check_bundle(
         counts.unattempted_modules += cycles.saturating_mul(width) - bundle.modules.len();
     }
     Ok(counts)
+}
+
+/// A changing configuration can faithfully describe a signed run. Keep its
+/// historical arithmetic reproducible and withhold comparison eligibility.
+pub(crate) fn comparison_coverage(
+    bundle: &crate::Bundle,
+) -> Result<(usize, BTreeSet<&str>), InconsistentMetric> {
+    let environment = bundle.comparison_environment();
+    let mut missing = 0;
+    let mut fingerprints = std::collections::BTreeMap::new();
+    let mut changed = BTreeSet::new();
+    for (module_index, module) in bundle.modules.iter().enumerate() {
+        if !matches!(
+            module.status,
+            ModuleStatus::Completed | ModuleStatus::Degraded
+        ) {
+            continue;
+        }
+        let id = module.module.id.as_str();
+        if comparability_keys(id, &module.module.version).is_none() {
+            missing += 1;
+            continue;
+        }
+        match crate::bundle::bound_comparability_record(module, &bundle.meta, &environment) {
+            Ok(Some(record)) => {
+                if fingerprints
+                    .entry(id)
+                    .or_insert_with(|| record.fingerprint.clone())
+                    != &record.fingerprint
+                {
+                    changed.insert(id);
+                }
+            }
+            Ok(None) => missing += 1,
+            Err(_) => {
+                return Err(InconsistentMetric {
+                    module_index,
+                    metric_index: 0,
+                    field: "context.darcbench.comparability",
+                })
+            }
+        }
+    }
+    Ok((missing, changed))
 }
 
 /// Immutable fact lists from the first signed workload-profile contract.
@@ -3678,6 +3705,55 @@ pub(crate) mod io_tests {
             verify(&mut b).unwrap_err().field,
             "context.darcbench.comparability"
         );
+    }
+
+    #[test]
+    fn a_changed_configuration_preserves_signed_arithmetic_but_precludes_comparison() {
+        let mut b = endurance_bundle(4);
+        b.modules
+            .retain(|m| m.module.id.as_str() != "memory.bandwidth");
+        b.run
+            .modules
+            .retain(|m| m.id.as_str() != "memory.bandwidth");
+        let env = b.comparison_environment();
+        let missing =
+            crate::bundle::attach_comparability_records(&mut b.modules, &b.meta, &env, &|id| {
+                let version = if id.as_str() == "cpu.mixed" {
+                    "1.1.1"
+                } else {
+                    "3.0.0"
+                };
+                comparability_keys(id.as_str(), version)
+                    .unwrap()
+                    .iter()
+                    .map(|k| k.to_string())
+                    .collect()
+            });
+        assert!(missing.is_empty(), "{missing:?}");
+        // The fixture falls back to buffered I/O in cycle zero.
+        b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+        b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+        let verified = crate::verify_offline(&b);
+        let counts = verified.evidence.unwrap();
+        assert!(counts.all_contracts_checked());
+        assert_eq!(counts.missing_comparability_records, 0);
+        assert_eq!(counts.changed_comparability_modules, 1);
+        assert!(!counts.comparison_facts_checked());
+        assert_eq!(verified.recomputation_matched, Some(true));
+        assert_eq!(verified.signature_valid, Some(true));
+        assert!(b.scores.sustained.is_some());
+        let diagnostics = crate::performance_diagnostics(&b);
+        assert_eq!(diagnostics.changed_modules, ["storage.mixed"]);
+        assert!(diagnostics.aggregate_retention.is_none());
+        for m in diagnostics.metrics {
+            assert!(m.aggregate_without_metric.is_none());
+            if m.key.starts_with("storage.mixed/") {
+                assert!(!m.consistent_series && m.retention.is_none() && m.spread.is_none());
+            } else {
+                assert!(m.consistent_series && m.retention.is_some());
+            }
+        }
+        assert!(crate::html::render(&b).contains("Workload settings changed between cycles"));
     }
 
     #[test]

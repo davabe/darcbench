@@ -174,6 +174,20 @@ pub fn render(bundle: &Bundle) -> String {
     }
     html.push_str("</div></section>");
 
+    let diagnostics = (checked.evidence.is_ok()
+        && (!bundle.modules.is_empty() || !bundle.run.modules.is_empty()))
+    .then(|| crate::performance_diagnostics(bundle));
+    if let Some(report) = diagnostics
+        .as_ref()
+        .filter(|d| !d.changed_modules.is_empty())
+    {
+        html.push_str(&format!(
+            r#"<p class="banner warn-banner"><strong>Workload settings changed between cycles.</strong>
+            Affected modules &middot; {}. The signed figures combine different configurations.
+            They cannot establish how much performance the server retained.</p>"#,
+            escape(&report.changed_modules.join(", ")),
+        ));
+    }
     // --- sustained performance ----------------------------------------------
     //
     // Placed above the verdict rather than beside the telemetry, because on a
@@ -237,8 +251,8 @@ pub fn render(bundle: &Bundle) -> String {
         html.push_str("</section>");
     }
 
-    if checked.evidence.is_ok() && (!bundle.modules.is_empty() || !bundle.run.modules.is_empty()) {
-        render_diagnostics(&mut html, &crate::performance_diagnostics(bundle));
+    if let Some(report) = diagnostics {
+        render_diagnostics(&mut html, &report);
     }
 
     if let Some(reason) = &bundle.run.stopped_because {
@@ -303,11 +317,12 @@ pub fn render(bundle: &Bundle) -> String {
             <li>Module coverage across all passes &middot; {} contracts checked, {} unknown,
             {} incomplete attempts, {} skipped or unstarted. An unknown contract permits
             general consistency checks only.</li>
-            <li>{} completed or degraded modules lack verified comparison facts.</li>",
+            <li>{} completed or degraded results lack verified comparison facts.
+            {} modules changed settings across cycles.</li>",
             counts.sampled_metrics, counts.summary_only_metrics,
             counts.contract_checked_modules, counts.unknown_contract_modules,
             counts.incomplete_modules, counts.unattempted_modules,
-            counts.missing_comparability_records,
+            counts.missing_comparability_records, counts.changed_comparability_modules,
         ));
     }
     html.push_str(&format!(
