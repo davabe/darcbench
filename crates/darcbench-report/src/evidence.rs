@@ -27,6 +27,8 @@ pub struct EvidenceCounts {
     pub missing_comparability_records: usize,
     /// Distinct modules whose bound workload facts differ across cycles.
     pub changed_comparability_modules: usize,
+    /// Distinct QD1 p99 series with an unresolved measured rank.
+    pub unresolved_storage_tails: usize,
     /// Failed or cancelled attempts, irrespective of workload version.
     pub incomplete_modules: usize,
     /// Explicitly skipped modules and unstarted slots in an interrupted pass.
@@ -46,6 +48,7 @@ impl EvidenceCounts {
         self.all_contracts_checked()
             && self.missing_comparability_records == 0
             && self.changed_comparability_modules == 0
+            && self.unresolved_storage_tails == 0
     }
 }
 
@@ -103,6 +106,7 @@ pub(crate) fn check_bundle(
     let coverage = comparison_coverage(bundle)?;
     counts.missing_comparability_records = coverage.missing_records;
     counts.changed_comparability_modules = coverage.changed.len();
+    counts.unresolved_storage_tails = coverage.unresolved_tails.len();
     let width = bundle.run.modules.len();
     if width != 0 {
         // A cancellation can arrive before the first module or immediately
@@ -123,6 +127,35 @@ pub(crate) struct ComparisonCoverage<'a> {
     pub missing_records: usize,
     pub incomplete: BTreeSet<&'a str>,
     pub changed: BTreeSet<&'a str>,
+    pub unresolved_tails: BTreeSet<&'static str>,
+}
+
+pub(crate) const STORAGE_TAIL_KEYS: [(&str, &str); 2] = [
+    ("random_read_4k.qd1", "latency_read_4k.p99"),
+    ("random_write_4k.qd1", "latency_write_4k.p99"),
+];
+
+/// Inspect the complete rank trace, including series the producer withheld.
+/// A zero duration supplies no positive denominator for a latency ratio.
+pub(crate) fn unresolved_storage_tails(
+    m: &ModuleResult,
+) -> impl Iterator<Item = &'static str> + '_ {
+    STORAGE_TAIL_KEYS
+        .into_iter()
+        .filter_map(move |(shape, key)| {
+            if m.module.id.as_str() != "storage.mixed"
+                || !matches!(m.module.version.as_str(), "3.0.0" | "3.1.0")
+            {
+                return None;
+            }
+            let row = m.context.get("io_counts")?.get(shape)?;
+            let zero = row
+                .get("tail_observations")?
+                .as_array()?
+                .iter()
+                .any(|p| p.get("p99_ms").and_then(serde_json::Value::as_f64) == Some(0.0));
+            zero.then_some(key)
+        })
 }
 
 /// A changing configuration can faithfully describe a signed run. Keep its
@@ -141,6 +174,9 @@ pub(crate) fn comparison_coverage(
             continue;
         }
         let id = module.module.id.as_str();
+        coverage
+            .unresolved_tails
+            .extend(unresolved_storage_tails(module));
         let binding = if comparability_keys(id, &module.module.version).is_some() {
             crate::bundle::bound_comparability_record(module, &bundle.meta, &environment)
         } else {
@@ -4573,6 +4609,51 @@ pub(crate) mod io_tests {
             warn(&mut m, Some(&key), WarningCode::HighVariance);
             inspect(&m).unwrap();
         }
+    }
+
+    #[test]
+    fn unresolved_storage_ranks_are_retained_but_cannot_qualify_a_comparison() {
+        let key = "latency_read_4k.p99";
+        let mut m = quantile_fixture(100);
+        let rows = &mut m.context["io_counts"]["random_read_4k.qd1"]["tail_observations"];
+        for row in rows.as_array_mut().unwrap() {
+            row["p99_ms"] = json!(0.0);
+            row["less"] = json!(0);
+            row["equal"] = json!(100);
+            row["sum_ms"] = json!(0.0);
+            for q in row["quantiles"].as_array_mut().unwrap() {
+                q["value_ms"] = json!(0.0);
+                q["less"] = json!(0);
+                q["equal"] = json!(100);
+            }
+        }
+        *m.metrics
+            .iter_mut()
+            .find(|metric| metric.key == key)
+            .unwrap() = constant(key, "ms", 0.0, 100.0, false);
+        let mut b = quick_bundle(m);
+        bind_cycles(&mut b);
+        b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+        assert!(b
+            .scores
+            .unreferenced_metrics
+            .contains(&format!("storage.mixed/{key}")));
+        b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+        let verified = crate::verify_offline(&b);
+        assert_eq!(verified.signature_valid, Some(true));
+        assert_eq!(verified.recomputation_matched, Some(true));
+        let counts = verified.evidence.unwrap();
+        assert_eq!(counts.unresolved_storage_tails, 1);
+        assert!(!counts.comparison_facts_checked());
+        assert!(verified.verdict.reasons.iter().any(|reason|
+            matches!(reason, darcbench_protocol::VerdictReason::ModuleDegraded { reason, .. }
+                if reason.contains("timer resolution"))));
+        let report = crate::performance_diagnostics(&b);
+        let read = &report.cycles[0].storage_tails[0];
+        assert!(read.published && read.p99_ms.is_none());
+        assert!(read.p50_ms.is_none() && read.p95_ms.is_none());
+        assert!(report.cycles[0].storage_tails[1].p99_ms.is_some());
+        assert!(crate::html::render(&b).contains("below timer resolution"));
     }
 
     #[test]

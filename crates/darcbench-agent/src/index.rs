@@ -712,6 +712,13 @@ impl RunIndex {
                 problems.push(format!("The {side} failed independent validation."));
             } else if validation
                 .evidence
+                .is_ok_and(|counts| counts.unresolved_storage_tails != 0)
+            {
+                problems.push(format!(
+                    "The {side} contains QD1 p99 observations below timer resolution."
+                ));
+            } else if validation
+                .evidence
                 .is_ok_and(|counts| counts.changed_comparability_modules != 0)
             {
                 problems.push(format!(

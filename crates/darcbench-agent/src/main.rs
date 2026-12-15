@@ -1401,6 +1401,7 @@ fn verify(
             "unknown_contract_modules": counts.unknown_contract_modules,
             "missing_comparability_records": counts.missing_comparability_records,
             "changed_comparability_modules": counts.changed_comparability_modules,
+            "unresolved_storage_tails": counts.unresolved_storage_tails,
             "incomplete_modules": counts.incomplete_modules,
             "unattempted_modules": counts.unattempted_modules,
         }),
@@ -1468,6 +1469,12 @@ fn verify(
                     "  comparison       {} results lack verified facts, {} modules changed across cycles",
                     counts.missing_comparability_records, counts.changed_comparability_modules
                 );
+                if counts.unresolved_storage_tails > 0 {
+                    println!(
+                        "  storage          {} QD1 p99 series below timer resolution",
+                        counts.unresolved_storage_tails
+                    );
+                }
             }
             Err(error) => println!("  evidence         {}", style.red(&error.to_string())),
         }

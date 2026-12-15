@@ -339,6 +339,13 @@ pub fn render(bundle: &Bundle) -> String {
             counts.incomplete_modules, counts.unattempted_modules,
             counts.missing_comparability_records, counts.changed_comparability_modules,
         ));
+        if counts.unresolved_storage_tails != 0 {
+            html.push_str(&format!(
+                "<li>QD1 p99 series with a measured rank below timer resolution &middot; {}.
+                These observations remain in the raw data and cannot support a comparison.</li>",
+                counts.unresolved_storage_tails,
+            ));
+        }
     }
     html.push_str(&format!(
         "</ul><p class=\"note\">Checked with {}. The bundle records {:?} under {}.</p></section>",
@@ -646,8 +653,9 @@ fn render_tail_depth(html: &mut String, report: &crate::PerformanceDiagnostics) 
     html.push_str(
         r#"<details open><summary>Latency in milliseconds and p99 rank</summary>
         <p>Each value is the median of per-repetition nearest ranks. A dash
-        means the version lacks this diagnostic or the repetition had too few
-        operations. The minimum sizes for p50, p95, p99 and p99.9 are 2, 20, 100 and 1,000.
+        means the version lacks this diagnostic, a rank fell below the clock
+        resolution or the repetition had too few operations. The minimum sizes
+        for p50, p95, p99 and p99.9 are 2, 20, 100 and 1,000.
         One position above a rank gives little information about the tail.
         Ranks start at one and higher positions can contain tied values.
         Synchronous jobs count software

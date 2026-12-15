@@ -215,65 +215,64 @@ fn short_retention(points: &[Point], direction: Direction) -> Option<f64> {
 }
 
 fn storage_tails(module: &ModuleResult) -> impl Iterator<Item = StorageTail> + '_ {
-    [
-        ("random_read_4k.qd1", "latency_read_4k.p99"),
-        ("random_write_4k.qd1", "latency_write_4k.p99"),
-    ]
-    .into_iter()
-    .filter_map(move |(shape, key)| {
-        if module.module.id.as_str() != "storage.mixed"
-            || !matches!(module.module.version.as_str(), "3.0.0" | "3.1.0")
-        {
-            return None;
-        }
-        let counts = module.context.get("io_counts")?.get(shape)?;
-        let synchronous_jobs = counts.get("synchronous_jobs")?.as_u64()?;
-        let operations_per_repetition = counts.get("operations_per_repetition")?.as_u64()?;
-        let p99_rank = counts.get("p99_rank")?.as_u64()?;
-        // ceil(0.99 n) = n - floor(n / 100), without overflow on untrusted input.
-        let positions_above_rank = operations_per_repetition / 100;
-        if operations_per_repetition == 0
-            || synchronous_jobs != 1
-            || p99_rank != operations_per_repetition - positions_above_rank
-        {
-            return None;
-        }
-        let p99_ms = module
-            .metric(key)
-            .filter(|_| operations_per_repetition >= 100)
-            .map(|metric| metric.value);
-        let diagnostic = |level: u64, minimum| {
-            if module.module.version != "3.1.0" || operations_per_repetition < minimum {
+    crate::evidence::STORAGE_TAIL_KEYS
+        .into_iter()
+        .filter_map(move |(shape, key)| {
+            if module.module.id.as_str() != "storage.mixed"
+                || !matches!(module.module.version.as_str(), "3.0.0" | "3.1.0")
+            {
                 return None;
             }
-            let rows = counts.get("tail_observations")?.as_array()?;
-            let values = rows
-                .iter()
-                .map(|row| {
-                    row.get("quantiles")?
-                        .as_array()?
-                        .iter()
-                        .find(|q| q.get("permille").and_then(|v| v.as_u64()) == Some(level))?
-                        .get("value_ms")?
-                        .as_f64()
-                        .filter(|v| v.is_finite() && *v >= 0.0)
-                })
-                .collect::<Option<Vec<_>>>()?;
-            median(values)
-        };
-        Some(StorageTail {
-            key,
-            synchronous_jobs,
-            operations_per_repetition,
-            p99_rank,
-            positions_above_rank,
-            published: p99_ms.is_some(),
-            p50_ms: diagnostic(500, 2),
-            p95_ms: diagnostic(950, 20),
-            p99_ms,
-            p999_ms: diagnostic(999, 1000),
+            let counts = module.context.get("io_counts")?.get(shape)?;
+            let synchronous_jobs = counts.get("synchronous_jobs")?.as_u64()?;
+            let operations_per_repetition = counts.get("operations_per_repetition")?.as_u64()?;
+            let p99_rank = counts.get("p99_rank")?.as_u64()?;
+            // ceil(0.99 n) = n - floor(n / 100), without overflow on untrusted input.
+            let positions_above_rank = operations_per_repetition / 100;
+            if operations_per_repetition == 0
+                || synchronous_jobs != 1
+                || p99_rank != operations_per_repetition - positions_above_rank
+            {
+                return None;
+            }
+            let published = module
+                .metric(key)
+                .filter(|_| operations_per_repetition >= 100);
+            let p99_ms = published
+                .filter(|_| !crate::evidence::unresolved_storage_tails(module).any(|k| k == key))
+                .map(|metric| metric.value);
+            let diagnostic = |level: u64, minimum| {
+                if module.module.version != "3.1.0" || operations_per_repetition < minimum {
+                    return None;
+                }
+                let rows = counts.get("tail_observations")?.as_array()?;
+                let values = rows
+                    .iter()
+                    .map(|row| {
+                        row.get("quantiles")?
+                            .as_array()?
+                            .iter()
+                            .find(|q| q.get("permille").and_then(|v| v.as_u64()) == Some(level))?
+                            .get("value_ms")?
+                            .as_f64()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                median(values)
+            };
+            Some(StorageTail {
+                key,
+                synchronous_jobs,
+                operations_per_repetition,
+                p99_rank,
+                positions_above_rank,
+                published: published.is_some(),
+                p50_ms: diagnostic(500, 2),
+                p95_ms: diagnostic(950, 20),
+                p99_ms,
+                p999_ms: diagnostic(999, 1000),
+            })
         })
-    })
 }
 
 fn cycle_diagnostics(
@@ -356,9 +355,9 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
     // also shows measured points in cycles that missed a different module.
     let sustained = sustained::analyse(&bundle.modules);
     let coverage = crate::evidence::comparison_coverage(bundle);
-    let aggregate_comparable = coverage
-        .as_ref()
-        .is_ok_and(|c| c.changed.is_empty() && c.incomplete.is_empty());
+    let aggregate_comparable = coverage.as_ref().is_ok_and(|c| {
+        c.changed.is_empty() && c.incomplete.is_empty() && c.unresolved_tails.is_empty()
+    });
     // One sum in the scorer's stable key order keeps this linear in the
     // number of metrics. Hold the observed module basket and windows fixed.
     let sensitivity = sustained
@@ -378,7 +377,9 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             .and_then(|model| model.reference.get(first.module.id.as_str(), &metric.key));
         let consistent_series = coverage.as_ref().is_ok_and(|c| {
             let id = first.module.id.as_str();
-            !c.changed.contains(id) && (!across_cycles || !c.incomplete.contains(id))
+            !c.changed.contains(id)
+                && (!across_cycles || !c.incomplete.contains(id))
+                && !(id == "storage.mixed" && c.unresolved_tails.contains(metric.key.as_str()))
         }) && anchor.is_none_or(|a| a.direction == metric.direction)
             && entries.iter().all(|(m, k)| {
                 m.module.version == first.module.version
