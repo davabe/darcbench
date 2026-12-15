@@ -215,6 +215,10 @@ pub(crate) fn planned_state_dir(state_dir: &Path) -> Result<&Path, StateDirError
     reject_repository(state_dir)?;
     validate_layout(state_dir)?;
     check_directory_access(state_dir)?;
+    let key = state_dir.join("agent.key");
+    if key.try_exists()? {
+        darcbench_report::AgentKey::check_file(&key).map_err(|_| StateDirError::Untrusted(key))?;
+    }
     for name in ["runs", "scratch"] {
         let path = state_dir.join(name);
         if path.try_exists()? {
@@ -514,6 +518,26 @@ mod tests {
             planned_state_dir(&shared.join("state")),
             Err(StateDirError::Untrusted(_))
         ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn planning_checks_the_key_without_creating_or_replacing_it() {
+        let root = temporary_state_dir("preview-key");
+        let key = root.join("agent.key");
+        assert!(planned_state_dir(&root).is_ok());
+        assert!(!key.exists());
+        new_private_file(&key).unwrap().write_all(&[1; 31]).unwrap();
+        assert!(planned_state_dir(&root).is_err());
+        assert_eq!(std::fs::read(&key).unwrap(), [1; 31]);
+        std::fs::write(&key, [2; 32]).unwrap();
+        assert!(planned_state_dir(&root).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(planned_state_dir(&root).is_err());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

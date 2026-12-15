@@ -1478,6 +1478,7 @@ impl RunManager {
                 "modules.known".into(),
                 "state.directory".into(),
                 "storage.free_space".into(),
+                "storage.results_space".into(),
                 "storage.scratch_space".into(),
                 "system.load".into(),
                 "system.production".into(),

@@ -29,12 +29,13 @@ const BUSY_LOAD_PER_CPU: f64 = 0.70;
 /// the operator rather than passing silently.
 const MEMORY_DISCLOSE_SHARE: f64 = 0.10;
 
-/// State and scratch may reside on different mounts. Check the state
-/// reserve independently. The storage workload additionally enforces its
+/// State, runs and scratch may reside on three different mounts.
+/// The storage workload additionally enforces its
 /// one-eighth rule against the scratch filesystem, including on first use.
 fn check_space(
     findings: &mut Vec<PreflightFinding>,
     state_free: Option<u64>,
+    results_free: Option<u64>,
     scratch_free: Option<u64>,
     scratch_required: u64,
     storage: Option<storage_mixed::Plan>,
@@ -43,8 +44,15 @@ fn check_space(
         findings.push(PreflightFinding {
             check: "storage.free_space".into(),
             severity: Severity::Error,
-            message: "Cannot confirm the required 2 GiB reserve for agent state and results."
-                .into(),
+            message: "Cannot confirm the required 2 GiB reserve for agent state.".into(),
+            blocking: true,
+        });
+    }
+    if results_free.is_none_or(|bytes| bytes < MIN_FREE_BYTES) {
+        findings.push(PreflightFinding {
+            check: "storage.results_space".into(),
+            severity: Severity::Error,
+            message: "Cannot confirm the required 2 GiB reserve on the results filesystem.".into(),
             blocking: true,
         });
     }
@@ -257,6 +265,9 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
         check_space(
             &mut findings,
             darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(dir),
+            darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(
+                &dir.join("runs"),
+            ),
             scratch_free,
             estimated_bytes_written,
             storage,
@@ -265,7 +276,7 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
         findings.push(PreflightFinding {
             check: "state.directory".into(),
             severity: Severity::Error,
-            message: "Cannot use the state directory. Choose a dedicated writable subdirectory with an absolute path. Check ownership, permissions, links and unexpected entries. Space estimates are provisional.".into(),
+            message: "Cannot use the state directory. Choose a dedicated writable subdirectory with an absolute path. Check ownership, permissions, the private signing key, links and unexpected entries. Space estimates are provisional.".into(),
             blocking: true,
         });
     }
@@ -861,6 +872,7 @@ mod tests {
             check_space(
                 &mut findings,
                 state,
+                Some(3 * gib),
                 scratch,
                 plan.fixture_bytes,
                 Some(plan),
@@ -869,8 +881,15 @@ mod tests {
             assert!(findings.iter().all(|f| f.blocking));
         }
         let mut findings = Vec::new();
-        check_space(&mut findings, Some(3 * gib), None, 0, None);
+        check_space(&mut findings, Some(3 * gib), Some(2 * gib), None, 0, None);
         assert!(findings.is_empty());
+        for runs in [None, Some(2 * gib - 1)] {
+            findings.clear();
+            check_space(&mut findings, Some(20 * gib), runs, Some(20 * gib), 0, None);
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].check, "storage.results_space");
+            assert!(findings[0].blocking);
+        }
     }
 
     #[test]

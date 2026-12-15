@@ -77,23 +77,21 @@ impl AgentKey {
         })
     }
 
-    /// Load a single, private key. Inspect the opened descriptor so a changed
-    /// path cannot invalidate the ownership, size or file type checks.
-    pub fn load(path: &std::path::Path) -> Result<Self, SigningError> {
-        use std::io::Read;
-
+    /// Inspect the opened descriptor so a path change cannot invalidate
+    /// the ownership, size or file type checks.
+    fn open_checked(path: &std::path::Path) -> Result<std::fs::File, SigningError> {
         let io_err = |source: std::io::Error| SigningError::KeyIo {
             path: path.display().to_string(),
             source,
         };
         #[cfg(unix)]
-        let mut file = {
+        let file = {
             use rustix::fs::{open, Mode, OFlags};
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
             std::fs::File::from(open(path, flags, Mode::empty()).map_err(|e| io_err(e.into()))?)
         };
         #[cfg(not(unix))]
-        let mut file = std::fs::File::open(path).map_err(io_err)?;
+        let file = std::fs::File::open(path).map_err(io_err)?;
         let metadata = file.metadata().map_err(io_err)?;
         if !metadata.is_file() || metadata.len() != 32 {
             return Err(SigningError::MalformedKey {
@@ -114,8 +112,25 @@ impl AgentKey {
                 )));
             }
         }
+        Ok(file)
+    }
+
+    /// Validate an existing key for preflight without reading its contents.
+    pub fn check_file(path: &std::path::Path) -> Result<(), SigningError> {
+        Self::open_checked(path).map(drop)
+    }
+
+    /// Load one private key. The descriptor is checked again at use time.
+    pub fn load(path: &std::path::Path) -> Result<Self, SigningError> {
+        use std::io::Read;
+
+        let mut file = Self::open_checked(path)?;
         let mut seed = [0u8; 32];
-        file.read_exact(&mut seed).map_err(io_err)?;
+        file.read_exact(&mut seed)
+            .map_err(|source| SigningError::KeyIo {
+                path: path.display().to_string(),
+                source,
+            })?;
         Ok(Self {
             signing: SigningKey::from_bytes(&seed),
         })
