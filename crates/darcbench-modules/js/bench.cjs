@@ -122,6 +122,7 @@ function prepareModules(count) {
       `function step${i}(x) { let a = x; for (const v of table) { a = (a * 33 + v) >>> 0; } return a; }`,
       `module.exports = { step${i}, size: table.length };`,
     ].join('\n');
+    if (Buffer.byteLength(body) > 1024) throw new Error('module source exceeds 1 KiB');
     fs.writeFileSync(file, body, { mode: 0o600 });
     files.push(file);
   }
@@ -280,10 +281,16 @@ async function main() {
     process.exit(2);
   }
   const name = String(argv[2]);
-  const iterations = Number.parseInt(argv[3], 10);
-  if (!Number.isFinite(iterations) || iterations < 1) {
+  const iterations = Number(argv[3]);
+  if (!Number.isSafeInteger(iterations) || iterations < 1) {
     emit({ kind: 'error', message: 'iteration count must be positive' });
     process.exit(2);
+  }
+
+  if (name === 'async_fileio' && iterations > 8192) {
+    emit({ kind: 'error', message: 'file I/O exceeds the 32 MiB invocation limit' });
+    process.exitCode = 2;
+    return;
   }
 
   // `hrtime.bigint` rather than `Date.now`: it is monotonic, so a clock

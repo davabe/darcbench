@@ -53,13 +53,13 @@
 //! - **Anything about a PHP that is not on the machine.** No PHP means the
 //!   module fails with a stated precondition rather than reporting zeroes.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
-use darcbench_protocol::stats::{metric_outlier_indices, summarize};
+use crate::registry::MetricSpec;
+use darcbench_protocol::metrics::{Warning, WarningCode};
 use darcbench_protocol::ModuleId;
 
-use crate::harness::{calibrate_with, time_reps};
+use crate::harness::try_calibrate_with;
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
     RepetitionPolicy, SafetyClass,
@@ -67,11 +67,28 @@ use crate::module::{
 use crate::runtime_exec::{self, ScriptFile};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "1.0.1";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
 pub const MODULE_ID: &str = "php.runtime";
+
+const STARTUP: MetricSpec = MetricSpec::lower("startup.cold", "ms");
+
+impl Workload {
+    const fn metric(&self) -> MetricSpec {
+        MetricSpec::higher(self.key, "ops/s")
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn metric_specs() -> Vec<MetricSpec> {
+    WORKLOADS
+        .iter()
+        .map(Workload::metric)
+        .chain([STARTUP])
+        .collect()
+}
 
 /// The workload script, compiled into the binary.
 ///
@@ -225,12 +242,10 @@ impl PhpRuntime {
                 // One small script, rewritten each run.
                 max_bytes_written: 64 * 1024,
                 max_network_bytes: 0,
-                cleanup: "The workload script is removed from the scratch directory when the \
-                          module returns, on every path including cancellation and an error. It \
-                          is not removed on a panic, because the release profile sets \
-                          `panic = \"abort\"` and destructors do not run on abort; the next run \
-                          removes it before writing its own. No configuration is read or altered \
-                          and no PHP process outlives the run."
+                cleanup: "Each invocation of the module owns a private scratch directory. The agent \
+                          stops the runtime process group and removes the directory on return, error \
+                          or cancellation. A process abort or power loss can leave a private directory \
+                          that subsequent runs never reuse."
                     .into(),
                 validation: vec![
                     "The interpreter must be at an allow-listed path that is root-owned and \
@@ -291,6 +306,12 @@ impl PhpRuntime {
 }
 
 impl BenchmarkModule for PhpRuntime {
+    fn estimated_peak_memory_bytes(&self, _params: &ModuleParams) -> u64 {
+        // One CLI interpreter at a time. Allow headroom for loaded extensions.
+        // The host's own PHP configuration is outside the agent's control.
+        128 << 20
+    }
+
     fn manifest(&self) -> &ModuleManifest {
         &self.manifest
     }
@@ -318,6 +339,9 @@ impl BenchmarkModule for PhpRuntime {
         params: &ModuleParams,
         reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
+        if reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
         let (interpreter, rejections) = runtime_exec::discover(PHP_CANDIDATES);
         let Some(interpreter) = interpreter else {
             let refused = rejections
@@ -347,38 +371,12 @@ impl BenchmarkModule for PhpRuntime {
             )
         })?;
         let script = ScriptFile::write(scratch, SCRIPT_NAME, BENCH_PHP)?;
-        let script_path = script.path.display().to_string();
-
-        // --- disclosure -----------------------------------------------------
-        //
-        // Before any measurement, because a number whose runtime cannot be
-        // described is not a number anyone can compare - and because a PHP that
-        // cannot even run `describe` will not produce a usable measurement
-        // either, and should fail here with a readable reason.
-        let described = runtime_exec::run(
-            &interpreter,
-            &[&script_path, "describe"],
-            INVOCATION_TIMEOUT,
-        )
-        .map_err(|error| {
-            ModuleError::Precondition(format!("PHP could not be interrogated: {error}"))
-        })?;
-        if !described.succeeded() {
-            return Err(ModuleError::Precondition(format!(
-                "`{} {script_path} describe` exited with {:?}: {}",
-                interpreter.path.display(),
-                described.status,
-                described.stderr.trim()
-            )));
-        }
-        let description: serde_json::Value =
-            parse_last_line(&described.stdout).ok_or_else(|| {
-                ModuleError::Precondition(format!(
-                    "PHP produced no usable description. Its output was: {}",
-                    described.stdout.trim()
-                ))
-            })?;
-
+        let invocation =
+            runtime_exec::Invocation::new(&interpreter, &script, INVOCATION_TIMEOUT, reporter);
+        let description = invocation.describe(
+            &["version", "sapi", "opcache_jit", "memory_limit"],
+            &["opcache_enabled", "opcache_loaded", "zts", "debug_build"],
+        )?;
         let mut warnings = Vec::new();
         for (rejected, reason) in rejections
             .iter()
@@ -427,6 +425,7 @@ impl BenchmarkModule for PhpRuntime {
         let mut completed_units = 0.0;
         let mut metrics = Vec::new();
         let mut peak_memory = 0u64;
+        let mut password_check = None;
 
         for workload in WORKLOADS {
             if reporter.is_cancelled() {
@@ -434,59 +433,35 @@ impl BenchmarkModule for PhpRuntime {
             }
 
             let measure = |iterations: u64| -> Result<Measurement, ModuleError> {
-                let count = iterations.to_string();
-                let output = runtime_exec::run(
-                    &interpreter,
-                    &[&script_path, workload.arg, &count],
-                    INVOCATION_TIMEOUT,
-                )
-                .map_err(|error| ModuleError::Workload(error.to_string()))?;
-                if !output.succeeded() {
-                    return Err(ModuleError::Workload(format!(
-                        "`{}` exited with {:?}: {}",
-                        workload.arg,
-                        output.status,
-                        output.stderr.trim()
-                    )));
+                let measurement: Measurement = invocation.measure(workload.arg, iterations)?;
+                // The script folds the length and both cost digits into the
+                // checksum. A consistently wrong cost can still be repeatable.
+                if workload.arg == "hash_password"
+                    && measurement.checksum
+                        != iterations as i64 * (60 + 256 * i64::from(b'0') + i64::from(b'8'))
+                {
+                    return Err(ModuleError::Workload(
+                        "unexpected bcrypt cost or hash length".into(),
+                    ));
                 }
-                serde_json::from_str(output.stdout.trim()).map_err(|error| {
-                    ModuleError::Workload(format!(
-                        "`{}` produced no usable result: {error}",
-                        workload.arg
-                    ))
-                })
+                Ok(measurement)
             };
-
             // Calibrated on the script's *internal* elapsed time, so process
             // start-up does not enter the search. Otherwise a machine with a
             // slow fork would be calibrated to do less work per repetition and
             // then be reported as slow at PHP, which is a different claim.
-            let mut calibration_error = None;
-            let iterations = calibrate_with(params.target_rep_ms, reporter, |n| {
-                match measure(n) {
-                    Ok(result) => result.elapsed_ms,
-                    Err(error) => {
-                        calibration_error.get_or_insert(error);
-                        // A value above any plausible target stops the search
-                        // immediately rather than letting it grow the workload
-                        // while every invocation fails.
-                        f64::from(u32::MAX)
-                    }
-                }
+            let iterations = try_calibrate_with(params.target_rep_ms, reporter, |n| {
+                measure(n).map(|result| result.elapsed_ms)
             })?;
-            if let Some(error) = calibration_error {
-                return Err(error);
-            }
-
             // The first repetition's checksum is the reference. A later one
             // that differs means the work performed was not the work measured.
             let mut expected_checksum: Option<i64> = None;
             let mut mismatched = false;
-            let outcome = time_reps(
+            let spec = workload.metric();
+            let outcome = invocation.repetitions(
                 params,
-                reporter,
-                workload.key,
-                "ops/s",
+                spec.key,
+                spec.unit,
                 completed_units,
                 total_units,
                 |_rep| match measure(iterations) {
@@ -506,9 +481,14 @@ impl BenchmarkModule for PhpRuntime {
                 },
             )?;
             completed_units += 1.0;
-            warnings.extend(outcome.warnings.clone());
+            if workload.arg == "hash_password" {
+                password_check = Some(serde_json::json!({
+                    "iterations": iterations, "checksum": expected_checksum,
+                }));
+            }
 
             if mismatched {
+                warnings.extend(outcome.warnings);
                 let warning = Warning {
                     code: WarningCode::ValidationFailed,
                     message: format!(
@@ -523,15 +503,14 @@ impl BenchmarkModule for PhpRuntime {
                 continue;
             }
 
-            push_metric(
+            runtime_exec::push_metric(
                 &mut metrics,
                 &mut warnings,
-                workload.key,
+                spec.key,
                 workload.label,
-                "ops/s",
-                Direction::HigherIsBetter,
-                &outcome.measured,
-                outcome.samples,
+                spec.unit,
+                spec.direction,
+                outcome,
             );
         }
 
@@ -542,54 +521,22 @@ impl BenchmarkModule for PhpRuntime {
         if reporter.is_cancelled() {
             return Err(ModuleError::Cancelled);
         }
-        let startup = time_reps(
+        let startup = invocation.repetitions(
             params,
-            reporter,
-            "startup.cold",
-            "ms",
+            STARTUP.key,
+            STARTUP.unit,
             completed_units,
             total_units,
-            |_rep| {
-                // Several invocations per repetition: a single fork-exec is a
-                // few tens of milliseconds, which is close enough to the
-                // harness's trustworthy-duration floor that scheduler noise
-                // would dominate one sample.
-                const INVOCATIONS: u32 = 8;
-                let started = Instant::now();
-                #[allow(clippy::items_after_statements)]
-                let mut ok = 0u32;
-                for _ in 0..INVOCATIONS {
-                    if runtime_exec::run(&interpreter, &[&script_path, "noop"], INVOCATION_TIMEOUT)
-                        .map(|o| o.succeeded())
-                        .unwrap_or(false)
-                    {
-                        ok += 1;
-                    }
-                }
-                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-                // Every invocation must have succeeded, or the repetition is
-                // discarded. Dividing the elapsed time by the *successful*
-                // count folded a 120-second timeout into the average and
-                // published a cold start orders of magnitude too slow, which
-                // reads as a finding about the machine.
-                let per_start = if ok == INVOCATIONS {
-                    elapsed_ms / f64::from(INVOCATIONS)
-                } else {
-                    0.0
-                };
-                (per_start, elapsed_ms)
-            },
+            |_rep| invocation.cold_start(),
         )?;
-        warnings.extend(startup.warnings.clone());
-        push_metric(
+        runtime_exec::push_metric(
             &mut metrics,
             &mut warnings,
-            "startup.cold",
+            STARTUP.key,
             "Interpreter cold start",
-            "ms",
-            Direction::LowerIsBetter,
-            &startup.measured,
-            startup.samples,
+            STARTUP.unit,
+            STARTUP.direction,
+            startup,
         );
 
         // --- variance sweep -------------------------------------------------
@@ -628,7 +575,7 @@ impl BenchmarkModule for PhpRuntime {
         context.insert(
             "php".into(),
             serde_json::json!({
-                "path": interpreter.path.display().to_string(),
+                "path": interpreter.reported_path(),
                 "version": description.get("version"),
                 "sapi": description.get("sapi"),
                 "opcache_loaded": description.get("opcache_loaded"),
@@ -642,6 +589,9 @@ impl BenchmarkModule for PhpRuntime {
         );
         context.insert("peak_php_memory_bytes".into(), peak_memory.into());
         context.insert("bcrypt_cost".into(), serde_json::json!(8));
+        if let Some(check) = password_check {
+            context.insert("bcrypt_check".into(), check);
+        }
         context.insert(
             "refused_interpreters".into(),
             serde_json::json!(rejections
@@ -658,66 +608,13 @@ impl BenchmarkModule for PhpRuntime {
     }
 }
 
-/// The last JSON object on a stream, ignoring anything before it.
-///
-/// PHP CLI sends `display_errors` output to **stdout**, so a single startup
-/// notice or ini deprecation on a machine with that enabled would prefix the
-/// result line and turn the whole module into a precondition failure. Reading
-/// the last line rather than the whole stream makes the module work on a
-/// machine whose PHP is chatty, which is a great many of them.
-fn parse_last_line<T: serde::de::DeserializeOwned>(stdout: &str) -> Option<T> {
-    stdout
-        .lines()
-        .rev()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .find_map(|line| serde_json::from_str(line).ok())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_metric(
-    metrics: &mut Vec<Metric>,
-    warnings: &mut Vec<Warning>,
-    key: &str,
-    label: &str,
-    unit: &str,
-    direction: Direction,
-    samples: &[f64],
-    raw: Vec<darcbench_protocol::metrics::MetricSample>,
-) {
-    let usable: Vec<f64> = samples.iter().copied().filter(|v| *v > 0.0).collect();
-    match summarize(&usable) {
-        Some(summary) if usable.len() >= 3 => metrics.push(Metric {
-            key: key.into(),
-            label: label.into(),
-            value: summary.median,
-            unit: unit.into(),
-            direction,
-            outliers: metric_outlier_indices(&raw, 3.5),
-            summary,
-            samples: raw,
-            measures_dispersion: false,
-            tail_quantile: false,
-        }),
-        _ => warnings.push(Warning {
-            code: WarningCode::ValidationFailed,
-            message: format!(
-                "`{key}` produced {} usable repetitions, below the three needed to report a \
-                 value; it is withheld rather than published from noise.",
-                usable.len()
-            ),
-            metric_key: Some(key.to_string()),
-        }),
-    }
-}
-
 #[cfg(test)]
 // In tests, `unwrap`/`expect` panicking *is* the failure signal.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
     use crate::module::NullReporter;
-    use darcbench_protocol::Profile;
+    use darcbench_protocol::{Direction, Profile};
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -763,6 +660,19 @@ mod tests {
     fn manifest_is_well_formed() {
         let module = PhpRuntime::new();
         let manifest = module.manifest();
+        let published: serde_json::Value =
+            serde_json::from_str(include_str!("../../../benchmarks/web/php.runtime.json")).unwrap();
+        let compiled = serde_json::to_value(manifest).unwrap();
+        for key in [
+            "id",
+            "version",
+            "cleanup",
+            "stability_cv_bound",
+            "validation",
+            "comparability",
+        ] {
+            assert_eq!(published[key], compiled[key], "manifest mismatch in {key}");
+        }
         assert_eq!(manifest.version, VERSION);
         assert_eq!(manifest.safety_class, SafetyClass::ProvisionsServices);
         assert_eq!(manifest.max_network_bytes, 0);
@@ -831,8 +741,7 @@ mod tests {
 
     #[test]
     fn metric_keys_are_unique_and_in_the_reference_alphabet() {
-        let mut keys: Vec<&str> = WORKLOADS.iter().map(|w| w.key).collect();
-        keys.push("startup.cold");
+        let keys: Vec<_> = metric_specs().iter().map(|s| s.key).collect();
         let unique: std::collections::BTreeSet<&&str> = keys.iter().collect();
         assert_eq!(unique.len(), keys.len());
         for key in &keys {
@@ -847,12 +756,12 @@ mod tests {
     #[test]
     fn the_workload_script_does_not_survive_the_module() {
         let dir = scratch("cleanup");
-        let path = dir.join(SCRIPT_NAME);
-        {
+        let path = {
             let script = ScriptFile::write(&dir, SCRIPT_NAME, BENCH_PHP).unwrap();
             assert!(script.path.exists());
-            assert_eq!(script.path, path);
-        }
+            assert!(script.path.starts_with(&dir));
+            script.path.clone()
+        };
         assert!(!path.exists(), "the script must not outlive the module");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -899,27 +808,21 @@ mod tests {
         assert_eq!(startup.direction, Direction::LowerIsBetter);
         assert!(startup.value > 0.0);
 
-        // Password hashing at bcrypt cost 8 is deliberately expensive and must
-        // come out orders of magnitude below the cheap workloads. If it does
-        // not, the cost parameter is not being applied and the metric is
-        // measuring nothing anybody's login page pays.
-        let password = output.metric_value("hash.password").unwrap();
-        let encode = output.metric_value("json.encode").unwrap();
-        assert!(
-            encode > password * 10.0,
-            "bcrypt must dominate: json {encode} vs password {password}"
-        );
-
+        let check = &output.context["bcrypt_check"];
+        let iterations = check["iterations"].as_u64().unwrap();
+        assert!(iterations > 0);
+        assert_eq!(check["checksum"], iterations * (60 + 256 * 48 + 56));
         // Disclosure is part of the deliverable.
         let php = &output.context["php"];
-        assert!(php["path"].as_str().unwrap().starts_with('/'));
+        let path = php["path"].as_str().unwrap();
+        assert!(path.starts_with('/') || path == "[redacted]");
         assert!(!php["version"].as_str().unwrap().is_empty());
         assert!(!php["sapi"].as_str().unwrap().is_empty());
         assert!(php.get("opcache_enabled").is_some());
         assert_eq!(output.context["bcrypt_cost"], 8);
 
         // And the script is gone.
-        assert!(!dir.join(SCRIPT_NAME).exists());
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -931,11 +834,8 @@ mod tests {
         let error = PhpRuntime::new()
             .run(&fast_params(dir.clone()), &reporter)
             .expect_err("a cancelled module must not return a measurement");
-        // Either it was cancelled, or this host has no PHP and said so first.
-        assert!(
-            matches!(error, ModuleError::Cancelled | ModuleError::Precondition(_)),
-            "{error:?}"
-        );
+        assert!(matches!(error, ModuleError::Cancelled), "{error:?}");
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

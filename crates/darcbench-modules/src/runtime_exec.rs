@@ -29,10 +29,15 @@
 //!
 //! See [ADR-0013](../../../docs/adr/0013-executing-a-discovered-runtime.md).
 
-use crate::module::ModuleError;
+use crate::harness::{time_reps, RepOutcome};
+use crate::module::{ModuleError, ModuleParams, ModuleReporter};
+use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
+use darcbench_protocol::stats::{metric_outlier_indices, summarize};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Why a candidate interpreter was not used.
@@ -50,6 +55,21 @@ pub struct Rejection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Interpreter {
     pub path: PathBuf,
+}
+
+impl Interpreter {
+    /// Resolve aliases for execution, but never publish a private symlink
+    /// target (e.g. a local installation under a home directory).
+    pub(crate) fn reported_path(&self) -> &str {
+        if self.path.starts_with("/usr")
+            || self.path.starts_with("/opt")
+            || self.path.starts_with("/bin")
+        {
+            self.path.to_str().unwrap_or("[redacted]")
+        } else {
+            "[redacted]"
+        }
+    }
 }
 
 /// Picks the first allow-listed path that exists and is safe to execute.
@@ -100,6 +120,11 @@ pub fn discover(candidates: &[&str]) -> (Option<Interpreter>, Vec<Rejection>) {
 /// as written, because resolving first answers "is the target safe?" and leaves
 /// "could somebody else have chosen that target?" unasked.
 fn check_safe(path: &Path) -> Result<PathBuf, String> {
+    let entry =
+        std::fs::symlink_metadata(path).map_err(|error| format!("cannot be inspected: {error}"))?;
+    if entry.is_symlink() && entry.uid() != 0 {
+        return Err("interpreter symlink is not owned by root".into());
+    }
     let resolved = path
         .canonicalize()
         .map_err(|error| format!("cannot be resolved: {error}"))?;
@@ -122,11 +147,10 @@ fn check_safe(path: &Path) -> Result<PathBuf, String> {
     let mut ancestor = resolved.parent();
     while let Some(directory) = ancestor {
         let metadata = std::fs::metadata(directory)
-            .map_err(|error| format!("`{}` cannot be inspected: {error}", directory.display()))?;
+            .map_err(|error| format!("an ancestor cannot be inspected: {error}"))?;
         if let Some(problem) = unsafe_ownership(&metadata) {
             return Err(format!(
-                "its parent directory `{}` {problem}, so a non-root user could replace the binary",
-                directory.display()
+                "a parent directory {problem}, so a non-root user could replace the binary"
             ));
         }
         ancestor = directory.parent();
@@ -273,139 +297,375 @@ fn unsafe_ownership(metadata: &std::fs::Metadata) -> Option<String> {
     None
 }
 
-/// Shared by every runtime module, because getting this wrong is the same
-/// mistake for all of them and a second copy is a second chance to make it.
-/// Removes the workload script when the module returns, however it returns.
-///
-/// The same mechanism `storage.mixed` uses for its fixture, for the same
-/// reason: explicit cleanup at the end of `run` covers only the happy path,
-/// which is the one that never needed it.
-///
-/// **Not on a panic**, and the distinction is worth stating rather than
-/// implying. The release profile sets `panic = "abort"`, so destructors do not
-/// run and no `Drop` impl anywhere in this workspace covers that path. A test
-/// cannot catch the gap either, because Cargo builds test harnesses with
-/// `panic = "unwind"` whatever the profile says. What covers it is the removal
-/// at the *start* of the next `write`, which is also what handles a machine
-/// that lost power mid-run.
+/// A fresh, private directory per module invocation. Node writes its module
+/// tree beside the script, so a guard over just the script cannot clean up a
+/// cancelled child. Never reuse a tree left behind by an aborted process.
 #[derive(Debug)]
 pub struct ScriptFile {
-    /// Absolute path the interpreter is given.
     pub path: PathBuf,
+    directory: PathBuf,
 }
 
 impl ScriptFile {
-    /// Writes a workload script somewhere only this user can have written it.
-    ///
-    /// # Why this is as security-critical as the interpreter check
-    ///
-    /// [`check_safe`] guards *which binary* runs. This guards *what it is told
-    /// to run*, and the second is worth exactly as much as the first: a root
-    /// interpreter pointed at somebody else's script is root code execution
-    /// just as surely as somebody else's interpreter is.
-    ///
-    /// An earlier version used `std::fs::write` followed by a `chmod`, and had
-    /// two holes an audit found by executing them rather than reasoning about
-    /// them. `fs::write` opens `O_CREAT|O_WRONLY|O_TRUNC` and **follows
-    /// symlinks**, so a symlink planted at the path between the removal and the
-    /// write redirected root's write wherever the attacker liked; and the file
-    /// existed at the umask's mode - `0666` under a permissive umask - for the
-    /// window between the write and the `chmod`, which then locked the
-    /// attacker's content in at `0600`.
-    ///
-    /// Three changes close them:
-    ///
-    /// * The directory is checked before it is used, because `create_dir_all`
-    ///   succeeding on an existing directory says nothing about its mode and
-    ///   one run under a bad umask would otherwise leave a permanently
-    ///   world-writable scratch.
-    /// * The file is created `O_EXCL|O_NOFOLLOW`, so a planted symlink is
-    ///   refused rather than followed and an existing file is refused rather
-    ///   than truncated.
-    /// * The mode is set *at creation*, so there is no window at all.
-    pub fn write(
-        scratch: &std::path::Path,
-        name: &str,
-        content: &str,
-    ) -> Result<Self, ModuleError> {
+    pub fn write(scratch: &Path, name: &str, content: &str) -> Result<Self, ModuleError> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-
-        // Created `0700` explicitly, because `create_dir_all` applies the
-        // process umask and Ubuntu ships 002 for a user with a private group.
-        // That produced a 775 directory - group-writable - which the check
-        // immediately below then refused. The agent manufactured the condition
-        // and then declined to proceed because of it: on a `deep` run as a
-        // normal user, `node.runtime` failed on a host that had Node installed.
-        //
-        // The mode goes on the `DirBuilder` rather than a `chmod` afterwards so
-        // there is no window in which the directory exists and is writable by
-        // anyone else - the same reasoning that puts `.mode(0o600)` on the file
-        // below instead of a `set_permissions` call after it.
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(scratch)
-            .map_err(|error| {
-                ModuleError::Precondition(format!("scratch directory unusable: {error}"))
-            })?;
-
-        // `create_dir_all` is a no-op on a directory that already exists, so a
-        // scratch left behind by an older agent still carries whatever mode its
-        // umask gave it, and that is still refused below.
-        //
-        // Deliberately not repaired here. Tightening the mode would close the
-        // window from now on but says nothing about what was planted while the
-        // directory stood open, and an interpreter reads more from its working
-        // directory than the one script this function writes - a `package.json`
-        // or an include left behind earlier is still there afterwards. The
-        // refusal is the right answer; what it was missing is the one command
-        // that fixes it.
-        if let Some(problem) = directory_is_writable_by_others(scratch) {
-            return Err(ModuleError::Precondition(format!(
-                "the scratch directory `{}` {problem}. The workload script would be written \
-                 there and then executed, so another user being able to replace it is another \
-                 user choosing what this agent runs. See docs/THREAT-MODEL.md, T-EXEC. \
-                 A scratch this agent creates is `0700` whatever the umask, so this one predates \
-                 that: `rm -rf {}` is enough, and the next run recreates it correctly.",
-                elide_home(scratch),
-                elide_home(scratch)
-            )));
+        use std::path::Component;
+        if !scratch.is_absolute()
+            || scratch.components().any(|c| c == Component::ParentDir)
+            || Path::new(name).file_name() != Some(name.as_ref())
+        {
+            return Err(ModuleError::Precondition(
+                "invalid runtime scratch path".into(),
+            ));
         }
 
-        let path = scratch.join(name);
-        // A script left by a crashed run is stale by definition, and
-        // `create_new` below refuses rather than truncating if anything - stale
-        // file or planted symlink - is still at the path. This removal is also
-        // what covers the panic path, where `Drop` does not run.
-        let _ = std::fs::remove_file(&path);
+        // Inspect ancestors before creating anything. A private leaf under
+        // another user's writable parent could be replaced before exec.
+        let invalid = || {
+            ModuleError::Precondition(
+                "runtime scratch directory or ancestor is inaccessible, linked, owned by another \
+             user or writable by others. Use a private state directory. See T-EXEC."
+                    .into(),
+            )
+        };
+        for path in scratch.ancestors().collect::<Vec<_>>().into_iter().rev() {
+            let metadata = match std::fs::symlink_metadata(path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(path)
+                        .map_err(|_| invalid())?;
+                    std::fs::symlink_metadata(path).map_err(|_| invalid())?
+                }
+                Err(_) => return Err(invalid()),
+            };
+            let ours = metadata.uid() == rustix::process::geteuid().as_raw();
+            let trusted_parent = path != scratch && metadata.uid() == 0;
+            let sticky_parent = trusted_parent && metadata.mode() & 0o1000 != 0;
+            if !metadata.is_dir()
+                || (!ours && !trusted_parent)
+                || (metadata.mode() & 0o022 != 0 && !sticky_parent)
+            {
+                return Err(invalid());
+            }
+        }
+
+        let nonce = darcbench_protocol::RunId::try_new().map_err(|_| invalid())?;
+        let directory = scratch.join(format!("darcbench-runtime-{nonce}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .map_err(|_| invalid())?;
+        // Arm cleanup before any operation that can fail, including write_all.
+        let script = Self {
+            path: directory.join(name),
+            directory,
+        };
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            // Mode at creation, so the file is never briefly world-readable.
             .mode(0o600)
-            // A symlink at this path is refused, never followed.
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&path)
+            .open(&script.path)
             .map_err(|error| {
                 ModuleError::Precondition(format!("cannot create the workload script: {error}"))
             })?;
         std::io::Write::write_all(&mut file, content.as_bytes()).map_err(|error| {
             ModuleError::Precondition(format!("cannot write the workload script: {error}"))
         })?;
-        Ok(Self { path })
+        Ok(script)
     }
 }
 
 impl Drop for ScriptFile {
     fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_file(&self.path) {
+        if let Err(error) = std::fs::remove_dir_all(&self.directory) {
             if error.kind() != std::io::ErrorKind::NotFound {
-                eprintln!(
-                    "darcbench: could not remove the workload script at {}: {error}",
-                    self.path.display()
-                );
+                eprintln!("darcbench: could not remove the private runtime scratch tree: {error}");
             }
         }
+    }
+}
+
+/// Shared wire contract for the two embedded workload scripts. Child output
+/// is untrusted. Keep paths, diagnostics and parser errors out of evidence.
+pub(crate) struct Invocation<'a> {
+    interpreter: &'a Interpreter,
+    script: &'a ScriptFile,
+    timeout: Duration,
+    reporter: &'a dyn ModuleReporter,
+    timed_out: AtomicBool,
+}
+
+// The fixed-repetition harness checks the reporter between attempts. A
+// timeout must stop the module there, even if many repetitions remain.
+impl ModuleReporter for Invocation<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.timed_out.load(Ordering::Relaxed) || self.reporter.is_cancelled()
+    }
+
+    fn sample(
+        &self,
+        key: &str,
+        unit: &str,
+        rep: u32,
+        warmup: bool,
+        value: f64,
+        duration_ms: f64,
+        progress: f64,
+    ) {
+        self.reporter
+            .sample(key, unit, rep, warmup, value, duration_ms, progress);
+    }
+
+    fn warn(&self, warning: Warning) {
+        self.reporter.warn(warning);
+    }
+}
+
+impl<'a> Invocation<'a> {
+    pub(crate) fn new(
+        interpreter: &'a Interpreter,
+        script: &'a ScriptFile,
+        timeout: Duration,
+        reporter: &'a dyn ModuleReporter,
+    ) -> Self {
+        Self {
+            interpreter,
+            script,
+            timeout,
+            reporter,
+            timed_out: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn repetitions(
+        &self,
+        params: &ModuleParams,
+        key: &str,
+        unit: &str,
+        completed_units: f64,
+        total_units: f64,
+        mut run_rep: impl FnMut(u32) -> (f64, f64),
+    ) -> Result<RepOutcome, ModuleError> {
+        let outcome = time_reps(
+            params,
+            self,
+            key,
+            unit,
+            completed_units,
+            total_units,
+            |rep| {
+                let started = Instant::now();
+                let (value, duration_ms) = run_rep(rep);
+                // A failed script has no internal timer. Retain the elapsed
+                // attempt in the raw evidence alongside the zero sentinel.
+                if value == 0.0 {
+                    (0.0, started.elapsed().as_secs_f64() * 1000.0)
+                } else {
+                    (value, duration_ms)
+                }
+            },
+        );
+        // Also handle an abort during the last invocation of the last batch,
+        // when the harness will make no further cancellation check.
+        if self.reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        if self.timed_out.load(Ordering::Relaxed) {
+            return Err(ModuleError::Workload(format!(
+                "runtime timed out during `{key}`"
+            )));
+        }
+        outcome
+    }
+
+    fn invoke(
+        &self,
+        action: &str,
+        iterations: Option<u64>,
+    ) -> Result<serde_json::Value, ModuleError> {
+        let script = self.script.path.to_str().ok_or_else(|| {
+            ModuleError::Precondition("runtime scratch path is not valid UTF-8".into())
+        })?;
+        let count = iterations.map(|n| n.to_string());
+        let mut args = vec![script, action];
+        if let Some(count) = count.as_deref() {
+            args.push(count);
+        }
+        let failure = |reason: &str| {
+            let message = format!("runtime {action} {reason}");
+            if action == "describe" {
+                ModuleError::Precondition(message)
+            } else {
+                ModuleError::Workload(message)
+            }
+        };
+        let output = run_cancellable(self.interpreter, &args, None, self.timeout, self.reporter)
+            .map_err(|error| match error {
+                ExecError::Cancelled => ModuleError::Cancelled,
+                ExecError::Timeout { .. } => {
+                    self.timed_out.store(true, Ordering::Relaxed);
+                    failure("timed out")
+                }
+                ExecError::Spawn { .. } => failure("could not start"),
+                ExecError::Read { .. } => failure("could not be read"),
+            })?;
+        if !output.succeeded() {
+            return Err(failure(&format!(
+                "exited unsuccessfully (status {:?})",
+                output.status
+            )));
+        }
+        // PHP can prefix the JSON line with an ini or startup notice. Only
+        // accept the final nonempty line, never an earlier unrelated object.
+        let result = output
+            .stdout
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .ok_or_else(|| failure("produced no usable JSON"))?;
+        let kind = if iterations.is_some() {
+            "measure"
+        } else {
+            action
+        };
+        if result["kind"] != kind {
+            return Err(failure("returned an unexpected response"));
+        }
+        if let Some(n) = iterations {
+            let elapsed = result["elapsed_ms"].as_f64().unwrap_or_default();
+            if result["workload"] != action
+                || result["ops"] != n
+                || elapsed <= 0.0
+                || !(n as f64 / (elapsed / 1000.0)).is_finite()
+            {
+                return Err(failure("returned inconsistent measurement data"));
+            }
+        }
+        Ok(result)
+    }
+
+    pub(crate) fn describe(
+        &self,
+        strings: &[&str],
+        flags: &[&str],
+    ) -> Result<serde_json::Value, ModuleError> {
+        let data = self.invoke("describe", None)?;
+        if !strings
+            .iter()
+            .all(|key| data[*key].as_str().is_some_and(|s| !s.is_empty()))
+            || !flags.iter().all(|key| data[*key].is_boolean())
+        {
+            return Err(ModuleError::Precondition(
+                "runtime description lacks required facts".into(),
+            ));
+        }
+        // The scripts only disclose scalar metadata and a list of extension
+        // names. Reject paths, control characters and nested output instead
+        // of copying arbitrary JSON into a signed bundle.
+        let safe = |value: &serde_json::Value| match value {
+            serde_json::Value::String(s) => {
+                s.len() <= 256 && !s.contains(['/', '\\']) && !s.contains(char::is_control)
+            }
+            serde_json::Value::Bool(_) | serde_json::Value::Number(_) | serde_json::Value::Null => {
+                true
+            }
+            _ => false,
+        };
+        if !data.as_object().is_some_and(|fields| {
+            fields.values().all(|value| {
+                safe(value)
+                    || value
+                        .as_array()
+                        .is_some_and(|items| items.len() <= 64 && items.iter().all(safe))
+            })
+        }) {
+            return Err(ModuleError::Precondition(
+                "runtime description contains unexpected data".into(),
+            ));
+        }
+        Ok(data)
+    }
+
+    pub(crate) fn measure<T: serde::de::DeserializeOwned>(
+        &self,
+        workload: &str,
+        iterations: u64,
+    ) -> Result<T, ModuleError> {
+        serde_json::from_value(self.invoke(workload, Some(iterations))?)
+            .map_err(|_| ModuleError::Workload(format!("invalid result for {workload}")))
+    }
+
+    /// An incomplete batch is a failed sample, never a slower cold start.
+    pub(crate) fn cold_start(&self) -> (f64, f64) {
+        const INVOCATIONS: u32 = 8;
+        let started = Instant::now();
+        let complete = (0..INVOCATIONS).all(|_| self.invoke("noop", None).is_ok());
+        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+        (
+            if complete {
+                elapsed / f64::from(INVOCATIONS)
+            } else {
+                0.0
+            },
+            elapsed,
+        )
+    }
+}
+
+/// Shared evidence and summary rules for the two script runtimes.
+pub(crate) fn push_metric(
+    metrics: &mut Vec<Metric>,
+    warnings: &mut Vec<Warning>,
+    key: &str,
+    label: &str,
+    unit: &str,
+    direction: Direction,
+    outcome: RepOutcome,
+) {
+    warnings.extend(outcome.warnings);
+    let samples = outcome.measured;
+    let raw = outcome.samples;
+    let usable: Vec<f64> = samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    if usable.len() >= 3 && usable.len() < samples.len() {
+        warnings.push(Warning {
+            code: WarningCode::ValidationFailed,
+            message: format!(
+                "{} failed repetitions of `{key}` are recorded as zero and excluded from the summary.",
+                samples.len() - usable.len()
+            ),
+            metric_key: Some(key.into()),
+        });
+    }
+    match summarize(&usable) {
+        Some(summary) if usable.len() >= 3 => metrics.push(Metric {
+            key: key.into(),
+            label: label.into(),
+            value: summary.median,
+            unit: unit.into(),
+            direction,
+            outliers: metric_outlier_indices(&raw, 3.5),
+            summary,
+            samples: raw,
+            measures_dispersion: false,
+            tail_quantile: false,
+        }),
+        _ => warnings.push(Warning {
+            code: WarningCode::ValidationFailed,
+            message: format!(
+                "`{key}` produced {} usable repetitions, below the three needed to report a \
+                 value. The metric is withheld.",
+                usable.len()
+            ),
+            metric_key: Some(key.to_string()),
+        }),
     }
 }
 
@@ -426,6 +686,8 @@ impl Output {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
+    #[error("runtime invocation cancelled")]
+    Cancelled,
     #[error("could not start `{path}`: {source}")]
     Spawn {
         path: String,
@@ -533,13 +795,51 @@ pub fn run_with_stdin(
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Output, ExecError> {
+    execute(interpreter, args, input, timeout, None, None)
+}
+
+/// A cancellable child gets a private process group. Non-workload callers
+/// such as proxy validators retain their original process semantics.
+pub(crate) fn run_cancellable(
+    interpreter: &Interpreter,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+    reporter: &dyn ModuleReporter,
+) -> Result<Output, ExecError> {
+    execute(interpreter, args, input, timeout, Some(reporter), None)
+}
+
+fn execute(
+    interpreter: &Interpreter,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+    reporter: Option<&dyn ModuleReporter>,
+    home: Option<&Path>,
+) -> Result<Output, ExecError> {
+    if reporter.is_some_and(ModuleReporter::is_cancelled) {
+        return Err(ExecError::Cancelled);
+    }
     let path = interpreter.path.display().to_string();
     let started = Instant::now();
 
-    let mut child = Command::new(&interpreter.path)
+    let mut command = Command::new(&interpreter.path);
+    let isolated = reporter.is_some() || home.is_some();
+    if isolated {
+        command.process_group(0);
+    }
+    command.env_clear();
+    if let Some(home) = home {
+        command
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home)
+            .env("DOCKER_CONFIG", home)
+            .env("CONTAINERS_CONF", "/dev/null")
+            .env("REGISTRY_AUTH_FILE", home.join("auth.json"));
+    }
+    let mut child = command
         .args(args)
-        // Cleared, not filtered. See the module documentation.
-        .env_clear()
         // A known directory rather than whatever the agent was launched from.
         // `/` because it is the one directory guaranteed to exist and to be
         // root-owned, and because nothing here should be able to reach a
@@ -582,6 +882,16 @@ pub fn run_with_stdin(
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
 
+    if isolated {
+        let status = wait_for_group(&mut child, reporter, started, timeout, &path)?;
+        return Ok(Output {
+            status,
+            stdout: collect(stdout, "stdout"),
+            stderr: collect(stderr, "stderr"),
+            elapsed: started.elapsed(),
+        });
+    }
+
     // Polled rather than waited on, because `wait` has no timeout and a
     // benchmark that hangs is worse than one that fails.
     let poll = Duration::from_millis(5);
@@ -621,6 +931,55 @@ pub fn run_with_stdin(
         status,
         elapsed: started.elapsed(),
     })
+}
+
+/// Observe exit without reaping the group leader. Its PID cannot be reused
+/// until we have stopped descendants that inherited the pipes or scratch tree.
+fn wait_for_group(
+    child: &mut std::process::Child,
+    reporter: Option<&dyn ModuleReporter>,
+    started: Instant,
+    timeout: Duration,
+    path: &str,
+) -> Result<Option<i32>, ExecError> {
+    use rustix::process::{kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
+    let pid = Pid::from_child(child);
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    let result = loop {
+        match waitid(WaitId::Pid(pid), options) {
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(error) => {
+                // ECHILD means the PID no longer belongs to us. Never signal
+                // a process group by an identifier that might have been reused.
+                let error_result = Err(ExecError::Read {
+                    path: path.into(),
+                    source: error.into(),
+                });
+                if error == rustix::io::Errno::CHILD {
+                    return error_result;
+                }
+                break error_result;
+            }
+            Ok(_) if reporter.is_some_and(ModuleReporter::is_cancelled) => {
+                break Err(ExecError::Cancelled)
+            }
+            Ok(Some(status)) => break Ok(status.exit_status()),
+            Ok(None) if started.elapsed() >= timeout => {
+                break Err(ExecError::Timeout {
+                    path: path.into(),
+                    seconds: timeout.as_secs(),
+                });
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    };
+    // A child cannot be the namespace init, but guard the special kill(-1)
+    // meaning explicitly before issuing a group signal.
+    if pid == Pid::INIT || kill_process_group(pid, Signal::KILL).is_err() {
+        let _ = child.kill();
+    }
+    reap(child);
+    result
 }
 
 /// A bounded capture of one child stream.
@@ -711,6 +1070,236 @@ fn reap(child: &mut std::process::Child) {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+    use crate::module::NullReporter;
+
+    fn runtime_fixture() -> (Interpreter, PathBuf) {
+        let interpreter = Interpreter {
+            path: "/bin/sh".into(),
+        };
+        let nonce = darcbench_protocol::RunId::try_new().unwrap();
+        let scratch = std::env::temp_dir().join(format!("darcbench-test-{nonce}"));
+        (interpreter, scratch)
+    }
+
+    #[test]
+    fn runtime_contract_never_exports_diagnostics_or_paths() {
+        let (shell, dir) = runtime_fixture();
+        let reporter = NullReporter::default();
+        for body in [
+            "echo \"private-message $0\" >&2; exit 3",
+            "echo \"private-message $0\"",
+            r#"echo '{"kind":"describe","version":"/home/private-message"}'"#,
+            r#"echo '{"kind":"error","message":"private-message"}'"#,
+        ] {
+            let script = ScriptFile::write(&dir, "probe", body).unwrap();
+            let invocation = Invocation::new(&shell, &script, Duration::from_secs(2), &reporter);
+            for error in [
+                invocation.describe(&["version"], &[]).unwrap_err(),
+                invocation
+                    .measure::<serde_json::Value>("test", 1)
+                    .unwrap_err(),
+            ] {
+                let text = error.to_string();
+                assert!(!text.contains("private-message"), "{text}");
+                assert!(!text.contains(dir.to_str().unwrap()), "{text}");
+            }
+        }
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_contract_accepts_notices_but_checks_action_workload_count_and_elapsed() {
+        let (shell, dir) = runtime_fixture();
+        let reporter = NullReporter::default();
+        let body = r#"
+            echo "startup notice"
+            case "$1" in
+              describe) echo '{"kind":"describe","version":"1.2.3","zts":false}';;
+              wrong) echo '{"kind":"noop"}';;
+              zero) echo '{"kind":"measure","workload":"zero","ops":3,"elapsed_ms":0}';;
+              *) echo '{"kind":"measure","workload":"test","ops":3,"elapsed_ms":5,"checksum":123}';;
+            esac
+        "#;
+        let script = ScriptFile::write(&dir, "probe", body).unwrap();
+        let invocation = Invocation::new(&shell, &script, Duration::from_secs(2), &reporter);
+        let description = invocation.describe(&["version"], &["zts"]).unwrap();
+        assert_eq!(description["version"], "1.2.3");
+        assert!(invocation.describe(&["version"], &["missing"]).is_err());
+        let result: serde_json::Value = invocation.measure("test", 3).unwrap();
+        assert_eq!(result["checksum"], 123);
+        for (arg, count) in [("wrong", 3), ("zero", 3), ("other", 3), ("test", 5)] {
+            assert!(invocation.measure::<serde_json::Value>(arg, count).is_err());
+        }
+        assert_eq!(invocation.cold_start().0, 0.0);
+        drop(script);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_contract_timeout_aborts_repetitions_even_on_the_last_batch() {
+        let (shell, dir) = runtime_fixture();
+        let script = ScriptFile::write(&dir, "probe", "exec /bin/sleep 2").unwrap();
+        let reporter = NullReporter::default();
+        let mut params = ModuleParams::for_profile(darcbench_protocol::Profile::Quick);
+        params.warmup_reps = 0;
+        for measured in [1, 4] {
+            params.measured_reps = measured;
+            let invocation = Invocation::new(&shell, &script, Duration::from_millis(80), &reporter);
+            let mut attempts = 0;
+            let result = invocation.repetitions(&params, "startup.cold", "ms", 0.0, 1.0, |_| {
+                attempts += 1;
+                invocation.cold_start()
+            });
+            assert_eq!(attempts, 1);
+            assert!(
+                matches!(result, Err(ModuleError::Workload(message)) if message.contains("timed out"))
+            );
+        }
+        params.measured_reps = 1;
+        let invocation = Invocation::new(&shell, &script, Duration::from_secs(1), &reporter);
+        let result = invocation.repetitions(&params, "test", "ms", 0.0, 1.0, |_| {
+            reporter.cancel();
+            (0.0, 0.0)
+        });
+        assert!(matches!(result, Err(ModuleError::Cancelled)));
+        drop(script);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_contract_retains_failed_attempts_but_summarizes_only_valid_measurements() {
+        let (shell, dir) = runtime_fixture();
+        let script = ScriptFile::write(&dir, "probe", "").unwrap();
+        let reporter = NullReporter::default();
+        let invocation = Invocation::new(&shell, &script, Duration::from_secs(1), &reporter);
+        let mut params = ModuleParams::for_profile(darcbench_protocol::Profile::Quick);
+        params.warmup_reps = 1;
+        params.measured_reps = 6;
+        let mut sequence = [50.0, 2.0, 0.0, 2.0, 100.0, 2.0, 2.0].into_iter();
+        let outcome = invocation
+            .repetitions(&params, "test", "ms", 0.0, 1.0, |_| {
+                let value = sequence.next().unwrap();
+                if value == 0.0 {
+                    std::thread::sleep(Duration::from_millis(1));
+                    (0.0, 0.0)
+                } else {
+                    (value, 250.0)
+                }
+            })
+            .unwrap();
+        let mut metrics = Vec::new();
+        let mut warnings = Vec::new();
+        push_metric(
+            &mut metrics,
+            &mut warnings,
+            "test",
+            "Test",
+            "ms",
+            Direction::LowerIsBetter,
+            outcome,
+        );
+        let metric = &metrics[0];
+        assert_eq!(metric.samples.len(), 7);
+        assert!(metric.samples[0].warmup);
+        let failed = &metric.samples[2];
+        assert_eq!(failed.rep, 1);
+        assert!(!failed.warmup);
+        assert_eq!(failed.value, 0.0);
+        assert!(failed.duration_ms > 0.0);
+        assert_eq!(metric.summary.n, 5);
+        assert_eq!(metric.value, 2.0);
+        assert!(metric.summary.cv.unwrap() > 0.20);
+        assert!(!metric.summary.is_unstable(0.20));
+        assert!(warnings
+            .iter()
+            .any(|warning| warning.code == WarningCode::ValidationFailed
+                && warning.message.contains("excluded from the summary")));
+        drop(script);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_contract_uses_isolated_scratch_and_removes_only_its_own_tree() {
+        let (_, dir) = runtime_fixture();
+        let left = ScriptFile::write(&dir, "bench.cjs", "left").unwrap();
+        let right = ScriptFile::write(&dir, "bench.cjs", "right").unwrap();
+        assert_ne!(left.directory, right.directory);
+        let work = left.directory.join("darcbench-node-work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join("mod1.cjs"), "generated").unwrap();
+        std::os::unix::fs::symlink(&right.directory, work.join("link")).unwrap();
+        let error = ScriptFile::write(&work.join("link"), "probe", "").unwrap_err();
+        assert!(!error.to_string().contains(dir.to_str().unwrap()));
+        assert!(ScriptFile::write(&dir, "../escape", "").is_err());
+        drop(left);
+        assert!(!work.exists());
+        assert_eq!(std::fs::read_to_string(&right.path).unwrap(), "right");
+        drop(right);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_contract_stops_the_group_on_timeout_cancel_and_normal_exit() {
+        // A second process would create a marker if it survived its leader.
+        // Wait for a ready marker before cancelling, never race the spawn.
+        let (shell, dir) = runtime_fixture();
+        let script = ScriptFile::write(
+            &dir,
+            "child",
+            r#"
+            (/bin/sleep 0.5; echo orphan > "$0.$1.orphan") &
+            echo ready > "$0.$1.ready"
+            if [ "$1" != success ]; then /bin/sleep 3; fi
+        "#,
+        )
+        .unwrap();
+        for mode in ["timeout", "cancel", "success"] {
+            let reporter = NullReporter::default();
+            let ready = script.directory.join(format!("child.{mode}.ready"));
+            let timeout = if mode == "timeout" {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs(2)
+            };
+            let result = std::thread::scope(|scope| {
+                if mode == "cancel" {
+                    scope.spawn(|| {
+                        let deadline = Instant::now() + Duration::from_secs(1);
+                        while !ready.exists() && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        reporter.cancel();
+                    });
+                }
+                run_cancellable(
+                    &shell,
+                    &[script.path.to_str().unwrap(), mode],
+                    None,
+                    timeout,
+                    &reporter,
+                )
+            });
+            assert!(ready.exists(), "the child must have started");
+            match mode {
+                "timeout" => assert!(matches!(result, Err(ExecError::Timeout { .. }))),
+                "cancel" => assert!(matches!(result, Err(ExecError::Cancelled))),
+                _ => assert!(result.unwrap().succeeded()),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(600));
+        for mode in ["timeout", "cancel", "success"] {
+            assert!(
+                !script
+                    .directory
+                    .join(format!("child.{mode}.orphan"))
+                    .exists(),
+                "{mode}"
+            );
+        }
+        drop(script);
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     /// A directory symlink somebody else controls chooses which binary an
     /// allow-listed name resolves to, and the resolved-path walk cannot see it.

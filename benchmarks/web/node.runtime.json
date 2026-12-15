@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "node.runtime",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "title": "Node.js runtime",
   "purpose": "Measure how fast this machine runs Node.js: JSON, server-side rendering, hashing, event-loop file I/O, module loading and process start-up, against the runtime the operator installed, with its Node and V8 versions disclosed.",
   "category": "web",
@@ -92,7 +92,9 @@
       "key": "async.fileio",
       "unit": "ops/s",
       "direction": "higher_is_better",
-      "description": "Batched 4 KiB write-then-read cycles through fs/promises",
+      "description": "Batched 4 KiB write-then-read cycles through fs/promises. Every calibration probe and repetition is capped at 8192 operations (32 MiB).",
+      "payload_bytes": 4096,
+      "max_operations_per_invocation": 8192,
       "represents": "The event loop and the libuv thread pool, which is what a service is made of between the CPU work"
     },
     {
@@ -163,7 +165,7 @@
     "the runtime cannot run the description pass",
     "an invocation exceeds the 120-second timeout"
   ],
-  "cleanup": "The workload script and everything it generated are removed when the module returns, on every path including cancellation and an error. They are not removed on a panic, because the release profile sets `panic = \"abort\"` and destructors do not run on abort; the next run removes them before writing its own. No configuration is read or altered and no Node process outlives the run.",
+  "cleanup": "Each invocation of the module owns a private scratch directory. The agent stops the runtime process group and removes the directory on return, error or cancellation. A process abort or power loss can leave a private directory that subsequent runs never reuse.",
   "stability_cv_bound": 0.2,
   "comparability": [
     "module.version",
