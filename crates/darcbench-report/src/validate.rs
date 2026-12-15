@@ -970,6 +970,28 @@ mod tests {
         assert_eq!(outcome.verdict.state, ResultState::Invalid);
     }
 
+    #[test]
+    fn every_historical_corpus_bundle_keeps_its_signature_and_score() {
+        let corpus = [
+            include_str!("../../../corpus/2026-08/run_091150b5bd82f17a78f8b500771d65c8.json"),
+            include_str!("../../../corpus/2026-08/run_50437d01997f7a2810a44842f0376235.json"),
+            include_str!("../../../corpus/2026-08/run_74bbe75ac71300e484bfb5516d334761.json"),
+            include_str!("../../../corpus/2026-08/run_80a1e5d06694a48bf4f64fa406993fd6.json"),
+            include_str!("../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"),
+            include_str!("../../../corpus/2026-08/run_f63fb2c08a39402f8b0cafd8c24491b9.json"),
+        ];
+
+        for json in corpus {
+            let bundle: Bundle = serde_json::from_str(json).expect("historical bundle");
+            bundle
+                .verify_signature()
+                .expect("historical signature must remain valid");
+            let outcome = validate_bundle(&bundle, true);
+            assert_eq!(outcome.signature_valid, Some(true));
+            assert_eq!(outcome.recomputation_matched, Some(true));
+        }
+    }
+
     /// Isolate the calibration gate. Use the five real module shapes, but
     /// simulate a quiet standard run so no other rule can downgrade it.
     #[test]

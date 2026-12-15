@@ -1,6 +1,6 @@
 //! OS, kernel, virtualization and execution-scope detection.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::path::{Component, Path, PathBuf};
 
 use crate::{parse_kv, read_file, read_parse, Gap, Sensitive};
@@ -24,6 +24,55 @@ pub enum Scope {
     Unknown,
 }
 
+/// An optional value that preserves whether its JSON field existed.
+///
+/// Signed bundles are verified after deserializing them. A plain
+/// `Option<T>` cannot distinguish a field omitted by an older producer from a
+/// field explicitly written as `null` by a newer one, yet adding or removing
+/// that `null` changes the canonical signed bytes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum PresenceTracked<T> {
+    #[default]
+    Missing,
+    Present(Option<T>),
+}
+
+impl<T> PresenceTracked<T> {
+    fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing)
+    }
+}
+
+impl<T: Copy> PresenceTracked<T> {
+    pub fn value(&self) -> Option<T> {
+        match self {
+            Self::Missing => None,
+            Self::Present(value) => *value,
+        }
+    }
+}
+
+impl<T> From<Option<T>> for PresenceTracked<T> {
+    fn from(value: Option<T>) -> Self {
+        Self::Present(value)
+    }
+}
+
+impl<T: Serialize> Serialize for PresenceTracked<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Missing => serializer.serialize_none(),
+            Self::Present(value) => value.serialize(serializer),
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for PresenceTracked<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Option::<T>::deserialize(deserializer).map(Self::Present)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Platform {
     pub os: String,
@@ -44,8 +93,8 @@ pub struct Platform {
     /// Memory still available inside the tightest finite cgroup in the
     /// process's v2 hierarchy. This accounts for usage by sibling descendants
     /// at each ancestor, not merely the leaf's `memory.max`.
-    #[serde(default)]
-    pub cgroup_mem_available_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "PresenceTracked::is_missing")]
+    pub cgroup_mem_available_bytes: PresenceTracked<u64>,
     pub uptime_seconds: Option<u64>,
     pub load1: Option<f64>,
     pub load5: Option<f64>,
@@ -129,7 +178,7 @@ impl Platform {
             container_runtime,
             cgroup_cpu_limit: cgroup_cpu_limit(),
             cgroup_mem_limit_bytes,
-            cgroup_mem_available_bytes,
+            cgroup_mem_available_bytes: cgroup_mem_available_bytes.into(),
             uptime_seconds,
             load1,
             load5,
@@ -145,7 +194,10 @@ impl Platform {
 
     /// Host `MemAvailable` constrained by the process's effective cgroup.
     pub fn effective_available_memory(&self, host_available: u64) -> u64 {
-        match (self.cgroup_mem_available_bytes, self.cgroup_mem_limit_bytes) {
+        match (
+            self.cgroup_mem_available_bytes.value(),
+            self.cgroup_mem_limit_bytes,
+        ) {
             (Some(available), _) => host_available.min(available),
             // A known finite limit with unknown usage is not evidence of free
             // memory. Returning zero makes preflight fail closed.
@@ -483,6 +535,34 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_memory_availability_preserves_missing_null_and_value() {
+        let mut gaps = Vec::new();
+        let platform = Platform::collect(&mut gaps);
+        let mut base = serde_json::to_value(&platform).expect("serialize platform");
+        let object = base.as_object_mut().expect("platform object");
+
+        object.remove("cgroup_mem_available_bytes");
+        let missing: Platform = serde_json::from_value(base.clone()).expect("missing field");
+        let missing_json = serde_json::to_value(missing).expect("serialize missing field");
+        assert!(!missing_json
+            .as_object()
+            .expect("platform object")
+            .contains_key("cgroup_mem_available_bytes"));
+
+        base["cgroup_mem_available_bytes"] = serde_json::Value::Null;
+        let null: Platform = serde_json::from_value(base.clone()).expect("null field");
+        let null_json = serde_json::to_value(null).expect("serialize null field");
+        assert_eq!(
+            null_json.get("cgroup_mem_available_bytes"),
+            Some(&serde_json::Value::Null)
+        );
+
+        base["cgroup_mem_available_bytes"] = serde_json::json!(384 << 20);
+        let value: Platform = serde_json::from_value(base).expect("numeric field");
+        assert_eq!(value.cgroup_mem_available_bytes.value(), Some(384 << 20));
+    }
+
+    #[test]
     fn scope_detection_is_evidence_backed() {
         let (scope, _, _, evidence) = detect_scope();
         if scope != Scope::Unknown {
@@ -543,11 +623,11 @@ mod tests {
         let mut gaps = Vec::new();
         let mut platform = Platform::collect(&mut gaps);
         platform.cgroup_mem_limit_bytes = Some(2 << 30);
-        platform.cgroup_mem_available_bytes = Some(384 << 20);
+        platform.cgroup_mem_available_bytes = Some(384 << 20).into();
         assert_eq!(platform.effective_available_memory(8 << 30), 384 << 20);
         assert_eq!(platform.effective_available_memory(128 << 20), 128 << 20);
 
-        platform.cgroup_mem_available_bytes = None;
+        platform.cgroup_mem_available_bytes = None.into();
         assert_eq!(platform.effective_available_memory(8 << 30), 0);
     }
 }

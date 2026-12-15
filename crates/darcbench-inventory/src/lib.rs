@@ -155,7 +155,7 @@ impl Inventory {
             "scope": self.platform.scope,
             "cgroup_cpu_limit": self.platform.cgroup_cpu_limit,
             "cgroup_mem_limit_bytes": self.platform.cgroup_mem_limit_bytes,
-            "cgroup_mem_available_bytes": self.platform.cgroup_mem_available_bytes,
+            "cgroup_mem_available_bytes": self.platform.cgroup_mem_available_bytes.value(),
             "link_speed_mbps": link_speed_mbps,
             "storage_devices": devices,
             "root_fstype": root_fstype,
