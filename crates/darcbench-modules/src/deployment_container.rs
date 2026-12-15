@@ -696,6 +696,13 @@ impl DeploymentContainer {
             }
         }
 
+        if let Err(error) = runtime.probe_limits(image) {
+            warnings.push(not_measured_warning(&format!(
+                "startup and health omitted because {error}"
+            )));
+            return;
+        }
+
         // `true` rather than `sh -c true`: a shell would put its own start-up
         // inside a number that is supposed to be the container's.
         let mut starts = Vec::with_capacity(STARTUP_REPS);

@@ -69,8 +69,10 @@ use std::time::{Duration, Instant};
 use crate::runtime_exec::{self, ContainerClient, ExecError, Interpreter};
 
 mod credentials;
+mod limits;
 mod podman;
 use credentials::Credentials;
+use darcbench_inventory::ContainerLimits;
 
 /// Container runtimes this agent will execute, in preference order.
 ///
@@ -88,6 +90,7 @@ const RUNTIMES: &[&str] = &[
 ];
 
 const OWNER_KEY: &str = "com.getdarc.darcbench.run";
+const TASK_LIMIT: u64 = 512;
 
 /// Tmpfs size for the service's data directory.
 ///
@@ -513,6 +516,7 @@ struct Session {
     // Shared by all sandboxes. A later successful removal cannot discharge
     // an earlier failure or reopen admission for this invocation.
     cleanup_failure: OnceLock<String>,
+    checked_limits: OnceLock<ContainerLimits>,
     image_pending: AtomicBool,
 }
 
@@ -540,6 +544,7 @@ impl Session {
             credentials: Credentials::new(&application, &root),
             home,
             cleanup_failure: OnceLock::new(),
+            checked_limits: OnceLock::new(),
             image_pending: AtomicBool::new(false),
         })
     }
@@ -599,6 +604,8 @@ pub enum ContainerError {
     PrivateEnvironment,
     #[error("{0}")]
     PodmanStore(&'static str),
+    #[error("could not verify the container's memory, swap and PID limits in local cgroups. Check controller delegation and process visibility before benchmarking")]
+    UnverifiedLimits,
     #[error("the container started but published no loopback port for {port}/tcp")]
     NoPort { port: u16 },
     #[error(
@@ -1108,6 +1115,7 @@ impl<'a> Runtime<'a> {
     ) -> Result<runtime_exec::Output, ContainerError> {
         let reference = image.reference()?;
         Credentials::check_public(options.env)?;
+        self.require_limits()?;
         let name = container_name(run_id, image.key);
         let args = ephemeral_run_args(image, self.id(), reference, &name, argv, options);
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1274,6 +1282,42 @@ fn valid_id(id: &str) -> bool {
 // The argument vector
 // ---------------------------------------------------------------------------
 
+enum Mode {
+    Detached,
+    Foreground,
+}
+
+/// The control probe and both types of workload must ask for identical
+/// resource limits and privileges. A foreground command removes itself.
+fn common_args(image: &Image, owner: &str, name: &str, mode: Mode) -> Vec<String> {
+    let (uid, gid) = image.run_as;
+    vec![
+        "run".into(),
+        match mode {
+            Mode::Detached => "--detach",
+            Mode::Foreground => "--rm",
+        }
+        .into(),
+        "--name".into(),
+        name.into(),
+        "--label".into(),
+        format!("{OWNER_KEY}={owner}"),
+        "--pull=never".into(),
+        "--user".into(),
+        format!("{uid}:{gid}"),
+        "--memory".into(),
+        memory_limit(),
+        "--memory-swap".into(),
+        memory_limit(),
+        "--pids-limit".into(),
+        TASK_LIMIT.to_string(),
+        "--security-opt".into(),
+        "no-new-privileges".into(),
+        "--cap-drop".into(),
+        "ALL".into(),
+    ]
+}
+
 /// Builds the `run` arguments for a sandboxed service.
 ///
 /// A pure function, separated from everything that touches a daemon, because
@@ -1330,35 +1374,7 @@ fn run_args(
     options: &Launch<'_>,
 ) -> Vec<String> {
     let (uid, gid) = image.run_as;
-    let mut args: Vec<String> = vec![
-        "run".into(),
-        "--detach".into(),
-        "--name".into(),
-        name.into(),
-        "--label".into(),
-        format!("{OWNER_KEY}={owner}"),
-        "--pull=never".into(),
-        // The image's own service account, so nothing inside is ever root.
-        "--user".into(),
-        format!("{uid}:{gid}"),
-        // Bounds a runaway container. A benchmark that causes an outage is a
-        // failure however accurate its numbers are. It covers the tmpfs below
-        // as well as the service - see `memory_limit`, which is why it is one
-        // number computed from both rather than two chosen separately.
-        "--memory".into(),
-        memory_limit(),
-        "--memory-swap".into(),
-        memory_limit(),
-        "--pids-limit".into(),
-        "512".into(),
-        // No new privileges, and every capability dropped that the service
-        // does not need. A database does not need to load kernel modules.
-        "--security-opt".into(),
-        "no-new-privileges".into(),
-        "--cap-drop".into(),
-        "ALL".into(),
-    ];
-
+    let mut args = common_args(image, owner, name, Mode::Detached);
     // Published on loopback, never on a routable address. An unpublished port
     // would be safer still and is not possible for a service this process has
     // to reach - but WP-CLI is not one of those, and an entry with no service
@@ -1487,31 +1503,7 @@ fn ephemeral_run_args(
     argv: &[&str],
     options: &Ephemeral<'_>,
 ) -> Vec<String> {
-    let (uid, gid) = image.run_as;
-    let mut args: Vec<String> = vec![
-        "run".into(),
-        // Foreground: the command's own wall time is what is being measured,
-        // and detaching would replace it with how fast this process can poll.
-        "--rm".into(),
-        "--name".into(),
-        name.into(),
-        "--label".into(),
-        format!("{OWNER_KEY}={owner}"),
-        "--pull=never".into(),
-        "--user".into(),
-        format!("{uid}:{gid}"),
-        "--memory".into(),
-        memory_limit(),
-        "--memory-swap".into(),
-        memory_limit(),
-        "--pids-limit".into(),
-        "512".into(),
-        "--security-opt".into(),
-        "no-new-privileges".into(),
-        "--cap-drop".into(),
-        "ALL".into(),
-    ];
-
+    let mut args = common_args(image, owner, name, Mode::Foreground);
     // Only when there is something to send. Without it the runtime gives the
     // container a closed standard input, and a command waiting to read from it
     // gets EOF immediately - which is not an error, just silence, and cost one
@@ -1614,7 +1606,7 @@ impl<'a> Sandbox<'a> {
         options: &Launch<'_>,
     ) -> Result<Self, ContainerError> {
         let sandbox = Self::launch_without_waiting(runtime, image, run_id, options)?;
-        if let Err(error) = sandbox.wait_ready() {
+        if let Err(error) = sandbox.checked_cgroup().and_then(|_| sandbox.wait_ready()) {
             drop(sandbox);
             return Err(runtime.after_cleanup(error));
         }
@@ -1648,6 +1640,7 @@ impl<'a> Sandbox<'a> {
         if image.service_port != 0 {
             runtime.require_loopback()?;
         }
+        runtime.require_limits()?;
         let name = container_name(run_id, image.key);
         let args = run_args(
             runtime.podman(),
@@ -1657,6 +1650,25 @@ impl<'a> Sandbox<'a> {
             &name,
             options,
         );
+        let mut sandbox = Self::start_detached(runtime, &name, &args, Some(image))?;
+        if image.service_port != 0 {
+            match published_port(runtime, &sandbox.id, image.service_port) {
+                Ok(address) => sandbox.address = Some(address),
+                Err(error) => {
+                    drop(sandbox);
+                    return Err(runtime.after_cleanup(error));
+                }
+            }
+        }
+        Ok(sandbox)
+    }
+
+    fn start_detached(
+        runtime: &Runtime<'a>,
+        name: &str,
+        args: &[String],
+        credentials: Option<&'static Image>,
+    ) -> Result<Self, ContainerError> {
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
 
         runtime.admit_work()?;
@@ -1665,13 +1677,13 @@ impl<'a> Sandbox<'a> {
             None,
             CONTROL_TIMEOUT,
             Some(runtime.reporter),
-            Some(image),
+            credentials,
         );
         if !started
             .as_ref()
             .is_ok_and(|out| out.succeeded() && valid_id(out.stdout.trim()))
         {
-            runtime.remove_container(&name, None);
+            runtime.remove_container(name, None);
             return Err(runtime.after_cleanup(match started {
                 Err(error) => error,
                 Ok(output) => ContainerError::Start {
@@ -1683,22 +1695,12 @@ impl<'a> Sandbox<'a> {
 
         // Use the immutable ID for exec, shared volumes and cleanup. A name
         // can be reused after a daemon restart or an external removal.
-        let mut sandbox = Self {
+        Ok(Self {
             runtime: runtime.clone(),
             id: started?.stdout.trim().to_owned(),
             address: None,
-            ready_probe: image.ready_probe,
-        };
-        if image.service_port != 0 {
-            match published_port(runtime, &sandbox.id, image.service_port) {
-                Ok(address) => sandbox.address = Some(address),
-                Err(error) => {
-                    drop(sandbox);
-                    return Err(runtime.after_cleanup(error));
-                }
-            }
-        }
-        Ok(sandbox)
+            ready_probe: credentials.map_or(&[][..], |image| image.ready_probe),
+        })
     }
 
     pub fn address(&self) -> Option<SocketAddr> {
@@ -2498,6 +2500,23 @@ mod tests {
     // runtime client and uses only shell builtins, so these tests cannot
     // discover a real daemon or issue network requests.
     fn simulated<'a>(engine: &str, reporter: &'a dyn ModuleReporter) -> (Session, Runtime<'a>) {
+        let (home, runtime) = simulated_unchecked(engine, reporter);
+        runtime
+            .session
+            .checked_limits
+            .set(ContainerLimits::V2 {
+                memory_bytes: sandbox_memory_budget_bytes(),
+                swap_bytes: 0,
+                pids: TASK_LIMIT,
+            })
+            .unwrap();
+        (home, runtime)
+    }
+
+    fn simulated_unchecked<'a>(
+        engine: &str,
+        reporter: &'a dyn ModuleReporter,
+    ) -> (Session, Runtime<'a>) {
         use std::os::unix::fs::PermissionsExt;
         let dir = Session::create().unwrap();
         let path = dir.home.join(engine);
@@ -2598,6 +2617,32 @@ esac
 
         fn is_cancelled(&self) -> bool {
             self.cancelled.load(Ordering::Acquire)
+        }
+    }
+
+    #[test]
+    fn a_runtime_accepting_flags_without_proving_limits_can_only_run_the_probe() {
+        for engine in ["docker", "podman"] {
+            let reporter = StopReporter::default();
+            let (_dir, runtime) = simulated_unchecked(engine, &reporter);
+            assert!(matches!(
+                runtime.probe_limits(&TEST_IMAGE),
+                Err(ContainerError::UnverifiedLimits)
+            ));
+            assert!(matches!(
+                Sandbox::launch(&runtime, &TEST_IMAGE, runtime.id(), &[]),
+                Err(ContainerError::UnverifiedLimits)
+            ));
+            assert!(matches!(
+                runtime.run_ephemeral(&TEST_IMAGE, runtime.id(), &["true"], CONTROL_TIMEOUT),
+                Err(ContainerError::UnverifiedLimits)
+            ));
+            let log = commands(&runtime);
+            assert_eq!(log.matches(" run ").count(), 1);
+            assert!(log.contains("--entrypoint /bin/sleep"));
+            assert!(log.contains(" rm -f -v "));
+            assert!(!log.contains("--publish"));
+            assert!(!runtime.is_cancelled());
         }
     }
 

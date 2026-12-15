@@ -591,6 +591,7 @@ impl BenchmarkModule for DatabaseCache {
 
         let runtime = Runtime::discover(reporter).map_err(not_measured)?;
         runtime.ensure_image_present(image).map_err(not_measured)?;
+        runtime.probe_limits(image)?;
 
         // No environment at all. Valkey's image needs no credential to start,
         // and the container is on loopback for the length of one module - so a

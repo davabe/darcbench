@@ -825,6 +825,7 @@ impl BenchmarkModule for DatabaseOltp {
 
         let runtime = Runtime::discover(reporter).map_err(not_measured)?;
         runtime.ensure_image_present(image).map_err(not_measured)?;
+        runtime.probe_limits(image)?;
 
         // Leave durability at the pinned image defaults.
         let env = vec![

@@ -588,6 +588,7 @@ impl BenchmarkModule for WordpressSite {
         let runtime = Runtime::discover(reporter).map_err(not_measured)?;
         runtime.require_loopback().map_err(not_measured)?;
         images.ensure_present(&runtime)?;
+        runtime.probe_limits(images.database)?;
         let run_id = runtime.id();
         let network = runtime.create_network().map_err(not_measured)?;
         let outcome = self.with_stack(&runtime, &images, run_id, &network, reporter);
