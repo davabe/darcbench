@@ -1,22 +1,22 @@
 # Field corpus, August 2026
 
-Six signed bundles from three bare-metal hosts. These are the measurements
-[`../../docs/FIELD-EVIDENCE.md`](../../docs/FIELD-EVIDENCE.md) argues from, published
-so that every number in it can be checked rather than taken on trust.
+Six signed bundles from three hosts. They cover the Quick and Deep
+sections of [Field evidence](../../docs/FIELD-EVIDENCE.md). Later
+development runs discussed there are outside this archive.
 
 ```bash
 for b in corpus/2026-08/*.json; do darcbench verify "$b"; done
 ```
 
-All six verify: signature valid, scores recomputed from the raw metrics, verdict
-reproduced. They are published **byte for byte as the agent wrote them**, and
+All six signatures and source score cards verify. The independent validator
+reports Partial for each under its own version. The files are published
+**byte for byte as the agent wrote them**, and
 `.gitattributes` marks this directory `-text` so a checkout on any platform is
 the same file that was signed.
 
-Verification does not in fact depend on that: a signature covers the canonical
-re-serialisation of the *parsed* bundle, not the bytes of the file, so even a
-CRLF checkout verifies. Editing the *content* is what breaks a bundle — which is
-why the one flaw disclosed below is disclosed rather than patched out.
+The signature covers a canonical representation. A CRLF checkout can still
+verify. The current reader also checks that the input loses no fields during
+parsing. Keep the original bytes to preserve provenance.
 
 ## What is here
 
@@ -34,35 +34,28 @@ came from one static musl binary,
 `sha256:2e8308c5717b1f2ec8093318ecf9704574d2f5d88ad5a150e921aeb74e0e248a`, so
 `build_target` and `agent_build_hash` match across all of them.
 
-**This is not a calibration set** and nothing in the scoring model is derived
-from it. See `FIELD-EVIDENCE.md` for why, and for what it is good for instead.
+**Use this set for regression checks.** It informed decisions about
+methodology and metric inclusion. The provisional references still need
+physical calibration. In H2 Deep, all 11 parallel download repetitions
+exceeded the recorded interface speed. See the
+[offline timing analysis](../../docs/FIELD-EVIDENCE.md#rechecking-the-archived-downloads)
+before interpreting historical rates.
 
 ## Privacy
 
-Checked against [`../../docs/PRIVACY.md`](../../docs/PRIVACY.md) before publishing.
-No hostnames, MAC addresses, IP addresses, serial numbers, chassis or product
-UUIDs, cloud instance identifiers, or environment variables — the first two are
-redacted by the agent, the rest are never collected.
+These are public historical files. Review the
+[current privacy guidance](../../docs/PRIVACY.md) before sharing them
+elsewhere. All six contain mount data outside the current public
+representation. This is a finding about the scope of the fields. It
+does not demonstrate that a particular credential was included.
 
-What *is* here, by design, is hardware: CPU model and topology, memory and
-storage devices, link speed, kernel and distribution, DMI vendor and product,
-and the numbers of listening TCP ports. That is the visible column of the table
-in `PRIVACY.md`, and it is the point of a benchmark corpus.
+One `node.runtime` precondition failure in `run_74bbe75a…` includes a path
+under a user home directory. New runtime diagnostics use
+`runtime_exec::elide_home` for this path. Other free text still needs
+review. The original remains unchanged so its signature can be checked.
 
-**One exception, and it is ours.** `run_74bbe75a…` carries the string
-`/home/ubuntu/.local/state/darcbench/scratch` inside a `node.runtime`
-precondition failure. `PRIVACY.md` says usernames and paths inside home
-directories are *never* collected, so that is a breach of a guarantee this
-project states and tests for — found by scanning this corpus before publishing
-it, which is the argument for publishing corpora. It is kept rather than
-patched out, because patching it would invalidate the signature and a bundle
-nobody can verify is worth less than a disclosed flaw. `ubuntu` is the default
-account name on millions of Ubuntu images and locates nothing.
-
-The leak is fixed at source: `runtime_exec::elide_home` renders such a path as
-`~/.local/state/darcbench/scratch`, and a test asserts no output of it can name
-a home directory. Bundles written after that fix do not carry the string.
-
-Each bundle also carries the agent's Ed25519 public key. It is per-installation,
-not per-machine — it says two runs came from the same install, which is what
-makes a result attributable, and it reveals nothing about where that install is.
+The hostname and interface MAC fields are redacted. Hardware and software
+details, listening ports, timestamps and the installation public key remain
+visible. A shared public key can link runs. Current agents can verify these
+legacy originals locally and display redacted summaries. The raw bundle
+export and upload paths refuse their historical mount representation.

@@ -1,476 +1,571 @@
 # DARCBench scoring system
 
-**Model version implemented today:** `dbs/0.2.0-dev`
+The local Linux agent `0.3.0-rc.1` uses **`dbs/0.2.0-dev` with uncalibrated
+DARC-REF-1 targets**. Both supported models set `uncalibrated = true`.
+Use the scores to investigate a run. Start with its physical measurements,
+coverage and verdict. A category scores 1000 when the weighted geometric
+mean of its ratios is one. Faster and slower measurements can offset each
+other. The index gives no estimate of a market percentile, application
+speedup or price performance.
 
-`dbs/0.1.0-dev` remains recomputable: a bundle is verified against the model it
-declares, so nothing signed under the earlier model became unverifiable when the
-model moved. The difference between them is that `dbs/0.2.0-dev` no longer
-scores the `network.transfer` latency metrics — they are measured and published,
-but a machine whose link renegotiated from 1000 to 100 Mbit/s moved every
-throughput metric by four to five times and moved none of them, so they describe
-where a machine is rather than what it is. See
-[FIELD-EVIDENCE.md](FIELD-EVIDENCE.md).
-**Reference profile:** `DARC-REF-1` — **uncalibrated**
-**Authoritative implementation:** `crates/darcbench-scoring/`
+| Question | Where to look |
+|---|---|
+| What went into the number? | Metric keys, units, samples, module status, category contributors, weights and scored cycle |
+| Can the calculation be reproduced? | Signature, evidence checks and score recomputation with the original model |
+| Can two results be compared? | Workload and environment checks in [section 6](#6-comparability-rules). Local comparison grants no ranking authority. |
 
-Everything in this document is implemented, tested and recomputable. If this
-document and `model.rs` ever disagree, `model.rs` wins and this document is a
-bug.
+## 1. Measurements and uncertainty
 
----
+### 1.1 What a metric represents
 
-## 0. The one thing to read first
+For a repeated metric, `value` is the median of the usable measured
+repetitions. An even sample uses the average of the central pair. Exclude
+warm-ups. Keep flagged outliers. For timed network, static web, PHP and
+Node.js series, zero marks a failed attempt. The summary needs at least
+three positive measured values. The resulting estimate describes successes.
+Check failure counts and warnings, since timeouts can preferentially remove
+slow observations.
 
-`dbs/0.2.0-dev` is **not calibrated**. Its reference values are *declared
-targets* for a specified machine, not measurements taken from one. Every score
-this build produces carries `uncalibrated: true`, every report renders a banner
-saying so, and a unit test (`shipped_model_is_marked_uncalibrated`) fails the
-build if that flag is ever quietly cleared.
+Some phases retain a single result with no repetition series. These include
+both database modules, WordPress cold response and capacity, and deployment
+build, speedup and image transfer measurements. Their summaries have
+`n = 1` and no coefficient of variation (CV), median absolute deviation
+(MAD) or confidence interval. An internally consistent summary cannot
+reconstruct missing observations.
 
-Raw measurements are real. Scores derived from them are development output.
-They are not comparable with any future calibrated release, and the `-dev`
-suffix in the model version is there so a bundle produced today can never be
-mistaken for one produced by a calibrated build.
-
----
-
-## 1. Design constraints
-
-The scoring model has to satisfy seven constraints simultaneously. Most of the
-design falls out of the tension between them.
-
-| # | Constraint | Mechanism |
+| Metric | What enters scoring | Evidence limit |
 |---|---|---|
-| 1 | Higher is always better | `Direction` inverted exactly once, in `normalise()` |
-| 2 | Scores stay meaningful as hardware improves | Fixed reference machine, not a rolling maximum |
-| 3 | One strong subsystem cannot hide a catastrophic one | Weighted geometric mean **plus** a weak-link cap |
-| 4 | Core count alone must not buy a good score | Separate single-core / multi-core facets; efficiency score |
-| 5 | Network speed must not dominate a compute score | Network capped at 8% of the total |
-| 6 | Instability must cost something, but not everything | Bounded stability multiplier (max 10% penalty) |
-| 7 | Any historical run can be rescored | Scoring is a pure function of raw metrics |
+| Storage QD1 read and write p99 | Median of per-repetition nearest-rank p99 latencies | Withheld if fewer than 100 operations per measured repetition or a repetition lacks a tail value |
+| Static web p99 | Median of usable repetition p99 values for successful responses, including delay from scheduled arrival | Below 100 successful requests in a nonempty repetition, p99 equals the maximum. The module warns and can still report a degraded series. |
+| PostgreSQL read and write `latency_estimated_p95` | Normal approximation `mean + 1.645 × standard deviation` from pgbench, weight 0.5 each | The estimate shares the mean's input and can err in either direction. In workload 2.0.0 the printed moments must also agree with the transaction log. |
+| PostgreSQL read and write `latency_p50`, `latency_p95`, `latency_p99` | Diagnostic in both development models | Scheduled latency from the retained log includes client lag. The minimum counts are 2, 20 and 100 observations per phase. |
 
-Constraint 7 is why `darcbench-scoring` has no I/O, no clock and no state:
-`ScoringModel::score_run` is deterministic, and a test asserts it.
+For `N` observations, the one-based p99 rank is `ceil(99 × N / 100)`.
+For a reported value `v`, the counts must satisfy
+`count(x < v) < rank ≤ count(x ≤ v)`.
+[The I/O checks](experiments/2026-12-15-io-validation.md) also constrain
+sums and elapsed time. They cannot sort the original operations again.
+A [storage test](../crates/darcbench-modules/src/storage_mixed.rs) gives
+a synthetic median of repetition p99s of 1 and a pooled p99 of 100.
+An interval on the repetition median describes uncertainty in that median
+alone.
 
----
+**Web tail sensitivity.** Suppose 197 responses take 0.5 ms each and
+two take 50 ms. The 198th observation in 199 is 50 ms. Add one fast
+response and the 198th in 200 is 0.5 ms. If the same boundary changes
+the median repetition p99, the isolated effect on a Standard run with
+all other inputs fixed at their anchors is substantial. The Web factor
+is `100^(1.25/7.25) = 2.2122` and the total factor before any cap is
+`2.2122^(0.18/0.84) ≈ 1.1855`. This [sensitivity test](../crates/darcbench-scoring/tests/model_contracts.rs)
+holds mean latency and stability fixed. It does not predict a real score
+change. Equal load fractions can also mean different arrival rates.
+Inspect the absolute load, successes and ties for each repetition before
+interpreting a difference.
 
-## 2. The pipeline
+### 1.2 Sampling and confidence intervals
 
-```mermaid
-flowchart TD
-  A["Raw metric<br/>(MiB/s, ops/s, ms)"] --> B{Direction}
-  B -->|higher_is_better| C["ratio = value / reference"]
-  B -->|lower_is_better| D["ratio = reference / value"]
-  C --> E["Module metrics<br/>weighted geometric mean"]
-  D --> E
-  E --> F["Category score<br/>x 1000"]
-  F --> G["Weighted geometric mean<br/>across categories"]
-  F --> H["Facets:<br/>single_core, multi_core"]
-  G --> I["x stability multiplier"]
-  I --> J{"Weak-link cap<br/>total <= 4 x weakest category"}
-  J --> K["DARCBench Total Score"]
-  F --> L["Composite workload scores"]
-  H --> M["Efficiency Score"]
+The [workload profile](BENCHMARK-METHODOLOGY.md#workload-plans) sets the
+schedule even when a subset is published as Custom. CPU and memory can
+extend each Standard or Deep metric once. For positive measurements, the
+initial sample CV and `1.4826 × MAD / median` must **both exceed 0.15**.
+CV divides the sample standard deviation by the mean when the absolute
+mean exceeds machine epsilon. Sample variance uses divisor `n − 1`.
+MAD is the median distance from the sample median, available from three
+observations. The factor 1.4826 puts it on a standard deviation scale
+under normality. An extension adds the same number of measured
+repetitions without more warm-ups.
+All measured repetitions enter the final summary.
+
+| CPU and memory schedule | Warm-ups | Measured | One-based interval ranks | Fixed-size coverage |
+|---|---:|---:|---|---:|
+| Quick, ReadOnly or one Endurance cycle | 1 | 5 | None | Even the full range covers only 93.75% |
+| Standard | 2 | 7 | 1 to 7 | 98.43750% |
+| Standard, extended | 2 | 14 | 3 to 12 | 98.70605% |
+| Deep | 3 | 11 | 2 to 10 | 98.82812% |
+| Deep, extended | 3 | 22 | 6 to 17 | 98.30995% |
+
+These are **per-metric calculations assuming independent, identically
+distributed continuous observations with a fixed median**. For sorted values
+with one-based ranks, choose the largest integer `k ≥ 0` for which
+`P(Binomial(n, 0.5) ≤ k) ≤ 0.025`. The interval runs from rank `k + 1` to
+rank `n − k`. Coverage is one minus twice that lower tail. Below six
+observations no such interval exists.
+
+The adaptive procedure selects between two overlapping samples. Under
+the same assumptions the probability that **both** candidate intervals
+contain the median is about 97.49756% for 7 or 14 observations and
+97.48168% for 11 or 22. These are unconditional lower bounds for the
+selected interval. They provide no conditional guarantee after extension,
+simultaneous coverage for a score card or confidence interval for Total.
+
+The [sampling study](experiments/2026-12-15-adaptive-coverage.md) reports
+20,000 simulated trajectories per scenario and schedule. With serial
+correlation of 0.8 on the log scale, selected interval coverage fell to
+65.72% and 64.33% respectively. A two-level mixture produced no extensions
+and mean absolute relative errors above 34%. These scenarios illustrate
+sensitivity to assumptions. They give no estimate of how often this occurs
+on hosts. Inspect time order, spread and [separated bands](experiments/2026-12-15-band-sensitivity.md)
+alongside the median.
+
+## 2. From measurements to Total
+
+### 2.1 Selection and normalisation
+
+`ScoringModel::score_run` uses the supplied profile and module results.
+It reads the reported values and summaries. Evidence validation separately
+rebuilds summaries where samples exist.
+
+1. Select the scored cycle as described in section 2.4. Only `Completed`
+   and `Degraded` modules contribute. Failed, skipped and cancelled results
+   can still affect the verdict.
+2. Look up each `module_id/metric_key` in the selected reference table.
+   A missing key appears in `unreferenced_metrics` and contributes no
+   category ratio or CV. An omitted metric has no entry to look up.
+3. Collect each available CV for an anchored key, then use the **anchor's
+   direction** to compute the ratio. A higher-is-better ratio is
+   `value / anchor`. A lower-is-better ratio is `anchor / value`.
+4. Require positive finite ratios and anchors. A rejected ratio also
+   appears in `unreferenced_metrics`. Its CV may already have entered
+   stability. Invalid measurement evidence can separately fail validation.
+
+For example, `storage.mixed/latency_fsync.mean` has an anchor of 0.05 ms.
+A value of 0.10 ms contributes 0.5. Zero cannot contribute a ratio.
+
+### 2.2 Two weighted geometric means
+
+For each category `c`, let `aᵢ` be the relative weight of contributing
+metric `i` and `rᵢ` its ratio. Metrics from all contributing modules in
+that category enter **one** weighted mean. There is no intermediate
+equal vote per module. The CPU facets use the same formula on their
+respective subsets.
+
+```text
+A_c = sum of aᵢ in category c
+C_c = 1000 × exp(Σ aᵢ ln(rᵢ) / A_c)
+
+W = sum of nominal weights w_c of present categories
+G = 1000 × exp(Σ w_c ln(C_c / 1000) / W)
 ```
 
-### 2.1 Normalisation
+An empty category is absent. Without any category, `total`,
+`uncapped_total` and `balance_index` are absent. Missing inputs receive
+no imputed value. Their absence redistributes weight and can raise or
+lower the result. Each category lists its contributing `modules`,
+`metric_count` and **nominal** `weight`. Check the actual metric keys too.
+Two equally sized sets can describe different work.
 
-```
-higher_is_better:  ratio = value / reference
-lower_is_better:   ratio = reference / value
-```
+The report's **mean weight** is the exponent `w_c / W`. For Compute the
+nominal 26% becomes 44.83% with the three Quick categories or 30.95% with
+the five Standard categories. With only Web present its mean weight is
+100%. These shares apply before the stability multiplier and cap. They
+cannot allocate final points additively. The dashboard updates them as
+categories arrive. A full Standard category count can coexist with failed
+modules, an incomplete Deep plan or a Partial verdict.
 
-Latency is inverted **exactly once**, inside `normalise()`. No other function in
-the crate is permitted to inspect `Direction`. That single-point-of-inversion
-rule is what prevents the classic double-inversion bug that ranks the slowest
-machine first, and it is covered by
-`latency_metrics_are_inverted_exactly_once`.
+### 2.3 Stability and the weak-link cap
 
-A `lower_is_better` metric measured as zero is rejected, not scored as
-infinitely fast: a zero-latency measurement is a broken measurement.
+Let `v` be the unweighted median of available CVs collected in section 2.1.
+Let `L` be the lowest present category score. The defaults for both models
+are shown below.
 
-### 2.2 Aggregation
-
-Every level up to the total uses a **weighted geometric mean** of normalised
-ratios:
-
-```
-score = 1000 × exp( Σ wᵢ·ln(rᵢ) / Σ wᵢ )
-```
-
-Computed in log space to avoid overflow. Following SPEC's published rationale
-([spec.org/cpu2017/Docs/overview.html](https://www.spec.org/cpu2017/Docs/overview.html)),
-the geometric mean weights low results more heavily than an arithmetic mean,
-which discourages optimising for a single sub-test.
-
-A non-positive input returns `None` rather than annihilating the aggregate — a
-zero sub-score must fail the run, not silently zero the machine.
-
-### 2.3 The weak-link cap
-
-**This is the part a geometric mean alone does not give you, and we found that
-out the hard way.**
-
-An early version relied on the geometric mean for constraint 3. A unit test
-disproved it. With the standard category weights, a machine at **4× reference**
-in compute, memory, network and web but **0.02× reference** in storage
-aggregates to roughly **1.13× reference** — a server whose disk is fifty times
-slower than normal would be reported as *above average*. That is not
-hypothetical: it is exactly what a cloud instance with exhausted burst credits
-or a degraded network-attached volume looks like.
-
-So the total is additionally capped:
-
-```
-total = min( geometric_total × stability_multiplier,
-             weak_link_cap_factor × min(category_scores) )
-```
-
-with `weak_link_cap_factor = 4.0`.
-
-**Rationale.** Real server workloads are pipelines. A subsystem several times
-slower than the rest of the machine dominates end-to-end time regardless of how
-fast the other parts are — Amdahl's argument applied to subsystems rather than
-to code. The claim the cap encodes is: *the machine as a whole may be claimed to
-be at most four times as good as its worst measured part.*
-
-**Why 4.0.** High enough that an ordinarily uneven machine is untouched — a 2×
-spread between best and worst category never triggers it
-(`weak_link_cap_leaves_merely_uneven_machines_alone`). Low enough that the
-catastrophic case above drops from 1133 to 80.
-
-**The cap is never hidden.** Every score card publishes:
-
-- `uncapped_total` — what the aggregate was before the cap
-- `weak_link_applied` — whether the cap actually bound
-- `balance_index` — weakest category ÷ geometric mean of all categories, in
-  `(0, 1]`; 1.0 is perfectly balanced
-
-and the HTML report renders an explicit banner when the cap engages. A silent
-deduction would be worse than no deduction.
-
-### 2.4 Stability
-
-```
-stability_index      = clamp(1 − median_CV / cv_ceiling, 0, 1)     # cv_ceiling = 0.20
-Stability Score      = 1000 × stability_index
+```text
+stability_index      = clamp(1 − v / 0.20, 0, 1)   if v exists, else 0.5
+stability_score      = 1000 × stability_index
 stability_multiplier = 0.90 + 0.10 × stability_index
+uncapped_total       = G × stability_multiplier
+total                = min(uncapped_total, 4 × L)
+balance_index        = L / unweighted_geometric_mean(category scores)
 ```
 
-A maximally unstable machine loses **10%** of its total — enough to matter,
-bounded so that variance never becomes the dominant term. When no variance
-information exists at all, `stability_index` defaults to **0.5**, not 1.0:
-absence of evidence of instability is not evidence of stability.
+With no available CV the multiplier is 0.95. A median CV of 0.20 or more
+gives 0.90. The cap can absorb the entire effect of a stability change.
+`weak_link_applied` records a reduction larger than 10⁻⁹ score points.
+Balance equals one for a single category as well as for equal categories.
+It describes the measured set only.
 
-### 2.5 Sustained performance — `endurance` only
+With no CV the card retains the default stability index 0.5. A measured
+median CV of 0.10 yields the same index and multiplier. Distinguish the
+two through `median_cv`. The terminal and HTML label the fallback explicitly.
+The live score event has no uncapped value, so an observed total at the cap
+cannot tell the viewer whether the cap reduced the aggregate. The saved
+card and report carry the recorded decision.
 
-The `endurance` profile repeats its module set in **cycles** until a duration
-target elapses. Each cycle is a complete, independently comparable measurement,
-so the run produces a time series rather than a point.
+Each available CV has one vote, including those of anchored tail metrics.
+A category with many metrics can have more influence on the median.
+A single erratic subsystem can leave the median unchanged. Warning counts
+in `instability_flags` do not multiply the score. The validator's 0.25
+rule and module warnings are separate from this continuous penalty.
 
-```
-per_metric_retention = median(closing third of cycles) / median(opening third)   # higher-is-better
-                     = median(opening third) / median(closing third)             # lower-is-better
-retention                  = geometric_mean(per_metric_retention)
-Sustained Performance Score = 1000 × min(retention, 1)
-```
+### 2.4 Endurance and sustained performance
 
-Category scores for a cycling run come from the **last complete cycle**, not
-from an average over the run. Averaging a machine's burst throughput with its
-post-throttling throughput produces a number that describes neither, and the one
-an operator lives with is the second.
+Endurance repeats CPU, memory and storage on the Quick schedule with fresh
+calibration each cycle. The default target is 60 minutes. An explicit
+duration of 2 to 1,440 minutes or a custom selection yields a Custom run.
+The runner aims for at least two passes, subject to progress and safety
+limits. Inspect actual cycles and timestamps.
 
-Three properties worth stating explicitly:
+1. Form the union of module IDs with a completed or degraded result in
+   any cycle. A cycle is complete for scoring if it covers that union.
+   A module that fails throughout can therefore be missing from every
+   complete cycle. Check the requested plan separately.
+2. Score categories, facets, stability, composites and Total on the last
+   complete cycle. With no complete cycle the scorer falls back to cycle
+   zero. A final interrupted attempt can leave usable earlier scores in
+   an `Invalid` run.
+3. Retention needs at least two complete cycles. From `n` complete cycles
+   take the first and last `max(1, floor(n / 3))` in cycle order. For
+   two to five cycles each window holds just one cycle.
+4. For each module and metric, take the median of available positive finite
+   cycle values in each window. Require observations in both windows.
+   Divide closing by opening for throughput and opening by closing for
+   latency. The scorer uses the first retained direction and includes
+   eligible series independently of the anchor table.
+5. `retention` is the unweighted geometric mean of the positive finite
+   per-metric ratios. `sustained.score = 1000 × min(retention, 1)`.
+   Preserve the unclipped ratio, `by_metric`, `cycles` and `scored_cycle`.
+   Without a usable pair there is no sustained result.
 
-**Retention is drift; CV is noise.** They are separate findings and the model
-keeps them apart. Variation *within* a cycle is measurement noise and feeds the
-stability multiplier. Variation *across* cycles pointing in one direction is the
-machine getting slower. Pooling them would report a machine that halved at
-minute forty as merely "unstable" — which sends a reader to re-run on a quieter
-host instead of telling them what they are buying — and would penalise the same
-fact twice.
+Retention below 0.95 flags decline. The aggregate can conceal a loss.
+In a [synthetic test](experiments/2026-12-15-sustained-diagnostics.md),
+one metric falls to 70% while nine hold steady. Overall retention is
+`0.7^(1/10) ≈ 96.50%`. Inspect the weakest metric and later observations
+in incomplete cycles. Descriptive short-run windows and category medians
+in the diagnostic report have no effect on Total. Neither retention nor
+within-cycle CV establishes the cause or duration of a change.
 
-**The direction adjustment is not cosmetic.** A latency metric gets worse by
-getting larger, so its ratio is inverted. Without that, a run whose fsync
-latency doubled would be reported as having retained 200% of its performance.
+### 2.5 Live scores
 
-**The score is capped at 1000, the observation is not.** A machine that speeds
-up over an hour — page cache warming, a governor settling — is reported as
-having lost nothing. The raw `retention` stays in the bundle unclamped so the
-cap is auditable, exactly as `uncapped_total` is for the weak-link cap.
+Each provisional event uses the complete attempts observed so far. The
+agent tracks the union of successful module IDs and the most recent cycle
+covering that union. A module's first success can invalidate all previous
+cycles. The historical fallback in that case is cycle zero until a cycle
+covers the new union. Failed attempts stay in the evidence.
 
-Absent, rather than 1.0, for every non-cycling profile. A run that was never
-given time to decline has not demonstrated that it would not.
+The provisional message carries categories, facets and Total. Its
+projection needs only the selected cycle. Finalisation recomputes the
+full score card and retention from the complete run. Both frozen models
+give the same provisional events as recomputing every prefix in the
+[regression tests](../crates/darcbench-scoring/tests/model_contracts.rs).
+See [the cost experiment](experiments/2026-12-15-event-replay.md#live-score-projections).
 
-### 2.6 Efficiency
+## 3. DARC-REF-1
 
-```
-Efficiency Score = geometric_mean(single_core_score, multi_core_score)
-```
+The [reference table](../crates/darcbench-scoring/src/reference.rs)
+contains declared targets for this specification. The numbers remain
+provisional, including those informed by measurements on other machines.
 
-This is what separates a 4-thread high-frequency machine from a 32-thread
-machine that is merely wide. A pure multi-core number rewards buying vCPUs; this
-rewards buying *useful* vCPUs.
-
-Cost-efficiency (score per currency unit) is deliberately **not** in the model.
-It requires a price the agent cannot know, it changes without the machine
-changing, and baking a vendor's price list into a benchmark score would
-compromise neutrality. It belongs in the control plane, computed from a
-user-supplied price, and is listed as such in `docs/COMMERCIAL-STRATEGY.md`.
-
----
-
-## 3. Reference: DARC-REF-1
-
-Normalisation is against a **specified** machine, not the best machine seen so
-far. A moving reference silently rewrites history every time a faster CPU ships;
-a fixed reference keeps a 2026 score meaningful in 2030.
-
-| Component | Specification |
+| Component | Target |
 |---|---|
-| CPU | 8 physical cores / 16 threads, x86-64-v3, ~3.8 GHz sustained all-core |
-| Memory | 64 GB DDR5-4800 ECC, dual channel |
-| Storage | 2 × NVMe PCIe 4.0 datacenter SSD, software RAID 1, ext4, `relatime` |
-| Network | 1 Gbit/s symmetric, unmetered |
-| OS | Debian 12, kernel 6.1 LTS, `performance` governor, default mitigations |
+| CPU | 8 physical cores, 16 threads, x86-64-v3, about 3.8 GHz sustained across all cores |
+| Memory | 64 GB dual-channel DDR5-4800 ECC |
+| Storage | Two PCIe 4.0 NVMe datacenter SSDs, software RAID 1, ext4 with `relatime` |
+| Network | Symmetric unmetered 1 Gbit/s |
+| OS | Debian 12, kernel 6.1 LTS, performance governor, default mitigations |
 
-**Why this machine.** It is close to the median *modern web hosting dedicated
-server actually sold today* — the Hetzner AX52 class (Ryzen 7 7700, 64 GB DDR5,
-2 × 1 TB Gen4 NVMe;
-[hetzner.com press release](https://www.hetzner.com/pressroom/neue-dedicated-server-2023/),
-accessed 2026-08-03). Anchoring on a machine people really buy means a score of
-1000 carries an intuitive meaning — "as fast as a normal good web server" —
-instead of being an arbitrary index.
+### 3.1 Calibration procedure
 
-**Anchor value: 1000.** Chosen over a larger anchor (Geekbench-style 2500,
-PassMark-style five figures) because it makes the ratio legible without a lookup
-table: a 2400 machine is 2.4× the reference, full stop. A large anchor implies a
-precision this model does not have.
+The [calibration runbook](CALIBRATION-RUNBOOK.md) describes the planned
+physical campaign for `dbs/1.0.0`. It remains outstanding.
 
-### 3.1 Calibration procedure (Phase 2, blocking a `1.0` scoring release)
+1. Use three physically distinct reference hosts from at least two vendors.
+   Record firmware, microcode, kernel and governor. Keep the build target,
+   workload versions and execution conditions consistent.
+2. Collect ten full Deep runs per host with at least 30 idle minutes
+   between runs. Preserve failures, warnings, signed bundles and coverage.
+   Verify signatures, metric evidence and original scores.
+3. For each metric take a median over runs per host, then the median of
+   those three host medians. Investigate and reject an anchor if the CV
+   across host medians exceeds 5%. Repetition within a host does not add
+   independent hosts.
+4. Preserve the historical models before introducing the measured anchors
+   under a new version. Publish the calibration bundles and methodology
+   with the calibrated release.
 
-1. Provision three physically distinct hosts matching the DARC-REF-1
-   specification, from at least two vendors.
-2. Set `performance` governor; disable SMT-dependent tuning; record firmware,
-   microcode and kernel versions.
-3. Run the `deep` profile 10 times per host, with ≥30 minutes idle between runs.
-4. For each metric: take the median of per-host medians. Reject any metric whose
-   across-host CV exceeds 5% and investigate before proceeding.
-5. Write the results into `reference::provisional_reference`, set
-   `calibrated: true`, and bump the model to `dbs/1.0.0`.
-6. Publish the raw calibration bundles alongside the release. A reference nobody
-   can check is not a reference.
+This procedure estimates reference levels. The category weights, CV ceiling,
+retention threshold and cap factor remain design choices. Testing their
+ability to predict application performance requires independent workload data.
 
-Until step 6 is done, the model stays `-dev`.
+## 4. Category weights, CPU facets and composites
 
----
+### 4.1 Nominal and effective category weights
 
-## 4. Published scores
+The current model has **80 anchors for 11 modules**. Of the 91 catalogued
+metrics, five network path metrics and six observed PostgreSQL percentiles
+lack anchors. Both development models keep the six PostgreSQL diagnostics
+in `unreferenced_metrics` without changing any score. The table counts all
+possible anchored keys. Actual coverage depends on the run.
 
-| Score | Availability |
-|---|---|
-| DARCBench Total Score | Requires compute, memory, storage, network, web |
-| Compute Score | ✅ implemented (`cpu.mixed`) |
-| Single-Core Score | ✅ implemented (facet) |
-| Multi-Core Score | ✅ implemented (facet) |
-| Memory Score | ✅ implemented (`memory.bandwidth`) |
-| Storage Score | ✅ implemented (`storage.mixed`) |
-| Network Score | ✅ implemented (`network.transfer`) |
-| Web Score | Phase 3 |
-| PHP Score | Phase 3 (sub-score of Web) |
-| Node.js Score | Phase 3 (sub-score of Web) |
-| Database Score | Phase 4 |
-| WordPress Score | Phase 4 (sub-score of Web) |
-| Deployment Score | Phase 4 |
-| Sustained Performance Score | ✅ implemented (`endurance` profile only) |
-| Efficiency Score | ✅ implemented |
-| Stability Score | ✅ implemented |
+| Category | Modules | Anchors | Sum of metric weights | Nominal weight | Effective in complete Standard |
+|---|---|---:|---:|---:|---:|
+| Compute | `cpu.mixed` | 10 | 10.00 | 0.26 | 30.95% |
+| Memory | `memory.bandwidth` | 13 | 13.50 | 0.12 | 14.29% |
+| Storage | `storage.mixed` | 10 | 11.75 | 0.20 | 23.81% |
+| Network | `network.transfer` | 2 | 3.00 | 0.08 | 9.52% |
+| Web | `web.static`, `php.runtime`, `node.runtime`, `wordpress.site` | 26 | 27.00 | 0.18 | 21.43% |
+| Database | `database.oltp`, `database.cache` | 12 | 11.75 | 0.12 | Absent |
+| Deployment | `deployment.container` | 7 | 6.75 | 0.04 | Absent |
 
-Anchors are only added in the same change that adds the module that produces
-them. A test (`anchors_exist_only_for_implemented_modules`) enforces this,
-because pre-populating reference values for workloads nobody has ever run would
-be fabricated data.
+Standard measures only `web.static` within Web. In full Deep coverage,
+each of static web, PHP and Node.js contributes 7.25 of Web's 27 weight
+units and WordPress contributes 5.25. A missing PHP module changes the
+other shares. Its absence can leave a Web score. PHP, Node.js and
+WordPress have no separate category on the card.
 
-### 4.1 Category weights (standard profile)
+| Plan with every listed category present | Categories | W |
+|---|---|---:|
+| Quick or Endurance | Compute, Memory, Storage | 0.58 |
+| Standard | Quick categories, Network, Web | 0.84 |
+| `standard-local` preset, published as Custom | Quick categories, Web | 0.76 |
+| Deep | All seven | 1.00 |
+| ReadOnly | Compute, Memory | 0.38 |
+| WebOnly | Web | 0.18 |
 
-| Category | Weight | Why |
-|---|---:|---|
-| Compute | 0.26 | Drives PHP latency, template rendering, TLS |
-| Storage | 0.20 | The most common real bottleneck in web hosting |
-| Web | 0.18 | End-to-end request serving |
-| Memory | 0.12 | Bandwidth and latency matter, capacity is a spec sheet fact |
-| Database | 0.12 | Dominates CMS and commerce workloads |
-| Network | 0.08 | **Deliberately capped** so a 10 Gbit/s port cannot buy a score |
-| Deployment | 0.04 | Real, but felt at deploy time, not per request |
+`total_is_standard` requires the five Standard categories and a profile
+for which `Profile::is_standard()` is true. That method excludes Custom
+and ReadOnly. Deep can satisfy the flag even if every optional module
+failed. The flag alone establishes neither completeness nor eligibility.
 
-Sum = 1.00, asserted by `standard_category_weights_sum_to_one`.
+### 4.2 CPU and Efficiency
 
-The total is oriented toward predicting how a machine feels as a **web hosting
-server**, which is the product's stated purpose. A build-farm operator should
-read the Build Server composite instead.
+Compute combines five single-thread and five multi-thread rates with
+equal weights. Let `S` and `M` be the corresponding normalised facet
+scores. With both facets present, `efficiency_score = sqrt(S × M)`.
+On the full ten-key set, **Efficiency equals Compute** up to floating-point
+rounding because `ln(Compute) = (ln(S) + ln(M)) / 2`. With a
+missing facet Efficiency is absent. Unequal surviving facet weights can
+break the identity in incomplete inputs.
 
-### 4.2 Composite workload scores
+The score uses no worker count, energy or price. Holding single-thread
+rates constant while doubling all multi-thread rates multiplies both
+Compute and Efficiency by `sqrt(2)`. For scaling, use the separate CPU
+context field `scaling_efficiency`. With more than one worker this
+averages the raw paired ratios `multi / (single × threads)` arithmetically.
+The facet scores use different reference rates. Dividing those scores
+cannot recover this measure.
 
-Re-weightings of the same category scores for a specific way of using a server.
-Weights are in `CompositeKey::weights()` and each set sums to 1.0
-(`every_composite_weight_set_sums_to_one`).
+### 4.3 Workload composites
 
-| Composite | Emphasis |
-|---|---|
-| WordPress Hosting | Web 0.30, Database 0.25, Compute 0.20, Storage 0.20 |
-| PHP Commerce | Database 0.30, Compute 0.25, Web 0.25 |
-| Node / Next.js | Compute 0.40, Web 0.30, Memory 0.15 |
-| Database Server | Storage 0.35, Database 0.35, Memory 0.20 |
-| Static / Media Server | Network 0.40, Storage 0.30, Web 0.20 |
-| Build Server | Compute 0.45, Storage 0.25, Memory 0.20 |
-| General Purpose VPS | Compute 0.30, Storage 0.25, Network 0.15, Web 0.15, Memory 0.15 |
+Each row gives the complete set of category weights. A dash means zero.
 
-A composite is **withheld** unless at least 60% of its declared weight is backed
-by real data. Publishing a "WordPress Hosting" score computed from a CPU
-benchmark alone would be worse than publishing nothing.
+| Composite | Compute | Memory | Storage | Network | Web | Database | Deployment |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| WordPress Hosting | .20 | .05 | .20 | – | .30 | .25 | – |
+| PHP Commerce | .25 | .05 | .15 | – | .25 | .30 | – |
+| Node / Next.js | .40 | .15 | .10 | – | .30 | – | .05 |
+| Database Server | .10 | .20 | .35 | – | – | .35 | – |
+| Static / Media Server | .10 | – | .30 | .40 | .20 | – | – |
+| Build Server | .45 | .20 | .25 | – | – | – | .10 |
+| General Purpose VPS | .30 | .15 | .25 | .15 | .15 | – | – |
 
----
+`weight_coverage` sums the row weights of **present categories**. Below
+0.60 the scorer withholds the composite. Otherwise it applies the weighted
+geometric mean to the category scores, dividing by covered weight. The
+stability multiplier and weak-link cap apply only to Total.
 
-## 5. Worked examples
+For example, Quick can yield a Database Server composite with coverage
+`0.10 + 0.20 + 0.35 = 0.65` from CPU, memory and storage alone. Standard
+can yield WordPress Hosting at 0.75 coverage while running only static
+web within Web. Check the workload list before treating a composite as
+evidence about an application.
 
-All figures below are **clearly labelled synthetic data**, constructed to
-illustrate the arithmetic. They are not measurements of any real machine or
-provider.
+## 5. Worked examples and sensitivity
 
-### Example A — a machine that exactly matches DARC-REF-1
+### 5.1 Synthetic arithmetic
 
-Every metric equals its reference anchor, so every ratio is 1.0.
+With all ratios equal to 1 and median CV zero, every present category
+and Total equal 1000. With the same ratios and median CV 0.40, Total is
+900. Multiplying **every performance ratio** by the same positive factor
+scales Total by that factor at fixed coverage and stability. Doubling a
+latency halves its performance ratio.
 
-| Step | Value |
-|---|---|
-| All ratios | 1.0 |
-| Compute score | 1000 × geomean(1.0, …) = **1000** |
-| Single-core facet | **1000** |
-| Multi-core facet | **1000** |
-| median CV | 0.00 → stability_index 1.0 → multiplier 1.00 |
-| Weak-link cap | 4 × 1000 = 4000, not binding |
-| **Total** | **1000** |
+For a five-category Standard example, set Storage to 20, the other four
+categories to 4000 and the multiplier to 1.
 
-Asserted by `reference_performance_scores_the_anchor`.
+```text
+uncapped_total = 4000 × (20 / 4000)^(0.20 / 0.84) ≈ 1132.91
+balance_index  = 20 / (20 × 4000⁴)^(1/5)          ≈ 0.01443
+total          = min(1132.91, 4 × 20)             = 80
+```
 
-### Example B — doubling performance doubles the score
+At fixed coverage and stability, multiplying one ratio by `f` multiplies
+the uncapped Total by `f^((aᵢ / A_c) × (w_c / W))`. The exponent is the
+logarithmic sensitivity. For an entire category the exponent is `w_c / W`.
+If the cap binds throughout and the same category remains uniquely weakest,
+Total follows that category proportionally. Other categories then have
+zero local influence. Reapply the cap after any change.
 
-Every metric at 2× reference gives every ratio 2.0, so every category is 2000
-and the total is 2000. Verified by `scores_are_monotonic_in_performance`. The
-model is linear in performance by construction; there is no curve to
-misinterpret.
+Network's 0.08 is a nominal weight. For Standard, multiplying both download
+rates by ten multiplies uncapped Total by `10^(0.08 / 0.84) ≈ 1.2452`.
+A sufficiently slow Network can also set the cap.
 
-### Example C — the catastrophic-storage case (synthetic)
+### 5.2 SHA-256 scenario
 
-| Category | Ratio | Score |
+Multiplying **both** SHA-256 rates by seven at fixed CV and otherwise
+unchanged inputs multiplies Compute, both facets and Efficiency by
+`7^(2/10) ≈ 1.4758`. With all ten CPU keys the uncapped Total changes by
+`7^(0.2 × 0.26 / W)`.
+
+| Measured categories | W | Increase in uncapped Total |
 |---|---:|---:|
-| Compute | 4.00 | 4000 |
-| Memory | 4.00 | 4000 |
-| Storage | 0.02 | **20** |
-| Network | 4.00 | 4000 |
-| Web | 4.00 | 4000 |
+| Quick set | 0.58 | 19.06% |
+| Standard set | 0.84 | 12.80% |
+| All seven | 1.00 | 10.65% |
 
-- Weighted geometric mean → **≈ 1133** (above reference!)
-- Weakest category = 20 → cap = 4 × 20 = **80**
-- `weak_link_applied = true`, `balance_index ≈ 0.02`
-- **Total = 80**
+Seven is a hypothetical factor motivated by the [field observations](FIELD-EVIDENCE.md).
+The [CPU implementation](../crates/darcbench-core/src/cpu_mixed.rs)
+records feature eligibility in `isa_dispatch`. It does not trace the
+selected instruction path. The scenario cannot isolate a causal hardware
+effect. At fixed metric weights and coverage a common change of reference
+rescales a category for all hosts, leaving its between-host ratio unchanged.
+A rescaled category can still change which category limits Total.
 
-Asserted end-to-end by `one_catastrophic_category_cannot_be_hidden`.
+### 5.3 Archived evidence
 
-### Example D — instability (synthetic)
+The [six August runs](../corpus/2026-08/) use `dbs/0.1.0-dev` and all
+have a `Partial` verdict. Their three Quick runs have `W = 0.58`. Their
+three Deep runs have only the five Standard categories, so `W = 0.84`.
+The [offline replay](experiments/2026-12-15-adaptive-coverage.md#sha-256-sensitivity-in-the-archived-runs)
+applies the hypothetical SHA change to those source cards. The cap stays
+inactive. It uses recorded non-CPU category scores and checks 213 sampled
+series. Another 27 metrics have only summaries. The exact interval rule
+would change 120 historical intervals without changing the medians.
 
-Two machines with identical medians; one has a 40% coefficient of variation.
+For a separate example, the [signed Deep run beginning 90e392e0](../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json)
+shows how a **model change on the same measurements** affects the result.
+The second row is a calculation from that file using the current anchors.
+No workload was rerun.
 
-| | Stable | Jittery |
+| Model | Network keys scored | Network | Median CV | Total |
+|---|---:|---:|---:|---:|
+| Original `dbs/0.1.0-dev` | 7 | 2666.06 | 0.4144% | 1185.47 |
+| Recomputed `dbs/0.2.0-dev` | 2 | 4452.25 | 0.3054% | 1245.48 |
+
+Using download rates in Mbit/s rounded to three decimals gives a Network
+score of `1000 × sqrt((2139.123 / 800) × (6968.522 / 940)) ≈ 4452.25`.
+The original card has `total_is_standard = true` despite six failed
+modules. The change in Total reflects both Network and the set of CVs.
+These files preserve historical workloads and cannot establish performance
+under the RC's newer workload versions.
+
+### 5.4 Check the rendered evidence
+
+On 2026-12-15 an offline rendering check covered the six signed archives
+and 265 private guest bundles. A signed failure can contribute retained
+measurements. Include those rows. For each raw metric compare the HTML
+median, minimum, maximum and available interval endpoints with the
+corresponding numbers in the original bundle. Test all pairwise orderings
+and count a row once per discrepancy type.
+
+| Display discrepancy in 3,973 rows | Earlier renderer | Shared precision |
 |---|---:|---:|
-| Compute score | 1000 | 1000 |
-| median CV | 0.00 | 0.40 |
-| stability_index | 1.00 | 0.00 |
-| Stability Score | 1000 | 0 |
-| multiplier | 1.00 | 0.90 |
-| **Total** | **1000** | **900** |
+| Any displayed number differed by more than 1% | 72 | 0 |
+| Unequal minimum and maximum appeared equal | 21 | 0 |
+| Distinct interval bounds appeared equal | 3 | 0 |
+| A median inside its interval appeared outside it | 10 | 0 |
+| A positive measurement appeared as zero | 0 | 0 |
 
-The jittery machine scores lower, and the penalty is bounded at 10%
-(`instability_reduces_the_total_but_is_bounded`). The *interesting* output is
-the Stability Score of 0, which is far more informative to a VPS buyer than the
-10% haircut.
-
-### Example E — a real measured run on this development host
-
-Not synthetic, but **not comparable to anything** — the model is uncalibrated.
-Included only to show the pipeline end to end.
-
-4 vCPU Intel Xeon @ 2.80 GHz (KVM guest), quick profile:
-
-| Score | Value |
-|---|---:|
-| Single-Core | 534 |
-| Multi-Core | 152 |
-| Compute | 285 |
-| Total | 280 |
-| Result state | `Partial` (memory, storage, network, web not measured) |
-
-The multi-core figure being well under 4× the single-core figure on a 4-vCPU
-guest is the scaling-efficiency signal `cpu.mixed` is designed to surface.
-
----
+The earlier renderer at tree `fbdcf4878bfc005c8fc56f8c5c28629d4c470c3b`
+used two decimal places for the first three values and three for the
+interval. Tree `5c6f5435c6f17ce75625bcdf7b957976dae40155` uses one precision
+per row and increases it to preserve distinctions. A synthetic 0.004 ms
+case exercises the zero-rounding risk. The revised reports showed the
+recorded stability factor on all 217 totals, including ten with no CV.
+Original bytes were unchanged. Display precision indicates no extra
+measurement accuracy or significance. The [integration check](../scripts/e2e.sh)
+repeats the order and relative-error checks on fresh Quick results.
 
 ## 6. Comparability rules
 
-Two results may be compared **only** when all of these match:
+[Local comparison](../crates/darcbench-agent/src/index.rs) rereads both
+saved bundles and verifies the originals. An invalid signature stops
+comparison. Known conflicts give `incomparable`. If no conflict is known,
+missing evidence can leave `unknown`. Read `comparable` as agreement on
+the recorded conditions. Matching conditions cannot establish statistical
+significance or exclude unmeasured contention.
 
-1. Scoring model version (`dbs/x.y.z`)
-2. Reference profile name (`DARC-REF-1`)
-3. Benchmark profile (`quick`, `standard`, …)
-4. Every participating module's **major** workload version
-5. Agent build profile — a `debug` build is never comparable
-6. Execution scope — bare metal / VM / container is displayed, never silently
-   pooled
+1. Match the scoring model and calibration status.
+2. Verify each reference profile against the source model.
+3. Match published and workload profiles, duration targets and scheduled
+   module sets. Custom results and cycling runs are incomparable. Metric
+   rows use cycle zero while cycling scores can use a later cycle.
+4. Match workload major versions, signed fingerprints, measured metric
+   keys, units, directions and category contributors. Check the full
+   version's evidence contract. Missing facts or unusable ratios can
+   prevent a decision.
+5. Match agent version and build target. Require release builds, completed
+   runs, successful independent checks and completed modules. Degradation,
+   excessive variance, missing metadata or a required contribution absent
+   from the selected plan prevent a comparable result. The independent
+   reasons apply even when every module reported completion.
+6. Match the [environment digest](../crates/darcbench-inventory/src/lib.rs).
+   It includes execution scope, virtualisation, kernel, CPU, memory,
+   storage and link facts. A difference in the digest blocks comparability.
+7. Keep operating systems separate as described in [ADR-0016](adr/0016-client-reference-darc-ref-c1.md).
+   This Linux RC checks the target and kernel. It applies no cross-OS
+   adjustment.
 
-Rule 5 is enforced in `validate.rs`: a bundle whose `build_profile` is not
-`release` is downgraded. A debug build runs several times slower, and comparing
-the two would be meaningless.
+A pair of Quick runs missing the same required categories can still be
+locally comparable. A displayed ratio alone grants no such status. For a
+positive measurement the ratio is candidate over baseline when higher
+is better, with the operands reversed when lower is better.
 
-Rule 6 is displayed rather than enforced: comparing a VM to bare metal is a
-legitimate question. Comparing them *without knowing which is which* is not.
+## 7. Validation, versioning and rescoring
 
----
+The agent writes `darcbench.bundle/1` with protocol `darcbench.events/1`.
+The current validator is `dbv/0.3.0`. Model, validator, workload, schema
+and agent versions have [separate roles](BENCHMARK-MODULE-SPEC.md#version-boundaries).
 
-## 7. Versioning policy
+- Both local and strict checks examine the plan, metric consistency and
+  available version-specific evidence. Current repeated series require
+  the reconstructed summary. Selected historical versions can use the
+  previous approximate interval or omit MAD. An unknown workload contract
+  limits verification to available checks and prevents full eligibility.
+  Permitted summary-only records must also satisfy
+  [arithmetic bounds](BENCHMARK-METHODOLOGY.md#verification-when-observations-are-absent).
+  An impossible summary fails even with a valid signature and a matching
+  score. These checks leave the scoring formula unchanged.
+- Strict verification also checks the Ed25519 signature and recomputes
+  the card with `ScoringModel::for_version` using the original model.
+  An unknown scoring model, incompatible schema or protocol, failed
+  evidence check, bad signature or score mismatch makes the strict result
+  `Invalid`. Numeric score comparisons allow
+  `|claimed − computed| ≤ 10⁻⁶ × max(1, |computed|)`. Keys, contributor
+  lists, counts, flags and presence of optional scores must agree.
+- The validator checks eligible series across modules and cycles at a
+  bound of 0.25. CV must exceed the bound and, when available, so must
+  relative scaled MAD. Relative interval half-width is the fallback,
+  then CV alone. Missing CV cannot trigger it. Dispersion metrics, tail
+  quantiles and the five diagnostic network metrics without a source
+  anchor are exempt from that check. Separate module warnings still apply.
+- Fatal conditions take priority, including interruptions. Otherwise
+  Custom and ReadOnly yield `Custom`. Missing required categories, failed,
+  skipped or degraded modules, excessive variance, missing required
+  metadata or a non-release build can yield `Partial`. A clean local
+  result can be `Local` before signing. Offline verification reaches at
+  most `SelfReported`. Server validation would also require a calibrated
+  Standard total and complete comparison evidence.
 
-- **Patch** (`dbs/1.0.1`) — bug fix that does not change any score. Requires a
-  test proving scores are unchanged on a corpus of stored bundles.
-- **Minor** (`dbs/1.1.0`) — new categories or metrics; existing scores may move.
-  Historical runs are rescored and **both** values are retained.
-- **Major** (`dbs/2.0.0`) — weights or aggregation change. Historical runs are
-  rescored under the new model and shown alongside their original score, never
-  silently replaced.
+The current model scores only `download.single` and `download.multi` in
+Network. The earlier `dbs/0.1.0-dev` model also anchors `ttfb.mean`,
+`tcp_connect.mean`, `tcp_connect.jitter`, `tls_handshake.mean` and
+`dns_resolve.mean`. Those five keys remain diagnostic in the current
+model. The [rescore job](../apps/control-plane/src/job.rs) verifies the
+source first and keeps both cards with the source state. The new card
+cannot recover observations the producer omitted.
 
-Scores are never changed silently. Every formula is versioned, every bundle
-records which model produced it, and because scoring is a pure function of the
-retained raw metrics, any past run can be recomputed under any model version
-without re-running the benchmark.
+[ADR-0007](adr/0007-scoring-versioning.md) requires a corpus check for
+score-preserving patches. Minor versions can introduce metrics or
+categories. Changes to weights or aggregation require a major version.
+Retain original and recomputed values together. The historical reference
+constructor currently adds five anchors to the provisional table. Preserve
+both old tables and their calculation rules before changing shared inputs.
 
-A server therefore has to hold every model version it has ever published: a
-bundle naming a model the server cannot execute is rejected as `Invalid` rather
-than accepted unchecked, since "we could not verify this" and "this is verified"
-must never collapse into the same outcome. That property is the whole reason the
-evidence and score layers are separated in `docs/DATA-MODEL.md`.
+## 8. Source and regression map
 
----
-
-## 8. Known limitations
-
-1. **Not calibrated.** Restated because it is the only thing that matters.
-2. **Only one category is implemented.** Every total this build produces is
-   `Partial`.
-3. **Weights are reasoned, not fitted.** They encode a judgement about web
-   hosting workloads, not a regression against measured application performance.
-   Phase 6 should validate them against real application benchmarks and adjust
-   with a documented major version bump.
-4. **`cv_ceiling = 0.20` and `weak_link_cap_factor = 4.0` are judgement calls.**
-   Both are model parameters, both are published, both should be revisited once
-   there is a corpus of real runs to fit against.
-5. **The stability multiplier uses median CV across all metrics**, which can
-   under-weight a single very unstable subsystem inside an otherwise steady run.
-   A per-category stability treatment is in `docs/BACKLOG.md`.
+| Question | Implementation and checks |
+|---|---|
+| Which anchors and formulas apply? | [Model version and calibration guard](../crates/darcbench-scoring/src/lib.rs), [references](../crates/darcbench-scoring/src/reference.rs) and [model](../crates/darcbench-scoring/src/model.rs) cover directions, weights, contributors, missing inputs, determinism and the cap. |
+| How are intervals and samples selected? | [Statistics](../crates/darcbench-protocol/src/stats.rs) checks fixed-size coverage and endpoint selection for sizes 1 through 256. [Harness](../crates/darcbench-core/src/harness.rs) and [evidence tests](../crates/darcbench-report/src/evidence.rs) cover extension decisions and retained samples. |
+| Which cycles and tails contribute? | [Cycle scoring](../crates/darcbench-scoring/src/sustained.rs), [diagnostics](../crates/darcbench-report/src/reliability.rs), [storage](../crates/darcbench-modules/src/storage_mixed.rs), [static web](../crates/darcbench-modules/src/web_static.rs) and [OLTP](../crates/darcbench-modules/src/database_oltp.rs) distinguish observed and estimated quantities. |
+| Which results can be replayed? | [Profile definitions](../crates/darcbench-protocol/src/run.rs), [plan resolution](../crates/darcbench-agent/src/runner.rs), [validation](../crates/darcbench-report/src/validate.rs) and [batch tests](../apps/control-plane/tests/batch.rs) cover the six original signatures, cards and separate target calculations. |
+| What does continuous integration cover? | [CI](../.github/workflows/ci.yml) schedules Linux workspace tests and portable scoring, protocol and core tests on Windows and macOS. The [sampling study](../scripts/study-sampling.py) and [band study](../scripts/study-bands.py) are separate offline analyses. Passing tests cannot establish physical calibration. |

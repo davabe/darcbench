@@ -1,15 +1,46 @@
 # Field evidence
 
-What DARCBench has actually been run on, and what those runs proved or
-disproved. The bundles are in [`../corpus/2026-08/`](../corpus/2026-08/). Everything here is a measurement, not a design intention: this file
-exists so that claims about the scoring model can be checked against numbers
-somebody can re-derive, and so that a finding is not rediscovered twice.
+The [August archive](../corpus/2026-08/) contains six signed runs, one
+Quick and one Deep per host, all using `dbs/0.1.0-dev`. Sections 2026-08
+and 2026-08b discuss those runs. Section 2026-08c records later development
+observations whose raw bundles are outside the public archive. The
+[offline network check](#rechecking-the-archived-downloads) below uses only
+the six public originals. Interpret model and eligibility claims in the
+context of the version discussed in each section.
 
-[SCORING-SYSTEM.md](SCORING-SYSTEM.md) says what the model is meant to do;
-[CALIBRATION-RUNBOOK.md](CALIBRATION-RUNBOOK.md) says how to gather the data
-that would calibrate it. This says what the data gathered so far shows.
+See the [score definitions](SCORING-SYSTEM.md) and the
+[calibration runbook](CALIBRATION-RUNBOOK.md) for the current policy.
 
----
+## 2026-12 release candidate
+
+The next [field study](FIELD-STUDY.md) requires at least five physical
+Linux machines and five supervised CPU and RAM runs per machine. It has
+not been conducted on the candidate. Historical archive entries and
+virtual guests cannot fill those slots.
+
+An isolated two-vCPU guest rehearsed one Standard-parameter subset under a
+1 GiB memory cgroup. It used `cpu.mixed@1.2.1` and
+`memory.bandwidth@3.1.2`, with no external traffic or workload storage.
+The run completed in 92.261 seconds, retained 46 warm-ups and 161 measured
+samples across 23 metrics and produced 326 events. No metric extended.
+Independent verification reproduced the signature check, score card and
+telemetry. The rehearsal exercises data integrity. It cannot establish
+the effect of adaptive sampling or physical throughput.
+
+| Question | Evidence and remaining limit |
+| --- | --- |
+| Can a small sample conceal a second performance band? | [Sampling coverage](experiments/2026-12-15-adaptive-coverage.md) and [band sensitivity](experiments/2026-12-15-band-sensitivity.md) quantify estimator behaviour. Field replication remains open. |
+| Is a larger pass floor justified? | The [paired kernel trial](experiments/2026-12-15-memory-kernel.md) increased duration without a clear primary CV benefit. [Worker lifetime](experiments/2026-12-15-memory-workers.md) affected both rate and dispersion. |
+| Does the result identify its storage path? | [Fixture limits, tail ranks and mirror evidence](experiments/2026-12-15-storage-evidence.md) include a missing-member negative control. Device identity is logical. |
+| What can explain a decline? | [Endurance diagnostics](experiments/2026-12-15-sustained-diagnostics.md) retain changes in work and conditions. [Counter evidence](experiments/2026-12-15-telemetry-counters.md) describes observability gaps. Causation needs a controlled follow-up. |
+| Does the reported rate describe the server? | [Web latency windows](experiments/2026-12-15-web-latency.md) disclose achieved request rate. [Transport checks](experiments/2026-12-15-network-transport.md) separate paths. Neither removes local client or route sensitivity. |
+| Can partial and failed trials be audited? | [Event reconstruction](experiments/2026-12-15-event-replay.md), [source checks](experiments/2026-12-15-bundle-input.md) and [container storage trials](experiments/2026-12-15-container-storage.md) preserve failure evidence. |
+
+The storage update was replayed against 397 private bundle/log pairs.
+These comprise 331 current completions, 40 cancellations, 24 failures and
+two legacy completions. All matched the expected verification outcomes.
+The six public August bundles are checked separately against their original
+model. The counts describe regressions, not independent performance trials.
 
 ## Corpus 2026-08 — three hosts, `quick` profile
 
@@ -362,6 +393,13 @@ five repetitions get no interval at all. It only begins trimming at n = 8. The
 four metrics it cleared were all from `deep` runs, which is the only profile it
 ever helped. The MAD needs three samples, so it works for every profile.
 
+That historical approximation was subsequently replaced with exact binomial
+tail selection. The change corrects fixed-sample coverage (the approximation
+covered only 93.457% at n = 11), but does not make the interval a better
+stability statistic; the MAD remains the primary robust spread measure. For an
+adaptively extended metric the interval is descriptive because its coverage
+under the stopping rule has not yet been established.
+
 Replayed over this corpus, with each module's own bound:
 
 | | flagged |
@@ -483,17 +521,18 @@ run spent 536870912 bytes against a ceiling of 536870912 — exhausted to the
 byte, the exact condition that degraded all three hosts of the previous corpus —
 and raised no ceiling warning at all.
 
-**`memory.bandwidth` was flagged in all five runs, on a different metric each
-time** — `triad.multi`, `sequential_read.multi`, `sequential_copy.single`,
-`sequential_write.multi`, `triad.single`. Five runs, five different metrics is
-not one bad metric; it is a contended machine, and it is what drove the move
-from the confidence interval to the MAD above.
+**`memory.bandwidth` was flagged in all five runs**, on a different metric
+each time, in order `triad.multi`, `sequential_read.multi`,
+`sequential_copy.single`, `sequential_write.multi`, `triad.single`.
+The host had a pinned background process. Attributing these warnings to
+contention would require a matched series without that process.
 
-### An accidental controlled experiment
+### An observed change in link speed
 
-The primary interface renegotiated from 1000 Mbit/s to 100 Mbit/s between the
-`deep` run in `corpus/2026-08` and these five. Nothing else about the machine
-changed. That is a controlled experiment nobody designed:
+The recorded primary interface speed went from 1000 Mbit/s in the
+archived Deep run to 100 Mbit/s in the subsequent development series.
+Time, workload builds, route and background activity were uncontrolled.
+The original notes give the following comparison.
 
 | metric | at 1000 Mbit/s | at 100 Mbit/s | change |
 |---|---|---|---|
@@ -503,7 +542,8 @@ changed. That is a controlled experiment nobody designed:
 | `ttfb.mean` | 61.4 ms | 59.5 ms | — |
 | `dns_resolve.mean` | 0.29 ms | 0.37 ms | — |
 
-It settles two things that had been left open.
+The reported 105 Mbit/s exceeds the later interface speed. Without aligned
+per-stream clocks or route observations this discrepancy is unresolved.
 
 #### 9. The environment digest covered three of the five scored subsystems
 
@@ -520,36 +560,24 @@ secondary ones flap and veth pairs come and go; not free space or the I/O
 scheduler, because those change without the hardware changing. A digest that
 moves on its own is worse than one that misses something.
 
-#### 10. The network latency metrics do not measure the machine
+#### 10. Link speed alone did not predict latency
 
-`download.*` tracked the link exactly as it should. **Not one latency metric
-moved.** They cannot be measuring anything about this machine's networking,
-because its networking got ten times slower and they did not notice.
+TCP setup was unchanged at the reported precision. TTFB fell about 3.1%
+and DNS time rose about 27.6% from a small base. The raw follow-up
+observations needed to quantify uncertainty are unavailable. The archived
+hosts reported TCP setup times of 2.09, 4.92 and 24.32 ms. The last two
+had the same recorded link speed. This comparison cannot isolate local
+processing, remote service time, geographic distance or transit.
 
-What they do measure is visible across hosts: `tcp_connect.mean` is 2.09 ms,
-4.92 ms and 24.32 ms on the three hosts — and the 4.92 ms and 24.32 ms hosts
-have the *same* 1 Gbit link. That twelvefold spread is distance and transit to
-Cloudflare, Google and Quad9. Move a machine between datacentres and it changes;
-change the machine and it does not.
+In `dbs/0.1.0-dev`, the nominal weights for TTFB, TCP setup, TCP jitter,
+TLS handshake and DNS were 1, 1, 0.75, 0.75 and 0.5 respectively. Together
+they accounted for **4 of 7** parts of the log mean when all seven network
+anchors contributed. That fraction describes exposure to these measurements.
+It does not estimate the fraction caused by geography. In
+`dbs/0.2.0-dev` the five measurements are diagnostics. Download rates still
+depend on both ends of the connection and the path.
 
-They are nonetheless anchored and scored into Network today, at weights 1.0
-(`ttfb.mean`), 1.0 (`tcp_connect.mean`), 0.75, 0.75 and 0.5 — together **4.0 of
-the category's 7.0 weight**, against 3.0 for the two throughput metrics. The
-majority of the Network score is geography.
-
-That breaks the comparability rule directly. `docs/BENCHMARK-METHODOLOGY.md`
-says two runs may be compared when their profile and scoring model match;
-location is not in that key and cannot be, for a leaderboard that ranks
-hardware. Two identical machines in Frankfurt and São Paulo would rank
-differently, and DARCBench would be reporting where they are as though it were
-what they are.
-
-This also happens to be what blocks rankability — `ttfb.mean` degrading
-`network.transfer` on two of three hosts — but that is a consequence and not
-the argument. The argument is that a scored metric must respond to the thing it
-claims to score, and these do not.
-
-### The first run with nothing wrong with it
+### A development run with no recorded validator reasons
 
 A `standard` run on the same host under `dbs/0.2.0-dev`, started at load 4.89:
 
@@ -560,20 +588,14 @@ unreferenced: dns_resolve.mean, tcp_connect.mean, tcp_connect.jitter,
               tls_handshake.mean, ttfb.mean
 ```
 
-**An empty reason list.** Every module completed, nothing degraded, nothing
-flagged — the first run this project has produced with no fault of any kind
-against it. The five latency metrics are measured and published and sit in
-`unreferenced_metrics`, exactly as intended.
+The original notes reported no warnings. The five latency keys appear
+under `unreferenced_metrics`. This observation describes what the validator
+reported under that build. It gives no independent assurance of calibration.
 
-It also produced two results worth more than the clean verdict.
-
-**The Network score got more honest, not better.** It fell from 241–251 on the
-earlier runs to 107. That is correct: this host is on a 100 Mbit link against a
-1 Gbit reference, so a tenth of the anchor is the true answer. The geography
-metrics had been holding the number up to roughly a quarter of reference on a
-link doing a tenth of it.
-
-**The weak-link cap fired for the first time on real hardware.**
+The Network score fell from 241–251 in earlier runs to 107. Both the
+model and run conditions can affect the difference. An attribution to
+a particular change would require recomputing both models on each
+identical bundle. The weak-link cap was reported as active.
 
 | | |
 |---|---|
@@ -584,32 +606,56 @@ link doing a tenth of it.
 | `weak_link_applied` | true |
 | balance index | 0.138 |
 
-A machine with a fast CPU, a fast disk and a 100 Mbit link is a machine
-bottlenecked by its link, and the cap says so instead of averaging it away. The
-mechanism was written against a hypothetical — "a cloud instance whose burst
-credits are exhausted" — and this is it happening: `docs/SCORING-SYSTEM.md`
-argues a geometric mean alone would report such a machine as above average, and
-without the cap this run would have published 990.
+The recorded values are rounded, so multiplying the displayed 107 by
+four does not reproduce 427 exactly. The original card would be needed
+to check the unrounded cap. Its activation illustrates sensitivity to
+the weakest category. It cannot diagnose the physical bottleneck.
 
-Note what had to be true for the cap to mean anything here. It only bites
-because Network now measures the link. While four sevenths of that category was
-distance to a CDN, a bottlenecked link could be masked by good transit — and the
-cap would have been reading a number that was mostly geography.
+## Rechecking the archived downloads
 
-### Reproducing this
-
-Every bundle argued from above is published in
-[`../corpus/2026-08/`](../corpus/2026-08/), byte for byte as the agent wrote
-them. A claim about a scoring model that nobody can check against the
-measurement behind it is an assertion, not evidence.
+Run the following offline on the repository's six originals. The script
+verifies signatures, evidence and arithmetic before using any observations.
+It retains warm-ups in the source and includes every measured repetition,
+including flagged outliers, in this analysis.
 
 ```bash
-for b in corpus/2026-08/*.json; do darcbench verify "$b"; done
+python3 -I scripts/study-network-inventory.py --agent ./target/release/darcbench
 ```
 
-The analysis is arithmetic over those files and needs no special tooling: for
-each anchored metric take `measured / anchor` (inverted where `direction` is
-`lower_is_better`), divide by the host's median ratio, and compare across hosts.
-A metric whose ratio agrees with the rest of its host reads 1.00; the tables
-above are that quantity, and the geometric mean across three unrelated machines
-is what separates a claim about an anchor from a claim about a machine.
+All three Quick runs omitted Network. The three Deep runs used
+`network.transfer@1.0.0`. Each row below covers 11 measured repetitions.
+Speeds and rates are in decimal Mbit/s. The last column divides the
+requested body bits by the complete attempt time for each repetition,
+then takes the median. It illustrates sensitivity to the choice of
+denominator assuming full delivery. Version 1 did not record each
+stream's delivered bytes and interval, so actual aggregate goodput and
+a version 4 equivalent cannot be recovered.
+
+| Run prefix | Streams | Interface hint | Recorded median | Above hint | Target over elapsed |
+|---|---:|---:|---:|---:|---:|
+| `091150b5b` | 1 | 1000 | 305.40 | 0 | 193.77 |
+| `091150b5b` | 4 | 1000 | 539.27 | 0 | 344.52 |
+| `74bbe75ac` | 1 | 1000 | 763.10 | 0 | 388.09 |
+| `74bbe75ac` | 4 | 1000 | 1179.92 | 11 | 638.35 |
+| `90e392e0c` | 1 | 10000 | 2139.12 | 0 | 721.70 |
+| `90e392e0c` | 4 | 10000 | 6968.52 | 0 | 1561.26 |
+
+In `74bbe75ac` the four-stream measurements ranged from 1055.90 to
+1474.28 Mbit/s. [Version 1](https://github.com/davabe/darcbench/blob/d4fbb52f1159877d515df03426d22f06e425b6bb/crates/darcbench-modules/src/network_transfer.rs#L847-L855)
+summed usable individual rates. Each connection could time a different
+interval. Body bytes read with headers could also precede that clock.
+For four 1 MB streams lasting 0.5 s each and starting 0.1 s apart,
+the sum gives 64 Mbit/s while the 0.8 s joint interval gives 40 Mbit/s.
+The current `throughput_is_computed_from_body_bytes_and_body_time_only`
+test checks this synthetic example. The archived evidence leaves the
+actual route, overlap and cause of the discrepancy unknown. The original
+scores remain reproducible under their source model.
+
+### Historical anchor comparisons
+
+For each anchored metric take `measured / anchor` (inverted for
+`lower_is_better`), divide by the host's median ratio and compare across
+hosts. A metric at its host's median ratio reads 1.00. A similar departure
+on all three hosts motivates testing the anchor on additional machines.
+The geometric mean across these three runs cannot distinguish a biased
+anchor from a shared workload or platform effect.
