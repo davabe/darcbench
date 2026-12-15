@@ -345,7 +345,7 @@ equally weighted historical inputs. It supplies no hardware speedup estimate.
 
 ### Memory
 
-[`memory.bandwidth` 3.1.2](../benchmarks/memory/memory.bandwidth.json)
+[`memory.bandwidth` 4.0.0](../benchmarks/memory/memory.bandwidth.json)
 reports single and multi sequential read, fill, copy, triad, random gather
 and cache read plus a single dependent-load latency. It counts useful
 payload. A read, fill or gather counts one stream, copy two and triad
@@ -367,7 +367,7 @@ and shared budget. The cache scan targets half L2. Assumed LLC and L2
 sizes are 32 MiB and 256 KiB respectively when topology is unavailable.
 An aggregate below twice LLC or a slice below twice L2 raises a warning.
 
-Version 3.1.2 keeps this sizing rule. The agent separately checks the L2
+Since version 3.1.2 the agent separately checks the L2
 and highest data or unified cache on every CPU allowed to the coordinator.
 Each sharing group contributes its full size even if only one of its CPUs
 is allowed. For W workers, sum the W largest last-level caches or all of
@@ -405,9 +405,26 @@ an allocation.
 Since 3.0.1 the agent fixes workers from the signed inventory and records the
 shared buffer budget before selecting the sizes of the individual shapes.
 The 4 KiB minimum per buffer requires at least 48 KiB of headroom per
-worker after planning reserves. The agent leaves the larger of the
-projected Endurance evidence and a growth allowance of 1/16 of available
-memory capped at 32 MiB. The kernel's fallback buffer budget for missing availability is
+worker after planning reserves. In version 4.0.0 let `A` be the smaller of
+the observed host availability and any visible cgroup headroom, in bytes.
+Let `E` be the projected resident evidence for the selected plan. The
+agent sets `R = max(floor(A / 16), E)` and fixes the working-buffer budget
+at `floor(max(A - R, 0) / 4)`. Evidence is one source of growth. The two
+allowances overlap. The former cap of 32 MiB on the fractional allowance
+could leave less than 0.4% margin on larger machines. This change affects
+budget-limited working sets. Keep v3 and v4 measurements separate.
+
+The signed plan records `evidence_reserve_bytes` and `budget_bytes`.
+The verifier reconstructs the forecast from the requested module versions,
+repetition schedules, pass duration and cycle target. It checks the actual
+storage fixture when available. If a run ends before storage, a bundle
+alone permits one to four seconds for the initial fill. Event replay also
+checks the preflight duration and peak. The [forecast cases](../benchmarks/memory/reservation-v4.csv)
+cover all eleven modules, including single-pass and Endurance estimates.
+The forecast is an allowance and cannot predict other activity. The
+independent live checks remain in force.
+
+The kernel's fallback buffer budget for missing availability is
 96 MiB per worker up to 384 MiB. Thread stacks and allocator overhead are
 extra. A preflight estimate cannot reserve memory.
 

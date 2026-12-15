@@ -1,5 +1,5 @@
 //! Reconstruct memory work from the signed plan and check the cache facts
-//! against the inventory. Constants describe the v3 producer independently
+//! against the inventory. Constants describe the v3 and v4 producers independently
 //! of the verifier's own machine, page size and cache hierarchy.
 
 use darcbench_inventory::Inventory;
@@ -14,6 +14,8 @@ use super::{
 };
 
 mod domains;
+mod reservation;
+pub(crate) use reservation::check_reservation;
 
 const DEFAULT_LLC: u64 = 32 << 20;
 const DEFAULT_L2: u64 = 256 << 10;
@@ -35,6 +37,7 @@ struct Plan<'a> {
     multi_contaminated: bool,
     peak_alloc_bytes: u64,
     budget_bytes: Option<u64>,
+    evidence_reserve_bytes: Option<u64>,
     memory_budget_fraction: f64,
     first_touch: &'a str,
 }
@@ -47,8 +50,14 @@ impl Plan<'_> {
         threads: u64,
         inventory: Option<&Inventory>,
         workload: Profile,
+        version: &str,
     ) -> Result<(), &'static str> {
         let budget = self.budget_bytes.ok_or(PLAN)?;
+        let evidence = if version == "4.0.0" {
+            Some(self.evidence_reserve_bytes.filter(|v| *v > 0).ok_or(PLAN)?)
+        } else {
+            None
+        };
         if budget < self.peak_alloc_bytes {
             return Err(PLAN);
         }
@@ -56,11 +65,14 @@ impl Plan<'_> {
             let available = inv
                 .platform
                 .effective_available_memory(inv.memory.checked_available_bytes());
-            let headroom = (available / 16).min(32 << 20);
-            let ceiling = (available - headroom) / 4;
-            // Endurance also reserves resident evidence for projected passes.
-            // The run inventory alone only provides an upper bound there.
-            if budget > ceiling || (workload != Profile::Endurance && budget != ceiling) {
+            let reserve = match evidence {
+                Some(bytes) => (available / 16).max(bytes),
+                None => (available / 16).min(32 << 20),
+            };
+            let ceiling = available.saturating_sub(reserve) / 4;
+            // Only v3 Endurance lacks the forecast needed for exact replay.
+            let exact = evidence.is_some() || workload != Profile::Endurance;
+            if budget > ceiling || (exact && budget != ceiling) {
                 return Err(PLAN);
             }
         }
@@ -130,7 +142,8 @@ impl Plan<'_> {
                 .filter(|w| {
                     w.metric_key.is_none()
                         && w.code == code
-                        && (m.module.version != "3.1.2" || !domains::domain_warning(&w.message))
+                        && (!matches!(m.module.version.as_str(), "3.1.2" | "4.0.0")
+                            || !domains::domain_warning(&w.message))
                 })
                 .count()
         };
@@ -221,12 +234,12 @@ pub(super) fn check(
     plan.verify(module, threads, inventory).map_err(mismatch)?;
     if matches!(
         module.module.version.as_str(),
-        "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2"
+        "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0"
     ) {
-        plan.check_sizing(threads, inventory, workload)
+        plan.check_sizing(threads, inventory, workload, &module.module.version)
             .map_err(mismatch)?;
     }
-    if module.module.version == "3.1.2" {
+    if matches!(module.module.version.as_str(), "3.1.2" | "4.0.0") {
         domains::check(module, &plan, threads, inventory).map_err(mismatch)?;
     }
     let single = plan.single_bytes;
@@ -307,4 +320,38 @@ pub(super) fn check(
         return Err(mismatch("context.cache_cliff"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
+
+    #[test]
+    fn v4_uses_the_larger_evidence_reserve_even_for_a_single_quick_pass(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut b = quick_bundle(fixture("memory.bandwidth"));
+        let available = 39_329_792;
+        b.environment.platform.cgroup_mem_limit_bytes = Some(40 << 20);
+        b.environment.platform.cgroup_mem_available_bytes = Some(available).into();
+        let mut plan = Plan::deserialize(&b.modules[0].context["plan"])?;
+        // Reproduce the two-worker buffer sizes at the observed headroom.
+        plan.budget_bytes = Some(9_086_976);
+        plan.single_bytes = 3_026_944;
+        plan.multi_bytes_per_thread = 1_511_424;
+        plan.multi_bytes_aggregate = 3_022_848;
+        plan.peak_alloc_bytes = 9_080_832;
+        let check = |p: &Plan<'_>| p.check_sizing(2, Some(&b.environment), Profile::Quick, "4.0.0");
+        check(&plan)?;
+        plan.budget_bytes = Some((available - available / 16) / 4);
+        if check(&plan).is_ok() {
+            return Err("accepted a budget that ignores the evidence reserve".into());
+        }
+        plan.budget_bytes = Some(9_086_976);
+        plan.evidence_reserve_bytes = None;
+        if check(&plan).is_ok() {
+            return Err("accepted a missing evidence reserve".into());
+        }
+        Ok(())
+    }
 }

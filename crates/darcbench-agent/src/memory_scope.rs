@@ -19,6 +19,7 @@ pub(crate) struct MemoryScope {
     pub cache_bytes: u64,
     pub peak_alloc_bytes: u64,
     pub budget_bytes: u64,
+    pub evidence_reserve_bytes: u64,
     pub cache_domains: Option<CacheDomains>,
     pub cache_review: Option<CacheReview>,
 }
@@ -26,7 +27,11 @@ pub(crate) struct MemoryScope {
 impl MemoryScope {
     pub(crate) fn observe(cpu: &CpuInfo, params: &ModuleParams) -> Self {
         let plan = Plan::for_machine(&params.facts, params.effective_threads());
-        Self::from_plan(plan, cpu.cache_domains())
+        Self::from_plan(
+            plan,
+            cpu.cache_domains(),
+            params.facts.evidence_reserve_bytes,
+        )
     }
 
     pub(crate) fn record(
@@ -66,7 +71,7 @@ impl MemoryScope {
         output.warnings.push(warning);
     }
 
-    fn from_plan(plan: Plan, domains: Option<CacheDomains>) -> Self {
+    fn from_plan(plan: Plan, domains: Option<CacheDomains>, evidence_reserve_bytes: u64) -> Self {
         Self {
             threads: plan.threads,
             single_bytes: plan.single_bytes,
@@ -75,6 +80,7 @@ impl MemoryScope {
             cache_bytes: plan.cache_bytes,
             peak_alloc_bytes: plan.peak_alloc_bytes,
             budget_bytes: plan.budget_bytes,
+            evidence_reserve_bytes,
             cache_review: domains.as_ref().map(|d| assess_cache(plan, d)),
             cache_domains: domains,
         }
@@ -173,7 +179,7 @@ mod tests {
             (Some(domains(32, 4)), true),
             (None, true),
         ] {
-            let scope = MemoryScope::from_plan(plan(32, 4), observed);
+            let scope = MemoryScope::from_plan(plan(32, 4), observed, 0);
             let mut output = ModuleOutput {
                 metrics: vec![],
                 warnings: vec![],
@@ -238,7 +244,7 @@ mod tests {
         assert_eq!(r.concurrent_llc_bytes, 128 << 20);
         assert_eq!(r.shared_l2_bytes_per_worker, 64 << 10);
         assert!(r.multi_small && r.single_small && r.cache_may_spill);
-        assert!(MemoryScope::from_plan(plan(32, 2), None)
+        assert!(MemoryScope::from_plan(plan(32, 2), None, 0)
             .cache_review
             .is_none());
     }

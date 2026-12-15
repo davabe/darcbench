@@ -11,6 +11,7 @@ pub use io_validation::web::{latency_diagnostics, WebLatency, WebTail, WebWindow
 mod deployment;
 mod kernel_stream;
 mod memory;
+pub(crate) use memory::check_reservation;
 mod network;
 pub use network::paths::{measured_network_paths, NetworkPath};
 mod oltp;
@@ -154,6 +155,7 @@ pub(crate) fn check_bundle(
         bundle.run.workload_profile,
         Some(&bundle.environment),
     )?;
+    check_reservation(bundle, None)?;
     workers::check(bundle)?;
     let coverage = comparison_coverage(bundle)?;
     counts.missing_comparability_records = coverage.missing_records;
@@ -504,7 +506,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 &KEYS[..5]
             }
         }
-        ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2") => {
+        ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => {
             const KEYS: &[&str] = &[
                 "module.version",
                 "platform.architecture",
@@ -964,7 +966,7 @@ fn check(
                 check_cpu_work(module, module_index)?;
                 Ok(())
             }
-            ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2") => {
+            ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => {
                 check_sampling(module, module_index, profile, workload_profile)?;
                 memory::check(module, module_index, inventory, workload)?;
                 Ok(())
@@ -1741,7 +1743,16 @@ fn check_sampling(
     }
     if matches!(
         module.module.version.as_str(),
-        "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2"
+        "1.1.1"
+            | "1.1.2"
+            | "1.2.0"
+            | "1.2.1"
+            | "3.0.0"
+            | "3.0.1"
+            | "3.1.0"
+            | "3.1.1"
+            | "3.1.2"
+            | "4.0.0"
     ) && module.context.get("target_rep_ms").and_then(Value::as_u64) != Some(target_ms)
     {
         return Err(mismatch("context.target_rep_ms"));
@@ -1804,7 +1815,16 @@ fn check_sampling(
         }
         if matches!(
             module.module.version.as_str(),
-            "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2"
+            "1.1.1"
+                | "1.1.2"
+                | "1.2.0"
+                | "1.2.1"
+                | "3.0.0"
+                | "3.0.1"
+                | "3.1.0"
+                | "3.1.1"
+                | "3.1.2"
+                | "4.0.0"
         ) {
             use darcbench_protocol::metrics::WarningCode;
             let warned = |code| {
@@ -2166,6 +2186,85 @@ pub(crate) mod contract_tests {
         include_str!("../../../benchmarks/wordpress/wordpress.site.json"),
     ];
 
+    #[test]
+    fn v4_replays_reservations_across_profiles_storage_sizes_and_cycle_counts() {
+        use darcbench_protocol::{ModuleId, ModuleRef};
+        let cases = include_str!("../../../benchmarks/memory/reservation-v4.csv");
+        let catalogue: Vec<Value> = CATALOGUES
+            .iter()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        for line in cases.lines().skip(1) {
+            let cols: Vec<_> = line.split(',').collect();
+            let n = |i: usize| cols[i].parse::<u64>().unwrap();
+            let mut b = io_tests::quick_bundle(fixture("memory.bandwidth"));
+            b.run.modules = cols[6]
+                .split_whitespace()
+                .map(|id| {
+                    let manifest = catalogue.iter().find(|m| m["id"] == id).unwrap();
+                    ModuleRef {
+                        id: ModuleId::new(id).unwrap(),
+                        version: manifest["version"].as_str().unwrap().into(),
+                    }
+                })
+                .collect();
+            b.run.workload_profile = Some(cols[0].parse().unwrap());
+            b.run.cycle_target_minutes = (n(2) != 0).then_some(n(2) as u32);
+            let expected = n(5);
+            b.modules[0].context["plan"]["evidence_reserve_bytes"] = expected.into();
+            // A run may stop before storage. A subsequent successful
+            // attempt binds the precise number of fixture-fill seconds.
+            check_reservation(&b, None).unwrap();
+            if b.run
+                .modules
+                .iter()
+                .any(|m| m.id.as_str() == "storage.mixed")
+            {
+                let mut storage = fixture("storage.mixed");
+                storage.context["plan"]["fixture_bytes"] = (n(1) << 20).into();
+                b.modules.push(storage);
+                check_reservation(&b, None).unwrap();
+                b.modules[1].context["plan"]["fixture_bytes"] = if n(1) == 64 {
+                    json!(2048_u64 << 20)
+                } else {
+                    json!(64_u64 << 20)
+                };
+                assert!(check_reservation(&b, None).is_err(), "{line}");
+                b.modules.pop();
+            }
+            for bad in [0, expected - 1, expected + 1, u64::MAX] {
+                b.modules[0].context["plan"]["evidence_reserve_bytes"] = bad.into();
+                assert!(check_reservation(&b, None).is_err(), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn v4_rejects_a_changed_forecast_or_budget_even_when_the_shapes_still_fit() {
+        let mut b = io_tests::quick_bundle(fixture("memory.bandwidth"));
+        check_bundle(&b, None).unwrap();
+        let plan = &b.modules[0].context["plan"];
+        let budget = plan["budget_bytes"].as_u64().unwrap();
+        let reserve = plan["evidence_reserve_bytes"].as_u64().unwrap();
+        for (field, value) in [
+            ("budget_bytes", budget),
+            ("evidence_reserve_bytes", reserve),
+        ] {
+            for bad in [value - 1, value + 1, 0, u64::MAX] {
+                b.modules[0].context["plan"][field] = bad.into();
+                assert!(check_bundle(&b, None).is_err(), "{field} {bad}");
+            }
+            b.modules[0].context["plan"][field] = value.into();
+        }
+        let mut next = b.modules[0].clone();
+        next.cycle = 1;
+        next.context["plan"]["evidence_reserve_bytes"] = (reserve + 1).into();
+        b.modules.push(next);
+        assert_eq!(check_reservation(&b, None).unwrap_err().module_index, 1);
+        b.modules[1].status = ModuleStatus::Cancelled;
+        check_reservation(&b, None).unwrap();
+    }
+
     fn set_single(metric: &mut Metric, value: f64) {
         metric.samples.clear();
         metric.value = value;
@@ -2212,8 +2311,14 @@ pub(crate) mod contract_tests {
             "cpu.mixed" => return confirmed_fixture(id),
             "memory.bandwidth" => {
                 let mut m = confirmed_fixture(id);
-                m.module.version = "3.1.2".into();
-                m.context.insert("workload_version".into(), json!("3.1.2"));
+                m.module.version = "4.0.0".into();
+                m.context.insert("workload_version".into(), json!("4.0.0"));
+                let free = io_tests::quick_bundle(m.clone())
+                    .environment
+                    .memory
+                    .available_bytes;
+                m.context["plan"]["budget_bytes"] = json!((free - free / 16) / 4);
+                m.context["plan"]["evidence_reserve_bytes"] = json!(2_981_888);
                 m.context.insert("cache_domains".into(), Value::Null);
                 m.context.insert("cache_review".into(), Value::Null);
                 warn(&mut m, None, WarningCode::ValidationFailed);

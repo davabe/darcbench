@@ -1,6 +1,7 @@
 # CPU and memory field study
 
-This is the offline field protocol for 0.3.0-rc.1. Use one copy of the
+This is the offline field protocol for 0.3.0-rc.1 with `cpu.mixed@1.2.1`
+and `memory.bandwidth@4.0.0`. Use one copy of the
 tested Linux package on **at least five distinct dedicated physical hosts**.
 A coordinator assigns one alias per chassis and keeps that mapping private.
 Different CPUs, memory topologies and architectures are useful here. Count a

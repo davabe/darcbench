@@ -1,4 +1,4 @@
-//! Frozen CPU v1 and memory v3 observation order. A failed kernel does not
+//! Frozen CPU v1 and memory v3/v4 observation order. A failed kernel does not
 //! return its plan. Check what the rates, clocks and inventory still imply.
 
 use darcbench_protocol::{events::ModuleSampleEvent, stats::summarize, Profile};

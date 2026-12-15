@@ -17,10 +17,17 @@ qualification. No reference calibration or public ranking is claimed.
   [signed originals](../corpus/2026-08/) unmodified. Verify them under
   their original model before inspecting any alternative weights.
 - The current CPU and memory study uses `cpu.mixed@1.2.1` and
-  `memory.bandwidth@3.1.2`. Use the [offline study](FIELD-STUDY.md) for
+  `memory.bandwidth@4.0.0`. Use the [offline study](FIELD-STUDY.md) for
   five separate physical hosts. Record workload versions and comparability
   fingerprints. Never mix the old first-touch variants or a diagnostic
   executable with the release series.
+- The [v4 memory budget](experiments/2026-12-15-memory-reserve.md)
+  covers the greater of resident evidence and a
+  proportional growth allowance. Preserve the v3 rules for their original
+  results. If the catalogue, projected duration or retained evidence costs
+  change, review the [forecast cases](../benchmarks/memory/reservation-v4.csv)
+  and the independent [reader](../crates/darcbench-report/src/evidence/memory/reservation.rs)
+  before assigning a compatible workload version.
 - The [experiment notes](FIELD-EVIDENCE.md) distinguish paired diagnostics,
   synthetic inputs, disposable guests and the public corpus. Intermediate
   source identifiers and binary digests in lab notes refer to development

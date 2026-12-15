@@ -64,7 +64,7 @@ PostgreSQL also retains the underlying scheduled transactions in context.
 | Workload | Version | Policy | Safety class | Space | Metrics | Bound |
 |---|---|---|---|---:|---:|---:|
 | [`cpu.mixed`](../benchmarks/cpu/cpu.mixed.json) | 1.2.1 | Adaptive | `compute_intensive` | 0 | 10 | 0.15 |
-| [`memory.bandwidth`](../benchmarks/memory/memory.bandwidth.json) | 3.1.2 | Adaptive | `compute_intensive` | 0 | 13 | 0.15 |
+| [`memory.bandwidth`](../benchmarks/memory/memory.bandwidth.json) | 4.0.0 | Adaptive | `compute_intensive` | 0 | 13 | 0.15 |
 | [`storage.mixed`](../benchmarks/storage/storage.mixed.json) | 3.1.3 | Profiled | `writes_temporary_files` | 2 GiB | 10 | 0.20 |
 | [`network.transfer`](../benchmarks/network/network.transfer.json) | 4.0.0 | Profiled | `uses_network` | 0 | 7 | 0.30 |
 | [`web.static`](../benchmarks/web/web.static.json) | 2.1.1 | Profiled | `provisions_services` | 0 | 7 | 0.20 |

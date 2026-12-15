@@ -20,7 +20,10 @@ can break comparability even when the scoring model matches.
 - `cpu.mixed@1.2.1` records instruction eligibility, the selected worker
   count and every calibration timer. CPU and memory confirm threshold
   crossings. Standard and Deep can add one batch per unstable metric.
-- `memory.bandwidth@3.1.2` checks live headroom before allocation,
+- `memory.bandwidth@4.0.0` removes the 32 MiB cap on the planning
+  allowance. It signs the forecast for resident evidence and replays
+  the exact budget even on small cgroups. Check comparability before
+  using older measurements. It checks live headroom before allocation,
   records the cache domains allowed by affinity and flags questionable
   buffer sizes. Parallel timing spans the first worker start to the last
   finish. Separate unpinned workers prepare the parallel buffers.

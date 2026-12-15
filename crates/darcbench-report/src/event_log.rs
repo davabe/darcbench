@@ -819,11 +819,12 @@ fn check_disclosed_resources(
     bundle: &Bundle,
     preflight: &PreflightCompleted,
 ) -> Result<(), LogError> {
+    crate::evidence::check_reservation(bundle, Some(preflight)).map_err(|_| LogError::Preflight)?;
     for m in &bundle.modules {
         if m.module.id.as_str() == "memory.bandwidth"
             && matches!(
                 m.module.version.as_str(),
-                "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2"
+                "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0"
             )
             && matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
         {
@@ -909,7 +910,7 @@ fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Resu
             // Each shape budgets eight 200 ms phases. Memory adds a
             // second per shape, storage adds fixture fill at 600 MiB/s.
             ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1") => 16,
-            ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2") => 34,
+            ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => 34,
             ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
                 13 + (fixture >> 20).div_ceil(600)
             }
@@ -1620,6 +1621,30 @@ mod tests {
             }),
         );
         (b, raw)
+    }
+
+    #[test]
+    fn v4_memory_binds_the_evidence_and_duration_to_the_preflight() {
+        use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
+        let b = quick_bundle(fixture("memory.bandwidth"));
+        let plan = &b.modules[0].context["plan"];
+        let peak = plan["peak_alloc_bytes"].as_u64().unwrap();
+        let reserve = plan["evidence_reserve_bytes"].as_u64().unwrap();
+        let mut estimate = preflight();
+        estimate.estimated_duration_s = 34;
+        estimate.estimated_peak_memory_bytes = peak + reserve;
+        check_disclosed_resources(&b, &estimate).unwrap();
+        estimate.estimated_peak_memory_bytes -= 1;
+        assert_eq!(
+            check_disclosed_resources(&b, &estimate),
+            Err(LogError::Preflight)
+        );
+        estimate.estimated_peak_memory_bytes += 1;
+        estimate.estimated_duration_s += 1;
+        assert_eq!(
+            check_disclosed_resources(&b, &estimate),
+            Err(LogError::Preflight)
+        );
     }
 
     #[test]

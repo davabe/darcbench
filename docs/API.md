@@ -173,7 +173,7 @@ at full load for a week.
 ```json
 { "run_id": "run_...", "profile": "quick",
   "modules": [{"id": "cpu.mixed", "version": "1.2.1"},
-              {"id": "memory.bandwidth", "version": "3.1.2"},
+              {"id": "memory.bandwidth", "version": "4.0.0"},
               {"id": "storage.mixed", "version": "3.1.3"}],
   "events_url": "/api/v1/runs/run_.../events" }
 ```

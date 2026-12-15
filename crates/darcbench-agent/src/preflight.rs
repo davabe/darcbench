@@ -976,9 +976,9 @@ mod tests {
             params.threads = workers;
             let modules = [ModuleId::new("memory.bandwidth").unwrap()];
             let evidence = EvidencePlan::new(&modules, &registry, &params).for_run(None);
-            // Invert ceil(15n/16) >= minimum, allowing for the 32 MiB cap.
+            // Invert ceil(15n/16) >= minimum.
             // The two reservations overlap. Only the larger one binds.
-            let reserve = ((minimum - 1) / 15).min(32 << 20);
+            let reserve = (minimum - 1) / 15;
             let boundary = minimum + reserve.max(evidence.memory);
             for available in [minimum, boundary - 1, boundary, boundary + 1] {
                 inv.platform.cgroup_mem_available_bytes = Some(available).into();

@@ -128,9 +128,12 @@ pub struct MachineFacts {
     pub last_level_cache_bytes: Option<u64>,
     /// L2 size in bytes, used to size the cache-resident working set.
     pub l2_cache_bytes: Option<u64>,
-    /// `MemAvailable`: what a fresh allocation can realistically get. Used as
-    /// a ceiling so a benchmark never pushes a live host into swap.
+    /// Effective headroom after the agent's planning reserves. This is a
+    /// ceiling, separate from the live checks before an allocation.
     pub available_bytes: Option<u64>,
+    /// Forecast resident evidence for the full plan, included in the
+    /// reserve above. Standalone kernels have no agent journal.
+    pub evidence_reserve_bytes: u64,
     /// NUMA nodes visible to this process.
     pub numa_nodes: Option<usize>,
     /// Space available for payloads on [`ModuleParams::scratch_dir`],

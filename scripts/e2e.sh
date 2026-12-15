@@ -289,8 +289,14 @@ for mod in b['modules']:
         elif arch=='aarch64':
             assert isinstance(flags['sha2'],bool) and not flags['sha256_acceleration_eligible']
     else:
-        assert mod['module']['version']=='3.1.2'
+        assert mod['module']['version']=='4.0.0'
         p=c['plan']
+        available=b['environment']['memory']['available_bytes']
+        remaining=b['environment']['platform'].get('cgroup_mem_available_bytes')
+        if remaining is not None:
+            available=min(available,remaining)
+        assert p['evidence_reserve_bytes'] > 0
+        assert p['budget_bytes']==(available-max(available//16,p['evidence_reserve_bytes']))//4
         assert p['multi_bytes_per_thread']*workers==p['multi_bytes_aggregate']
         assert 3*max(p['single_bytes'],p['multi_bytes_aggregate'])==p['peak_alloc_bytes']<=p['budget_bytes']
         preview=json.load(open('$STATE/doctor.json'))['memory_plan']

@@ -1,0 +1,15 @@
+profile,fixture_mib,minutes,pass_seconds,passes,evidence_bytes,modules
+quick,2048,0,34,1,2981888,memory.bandwidth
+quick,2048,0,50,1,3526656,cpu.mixed memory.bandwidth
+standard,2048,0,138,1,5931008,cpu.mixed memory.bandwidth
+quick,64,0,64,1,4122624,cpu.mixed memory.bandwidth storage.mixed
+quick,1024,0,65,1,4128768,cpu.mixed memory.bandwidth storage.mixed
+quick,1792,0,66,1,4134912,cpu.mixed memory.bandwidth storage.mixed
+quick,2048,0,67,1,4141056,cpu.mixed memory.bandwidth storage.mixed
+standard,2048,0,198,1,8155136,cpu.mixed memory.bandwidth storage.mixed web.static
+standard,2048,0,381,1,10399744,cpu.mixed memory.bandwidth storage.mixed network.transfer web.static
+deep,2048,0,1803,1,31162368,cpu.mixed memory.bandwidth storage.mixed network.transfer web.static php.runtime node.runtime database.oltp database.cache wordpress.site deployment.container
+web_only,2048,0,243,1,8548352,cpu.mixed memory.bandwidth web.static php.runtime node.runtime
+endurance,2048,2,67,2,6178816,cpu.mixed memory.bandwidth storage.mixed
+endurance,64,60,64,56,82350080,cpu.mixed memory.bandwidth storage.mixed
+endurance,2048,1440,34,2541,1457217536,memory.bandwidth

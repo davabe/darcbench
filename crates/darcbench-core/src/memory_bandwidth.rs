@@ -76,7 +76,9 @@ use crate::workloads::{SplitMix64, CORPUS_SEED};
 /// Version 3.1.0 records every probe and confirms threshold crossings.
 /// Version 3.1.1 rechecks live headroom before each buffer preparation.
 /// Version 3.1.2 records and checks the allowed cache domains in the agent.
-pub const VERSION: &str = "3.1.2";
+/// Version 4 removes the fixed cap on the agent's growth allowance. The
+/// budget and the projected evidence that can constrain it are both signed.
+pub const VERSION: &str = "4.0.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -111,6 +113,11 @@ const L2_MULTIPLE: u64 = 4;
 /// Largest share of *available* memory used for the working buffers.
 const BUDGET_DIVISOR: u64 = 4;
 pub const MEMORY_BUDGET_FRACTION: f64 = 1.0 / BUDGET_DIVISOR as f64;
+
+/// Exact whole-byte ceiling for both the frozen plan and live checks.
+pub const fn buffer_budget_bytes(available: u64) -> u64 {
+    available / BUDGET_DIVISOR
+}
 
 /// Working-set multiple below which a DRAM figure is no longer credible: the
 /// cache would hold too much of it. Reaching this triggers a warning and a
@@ -371,7 +378,7 @@ impl Plan {
         // - the same rule preflight applies to unknown free disk space.
         let budget = facts.available_bytes.map_or_else(
             || MIN_WORKING_SET * threads.min(4) * PEAK_BUFFERS,
-            |available| available / BUDGET_DIVISOR,
+            buffer_budget_bytes,
         );
         // Triad is the heaviest pattern: three live buffers per thread.
         let affordable =
@@ -1465,6 +1472,7 @@ impl MemoryBandwidth {
                 "multi_contaminated": plan.multi_contaminated,
                 "peak_alloc_bytes": plan.peak_alloc_bytes,
                 "budget_bytes": plan.budget_bytes,
+                "evidence_reserve_bytes": params.facts.evidence_reserve_bytes,
                 "memory_budget_fraction": MEMORY_BUDGET_FRACTION,
                 "first_touch": "single_coordinator_multi_parallel_unpinned_workers",
             }),
@@ -1560,6 +1568,7 @@ mod tests {
                 last_level_cache_bytes: Some(512 << 10),
                 l2_cache_bytes: Some(128 << 10),
                 available_bytes: Some(128 << 20),
+                evidence_reserve_bytes: 0,
                 numa_nodes: Some(1),
                 free_scratch_bytes: None,
             },
@@ -2154,6 +2163,7 @@ mod tests {
             last_level_cache_bytes: Some(llc),
             l2_cache_bytes: Some(l2),
             available_bytes: available,
+            evidence_reserve_bytes: 0,
             numa_nodes: Some(1),
             free_scratch_bytes: None,
         }

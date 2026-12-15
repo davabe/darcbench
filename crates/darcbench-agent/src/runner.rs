@@ -680,9 +680,11 @@ impl RunPlan {
                 crate::evidence_cost::EvidencePlan::new(&self.modules, registry, &params)
                     .for_run(self.cycle_target)
                     .memory;
-            params.facts.available_bytes = params.facts.available_bytes.map(|available| {
-                memory_planning_bytes(available).min(available.saturating_sub(evidence))
-            });
+            params.facts.evidence_reserve_bytes = evidence;
+            params.facts.available_bytes = params
+                .facts
+                .available_bytes
+                .map(|available| memory_planning_bytes(available, evidence));
         }
         match scratch {
             Some(dir) => params.with_scratch_dir(dir.as_path().to_path_buf()),
@@ -2574,6 +2576,7 @@ fn machine_facts(inventory: &Inventory, scratch: Option<&StatePath>) -> MachineF
     MachineFacts {
         last_level_cache_bytes,
         l2_cache_bytes,
+        evidence_reserve_bytes: 0,
         // `MemAvailable`, not `MemFree`: the point is what a fresh allocation
         // can actually get without pushing the host into reclaim.
         available_bytes: Some(
@@ -2595,10 +2598,11 @@ fn machine_facts(inventory: &Inventory, scratch: Option<&StatePath>) -> MachineF
     }
 }
 
-/// Leave up to 32 MiB for changes between inventory collection and allocation.
-/// On small instances the reserve is limited to 1/16 of available capacity.
-fn memory_planning_bytes(available: u64) -> u64 {
-    available - (available / 16).min(32 << 20)
+/// The projected evidence is one source of growth. Cover at least 1/16
+/// of effective headroom even on larger machines. Keep the same plan
+/// across cycles and the independent 25% live check before every shape.
+fn memory_planning_bytes(available: u64, evidence: u64) -> u64 {
+    available.saturating_sub((available / 16).max(evidence))
 }
 
 impl RunReporter {
@@ -2633,12 +2637,17 @@ impl RunReporter {
     }
 
     fn check_live_memory(&self, peak: u64, available: u64) -> Result<(), ModuleError> {
-        let ceiling = if self.module.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID {
-            darcbench_modules::memory_bandwidth::MEMORY_BUDGET_FRACTION
+        use darcbench_modules::memory_bandwidth;
+        let (exceeds, ceiling) = if self.module.as_str() == memory_bandwidth::MODULE_ID {
+            (
+                peak > memory_bandwidth::buffer_budget_bytes(available),
+                memory_bandwidth::MEMORY_BUDGET_FRACTION,
+            )
         } else {
-            darcbench_modules::MEMORY_BLOCK_SHARE
+            let share = darcbench_modules::MEMORY_BLOCK_SHARE;
+            (peak as f64 > available as f64 * share, share)
         };
-        if peak > 0 && (available == 0 || peak as f64 > available as f64 * ceiling) {
+        if peak > 0 && (available == 0 || exceeds) {
             let reason = format!(
                 "Stopped before allocating {peak} bytes for {}. That would exceed the {:.0}% limit with {available} bytes currently available.",
                 self.module, ceiling * 100.0
@@ -3047,9 +3056,42 @@ mod tests {
     }
 
     #[test]
+    fn memory_growth_reserve_is_proportional_and_does_not_resize_or_relax_the_live_cap() {
+        let mib = 1 << 20;
+        let available = 4096 * mib;
+        let evidence = 2_981_888;
+        let facts = MachineFacts {
+            last_level_cache_bytes: Some(128 * mib),
+            l2_cache_bytes: Some(mib),
+            available_bytes: Some(memory_planning_bytes(available, evidence)),
+            evidence_reserve_bytes: evidence,
+            ..MachineFacts::default()
+        };
+        let plan = darcbench_modules::memory_bandwidth::Plan::for_machine(&facts, 1);
+        assert_eq!(plan.peak_alloc_bytes, 960 * mib);
+        assert_eq!(memory_planning_bytes(32 * mib, evidence) / 4, 7_643_136);
+        assert_eq!(memory_planning_bytes(evidence - 1, evidence), 0);
+        let reporter = RunReporter {
+            handle: RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None),
+            module: ModuleId::new("memory.bandwidth").unwrap(),
+        };
+        let peak = plan.peak_alloc_bytes;
+        reporter
+            .check_live_memory(peak, available - 128 * mib)
+            .unwrap();
+        reporter.check_live_memory(peak, peak * 4).unwrap();
+        assert!(!reporter.handle.is_cancelled());
+        assert!(reporter.check_live_memory(peak, peak * 4 - 1).is_err());
+        assert!(reporter.handle.is_cancelled());
+        assert!(reporter.check_live_memory(peak, 0).is_err());
+        // A cast to f64 before dividing would round up to a passing limit.
+        assert!(reporter.check_live_memory(1 << 52, (1 << 54) - 1).is_err());
+    }
+
+    #[test]
     fn later_cycles_stop_on_lost_headroom_without_resizing_the_workload() {
-        assert_eq!(memory_planning_bytes(128 << 20), 120 << 20);
-        assert_eq!(memory_planning_bytes(1 << 30), (1024 - 32) << 20);
+        assert_eq!(memory_planning_bytes(128 << 20, 0), 120 << 20);
+        assert_eq!(memory_planning_bytes(1 << 30, 0), 960 << 20);
         for (id, peak) in [
             ("memory.bandwidth", 25),
             ("cpu.mixed", 60),

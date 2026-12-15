@@ -248,8 +248,8 @@ impl EvidencePlan {
         let growth = next.memory.saturating_sub(current.memory);
         // Check the smaller RAM-module ceiling before any earlier workload
         // can reserve storage or write a fixture. Recheck it at dispatch too.
-        if self.memory_workload_bytes as f64
-            > live_memory.saturating_sub(growth) as f64 * memory_bandwidth::MEMORY_BUDGET_FRACTION
+        if self.memory_workload_bytes
+            > memory_bandwidth::buffer_budget_bytes(live_memory.saturating_sub(growth))
         {
             return Err("Another cycle would exceed the 25% memory workload budget after allowing for evidence growth.");
         }
@@ -273,6 +273,33 @@ impl EvidencePlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v4_frozen_forecasts_match_the_executable_catalogue() -> anyhow::Result<()> {
+        let registry = Registry::builtin();
+        let cases = include_str!("../../../benchmarks/memory/reservation-v4.csv");
+        for line in cases.lines().skip(1) {
+            let cols: Vec<_> = line.split(',').collect();
+            let n = |i: usize| cols[i].parse::<u64>();
+            let mut params = ModuleParams::for_profile(cols[0].parse()?);
+            params.facts.free_scratch_bytes = Some(n(1)? * 8 * MIB);
+            let ids = cols[6]
+                .split_whitespace()
+                .map(ModuleId::new)
+                .collect::<Result<Vec<_>, _>>()?;
+            anyhow::ensure!(registry.validate(&ids).is_ok(), "invalid catalogue: {line}");
+            let plan = EvidencePlan::new(&ids, &registry, &params);
+            let minutes = n(2)?;
+            let target = (minutes != 0).then(|| Duration::from_secs(minutes * 60));
+            anyhow::ensure!(plan.pass_seconds == n(3)?, "pass duration: {line}");
+            anyhow::ensure!(
+                target.map_or(1, |t| pass_count(t, plan.pass_seconds)) == n(4)?,
+                "pass count: {line}"
+            );
+            anyhow::ensure!(plan.for_run(target).memory == n(5)?, "memory cost: {line}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn projected_cost_covers_the_replay_corpus_and_grows_beyond_the_queue() {
