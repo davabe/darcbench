@@ -52,7 +52,6 @@ pub(crate) fn limit(m: &ModuleResult, profile: Profile) -> Option<usize> {
     Some(match source(m)? {
         Source::Storage => storage::KEYS.len() * count,
         Source::Kernel(kernel) => kernel.limit(profile),
-        Source::Network if interrupted(m) => return None,
         Source::Web => (SHAPES.len() + 1) * count,
         Source::Network => 3 * count,
         Source::Services(rules) => {
@@ -120,7 +119,16 @@ pub(crate) fn matches_attempt(
                     })
                 })
             }
-            _ => true,
+            Source::Network => {
+                let shapes = [
+                    ("tcp_connect.mean", "ms"),
+                    ("download.single", "Mbit/s"),
+                    ("download.multi", "Mbit/s"),
+                ];
+                fixed_prefix(samples, profile, shapes.into_iter(), |_| true)
+                    && super::network::matches_prefix(result, profile, samples)
+            }
+            Source::Storage | Source::Kernel(_) => true,
         };
     }
     let mut stream = Observations(samples.iter());
@@ -475,6 +483,60 @@ mod tests {
                 &events[..1]
             ));
         }
+    }
+
+    #[test]
+    fn a_stopped_transfer_must_have_room_for_every_completed_payload() {
+        let mut m = result("network.transfer", "4.0.0");
+        m.status = ModuleStatus::Cancelled;
+        let mut samples = Vec::new();
+        for (key, unit, value) in [
+            ("tcp_connect.mean", "ms", 1.0),
+            ("download.single", "Mbit/s", 100.0),
+            ("download.multi", "Mbit/s", 400.0),
+        ] {
+            for rep in 0..6 {
+                samples.push(ModuleSampleEvent {
+                    module: m.module.id.clone(),
+                    metric_key: key.into(),
+                    unit: unit.into(),
+                    rep,
+                    warmup: rep == 0,
+                    duration_ms: 1000.0,
+                    value,
+                    module_progress: 0.1,
+                });
+            }
+        }
+        let accepts = |s: &[ModuleSampleEvent], bytes: u64| {
+            let mut attempt = m.clone();
+            attempt.context.insert(
+                "transfer_partial".into(),
+                json!({
+                    "ceiling_bytes":512 << 20, "bytes_spent":bytes, "refused_status":null,
+                }),
+            );
+            matches_attempt(&attempt, Profile::Quick, 1, s)
+        };
+        let payload = 8 << 20;
+        let ample = 241 << 20;
+        for end in 0..=samples.len() {
+            assert!(accepts(&samples[..end], ample));
+        }
+        assert!(!accepts(&samples[6..], ample));
+        assert!(!accepts(&samples[..1], 14));
+        assert!(!accepts(&samples[..7], payload));
+        assert!(!accepts(&samples[..13], 9 * payload));
+        assert!(accepts(&samples[..13], 10 * payload + 4096));
+        samples[12].value = 0.0;
+        assert!(accepts(&samples[..13], 6 * payload + 4096));
+        samples[12].value = 1.0;
+        assert!(!accepts(&samples, ample));
+        samples[12].value = 100_000.0;
+        assert!(!accepts(&samples, ample));
+        samples[12].value = 400.0;
+        samples[1].value = 1001.0;
+        assert!(!accepts(&samples, ample));
     }
 
     #[test]

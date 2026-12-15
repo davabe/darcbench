@@ -6,6 +6,7 @@ pub(crate) mod paths;
 
 use super::contracts::withheld;
 use darcbench_protocol::{
+    events::ModuleSampleEvent,
     stats::{metric_outlier_indices, summarize},
     Direction, MetricSample, ModuleResult,
 };
@@ -131,9 +132,87 @@ impl Policy {
             Self::V4 => STATUS_BYTES + 1,
         }
     }
+
+    // One preparation, then every endpoint and five download streams
+    // per repetition, including warm-ups.
+    fn allowance(self, attempts: u64) -> (u64, u64) {
+        let reserve = (1 + (5 + self.paths() as u64) * attempts) * BUFFER;
+        let wanted = (CEILING.saturating_sub(reserve) / (5 * attempts)).clamp(1 << 20, 8 << 20);
+        (reserve, wanted)
+    }
 }
 
 const PACE_MS: u64 = 600;
+
+fn minimum_header(wanted: u64) -> u64 {
+    b"HTTP/1.1 200\r\nContent-Length:\r\n\r\n".len() as u64 + u64::from(wanted.ilog10() + 1)
+}
+
+/// Only the successful slots provide a lower bound. A failed request can
+/// consume an unknown share of the budget. Never infer zero traffic from it.
+pub(super) fn matches_prefix(
+    module: &ModuleResult,
+    workload: super::Profile,
+    samples: &[ModuleSampleEvent],
+) -> bool {
+    if samples.is_empty() {
+        return true;
+    }
+    let policy = match module.module.version.as_str() {
+        "3.0.0" => Policy::V3,
+        "4.0.0" => Policy::V4,
+        _ => return false,
+    };
+    let (warm, measured, _) = super::schedule(workload);
+    let (_, wanted) = policy.allowance((warm + measured) as u64);
+    let mut minimum = policy.status_bytes(); // preparation
+    for sample in samples {
+        if sample.value == 0.0 {
+            continue;
+        }
+        let streams = match sample.metric_key.as_str() {
+            CONNECT => {
+                if !fits(sample.value, sample.duration_ms)
+                    || sample.value >= REQUEST_DEADLINE_NS as f64 / 1e6
+                {
+                    return false;
+                }
+                minimum += policy.status_bytes();
+                continue;
+            }
+            "download.single" => 1,
+            "download.multi" => 4,
+            _ => return false,
+        };
+        // Every positive rate requires the complete body on each stream.
+        // Only bytes coalesced in the opening read can be outside the
+        // timed window. The full span must include at least five ms.
+        let header = minimum_header(wanted);
+        let timed_min = streams * (wanted + header - BUFFER).max(512 << 10);
+        let bytes_per_ms = sample.value * 1000.0 / 8.0;
+        if !fits(5.0, sample.duration_ms)
+            || !fits(timed_min as f64, bytes_per_ms * sample.duration_ms)
+            || !fits(bytes_per_ms * 5.0, (streams * wanted) as f64)
+        {
+            return false;
+        }
+        minimum += streams * (wanted + header);
+    }
+    if policy == Policy::V3 {
+        return minimum <= CEILING;
+    }
+    let Some(partial) = module.context.get("transfer_partial") else {
+        // A panic can drop local counters before returning to the runner.
+        return module.status == darcbench_protocol::metrics::ModuleStatus::Failed
+            && module.error.as_deref() == Some("The module worker did not complete.");
+    };
+    if partial["refused_status"].is_u64() {
+        minimum += policy.status_bytes();
+    }
+    partial["bytes_spent"]
+        .as_u64()
+        .is_some_and(|n| (minimum..=CEILING).contains(&n))
+}
 
 pub(super) fn partial_consistent(module: &ModuleResult) -> bool {
     use darcbench_protocol::metrics::ModuleStatus;
@@ -220,10 +299,7 @@ pub(super) fn check(module: &ModuleResult, workload: super::Profile) -> Result<(
     {
         return Err((CONNECT, LATENCY));
     }
-    // One preparation, then every endpoint and five download streams
-    // per repetition, including warm-ups.
-    let reserve = (1 + (5 + policy.paths() as u64) * n) * BUFFER;
-    let wanted = (CEILING.saturating_sub(reserve) / (5 * n)).clamp(1 << 20, 8 << 20);
+    let (reserve, wanted) = policy.allowance(n);
     if transfer.ceiling_bytes != CEILING
         || transfer.bytes_spent > CEILING
         || !(policy.status_bytes()..=BUFFER).contains(&transfer.preparation_bytes)
@@ -301,8 +377,7 @@ fn recompute_rate(attempt: &Attempt, count: usize, wanted: u64, policy: Policy) 
     }
     // Minimum header for the fixed-length representation. The chunked
     // representation has a separate minimum and framing overhead.
-    let header =
-        b"HTTP/1.1 200\r\nContent-Length:\r\n\r\n".len() as u64 + u64::from(wanted.ilog10() + 1);
+    let header = minimum_header(wanted);
     let mut timed = 0;
     let mut min_bytes = 0;
     let mut max_bytes = 0;
