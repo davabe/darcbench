@@ -692,7 +692,9 @@ fn render_web_latency(html: &mut String, report: &crate::PerformanceDiagnostics)
         <p>The client and origin share this machine. Matching percentages of capacity
         can produce different request rates. Compare the offered load before interpreting
         a latency change. Dispatch delay covers all requests. Response p99 includes
-        dispatch delay and covers successful requests only.</p>
+        dispatch delay and covers successful requests only. Latency retention
+        excludes windows with errors or a saturated schedule. For p99 it
+        also excludes windows with fewer than 100 successful responses.</p>
         <p>Ranks start at one. Ties can leave fewer strictly slower responses than
         positions above the rank. A dash means no success or no clock reading.</p>",
     );
@@ -952,6 +954,13 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
         that the median can hide. These observations do not change the score.</p>"#,
     );
     if report.across_cycles {
+        if report
+            .metrics
+            .iter()
+            .any(|m| m.cycle_windows.as_ref().is_some_and(|w| !w.complete()))
+        {
+            html.push_str("<p><strong>Incomplete metric windows.</strong> At least one complete cycle lacks a usable metric in the opening or closing window. Its retention, aggregate retention and sensitivity are withheld. Other metrics retain their own comparisons. The signed score card is unchanged.</p>");
+        }
         let comparison = report.retention_cycles.map_or_else(
             || "No complete-cycle comparison is available.".to_string(),
             |n| {
@@ -1082,6 +1091,13 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
                 notes.push("Too few observations for the spread screen".into());
             }
             if report.across_cycles {
+                if let Some(w) = metric.cycle_windows.as_ref().filter(|w| !w.complete()) {
+                    notes.push(format!(
+                        "Metric coverage in opening and closing cycles {} and {}",
+                        fraction(w.opening_successes, w.width),
+                        fraction(w.closing_successes, w.width)
+                    ));
+                }
                 if let Some(value) = metric.aggregate_without_metric {
                     notes.push(format!(
                         "Aggregate without this metric {:.2}%",
@@ -1436,6 +1452,12 @@ mod tests {
     #[test]
     fn interrupted_attempt_and_later_observation_are_visible() {
         let mut report = crate::performance_diagnostics(&historical());
+        report.across_cycles = true;
+        report.metrics[0].cycle_windows = Some(crate::reliability::WindowCoverage {
+            width: 2,
+            opening_successes: 2,
+            closing_successes: 1,
+        });
         report.cycles.push(crate::reliability::CycleDiagnostics {
             cycle: 2,
             complete_for_retention: false,
@@ -1451,6 +1473,8 @@ mod tests {
         let mut html = String::new();
         render_diagnostics(&mut html, &report);
         assert!(html.contains("Attempts to review"));
+        assert!(html.contains("Incomplete metric windows"));
+        assert!(html.contains("Metric coverage in opening and closing cycles 2/2 and 1/2"));
         assert!(html.contains("Later observation in cycle 2 at 41.0% of the scored cycle"));
         assert!(html.contains("<td>web.static</td>"));
         assert!(html.contains("&lt;test&gt;"));

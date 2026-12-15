@@ -138,11 +138,14 @@ pub struct MetricDiagnostics {
     /// Measured repetitions on short runs, cycle medians on cycling runs.
     pub observations: usize,
     pub usable_samples: usize,
+    /// Excluded measured attempts, including conditional Web latencies.
     pub failed_samples: usize,
     /// Failures in a success-only series without verifiable positions.
     pub unlocated_failures: usize,
     /// Coverage of the fixed attempt positions used in a short-run comparison.
     pub short_windows: Option<WindowCoverage>,
+    /// Coverage by metric, even when all expected modules finished.
+    pub cycle_windows: Option<WindowCoverage>,
     pub summary_only_series: usize,
     pub degraded_cycles: usize,
     /// Closing performance divided by opening performance, adjusted for direction.
@@ -175,6 +178,12 @@ pub struct WindowCoverage {
     pub width: usize,
     pub opening_successes: usize,
     pub closing_successes: usize,
+}
+
+impl WindowCoverage {
+    pub(crate) fn complete(&self) -> bool {
+        self.opening_successes == self.width && self.closing_successes == self.width
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -304,6 +313,42 @@ fn compare_endpoints(
     })
 }
 
+/// A completed storage attempt can legitimately withhold p99. Keep the
+/// scorer's window boundaries and count the actual metric in each window.
+fn cycle_windows(complete: &[u32], points: &[Point]) -> Option<WindowCoverage> {
+    if complete.len() < sustained::MIN_CYCLES_FOR_RETENTION {
+        return None;
+    }
+    let width = sustained::retention_window_width(complete.len());
+    let observed = |cycle: &u32| {
+        points
+            .binary_search_by_key(&(*cycle as usize), |p| p.0)
+            .is_ok()
+    };
+    let opening_successes = complete
+        .iter()
+        .take(width)
+        .copied()
+        .filter(observed)
+        .count();
+    let closing_successes = complete
+        .iter()
+        .rev()
+        .take(width)
+        .copied()
+        .filter(observed)
+        .count();
+    if opening_successes + closing_successes == 0 && !complete.iter().any(observed) {
+        // A metric seen only outside complete cycles never entered this basket.
+        return None;
+    }
+    Some(WindowCoverage {
+        width,
+        opening_successes,
+        closing_successes,
+    })
+}
+
 /// Locate windows before excluding failures. Filtering successes first can
 /// move both windows into the middle when a service stops responding.
 fn short_windows(points: &[Point], failures: usize) -> Option<WindowCoverage> {
@@ -328,10 +373,7 @@ fn short_retention(
     direction: Direction,
 ) -> Option<f64> {
     let width = windows.width;
-    if points.len() < MIN_SERIES
-        || windows.opening_successes != width
-        || windows.closing_successes != width
-    {
+    if points.len() < MIN_SERIES || !windows.complete() {
         return None;
     }
     let opening = median(points.iter().take(width).map(|p| p.1).collect())?;
@@ -501,15 +543,6 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             && c.idle_web.is_empty()
             && c.unresolved_web.is_empty()
     });
-    // One sum in the scorer's stable key order keeps this linear in the
-    // number of metrics. Hold the observed module basket and windows fixed.
-    let sensitivity = sustained
-        .as_ref()
-        .filter(|s| aggregate_comparable && s.by_metric.len() > 1)
-        .map(|s| {
-            let log_sum = s.by_metric.values().map(|v| v.ln()).sum::<f64>();
-            (log_sum, (s.by_metric.len() - 1) as f64)
-        });
     let complete = sustained::complete_cycles(&bundle.modules);
     let mut metrics = Vec::new();
     for (key, mut entries) in groups {
@@ -557,6 +590,15 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             }
             failed_samples += missing;
             let mut values = Vec::new();
+            // A partial HTTP response set measures only survivors. Preserve all
+            // windows in the cycle detail but leave a gap at the original
+            // position when estimating a change in service latency.
+            let web = matches!(
+                current.key.as_str(),
+                "latency.small_mean" | "latency.small_p99"
+            )
+            .then(|| crate::evidence::latency_diagnostics(module))
+            .flatten();
             // The original producer numbered warm-ups and measurements
             // together. Translate a verified contiguous global sequence
             // to measured positions without closing gaps in newer traces.
@@ -568,7 +610,15 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                     .enumerate()
                     .all(|(i, s)| i == s.rep as usize && s.warmup == (i < warmups));
             for sample in current.samples.iter().filter(|s| !s.warmup) {
-                if sample.value.is_finite() && sample.value > 0.0 {
+                let eligible = web.as_ref().is_none_or(|web| {
+                    web.repetitions.get(sample.rep as usize).is_some_and(|r| {
+                        r.rep == sample.rep
+                            && !r.saturated
+                            && r.errors == 0
+                            && (current.key != "latency.small_p99" || r.completed >= 100)
+                    })
+                });
+                if eligible && sample.value.is_finite() && sample.value > 0.0 {
                     let rep = sample.rep as usize - if global { warmups } else { 0 };
                     let position = positions
                         .as_ref()
@@ -601,17 +651,19 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         } else {
             short_windows(&points, failed_samples)
         };
-        let retention = if !consistent_series {
-            None
-        } else if across_cycles {
-            sustained
-                .as_ref()
-                .and_then(|s| s.by_metric.get(&key).copied())
-        } else {
-            short_windows
-                .as_ref()
-                .and_then(|w| short_retention(&points, w, metric.direction))
-        };
+        let cycle_windows = cycle_windows(&complete, &points);
+        let retention =
+            if !consistent_series || cycle_windows.as_ref().is_some_and(|w| !w.complete()) {
+                None
+            } else if across_cycles {
+                sustained
+                    .as_ref()
+                    .and_then(|s| s.by_metric.get(&key).copied())
+            } else {
+                short_windows
+                    .as_ref()
+                    .and_then(|w| short_retention(&points, w, metric.direction))
+            };
         let after_scored_cycle = complete.last().and_then(|&scored| {
             let &(last, value) = points.last()?;
             if !across_cycles || !consistent_series || last <= scored as usize {
@@ -622,10 +674,6 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 last as u32,
                 performance_ratio(baseline, value, metric.direction)?,
             ))
-        });
-        let aggregate_without_metric = sensitivity.zip(retention).and_then(|((sum, n), r)| {
-            let value = ((sum - r.ln()) / n).exp();
-            (value.is_finite() && value > 0.0).then_some(value)
         });
         metrics.push(MetricDiagnostics {
             key,
@@ -640,6 +688,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             failed_samples,
             unlocated_failures,
             short_windows,
+            cycle_windows,
             summary_only_series,
             degraded_cycles,
             retention,
@@ -648,7 +697,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             } else {
                 None
             },
-            aggregate_without_metric,
+            aggregate_without_metric: None,
             after_scored_cycle,
             spread: if consistent_series {
                 located_spread(&points, unknown_positions)
@@ -660,6 +709,24 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         });
     }
 
+    let comparable = sustained.as_ref().filter(|_| {
+        aggregate_comparable
+            && metrics
+                .iter()
+                .filter_map(|m| m.cycle_windows.as_ref())
+                .all(WindowCoverage::complete)
+    });
+    // Do not calculate leave-one-out sensitivity against a withheld aggregate.
+    if let Some(s) = comparable.filter(|s| s.by_metric.len() > 1) {
+        let sum = s.by_metric.values().map(|v| v.ln()).sum::<f64>();
+        let n = (s.by_metric.len() - 1) as f64;
+        for m in &mut metrics {
+            m.aggregate_without_metric = m.retention.and_then(|r| {
+                let value = ((sum - r.ln()) / n).exp();
+                (value.is_finite() && value > 0.0).then_some(value)
+            });
+        }
+    }
     let mut categories = Vec::new();
     for category in CategoryKey::ALL {
         let members: Vec<_> = metrics
@@ -723,10 +790,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 )
             })
             .collect(),
-        aggregate_retention: sustained
-            .as_ref()
-            .filter(|_| aggregate_comparable)
-            .map(|s| s.retention),
+        aggregate_retention: comparable.map(|s| s.retention),
         retention_cycles: sustained.map(|s| s.cycles),
         missing_modules: missing.into_iter().map(str::to_owned).collect(),
         categories,
@@ -994,6 +1058,77 @@ mod tests {
         assert_eq!(storage_tails(&b.modules[0]).count(), 2);
         b.modules[0].module.version = "1.0.0".into();
         assert_eq!(storage_tails(&b.modules[0]).count(), 0);
+    }
+
+    #[test]
+    fn an_incomplete_tail_window_does_not_turn_the_surviving_rank_into_stable_retention() {
+        use crate::evidence::io_tests::{quantile_fixture, quick_bundle};
+        let mut b = quick_bundle(quantile_fixture(100));
+        b.run.profile = Profile::Endurance;
+        b.run.workload_profile = Some(Profile::Endurance);
+        b.modules = (0..6)
+            .map(|cycle| {
+                let mut m = quantile_fixture(if cycle == 5 { 99 } else { 100 });
+                m.cycle = cycle;
+                m
+            })
+            .collect();
+        let env = b.comparison_environment();
+        assert!(crate::bundle::attach_comparability_records(
+            &mut b.modules,
+            &b.meta,
+            &env,
+            &|_| {
+                crate::evidence::comparability_keys("storage.mixed", "3.1.1")
+                    .unwrap()
+                    .iter()
+                    .map(|k| (*k).to_owned())
+                    .collect()
+            }
+        )
+        .is_empty());
+        let original = sustained::analyse(&b.modules).unwrap();
+        let key = "storage.mixed/latency_read_4k.p99";
+        assert_eq!(original.by_metric[key], 1.0);
+        let report = performance_diagnostics(&b);
+        let tail = report.metrics.iter().find(|m| m.key == key).unwrap();
+        assert_eq!(tail.observations, 5);
+        assert_eq!(
+            tail.cycle_windows,
+            Some(WindowCoverage {
+                width: 2,
+                opening_successes: 2,
+                closing_successes: 1
+            })
+        );
+        assert_eq!(tail.retention, None);
+        assert!(report.aggregate_retention.is_none());
+        assert!(report
+            .metrics
+            .iter()
+            .all(|m| m.aggregate_without_metric.is_none()));
+        assert_eq!(report.categories[0].compared_metrics, 8);
+        assert_eq!(sustained::analyse(&b.modules).unwrap(), original);
+    }
+
+    #[test]
+    fn window_coverage_respects_partial_cycle_numbers_and_middle_gaps() {
+        let complete = [1, 3, 4, 5, 8, 11];
+        let points = |ids: &[usize]| ids.iter().map(|&i| (i, 1.0)).collect::<Vec<_>>();
+        assert_eq!(cycle_windows(&complete, &points(&[0, 2, 7, 9, 10])), None);
+        assert_eq!(
+            cycle_windows(&complete, &points(&[0, 3, 4, 5, 8, 11])),
+            Some(WindowCoverage {
+                width: 2,
+                opening_successes: 1,
+                closing_successes: 2,
+            })
+        );
+        assert!(cycle_windows(&complete, &points(&[1, 3, 8, 11]))
+            .unwrap()
+            .complete());
+        assert!(!cycle_windows(&complete, &points(&[5])).unwrap().complete());
+        assert!(cycle_windows(&[1], &points(&[1])).is_none());
     }
 
     #[test]

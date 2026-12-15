@@ -4423,6 +4423,100 @@ pub(crate) mod io_tests {
     }
 
     #[test]
+    fn quick_web_latency_does_not_reward_survivors_after_most_requests_fail() {
+        let mut m = super::contract_tests::fixture("web.static");
+        let key = "latency.small_mean";
+        for i in 4..=5 {
+            let row = &mut m.context.get_mut("latency_attempts").unwrap()[i];
+            row["completed"] = json!(1);
+            row["p99_equal"] = json!(1);
+            row["errors"] = json!(149);
+            row["saturated"] = json!(true);
+            row["achieved_rate_per_s"] = json!(1.0 / 0.3);
+            row["response_sum_ms"] = json!(0.5);
+            row["response_p99_ms"] = json!(0.5);
+        }
+        for metric in m
+            .metrics
+            .iter_mut()
+            .filter(|m| m.key.starts_with("latency."))
+        {
+            metric.samples[4].value = 0.5;
+            metric.samples[5].value = 0.5;
+            metric.summary = summarize(&[1., 1., 1., 0.5, 0.5]).unwrap();
+            metric.outliers =
+                darcbench_protocol::stats::metric_outlier_indices(&metric.samples, 3.5);
+        }
+        warn(&mut m, Some(key), WarningCode::ValidationFailed);
+        warn(
+            &mut m,
+            Some("latency.small_p99"),
+            WarningCode::ValidationFailed,
+        );
+        warn(&mut m, Some(key), WarningCode::GeneratorSaturated);
+        inspect(&m).unwrap();
+        let b = quick_bundle(m);
+        let d = crate::performance_diagnostics(&b);
+        for k in [key, "latency.small_p99"] {
+            let metric = d
+                .metrics
+                .iter()
+                .find(|v| v.key == format!("web.static/{k}"))
+                .unwrap();
+            assert_eq!(metric.retention, None);
+            assert_eq!((metric.usable_samples, metric.failed_samples), (3, 2));
+            assert_eq!(metric.short_windows.as_ref().unwrap().closing_successes, 0);
+        }
+        assert_eq!(
+            d.metrics
+                .iter()
+                .find(|v| v.key == "web.static/requests.small_keepalive")
+                .unwrap()
+                .retention,
+            Some(1.0)
+        );
+        assert_eq!(
+            d.cycles[0].web_latency.as_ref().unwrap().repetitions[4].errors,
+            149
+        );
+    }
+
+    #[test]
+    fn web_latency_requires_a_reliable_offer_even_when_every_request_completes() {
+        let mut m = super::contract_tests::fixture("web.static");
+        let baseline = crate::performance_diagnostics(&quick_bundle(m.clone()));
+        let key = "web.static/latency.small_mean";
+        let retention = |d: &crate::PerformanceDiagnostics| {
+            d.metrics.iter().find(|v| v.key == key).unwrap().retention
+        };
+        assert_eq!(retention(&baseline), Some(1.0));
+        let row = &mut m.context.get_mut("latency_attempts").unwrap()[1];
+        row["saturated"] = json!(true);
+        row["slip_mean_ms"] = json!(1.1);
+        row["slip_p99_ms"] = json!(1.1);
+        row["response_sum_ms"] = json!(300.0);
+        row["response_p99_ms"] = json!(2.0);
+        for metric in m
+            .metrics
+            .iter_mut()
+            .filter(|m| m.key.starts_with("latency."))
+        {
+            metric.samples[1].value = 2.0;
+            metric.summary = summarize(&[2., 1., 1., 1., 1.]).unwrap();
+            metric.outliers =
+                darcbench_protocol::stats::metric_outlier_indices(&metric.samples, 3.5);
+        }
+        warn(
+            &mut m,
+            Some("latency.small_mean"),
+            WarningCode::GeneratorSaturated,
+        );
+        inspect(&m).unwrap();
+        let d = crate::performance_diagnostics(&quick_bundle(m));
+        assert_eq!(retention(&d), None);
+    }
+
+    #[test]
     fn saturated_web_repetitions_retain_errors_and_zero_successes() {
         let mut m = web_fixture();
         let failed = &mut m.context.get_mut("latency_attempts").unwrap()[1];
