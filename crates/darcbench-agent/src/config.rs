@@ -14,7 +14,7 @@ pub(crate) const DEFAULT_PORT: u16 = 7842;
 /// Uninstall must never infer ownership merely from a user-supplied `--home`
 /// path. The marker is deliberately paired with `agent.key` validation below;
 /// neither file alone is sufficient evidence that a directory is agent state.
-const STATE_MARKER: &str = ".darcbench-state-v1";
+pub(crate) const STATE_MARKER: &str = ".darcbench-state-v1";
 const STATE_MARKER_CONTENT: &[u8] = b"DARCBench managed state directory\nversion=1\n";
 
 /// Ports the agent refuses to bind, no matter what is requested.
@@ -40,12 +40,10 @@ impl AgentConfig {
         self.bind.ip().is_loopback()
     }
 
-    /// URL an operator should open, including the one-time token.
+    /// URL an operator should open, including the process-bound token.
     ///
-    /// The token is in the query string because `EventSource` cannot set
-    /// headers. It is immediately exchanged for a `HttpOnly` cookie by the UI
-    /// and is scoped to this process lifetime - see `docs/THREAT-MODEL.md`
-    /// (T-TOKEN-URL) for the residual risk and mitigations.
+    /// A fragment stays out of HTTP request targets and proxy access logs.
+    /// The dashboard exchanges it for a separate read-only HttpOnly cookie.
     pub(crate) fn dashboard_url(&self) -> String {
         let host = if self.bind.ip().is_unspecified() {
             IpAddr::V4(Ipv4Addr::LOCALHOST).to_string()
@@ -55,9 +53,12 @@ impl AgentConfig {
             self.bind.ip().to_string()
         };
         format!(
-            "http://{host}:{}/?token={}",
+            "http://{host}:{}/#token={}",
             self.bind.port(),
-            self.token.expose()
+            percent_encoding::utf8_percent_encode(
+                self.token.expose(),
+                percent_encoding::NON_ALPHANUMERIC
+            )
         )
     }
 }
@@ -117,25 +118,26 @@ impl std::fmt::Debug for AccessToken {
 ///
 /// Order: `DARCBENCH_HOME`, then `$XDG_STATE_HOME/darcbench`, then
 /// `$HOME/.local/state/darcbench`, then `/var/lib/darcbench` for a system
-/// service. Never a world-writable location such as `/tmp`, because the agent
-/// key and result bundles live here.
+/// service. All callers that write state check directory ownership and
+/// permissions, including for explicit locations.
 pub(crate) fn default_state_dir() -> PathBuf {
-    if let Ok(explicit) = std::env::var("DARCBENCH_HOME") {
-        if !explicit.is_empty() {
-            return PathBuf::from(explicit);
-        }
-    }
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("darcbench");
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() && home != "/" {
-            return PathBuf::from(home).join(".local/state/darcbench");
-        }
-    }
-    PathBuf::from("/var/lib/darcbench")
+    let path = |key: &str| std::env::var_os(key).map(PathBuf::from);
+    select_state_dir(path("DARCBENCH_HOME"), path("XDG_STATE_HOME"), path("HOME"))
+}
+
+fn select_state_dir(
+    explicit: Option<PathBuf>,
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> PathBuf {
+    explicit
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| xdg.filter(|p| p.is_absolute()).map(|p| p.join("darcbench")))
+        .or_else(|| {
+            home.filter(|p| p.is_absolute() && p != Path::new("/"))
+                .map(|p| p.join(".local/state/darcbench"))
+        })
+        .unwrap_or_else(|| PathBuf::from("/var/lib/darcbench"))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -148,6 +150,10 @@ pub(crate) enum StateDirError {
     SymlinkedPath(PathBuf),
     #[error("state directory appears to be a source repository: {0}")]
     SourceRepository(PathBuf),
+    #[error("state must be owned by this user and protected against writes by other users: {0}")]
+    Untrusted(PathBuf),
+    #[error("unexpected entry in agent state, use a dedicated directory: {0}")]
+    Unexpected(PathBuf),
     #[error("state directory is not marked as DARCBench-managed: {0}")]
     Unmanaged(PathBuf),
     #[error("state directory metadata could not be inspected: {0}")]
@@ -163,11 +169,7 @@ pub(crate) fn mark_state_dir(state_dir: &Path) -> Result<(), StateDirError> {
     validate_regular_file(&state_dir.join("agent.key"))?;
 
     let marker = state_dir.join(STATE_MARKER);
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&marker)
-    {
+    match new_private_file(&marker) {
         Ok(mut file) => {
             file.write_all(STATE_MARKER_CONTENT)?;
             file.sync_all()?;
@@ -180,7 +182,8 @@ pub(crate) fn mark_state_dir(state_dir: &Path) -> Result<(), StateDirError> {
     Ok(())
 }
 
-/// Validates all evidence required before recursively removing agent state.
+/// Validates the identity of the state root. Deletion also requires a complete
+/// inventory of the individual artifacts to remove.
 pub(crate) fn validate_uninstall_target(state_dir: &Path) -> Result<(), StateDirError> {
     validate_state_path(state_dir, true)?;
     validate_regular_file(&state_dir.join("agent.key"))?;
@@ -189,10 +192,27 @@ pub(crate) fn validate_uninstall_target(state_dir: &Path) -> Result<(), StateDir
 
 /// Validates a state root before any key or database is created inside it.
 pub(crate) fn validate_state_dir_location(state_dir: &Path) -> Result<(), StateDirError> {
-    validate_state_path(state_dir, false)
+    validate_state_path(state_dir, false)?;
+    validate_layout(state_dir)
 }
 
-fn validate_state_path(state_dir: &Path, for_removal: bool) -> Result<(), StateDirError> {
+/// Create missing components privately, after validating every existing parent.
+/// Calling create_dir_all first would follow a link before we could reject it.
+pub(crate) fn prepare_state_dir(state_dir: &Path) -> std::io::Result<()> {
+    let invalid = |error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error);
+    validate_shape(state_dir, false).map_err(invalid)?;
+    for path in state_dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        match create_private_directory(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        validate_directory(path, path == state_dir).map_err(invalid)?;
+    }
+    validate_state_dir_location(state_dir).map_err(invalid)
+}
+
+fn validate_shape(state_dir: &Path, for_removal: bool) -> Result<(), StateDirError> {
     if !state_dir.is_absolute()
         || state_dir
             .components()
@@ -210,33 +230,119 @@ fn validate_state_path(state_dir: &Path, for_removal: bool) -> Result<(), StateD
     if depth < if for_removal { 3 } else { 2 } || sensitive_root {
         return Err(StateDirError::BroadPath(state_dir.to_path_buf()));
     }
-    if state_dir.join(".git").exists() {
-        return Err(StateDirError::SourceRepository(state_dir.to_path_buf()));
-    }
+    Ok(())
+}
 
-    let canonical = state_dir.canonicalize()?;
-    if canonical != state_dir {
-        return Err(StateDirError::SymlinkedPath(state_dir.to_path_buf()));
+fn validate_state_path(state_dir: &Path, for_removal: bool) -> Result<(), StateDirError> {
+    validate_shape(state_dir, for_removal)?;
+    for path in state_dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        validate_directory(path, path == state_dir)?;
     }
-    let metadata = std::fs::symlink_metadata(state_dir)?;
-    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
-        return Err(StateDirError::UnsafePath(state_dir.to_path_buf()));
+    if state_dir.join(".git").try_exists()? {
+        return Err(StateDirError::SourceRepository(state_dir.to_path_buf()));
     }
     Ok(())
 }
 
-fn validate_regular_file(path: &Path) -> Result<(), StateDirError> {
+pub(crate) fn validate_directory(path: &Path, owned: bool) -> Result<(), StateDirError> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.is_symlink() {
+        return Err(StateDirError::SymlinkedPath(path.to_path_buf()));
+    }
+    if !metadata.is_dir() {
+        return Err(StateDirError::UnsafePath(path.to_path_buf()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let root = metadata.uid() == 0;
+        let ours = metadata.uid() == rustix::process::geteuid().as_raw();
+        // A root-owned sticky ancestor such as /tmp protects each user's entries.
+        let sticky_parent = !owned && root && metadata.mode() & 0o1000 != 0;
+        if (!ours && (owned || !root)) || (metadata.mode() & 0o022 != 0 && !sticky_parent) {
+            return Err(StateDirError::Untrusted(path.to_path_buf()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_layout(state_dir: &Path) -> Result<(), StateDirError> {
+    // Proxy and external-session commands can precede the first run. They
+    // never create history, scratch, or SQLite files. Do not adopt any of
+    // those names from an unrelated directory by generating a fresh key.
+    let has_key = state_dir.join("agent.key").try_exists()?;
+    let has_index = state_dir.join("index.db").try_exists()?;
+    for entry in std::fs::read_dir(state_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        match entry.file_name().to_str() {
+            Some("external") => validate_directory(&path, true)?,
+            Some("runs" | "scratch") if has_key => validate_directory(&path, true)?,
+            Some(STATE_MARKER) if has_key => validate_marker(&path)?,
+            Some("agent.key" | "proxy.json") => validate_regular_file(&path)?,
+            Some("index.db") if has_key => validate_regular_file(&path)?,
+            Some("index.db-wal" | "index.db-shm" | "index.db-journal") if has_key && has_index => {
+                validate_regular_file(&path)?;
+            }
+            _ => return Err(StateDirError::Unexpected(path)),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn new_private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.write(true).create_new(true).open(path)
+}
+
+pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+pub(crate) fn ensure_private_directory(path: &Path) -> std::io::Result<()> {
+    match create_private_directory(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            validate_directory(path, true).map_err(std::io::Error::other)
+        }
+        result => result,
+    }
+}
+
+pub(crate) fn validate_regular_file(path: &Path) -> Result<(), StateDirError> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|_| StateDirError::Unmanaged(path.to_path_buf()))?;
     if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
         return Err(StateDirError::Unmanaged(path.to_path_buf()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != rustix::process::geteuid().as_raw()
+            || metadata.nlink() != 1
+            || metadata.mode() & 0o022 != 0
+        {
+            return Err(StateDirError::Untrusted(path.to_path_buf()));
+        }
     }
     Ok(())
 }
 
 fn validate_marker(marker: &Path) -> Result<(), StateDirError> {
     validate_regular_file(marker)?;
-    if std::fs::read(marker)? != STATE_MARKER_CONTENT {
+    if std::fs::symlink_metadata(marker)?.len() != STATE_MARKER_CONTENT.len() as u64
+        || std::fs::read(marker)? != STATE_MARKER_CONTENT
+    {
         return Err(StateDirError::Unmanaged(marker.to_path_buf()));
     }
     Ok(())
@@ -319,7 +425,7 @@ mod tests {
                 std::process::id(),
                 &token.expose()[..12]
             ));
-        std::fs::create_dir_all(&path).expect("create test state directory");
+        prepare_state_dir(&path).expect("create test state directory");
         path.canonicalize().expect("canonical test state directory")
     }
 
@@ -359,7 +465,7 @@ mod tests {
             Err(StateDirError::Unmanaged(_))
         ));
 
-        std::fs::write(state.join("agent.key"), b"test key").expect("write key sentinel");
+        darcbench_report::AgentKey::load_or_create(&state.join("agent.key")).expect("key");
         mark_state_dir(&state).expect("mark state");
         validate_uninstall_target(&state).expect("validate managed state");
 
@@ -398,7 +504,7 @@ mod tests {
     #[test]
     fn uninstall_rejects_a_symlinked_state_directory() {
         let real = temporary_state_dir("real");
-        std::fs::write(real.join("agent.key"), b"test key").expect("write key sentinel");
+        darcbench_report::AgentKey::load_or_create(&real.join("agent.key")).expect("key");
         mark_state_dir(&real).expect("mark real state");
 
         let link_parent = temporary_state_dir("link-parent");
@@ -458,7 +564,7 @@ mod tests {
         };
         assert_eq!(
             config.dashboard_url(),
-            "http://127.0.0.1:7842/?token=deadbeef"
+            "http://127.0.0.1:7842/#token=deadbeef"
         );
         assert!(config.is_loopback());
 
@@ -475,17 +581,30 @@ mod tests {
 
     #[test]
     fn state_dir_prefers_the_explicit_override() {
-        // Not using std::env::set_var: it is process-global and would race
-        // other tests. The precedence itself is asserted structurally.
-        let dir = default_state_dir();
-        assert!(
-            dir.is_absolute(),
-            "state dir must be absolute, got {}",
-            dir.display()
+        let home = || Some(PathBuf::from("/home/test"));
+        let xdg = || Some(PathBuf::from("/var/state"));
+        let explicit = PathBuf::from("/tmp/private/agent");
+        assert_eq!(
+            select_state_dir(Some(explicit.clone()), xdg(), home()),
+            explicit
         );
-        assert!(
-            !dir.starts_with("/tmp"),
-            "state dir must not live in a world-writable location"
+        assert_eq!(
+            select_state_dir(Some(PathBuf::new()), xdg(), home()),
+            Path::new("/var/state/darcbench")
         );
+        assert_eq!(
+            select_state_dir(None, Some("relative".into()), home()),
+            Path::new("/home/test/.local/state/darcbench")
+        );
+        for fallback in [
+            None,
+            Some("/".into()),
+            Some("".into()),
+            Some("relative".into()),
+        ] {
+            let dir = select_state_dir(None, None, fallback);
+            assert!(dir.is_absolute() && !dir.starts_with("/tmp"));
+            assert_eq!(dir, Path::new("/var/lib/darcbench"));
+        }
     }
 }

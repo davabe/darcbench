@@ -132,7 +132,7 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             rate,
             seconds,
             connections,
-        }) => external::web_drive(&cli, &style, &ticket, rate, seconds, connections),
+        }) => external::web_drive(&cli, &style, &ticket, None, rate, seconds, connections),
         Some(Command::Status { limit }) => status(&cli, &style, &state_dir, limit),
         Some(Command::Compare {
             baseline,

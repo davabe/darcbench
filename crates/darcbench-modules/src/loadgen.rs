@@ -69,10 +69,18 @@
 //! external-generator mode.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::module::ModuleError;
 use darcbench_protocol::metrics::{Warning, WarningCode};
+
+/// Three f64 sample buffers per request plus merging and uneven worker load.
+pub(crate) const MAX_PHASE_REQUESTS: u64 = 1 << 20;
+const MAX_WORKERS: usize = 256;
+
+fn spawn_error(error: std::io::Error) -> ModuleError {
+    ModuleError::Workload(format!("cannot start a load generator worker: {error}"))
+}
 
 /// One unit of work the generator can drive.
 ///
@@ -82,6 +90,12 @@ use darcbench_protocol::metrics::{Warning, WarningCode};
 /// the only way to prove that saturation detection fires when it should, since
 /// a real server that cooperates by being exactly slow enough does not exist.
 pub trait LoadTarget: Sync {
+    /// Stop scheduling new work after an operator or watchdog cancellation.
+    /// In-flight requests remain subject to the target's I/O timeouts.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
     /// Issues one request and returns the bytes received.
     ///
     /// `worker` identifies the calling thread, so an implementation can hold
@@ -135,7 +149,7 @@ impl LoadPlan {
     }
 
     /// Total requests the schedule owes, excluding warm-up.
-    fn scheduled(&self) -> u64 {
+    pub(crate) fn scheduled(&self) -> u64 {
         let count = self.rate() * self.duration.as_secs_f64();
         // Floored at one: a plan that owes no requests at all would produce an
         // empty outcome, and an empty outcome reads as a clean measurement.
@@ -232,6 +246,8 @@ pub struct LoadOutcome {
     /// claimed its *planned* warm-up rather than its achieved one would be
     /// claiming responses that were never sent.
     pub warmup_completed: u64,
+    /// Scheduled window plus any backlog drained after its end.
+    pub elapsed: Duration,
     /// Requests that completed successfully.
     pub completed: u64,
     /// Requests that returned an error, with the first few reasons kept.
@@ -322,38 +338,132 @@ impl LoadOutcome {
 /// the same shape as `harness::calibrate_with`, which sizes a repetition before
 /// timing it, for the same reason.
 ///
-/// Returns requests per second, counting only successful ones.
-pub fn measure_capacity(target: &dyn LoadTarget, workers: usize, duration: Duration) -> f64 {
+/// Returns successful requests per second.
+pub fn measure_capacity(
+    target: &dyn LoadTarget,
+    workers: usize,
+    duration: Duration,
+) -> Result<f64, ModuleError> {
+    Ok(capacity_sample(target, workers, duration)?.rate())
+}
+
+/// Successful requests per second and failed requests are reported separately.
+pub(crate) struct CapacitySample {
+    pub(crate) completed: u64,
+    pub(crate) errors: u64,
+    pub(crate) seconds: f64,
+}
+
+impl CapacitySample {
+    pub(crate) fn rate(&self) -> f64 {
+        self.completed as f64 / self.seconds.max(f64::MIN_POSITIVE)
+    }
+}
+
+/// Keep failures separate from throughput. An overloaded origin can reject
+/// work quickly and still deliver a high rate of successful responses.
+pub(crate) fn capacity_sample(
+    target: &dyn LoadTarget,
+    workers: usize,
+    duration: Duration,
+) -> Result<CapacitySample, ModuleError> {
     let workers = workers.max(1);
+    if target.is_cancelled() {
+        return Err(ModuleError::Cancelled);
+    }
+    if workers > MAX_WORKERS || duration.is_zero() {
+        return Err(ModuleError::Precondition("invalid capacity plan".into()));
+    }
     let served = AtomicU64::new(0);
-    let deadline = Instant::now() + duration;
+    let errors = AtomicU64::new(0);
     let started = Instant::now();
+    let deadline = started
+        .checked_add(duration)
+        .ok_or_else(|| ModuleError::Precondition("capacity deadline overflow".into()))?;
 
     std::thread::scope(|scope| {
         for worker in 0..workers {
+            if target.is_cancelled() {
+                return Err(ModuleError::Cancelled);
+            }
             let served = &served;
-            scope.spawn(move || {
-                while Instant::now() < deadline {
-                    if target.request(worker).is_ok() {
-                        served.fetch_add(1, Ordering::Relaxed);
+            let errors = &errors;
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    while Instant::now() < deadline && !target.is_cancelled() {
+                        if target.request(worker).is_ok() {
+                            served.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                }
-            });
+                })
+                .map_err(spawn_error)?;
         }
-    });
+        Ok::<_, ModuleError>(())
+    })?;
 
-    let elapsed = started.elapsed().as_secs_f64().max(f64::MIN_POSITIVE);
-    served.load(Ordering::Relaxed) as f64 / elapsed
+    if target.is_cancelled() {
+        return Err(ModuleError::Cancelled);
+    }
+    let elapsed = started.elapsed();
+    if elapsed.is_zero() {
+        return Err(ModuleError::Workload(
+            "capacity clock did not advance".into(),
+        ));
+    }
+    Ok(CapacitySample {
+        seconds: elapsed.as_secs_f64(),
+        completed: served.load(Ordering::Relaxed),
+        errors: errors.load(Ordering::Relaxed),
+    })
+}
+
+/// Keep long inter-arrival waits and the final idle interval interruptible.
+/// A normal short wait still uses one sleep, with the original due time.
+fn wait_until(target: &dyn LoadTarget, end: Instant) -> bool {
+    const POLL: Duration = Duration::from_millis(20);
+    loop {
+        if target.is_cancelled() {
+            return false;
+        }
+        let remaining = end.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        std::thread::sleep(remaining.min(POLL));
+    }
 }
 
 /// Runs one load phase against `target`.
 ///
 /// Blocking, and expected to be called from a module's own thread - the same
 /// contract every other module here follows.
-pub fn run(target: &dyn LoadTarget, plan: &LoadPlan) -> LoadOutcome {
+pub fn run(target: &dyn LoadTarget, plan: &LoadPlan) -> Result<LoadOutcome, ModuleError> {
+    run_until(target, plan, None)
+}
+
+pub(crate) fn run_until(
+    target: &dyn LoadTarget,
+    plan: &LoadPlan,
+    deadline: Option<Instant>,
+) -> Result<LoadOutcome, ModuleError> {
     let scheduled = plan.scheduled();
     let period = plan.period();
     let workers = plan.workers.max(1);
+    if workers > MAX_WORKERS || scheduled > MAX_PHASE_REQUESTS || plan.warmup > MAX_PHASE_REQUESTS {
+        return Err(ModuleError::Precondition(
+            "load plan exceeds worker or sample limits".into(),
+        ));
+    }
+    let expired = || deadline.is_some_and(|end| Instant::now() >= end);
+    let timeout = || ModuleError::Workload("load session expired".into());
+    if target.is_cancelled() {
+        return Err(ModuleError::Cancelled);
+    }
+    if expired() {
+        return Err(timeout());
+    }
 
     // --- warm-up ---------------------------------------------------------
     //
@@ -362,6 +472,12 @@ pub fn run(target: &dyn LoadTarget, plan: &LoadPlan) -> LoadOutcome {
     // not to measure anything.
     let mut warmup_completed: u64 = 0;
     for index in 0..plan.warmup {
+        if target.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        if expired() {
+            return Err(timeout());
+        }
         // Counted, not discarded. The result of a warm-up request is not a
         // measurement, but *whether it succeeded* is evidence: an external
         // session reconciles the generator's successful-request count against
@@ -373,23 +489,16 @@ pub fn run(target: &dyn LoadTarget, plan: &LoadPlan) -> LoadOutcome {
         }
     }
 
-    let shared = Arc::new(Shared {
-        next: AtomicU64::new(0),
-        scheduled,
-        starvation: AtomicU64::new(0),
-        // One buffer per worker, merged after the phase.
-        //
-        // A single shared `Mutex<Samples>` taken once per request put a global
-        // lock in the hot path, and at the rates a loopback origin reaches -
-        // over a hundred thousand requests a second - the generator spent more
-        // time contending on it than issuing requests. It then reported itself
-        // saturated, which was true and was its own fault: an injector that
-        // cannot schedule the load it was asked for measures the injector.
-        per_worker: (0..workers)
-            .map(|_| Mutex::new(Samples::with_capacity(scheduled as usize / workers + 1)))
-            .collect(),
-    });
-
+    if target.is_cancelled() {
+        return Err(ModuleError::Cancelled);
+    }
+    // Scoped threads can borrow disjoint vectors. No shared lock is needed
+    // per request, even when the scheduler gives some workers more work.
+    let next = AtomicU64::new(0);
+    let starvation = AtomicU64::new(0);
+    let mut per_worker = (0..workers)
+        .map(|_| Samples::with_capacity(scheduled as usize / workers + 1))
+        .collect::<Result<Vec<_>, _>>()?;
     // A worker is "starved" only when it is late by more than a period *and*
     // by more than the scheduler can resolve. See `SCHEDULER_NOISE_FLOOR_MS`.
     let starvation_threshold =
@@ -398,99 +507,106 @@ pub fn run(target: &dyn LoadTarget, plan: &LoadPlan) -> LoadOutcome {
     let cpu_before = process_cpu_seconds();
     let started = Instant::now();
 
+    let end = started
+        .checked_add(plan.duration)
+        .ok_or_else(|| ModuleError::Precondition("load duration overflow".into()))?;
+    if deadline.is_some_and(|limit| end > limit) {
+        return Err(timeout());
+    }
     std::thread::scope(|scope| {
-        for worker in 0..workers {
-            let shared = Arc::clone(&shared);
-            scope.spawn(move || {
-                loop {
-                    let index = shared.next.fetch_add(1, Ordering::Relaxed);
-                    if index >= shared.scheduled {
-                        return;
-                    }
-                    // The whole open model, in one line: when this request is
-                    // owed is a function of its index and nothing else. No
-                    // outcome of any earlier request can move it.
-                    let due = started + period.mul_f64(index as f64);
-                    let now = Instant::now();
-                    if now < due {
-                        std::thread::sleep(due - now);
-                    } else if now.duration_since(due) > starvation_threshold {
-                        // Late by more than a period *and* by more than the
-                        // scheduler's own resolution before the request is even
-                        // sent: this worker was still busy when its turn came
-                        // round, which is the concurrency bound binding rather
-                        // than the target being slow.
-                        shared.starvation.fetch_add(1, Ordering::Relaxed);
-                    }
-
-                    let sent = Instant::now();
-                    let outcome = target.request(worker);
-                    let done = Instant::now();
-
-                    let Some(Ok(mut samples)) =
-                        shared.per_worker.get(worker).map(|slot| slot.lock())
-                    else {
-                        // A poisoned lock means this worker panicked earlier.
-                        // Stop rather than continue producing samples nothing
-                        // will read.
-                        return;
-                    };
-                    samples
-                        .slip_ms
-                        .push(millis(sent.saturating_duration_since(due)));
-                    match outcome {
-                        Ok(bytes) => {
-                            samples.bytes += bytes;
-                            samples.service_ms.push(millis(done - sent));
-                            // Measured from `due`, never from `sent`. This is
-                            // the coordinated-omission correction and it is the
-                            // reason this generator exists.
-                            samples
-                                .response_ms
-                                .push(millis(done.saturating_duration_since(due)));
+        for (worker, samples) in per_worker.iter_mut().enumerate() {
+            if target.is_cancelled() {
+                return Err(ModuleError::Cancelled);
+            }
+            let next = &next;
+            let starvation = &starvation;
+            std::thread::Builder::new()
+                .spawn_scoped(scope, move || {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= scheduled {
+                            return;
                         }
-                        Err(error) => {
-                            samples.errors += 1;
-                            if samples.error_examples.len() < 3 {
-                                samples.error_examples.push(error);
+                        // Arrival times are independent of the previous responses.
+                        let due = started + period.mul_f64(index as f64);
+                        let now = Instant::now();
+                        if deadline.is_some_and(|limit| now >= limit || due >= limit) {
+                            return;
+                        }
+                        if now < due {
+                            if !wait_until(target, due) {
+                                return;
+                            }
+                        } else if now.duration_since(due) > starvation_threshold {
+                            starvation.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let sent = Instant::now();
+                        if target.is_cancelled() || deadline.is_some_and(|limit| sent >= limit) {
+                            return;
+                        }
+                        let outcome = target.request(worker);
+                        let done = Instant::now();
+                        samples
+                            .slip_ms
+                            .push(millis(sent.saturating_duration_since(due)));
+                        match outcome {
+                            Ok(bytes) => {
+                                samples.bytes += bytes;
+                                samples.service_ms.push(millis(done - sent));
+                                samples
+                                    .response_ms
+                                    .push(millis(done.saturating_duration_since(due)));
+                            }
+                            Err(error) => {
+                                samples.errors += 1;
+                                if samples.error_examples.len() < 3 {
+                                    samples.error_examples.push(error);
+                                }
                             }
                         }
                     }
-                }
-            });
+                })
+                .map_err(spawn_error)?;
         }
-    });
+        Ok::<_, ModuleError>(())
+    })?;
 
+    // Request zero is due at t=0. Even a one-request phase consumes the
+    // entire requested window. Include any backlog drained beyond it.
+    if !wait_until(target, end) {
+        return Err(ModuleError::Cancelled);
+    }
+    if expired() {
+        return Err(timeout());
+    }
     let elapsed = started.elapsed();
     let cpu_used = process_cpu_seconds() - cpu_before;
-
-    let mut samples = Samples::with_capacity(scheduled as usize);
-    for slot in &shared.per_worker {
-        let part = match slot.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
+    if elapsed.is_zero() {
+        return Err(ModuleError::Workload("load clock did not advance".into()));
+    }
+    let mut samples = Samples::with_capacity(scheduled as usize)?;
+    for part in per_worker {
         samples.merge(part);
     }
-
     let seconds = elapsed.as_secs_f64().max(f64::MIN_POSITIVE);
     let mut outcome = LoadOutcome {
         scheduled,
         warmup_completed,
+        elapsed,
         completed: samples.response_ms.len() as u64,
         errors: samples.errors,
         error_examples: samples.error_examples,
         bytes: samples.bytes,
         achieved_rate_per_s: samples.response_ms.len() as f64 / seconds,
         generator_cpu_pct: (cpu_used / seconds) * 100.0,
-        worker_starvation: shared.starvation.load(Ordering::Relaxed),
+        worker_starvation: starvation.load(Ordering::Relaxed),
         service_ms: samples.service_ms,
         response_ms: samples.response_ms,
         slip_ms: samples.slip_ms,
         saturation: Saturation::None,
     };
     outcome.saturation = classify(&outcome, plan);
-    outcome
+    Ok(outcome)
 }
 
 /// Decides whether the generator kept its promise.
@@ -518,14 +634,7 @@ fn classify(outcome: &LoadOutcome, plan: &LoadPlan) -> Saturation {
     Saturation::None
 }
 
-struct Shared {
-    next: AtomicU64,
-    scheduled: u64,
-    starvation: AtomicU64,
-    per_worker: Vec<Mutex<Samples>>,
-}
-
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Samples {
     service_ms: Vec<f64>,
     response_ms: Vec<f64>,
@@ -536,19 +645,18 @@ struct Samples {
 }
 
 impl Samples {
-    /// Pre-allocated to the whole schedule.
-    ///
-    /// A `Vec` growing under a lock held by every worker would make the
-    /// generator's own allocator a source of the jitter it is trying to
-    /// measure - and the size is known in advance, so there is no reason to
-    /// discover it.
-    fn with_capacity(scheduled: usize) -> Self {
-        Self {
-            service_ms: Vec::with_capacity(scheduled),
-            response_ms: Vec::with_capacity(scheduled),
-            slip_ms: Vec::with_capacity(scheduled),
-            ..Default::default()
+    fn with_capacity(scheduled: usize) -> Result<Self, ModuleError> {
+        let mut samples = Self::default();
+        for buffer in [
+            &mut samples.service_ms,
+            &mut samples.response_ms,
+            &mut samples.slip_ms,
+        ] {
+            buffer
+                .try_reserve_exact(scheduled)
+                .map_err(|_| ModuleError::Workload("cannot reserve load samples".into()))?;
         }
+        Ok(samples)
     }
 
     fn merge(&mut self, other: Self) {
@@ -569,7 +677,7 @@ fn millis(duration: Duration) -> f64 {
     duration.as_secs_f64() * 1000.0
 }
 
-fn mean(values: &[f64]) -> f64 {
+pub(crate) fn mean(values: &[f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
@@ -664,11 +772,60 @@ mod tests {
     /// The baseline: a target comfortably faster than the schedule must produce
     /// an unsaturated run, or every saturation verdict below is meaningless.
     #[test]
+    fn a_single_scheduled_request_consumes_the_whole_window() {
+        let target = FixedLatency::new(Duration::ZERO);
+        let outcome = run(&target, &plan(10.0, 100, 1)).unwrap();
+        assert_eq!(outcome.completed, 1);
+        assert!(outcome.achieved_rate_per_s > 0.0 && outcome.achieved_rate_per_s <= 10.0);
+    }
+
+    #[test]
+    fn cancellation_after_one_request_stops_warmups_dispatch_and_capacity() {
+        struct StopOnFirst(AtomicU64);
+        impl LoadTarget for StopOnFirst {
+            fn request(&self, _: usize) -> Result<u64, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(1)
+            }
+            fn is_cancelled(&self) -> bool {
+                self.0.load(Ordering::SeqCst) != 0
+            }
+        }
+        for (rate, warmup) in [(100., 12), (100., 0), (1., 0)] {
+            let target = StopOnFirst(AtomicU64::new(0));
+            let mut load = plan(rate, 240, 1);
+            load.warmup = warmup;
+            assert!(matches!(run(&target, &load), Err(ModuleError::Cancelled)));
+            assert_eq!(target.0.load(Ordering::SeqCst), 1);
+        }
+        let target = StopOnFirst(AtomicU64::new(0));
+        assert!(matches!(
+            capacity_sample(&target, 1, Duration::from_secs(1)),
+            Err(ModuleError::Cancelled)
+        ));
+        assert_eq!(target.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn expired_or_overlarge_plans_cannot_even_warm_up() {
+        let target = FixedLatency::new(Duration::ZERO);
+        let mut request = plan(10.0, 100, 1);
+        request.warmup = 2;
+        assert!(run_until(&target, &request, Some(Instant::now())).is_err());
+        request.workers = MAX_WORKERS + 1;
+        assert!(run(&target, &request).is_err());
+        request.workers = 1;
+        request.duration = Duration::from_secs(MAX_PHASE_REQUESTS);
+        assert!(run(&target, &request).is_err());
+        assert_eq!(target.served.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn a_target_that_keeps_up_is_not_saturated() {
         // 50 requests/s against a 1 ms target with 16 workers: three orders of
         // magnitude of headroom.
         let target = FixedLatency::new(Duration::from_millis(1));
-        let outcome = run(&target, &plan(50.0, 800, 16));
+        let outcome = run(&target, &plan(50.0, 800, 16)).unwrap();
 
         assert_eq!(outcome.saturation, Saturation::None, "{outcome:?}");
         assert!(outcome.warning(None).is_none());
@@ -685,7 +842,7 @@ mod tests {
         // 40 req/s is the most this configuration can produce, so the generator
         // cannot possibly keep its promise.
         let target = FixedLatency::new(Duration::from_millis(50));
-        let outcome = run(&target, &plan(500.0, 400, 2));
+        let outcome = run(&target, &plan(500.0, 400, 2)).unwrap();
 
         assert!(
             outcome.saturation.is_saturated(),
@@ -732,7 +889,7 @@ mod tests {
             stall_at: 10,
         };
         // One worker, so the stall genuinely blocks the schedule behind it.
-        let outcome = run(&target, &plan(50.0, 1200, 1));
+        let outcome = run(&target, &plan(50.0, 1200, 1)).unwrap();
 
         let worst_service = outcome.service_ms.iter().cloned().fold(0.0, f64::max);
         let worst_response = outcome.response_ms.iter().cloned().fold(0.0, f64::max);
@@ -767,8 +924,8 @@ mod tests {
         let slow = FixedLatency::new(Duration::from_millis(8));
         // Enough workers that neither run starves; the rate is what is being
         // held constant.
-        let fast_outcome = run(&fast, &plan(50.0, 800, 16));
-        let slow_outcome = run(&slow, &plan(50.0, 800, 16));
+        let fast_outcome = run(&fast, &plan(50.0, 800, 16)).unwrap();
+        let slow_outcome = run(&slow, &plan(50.0, 800, 16)).unwrap();
 
         assert_eq!(
             fast_outcome.scheduled, slow_outcome.scheduled,
@@ -791,7 +948,7 @@ mod tests {
     #[test]
     fn running_out_of_workers_is_reported_as_such() {
         let target = FixedLatency::new(Duration::from_millis(40));
-        let outcome = run(&target, &plan(400.0, 400, 1));
+        let outcome = run(&target, &plan(400.0, 400, 1)).unwrap();
         assert_eq!(
             outcome.saturation,
             Saturation::AllWorkersBusy,
@@ -815,7 +972,7 @@ mod tests {
                 Err("connection refused".into())
             }
         }
-        let outcome = run(&AlwaysFails, &plan(50.0, 400, 4));
+        let outcome = run(&AlwaysFails, &plan(50.0, 400, 4)).unwrap();
         assert_eq!(outcome.completed, 0);
         assert!(outcome.errors > 0);
         assert_eq!(outcome.bytes, 0);
@@ -840,7 +997,7 @@ mod tests {
             plan(100.0, 0, 4),
             plan(100.0, 100, 0),
         ] {
-            let outcome = run(&target, &bad);
+            let outcome = run(&target, &bad).unwrap();
             assert!(outcome.scheduled >= 1, "{bad:?}");
             assert!(outcome.achieved_rate_per_s.is_finite(), "{outcome:?}");
             assert!(outcome.generator_cpu_pct.is_finite(), "{outcome:?}");
@@ -850,10 +1007,33 @@ mod tests {
     /// Capacity must reflect what the target can actually do, and must scale
     /// with the concurrency it is given when the target is not the limit.
     #[test]
+    fn capacity_separates_rejections_from_successful_service() {
+        struct Alternating(AtomicU64);
+        impl LoadTarget for Alternating {
+            fn request(&self, _worker: usize) -> Result<u64, String> {
+                if self.0.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) {
+                    Ok(128)
+                } else {
+                    Err("rejected".to_string())
+                }
+            }
+        }
+        let target = Alternating(AtomicU64::new(0));
+        let sample = capacity_sample(&target, 2, Duration::from_millis(100)).unwrap();
+        let attempts = target.0.load(Ordering::Relaxed);
+        assert!(sample.errors > 0);
+        assert_eq!(sample.errors, attempts / 2);
+        assert_eq!(sample.completed, attempts.div_ceil(2));
+        assert_eq!(sample.rate(), sample.completed as f64 / sample.seconds);
+    }
+
+    #[test]
     fn capacity_measures_what_the_target_can_serve() {
         let target = FixedLatency::new(Duration::from_millis(10));
         // One worker against a 10 ms target can serve about 100/s.
-        let single = measure_capacity(&target, 1, Duration::from_millis(500));
+        let single = capacity_sample(&target, 1, Duration::from_millis(500))
+            .unwrap()
+            .rate();
         assert!(
             (40.0..160.0).contains(&single),
             "a 10 ms target on one connection is ~100/s, got {single}"
@@ -861,7 +1041,9 @@ mod tests {
 
         // Four connections against a target that sleeps rather than computes
         // should multiply, because sleeping is not a resource they contend for.
-        let four = measure_capacity(&target, 4, Duration::from_millis(500));
+        let four = capacity_sample(&target, 4, Duration::from_millis(500))
+            .unwrap()
+            .rate();
         assert!(
             four > single * 2.0,
             "concurrency must raise capacity when the target is not the bottleneck: \
@@ -872,7 +1054,7 @@ mod tests {
     #[test]
     fn generator_cpu_is_recorded_and_plausible() {
         let target = FixedLatency::new(Duration::from_millis(1));
-        let outcome = run(&target, &plan(50.0, 600, 8));
+        let outcome = run(&target, &plan(50.0, 600, 8)).unwrap();
         assert!(
             outcome.generator_cpu_pct >= 0.0 && outcome.generator_cpu_pct.is_finite(),
             "{}",

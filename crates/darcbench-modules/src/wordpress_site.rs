@@ -982,7 +982,7 @@ impl WordpressSite {
             &SiteUnderLoad { address },
             workers,
             Duration::from_secs(CAPACITY_SECONDS),
-        );
+        )?;
         if capacity > 0.0 {
             metrics.push(Metric {
                 key: "origin.capacity".into(),

@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "web.static",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "title": "Static object serving",
   "purpose": "Measure how many HTTP requests this machine serves per second, at three object sizes, with and without connection reuse, over plaintext and TLS - against an origin the agent starts on loopback and destroys when the run ends.",
   "category": "web",
@@ -36,9 +36,10 @@
   },
   "generator": {
     "capacity": "closed-loop: connections loop flat out and the module reports what the origin served. The right tool for a capacity question, and it produces no latency distribution for coordinated omission to distort.",
-    "latency": "open-model at 70% of measured capacity. Request i is due at start + i/rate whatever happened before it, and every request is measured from when it was due rather than from when it was sent.",
+    "latency": "The first open-model probe targets 25% of small-object capacity. Up to five probes halve the rate on saturation. Each latency starts at its scheduled arrival. Every phase discloses the offered rate and whether the generator kept up.",
     "saturation": "schedule slip, rate shortfall or connection starvation each emit GeneratorSaturated, which degrades the result. Generator CPU is recorded as context rather than used as the criterion; see docs/adr/0012-load-generation.md.",
-    "connections": "logical CPUs, clamped to [2, 64]"
+    "connections": "Capacity uses the effective thread count clamped to [2, 64]. Latency uses twice that count. New TLS connections disable session resumption.",
+    "phase_request_limit": 1048576
   },
   "preparation": "The origin is started and its object bodies generated before anything is measured. A failure to bind loopback is a Precondition error naming the cause, not a run full of zeroes.",
   "calibration": "Capacity is measured, not calibrated to a duration target: the question this module asks is how much the machine serves, and the answer is the calibration. The measured capacity then sets the rate of the latency phase, which is the same relationship harness::calibrate_with has with the repetition it sizes.",
@@ -83,7 +84,7 @@
       "key": "latency.small_mean",
       "unit": "ms",
       "direction": "lower_is_better",
-      "description": "Mean response time at 70% of measured capacity, measured from when each request was due",
+      "description": "Mean response time at the disclosed offered rate, measured from when each request was due",
       "represents": "Response time at a load the machine comfortably sustains"
     },
     {
@@ -132,10 +133,14 @@
     "module.version",
     "agent.build_target",
     "connections",
-    "object_sizes"
+    "object_sizes",
+    "protocol",
+    "tls_resumption",
+    "measured_reps",
+    "latency_load_share"
   ],
   "limitations": [
-    "The load generator shares the machine with the origin it measures, so every figure here is a floor: the CPU the generator used is CPU the origin did not get. An external-generator mode is on the roadmap for machines fast enough to outrun a local injector.",
+    "The origin and generator share CPU, caches and memory. Large loopback transfers can primarily reflect local copying. These rates are neither a network link speed nor a bound on external capacity. Use web-target and web-drive to measure a separate client.",
     "HTTP/1.1 only. HTTP/2 and HTTP/3 need protocol stacks this build does not carry, and approximating them over HTTP/1.1 would be a guess wearing a precise name.",
     "Compression is not measured. Serving gzip would measure this machine's deflate throughput, which `cpu.mixed` already measures and scores under Compute; counting it again here would charge the same CPU to two categories.",
     "The origin is DARCBench's own, not the operator's web server. That is a permanent constraint (docs/THREAT-MODEL.md, T-AMPLIFY) and it is also what makes two machines comparable - a run against somebody's nginx measures their configuration.",

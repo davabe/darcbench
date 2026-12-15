@@ -17,6 +17,7 @@
 //!     prints ONE ticket string  ────────►   operator carries it by hand
 //!                                           darcbench web-drive --ticket ...
 //!                                             SessionOffer::accept
+//!     proves the live offer and TTL   ◄──────► fresh challenge on the origin
 //!                                             load, through crate::loadgen
 //!     origin counts what it answered  ◄───    POST /report
 //!     SessionReport::reconcile
@@ -34,13 +35,9 @@
 //! The offer is not secret and it is not large. Printing it once, as part of
 //! the same string that carries the token, removes the endpoint entirely - the
 //! operator was already going to copy a secret between two machines, and the
-//! offer rides along at no extra cost to them. What is left on the network is
-//! one endpoint that accepts one document at the end of the run, which is the
-//! smallest control plane this feature can have.
-//!
-//! It also makes a class of mistake impossible: a generator cannot be pointed
-//! at an address it was not given an offer for, because there is nowhere to
-//! ask.
+//! offer rides along at no extra cost to them. A portable ticket alone says
+//! nothing about the current listener. Each phase therefore requires a fresh
+//! authenticated proof of the same offer, on the actual object port.
 //!
 //! # Why the control listener is separate from the origin
 //!
@@ -57,16 +54,18 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use darcbench_protocol::external::{
     AcceptedSession, GeneratorIdentity, LatencySummary, LoadRequest, Refusal, ReportRejected,
     SessionOffer, SessionReport, SessionToken, ShapeReport, EXTERNAL_PROTOCOL_VERSION,
-    MAX_SESSION_SECS, MIN_SESSION_SECS,
+    MAX_EXTERNAL_BODY_BYTES, MAX_SESSION_SECS, MIN_SESSION_SECS,
 };
 
 use crate::loadgen::{self, LoadOutcome, LoadPlan};
+use crate::session_consent::{self, object_token, report_token, Consent};
+use crate::web_connection::{Connection, Socket};
 use crate::web_origin::{Bind, Origin, OriginConfig, OriginError};
 use crate::web_static::{self, Reuse};
 
@@ -77,6 +76,9 @@ use crate::web_static::{self, Reuse};
 /// which is the point: this listener is reachable by anyone who finds the port,
 /// and an unbounded read from a socket is not something to write twice.
 const MAX_CONTROL_BYTES: usize = 64 * 1024;
+
+/// Hex-encoded ticket length, excluding a trailing newline.
+pub const MAX_TICKET_CHARS: usize = 16 * 1024;
 
 /// How long the control listener will wait for a peer to finish a request.
 const CONTROL_DEADLINE: Duration = Duration::from_secs(30);
@@ -106,12 +108,13 @@ const TOKEN_HEADER: &str = "x-darcbench-session";
 /// survives a double-click, a chat window and an SSH scrollback in a way a
 /// pretty-printed object does not.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Ticket {
     /// Where the origin listens.
     pub origin: SocketAddr,
     /// Where the report is posted.
     pub control: SocketAddr,
-    /// The secret. Both channels require it.
+    /// The master secret. Both channels use separate derived credentials.
     ///
     /// Serialised as hex through [`SessionToken`]'s printed form, so a ticket
     /// in a log is as bad as a token in a log - which is why neither this type
@@ -148,15 +151,78 @@ impl Ticket {
     pub fn encode(&self) -> Result<String, SessionError> {
         let json =
             serde_json::to_vec(self).map_err(|error| SessionError::Ticket(error.to_string()))?;
+        if json.len() > MAX_TICKET_CHARS / 2 {
+            return Err(SessionError::Ticket(
+                "ticket exceeds the length limit".into(),
+            ));
+        }
         Ok(hex::encode(json))
     }
 
     /// The inverse. Tolerates the whitespace a terminal paste adds.
     pub fn decode(encoded: &str) -> Result<Self, SessionError> {
-        let raw = hex::decode(encoded.trim())
+        let encoded = encoded.trim();
+        if encoded.len() > MAX_TICKET_CHARS {
+            return Err(SessionError::Ticket(
+                "ticket exceeds the length limit".into(),
+            ));
+        }
+        let raw = hex::decode(encoded)
             .map_err(|_| SessionError::Ticket("ticket is not a DARCBench ticket".to_string()))?;
         serde_json::from_slice(&raw)
-            .map_err(|error| SessionError::Ticket(format!("ticket is unreadable: {error}")))
+            .map_err(|_| SessionError::Ticket("ticket is unreadable".into()))
+    }
+
+    fn validate(&self) -> Result<(), SessionError> {
+        let ip = self.origin.ip().to_canonical();
+        if self.origin.ip() != self.control.ip()
+            || self.origin.port() == 0
+            || self.control.port() == 0
+            || self.origin == self.control
+            || ip.is_multicast()
+            || ip.is_unspecified()
+            || matches!(ip, IpAddr::V4(ip) if ip.is_broadcast())
+        {
+            return Err(SessionError::Ticket(
+                "expected two distinct ports on one unicast IP".into(),
+            ));
+        }
+        if self
+            .offer
+            .session_id
+            .parse::<darcbench_protocol::RunId>()
+            .is_err()
+            || self.offer.expires_in_ms > MAX_SESSION_SECS * 1000
+            || self.offer.max_duration_ms > self.offer.expires_in_ms
+            || self.offer.max_workers > MAX_OFFERED_WORKERS
+            || self.offer.max_rate_per_s > MAX_OFFERED_RATE_PER_S
+            || self.offer.object_sizes.is_empty()
+            || self
+                .offer
+                .object_sizes
+                .iter()
+                .any(|&bytes| !DRIVE_SHAPES.iter().any(|shape| shape.bytes as u64 == bytes))
+        {
+            return Err(SessionError::Ticket(
+                "session offer outside the supported limits".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn tls_config(&self) -> Result<Option<Arc<rustls::ClientConfig>>, SessionError> {
+        self.offer
+            .certificate_der
+            .as_ref()
+            .map(|value| {
+                crate::web_origin::check_tls_clock(std::time::SystemTime::now())
+                    .map_err(|e| SessionError::Ticket(e.to_string()))?;
+                let certificate = hex::decode(value)
+                    .map_err(|_| SessionError::Ticket("invalid certificate encoding".into()))?;
+                web_static::tls_config(rustls_pki_types::CertificateDer::from(certificate))
+                    .map_err(|_| SessionError::Ticket("invalid target certificate".into()))
+            })
+            .transpose()
     }
 }
 
@@ -199,8 +265,12 @@ pub enum SessionError {
 #[derive(Debug, Clone)]
 pub struct SessionResult {
     pub report: SessionReport,
+    /// The origin's transport is part of the experiment and is known locally.
+    pub tls: bool,
     /// The origin's own count, which the report was reconciled against.
     pub served: u64,
+    /// Bytes reserved for response bodies, including incomplete writes.
+    pub reserved_body_bytes: u64,
     /// Requests that reached the origin without the token.
     ///
     /// Never zero-checked, never fatal, always reported. A non-zero count means
@@ -220,7 +290,7 @@ pub struct TargetSession {
     control_address: SocketAddr,
     ticket: Ticket,
     deadline: Instant,
-    inbox: Arc<Mutex<Option<SessionReport>>>,
+    inbox: Arc<OnceLock<SessionReport>>,
     stop: Arc<AtomicBool>,
     control: Option<std::thread::JoinHandle<()>>,
 }
@@ -239,7 +309,9 @@ impl TargetSession {
         ttl: Duration,
     ) -> Result<Self, SessionError> {
         let seconds = ttl.as_secs();
-        if !(MIN_SESSION_SECS..=MAX_SESSION_SECS).contains(&seconds) {
+        if ttl < Duration::from_secs(MIN_SESSION_SECS)
+            || ttl > Duration::from_secs(MAX_SESSION_SECS)
+        {
             return Err(SessionError::SessionLength(seconds));
         }
 
@@ -254,7 +326,7 @@ impl TargetSession {
             object_sizes: object_sizes.clone(),
             tls,
             bind: Bind::External(ip),
-            token: Some(token.clone()),
+            token: Some(object_token(&token)?),
         })?);
 
         // Bound before the ticket is minted, so the ticket cannot name a port
@@ -280,11 +352,20 @@ impl TargetSession {
         let ticket = Ticket {
             origin: origin.address(),
             control: control_address,
-            token: token.clone(),
+            token,
             offer,
         };
 
-        let inbox = Arc::new(Mutex::new(None));
+        ticket.validate()?;
+        let deadline = Instant::now() + ttl;
+        if !origin.install_consent(Consent::new(&ticket, deadline)?) {
+            return Err(SessionError::Ticket(
+                "could not bind the session to its origin".into(),
+            ));
+        }
+        let token = report_token(&ticket.token)?;
+
+        let inbox = Arc::new(OnceLock::new());
         let stop = Arc::new(AtomicBool::new(false));
         let control = {
             let inbox = Arc::clone(&inbox);
@@ -292,7 +373,7 @@ impl TargetSession {
             let tls = origin.tls_config();
             std::thread::Builder::new()
                 .name("darcbench-session-control".to_string())
-                .spawn(move || control_loop(listener, token, inbox, stop, tls))
+                .spawn(move || control_loop(listener, token, inbox, stop, tls, deadline))
                 .map_err(SessionError::Control)?
         };
 
@@ -300,7 +381,7 @@ impl TargetSession {
             origin,
             control_address,
             ticket,
-            deadline: Instant::now() + ttl,
+            deadline,
             inbox,
             stop,
             control: Some(control),
@@ -336,7 +417,7 @@ impl TargetSession {
     /// up on the next tick.
     pub fn wait(&self, poll: Duration) -> Result<SessionResult, SessionError> {
         loop {
-            if let Some(report) = self.take_report() {
+            if let Some(report) = self.inbox.get().cloned() {
                 // Read after the report is in hand. The origin's counter is
                 // monotonic, so reading it later can only ever include *more*
                 // requests - which fails the reconciliation in the safe
@@ -344,9 +425,13 @@ impl TargetSession {
                 // toward accepting a claim the origin cannot support.
                 let served = self.origin.served();
                 report.reconcile(&self.ticket.offer.session_id, served)?;
+                let reserved_body_bytes = self.origin.reserved_bytes();
+                validate_report(&report, &self.ticket.offer, reserved_body_bytes)?;
                 return Ok(SessionResult {
                     report,
+                    tls: self.ticket.offer.tls,
                     served,
+                    reserved_body_bytes,
                     refused: self.origin.refused(),
                 });
             }
@@ -355,10 +440,6 @@ impl TargetSession {
             }
             std::thread::sleep(poll.min(Duration::from_secs(1)));
         }
-    }
-
-    fn take_report(&self) -> Option<SessionReport> {
-        self.inbox.lock().ok().and_then(|mut held| held.take())
     }
 }
 
@@ -401,20 +482,23 @@ const MAX_OFFERED_WORKERS: u32 = 256;
 fn control_loop(
     listener: TcpListener,
     token: SessionToken,
-    inbox: Arc<Mutex<Option<SessionReport>>>,
+    inbox: Arc<OnceLock<SessionReport>>,
     stop: Arc<AtomicBool>,
     tls: Option<Arc<rustls::ServerConfig>>,
+    deadline: Instant,
 ) {
     while let Ok((stream, _peer)) = listener.accept() {
-        if stop.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
             let _ = stream.shutdown(Shutdown::Both);
             return;
         }
         // Serially, on this thread. One report per session means concurrency
         // here would buy nothing and would add a way for a peer to occupy
         // several threads by opening several connections and going quiet.
-        let _ = stream.set_read_timeout(Some(CONTROL_DEADLINE));
-        let _ = stream.set_write_timeout(Some(CONTROL_DEADLINE));
+        let end = deadline.min(Instant::now() + CONTROL_DEADLINE);
+        let Ok(stream) = Socket::new(stream, CONTROL_DEADLINE, Some(end)) else {
+            continue;
+        };
         match &tls {
             None => {
                 let mut stream = stream;
@@ -442,7 +526,7 @@ fn control_loop(
 fn serve_control<S: Read + Write>(
     stream: &mut S,
     token: &SessionToken,
-    inbox: &Mutex<Option<SessionReport>>,
+    inbox: &OnceLock<SessionReport>,
 ) {
     let (status, body) = match read_control_request(stream) {
         Err(status) => (status, String::new()),
@@ -492,8 +576,11 @@ fn read_control_request<S: Read>(stream: &mut S) -> Result<ControlRequest, &'sta
     let method = fields.next().ok_or("400 Bad Request")?;
     let path = fields.next().ok_or("400 Bad Request")?.to_string();
 
+    if fields.next() != Some("HTTP/1.1") || fields.next().is_some() {
+        return Err("400 Bad Request");
+    }
     let mut token = None;
-    let mut length = 0usize;
+    let mut length = None;
     for line in lines {
         // Continuation lines are refused rather than interpreted, for the same
         // reason the origin refuses them: the only reason to send one is to
@@ -506,30 +593,40 @@ fn read_control_request<S: Read>(stream: &mut S) -> Result<ControlRequest, &'sta
         };
         let value = value.trim();
         if name.eq_ignore_ascii_case("content-length") {
-            length = value.parse().map_err(|_| "400 Bad Request")?;
+            if length.is_some() || !value.bytes().all(|c| c.is_ascii_digit()) {
+                return Err("400 Bad Request");
+            }
+            length = Some(value.parse::<usize>().map_err(|_| "400 Bad Request")?);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             // No chunked decoding here. A body this listener cannot measure in
             // advance is a body it cannot bound.
             return Err("400 Bad Request");
         } else if name.eq_ignore_ascii_case(TOKEN_HEADER) {
-            token = value.parse().ok();
+            if token.is_some() {
+                return Err("400 Bad Request");
+            }
+            token = Some(value.parse().map_err(|_| "401 Unauthorized")?);
         }
     }
 
     // Checked against the bound *before* reading, so an oversized
     // `Content-Length` is refused rather than read.
-    if length > MAX_CONTROL_BYTES {
+    let length = length.unwrap_or(0);
+    if length > MAX_CONTROL_BYTES.saturating_sub(head_end + 4) || head_end + 4 > MAX_CONTROL_BYTES {
         return Err("413 Payload Too Large");
     }
 
     let mut body: Vec<u8> = buffer.drain(head_end + 4..).collect();
+    if body.len() > length {
+        return Err("400 Bad Request");
+    }
     while body.len() < length {
-        match stream.read(&mut chunk) {
+        let remaining = (length - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..remaining]) {
             Ok(0) | Err(_) => return Err("400 Bad Request"),
             Ok(read) => body.extend_from_slice(&chunk[..read]),
         }
     }
-    body.truncate(length);
 
     Ok(ControlRequest {
         post: method == "POST",
@@ -542,7 +639,7 @@ fn read_control_request<S: Read>(stream: &mut S) -> Result<ControlRequest, &'sta
 fn handle_control_request(
     request: &ControlRequest,
     token: &SessionToken,
-    inbox: &Mutex<Option<SessionReport>>,
+    inbox: &OnceLock<SessionReport>,
 ) -> (&'static str, String) {
     // Before the path, so an unauthenticated peer cannot distinguish a live
     // session's control listener from any other socket by which paths exist.
@@ -559,25 +656,15 @@ fn handle_control_request(
 
     let report: SessionReport = match serde_json::from_slice(&request.body) {
         Ok(report) => report,
-        Err(error) => return ("400 Bad Request", json_error(&error.to_string())),
+        Err(_) => return ("400 Bad Request", json_error("invalid report")),
     };
 
-    let Ok(mut held) = inbox.lock() else {
-        return (
-            "500 Internal Server Error",
-            json_error("session state lost"),
-        );
-    };
-    if held.is_some() {
-        // A session accepts one report. A second would either overwrite a
-        // reconciled result or race the reconciliation, and neither is a thing
-        // to allow for the convenience of a generator that sent twice.
+    if inbox.set(report).is_err() {
         return (
             "409 Conflict",
             json_error("this session already has a report"),
         );
     }
-    *held = Some(report);
     ("202 Accepted", "{\"accepted\":true}".to_string())
 }
 
@@ -596,7 +683,7 @@ fn find_double_crlf(buffer: &[u8]) -> Option<usize> {
 // ---------------------------------------------------------------------------
 
 /// One shape the driver will measure. Mirrors `web.static`'s table.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriveShape {
     pub key: &'static str,
     pub bytes: usize,
@@ -609,68 +696,114 @@ pub struct DriveShape {
 pub struct Driver {
     ticket: Ticket,
     accepted: AcceptedSession,
+    deadline: Instant,
+    phases: u32,
+    reserved: u64,
 }
 
 impl Driver {
-    /// Decides whether to talk to this peer at all.
-    ///
-    /// Nothing in this type opens a socket to the origin until this has
-    /// returned `Ok`. That ordering is the consent property from
-    /// [`darcbench_protocol::external`]: a peer that did not produce a
-    /// recognisable offer is never loaded, because there is no path here that
-    /// reaches the load generator without passing through
-    /// [`SessionOffer::accept`].
+    /// Validate a ticket before opening a socket. Then authenticate the
+    /// advertised origin and use its current lifetime to grant the plan.
     pub fn open(ticket: Ticket, wanted: LoadRequest) -> Result<Self, SessionError> {
-        let accepted = ticket.offer.accept(wanted)?;
-        Ok(Self { ticket, accepted })
+        ticket.offer.accept(wanted)?;
+        ticket.validate()?;
+        if wanted.phases as usize > DRIVE_SHAPES.len() {
+            return Err(Refusal::ImplausibleRequest {
+                detail: "more phases than supported shapes".into(),
+            }
+            .into());
+        }
+        let deadline = session_consent::confirm(&ticket)?;
+        let mut live = ticket.offer.clone();
+        live.expires_in_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        let accepted = live.accept(wanted)?;
+        Ok(Self {
+            ticket,
+            accepted,
+            deadline,
+            phases: 0,
+            reserved: 0,
+        })
     }
 
     pub fn accepted(&self) -> &AcceptedSession {
         &self.accepted
     }
 
-    /// Runs one shape and returns what the generator saw.
-    pub fn measure(&self, shape: DriveShape) -> Result<ShapeReport, SessionError> {
-        let size = shape.bytes as u64;
-        if !self.accepted.object_sizes.contains(&size) {
-            return Err(SessionError::Transport(format!(
-                "the target does not serve {size}-byte objects; it offered {:?}",
-                self.accepted.object_sizes
-            )));
+    fn plan(&self) -> LoadPlan {
+        let grant = self.accepted.granted;
+        LoadPlan {
+            rate_per_s: grant.rate_per_s,
+            duration: Duration::from_millis(grant.duration_ms),
+            workers: grant.workers as usize,
+            warmup: u64::from(grant.workers),
         }
+    }
 
-        let tls = match &self.accepted.certificate_der {
-            None => None,
-            Some(hex_der) => {
-                let der = hex::decode(hex_der).map_err(|_| {
-                    SessionError::Transport("the target's certificate is unreadable".to_string())
-                })?;
-                Some(
-                    web_static::tls_config(rustls_pki_types::CertificateDer::from(der)).map_err(
-                        |error| SessionError::Transport(format!("certificate refused: {error}")),
-                    )?,
-                )
+    /// Preflight a complete sequence before sending its first object request.
+    /// Individual calls to measure also charge the cumulative limit.
+    pub fn planned_body_bytes(&self, shapes: &[DriveShape]) -> Result<u64, SessionError> {
+        if shapes.is_empty() || shapes.len() > (self.accepted.granted.phases - self.phases) as usize
+        {
+            return Err(Refusal::ImplausibleRequest {
+                detail: "phase count exceeds the remaining session grant".into(),
             }
-        };
+            .into());
+        }
+        let plan = self.plan();
+        let requests = plan.scheduled().saturating_add(plan.warmup);
+        let mut bytes = 0u64;
+        for shape in shapes {
+            if !DRIVE_SHAPES.contains(shape)
+                || !self.accepted.object_sizes.contains(&(shape.bytes as u64))
+            {
+                return Err(SessionError::Transport(format!(
+                    "the target does not serve the requested {}-byte shape",
+                    shape.bytes
+                )));
+            }
+            bytes = bytes.saturating_add(requests.saturating_mul(shape.bytes as u64));
+        }
+        if self.reserved.saturating_add(bytes) > MAX_EXTERNAL_BODY_BYTES {
+            return Err(Refusal::ImplausibleRequest {
+                detail: format!(
+                    "the plan requests {bytes} body bytes, with {} left. Lower the rate, duration or connections, or select a smaller shape",
+                    MAX_EXTERNAL_BODY_BYTES - self.reserved
+                ),
+            }.into());
+        }
+        Ok(bytes)
+    }
 
-        let workers = self.accepted.granted.workers as usize;
+    /// Require a fresh proof on the object listener for every phase, even
+    /// if the caller kept the driver idle for a long time after opening it.
+    pub fn measure(&mut self, shape: DriveShape) -> Result<ShapeReport, SessionError> {
+        let bytes = self.planned_body_bytes(&[shape])?;
+        let plan = self.plan();
+        let deadline = self.deadline.min(session_consent::confirm(&self.ticket)?);
+        if deadline.saturating_duration_since(Instant::now()) < plan.duration {
+            return Err(SessionError::Expired);
+        }
         let client = web_static::HttpClient::new(
             self.ticket.origin,
             format!("/o/{}", shape.bytes),
             shape.bytes,
             shape.reuse,
-            tls,
-            workers,
+            self.ticket.tls_config()?,
+            plan.workers,
         )
-        .with_session_token(self.ticket.token.to_hex());
+        .with_session_token(object_token(&self.ticket.token)?.to_hex())
+        .with_session_deadline(deadline);
 
-        let plan = LoadPlan {
-            rate_per_s: self.accepted.granted.rate_per_s,
-            duration: Duration::from_millis(self.accepted.granted.duration_ms),
-            workers,
-            warmup: workers as u64,
-        };
-        let outcome = loadgen::run(&client, &plan);
+        self.phases += 1;
+        self.reserved += bytes;
+        let outcome = loadgen::run_until(&client, &plan, Some(deadline))
+            .map_err(|error| SessionError::Transport(error.to_string()))?;
+        if Instant::now() >= deadline {
+            return Err(SessionError::Expired);
+        }
         Ok(shape_report(shape, &plan, &outcome))
     }
 
@@ -685,7 +818,7 @@ impl Driver {
         };
         let body = serde_json::to_vec(&report)
             .map_err(|error| SessionError::Transport(error.to_string()))?;
-        post_report(&self.ticket, &body)
+        post_report(&self.ticket, &body, self.deadline)
     }
 }
 
@@ -713,6 +846,9 @@ fn shape_report(shape: DriveShape, plan: &LoadPlan, outcome: &LoadOutcome) -> Sh
         // answered - one refused connection is enough - rejects an otherwise
         // valid run and blames a third party who was never there.
         requests_warmup: outcome.warmup_completed,
+        workers: plan.workers as u32,
+        duration_ms: plan.duration.as_millis() as u64,
+        elapsed_ms: outcome.elapsed.as_secs_f64() * 1000.0,
         error_examples: outcome.error_examples.clone(),
         bytes: outcome.bytes,
         offered_rate_per_s: plan.rate_per_s,
@@ -725,6 +861,107 @@ fn shape_report(shape: DriveShape, plan: &LoadPlan, outcome: &LoadOutcome) -> Sh
             .filter(|_| outcome.saturation.is_saturated()),
         generator_cpu_pct: outcome.generator_cpu_pct,
     }
+}
+
+/// Independent consistency check on the receiving host. This catches a
+/// report that changes the object size or inflates a rate without inventing
+/// a matching duration. Only the origin can attest to its body reservations.
+fn validate_report(
+    report: &SessionReport,
+    offer: &SessionOffer,
+    reserved: u64,
+) -> Result<(), ReportRejected> {
+    use ReportRejected::InconsistentWork;
+    if report.shapes.len() > DRIVE_SHAPES.len()
+        || report
+            .clamps
+            .iter()
+            .any(|note| note.chars().any(char::is_control))
+    {
+        return Err(InconsistentWork);
+    }
+    let mut attempted = 0u64;
+    let mut received = 0u64;
+    let mut elapsed = 0.0;
+    for (index, shape) in report.shapes.iter().enumerate() {
+        let matches_shape = DRIVE_SHAPES
+            .iter()
+            .any(|known| known.key == shape.shape && known.bytes as u64 == shape.object_bytes);
+        if !matches_shape
+            || !offer.object_sizes.contains(&shape.object_bytes)
+            || report.shapes[..index]
+                .iter()
+                .any(|prior| prior.shape == shape.shape)
+            || !(1..=offer.max_workers).contains(&shape.workers)
+            || !(1.0..=offer.max_rate_per_s).contains(&shape.offered_rate_per_s)
+            || !(darcbench_protocol::external::MIN_PHASE_MS..=offer.max_duration_ms)
+                .contains(&shape.duration_ms)
+            || !shape.elapsed_ms.is_finite()
+            || shape.elapsed_ms + 1e-6 < shape.duration_ms as f64
+            || !shape.generator_cpu_pct.is_finite()
+            || shape.generator_cpu_pct < 0.0
+            || shape.requests_warmup > u64::from(shape.workers)
+            || shape
+                .error_examples
+                .iter()
+                .chain(shape.saturation.iter())
+                .any(|text| text.chars().any(char::is_control))
+        {
+            return Err(InconsistentWork);
+        }
+        elapsed += shape.elapsed_ms;
+        let plan = LoadPlan {
+            rate_per_s: shape.offered_rate_per_s,
+            duration: Duration::from_millis(shape.duration_ms),
+            workers: shape.workers as usize,
+            warmup: u64::from(shape.workers),
+        };
+        let scheduled = plan.scheduled();
+        let completed = shape.requests_completed;
+        let rate = completed as f64 * 1000.0 / shape.elapsed_ms;
+        if scheduled != shape.requests_scheduled
+            || completed.checked_add(shape.requests_failed) != Some(scheduled)
+            || completed.checked_mul(shape.object_bytes) != Some(shape.bytes)
+            || !shape.achieved_rate_per_s.is_finite()
+            || (rate - shape.achieved_rate_per_s).abs() > 1e-9 * rate.max(1.0)
+            || !valid_summary(&shape.service_ms, completed)
+            || !valid_summary(&shape.response_ms, completed)
+            || shape.response_ms.mean_ms + 1e-9 < shape.service_ms.mean_ms
+        {
+            return Err(InconsistentWork);
+        }
+        attempted = attempted.saturating_add(
+            scheduled
+                .saturating_add(plan.warmup)
+                .saturating_mul(shape.object_bytes),
+        );
+        received = received
+            .saturating_add(shape.bytes)
+            .saturating_add(shape.requests_warmup.saturating_mul(shape.object_bytes));
+    }
+    if attempted > MAX_EXTERNAL_BODY_BYTES
+        || received > reserved
+        || elapsed > offer.expires_in_ms as f64
+    {
+        return Err(InconsistentWork);
+    }
+    Ok(())
+}
+
+fn valid_summary(summary: &LatencySummary, count: u64) -> bool {
+    if count == 0 {
+        return summary == &LatencySummary::default();
+    }
+    let values = [
+        summary.p50_ms,
+        summary.p90_ms,
+        summary.p99_ms,
+        summary.max_ms,
+    ];
+    summary.count == count
+        && values.iter().all(|x| x.is_finite() && *x >= 0.0)
+        && values.is_sorted()
+        && (0.0..=summary.max_ms + 1e-9).contains(&summary.mean_ms)
 }
 
 /// Reduces a sample series to what a metric needs.
@@ -746,7 +983,7 @@ fn summarise(samples: &[f64]) -> LatencySummary {
         // Nearest-rank, clamped. The index is bounded rather than trusted to
         // land in range, because a percentile of 100 on a one-element series
         // would otherwise index past the end.
-        let rank = ((percent / 100.0) * count as f64).ceil() as usize;
+        let rank = ((percent as usize) * count).div_ceil(100);
         sorted[rank.saturating_sub(1).min(count - 1)]
     };
     LatencySummary {
@@ -760,39 +997,24 @@ fn summarise(samples: &[f64]) -> LatencySummary {
 }
 
 /// Sends the report over the same transport the origin uses.
-fn post_report(ticket: &Ticket, body: &[u8]) -> Result<(), SessionError> {
-    let stream = TcpStream::connect_timeout(&ticket.control, REPORT_TIMEOUT)
-        .map_err(|error| SessionError::Transport(format!("connect: {error}")))?;
-    stream
-        .set_read_timeout(Some(REPORT_TIMEOUT))
-        .and_then(|()| stream.set_write_timeout(Some(REPORT_TIMEOUT)))
-        .map_err(|error| SessionError::Transport(format!("timeout: {error}")))?;
-
+fn post_report(ticket: &Ticket, body: &[u8], deadline: Instant) -> Result<(), SessionError> {
+    let tls = ticket.tls_config()?;
     let request = format!(
         "POST {REPORT_PATH} HTTP/1.1\r\nHost: {}\r\n{TOKEN_HEADER}: {}\r\n\
          Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         ticket.control,
-        ticket.token.to_hex(),
+        report_token(&ticket.token)?.to_hex(),
         body.len()
     );
-
-    let status = match &ticket.offer.certificate_der {
-        None => {
-            let mut stream = stream;
-            exchange(&mut stream, request.as_bytes(), body)?
-        }
-        Some(hex_der) => {
-            let der = hex::decode(hex_der)
-                .map_err(|_| SessionError::Transport("certificate unreadable".to_string()))?;
-            let config = web_static::tls_config(rustls_pki_types::CertificateDer::from(der))
-                .map_err(|error| SessionError::Transport(format!("certificate: {error}")))?;
-            let server = rustls_pki_types::ServerName::IpAddress(ticket.control.ip().into());
-            let connection = rustls::ClientConnection::new(config, server)
-                .map_err(|error| SessionError::Transport(format!("tls: {error}")))?;
-            let mut stream = rustls::StreamOwned::new(connection, stream);
-            exchange(&mut stream, request.as_bytes(), body)?
-        }
-    };
+    if request.len().saturating_add(body.len()) > MAX_CONTROL_BYTES {
+        return Err(SessionError::Transport(
+            "report exceeds the control limit".into(),
+        ));
+    }
+    let end = deadline.min(Instant::now() + REPORT_TIMEOUT);
+    let mut stream = Connection::connect(ticket.control, tls.as_ref(), REPORT_TIMEOUT, Some(end))
+        .map_err(|error| SessionError::Transport(format!("connect: {error}")))?;
+    let status = exchange(&mut stream, request.as_bytes(), body)?;
 
     match status {
         202 => Ok(()),
@@ -849,7 +1071,7 @@ fn exchange<S: Read + Write>(
     }
 }
 
-/// The shapes an external run measures. The same five `web.static` does.
+/// Four shapes share the transport selected by the operator.
 pub const DRIVE_SHAPES: &[DriveShape] = &[
     DriveShape {
         key: "requests.small_keepalive",
@@ -925,7 +1147,7 @@ mod tests {
     fn modest() -> LoadRequest {
         LoadRequest {
             rate_per_s: 200.0,
-            duration_ms: 300,
+            duration_ms: 1000,
             workers: 4,
             phases: 1,
         }
@@ -939,7 +1161,7 @@ mod tests {
         let target = target(false);
         let carried = target.ticket().encode().unwrap();
 
-        let driver = Driver::open(Ticket::decode(&carried).unwrap(), modest()).unwrap();
+        let mut driver = Driver::open(Ticket::decode(&carried).unwrap(), modest()).unwrap();
         let shape = DriveShape {
             key: "requests.small_keepalive",
             bytes: KIB,
@@ -947,12 +1169,196 @@ mod tests {
         };
         let report = driver.measure(shape).unwrap();
         assert!(report.requests_completed > 0, "{report:?}");
+        assert!(driver.measure(shape).is_err(), "one grant allows one phase");
         driver.submit(vec![report]).unwrap();
 
         let result = target.wait(Duration::from_millis(50)).unwrap();
+        assert!(!result.tls);
+        assert_eq!(result.tls, driver.accepted().tls);
         assert_eq!(result.report.shapes.len(), 1);
         assert!(result.served >= result.report.claimed_requests());
         assert_eq!(result.refused, 0);
+        assert_eq!(result.reserved_body_bytes, result.served * KIB as u64);
+    }
+
+    #[test]
+    fn an_unrelated_loopback_listener_gets_one_challenge_and_no_credentials() {
+        let target = target(false);
+        let mut ticket = target.ticket().clone();
+        let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+        ticket.origin = listener.local_addr().unwrap();
+        let secret = ticket.token.to_hex();
+        let object = object_token(&ticket.token).unwrap().to_hex();
+        let report = report_token(&ticket.token).unwrap().to_hex();
+        let peer = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = vec![];
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+                assert!(request.len() < 512);
+            }
+            // Even a byte-for-byte matching success head is insufficient.
+            stream
+                .write_all(crate::web_origin::success_head(40, true).as_bytes())
+                .unwrap();
+            stream.write_all(&[0u8; 40]).unwrap();
+            String::from_utf8(request).unwrap()
+        });
+        let result = Driver::open(ticket, modest());
+        assert!(matches!(
+            result,
+            Err(SessionError::Refused(Refusal::NotATarget { .. }))
+        ));
+        let request = peer.join().unwrap();
+        assert!(request.starts_with("GET /.well-known/darcbench/2/"));
+        for private in [&secret, &object, &report] {
+            assert!(!request.contains(private));
+        }
+        assert!(!request.contains(TOKEN_HEADER));
+        assert!(!request.contains("/o/"));
+        assert_eq!(target.served(), 0);
+    }
+
+    #[test]
+    fn the_origin_authenticates_the_complete_offer_and_both_ports() {
+        let target = target(false);
+        let mut changed_control = target.ticket().clone();
+        let spare = TcpListener::bind((LOOPBACK, 0)).unwrap();
+        changed_control.control = spare.local_addr().unwrap();
+        let mut changed_offer = target.ticket().clone();
+        changed_offer.offer.max_workers -= 1;
+        for ticket in [changed_control, changed_offer] {
+            assert!(matches!(
+                Driver::open(ticket, modest()),
+                Err(SessionError::Refused(Refusal::NotATarget { .. }))
+            ));
+        }
+        assert_eq!(target.refused(), 2);
+        assert_eq!(target.served(), 0);
+    }
+
+    #[test]
+    fn a_local_ticket_check_rejects_implausible_addresses_and_limits() {
+        let target = target(false);
+        let ticket = target.ticket();
+        for port in [0, ticket.origin.port()] {
+            let mut bad = ticket.clone();
+            bad.control.set_port(port);
+            assert!(bad.validate().is_err());
+        }
+        let mut bad = ticket.clone();
+        bad.control.set_ip("127.0.0.2".parse().unwrap());
+        assert!(bad.validate().is_err());
+        for ip in ["::", "::ffff:0.0.0.0", "255.255.255.255", "224.0.0.1"] {
+            let ip = ip.parse().unwrap();
+            bad.origin.set_ip(ip);
+            bad.control.set_ip(ip);
+            assert!(bad.validate().is_err());
+        }
+        let mut bad = ticket.clone();
+        bad.offer.max_workers = u32::MAX;
+        assert!(bad.validate().is_err());
+        assert!(Ticket::decode(&"a".repeat(MAX_TICKET_CHARS + 1)).is_err());
+        assert_eq!(target.refused(), 0);
+    }
+
+    #[test]
+    fn preflight_charges_warmup_and_all_shapes_before_loading() {
+        let target = TargetSession::start(
+            LOOPBACK,
+            vec![KIB, 64 * KIB, 1024 * KIB],
+            false,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let plan = LoadRequest {
+            workers: 32,
+            phases: 4,
+            rate_per_s: 32.0,
+            duration_ms: 10_000,
+        };
+        let driver = Driver::open(target.ticket().clone(), plan).unwrap();
+        assert_eq!(
+            driver.planned_body_bytes(DRIVE_SHAPES).unwrap(),
+            352 * (2 + 64 + 1024) * 1024
+        );
+        let excessive = Driver::open(
+            target.ticket().clone(),
+            LoadRequest {
+                rate_per_s: 5000.0,
+                ..plan
+            },
+        )
+        .unwrap();
+        assert!(excessive.planned_body_bytes(DRIVE_SHAPES).is_err());
+        assert!(excessive.planned_body_bytes(&DRIVE_SHAPES[..1]).is_ok());
+        let boundary = Driver::open(
+            target.ticket().clone(),
+            LoadRequest {
+                workers: 1,
+                rate_per_s: 512.0,
+                ..modest()
+            },
+        )
+        .unwrap();
+        assert!(boundary.planned_body_bytes(&DRIVE_SHAPES[3..]).is_err());
+        assert_eq!(target.served(), 0);
+    }
+
+    #[test]
+    fn changing_object_sizes_or_timing_after_reconciliation_is_detected() {
+        let target = target(false);
+        let mut driver = Driver::open(target.ticket().clone(), modest()).unwrap();
+        let report = driver.measure(DRIVE_SHAPES[0]).unwrap();
+        driver.submit(vec![report]).unwrap();
+        let result = target.wait(Duration::from_millis(10)).unwrap();
+        let offer = &target.ticket().offer;
+        let bytes = result.reserved_body_bytes;
+        let valid = result.report;
+        assert_eq!(validate_report(&valid, offer, bytes), Ok(()));
+        assert!(validate_report(&valid, offer, 0).is_err());
+        let mut changed = valid.clone();
+        changed.shapes[0].object_bytes *= 64;
+        assert!(validate_report(&changed, offer, bytes).is_err());
+        let mut changed = valid.clone();
+        changed.shapes[0].bytes += 1;
+        assert!(validate_report(&changed, offer, bytes).is_err());
+        let mut changed = valid.clone();
+        changed.shapes[0].achieved_rate_per_s *= 1.1;
+        assert!(validate_report(&changed, offer, bytes).is_err());
+        let mut changed = valid.clone();
+        changed.shapes[0].response_ms.count += 1;
+        assert!(validate_report(&changed, offer, bytes).is_err());
+        assert!(matches!(
+            driver.submit(valid.shapes),
+            Err(SessionError::Transport(_))
+        ));
+    }
+
+    #[test]
+    fn control_rejects_duplicate_framing_or_credentials_and_counts_the_whole_request() {
+        let token = SessionToken::try_new().unwrap().to_hex();
+        for extra in [
+            "Content-Length: 0".to_string(),
+            format!("{TOKEN_HEADER}: {token}"),
+            "Transfer-Encoding: chunked".to_string(),
+        ] {
+            let request = format!("POST /report HTTP/1.1\r\n{TOKEN_HEADER}: {token}\r\nContent-Length: 0\r\n{extra}\r\n\r\n");
+            assert_eq!(
+                read_control_request(&mut request.as_bytes()).err(),
+                Some("400 Bad Request")
+            );
+        }
+        let head = format!("POST /report HTTP/1.1\r\nContent-Length: {MAX_CONTROL_BYTES}\r\n\r\n");
+        assert_eq!(
+            read_control_request(&mut head.as_bytes()).err(),
+            Some("413 Payload Too Large")
+        );
     }
 
     #[test]
@@ -960,7 +1366,7 @@ mod tests {
         // The control channel shares the origin's certificate, so a generator
         // that pinned the origin can post its report with the pin it has.
         let target = target(true);
-        let driver = Driver::open(target.ticket().clone(), modest()).unwrap();
+        let mut driver = Driver::open(target.ticket().clone(), modest()).unwrap();
         let report = driver
             .measure(DriveShape {
                 key: "requests.small_keepalive",
@@ -970,7 +1376,9 @@ mod tests {
             .unwrap();
         assert!(report.requests_completed > 0, "{report:?}");
         driver.submit(vec![report]).unwrap();
-        assert!(target.wait(Duration::from_millis(50)).is_ok());
+        let result = target.wait(Duration::from_millis(50)).unwrap();
+        assert!(result.tls);
+        assert_eq!(result.tls, driver.accepted().tls);
     }
 
     #[test]
@@ -999,8 +1407,11 @@ mod tests {
         let target = target(false);
         let mut ticket = target.ticket().clone();
         ticket.token = SessionToken::try_new().unwrap();
-        let driver = Driver::open(ticket, modest()).unwrap();
-        let error = driver.submit(Vec::new()).unwrap_err();
+        assert!(matches!(
+            Driver::open(ticket.clone(), modest()),
+            Err(SessionError::Refused(Refusal::NotATarget { .. }))
+        ));
+        let error = post_report(&ticket, b"{}", target.deadline).unwrap_err();
         assert!(
             matches!(&error, SessionError::Transport(message) if message.contains("token")),
             "{error}"
@@ -1012,7 +1423,7 @@ mod tests {
         // A second report would either overwrite a reconciled result or race
         // the reconciliation.
         let target = target(false);
-        let driver = Driver::open(target.ticket().clone(), modest()).unwrap();
+        let mut driver = Driver::open(target.ticket().clone(), modest()).unwrap();
         let report = driver
             .measure(DriveShape {
                 key: "requests.small_keepalive",
@@ -1035,7 +1446,7 @@ mod tests {
         // number is then multiplied by a thousand, and the target rejects it
         // because a response the generator read is a response the origin sent.
         let target = target(false);
-        let driver = Driver::open(target.ticket().clone(), modest()).unwrap();
+        let mut driver = Driver::open(target.ticket().clone(), modest()).unwrap();
         let mut report = driver
             .measure(DriveShape {
                 key: "requests.small_keepalive",
@@ -1062,7 +1473,7 @@ mod tests {
         // requests the report cannot account for, so the numbers describe this
         // machine serving two clients rather than one.
         let target = target(false);
-        let driver = Driver::open(target.ticket().clone(), modest()).unwrap();
+        let mut driver = Driver::open(target.ticket().clone(), modest()).unwrap();
         let report = driver
             .measure(DriveShape {
                 key: "requests.small_keepalive",
@@ -1080,7 +1491,7 @@ mod tests {
             None,
             1,
         )
-        .with_session_token(target.ticket().token.to_hex());
+        .with_session_token(object_token(&target.ticket().token).unwrap().to_hex());
         for _ in 0..(darcbench_protocol::external::RECONCILE_SLACK_REQUESTS + 64) {
             crate::loadgen::LoadTarget::request(&interloper, 0).unwrap();
         }
@@ -1101,7 +1512,7 @@ mod tests {
         // A port scanner must not be able to invalidate somebody's benchmark,
         // and must not be invisible either.
         let target = target(false);
-        let driver = Driver::open(target.ticket().clone(), modest()).unwrap();
+        let mut driver = Driver::open(target.ticket().clone(), modest()).unwrap();
         let report = driver
             .measure(DriveShape {
                 key: "requests.small_keepalive",
@@ -1163,7 +1574,7 @@ mod tests {
         // Otherwise the run is a phase of 404s, which produce plausible-looking
         // throughput for no work.
         let target = target(false);
-        let driver = Driver::open(target.ticket().clone(), modest()).unwrap();
+        let mut driver = Driver::open(target.ticket().clone(), modest()).unwrap();
         let error = driver
             .measure(DriveShape {
                 key: "throughput.large",

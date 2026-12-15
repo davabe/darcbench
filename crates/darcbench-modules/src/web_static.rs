@@ -48,17 +48,17 @@
 //! generator saturation degrades the result rather than being tolerated -
 //! see [`crate::loadgen`] and `docs/adr/0012-load-generation.md`.
 
-use std::cell::RefCell;
+use crate::web_connection::Connection;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
+use darcbench_protocol::metrics::{Metric, MetricSample, Warning, WarningCode};
 use darcbench_protocol::stats::{metric_outlier_indices, summarize};
 use darcbench_protocol::{ModuleId, Profile};
 
-use crate::harness::time_reps;
+use crate::harness::try_time_reps;
 use crate::loadgen::{self, LoadPlan, LoadTarget};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
@@ -67,7 +67,7 @@ use crate::module::{
 use crate::web_origin::{Origin, OriginConfig};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "2.0.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -90,15 +90,6 @@ const LARGE_BYTES: usize = 1024 * 1024;
 /// context switching between connections on both sides of a loopback socket,
 /// which is not a property of the machine anyone is buying.
 const MAX_CONNECTIONS: usize = 64;
-
-/// How much of a response may arrive before the client gives up looking for
-/// the end of its headers.
-///
-/// Matches the origin's own [`crate::web_origin::MAX_HEAD_BYTES`] on requests.
-/// It bounds a peer that never terminates its headers; it is *not* a bound on
-/// how much of a response may be buffered, and confusing the two is what the
-/// comment in [`read_response`] is about.
-const MAX_RESPONSE_HEAD_BYTES: usize = 8 * 1024;
 
 /// How many more connections the latency phase opens than the capacity probe.
 ///
@@ -150,11 +141,8 @@ const LATENCY_RATE_ATTEMPTS: usize = 5;
 /// the work being measured*. Offering 70% of capacity therefore asks one
 /// machine for roughly 170% of it, and no machine has that.
 ///
-/// A quarter is a starting point rather than a promise: the search below halves
-/// it until the generator can hold the schedule, and the share actually offered
-/// is published in the module context so the latency figure says exactly what
-/// load it describes. Against an external injector the full 70% becomes
-/// reachable, and this constant is what that deliverable will change.
+/// Halve the initial fraction on saturation and publish the achieved
+/// schedule. External sessions take an explicit rate and have no target share.
 const LATENCY_LOAD_SHARE: f64 = 0.25;
 
 /// Seconds of load per repetition when the profile has not said otherwise.
@@ -182,10 +170,12 @@ pub enum Reuse {
 /// manages its own pool would decide the thing being measured - when a
 /// connection is reused, when it is closed, how many are open - and those are
 /// the measurement.
-pub(crate) struct HttpClient {
+pub(crate) struct HttpClient<'a> {
+    reporter: Option<&'a dyn ModuleReporter>,
     address: SocketAddr,
     path: String,
     expected_bytes: usize,
+    expected_head: String,
     reuse: Reuse,
     tls: Option<Arc<rustls::ClientConfig>>,
     /// One slot per worker. Each worker touches only its own index, so the
@@ -198,30 +188,10 @@ pub(crate) struct HttpClient {
     /// hot path concatenates a string it was handed instead of formatting one
     /// per request. `None` for the in-process origin, which has no gate.
     session_header: Option<String>,
+    session_deadline: Option<Instant>,
 }
 
-pub(crate) enum Connection {
-    Plain(TcpStream),
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
-}
-
-impl Connection {
-    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        match self {
-            Self::Plain(stream) => stream.write_all(buf),
-            Self::Tls(stream) => stream.write_all(buf),
-        }
-    }
-
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Plain(stream) => stream.read(buf),
-            Self::Tls(stream) => stream.read(buf),
-        }
-    }
-}
-
-impl HttpClient {
+impl<'a> HttpClient<'a> {
     pub(crate) fn new(
         address: SocketAddr,
         path: String,
@@ -231,14 +201,25 @@ impl HttpClient {
         workers: usize,
     ) -> Self {
         Self {
+            reporter: None,
             address,
             path,
             expected_bytes,
+            expected_head: crate::web_origin::success_head(
+                expected_bytes,
+                reuse == Reuse::PerRequest,
+            ),
             reuse,
             tls,
             slots: (0..workers).map(|_| Mutex::new(None)).collect(),
             session_header: None,
+            session_deadline: None,
         }
+    }
+
+    fn with_reporter(mut self, reporter: &'a dyn ModuleReporter) -> Self {
+        self.reporter = Some(reporter);
+        self
     }
 
     /// Presents `token` on every request, for an external, token-gated origin.
@@ -247,31 +228,27 @@ impl HttpClient {
         self
     }
 
-    fn connect(&self) -> Result<Connection, String> {
-        let stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(5))
-            .map_err(|error| format!("connect: {error}"))?;
-        // Nagle would batch the request write behind the previous response and
-        // turn a latency measurement into a measurement of Nagle.
-        stream
-            .set_nodelay(true)
-            .map_err(|error| format!("nodelay: {error}"))?;
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .map_err(|error| format!("timeout: {error}"))?;
+    pub(crate) fn with_session_deadline(mut self, deadline: Instant) -> Self {
+        self.session_deadline = Some(deadline);
+        self
+    }
 
-        let Some(config) = &self.tls else {
-            return Ok(Connection::Plain(stream));
-        };
-        let server = rustls_pki_types::ServerName::IpAddress(self.address.ip().into());
-        let connection = rustls::ClientConnection::new(Arc::clone(config), server)
-            .map_err(|error| format!("tls setup: {error}"))?;
-        Ok(Connection::Tls(Box::new(rustls::StreamOwned::new(
-            connection, stream,
-        ))))
+    fn connect(&self) -> Result<Connection, String> {
+        Connection::connect(
+            self.address,
+            self.tls.as_ref(),
+            Duration::from_secs(5),
+            self.session_deadline,
+        )
+        .map_err(|error| format!("connect: {error}"))
     }
 }
 
-impl LoadTarget for HttpClient {
+impl LoadTarget for HttpClient<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.reporter.is_some_and(ModuleReporter::is_cancelled)
+    }
+
     fn request(&self, worker: usize) -> Result<u64, String> {
         let slot = self
             .slots
@@ -302,7 +279,25 @@ impl LoadTarget for HttpClient {
             self.session_header.as_deref().unwrap_or(""),
         );
 
-        let outcome = read_response(connection, request.as_bytes(), self.expected_bytes);
+        let mut outcome = read_response(
+            connection,
+            request.as_bytes(),
+            self.expected_head.as_bytes(),
+            self.expected_bytes,
+        );
+        if outcome.is_ok() && close {
+            if let Connection::Tls(stream) = connection {
+                if !matches!(
+                    stream.conn.handshake_kind(),
+                    Some(
+                        rustls::HandshakeKind::Full
+                            | rustls::HandshakeKind::FullWithHelloRetryRequest
+                    )
+                ) {
+                    outcome = Err("expected a full TLS handshake for a new connection".into());
+                }
+            }
+        }
         // A failed connection is never reused: the next request on it would
         // fail for a reason that has nothing to do with the machine.
         if outcome.is_err() || close {
@@ -312,93 +307,45 @@ impl LoadTarget for HttpClient {
     }
 }
 
-/// Writes a request and reads exactly one response, returning its body length.
-///
-/// Deliberately strict about `Content-Length`. A body short of what the origin
-/// promised is a truncated read, and counting it as a served request would
-/// report a machine as fast because it failed quickly - the same failure mode
-/// the network module's rate guard exists to prevent.
+/// This private client always talks to the matching DARCBench origin. Its
+/// protocol fixes the entire success head. Check it once across arbitrary
+/// fragmentation, even when the first read contains most of the body.
 fn read_response(
     connection: &mut Connection,
     request: &[u8],
+    expected_head: &[u8],
     expected_bytes: usize,
 ) -> Result<u64, String> {
     connection
         .write_all(request)
         .map_err(|error| format!("write: {error}"))?;
+    check_response(connection, expected_head, expected_bytes)
+}
 
-    let mut buffer = vec![0u8; 16 * 1024];
-    let mut head = Vec::with_capacity(512);
-    let mut body_seen = 0usize;
-    let mut header_end = None;
-
-    loop {
-        let read = connection
+fn check_response(
+    stream: &mut impl Read,
+    mut expected_head: &[u8],
+    expected_bytes: usize,
+) -> Result<u64, String> {
+    let mut buffer = [0u8; 16 * 1024];
+    let mut remaining = expected_bytes;
+    while !expected_head.is_empty() || remaining > 0 {
+        let read = stream
             .read(&mut buffer)
             .map_err(|error| format!("read: {error}"))?;
         if read == 0 {
             return Err("connection closed before the response was complete".into());
         }
-        let chunk = &buffer[..read];
-
-        match header_end {
-            Some(_) => body_seen += read,
-            None => {
-                head.extend_from_slice(chunk);
-                // The search runs BEFORE the size bound, and the order is the
-                // whole of this arm's correctness. A read returns up to 16 KiB
-                // and a response is a small head followed by the body, so the
-                // first read of a 64 KiB or 1 MiB object routinely delivers
-                // the head plus thousands of bytes of body in one chunk.
-                // Checking the length first counted those body bytes as
-                // header, tripped the 8 KiB bound, and failed the request -
-                // with the header end sitting a hundred bytes into the buffer.
-                //
-                // Found by the external generator, which offers a fixed rate
-                // to every shape and so drove the large-object shapes far
-                // harder than `web.static`'s own capacity-derived rate ever
-                // did. It was never external-only: it depended on how much of
-                // a response one `read` happened to return, so on loopback it
-                // was a rare failure and at volume it was every request.
-                if let Some(position) = find_header_end(&head) {
-                    header_end = Some(position);
-                    body_seen = head.len() - position;
-                } else if head.len() > MAX_RESPONSE_HEAD_BYTES {
-                    return Err(format!(
-                        "no end of headers in the first {MAX_RESPONSE_HEAD_BYTES} bytes"
-                    ));
-                }
-            }
+        let prefix = expected_head.len().min(read);
+        if buffer[..prefix] != expected_head[..prefix] {
+            return Err("unexpected DARCBench status or response headers".into());
         }
-
-        if let Some(position) = header_end {
-            let status = status_code(&head[..position])
-                .ok_or("response did not begin with an HTTP/1.x status line")?;
-            if status != 200 {
-                return Err(format!("origin answered HTTP {status}"));
-            }
-            if body_seen >= expected_bytes {
-                return Ok(body_seen as u64);
-            }
-        }
+        expected_head = &expected_head[prefix..];
+        remaining = remaining
+            .checked_sub(read - prefix)
+            .ok_or("the response exceeded the agreed object length")?;
     }
-}
-
-fn find_header_end(buffer: &[u8]) -> Option<usize> {
-    buffer
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|position| position + 4)
-}
-
-fn status_code(head: &[u8]) -> Option<u16> {
-    let line = head.split(|byte| *byte == b'\r').next()?;
-    let text = std::str::from_utf8(line).ok()?;
-    let mut parts = text.split_whitespace();
-    if !parts.next()?.starts_with("HTTP/1.") {
-        return None;
-    }
-    parts.next()?.parse().ok()
+    Ok(expected_bytes as u64)
 }
 
 /// A client config that trusts exactly the origin's own certificate.
@@ -416,11 +363,14 @@ pub(crate) fn tls_config(
     roots.add(certificate).map_err(|error| {
         ModuleError::Precondition(format!("origin certificate rejected: {error}"))
     })?;
-    let config = rustls::ClientConfig::builder_with_provider(crate::tls_provider())
+    let mut config = rustls::ClientConfig::builder_with_provider(crate::tls_provider())
         .with_safe_default_protocol_versions()
         .map_err(|error| ModuleError::Precondition(format!("TLS configuration failed: {error}")))?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    // All measured connections share this configuration. With the default
+    // ticket cache only the first handshake is reliably a fresh one.
+    config.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(config))
 }
 
@@ -441,6 +391,25 @@ struct Shape {
     /// reporting it as "400" next to a small-object figure of 90,000 would
     /// invite the reading that the machine got slower with bigger files.
     throughput: bool,
+}
+
+use crate::registry::MetricSpec;
+const LATENCY_MEAN: MetricSpec = MetricSpec::lower("latency.small_mean", "ms");
+const LATENCY_P99: MetricSpec = MetricSpec::lower("latency.small_p99", "ms");
+
+impl Shape {
+    const fn metric(&self) -> MetricSpec {
+        MetricSpec::higher(self.key, self.unit)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn metric_specs() -> Vec<MetricSpec> {
+    SHAPES
+        .iter()
+        .map(Shape::metric)
+        .chain([LATENCY_MEAN, LATENCY_P99])
+        .collect()
 }
 
 const SHAPES: &[Shape] = &[
@@ -545,10 +514,7 @@ impl WebStatic {
                         .into(),
                 ],
                 limitations: vec![
-                    "The load generator shares the machine with the origin it measures, so every \
-                     figure here is a floor: the CPU the generator used is CPU the origin did not \
-                     get. An external-generator mode is on the roadmap for machines fast enough \
-                     to outrun a local injector."
+                    "The origin and generator share CPU, caches and memory. Large loopback transfers can primarily reflect local copying. These rates are neither a network link speed nor a bound on external capacity. Use web-target and web-drive to measure a separate client."
                         .into(),
                     "HTTP/1.1 only. HTTP/2 and HTTP/3 need protocol stacks this build does not \
                      carry, and approximating them over HTTP/1.1 would be a guess wearing a \
@@ -573,6 +539,10 @@ impl WebStatic {
                     "agent.build_target".into(),
                     "connections".into(),
                     "object_sizes".into(),
+                    "protocol".into(),
+                    "tls_resumption".into(),
+                    "measured_reps".into(),
+                    "latency_load_share".into(),
                 ],
                 // The methodology's `web.*` row: warn above 0.20.
                 stability_cv_bound: 0.20,
@@ -606,15 +576,16 @@ impl BenchmarkModule for WebStatic {
         // Every shape, plus the latency phase, plus a generous allowance for
         // connection setup on the per-request shapes. Rounded up: preflight may
         // be pessimistic and may never be optimistic.
-        let shapes = SHAPES.len() as u64 + 1;
-        ((reps * shapes) as f64 * phase_s * 1.5).ceil() as u64 + 2
+        let phases = reps * (SHAPES.len() as u64 + 1) + LATENCY_RATE_ATTEMPTS as u64;
+        (phases as f64 * phase_s * 1.5).ceil() as u64 + 2
     }
 
     fn estimated_peak_memory_bytes(&self, params: &ModuleParams) -> u64 {
-        // The origin holds one copy of each object body, and each connection
-        // holds a 16 KiB read buffer.
-        let bodies = (SMALL_BYTES + MEDIUM_BYTES + LARGE_BYTES) as u64;
-        bodies + (self.connections(params) as u64 * 16 * 1024)
+        // Two master objects, per-connection client/server scratch space
+        // and a conservative allowance for per-worker vectors, imbalance,
+        // merging and percentile sorting. OS socket buffers vary by host.
+        let jobs = (self.connections(params) * LATENCY_CONNECTION_FACTOR).min(256) as u64;
+        2 * LARGE_BYTES as u64 + jobs * (256 << 10) + loadgen::MAX_PHASE_REQUESTS * 96
     }
 
     fn run(
@@ -668,6 +639,7 @@ impl BenchmarkModule for WebStatic {
         let total_units = SHAPES.len() as f64 + 1.0;
         let mut completed_units = 0.0;
         let mut small_capacity: Option<f64> = None;
+        let mut evidence = WebEvidence::default();
 
         for shape in SHAPES {
             if reporter.is_cancelled() {
@@ -688,29 +660,51 @@ impl BenchmarkModule for WebStatic {
                 shape.reuse,
                 shape.tls.then(|| Arc::clone(&tls)),
                 connections,
-            );
+            )
+            .with_reporter(reporter);
 
-            let outcome = time_reps(
+            let mut attempts = Vec::new();
+            let mut errors = 0;
+            let outcome = try_time_reps(
                 params,
                 reporter,
                 shape.key,
                 shape.unit,
                 completed_units,
                 total_units,
-                |_rep| {
+                |rep| {
                     let started = Instant::now();
-                    let rate = loadgen::measure_capacity(&client, connections, phase);
+                    let sample = loadgen::capacity_sample(&client, connections, phase)?;
                     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let rate = sample.rate();
+                    let warmup = rep < params.warmup_reps;
+                    attempts.push(serde_json::json!({
+                        "rep": if warmup { rep } else { rep - params.warmup_reps },
+                        "warmup": warmup,
+                        "completed": sample.completed,
+                        "errors": sample.errors,
+                        "seconds": sample.seconds,
+                        "duration_ms": elapsed_ms,
+                    }));
+                    if !warmup {
+                        errors += sample.errors;
+                    }
                     let value = if shape.throughput {
                         // Requests per second times the object size, in MiB/s.
                         rate * shape.bytes as f64 / (1024.0 * 1024.0)
                     } else {
                         rate
                     };
-                    (value, elapsed_ms)
+                    Ok((value, elapsed_ms))
                 },
             )?;
-            warnings.extend(outcome.warnings.clone());
+            evidence.capacity.insert(shape.key.into(), attempts.into());
+            if errors > 0 {
+                let warning = request_failures(shape.key, errors);
+                reporter.warn(warning.clone());
+                warnings.push(warning);
+            }
+            warnings.extend(outcome.warnings);
             completed_units += 1.0;
 
             let usable: Vec<f64> = outcome
@@ -719,7 +713,7 @@ impl BenchmarkModule for WebStatic {
                 .copied()
                 .filter(|v| *v > 0.0)
                 .collect();
-            if shape.key == "requests.small_keepalive" && !usable.is_empty() {
+            if shape.key == "requests.small_keepalive" && usable.len() >= 3 {
                 small_capacity = median(&usable);
             }
             match summarize(&usable) {
@@ -728,7 +722,7 @@ impl BenchmarkModule for WebStatic {
                     label: shape.label.into(),
                     value: summary.median,
                     unit: shape.unit.into(),
-                    direction: Direction::HigherIsBetter,
+                    direction: shape.metric().direction,
                     outliers: metric_outlier_indices(&outcome.samples, 3.5),
                     summary,
                     samples: outcome.samples,
@@ -761,7 +755,7 @@ impl BenchmarkModule for WebStatic {
                     .into(),
                 metric_key: None,
             });
-            return finish(metrics, warnings, params, connections, 0.0, 0.0, reporter);
+            return finish(metrics, warnings, params, connections, evidence, reporter);
         };
 
         let path = plain_origin
@@ -774,7 +768,8 @@ impl BenchmarkModule for WebStatic {
             Reuse::KeepAlive,
             None,
             (connections * LATENCY_CONNECTION_FACTOR).min(256),
-        );
+        )
+        .with_reporter(reporter);
         let latency_connections = (connections * LATENCY_CONNECTION_FACTOR).min(256);
         let mut plan = LoadPlan {
             rate_per_s: capacity * LATENCY_LOAD_SHARE,
@@ -805,7 +800,16 @@ impl BenchmarkModule for WebStatic {
                     rate_per_s: plan.rate_per_s,
                     ..probe
                 },
-            );
+            )?;
+            evidence.probes.push(serde_json::json!({
+                "offered_rate_per_s": plan.rate_per_s,
+                "scheduled": outcome.scheduled,
+                "completed": outcome.completed,
+                "errors": outcome.errors,
+                "worker_starvation": outcome.worker_starvation,
+                "slip_mean_ms": loadgen::mean(&outcome.slip_ms),
+                "saturated": outcome.saturation.is_saturated(),
+            }));
             if !outcome.saturation.is_saturated() {
                 break;
             }
@@ -813,84 +817,131 @@ impl BenchmarkModule for WebStatic {
                 plan.rate_per_s /= 2.0;
             }
         }
-        let offered_share = plan.rate_per_s / capacity;
+        evidence.offered_share = plan.rate_per_s / capacity;
+        evidence.offered_rate = plan.rate_per_s;
 
         // Both latency metrics come from the same phases, so p99 is
         // accumulated alongside the mean rather than by running the load twice.
-        let p99_samples: RefCell<Vec<f64>> = RefCell::new(Vec::new());
-        let saturated: RefCell<Option<Warning>> = RefCell::new(None);
-        let outcome = time_reps(
+        let mut p99_samples = Vec::new();
+        let mut saturated = None;
+        let mut errors = 0;
+        let mut min_observations = u64::MAX;
+        let outcome = try_time_reps(
             params,
             reporter,
-            "latency.small_mean",
-            "ms",
+            LATENCY_MEAN.key,
+            LATENCY_MEAN.unit,
             completed_units,
             total_units,
             |rep| {
                 let started = Instant::now();
-                let load = loadgen::run(&client, &plan);
+                let load = loadgen::run(&client, &plan)?;
                 let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-                // Warm-ups are excluded from the side aggregations too.
-                // `time_reps` withholds only its own return value, so anything
-                // accumulated here has to apply the same rule or a warm-up
-                // would silently enter the published statistics.
-                let measured = rep >= params.warmup_reps;
-                if measured {
-                    if let Some(p99) = percentile(&load.response_ms, 99.0) {
-                        p99_samples.borrow_mut().push(p99);
-                    }
-                    if let Some(warning) = load.warning(Some("latency.small_mean".into())) {
-                        *saturated.borrow_mut() = Some(warning);
+                let warmup = rep < params.warmup_reps;
+                let index = if warmup {
+                    rep
+                } else {
+                    rep - params.warmup_reps
+                };
+                let p99 = percentile(&load.response_ms, 99.0).unwrap_or(0.0);
+                let response_sum_ms = load.response_ms.iter().sum::<f64>();
+                p99_samples.push(MetricSample {
+                    rep: index,
+                    value: p99,
+                    duration_ms: elapsed_ms,
+                    warmup,
+                });
+                evidence.latency.push(serde_json::json!({
+                    "rep": index,
+                    "warmup": warmup,
+                    "scheduled": load.scheduled,
+                    "completed": load.completed,
+                    "errors": load.errors,
+                    "duration_ms": elapsed_ms,
+                    "response_sum_ms": response_sum_ms,
+                    "p99_less": load.response_ms.iter().filter(|&&value| value < p99).count(),
+                    "p99_equal": load.response_ms.iter().filter(|&&value| value == p99).count(),
+                    "worker_starvation": load.worker_starvation,
+                    "slip_mean_ms": loadgen::mean(&load.slip_ms),
+                    "saturated": load.saturation.is_saturated(),
+                    "achieved_rate_per_s": load.achieved_rate_per_s,
+                    "process_cpu_pct": load.generator_cpu_pct,
+                    "slip_p99_ms": percentile(&load.slip_ms, 99.0),
+                    "response_p99_ms": p99,
+                }));
+                if !warmup {
+                    errors += load.errors;
+                    min_observations = min_observations.min(load.completed);
+                    if let Some(warning) = load.warning(Some(LATENCY_MEAN.key.into())) {
+                        saturated = Some(warning);
                     }
                 }
                 let mean = if load.response_ms.is_empty() {
                     0.0
                 } else {
-                    load.response_ms.iter().sum::<f64>() / load.response_ms.len() as f64
+                    response_sum_ms / load.response_ms.len() as f64
                 };
-                (mean, elapsed_ms)
+                Ok((mean, elapsed_ms))
             },
         )?;
-        warnings.extend(outcome.warnings.clone());
-        completed_units += 1.0;
-        let _ = completed_units;
+        warnings.extend(outcome.warnings);
+        if errors > 0 {
+            let warning = request_failures(LATENCY_MEAN.key, errors);
+            reporter.warn(warning.clone());
+            warnings.push(warning);
+        }
+        if min_observations < 100 {
+            let warning = Warning {
+                code: WarningCode::ValidationFailed,
+                message: format!("A latency repetition completed only {min_observations} requests. Below 100 observations the nearest-rank p99 is the maximum."),
+                metric_key: Some(LATENCY_P99.key.into()),
+            };
+            reporter.warn(warning.clone());
+            warnings.push(warning);
+        }
 
         push_latency(
             &mut metrics,
             &mut warnings,
-            "latency.small_mean",
+            LATENCY_MEAN,
             "Mean response time under load",
-            &outcome.measured,
             outcome.samples,
         );
-        let p99 = p99_samples.into_inner();
         push_latency(
             &mut metrics,
             &mut warnings,
-            "latency.small_p99",
+            LATENCY_P99,
             "99th percentile response time under load",
-            &p99,
-            vec![],
+            p99_samples,
         );
 
         // The saturation warning is raised once for the phase rather than once
         // per repetition, and it goes to both channels: the reporter so the
         // console shows it live, and the output so the bundle carries it and
         // the module is degraded.
-        if let Some(warning) = saturated.into_inner() {
+        if let Some(warning) = saturated {
             reporter.warn(warning.clone());
             warnings.push(warning);
         }
 
-        finish(
-            metrics,
-            warnings,
-            params,
-            connections,
-            plan.rate_per_s,
-            offered_share,
-            reporter,
-        )
+        finish(metrics, warnings, params, connections, evidence, reporter)
+    }
+}
+
+#[derive(Default)]
+struct WebEvidence {
+    capacity: serde_json::Map<String, serde_json::Value>,
+    latency: Vec<serde_json::Value>,
+    probes: Vec<serde_json::Value>,
+    offered_share: f64,
+    offered_rate: f64,
+}
+
+fn request_failures(key: &str, errors: u64) -> Warning {
+    Warning {
+        code: WarningCode::ValidationFailed,
+        message: format!("{errors} request(s) failed during measured repetitions of `{key}`. Only successful responses contribute to the metric."),
+        metric_key: Some(key.to_string()),
     }
 }
 
@@ -901,26 +952,22 @@ impl BenchmarkModule for WebStatic {
 /// any coefficient of variation above the bound raises a warning, and checking
 /// that inside one of two construction paths made the promise true for some
 /// metrics and false for others.
-#[allow(clippy::too_many_arguments)]
 fn finish(
     metrics: Vec<Metric>,
     mut warnings: Vec<Warning>,
     params: &ModuleParams,
     connections: usize,
-    offered_rate: f64,
-    offered_share: f64,
+    evidence: WebEvidence,
     reporter: &dyn ModuleReporter,
 ) -> Result<ModuleOutput, ModuleError> {
     const BOUND: f64 = 0.20;
     for metric in &metrics {
         if let Some(cv) = metric.summary.cv {
-            if cv > BOUND {
+            if metric.summary.is_unstable(BOUND) {
                 let warning = Warning {
-                    code: WarningCode::HighVariance,
+                    code: if metric.tail_quantile { WarningCode::Informational } else { WarningCode::HighVariance },
                     message: format!(
-                        "`{}` varied by {:.0}% across repetitions, above this module's {:.0}% \
-                         bound. On a loopback HTTP measurement that usually means the machine was \
-                         doing something else at the same time.",
+                        "`{}` has a CV of {:.0}% with broad dispersion across repetitions (bound {:.0}%).",
                         metric.key,
                         cv * 100.0,
                         BOUND * 100.0
@@ -934,6 +981,10 @@ fn finish(
     }
 
     let mut context = serde_json::Map::new();
+    context.insert("capacity_attempts".into(), evidence.capacity.into());
+    context.insert("latency_attempts".into(), evidence.latency.into());
+    context.insert("latency_probes".into(), evidence.probes.into());
+    context.insert("scope".into(), "in_process_loopback".into());
     context.insert("workload_version".into(), VERSION.into());
     context.insert(
         "build_target".into(),
@@ -945,6 +996,7 @@ fn finish(
         serde_json::json!([SMALL_BYTES, MEDIUM_BYTES, LARGE_BYTES]),
     );
     context.insert("protocol".into(), "HTTP/1.1".into());
+    context.insert("tls_resumption".into(), false.into());
     context.insert(
         "origin".into(),
         "in-process, 127.0.0.1, OS-assigned port, destroyed with the module".into(),
@@ -955,11 +1007,11 @@ fn finish(
     );
     context.insert(
         "latency_load_share".into(),
-        serde_json::json!(offered_share),
+        serde_json::json!(evidence.offered_share),
     );
     context.insert(
         "latency_offered_rate_per_s".into(),
-        serde_json::json!(offered_rate),
+        serde_json::json!(evidence.offered_rate),
     );
     context.insert(
         "measured_reps".into(),
@@ -976,24 +1028,28 @@ fn finish(
 fn push_latency(
     metrics: &mut Vec<Metric>,
     warnings: &mut Vec<Warning>,
-    key: &str,
+    spec: MetricSpec,
     label: &str,
-    samples: &[f64],
-    raw: Vec<darcbench_protocol::metrics::MetricSample>,
+    raw: Vec<MetricSample>,
 ) {
-    let usable: Vec<f64> = samples.iter().copied().filter(|v| *v > 0.0).collect();
+    let key = spec.key;
+    let usable: Vec<f64> = raw
+        .iter()
+        .filter(|s| !s.warmup && s.value > 0.0)
+        .map(|s| s.value)
+        .collect();
     match summarize(&usable) {
         Some(summary) if usable.len() >= 3 => metrics.push(Metric {
             key: key.into(),
             label: label.into(),
             value: summary.median,
-            unit: "ms".into(),
-            direction: Direction::LowerIsBetter,
+            unit: spec.unit.into(),
+            direction: spec.direction,
             outliers: metric_outlier_indices(&raw, 3.5),
             summary,
             samples: raw,
             measures_dispersion: false,
-            tail_quantile: false,
+            tail_quantile: key == LATENCY_P99.key,
         }),
         _ => warnings.push(Warning {
             code: WarningCode::ValidationFailed,
@@ -1028,7 +1084,11 @@ fn percentile(values: &[f64], percent: f64) -> Option<f64> {
     }
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
-    let rank = ((percent / 100.0) * sorted.len() as f64).ceil() as usize;
+    let rank = if percent == 99.0 {
+        (99 * sorted.len()).div_ceil(100)
+    } else {
+        ((percent / 100.0) * sorted.len() as f64).ceil() as usize
+    };
     sorted
         .get(rank.saturating_sub(1).min(sorted.len() - 1))
         .copied()
@@ -1040,6 +1100,7 @@ fn percentile(values: &[f64], percent: f64) -> Option<f64> {
 mod tests {
     use super::*;
     use crate::module::NullReporter;
+    use darcbench_protocol::Direction;
     use darcbench_protocol::Profile;
 
     fn fast_params() -> ModuleParams {
@@ -1051,6 +1112,74 @@ mod tests {
         params.target_rep_ms = 60;
         params.threads = 4;
         params
+    }
+
+    #[test]
+    fn tls_connection_capacity_always_performs_a_full_handshake() {
+        let origin = Origin::start(OriginConfig {
+            object_sizes: vec![SMALL_BYTES],
+            tls: true,
+            bind: crate::web_origin::Bind::Loopback,
+            token: None,
+        })
+        .unwrap();
+        // The real fresh-connection shape shares its config across workers
+        // and phases. Recreating the config here would hide ticket reuse.
+        let tls = tls_config(origin.certificate_der().unwrap()).unwrap();
+        let client = HttpClient::new(
+            origin.address(),
+            origin.path_for(SMALL_BYTES).unwrap(),
+            SMALL_BYTES,
+            Reuse::PerRequest,
+            Some(tls),
+            1,
+        );
+        let mut kinds = Vec::new();
+        for _ in 0..8 {
+            let mut connection = client.connect().unwrap();
+            let request = format!(
+                "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                client.path, client.address
+            );
+            read_response(
+                &mut connection,
+                request.as_bytes(),
+                client.expected_head.as_bytes(),
+                SMALL_BYTES,
+            )
+            .unwrap();
+            if let Connection::Tls(tls) = connection {
+                kinds.push(tls.conn.handshake_kind().unwrap());
+            }
+        }
+        assert_eq!(kinds.len(), 8);
+        assert!(
+            kinds.iter().all(|kind| matches!(
+                kind,
+                rustls::HandshakeKind::Full | rustls::HandshakeKind::FullWithHelloRetryRequest
+            )),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn the_full_success_head_and_exact_object_length_are_required() {
+        let head = crate::web_origin::success_head(4, false);
+        let ok = format!("{head}data");
+        for split in 0..=ok.len() {
+            let (a, b) = ok.as_bytes().split_at(split);
+            assert_eq!(check_response(&mut a.chain(b), head.as_bytes(), 4), Ok(4));
+        }
+        for bad in [
+            ok.replace("200 OK", "302 Found"),
+            ok.replace("Length: 4", "Length: 3"),
+            ok.replace("Length: 4", "Length: 4\r\nContent-Length: 4"),
+            ok.replace("Length: 4", "Length: 4\r\nTransfer-Encoding: chunked"),
+            format!("{head}dat"),
+            format!("{head}data!"),
+        ] {
+            assert!(check_response(&mut bad.as_bytes(), head.as_bytes(), 4).is_err());
+        }
     }
 
     #[test]
@@ -1083,8 +1212,10 @@ mod tests {
         // The three limitations that are load-bearing rather than decorative.
         let text = manifest.limitations.join(" ");
         assert!(
-            text.contains("floor"),
-            "the shared-machine floor must be stated"
+            text.contains("share CPU")
+                && text.contains("local copying")
+                && text.contains("external capacity"),
+            "loopback resource sharing and the external-capacity limitation must be stated"
         );
         assert!(text.contains("HTTP/2"));
         assert!(text.contains("Compression"));
@@ -1092,9 +1223,7 @@ mod tests {
 
     #[test]
     fn metric_keys_are_unique_and_shaped_like_the_others() {
-        let mut keys: Vec<&str> = SHAPES.iter().map(|s| s.key).collect();
-        keys.push("latency.small_mean");
-        keys.push("latency.small_p99");
+        let keys: Vec<_> = metric_specs().iter().map(|s| s.key).collect();
         let unique: std::collections::BTreeSet<&&str> = keys.iter().collect();
         assert_eq!(unique.len(), keys.len(), "duplicate metric key");
         for key in &keys {
@@ -1104,6 +1233,31 @@ mod tests {
                 "`{key}` is not in the reference alphabet"
             );
         }
+    }
+
+    #[test]
+    fn latency_tail_preserves_warmup_and_failed_repetitions() {
+        let values = [800.0, 1.0, 0.0, 1.1, 0.9, 1.05, 20.0];
+        let raw: Vec<_> = values
+            .iter()
+            .enumerate()
+            .map(|(n, &value)| MetricSample {
+                rep: n.saturating_sub(1) as u32,
+                warmup: n == 0,
+                duration_ms: 300.0 + n as f64,
+                value,
+            })
+            .collect();
+        let mut metrics = Vec::new();
+        let mut warnings = Vec::new();
+        push_latency(&mut metrics, &mut warnings, LATENCY_P99, "p99", raw.clone());
+        assert!(warnings.is_empty());
+        let metric = &metrics[0];
+        assert_eq!(metric.summary.n, 5);
+        assert_eq!(metric.value, 1.05);
+        assert!(metric.tail_quantile);
+        assert_eq!(metric.samples, raw);
+        assert_eq!(metric.outliers, vec![6]);
     }
 
     #[test]
@@ -1128,7 +1282,27 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing `{key}`"));
             assert!(metric.value > 0.0, "{key}: {}", metric.value);
             assert_eq!(metric.direction, Direction::LowerIsBetter);
+            assert_eq!(metric.samples.len(), 3);
+            assert_eq!(metric.tail_quantile, key == "latency.small_p99");
+            for (index, sample) in metric.samples.iter().enumerate() {
+                assert_eq!(sample.rep as usize, index);
+                assert!(!sample.warmup);
+                assert!(sample.duration_ms > 0.0);
+                let phase = &output.context["latency_attempts"][index];
+                assert!(phase["completed"].as_u64().unwrap() > 0);
+                if metric.tail_quantile {
+                    assert_eq!(phase["response_p99_ms"].as_f64(), Some(sample.value));
+                }
+            }
         }
+        assert_eq!(output.context["scope"], "in_process_loopback");
+        assert_eq!(
+            output.context["capacity_attempts"]
+                .as_object()
+                .unwrap()
+                .len(),
+            SHAPES.len()
+        );
 
         // Keep-alive must beat reconnecting. If it does not, the connection
         // policy is not doing what the metric names claim, and the two numbers
