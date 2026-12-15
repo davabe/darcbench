@@ -120,11 +120,11 @@ impl Summary {
         // written before the MAD existed.
         //
         // The interval turned out to be a poor robust statistic at the sample
-        // counts the profiles actually use. `median_ci95` trims
-        // `floor(n/2 - 0.98*sqrt(n))` from each end, which is *zero* at n = 6
-        // and n = 7 - so for a `standard` run the interval is min to max, wider
-        // than the CV, and clears nothing. It only begins trimming at n = 8 and
-        // does real work at the eleven repetitions `deep` uses. Measured:
+        // counts the profiles actually use. The exact sign-test interval trims
+        // nothing at n = 6 and n = 7, so for a `standard` run the interval is
+        // min to max, wider than the CV, and clears nothing. It only begins
+        // trimming at n = 8 and does real work at the eleven repetitions
+        // `deep` uses. Measured:
         // `triad.single` over seven repetitions had a CV of 36%, an interval of
         // 42%, and a relative MAD of 0.3% - one wild sample around a median
         // that barely moved.
@@ -193,18 +193,38 @@ fn median_of_sorted(sorted: &[f64]) -> f64 {
 
 /// Order-statistic (sign-test) confidence interval for the median.
 ///
-/// The interval is `[x_(k), x_(n+1-k)]` where `k` is the largest index such
-/// that the binomial tail probability is <= 0.025. We approximate `k` with the
-/// standard normal formula `k = floor(n/2 - 0.98 * sqrt(n))`, valid enough for
-/// the n we use; below n = 6 no interval exists at 95% and we return `None`.
+/// The interval is `[x_(k+1), x_(n-k)]`, where `k` is the largest zero-based
+/// endpoint index for which `P(Binomial(n, 0.5) <= k) <= 0.025`. Its coverage
+/// is therefore `1 - 2 * tail` and is never below 95% for a fixed sample size.
+/// Below n = 6 no non-trivial interval has 95% coverage, so we return `None`.
 fn median_ci95(sorted: &[f64]) -> Option<(f64, f64)> {
     let n = sorted.len();
     if n < 6 {
         return None;
     }
-    let nf = n as f64;
-    let k = (nf / 2.0 - 0.98 * nf.sqrt()).floor();
-    let lo = k.max(0.0) as usize;
+
+    // Accumulate the lower binomial tail in log space. Starting from 2^-n in
+    // ordinary floating point underflows for large retained sample vectors;
+    // log-add-exp keeps the selection stable without integer overflow.
+    let mut log_term = -(n as f64) * std::f64::consts::LN_2;
+    let mut log_tail = log_term;
+    let log_alpha = 0.025_f64.ln();
+    let mut lo = None;
+    for k in 0..(n / 2) {
+        if log_tail <= log_alpha + 16.0 * f64::EPSILON {
+            lo = Some(k);
+        } else {
+            break;
+        }
+
+        let numerator = (n - k) as f64;
+        let denominator = (k + 1) as f64;
+        log_term += numerator.ln() - denominator.ln();
+        let upper = log_tail.max(log_term);
+        log_tail = upper + ((log_tail - upper).exp() + (log_term - upper).exp()).ln();
+    }
+
+    let lo = lo?;
     let hi = n.saturating_sub(lo + 1);
     if lo >= hi {
         return None;
@@ -589,7 +609,50 @@ mod tests {
     #[test]
     fn ci_appears_at_n6() {
         let s = summarize(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).expect("summary");
-        assert!(s.ci95.is_some());
+        assert_eq!(s.ci95, Some((1.0, 6.0)));
+    }
+
+    #[test]
+    fn median_interval_uses_exact_coverage_at_profile_sample_counts() {
+        for (n, expected) in [
+            (5, None),
+            (6, Some((0.0, 5.0))),
+            (7, Some((0.0, 6.0))),
+            (11, Some((1.0, 9.0))),
+            (14, Some((2.0, 11.0))),
+            (22, Some((5.0, 16.0))),
+        ] {
+            let samples: Vec<f64> = (0..n).map(|value| value as f64).collect();
+            assert_eq!(median_ci95(&samples), expected, "n={n}");
+        }
+    }
+
+    #[test]
+    fn median_interval_never_claims_less_than_95_percent_fixed_sample_coverage() {
+        for n in 1..=256 {
+            let samples: Vec<f64> = (0..n).map(|value| value as f64).collect();
+            let Some((lower, _)) = median_ci95(&samples) else {
+                assert!(n < 6, "n={n} unexpectedly lacks an interval");
+                continue;
+            };
+            let k = lower as usize;
+
+            // Independent ordinary-space recurrence is exact enough over this
+            // range and checks both coverage and maximality of the endpoint.
+            let mut term = 2.0_f64.powi(-(n as i32));
+            let mut tail = term;
+            for i in 0..k {
+                term *= (n - i) as f64 / (i + 1) as f64;
+                tail += term;
+            }
+            assert!(1.0 - 2.0 * tail >= 0.95 - 1e-12, "n={n}, k={k}");
+
+            let next_term = term * (n - k) as f64 / (k + 1) as f64;
+            assert!(
+                1.0 - 2.0 * (tail + next_term) < 0.95 + 1e-12,
+                "n={n}, k={k} was not the narrowest valid interval"
+            );
+        }
     }
 
     #[test]
