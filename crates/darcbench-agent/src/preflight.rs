@@ -11,7 +11,7 @@
 //! Nothing here is advisory-only: a [`PreflightFinding`] with `blocking = true`
 //! stops the run. `--force` can override a *warning*, never a blocker.
 
-use crate::runner::MIN_ENDURANCE_CYCLES;
+use crate::evidence_cost::{pass_count, EvidencePlan};
 use darcbench_inventory::software::ProductionLikelihood;
 use darcbench_inventory::telemetry::CpuThermals;
 use darcbench_inventory::{platform::Scope, Inventory};
@@ -20,7 +20,7 @@ use darcbench_protocol::events::{PreflightCompleted, PreflightFinding, RiskClass
 use darcbench_protocol::{ModuleId, Profile};
 
 /// Free space below which no write-capable module may start.
-const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub(crate) const MIN_FREE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Load average per CPU above which the machine is considered already busy.
 const BUSY_LOAD_PER_CPU: f64 = 0.70;
@@ -36,6 +36,7 @@ fn check_space(
     findings: &mut Vec<PreflightFinding>,
     state_free: Option<u64>,
     results_free: Option<u64>,
+    output_bytes: u64,
     scratch_free: Option<u64>,
     scratch_required: u64,
     storage: Option<storage_mixed::Plan>,
@@ -48,11 +49,11 @@ fn check_space(
             blocking: true,
         });
     }
-    if results_free.is_none_or(|bytes| bytes < MIN_FREE_BYTES) {
+    if results_free.is_none_or(|bytes| bytes < MIN_FREE_BYTES.saturating_add(output_bytes)) {
         findings.push(PreflightFinding {
             check: "storage.results_space".into(),
             severity: Severity::Error,
-            message: "Cannot confirm the required 2 GiB reserve on the results filesystem.".into(),
+            message: format!("Cannot confirm a 2 GiB reserve plus {} MiB for retained evidence on the results filesystem.",output_bytes.div_ceil(1<<20)),
             blocking: true,
         });
     }
@@ -133,7 +134,11 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
     }
 
     // --- module resolution ------------------------------------------------
-    let mut estimated_duration_s = 0u64;
+    let plan = EvidencePlan::new(input.modules, input.registry, input.params);
+    let evidence = input
+        .cycle_target
+        .map(|target| plan.project(target))
+        .unwrap_or_default();
     let mut estimated_bytes_written = 0u64;
     let scratch_free = input
         .params
@@ -142,7 +147,7 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
         .and(input.params.facts.free_scratch_bytes);
     let mut storage = None;
     let mut estimated_network_bytes = 0u64;
-    let mut estimated_peak_memory_bytes = 0u64;
+    let estimated_peak_memory_bytes = plan.working_bytes.saturating_add(evidence.memory);
     let mut estimated_write_volume_bytes = 0u64;
     let mut max_safety = SafetyClass::Observational;
 
@@ -177,19 +182,19 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             let available = inventory
                 .platform
                 .effective_available_memory(inventory.memory.available_bytes);
+            let minimum = minimum.saturating_add(evidence.memory);
             if available < minimum {
                 findings.push(PreflightFinding {
                     check: "memory.worker_budget".into(),
                     severity: Severity::Error,
                     message: format!(
-                        "The minimum memory buffers for {threads} workers exceed the module's \
-                         25% budget. At least {minimum} bytes must be available, found {available}."
+                        "The minimum buffers for {threads} workers exceed the 25% budget after \
+                         reserving space for evidence. At least {minimum} bytes must be available, found {available}."
                     ),
                     blocking: true,
                 });
             }
         }
-        estimated_duration_s += module.estimated_duration_s(input.params);
         estimated_bytes_written += if id.as_str() == storage_mixed::MODULE_ID {
             let plan = storage_mixed::Plan::for_free_space(scratch_free);
             storage = Some(plan);
@@ -198,11 +203,6 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             manifest.max_bytes_written
         };
         estimated_network_bytes += manifest.max_network_bytes;
-        // Modules run one after another, so the peak is the largest single
-        // module's, not the sum. Summing would overstate the cost and push
-        // operators into refusing runs that are in fact affordable.
-        estimated_peak_memory_bytes =
-            estimated_peak_memory_bytes.max(module.estimated_peak_memory_bytes(input.params));
         // Volume *is* summed, unlike the memory peak: every byte a module writes
         // is a byte of flash endurance spent, and they accumulate across
         // modules rather than overlapping.
@@ -227,23 +227,48 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
     // from a single pass would understate them by the cycle count, which on an
     // hour-long run is an order of magnitude.
     //
-    // Peak memory is *not* multiplied: cycles run one after another, so the
-    // high-water mark is a single cycle's.
-    let cycles = match input.cycle_target {
-        Some(target) if estimated_duration_s > 0 => {
-            let per_cycle = estimated_duration_s.max(1);
-            // At least the minimum the runner guarantees, because that is what
-            // it will actually do.
-            (target.as_secs() / per_cycle).max(u64::from(MIN_ENDURANCE_CYCLES))
-        }
-        Some(_) => u64::from(MIN_ENDURANCE_CYCLES),
-        None => 1,
-    };
-    estimated_duration_s = estimated_duration_s.saturating_mul(cycles);
+    // Reuse work buffers, but account for every retained result and event.
+    let cycles = input
+        .cycle_target
+        .map_or(1, |target| pass_count(target, plan.pass_seconds));
+    let estimated_duration_s = plan.pass_seconds.saturating_mul(cycles);
     estimated_write_volume_bytes = estimated_write_volume_bytes.saturating_mul(cycles);
     estimated_network_bytes = estimated_network_bytes.saturating_mul(cycles);
 
     if let Some(target) = input.cycle_target {
+        use darcbench_report::transfer::{MAX_LOCAL_JSON, MAX_RESCORE_BYTES, MAX_UPLOAD};
+        findings.push(PreflightFinding {
+            check: "run.retained_evidence".into(),
+            severity: Severity::Info,
+            message: format!(
+                "Planning for about {cycles} passes, including {} MiB of memory for retained \
+                 evidence and {} MiB on disk for results. Actual sizes depend on run length, \
+                 pass rate and diagnostics.",
+                evidence.memory.div_ceil(1 << 20),
+                evidence.output.div_ceil(1 << 20)
+            ),
+            blocking: false,
+        });
+        if evidence.compact_json > MAX_UPLOAD as u64 || evidence.local_json > MAX_LOCAL_JSON as u64
+        {
+            findings.push(PreflightFinding {
+                check: "run.private_upload_size".into(),
+                severity: Severity::Warning,
+                message: format!(
+                    "The signed bundle may exceed the private history limits of {} MiB in transit or {} MiB locally. All samples are kept locally.",
+                    MAX_UPLOAD >> 20, MAX_LOCAL_JSON >> 20
+                ),
+                blocking: false,
+            });
+        }
+        if evidence.local_json > MAX_RESCORE_BYTES {
+            findings.push(PreflightFinding {
+                check: "run.batch_size".into(),
+                severity: Severity::Warning,
+                message: format!("The local bundle may exceed the {} MiB offline batch input limit. Individual verification remains available.",MAX_RESCORE_BYTES >> 20),
+                blocking: false,
+            });
+        }
         findings.push(PreflightFinding {
             check: "run.duration".into(),
             severity: Severity::Warning,
@@ -259,7 +284,6 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             blocking: false,
         });
     }
-
     // --- disk space --------------------------------------------------------
     if let Some(dir) = input.state_dir {
         check_space(
@@ -268,6 +292,7 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(
                 &dir.join("runs"),
             ),
+            evidence.output,
             scratch_free,
             estimated_bytes_written,
             storage,
@@ -422,9 +447,9 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
                     Severity::Warning
                 },
                 message: format!(
-                    "The selected modules have an estimated peak of {} MiB, {:.0}% of the {} MiB \
+                    "This run has an estimated peak of {} MiB, {:.0}% of the {} MiB \
                      currently available. {}",
-                    estimated_peak_memory_bytes / (1 << 20),
+                    estimated_peak_memory_bytes.div_ceil(1 << 20),
                     share * 100.0,
                     available / (1 << 20),
                     if over_ceiling {
@@ -857,6 +882,46 @@ mod tests {
     }
 
     #[test]
+    fn long_cpu_runs_budget_evidence_and_disclose_separate_transfer_limits() {
+        let mut inv = quiet_inventory();
+        let registry = Registry::builtin();
+        let modules = [ModuleId::new("cpu.mixed").unwrap()];
+        let dir = std::env::temp_dir();
+        let mut params = ModuleParams::for_profile(Profile::Endurance);
+        params.threads = 1;
+        inv.memory.available_bytes = 64 << 20;
+        inv.platform.cgroup_mem_unresolved = false;
+        inv.platform.cgroup_mem_limit_bytes = Some(64 << 20);
+        inv.platform.cgroup_mem_available_bytes = Some(64 << 20).into();
+        let evaluate = |minutes| {
+            run(&cycling_input(
+                &inv, &registry, &modules, &dir, &params, minutes,
+            ))
+        };
+        let short = evaluate(2);
+        let hour = evaluate(60);
+        let day = evaluate(1440);
+        assert_eq!(day.estimated_duration_s, 86_400);
+        assert_eq!(day.estimated_write_volume_bytes, 0);
+        assert_eq!(day.estimated_network_bytes, 0);
+        assert!(short.estimated_peak_memory_bytes < hour.estimated_peak_memory_bytes);
+        assert!(hour.estimated_peak_memory_bytes < day.estimated_peak_memory_bytes);
+        assert!(!short
+            .findings
+            .iter()
+            .any(|f| f.blocking && f.check == "memory.allocation"));
+        assert!(!day.passed);
+        assert!(day
+            .findings
+            .iter()
+            .any(|f| f.blocking && f.check == "memory.allocation"));
+        for code in ["run.private_upload_size", "run.batch_size"] {
+            assert!(!short.findings.iter().any(|f| f.check == code));
+            assert!(day.findings.iter().any(|f| f.check == code && !f.blocking));
+        }
+    }
+
+    #[test]
     fn state_and_scratch_are_checked_on_their_own_filesystems() {
         let gib = 1 << 30;
         for (state, scratch, failure) in [
@@ -873,6 +938,7 @@ mod tests {
                 &mut findings,
                 state,
                 Some(3 * gib),
+                0,
                 scratch,
                 plan.fixture_bytes,
                 Some(plan),
@@ -881,11 +947,27 @@ mod tests {
             assert!(findings.iter().all(|f| f.blocking));
         }
         let mut findings = Vec::new();
-        check_space(&mut findings, Some(3 * gib), Some(2 * gib), None, 0, None);
+        check_space(
+            &mut findings,
+            Some(3 * gib),
+            Some(2 * gib),
+            0,
+            None,
+            0,
+            None,
+        );
         assert!(findings.is_empty());
         for runs in [None, Some(2 * gib - 1)] {
             findings.clear();
-            check_space(&mut findings, Some(20 * gib), runs, Some(20 * gib), 0, None);
+            check_space(
+                &mut findings,
+                Some(20 * gib),
+                runs,
+                0,
+                Some(20 * gib),
+                0,
+                None,
+            );
             assert_eq!(findings.len(), 1);
             assert_eq!(findings[0].check, "storage.results_space");
             assert!(findings[0].blocking);
@@ -1088,10 +1170,13 @@ mod tests {
             cycling.estimated_write_volume_bytes > once.estimated_write_volume_bytes,
             "flash endurance accumulates across cycles and must be estimated across them"
         );
+        let projection = EvidencePlan::new(&modules, &registry, &params)
+            .project(std::time::Duration::from_secs(3600));
         assert_eq!(
-            cycling.estimated_peak_memory_bytes, once.estimated_peak_memory_bytes,
-            "cycles run one after another, so the memory high-water mark is one cycle's"
+            cycling.estimated_peak_memory_bytes,
+            once.estimated_peak_memory_bytes + projection.memory
         );
+        assert!(projection.memory > 0);
         assert_eq!(
             cycling.estimated_bytes_written, once.estimated_bytes_written,
             "the fixture is rewritten, not re-allocated: space needed does not accumulate"

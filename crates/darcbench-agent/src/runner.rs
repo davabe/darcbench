@@ -50,7 +50,7 @@ pub(crate) const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Sized to comfortably cover a full quick run so a browser that reconnects
 /// mid-run can rebuild complete state. Beyond this, a client is told to refetch
 /// the run rather than being handed a silently truncated prefix.
-const REPLAY_BUFFER: usize = 4096;
+pub(crate) const REPLAY_BUFFER: usize = 4096;
 
 /// Telemetry sampling interval. See `docs/BENCHMARK-METHODOLOGY.md`:
 /// the observer is part of the system under test, so this is deliberately slow.
@@ -634,11 +634,15 @@ impl RunPlan {
 
     fn parameters(
         &self,
+        registry: &Registry,
         state_dir: Option<&std::path::Path>,
         inventory: &Inventory,
     ) -> ModuleParams {
         let scratch = state_dir.and_then(|root| StatePath::join(root, &["scratch"]).ok());
-        let mut facts = machine_facts(inventory, scratch.as_ref());
+        let facts = machine_facts(inventory, scratch.as_ref());
+        // Freeze the worker count for preflight, allocation and every pass.
+        let mut params = ModuleParams::for_profile(self.workload).with_facts(facts);
+        params.threads = inventory.cpu.logical_cpus.max(1);
         if self
             .modules
             .iter()
@@ -647,12 +651,15 @@ impl RunPlan {
             // When memory is the binding constraint, avoid planning right at
             // the refusal boundary. Allow for agent growth and preceding
             // modules. Freeze the working sets once, including for Endurance.
-            facts.available_bytes = facts.available_bytes.map(memory_planning_bytes);
+            let evidence = self.cycle_target.map_or(0, |target| {
+                crate::evidence_cost::EvidencePlan::new(&self.modules, registry, &params)
+                    .project(target)
+                    .memory
+            });
+            params.facts.available_bytes = params.facts.available_bytes.map(|available| {
+                memory_planning_bytes(available).min(available.saturating_sub(evidence))
+            });
         }
-        // Preflight, allocation, calibration and every subsequent repetition
-        // must describe the same number of workers, including after migration.
-        let mut params = ModuleParams::for_profile(self.workload).with_facts(facts);
-        params.threads = inventory.cpu.logical_cpus.max(1);
         match scratch {
             Some(dir) => params.with_scratch_dir(dir.as_path().to_path_buf()),
             None => params,
@@ -693,7 +700,7 @@ impl RunPlan {
             registry,
             state_dir,
             inventory,
-            &self.parameters(state_dir, inventory),
+            &self.parameters(registry, state_dir, inventory),
             false,
             thermals,
         )
@@ -1487,7 +1494,7 @@ impl RunManager {
         let inventory = Inventory::collect();
         let environment_digest = inventory.performance_digest();
         let state_dir = crate::config::planned_state_dir(&self.state_dir).ok();
-        let mut params = plan.parameters(state_dir, &inventory);
+        let mut params = plan.parameters(&self.registry, state_dir, &inventory);
         handle.emit(Event::RunCreated(RunCreated {
             profile: handle.profile,
             modules: handle.modules.clone(),
@@ -1510,6 +1517,9 @@ impl RunManager {
                 "system.production".into(),
                 "memory.swap".into(),
                 "memory.allocation".into(),
+                "run.retained_evidence".into(),
+                "run.private_upload_size".into(),
+                "run.batch_size".into(),
                 "storage.wear".into(),
                 "cpu.thermal".into(),
                 "cpu.thermal_coverage".into(),
@@ -1610,6 +1620,12 @@ impl RunManager {
         let started = Instant::now();
         let mut cycle: u32 = 0;
         let mut cycle_windows = Vec::new();
+        let evidence_plan = handle.cycle_target.map(|_| {
+            crate::evidence_cost::EvidencePlan::new(&plan.modules, &self.registry, &params)
+        });
+        let initial_memory = inventory
+            .platform
+            .effective_available_memory(inventory.memory.available_bytes);
         let mut failed = false;
         loop {
             if let Some(warning) = allocation
@@ -1618,6 +1634,28 @@ impl RunManager {
             {
                 handle.stop_with_reason(&warning.message);
                 break;
+            }
+            if let Some(evidence) = evidence_plan {
+                let logged = handle
+                    .record
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ndjson
+                    .len() as u64;
+                let results = self.state_dir.join("runs");
+                if let Err(reason) = evidence.check_next(
+                    cycle,
+                    started.elapsed(),
+                    logged,
+                    initial_memory,
+                    darcbench_inventory::platform::available_memory_now(),
+                    darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(
+                        &results,
+                    ),
+                ) {
+                    handle.stop_with_reason(reason);
+                    break;
+                }
             }
             if write_budget
                 .as_mut()
@@ -2478,7 +2516,7 @@ mod tests {
             Some(2),
         )
         .unwrap();
-        let params = plan.parameters(None, &inventory);
+        let params = plan.parameters(&Registry::builtin(), None, &inventory);
         assert_eq!(params.threads, 8);
         inventory.cpu.logical_cpus = 2;
         assert_eq!(params.effective_threads(), 8);

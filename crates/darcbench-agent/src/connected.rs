@@ -2,7 +2,7 @@
 //! this path. No remote commands, redirects or network addresses are accepted.
 use anyhow::{ensure, Context, Result};
 use darcbench_report::{
-    transfer::{enrolment_message, transfer_id, CHUNK, MAX_UPLOAD},
+    transfer::{enrolment_message, transfer_id, CHUNK, MAX_LOCAL_JSON, MAX_UPLOAD},
     AgentKey, Bundle,
 };
 use http_body_util::{BodyExt, Full, Limited};
@@ -125,7 +125,6 @@ pub(crate) async fn run(action: Action, home: &Path) -> Result<Value> {
             ensure!(file.metadata()?.is_file(), "expected a regular bundle file");
             // Pretty-printed local JSON can be larger than its wire encoding.
             // Keep both reads and uploads bounded, with distinct ceilings.
-            const MAX_LOCAL_JSON: usize = MAX_UPLOAD * 2;
             file.take(MAX_LOCAL_JSON as u64 + 1)
                 .read_to_end(&mut data)?;
             ensure!(

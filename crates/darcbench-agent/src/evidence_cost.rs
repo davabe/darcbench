@@ -1,0 +1,243 @@
+//! Resource planning for repeated local measurements.
+//!
+//! Work buffers are reused. Evidence survives every pass until the agent
+//! commits the signed bundle, event log and report. Size allowances are
+//! rounded up from offline replay, not bounds on arbitrary input strings.
+//! See docs/experiments/2026-12-15-endurance-memory.md.
+
+use crate::runner::{MIN_ENDURANCE_CYCLES, REPLAY_BUFFER};
+use darcbench_modules::{cpu_mixed, memory_bandwidth, storage_mixed, ModuleParams, Registry};
+use darcbench_protocol::ModuleId;
+use std::time::Duration;
+
+const KIB: u64 = 1 << 10;
+const MIB: u64 = 1 << 20;
+
+pub(crate) fn pass_count(target: Duration, seconds: u64) -> u64 {
+    target
+        .as_secs()
+        .checked_div(seconds)
+        .unwrap_or_default()
+        .max(u64::from(MIN_ENDURANCE_CYCLES))
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EvidencePlan {
+    pub(crate) pass_seconds: u64,
+    pub(crate) working_bytes: u64,
+    stream_kib: u64,
+    compact_kib: u64,
+    events: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EvidenceCost {
+    stream: u64,
+    pub(crate) memory: u64,
+    pub(crate) output: u64,
+    pub(crate) compact_json: u64,
+    pub(crate) local_json: u64,
+}
+
+impl EvidencePlan {
+    pub(crate) fn new(ids: &[ModuleId], registry: &Registry, params: &ModuleParams) -> Self {
+        let mut plan = Self::default();
+        for id in ids {
+            if let Some(module) = registry.get(id) {
+                plan.pass_seconds = plan
+                    .pass_seconds
+                    .saturating_add(module.estimated_duration_s(params));
+                plan.working_bytes = plan
+                    .working_bytes
+                    .max(module.estimated_peak_memory_bytes(params));
+            }
+            // KiB for non-telemetry events and compact module results, then
+            // event slots. Endurance uses one warm-up and five repetitions.
+            let (stream, compact, slots) = match id.as_str() {
+                cpu_mixed::MODULE_ID => (40, 16, 80),
+                memory_bandwidth::MODULE_ID => (56, 24, 112),
+                storage_mixed::MODULE_ID => (72, 40, 96),
+                // Unknown selections fail preflight. Reserve space even in
+                // their preview until a new cycling workload has its own rate.
+                _ => (96, 64, 128),
+            };
+            plan.stream_kib += stream;
+            plan.compact_kib += compact;
+            plan.events += slots;
+        }
+        plan
+    }
+
+    pub(crate) fn project(self, target: Duration) -> EvidenceCost {
+        let passes = pass_count(target, self.pass_seconds);
+        self.cost(
+            passes,
+            target
+                .as_secs()
+                .max(passes.saturating_mul(self.pass_seconds)),
+        )
+    }
+
+    /// Estimate at a real cycle boundary. More cycles can fit than originally
+    /// projected. Account for the telemetry wall clock independently of work.
+    pub(crate) fn cost(self, passes: u64, seconds: u64) -> EvidenceCost {
+        let ticks = seconds.saturating_add(1);
+        let stream = self
+            .stream_kib
+            .saturating_mul(passes)
+            .saturating_add(ticks)
+            .saturating_mul(KIB);
+        let results = self.compact_kib.saturating_mul(passes).saturating_mul(KIB);
+        let slots = self
+            .events
+            .saturating_mul(passes)
+            .saturating_add(ticks)
+            .saturating_add(ticks.div_ceil(10))
+            .min(REPLAY_BUFFER as u64);
+        // Reserve two stream lengths for Vec growth, up to two KiB per
+        // resident replay/broadcast entry and one KiB for each raw tick.
+        // Four result lengths cover the in-memory results, canonical message
+        // and HTML rendering. Allow 2 MiB for inventory and fixed overhead.
+        let memory = (2 * MIB)
+            .saturating_add(stream.saturating_mul(2))
+            .saturating_add(slots * 2 * KIB)
+            .saturating_add(ticks.saturating_mul(KIB))
+            .saturating_add(results.saturating_mul(4));
+        let compact_json = results.saturating_add(256 * KIB);
+        let local_json = compact_json.saturating_mul(2);
+        let output = stream
+            .saturating_add(local_json)
+            .saturating_add(compact_json)
+            .saturating_add(MIB);
+        EvidenceCost {
+            stream,
+            memory,
+            output,
+            compact_json,
+            local_json,
+        }
+    }
+
+    /// Reserve for the next pass against both original headroom and live
+    /// availability. A live cgroup reading already accounts for prior passes.
+    pub(crate) fn check_next(
+        self,
+        completed: u32,
+        elapsed: Duration,
+        logged_bytes: u64,
+        initial_memory: u64,
+        live_memory: u64,
+        free_results: Option<u64>,
+    ) -> Result<(), &'static str> {
+        let completed = u64::from(completed);
+        let current = self.cost(completed, elapsed.as_secs());
+        let next = self.cost(
+            completed + 1,
+            elapsed.as_secs().saturating_add(self.pass_seconds),
+        );
+        let overflow = logged_bytes.saturating_sub(current.stream);
+        let total = next
+            .memory
+            .saturating_add(self.working_bytes)
+            .saturating_add(overflow.saturating_mul(2));
+        let exceeds = |bytes: u64, available: u64| {
+            available == 0
+                || bytes as f64 > available as f64 * darcbench_modules::MEMORY_BLOCK_SHARE
+        };
+        if exceeds(total, initial_memory) {
+            return Err("Another cycle would exceed the initial memory budget for work and retained evidence.");
+        }
+        // Work and finalisation run sequentially. Keep space for the larger
+        // of the two and the additional evidence from this pass.
+        let additional = next
+            .memory
+            .saturating_sub(current.memory)
+            .saturating_add(self.working_bytes.max(next.local_json));
+        if exceeds(additional, live_memory) {
+            return Err("Insufficient live memory to run another cycle and save the evidence.");
+        }
+        let required = crate::preflight::MIN_FREE_BYTES
+            .saturating_add(next.output)
+            .saturating_add(overflow);
+        if free_results.is_none_or(|available| available < required) {
+            return Err(
+                "Cannot confirm space for another cycle and the results filesystem reserve.",
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_cost_covers_the_replay_corpus_and_grows_beyond_the_queue() {
+        let registry = Registry::builtin();
+        let params = ModuleParams::for_profile(darcbench_protocol::Profile::Endurance);
+        let mut ids = registry.modules_for_profile(darcbench_protocol::Profile::Endurance);
+        let all = EvidencePlan::new(&ids, &registry, &params);
+        ids.retain(|id| id.as_str() == cpu_mixed::MODULE_ID);
+        let cpu = EvidencePlan::new(&ids, &registry, &params);
+        assert_eq!(cpu.pass_seconds, 16);
+        assert_eq!(
+            pass_count(Duration::from_secs(86400), cpu.pass_seconds),
+            5400
+        );
+        let cost = cpu.cost(512, 512 * 11);
+        assert!(cost.memory > 47 * MIB);
+        assert!(cost.local_json >= 9_783_402);
+        assert!(cost.output >= 9_783_402 + 20_622_631 + 1_338_843);
+        let cost = all.cost(96, 96 * 108);
+        assert!(cost.memory > 47 * MIB);
+        assert!(cost.local_json >= 7_572_738);
+        assert!(cost.output >= 7_572_738 + 18_122_963 + 919_704);
+        assert!(all.cost(97, 96 * 108).memory > cost.memory);
+        assert!(all.cost(96, 96 * 109).memory > cost.memory);
+        assert_eq!(all.cost(u64::MAX, u64::MAX).memory, u64::MAX);
+        assert_eq!(all.cost(u64::MAX, u64::MAX).output, u64::MAX);
+    }
+
+    #[test]
+    fn recheck_initial_budget_live_pressure_actual_stream_and_output_reserve() {
+        let plan = EvidencePlan {
+            pass_seconds: 16,
+            working_bytes: 20 * MIB,
+            stream_kib: 40,
+            compact_kib: 16,
+            events: 80,
+        };
+        let free = crate::preflight::MIN_FREE_BYTES + plan.cost(3, 48).output;
+        let check = |cycles, logged, now, free| {
+            plan.check_next(cycles, Duration::from_secs(32), logged, 64 * MIB, now, free)
+        };
+        assert!(check(2, 0, 40 * MIB, Some(free)).is_ok());
+        assert!(check(2, 0, 40 * MIB, Some(free - 1)).is_err());
+        assert!(check(2, 0, 40 * MIB, None).is_err());
+        assert!(check(2, 0, 30 * MIB, Some(free)).is_err());
+        assert!(check(2, 0, 0, Some(free)).is_err());
+        // Excess events can consume the original reservation even when
+        // memory becomes more plentiful later in the run.
+        assert!(check(2, 12 * MIB, 256 * MIB, Some(u64::MAX)).is_err());
+        assert!(check(100, 0, 256 * MIB, Some(u64::MAX)).is_err());
+        assert!(check(2, 0, 256 * MIB, Some(u64::MAX)).is_ok());
+    }
+
+    #[test]
+    fn target_may_expire_before_the_minimum_number_of_passes() {
+        let plan = EvidencePlan {
+            pass_seconds: 70,
+            ..EvidencePlan::default()
+        };
+        assert_eq!(pass_count(Duration::from_secs(120), 0), 2);
+        assert_eq!(
+            plan.project(Duration::from_secs(120)).memory,
+            plan.cost(2, 140).memory
+        );
+        assert_eq!(
+            plan.project(Duration::from_secs(200)).memory,
+            plan.cost(2, 200).memory
+        );
+    }
+}

@@ -47,7 +47,7 @@ enum Record<'a> {
 
 // An offline working-set limit, independent of any future HTTP upload policy.
 // Limit the actual read as well, even if a file grows after the metadata check.
-const MAX_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_BYTES: u64 = darcbench_report::transfer::MAX_RESCORE_BYTES;
 
 fn read_bundle(path: &Path) -> Result<Bundle, Rejection> {
     let meta = path.metadata().map_err(|_| Rejection::Unreadable)?;

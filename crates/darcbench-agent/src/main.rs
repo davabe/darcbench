@@ -7,6 +7,7 @@ mod artifacts;
 mod cli;
 mod config;
 mod connected;
+mod evidence_cost;
 mod external;
 mod follow;
 mod index;
