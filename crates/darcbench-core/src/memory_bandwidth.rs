@@ -2062,9 +2062,15 @@ mod tests {
     #[test]
     fn measurements_are_plausible_and_the_sizing_decision_is_recorded() {
         let module = MemoryBandwidth::new();
-        let output = module
-            .run(&fast_params(), &NullReporter::default())
-            .expect("run");
+        let mut params = fast_params();
+        // The constrained fixture fits in many shared last-level caches.
+        // Exercise a 128 MiB stream when testing the optimized speed ratio.
+        // Keep the same cache buffer, schedule, worker count and threshold.
+        if !cfg!(debug_assertions) {
+            params.facts.last_level_cache_bytes = Some(32 << 20);
+            params.facts.available_bytes = Some(1536 << 20);
+        }
+        let output = module.run(&params, &NullReporter::default()).expect("run");
 
         // A latency of a fraction of a nanosecond would mean the chase never
         // left L1 - which is exactly the failure this module exists to avoid.
@@ -2099,6 +2105,11 @@ mod tests {
 
         let cliff = output.context["cache_cliff"].as_f64().expect("cliff");
         assert!(cliff > 0.0 && cliff.is_finite());
+        let cached = output.metric_value("cache_read.single").expect("cached");
+        let streamed = output
+            .metric_value("sequential_read.single")
+            .expect("streamed");
+        assert_eq!(cliff.to_bits(), (cached / streamed).to_bits());
 
         // Whether a cache-resident scan actually *is* faster is a property of
         // the hardware that only shows through an optimised build: unoptimised,
@@ -2109,10 +2120,12 @@ mod tests {
         if cfg!(debug_assertions) {
             println!("skipping the cache-cliff assertion: debug build, cliff was {cliff:.2}x");
         } else {
+            assert_eq!(single, 128 << 20);
+            assert_eq!(cache, 64 << 10);
             assert!(
                 cliff >= 1.0,
-                "a cache-resident scan should not be slower than the same scan from DRAM; \
-                 cliff was {cliff:.2}x"
+                "the cache scan ({cached:.1} MiB/s) was slower than the 128 MiB stream \
+                 ({streamed:.1} MiB/s), ratio {cliff:.2}x"
             );
         }
     }
