@@ -69,9 +69,10 @@ function evidence(row) {
     ', Web latencies ' + count(row.webLatencies) + '.';
   const idle = ' Web capacity windows with no requests dispatched · ' + count(row.idleWebWindows) + '.';
   const cpu = ' Reported CPU allocation gaps · ' + count(row.cpuAllocationGaps) + '.';
+  const inventory = ' Other relevant inventory gaps · ' + count(row.systemInventoryGaps) + '.';
   const storage = ' Storage attempts without a verified device · ' + count(row.storageTargets) +
     '. QD1 p99 series below 100 operations per repetition · ' + count(row.shortStorageTails) + '.';
-  return metrics + slots + facts + changed + cpu + storage + unresolved + idle;
+  return metrics + slots + facts + changed + cpu + inventory + storage + unresolved + idle;
 }
 function paper(left, right) {
   const selected = compare ? [left, right] : [left];

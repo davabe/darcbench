@@ -1582,7 +1582,13 @@ fn verify(
                 );
                 if counts.cpu_allocation_gaps > 0 {
                     println!(
-                        "  CPU allocation   quota or affinity unavailable, comparisons uncertain"
+                        "  CPU allocation   quota, affinity or worker count unavailable, comparisons uncertain"
+                    );
+                }
+                if counts.system_inventory_gaps > 0 {
+                    println!(
+                        "  inventory        {} other system fields unavailable for comparison",
+                        counts.system_inventory_gaps
                     );
                 }
                 if counts.empty_web_capacity_windows > 0 {

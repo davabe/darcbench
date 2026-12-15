@@ -364,13 +364,16 @@ checked=json.load(open('$STATE/audit.json'))
 assert checked['signature_valid'] and checked['scores_recomputed_match']
 assert checked['score_card_matched'] and checked['score_card_mismatch_field'] is None
 unobserved=json.load(open('$STATE/doctor.json'))['memory_plan']['cache_domains'] is None
-storage=next(m for m in json.load(open('$RUN_DIR/bundle.json'))['modules'] if m['module']['id']=='storage.mixed')
+quick_bundle=json.load(open('$RUN_DIR/bundle.json'))
+storage=next(m for m in quick_bundle['modules'] if m['module']['id']=='storage.mixed')
+gaps={g['field'] for g in quick_bundle['environment']['gaps']}
 mount=storage['context']['scratch_mount']
 assert checked['evidence']==dict(consistent=True, sampled_metrics=33, summary_only_metrics=0,
     contract_checked_modules=3, unknown_contract_modules=0, missing_comparability_records=int(unobserved)+int(mount is None),
     unresolved_storage_targets=int(mount is None or mount['device'] is None),
     undersampled_storage_tails=0,
     changed_comparability_modules=0, cpu_allocation_gaps=0, unresolved_storage_tails=0, unresolved_cache_latencies=0,
+    system_inventory_gaps=int('storage.devices' in gaps),
     unresolved_network_paths=0, empty_web_capacity_windows=0, unresolved_web_latencies=0, incomplete_modules=0,
     unattempted_modules=0), checked['evidence']
 log=checked['event_log']

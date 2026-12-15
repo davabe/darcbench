@@ -1591,7 +1591,12 @@ fn comparison_evidence_gaps(
     }
     if counts.cpu_allocation_gaps != 0 {
         unknown.push(format!(
-            "The {side} could not establish CPU quota or affinity."
+            "The {side} could not establish CPU quota, affinity or worker count."
+        ));
+    }
+    if counts.system_inventory_gaps != 0 {
+        unknown.push(format!(
+            "The {side} has gaps in the system inventory needed by the measured modules."
         ));
     }
     if counts.unresolved_storage_targets != 0 {
@@ -2660,6 +2665,7 @@ mod tests {
         let counts = darcbench_report::EvidenceCounts {
             contract_checked_modules: 4,
             cpu_allocation_gaps: 2,
+            system_inventory_gaps: 1,
             unresolved_storage_targets: 1,
             undersampled_storage_tails: 1,
             unresolved_storage_tails: 1,
@@ -2673,8 +2679,12 @@ mod tests {
         assert!(conflicts
             .iter()
             .any(|message| message.contains("100 operations")));
-        assert_eq!(gaps.len(), 2);
-        assert!(gaps[0].contains("CPU quota") && gaps[1].contains("scratch device"));
+        assert_eq!(gaps.len(), 3);
+        assert!(
+            gaps[0].contains("CPU quota")
+                && gaps[1].contains("system inventory")
+                && gaps[2].contains("scratch device")
+        );
         let common = BTreeMap::from([("threads".into(), 2.into())]);
         let mut current = common.clone();
         current.insert("cache_domains".into(), serde_json::json!({}));

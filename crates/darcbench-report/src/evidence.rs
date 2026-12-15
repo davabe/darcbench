@@ -45,6 +45,8 @@ pub struct EvidenceCounts {
     /// Distinct CPU allocation reads explicitly marked unavailable.
     /// Older inventories may lack evidence of a read in either direction.
     pub cpu_allocation_gaps: usize,
+    /// Other distinct inventory gaps relevant to the measured modules.
+    pub system_inventory_gaps: usize,
     /// Storage results without a verified binding to a visible block extent.
     pub unresolved_storage_targets: usize,
     /// Distinct QD1 p99 series below the 100 operation floor in any pass.
@@ -79,6 +81,7 @@ impl EvidenceCounts {
             && self.missing_comparability_records == 0
             && self.changed_comparability_modules == 0
             && self.cpu_allocation_gaps == 0
+            && self.system_inventory_gaps == 0
             && self.unresolved_storage_targets == 0
             && self.undersampled_storage_tails == 0
             && self.unresolved_storage_tails == 0
@@ -156,6 +159,7 @@ pub(crate) fn check_bundle(
     counts.missing_comparability_records = coverage.missing_records;
     counts.changed_comparability_modules = coverage.changed.len();
     counts.cpu_allocation_gaps = coverage.cpu_allocation_gaps;
+    counts.system_inventory_gaps = coverage.system_inventory_gaps;
     counts.unresolved_storage_targets = coverage.unresolved_storage_targets;
     counts.undersampled_storage_tails = coverage.undersampled_tails.len();
     counts.unresolved_storage_tails = coverage.unresolved_tails.len();
@@ -182,6 +186,7 @@ pub(crate) fn check_bundle(
 pub(crate) struct ComparisonCoverage<'a> {
     pub missing_records: usize,
     pub cpu_allocation_gaps: usize,
+    pub system_inventory_gaps: usize,
     pub unresolved_storage_targets: usize,
     pub incomplete: BTreeSet<&'a str>,
     pub changed: BTreeSet<&'a str>,
@@ -317,12 +322,30 @@ pub(crate) fn comparison_coverage(
     // Allocation is shared by the whole plan. Count explicit inventory
     // gaps once. A missing historical field alone says nothing about a
     // failed read, and a valid workload fingerprint cannot resolve one.
-    let cpu_allocation_gaps = ["platform.cgroup_cpu_limit", "cpu.affinity_cpu_ids"]
-        .into_iter()
-        .filter(|&field| bundle.environment.gaps.iter().any(|g| g.field == field))
-        .count();
+    let missing = |field: &str| bundle.environment.gaps.iter().any(|g| g.field == field);
+    let count = |fields: &[&str]| fields.iter().filter(|field| missing(field)).count();
+    let cpu_allocation_gaps = count(&[
+        "platform.cgroup_cpu_limit",
+        "cpu.affinity_cpu_ids",
+        "cpu.logical_cpus",
+    ]);
+    let shared = count(&[
+        "platform.kernel_release",
+        "cpu.proc_stat_cpu_count",
+        "memory",
+        "memory.available_bytes",
+    ]) + usize::from(
+        bundle.environment.platform.cgroup_mem_unresolved
+            || missing("platform.cgroup_mem_available_bytes"),
+    );
+    // A diskless guest can still measure CPU. Limit subsystem-specific
+    // uncertainty to plans that actually obtained metrics for that subsystem.
+    let mut scoped = std::collections::BTreeSet::new();
+    let missing_disk = missing("storage.devices");
+    let missing_nic = missing("network.interfaces");
     let mut coverage = ComparisonCoverage {
         cpu_allocation_gaps,
+        system_inventory_gaps: shared,
         ..Default::default()
     };
     let mut observed = std::collections::BTreeMap::new();
@@ -334,7 +357,12 @@ pub(crate) fn comparison_coverage(
             continue;
         }
         let id = module.module.id.as_str();
-        if cpu_allocation_gaps != 0 {
+        let affected =
+            (missing_disk && id == "storage.mixed") || (missing_nic && id == "network.transfer");
+        if affected && scoped.insert(id) {
+            coverage.system_inventory_gaps += 1;
+        }
+        if cpu_allocation_gaps != 0 || shared != 0 || affected {
             coverage.incomplete.insert(id);
         }
         if id == "storage.mixed" {
@@ -3886,6 +3914,89 @@ pub(crate) mod io_tests {
     }
 
     #[test]
+    fn inventory_gaps_count_distinct_relevant_fields_once_per_run() {
+        let mut b = comparable_cycles();
+        b.environment.gaps.clear();
+        for field in [
+            "platform.kernel_release",
+            "cpu.proc_stat_cpu_count",
+            "memory.available_bytes",
+            "platform.cgroup_mem_available_bytes",
+            "storage.devices",
+            "storage.devices",
+            "network.interfaces",
+            "software.listening_tcp_ports",
+            "future.agent",
+        ] {
+            b.environment.gaps.push(darcbench_inventory::Gap {
+                field: field.into(),
+                reason: "fixture".into(),
+            });
+        }
+        b.environment.platform.cgroup_mem_unresolved = true;
+        let coverage = comparison_coverage(&b).unwrap();
+        assert_eq!(coverage.system_inventory_gaps, 5);
+        assert_eq!(coverage.cpu_allocation_gaps, 0);
+
+        let mut historical: crate::Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        historical.environment.gaps.clear();
+        let initial = comparison_coverage(&historical)
+            .unwrap()
+            .system_inventory_gaps;
+        historical.environment.gaps.push(darcbench_inventory::Gap {
+            field: "network.interfaces".into(),
+            reason: "fixture".into(),
+        });
+        assert_eq!(
+            comparison_coverage(&historical)
+                .unwrap()
+                .system_inventory_gaps,
+            initial + 1
+        );
+    }
+
+    #[test]
+    fn missing_inventory_withholds_only_the_relevant_cycle_contrasts() {
+        let mut b = comparable_cycles();
+        let key = crate::AgentKey::generate().unwrap();
+        b.environment.gaps.clear();
+        b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+        let mut add = |name: &str| {
+            b.environment.gaps.push(darcbench_inventory::Gap {
+                field: name.into(),
+                reason: "fixture".into(),
+            });
+            b.sign(&key).unwrap();
+            let checked = crate::verify_offline(&b);
+            assert_eq!(checked.recomputation_matched, Some(true));
+            let coverage = checked.evidence.unwrap();
+            let report = crate::performance_diagnostics(&b);
+            let retained = |prefix: &str| {
+                report
+                    .metrics
+                    .iter()
+                    .any(|m| m.key.starts_with(prefix) && m.retention.is_some())
+            };
+            (
+                coverage.comparison_facts_checked(),
+                retained("cpu.mixed/"),
+                retained("storage.mixed/"),
+                report.aggregate_retention.is_some(),
+            )
+        };
+        assert_eq!(add("network.interfaces"), (true, true, true, true));
+        assert_eq!(
+            add("software.listening_tcp_ports"),
+            (true, true, true, true)
+        );
+        assert_eq!(add("storage.devices"), (false, true, false, false));
+        assert_eq!(add("platform.kernel_release"), (false, false, false, false));
+    }
+
+    #[test]
     fn matching_fingerprints_cannot_establish_an_explicitly_unknown_cpu_allocation() {
         let mut b = comparable_cycles();
         // The historical CPU guard permits this case. A current storage
@@ -3901,6 +4012,7 @@ pub(crate) mod io_tests {
             ("platform.cgroup_cpu_limit", 1),
             ("cpu.affinity_cpu_ids", 2),
             ("cpu.affinity_cpu_ids", 2),
+            ("cpu.logical_cpus", 3),
         ] {
             b.environment.gaps.push(darcbench_inventory::Gap {
                 field: field.into(),

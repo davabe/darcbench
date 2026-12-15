@@ -67,6 +67,7 @@ fn all_six_signatures_survive_and_the_two_models_stay_separate() {
             .evidence
             .expect("evidence");
         assert_eq!(row["cpu_allocation_gaps"], evidence.cpu_allocation_gaps);
+        assert_eq!(row["system_inventory_gaps"], evidence.system_inventory_gaps);
         assert_eq!(
             row["unresolved_storage_targets"],
             evidence.unresolved_storage_targets

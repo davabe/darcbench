@@ -24,6 +24,7 @@ SELECT jsonb_build_object(
             'missing_comparability_records', (result->>'missing_comparability_records')::bigint,
             'changed_comparability_modules', (result->>'changed_comparability_modules')::bigint,
             'cpu_allocation_gaps', (result->>'cpu_allocation_gaps')::bigint,
+            'system_inventory_gaps', (result->>'system_inventory_gaps')::bigint,
             'incomplete_modules', (result->>'incomplete_modules')::bigint,
             'unattempted_modules', (result->>'unattempted_modules')::bigint,
             'unresolved_storage_targets', (result->>'unresolved_storage_targets')::bigint,

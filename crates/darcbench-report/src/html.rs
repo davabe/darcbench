@@ -367,9 +367,15 @@ pub fn render(bundle: &Bundle) -> String {
         }
         if counts.cpu_allocation_gaps != 0 {
             html.push_str(
-                "<p class=\"note\">CPU quota or affinity could not be established.
-                Comparisons involving this run are uncertain.</p>",
+                "<li>CPU quota, affinity or worker count could not be established.
+                Comparisons involving this run are uncertain.</li>",
             );
+        }
+        if counts.system_inventory_gaps != 0 {
+            html.push_str(&format!(
+                "<li>Other inventory fields unavailable for comparison &middot; {}. See Environment.</li>",
+                counts.system_inventory_gaps,
+            ));
         }
         if counts.unresolved_web_latencies != 0 {
             html.push_str(&format!(
