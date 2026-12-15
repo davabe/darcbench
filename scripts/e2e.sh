@@ -225,6 +225,23 @@ for c in s['categories']:
 assert 'factor ×{:.4f}'.format(s['stability_multiplier']) in text
 assert ('Weak-link cap applied.' in text)==s['weak_link_applied']
 "
+pycheck "rendered medians, extrema and intervals retain their recorded order" "
+import json, re
+b=json.load(open('$RUN_DIR/bundle.json'))
+metrics=[m for module in b['modules'] for m in module['metrics']]
+text=open('$RUN_DIR/report.html',encoding='utf-8').read()
+tables=re.findall('<table class=\"metrics\">(.*?)</table>',text,re.S)
+rows=[re.findall('<td[^>]*>(.*?)</td>',row,re.S) for table in tables
+      for row in re.findall('<tr>(<td>.*?)</tr>',table,re.S)]
+assert len(metrics)==len(rows)>0
+for m,(key,value,unit,n,cv,lo,hi,ci,evidence) in zip(metrics,rows):
+    assert key==m['key'] and int(n)==m['summary']['n']
+    raw=[m['value'],m['summary']['min'],m['summary']['max']]+list(m['summary'].get('ci95') or [])
+    printed=[float(value),float(lo),float(hi)]+([] if ci=='-' else list(map(float,ci.split(' - '))))
+    assert len(printed)==len(raw)
+    assert all(abs(a-b)<=0.001*abs(a) for a,b in zip(raw,printed)),(key,raw,printed)
+    assert all((a<c)==(b<d) for a,b in zip(raw,printed) for c,d in zip(raw,printed)),(key,raw,printed)
+"
 if grep -qE 'https?://' "$RUN_DIR/report.html"; then
   bad "report references an external URL"
 else
