@@ -67,7 +67,8 @@ function evidence(row) {
     ', cache latencies ' + count(row.cacheLatencies) + ', network paths ' + count(row.networkPaths) +
     ', Web latencies ' + count(row.webLatencies) + '.';
   const idle = ' Web capacity windows with no requests dispatched · ' + count(row.idleWebWindows) + '.';
-  return metrics + slots + facts + changed + unresolved + idle;
+  const cpu = ' Reported CPU allocation gaps · ' + count(row.cpuAllocationGaps) + '.';
+  return metrics + slots + facts + changed + cpu + unresolved + idle;
 }
 function paper(left, right) {
   const selected = compare ? [left, right] : [left];

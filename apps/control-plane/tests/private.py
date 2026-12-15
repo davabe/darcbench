@@ -66,6 +66,7 @@ def check_snapshot(row, job):
         "unknown": "unknown_contract_modules",
         "unverified": "missing_comparability_records",
         "changed": "changed_comparability_modules",
+        "cpuAllocationGaps": "cpu_allocation_gaps",
         "incomplete": "incomplete_modules",
         "unattempted": "unattempted_modules",
         "storageTails": "unresolved_storage_tails",

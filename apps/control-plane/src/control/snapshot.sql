@@ -23,6 +23,7 @@ SELECT jsonb_build_object(
             'unknown_contract_modules', (result->>'unknown_contract_modules')::bigint,
             'missing_comparability_records', (result->>'missing_comparability_records')::bigint,
             'changed_comparability_modules', (result->>'changed_comparability_modules')::bigint,
+            'cpu_allocation_gaps', (result->>'cpu_allocation_gaps')::bigint,
             'incomplete_modules', (result->>'incomplete_modules')::bigint,
             'unattempted_modules', (result->>'unattempted_modules')::bigint,
             'unresolved_storage_tails', (result->>'unresolved_storage_tails')::bigint,

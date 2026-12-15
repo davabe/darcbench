@@ -66,6 +66,7 @@ fn all_six_signatures_survive_and_the_two_models_stay_separate() {
         let evidence = darcbench_report::verify_offline(&bundle)
             .evidence
             .expect("evidence");
+        assert_eq!(row["cpu_allocation_gaps"], evidence.cpu_allocation_gaps);
         assert_eq!(
             row["unresolved_storage_tails"],
             evidence.unresolved_storage_tails
