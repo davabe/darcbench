@@ -63,6 +63,9 @@ fn state_class(state: ResultState) -> &'static str {
 pub fn render(bundle: &Bundle) -> String {
     let mut html = String::with_capacity(16 * 1024);
     html.push_str(HEAD);
+    // A report can be regenerated from a file long after the run. A recorded
+    // verdict or the presence of a signature alone does not verify that file.
+    let checked = crate::verify_offline(bundle);
 
     // --- header -----------------------------------------------------------
     html.push_str(&format!(
@@ -81,16 +84,23 @@ pub fn render(bundle: &Bundle) -> String {
     ));
 
     // --- calibration banner ------------------------------------------------
-    if bundle.scores.uncalibrated {
+    if checked.verdict.state == ResultState::Invalid {
         html.push_str(
+            r#"<div class="banner warn-banner"><strong>Invalid result.</strong>
+            The figures below are retained for inspection only. See the local verification findings.</div>"#,
+        );
+    }
+    if bundle.scores.uncalibrated {
+        html.push_str(&format!(
             r#"<div class="banner">
   <strong>Provisional scores.</strong> The DARCBench scoring model
-  (<code>dbs/0.2.0-dev</code>) has not yet been calibrated against a physical
-  DARC-REF-1 reference machine. The reference values are declared targets, not
-  measurements. Raw metrics below are real; the scores derived from them are
-  development output and are not comparable with any future calibrated release.
+  (<code>{model}</code>) has not yet been calibrated against a physical
+  <code>{reference}</code> reference machine. These scores use provisional targets.
+  Use them for diagnosis only. They cannot be ranked or compared with a calibrated release.
 </div>"#,
-        );
+            model = escape(&bundle.scores.scoring_model),
+            reference = escape(&bundle.scores.reference_profile),
+        ));
     }
 
     // --- score summary -----------------------------------------------------
@@ -102,15 +112,13 @@ pub fn render(bundle: &Bundle) -> String {
     <div class="note">{tnote}</div>
   </div>
   <div class="grid">"#,
-        tclass = state_class(bundle.verdict.state),
+        tclass = state_class(checked.verdict.state),
         total = fmt_score(bundle.scores.total),
-        tnote = if bundle.scores.total_is_standard {
-            "standard profile".to_string()
-        } else {
-            format!(
-                "not a standard total &mdash; {} required categor(y|ies) missing",
-                bundle.scores.missing_required_categories.len()
-            )
+        tnote = match bundle.scores.missing_required_categories.len() {
+            0 if bundle.scores.total_is_standard => "All required categories measured".to_string(),
+            0 => "Custom workload".to_string(),
+            1 => "1 required category missing".to_string(),
+            n => format!("{n} required categories missing"),
         },
     ));
 
@@ -129,7 +137,7 @@ pub fn render(bundle: &Bundle) -> String {
         };
         html.push_str(&format!(
             r#"<div class="card"><div class="label">{label}</div><div class="value">{score}</div>
-               <div class="note">{n} metric(s) &middot; weight {w:.0}%</div>{basket}</div>"#,
+               <div class="note">{n} metric(s) &middot; nominal weight {w:.0}%</div>{basket}</div>"#,
             label = escape(&category.label),
             score = fmt_score(Some(category.score)),
             n = category.metric_count,
@@ -183,13 +191,14 @@ pub fn render(bundle: &Bundle) -> String {
         };
         html.push_str(&format!(
             r#"<section><h2>Sustained performance</h2>
-            <div class="{banner}"><strong>{cause}</strong> {explanation}</div>
+            <details class="{banner}"><summary>Interpretation recorded by the original agent</summary>
+            <p>These observations alone cannot establish a cause. An aggregate can also hide
+            losses in individual metrics.</p><strong>{cause}</strong> {explanation}</details>
             <table><tbody>
             <tr><th>Retention</th><td>{retention:.1}% of the opening figure</td></tr>
-            <tr><th>Cycles completed</th><td>{cycles}</td></tr>
+            <tr><th>Cycles in retention</th><td>{cycles}</td></tr>
             <tr><th>Scored from</th><td>cycle {scored} (the last complete one)</td></tr>
-            <tr><th>Steal time</th><td>{steal_open:.1}% at the start, {steal_close:.1}% at the end
-                (± {steal_sd:.1} points)</td></tr>
+            <tr><th>Steal time</th><td>{steal}</td></tr>
             <tr><th>Clock change</th><td>{freq}</td></tr>
             <tr><th>Temperature change</th><td>{temp}</td></tr>
             </tbody></table>"#,
@@ -198,34 +207,38 @@ pub fn render(bundle: &Bundle) -> String {
             retention = sustained.retention * 100.0,
             cycles = sustained.cycles,
             scored = sustained.scored_cycle,
-            steal_open = diagnosis.evidence.steal_pct_opening,
-            steal_close = diagnosis.evidence.steal_pct_closing,
-            steal_sd = diagnosis.evidence.steal_pct_stddev,
+            steal = if diagnosis.evidence.samples == 0 || diagnosis.evidence.steal_windows_available == Some(false) {
+                "Insufficient telemetry".to_string()
+            } else {
+                format!("{:.1}% at the start, {:.1}% at the end, standard deviation {:.1} points",
+                    diagnosis.evidence.steal_pct_opening,
+                    diagnosis.evidence.steal_pct_closing,
+                    diagnosis.evidence.steal_pct_stddev)
+            },
             freq = diagnosis
                 .evidence
                 .frequency_drop
                 .map(|d| format!("{:+.1}%", -d * 100.0))
-                .unwrap_or_else(|| "not exposed by this host".into()),
+                .unwrap_or_else(|| "Insufficient frequency observations".into()),
             temp = diagnosis
                 .evidence
                 .temperature_rise_c
                 .map(|t| format!("{t:+.0} C"))
-                .unwrap_or_else(|| "no sensor".into()),
+                .unwrap_or_else(|| "Insufficient temperature observations".into()),
         ));
 
-        // Which subsystem lost the most. An aggregate that fell 20% says the
-        // machine got slower; this says whether it was the disk.
-        let mut worst: Vec<(&String, &f64)> = sustained.by_metric.iter().collect();
-        worst.sort_by(|a, b| a.1.total_cmp(b.1));
-        html.push_str("<h3>Retention by metric</h3><table><tbody>");
-        for (key, value) in worst.iter().take(8) {
+        if let Some((key, value)) = sustained.worst_metric() {
             html.push_str(&format!(
-                "<tr><th>{}</th><td>{:.0}%</td></tr>",
+                "<p>Lowest recorded retention &middot; <code>{}</code> {:.0}%</p>",
                 escape(key),
-                *value * 100.0
+                value * 100.0
             ));
         }
-        html.push_str("</tbody></table></section>");
+        html.push_str("</section>");
+    }
+
+    if checked.evidence.is_ok() && (!bundle.modules.is_empty() || !bundle.run.modules.is_empty()) {
+        render_diagnostics(&mut html, &crate::performance_diagnostics(bundle));
     }
 
     if let Some(reason) = &bundle.run.stopped_because {
@@ -268,18 +281,39 @@ pub fn render(bundle: &Bundle) -> String {
 
     // --- verdict -----------------------------------------------------------
     html.push_str(&format!(
-        r#"<section><h2>Result state</h2><p class="state {cls}">{state:?}</p><ul class="reasons">"#,
-        cls = state_class(bundle.verdict.state),
-        state = bundle.verdict.state,
+        r#"<section><h2>Local verification</h2><p class="state {cls}">{state:?}</p><ul class="reasons">"#,
+        cls = state_class(checked.verdict.state),
+        state = checked.verdict.state,
     ));
-    if bundle.verdict.reasons.is_empty() {
+    if checked.verdict.reasons.is_empty() {
         html.push_str("<li>No findings.</li>");
     }
-    for reason in &bundle.verdict.reasons {
+    for reason in &checked.verdict.reasons {
         html.push_str(&format!("<li>{}</li>", escape(&format!("{reason:?}"))));
     }
+    if let Some(field) = &checked.mismatch_field {
+        html.push_str(&format!(
+            "<li>Mismatch in <code>{}</code></li>",
+            escape(field)
+        ));
+    }
+    if let Ok(counts) = checked.evidence {
+        html.push_str(&format!(
+            "<li>{} metric summaries checked against samples. {} summaries without retained samples.</li>
+            <li>Module coverage across all passes &middot; {} contracts checked, {} unknown,
+            {} incomplete attempts, {} skipped or unstarted. An unknown contract permits
+            general consistency checks only.</li>
+            <li>{} completed or degraded modules lack verified comparison facts.</li>",
+            counts.sampled_metrics, counts.summary_only_metrics,
+            counts.contract_checked_modules, counts.unknown_contract_modules,
+            counts.incomplete_modules, counts.unattempted_modules,
+            counts.missing_comparability_records,
+        ));
+    }
     html.push_str(&format!(
-        "</ul><p class=\"note\">Validator {}</p></section>",
+        "</ul><p class=\"note\">Checked with {}. The bundle records {:?} under {}.</p></section>",
+        escape(&checked.verdict.validator_version),
+        bundle.verdict.state,
         escape(&bundle.verdict.validator_version)
     ));
 
@@ -382,14 +416,29 @@ pub fn render(bundle: &Bundle) -> String {
 
     // --- raw metrics ---------------------------------------------------------
     html.push_str("<section><h2>Raw measurements</h2>");
+    if bundle
+        .modules
+        .iter()
+        .flat_map(|m| &m.metrics)
+        .any(|m| m.summary.ci95.is_some())
+    {
+        html.push_str(
+            r#"<p class="note">Read median intervals as descriptive ranges.
+            Nominal 95% coverage for the exact interval assumes a fixed sample size
+            and independent, identically distributed observations. Adaptive sampling
+            can change the sample size. Older bundles used an approximation.</p>"#,
+        );
+    }
+    let cycling = bundle.scores.sustained.is_some() || bundle.modules.iter().any(|m| m.cycle != 0);
     for module in &bundle.modules {
         html.push_str(&format!(
-            r#"<h3>{id} <span class="ver">v{ver}</span> <span class="badge">{status:?}</span></h3>
+            r#"<h3>{id} <span class="ver">v{ver}{cycle}</span> <span class="badge">{status:?}</span></h3>
             <table class="metrics"><thead><tr>
             <th>Metric</th><th>Median</th><th>Unit</th><th>n</th><th>CV</th>
-            <th>Min</th><th>Max</th><th>95% CI</th></tr></thead><tbody>"#,
+            <th>Min</th><th>Max</th><th>Median interval</th><th>Evidence</th></tr></thead><tbody>"#,
             id = escape(module.module.id.as_str()),
             ver = escape(&module.module.version),
+            cycle = if cycling { format!(" &middot; cycle {}", module.cycle) } else { String::new() },
             status = module.status,
         ));
         for metric in &module.metrics {
@@ -397,7 +446,7 @@ pub fn render(bundle: &Bundle) -> String {
                 "<tr><td>{key}</td><td class=\"num\">{value:.2}</td><td>{unit}</td>\
                  <td class=\"num\">{n}</td><td class=\"num\">{cv}</td>\
                  <td class=\"num\">{min:.2}</td><td class=\"num\">{max:.2}</td>\
-                 <td class=\"num\">{ci}</td></tr>",
+                 <td class=\"num\">{ci}</td><td>{evidence}</td></tr>",
                 key = escape(&metric.key),
                 value = metric.value,
                 unit = escape(&metric.unit),
@@ -412,8 +461,13 @@ pub fn render(bundle: &Bundle) -> String {
                 ci = metric
                     .summary
                     .ci95
-                    .map(|(lo, hi)| format!("{lo:.1} - {hi:.1}"))
+                    .map(|(lo, hi)| format!("{lo:.3} - {hi:.3}"))
                     .unwrap_or_else(|| "-".into()),
+                evidence = if metric.samples.is_empty() {
+                    "Summary only"
+                } else {
+                    "Samples retained"
+                },
             ));
         }
         html.push_str("</tbody></table>");
@@ -436,32 +490,71 @@ pub fn render(bundle: &Bundle) -> String {
 
     // --- telemetry ------------------------------------------------------------
     let t = &bundle.telemetry;
+    let available = |count: Option<usize>, value: String| {
+        if t.samples == 0 || count == Some(0) {
+            return "unavailable".to_string();
+        }
+        match count {
+            Some(n) if n < t.samples => format!("{value} ({n} valid ticks)"),
+            _ => value,
+        }
+    };
+    let cgroup = t.cgroup_cpu.as_ref().filter(|group| group.elapsed_usec > 0).map(|group| {
+        let periods = match (group.throttled_periods, group.periods) {
+            (Some(n), Some(total)) => format!("{n} of {total} periods"),
+            _ => "unavailable".to_string(),
+        };
+        let duration = group.throttled_usec.map(|n| format!("{:.3} s", n as f64 / 1e6))
+            .unwrap_or_else(|| "unavailable".into());
+        format!("<tr><th>Mean cgroup CPU use</th><td>{:.2} CPU equivalents over {:.2} s ({} intervals). Includes all members of the subtree.</td></tr>\
+                 <tr><th>Cgroup throttling</th><td>{periods}. Aggregate kernel time {duration}.</td></tr>",
+                 group.usage_usec as f64 / group.elapsed_usec as f64, group.elapsed_usec as f64 / 1e6, group.intervals)
+    }).unwrap_or_default();
     html.push_str(&format!(
         r#"<section><h2>Telemetry during the run</h2><table><tbody>
         <tr><th>Samples</th><td>{samples}</td></tr>
-        <tr><th>Mean CPU busy</th><td>{busy:.1}%</td></tr>
-        <tr><th>Peak CPU used by other work</th><td>{external:.1}% of the machine, excluding this benchmark</td></tr>
-        <tr><th>Mean / peak CPU steal</th><td>{steal_mean:.2}% / {steal_max:.2}%</td></tr>
-        <tr><th>Mean I/O wait</th><td>{iowait:.2}%</td></tr>
+        <tr><th>Mean CPU busy</th><td>{busy}</td></tr>
+        <tr><th>Peak CPU used by other work</th><td>{external}</td></tr>
+        <tr><th>Mean / peak CPU steal</th><td>{steal}</td></tr>
+        <tr><th>Mean I/O wait</th><td>{iowait}</td></tr>
+        {cgroup}
         <tr><th>Peak load1</th><td>{load:.2}</td></tr>
         <tr><th>Peak swap used</th><td>{swap} MiB</td></tr>
-        <tr><th>CPU frequency drift</th><td>{drift}</td></tr>
+        <tr><th>Reported CPU frequency drift</th><td>{drift}</td></tr>
         <tr><th>Peak CPU temperature</th><td>{temp}</td></tr>
+        <tr><th>Minimum CPU thermal margin</th><td>{margin}</td></tr>
         </tbody></table></section>"#,
         samples = t.samples,
-        busy = t.cpu_busy_pct_mean,
-        // Spelled out in the row rather than left as a bare percentage: the
-        // number only means anything once the reader knows it excludes the
-        // benchmark itself.
-        external = t.cpu_external_busy_pct_max,
-        steal_mean = t.cpu_steal_pct_mean,
-        steal_max = t.cpu_steal_pct_max,
-        iowait = t.cpu_iowait_pct_mean,
+        margin = match (t.cpu_critical_margin_c_min, t.cpu_critical_margin_samples) {
+            (Some(margin), Some(count)) if count > 0 => format!(
+                "{margin:.1} &deg;C to the paired critical limit. {count}/{} samples.{}",
+                t.samples,
+                if t.cpu_critical_margin_partial {
+                    " Partial sensor coverage."
+                } else {
+                    ""
+                }
+            ),
+            _ => "unavailable".into(),
+        },
+        busy = available(t.cpu_samples, format!("{:.1}%", t.cpu_busy_pct_mean)),
+        external = available(
+            t.cpu_external_samples,
+            format!(
+                "{:.1}% of visible CPU capacity, excluding measured process time",
+                t.cpu_external_busy_pct_max
+            )
+        ),
+        steal = available(
+            t.cpu_samples,
+            format!("{:.2}% / {:.2}%", t.cpu_steal_pct_mean, t.cpu_steal_pct_max)
+        ),
+        iowait = available(t.cpu_samples, format!("{:.2}%", t.cpu_iowait_pct_mean)),
         load = t.load1_max,
         swap = t.swap_used_bytes_max / (1024 * 1024),
         drift = t
             .frequency_drop()
-            .map(|d| format!("{:.1}% lower at the end of the run", d * 100.0))
+            .map(|d| format!("{:+.1}% from first to last observation", -d * 100.0))
             .unwrap_or_else(|| "not observable".into()),
         temp = t
             .cpu_temp_c_max
@@ -488,8 +581,13 @@ pub fn render(bundle: &Bundle) -> String {
         ev = bundle.run.event_count,
         sig = match &bundle.signature {
             Some(s) => format!(
-                "{} &middot; key <code>{}</code>",
+                "{} &middot; {} &middot; key <code>{}</code>",
                 escape(&s.algorithm),
+                if checked.signature_valid == Some(true) {
+                    "valid"
+                } else {
+                    "invalid"
+                },
                 escape(&s.key_id)
             ),
             None => "unsigned".to_string(),
@@ -498,6 +596,207 @@ pub fn render(bundle: &Bundle) -> String {
 
     html.push_str(FOOT);
     html
+}
+
+fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics) {
+    let retention = |value: Option<f64>| {
+        value
+            .map(|r| format!("{:.0}%", 100.0 * r))
+            .unwrap_or_else(|| "Unavailable".into())
+    };
+    let factor = |value: Option<f64>| {
+        value
+            .map(|r| format!("{r:.2}×"))
+            .unwrap_or_else(|| "—".into())
+    };
+    let fraction = |a: usize, b: usize| {
+        if b == 0 {
+            "—".to_string()
+        } else {
+            format!("{a}/{b}")
+        }
+    };
+    html.push_str(
+        r#"<section><h2>Performance over time</h2>
+        <p>Retention below 100% means lower performance at the end. The category median
+        gives each comparable metric equal weight. The lowest retention shows a loss
+        that the median can hide. These observations do not change the score.</p>"#,
+    );
+    if report.across_cycles {
+        let comparison = report.retention_cycles.map_or_else(
+            || "No complete-cycle comparison is available.".to_string(),
+            |n| format!("Retention uses the first and last thirds of {n} complete cycles."),
+        );
+        html.push_str(&format!(
+            "<p>{comparison} Spread uses measured cycle medians, including observations from partial cycles.
+            Coverage counts observed medians across {} recorded cycles.</p>", report.observed_cycles
+        ));
+    } else {
+        html.push_str("<p>Short-run retention compares the first and last thirds of positive measured repetitions, with at least two per window and five overall. It cannot establish sustained capacity.</p>");
+    }
+    for module in &report.missing_modules {
+        html.push_str(&format!(
+            "<p>No measurements available for <code>{}</code>.</p>",
+            escape(module)
+        ));
+    }
+    let mut exceptions = report
+        .cycles
+        .iter()
+        .filter(|row| {
+            !row.missing_modules.is_empty()
+                || !row.external_load_modules.is_empty()
+                || !row.failed_modules.is_empty()
+                || !row.cancelled_modules.is_empty()
+        })
+        .peekable();
+    if exceptions.peek().is_some() {
+        let names = |modules: &[String]| {
+            if modules.is_empty() {
+                "—".into()
+            } else {
+                escape(&modules.join(", ")).into_owned()
+            }
+        };
+        html.push_str(
+            r#"<h3>Attempts to review</h3>
+            <p>Cycle numbers start at zero. A cycle can cover the scoring model's
+            observed modules even if a requested module never returned measurements.
+            The external load column records warnings. Unavailable readings cannot
+            rule out contention.</p>
+            <div class="scroll"><table class="metrics"><thead><tr><th>Cycle</th>
+            <th>Observed set complete</th><th>Without results</th><th>Failed</th>
+            <th>Cancelled</th><th>External load</th></tr></thead><tbody>"#,
+        );
+        for row in exceptions {
+            html.push_str(&format!(
+                "<tr><th>{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                row.cycle,
+                if row.complete_for_retention {
+                    "Yes"
+                } else {
+                    "No"
+                },
+                names(&row.missing_modules),
+                names(&row.failed_modules),
+                names(&row.cancelled_modules),
+                names(&row.external_load_modules),
+            ));
+        }
+        html.push_str("</tbody></table></div>");
+    }
+    if !report.categories.is_empty() {
+        html.push_str(
+            r#"<div class="scroll"><table class="metrics"><thead><tr>
+            <th>Category</th><th>Compared</th><th>Median retained</th>
+            <th>Lowest retained</th><th>Metric at minimum</th><th>Spread signals / checked</th>
+            </tr></thead><tbody>"#,
+        );
+        for category in &report.categories {
+            html.push_str(&format!(
+                "<tr><th>{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                category.category.key(),
+                fraction(category.compared_metrics, category.metric_count),
+                retention(category.median_retention),
+                retention(category.worst_retention),
+                escape(category.worst_metric.as_deref().unwrap_or("—")),
+                fraction(category.spread_signals, category.screened_metrics)
+            ));
+        }
+        html.push_str("</tbody></table></div>");
+    }
+    if !report.metrics.is_empty() {
+        html.push_str(
+            r#"<p class="note">Exploratory screens use uncalibrated thresholds.
+            With at least five observations, a middle range of 1.25× or more, or two
+            separated bands, warrants inspection. Neither establishes a cause or a
+            distribution. A dash indicates insufficient data.</p>
+            <details><summary>View each metric and its evidence</summary>
+            <p class="note">Range divides the highest value by the lowest. Middle range drops
+            a quarter from each end by rank, rounded down. Adjacent change is the median
+            larger-to-smaller ratio for consecutive observations. Each separated band
+            contains at least a quarter of the observations and spans at most 1.15×.
+            The gap between bands must reach 1.25×. Metrics without a source-model
+            anchor remain visible here and are excluded from category summaries.</p>
+            <div class="scroll"><table class="metrics"><thead><tr><th>Metric</th>
+            <th>Observations</th><th>Retained</th><th>Range</th><th>Middle range</th>
+            <th>Adjacent change</th><th>Observations to review</th></tr></thead><tbody>"#,
+        );
+        for metric in &report.metrics {
+            let spread = metric.spread.as_ref();
+            let mut notes = Vec::new();
+            if !metric.consistent_series {
+                notes.push("Inconsistent series".to_string());
+            }
+            if metric.category.is_none() {
+                notes.push("Outside category summaries".into());
+            }
+            if let Some(pattern) = spread.and_then(|s| s.separation) {
+                notes.push(match pattern {
+                    crate::Separation::SingleTransition => "Separated bands, one transition".into(),
+                    crate::Separation::RepeatedSwitches => {
+                        "Separated bands, repeated switches".into()
+                    }
+                });
+            } else if spread.is_some_and(|s| s.needs_review()) {
+                notes.push("Wide middle range".into());
+            } else if metric.observations < 5 {
+                notes.push("Too few observations for the spread screen".into());
+            }
+            if report.across_cycles {
+                notes.push(format!(
+                    "Within-cycle signals / checked {}",
+                    fraction(metric.within_cycle_signals, metric.within_cycles_checked)
+                ));
+            }
+            if metric.degraded_cycles > 0 {
+                notes.push(format!(
+                    "Degraded module results {}",
+                    metric.degraded_cycles
+                ));
+            }
+            if metric.summary_only_series > 0 {
+                notes.push(format!(
+                    "Summary only on {} occasions",
+                    metric.summary_only_series
+                ));
+            }
+            if metric.failed_samples > 0 {
+                notes.push(format!("Excluded attempts {}", metric.failed_samples));
+            }
+            if metric.unlocated_failures > 0 {
+                notes.push(format!(
+                    "{} failure positions unknown",
+                    metric.unlocated_failures
+                ));
+            }
+            if let Some((cycle, ratio)) = metric.after_scored_cycle {
+                notes.push(format!(
+                    "Later observation in cycle {cycle} at {:.1}% of the scored cycle",
+                    ratio * 100.0
+                ));
+            }
+            if notes.is_empty() {
+                notes.push("No screen triggered".into());
+            }
+            let count = if report.across_cycles {
+                fraction(metric.observations, report.observed_cycles)
+            } else {
+                metric.observations.to_string()
+            };
+            html.push_str(&format!(
+                "<tr><th>{}</th><td>{count}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                escape(&metric.key),
+                retention(metric.retention),
+                factor(spread.map(|s| s.full_ratio)),
+                factor(spread.and_then(|s| s.middle_ratio)),
+                factor(spread.and_then(|s| s.adjacent_ratio)),
+                escape(&notes.join(" · "))
+            ));
+        }
+        html.push_str("</tbody></table></div></details>");
+    }
+    html.push_str("</section>");
 }
 
 const HEAD: &str = r#"<!doctype html>
@@ -545,6 +844,8 @@ color:var(--dim);vertical-align:middle}
 table{width:100%;border-collapse:collapse;font-size:.87rem}
 th,td{text-align:left;padding:.45rem .6rem;border-bottom:1px solid var(--line);vertical-align:top}
 th{color:var(--dim);font-weight:600;white-space:nowrap}
+.scroll{overflow-x:auto}
+summary{cursor:pointer;font-weight:600}
 .metrics thead th{font-size:.7rem;text-transform:uppercase;letter-spacing:.08em}
 .num{text-align:right;font-variant-numeric:tabular-nums}
 .state{font-weight:700;font-size:1.1rem}
@@ -642,16 +943,88 @@ mod tests {
         assert!(html.contains("has not yet been calibrated"));
     }
 
+    fn historical() -> Bundle {
+        serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .expect("signed Deep run")
+    }
+
+    #[test]
+    fn a_complete_basket_can_still_be_a_partial_deep_run() {
+        let html = render(&historical());
+        assert!(html.contains("<code>dbs/0.1.0-dev</code>"));
+        assert!(!html.contains("dbs/0.2.0-dev"));
+        assert!(html.contains("All required categories measured"));
+        assert!(!html.contains("standard profile"));
+        assert!(html.contains("Partial"));
+        assert!(html.contains("&middot; valid &middot;"));
+        assert!(html.contains("Summary only"));
+        assert!(html.contains("0 contracts checked, 5 unknown"));
+        assert!(html.contains("Samples retained"));
+        assert!(html.contains("Median interval"));
+        assert!(html.contains("Older bundles used an approximation"));
+        assert!(!html.contains("95% CI"));
+    }
+
+    #[test]
+    fn interrupted_attempt_and_later_observation_are_visible() {
+        let mut report = crate::performance_diagnostics(&historical());
+        report.cycles.push(crate::reliability::CycleDiagnostics {
+            cycle: 2,
+            complete_for_retention: false,
+            missing_modules: vec!["web.static".into()],
+            cancelled_modules: vec!["web.static".into()],
+            failed_modules: Vec::new(),
+            external_load_modules: vec!["<test>".into()],
+        });
+        report.metrics[0].after_scored_cycle = Some((2, 0.41));
+        let mut html = String::new();
+        render_diagnostics(&mut html, &report);
+        assert!(html.contains("Attempts to review"));
+        assert!(html.contains("Later observation in cycle 2 at 41.0% of the scored cycle"));
+        assert!(html.contains("<td>web.static</td>"));
+        assert!(html.contains("&lt;test&gt;"));
+        assert!(!html.contains("<test>"));
+    }
+
+    #[test]
+    fn a_stale_signed_verdict_cannot_hide_missing_samples() {
+        let mut b = historical();
+        b.modules[0].metrics[0].samples.clear();
+        let html = render(&b);
+        assert!(html.contains("Invalid result"));
+        assert!(html.contains("modules[0].metrics[0].samples"));
+        assert!(html.contains("&middot; invalid &middot;"));
+        assert!(html.contains("The bundle records Partial"));
+    }
+
+    #[test]
+    fn cycle_and_direction_of_frequency_change_are_explicit() {
+        let mut b = historical();
+        b.modules[0].cycle = 1;
+        b.telemetry.cpu_freq_mhz_first = Some(1000.0);
+        b.telemetry.cpu_freq_mhz_last = Some(1100.0);
+        let html = render(&b);
+        assert!(html.contains("&middot; cycle 1"));
+        assert!(html.contains("+10.0% from first to last observation"));
+    }
+
     #[test]
     fn hostile_inventory_strings_cannot_inject_markup() {
         let mut b = bundle();
         b.environment.cpu.model =
             Some("<img src=x onerror=alert(1)>Evil CPU \" onmouseover=\"y".into());
         b.environment.platform.kernel_release = Some("</table><script>bad()</script>".into());
+        b.scores.reference_profile = "<script>reference()</script>".into();
+        b.scores.scoring_model = "<script>model()</script>".into();
         let html = render(&b);
         assert!(!html.contains("<img src=x"));
         assert!(!html.contains("<script>bad()"));
         assert!(html.contains("&lt;img src=x"));
+        assert!(!html.contains("<script>"));
+        assert!(html.contains("&lt;script&gt;model()"));
+        assert!(html.contains("&lt;script&gt;reference()"));
     }
 
     /// On a cycling run this is the headline, and a headline that is only in
@@ -663,6 +1036,7 @@ mod tests {
     #[test]
     fn a_cycling_run_reports_what_it_retained_and_why() {
         let mut b = bundle();
+        b.telemetry.samples = 3600;
         b.scores.sustained = Some(darcbench_scoring::SustainedOutcome {
             retention: 0.42,
             score: 420.0,
@@ -676,14 +1050,13 @@ mod tests {
             cause: crate::diagnosis::SustainedCause::BurstCreditExhaustion,
             explanation: "Steal rose while the clock held steady.".into(),
             evidence: crate::diagnosis::SustainedEvidence {
-                signals: vec![],
-                steal_windows_available: Some(true),
                 steal_pct_opening: 0.2,
                 steal_pct_closing: 61.0,
                 steal_pct_stddev: 28.0,
                 frequency_drop: Some(0.0),
                 temperature_rise_c: None,
                 samples: 3600,
+                ..Default::default()
             },
         });
         let html = render(&b);
@@ -697,6 +1070,7 @@ mod tests {
         assert!(html.contains("42.0%"), "the retention itself must be shown");
         // The evidence, so the diagnosis can be argued with rather than trusted.
         assert!(html.contains("61.0%"));
+        assert!(html.contains("Insufficient temperature observations"));
         // And which subsystem lost the most.
         assert!(html.contains("cpu.mixed/crypto_sha256.single"));
 

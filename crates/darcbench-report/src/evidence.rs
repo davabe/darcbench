@@ -535,6 +535,20 @@ pub(crate) fn valid_storage_fixture(bytes: u64) -> bool {
     (292..=2048).contains(&(bytes >> 20)) && bytes.is_multiple_of(1 << 20)
 }
 
+/// Some service modules only keep the successful durations and renumber
+/// them from zero. Failed attempts have no recoverable temporal position.
+pub(crate) fn unlocated_attempts(module: &ModuleResult, metric: &Metric) -> usize {
+    let Some(rules) = contracts::rules(module.module.id.as_str(), &module.module.version) else {
+        return 0;
+    };
+    match rules.iter().find(|r| r.0 == metric.key).map(|r| r.3) {
+        Some(contracts::Observation::Duration(requested)) if !metric.samples.is_empty() => {
+            requested.saturating_sub(metric.samples.len())
+        }
+        _ => 0,
+    }
+}
+
 /// Fixed contracts for the service, runtime and transfer modules. The CPU,
 /// memory, storage and local HTTP checks below already bind every metric to
 /// its specific calculation. Keep these rules independent of the mutable
