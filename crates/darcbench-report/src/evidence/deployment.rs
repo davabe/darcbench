@@ -310,16 +310,13 @@ mod tests {
         assert!(inspect(&bad).is_err());
     }
 
-    #[test]
-    fn deployment_retention_respects_missing_starts_and_never_bridges_a_gap() {
-        use crate::evidence::io_tests::quick_bundle;
+    fn startup_series(times_ms: [u32; 7]) -> crate::Bundle {
         let mut m = series();
         m.status = ModuleStatus::Degraded;
         let key = "startup.cold";
         warn(&mut m, Some(key), WarningCode::ValidationFailed);
-        // The only change in level is adjacent to a failed operation.
         let mut samples = Vec::new();
-        for (i, ms) in [10, 10, 10, 0, 20, 20, 20].into_iter().enumerate() {
+        for (i, ms) in times_ms.into_iter().enumerate() {
             trace(&mut m)["startup"][i] = if ms == 0 {
                 json!({"elapsed_ns":1_000_000,"outcome":"runtime_error"})
             } else {
@@ -327,7 +324,7 @@ mod tests {
                 json!({"elapsed_ns":ms*1_000_000,"outcome":"success"})
             };
         }
-        m.duration_ms += 100.0;
+        m.duration_ms += samples.iter().sum::<f64>();
         let Some(metric) = m.metrics.iter_mut().find(|k| k.key == key) else {
             panic!("missing startup")
         };
@@ -341,7 +338,50 @@ mod tests {
         };
         metric.summary = summary;
         metric.value = metric.summary.median;
-        let mut b = quick_bundle(m);
+        crate::evidence::io_tests::quick_bundle(m)
+    }
+
+    #[test]
+    fn loss_of_either_endpoint_cannot_be_reported_as_a_startup_speedup() {
+        for attempts in [
+            [100, 100, 100, 50, 50, 0, 0],
+            [0, 0, 100, 100, 100, 50, 50],
+            [100, 0, 100, 100, 50, 50, 0],
+        ] {
+            let b = startup_series(attempts);
+            assert!(super::consistent(&b.modules[0]));
+            let diagnostics = crate::performance_diagnostics(&b);
+            let Some(d) = diagnostics
+                .metrics
+                .iter()
+                .find(|d| d.key.ends_with("startup.cold"))
+            else {
+                panic!("missing diagnostic")
+            };
+            assert_eq!(d.observations, 5);
+            assert_eq!(d.failed_samples, 2);
+            assert_eq!(d.unlocated_failures, 0);
+            assert_eq!(d.retention, None, "{attempts:?}");
+            let Some(w) = d.short_windows.as_ref() else {
+                panic!("missing attempt windows")
+            };
+            assert_eq!(w.width, 2);
+            assert_eq!(
+                w.opening_successes,
+                attempts[..2].iter().filter(|&&ms| ms != 0).count()
+            );
+            assert_eq!(
+                w.closing_successes,
+                attempts[5..].iter().filter(|&&ms| ms != 0).count()
+            );
+        }
+    }
+
+    #[test]
+    fn deployment_retention_respects_missing_starts_and_never_bridges_a_gap() {
+        // The only change in level is adjacent to a failed operation.
+        let mut b = startup_series([10, 10, 10, 0, 20, 20, 20]);
+        let key = "startup.cold";
         for located in [true, false] {
             let diagnostics = crate::reliability::performance_diagnostics(&b);
             let Some(d) = diagnostics.metrics.iter().find(|d| d.key.ends_with(key)) else {

@@ -92,10 +92,14 @@ pub struct MetricDiagnostics {
     pub failed_samples: usize,
     /// Failures in a success-only series without verifiable positions.
     pub unlocated_failures: usize,
+    /// Coverage of the fixed attempt positions used in a short-run comparison.
+    pub short_windows: Option<WindowCoverage>,
     pub summary_only_series: usize,
     pub degraded_cycles: usize,
     /// Closing performance divided by opening performance, adjusted for direction.
     pub retention: Option<f64>,
+    /// A separate comparison of two complete cycles, outside the score.
+    pub complete_endpoints: Option<EndpointComparison>,
     /// Leave one metric out of the same complete-cycle retention calculation.
     /// The original measurements, retention windows and score are unchanged.
     pub aggregate_without_metric: Option<f64>,
@@ -106,6 +110,22 @@ pub struct MetricDiagnostics {
     /// Individual repetitions stay grouped by cycle.
     pub within_cycles_checked: usize,
     pub within_cycle_signals: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct EndpointComparison {
+    pub opening_cycle: u32,
+    pub closing_cycle: u32,
+    pub opening_value: f64,
+    pub closing_value: f64,
+    pub ratio: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WindowCoverage {
+    pub width: usize,
+    pub opening_successes: usize,
+    pub closing_successes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -213,11 +233,58 @@ fn performance_ratio(opening: f64, closing: f64, direction: Direction) -> Option
     }
 }
 
-fn short_retention(points: &[Point], direction: Direction) -> Option<f64> {
-    if points.len() < MIN_SERIES {
+/// Use the actual endpoint cycles. Never substitute a nearer observation
+/// when the metric was absent in one of those cycles.
+fn compare_endpoints(
+    complete: &[u32],
+    points: &[Point],
+    direction: Direction,
+) -> Option<EndpointComparison> {
+    let [opening_cycle, .., closing_cycle] = *complete else {
+        return None;
+    };
+    let value = |cycle| points.iter().find(|p| p.0 == cycle as usize).map(|p| p.1);
+    let opening_value = value(opening_cycle)?;
+    let closing_value = value(closing_cycle)?;
+    Some(EndpointComparison {
+        opening_cycle,
+        closing_cycle,
+        opening_value,
+        closing_value,
+        ratio: performance_ratio(opening_value, closing_value, direction)?,
+    })
+}
+
+/// Locate windows before excluding failures. Filtering successes first can
+/// move both windows into the middle when a service stops responding.
+fn short_windows(points: &[Point], failures: usize) -> Option<WindowCoverage> {
+    let n = points.len() + failures;
+    if n < MIN_SERIES
+        || points.last().is_some_and(|p| p.0 >= n)
+        || points.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+    {
         return None;
     }
-    let width = (points.len() / 3).max(2);
+    let width = (n / 3).max(2);
+    Some(WindowCoverage {
+        width,
+        opening_successes: points.iter().take_while(|p| p.0 < width).count(),
+        closing_successes: points.iter().rev().take_while(|p| p.0 >= n - width).count(),
+    })
+}
+
+fn short_retention(
+    points: &[Point],
+    windows: &WindowCoverage,
+    direction: Direction,
+) -> Option<f64> {
+    let width = windows.width;
+    if points.len() < MIN_SERIES
+        || windows.opening_successes != width
+        || windows.closing_successes != width
+    {
+        return None;
+    }
     let opening = median(points.iter().take(width).map(|p| p.1).collect())?;
     let closing = median(points.iter().rev().take(width).map(|p| p.1).collect())?;
     performance_ratio(opening, closing, direction)
@@ -422,9 +489,19 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             }
             failed_samples += missing;
             let mut values = Vec::new();
+            // The original producer numbered warm-ups and measurements
+            // together. Translate a verified contiguous global sequence
+            // to measured positions without closing gaps in newer traces.
+            let warmups = current.samples.iter().take_while(|s| s.warmup).count();
+            let global = warmups > 0
+                && current
+                    .samples
+                    .iter()
+                    .enumerate()
+                    .all(|(i, s)| i == s.rep as usize && s.warmup == (i < warmups));
             for sample in current.samples.iter().filter(|s| !s.warmup) {
                 if sample.value.is_finite() && sample.value > 0.0 {
-                    let rep = sample.rep as usize;
+                    let rep = sample.rep as usize - if global { warmups } else { 0 };
                     let position = positions
                         .as_ref()
                         .and_then(|p| p.get(rep))
@@ -451,14 +528,21 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             }
         }
         let unknown_positions = !across_cycles && unlocated_failures > 0;
-        let retention = if !consistent_series || unknown_positions {
+        let short_windows = if across_cycles || unknown_positions {
+            None
+        } else {
+            short_windows(&points, failed_samples)
+        };
+        let retention = if !consistent_series {
             None
         } else if across_cycles {
             sustained
                 .as_ref()
                 .and_then(|s| s.by_metric.get(&key).copied())
         } else {
-            short_retention(&points, metric.direction)
+            short_windows
+                .as_ref()
+                .and_then(|w| short_retention(&points, w, metric.direction))
         };
         let after_scored_cycle = complete.last().and_then(|&scored| {
             let &(last, value) = points.last()?;
@@ -487,9 +571,15 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             usable_samples,
             failed_samples,
             unlocated_failures,
+            short_windows,
             summary_only_series,
             degraded_cycles,
             retention,
+            complete_endpoints: if across_cycles && consistent_series {
+                compare_endpoints(&complete, &points, metric.direction)
+            } else {
+                None
+            },
             aggregate_without_metric,
             after_scored_cycle,
             spread: if consistent_series {
@@ -861,6 +951,45 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_cycles_can_move_while_both_window_medians_stay_constant() {
+        for (start, end) in [(200.0, 30.0), (30.0, 200.0)] {
+            let mut b = cycle_fixture(1);
+            let base = b.modules.pop().unwrap();
+            for cycle in (0..15).rev() {
+                let mut module = base.clone();
+                module.cycle = cycle;
+                module.metrics.truncate(1);
+                let value = match cycle {
+                    0..=1 => start,
+                    13..=14 => end,
+                    _ => 100.0,
+                };
+                series(&mut module.metrics[0], &[value; 5]);
+                b.modules.push(module);
+            }
+            let report = performance_diagnostics(&b);
+            let m = &report.metrics[0];
+            assert_eq!(m.retention, Some(1.0));
+            assert_eq!(report.aggregate_retention, Some(1.0));
+            let metric = serde_json::to_value(m).unwrap();
+            assert_eq!(metric["complete_endpoints"]["opening_cycle"], 0);
+            assert_eq!(metric["complete_endpoints"]["closing_cycle"], 14);
+            assert_eq!(metric["complete_endpoints"]["ratio"], end / start);
+        }
+    }
+
+    #[test]
+    fn exact_endpoint_cycles_are_required_and_latency_is_inverted() {
+        let points = [(0, 5.0), (3, 6.0), (7, 8.0), (8, 9.0)];
+        let compare =
+            |complete: &[u32]| compare_endpoints(complete, &points, Direction::LowerIsBetter);
+        assert_eq!(compare(&[3, 7]).unwrap().ratio, 0.75);
+        for missing in [&[3][..], &[1, 3, 7], &[3, 7, 9]] {
+            assert!(compare(missing).is_none());
+        }
+    }
+
+    #[test]
     fn cycle_retention_exposes_a_local_loss_hidden_in_the_global_result() {
         let mut b = cycle_fixture(1);
         let base = b.modules.pop().unwrap();
@@ -920,7 +1049,11 @@ mod tests {
         assert_eq!(d.categories[0].compared_metrics, 0);
         let points = [(0, 1.), (1, 1.), (2, 1.), (3, 2.), (4, 2.)];
         assert_eq!(
-            short_retention(&points, Direction::LowerIsBetter),
+            short_retention(
+                &points,
+                &short_windows(&points, 0).unwrap(),
+                Direction::LowerIsBetter
+            ),
             Some(0.5)
         );
     }

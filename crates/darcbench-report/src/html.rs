@@ -175,7 +175,7 @@ pub fn render(bundle: &Bundle) -> String {
         html.push_str(&format!(
             r#"<div class="card"><div class="label">Sustained Performance Score</div>
                <div class="value">{score}</div>
-               <div class="note">kept {kept:.0}% over {cycles} cycles</div></div>"#,
+               <div class="note">Window retention {kept:.0}% across {cycles} complete cycles</div></div>"#,
             score = fmt_score(Some(sustained.score)),
             kept = sustained.retention * 100.0,
             cycles = sustained.cycles,
@@ -224,7 +224,7 @@ pub fn render(bundle: &Bundle) -> String {
             <p>These observations alone cannot establish a cause. An aggregate can also hide
             losses in individual metrics.</p><strong>{cause}</strong> {explanation}</details>
             <table><tbody>
-            <tr><th>Retention</th><td>{retention:.1}% of the opening figure</td></tr>
+            <tr><th>Window retention</th><td>{retention:.1}% of the opening window</td></tr>
             <tr><th>Cycles in retention</th><td>{cycles}</td></tr>
             <tr><th>Scored from</th><td>cycle {scored} (the last complete one)</td></tr>
             <tr><th>Steal time</th><td>{steal}</td></tr>
@@ -747,21 +747,26 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
     };
     html.push_str(
         r#"<section><h2>Performance over time</h2>
-        <p>Retention below 100% means lower performance at the end. The category median
+        <p>Retention below 100% means lower performance in the closing window. The category median
         gives each comparable metric equal weight. The lowest retention shows a loss
         that the median can hide. These observations do not change the score.</p>"#,
     );
     if report.across_cycles {
         let comparison = report.retention_cycles.map_or_else(
             || "No complete-cycle comparison is available.".to_string(),
-            |n| format!("Retention uses the first and last thirds of {n} complete cycles."),
+            |n| {
+                let width = darcbench_scoring::sustained::retention_window_width(n);
+                format!("Retention compares medians over the first {width} and last {width} of {n} complete cycles.")
+            },
         );
         html.push_str(&format!(
             "<p>{comparison} Spread uses measured cycle medians, including observations from partial cycles.
-            Coverage counts observed medians across {} recorded cycles.</p>", report.observed_cycles
+            Coverage counts observed medians across {} recorded cycles. The separate first-to-last comparison
+            uses only two complete cycles. A transient change can affect it without moving either window median.
+            Cycle numbers start at zero.</p>", report.observed_cycles
         ));
     } else {
-        html.push_str("<p>Short-run retention compares the first and last thirds of positive measured repetitions, with at least two per window and five overall. It cannot establish sustained capacity.</p>");
+        html.push_str("<p>Short-run retention compares medians over the first and last thirds of measured attempts, with at least two attempts per window. It requires five usable observations overall and every attempt in both windows to succeed. It cannot establish sustained capacity.</p>");
     }
     render_sensitivity(html, report);
     render_tail_depth(html, report);
@@ -901,10 +906,29 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
             if metric.failed_samples > 0 {
                 notes.push(format!("Excluded attempts {}", metric.failed_samples));
             }
+            if let Some(w) = metric
+                .short_windows
+                .as_ref()
+                .filter(|_| metric.failed_samples > 0)
+            {
+                notes.push(format!(
+                    "Usable attempts in opening and closing windows {} and {}",
+                    fraction(w.opening_successes, w.width),
+                    fraction(w.closing_successes, w.width)
+                ));
+            }
             if metric.unlocated_failures > 0 {
                 notes.push(format!(
                     "{} failure positions unknown",
                     metric.unlocated_failures
+                ));
+            }
+            if let Some(pair) = &metric.complete_endpoints {
+                notes.push(format!(
+                    "First to last complete cycle ({} to {}) {:.1}%",
+                    pair.opening_cycle,
+                    pair.closing_cycle,
+                    pair.ratio * 100.0
                 ));
             }
             if let Some((cycle, ratio)) = metric.after_scored_cycle {
@@ -1121,11 +1145,19 @@ mod tests {
         report.metrics[0].key = "<untrusted>".into();
         report.aggregate_retention = Some(0.93);
         report.metrics[0].aggregate_without_metric = Some(1.0);
+        report.metrics[0].complete_endpoints = Some(crate::reliability::EndpointComparison {
+            opening_cycle: 0,
+            closing_cycle: 14,
+            opening_value: 200.0,
+            closing_value: 30.0,
+            ratio: 0.15,
+        });
         html.clear();
         render_diagnostics(&mut html, &report);
         assert!(html.contains("Sensitive to <code>&lt;untrusted&gt;</code>"));
         assert!(!html.contains("<untrusted>"));
         assert!(html.contains("the aggregate would be 100.00%"));
+        assert!(html.contains("First to last complete cycle (0 to 14) 15.0%"));
         b.modules.pop();
         html.clear();
         render_diagnostics(&mut html, &crate::performance_diagnostics(&b));
@@ -1255,7 +1287,7 @@ mod tests {
             "the cause must be named"
         );
         assert!(html.contains("Steal rose while the clock held steady."));
-        assert!(html.contains(&format!("{kept:.1}% of the opening figure")));
+        assert!(html.contains(&format!("{kept:.1}% of the opening window")));
         // The evidence, so the diagnosis can be argued with rather than trusted.
         assert!(html.contains("61.0%"));
         assert!(html.contains("Insufficient temperature observations"));
