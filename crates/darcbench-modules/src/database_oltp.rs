@@ -224,10 +224,11 @@ pub(crate) struct BenchResult {
     pub(crate) latency_mean_ms: f64,
     pub(crate) latency_stddev_ms: Option<f64>,
     /// Mean time transactions spent waiting past their scheduled start.
-    /// `None` when the run was not rate-limited.
+    /// `None` when the run was unlimited or the lag was not usable.
     pub(crate) schedule_lag_ms: Option<f64>,
     pub(crate) transactions: u64,
-    pub(crate) failed: u64,
+    /// Only an explicit zero establishes that all transactions succeeded.
+    pub(crate) failed: Option<u64>,
     /// How many clients gave up part-way, as distinct from how many
     /// transactions failed.
     ///
@@ -239,68 +240,76 @@ pub(crate) struct BenchResult {
     pub(crate) aborted_clients: u64,
 }
 
-/// Reads `pgbench`'s summary block.
-///
-/// Written against the format rather than with a regular expression, because
-/// the fields that matter appear on their own lines with stable prefixes and a
-/// pattern that silently matched nothing would produce a confident zero. Every
-/// field this returns has a caller that checks it, and
-/// [`BenchResult::is_credible`] refuses a result whose transaction count is
-/// zero - which is what a parse that found nothing would produce.
-pub(crate) fn parse_pgbench(output: &str) -> BenchResult {
-    let mut result = BenchResult::default();
-    for line in output.lines() {
-        let line = line.trim();
-        if let Some(rest) = line.strip_prefix("tps = ") {
-            // `tps = 1234.567890 (without initial connection time)`. Only the
-            // first occurrence is taken: older versions print two, including
-            // and excluding connection establishment, and mixing them across
-            // versions would make two machines incomparable.
-            if result.tps == 0.0 {
-                result.tps = leading_number(rest).unwrap_or(0.0);
-            }
-        } else if let Some(rest) = line.strip_prefix("latency average = ") {
-            result.latency_mean_ms = leading_number(rest).unwrap_or(0.0);
-        } else if let Some(rest) = line.strip_prefix("latency stddev = ") {
-            result.latency_stddev_ms = leading_number(rest);
-        } else if let Some(rest) = line.strip_prefix("rate limit schedule lag: avg ") {
-            result.schedule_lag_ms = leading_number(rest);
-        } else if let Some(rest) = line.strip_prefix("number of transactions actually processed: ")
-        {
-            // `4000/4000` on a fixed-count run, a bare number on a timed one.
-            result.transactions = rest
-                .split('/')
-                .next()
-                .and_then(|value| value.trim().parse().ok())
-                .unwrap_or(0);
-        } else if let Some(rest) = line.strip_prefix("number of failed transactions: ") {
-            let Some(failed) = rest
-                .split_whitespace()
-                .next()
-                .and_then(|count| count.parse::<u64>().ok())
-            else {
-                return BenchResult::default();
-            };
-            result.failed = failed;
-        } else if line.contains("aborted in command") {
-            // `pgbench: error: client 7 aborted in command 10 (SQL) of script
-            // 0; perhaps the backend died while processing`. One line per
-            // client, on stderr, and interleaved between threads - so the
-            // lines can be spliced mid-word and only the stable fragment is
-            // matched.
-            result.aborted_clients += 1;
-        }
+/// PostgreSQL 17 prints one summary for our single-script, timed workload.
+/// Read each field only once from stdout. Diagnostics can invalidate the
+/// measurement but cannot supply a missing counter.
+fn parse_pgbench(stdout: &str, stderr: &str) -> BenchResult {
+    let field = |prefix: &str| {
+        let mut fields = stdout
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(prefix));
+        let value = fields.next()?;
+        fields.next().is_none().then(|| value.trim())
+    };
+    let failed = field("number of failed transactions:").and_then(|text| {
+        let (count, percentage) = text.strip_suffix("%)")?.split_once(" (")?;
+        let count = counter(count)?;
+        let percentage = decimal(percentage)?;
+        (percentage <= 100.0 && (count != 0 || percentage == 0.0)).then_some(count)
+    });
+    let schedule_lag_ms = field("rate limit schedule lag:").and_then(|text| {
+        let (mean, max) = text
+            .strip_prefix("avg ")?
+            .strip_suffix(") ms")?
+            .split_once(" (max ")?;
+        let mean = decimal(mean)?;
+        (mean <= decimal(max)?).then_some(mean)
+    });
+    let millis = |prefix| decimal(field(prefix)?.strip_suffix(" ms")?);
+    BenchResult {
+        // -T reports just the completed count. A fraction belongs to -t.
+        transactions: field("number of transactions actually processed:")
+            .and_then(counter)
+            .unwrap_or(0),
+        failed,
+        tps: field("tps =")
+            .and_then(|text| decimal(text.strip_suffix(" (without initial connection time)")?))
+            .unwrap_or(0.0),
+        latency_mean_ms: millis("latency average =").unwrap_or(0.0),
+        latency_stddev_ms: millis("latency stddev ="),
+        schedule_lag_ms,
+        // Error lines from several clients can be interleaved. Keep matching
+        // the stable fragment even if the client ID was split across lines.
+        aborted_clients: stderr
+            .lines()
+            .chain(stdout.lines())
+            .filter(|line| {
+                line.contains("aborted in command")
+                    || (line.contains("client ") && line.contains(" aborted"))
+            })
+            .count() as u64,
     }
-    result
 }
 
-/// The leading number of a string like `1234.56 ms (including ...)`.
-fn leading_number(text: &str) -> Option<f64> {
-    let trimmed = text.trim_start();
-    let end = trimmed
-        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '+')
-        .unwrap_or(trimmed.len());
-    trimmed[..end].parse().ok()
+// pgbench uses fixed-point decimal output. Parsing a numeric prefix could
+// turn a damaged field such as `1e+ ms` into a valid measurement.
+fn decimal(text: &str) -> Option<f64> {
+    let (whole, fraction) = text.split_once('.')?;
+    if !digits(whole) || !digits(fraction) {
+        return None;
+    }
+    text.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn counter(text: &str) -> Option<u64> {
+    if !digits(text) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
 impl BenchResult {
@@ -324,7 +333,16 @@ impl BenchResult {
             && self.tps > 0.0
             && self.tps.is_finite()
             && self.aborted_clients == 0
-            && self.failed == 0
+            && self.failed == Some(0)
+    }
+
+    /// A latency observation needs evidence that pgbench used its scheduler.
+    /// Zero lag is a valid observation. A missing lag cannot establish that
+    /// the offered rate was held.
+    fn latency_lag_ms(&self) -> Option<f64> {
+        self.schedule_lag_ms.filter(|_| {
+            self.is_credible() && self.latency_mean_ms.is_finite() && self.latency_mean_ms > 0.0
+        })
     }
 
     /// The 95th percentile, estimated from the mean and standard deviation.
@@ -500,8 +518,8 @@ impl DatabaseOltp {
             clients.into(),
             "-T".into(),
             seconds.into(),
-            // Report the standard deviation, which is what makes an estimated
-            // p95 possible without logging every transaction.
+            // Keep the per-command report. PostgreSQL 17 reports transaction
+            // standard deviation for our rate-limited phases via --rate.
             "-r".into(),
             // No `--progress`. Periodic progress lines are off by default, and
             // asking for them off explicitly with `--progress 0` is not the way
@@ -659,13 +677,12 @@ impl DatabaseOltp {
                          is why this is refused rather than published with a caveat",
                         result.aborted_clients
                     )
-                } else if result.failed > 0 {
-                    format!("The {label} phase had {} failed transactions, so its throughput is withheld.", result.failed)
+                } else if let Some(failed) = result.failed.filter(|&count| count > 0) {
+                    format!("The {label} phase had {failed} failed transactions, so its throughput is withheld.")
                 } else {
                     format!(
-                        "the {label} phase processed no transactions, so it is not a slow machine \
-                         - it is a phase that did not run, and reporting a zero for it would put \
-                         a fabricated point in a comparison"
+                        "The {label} phase lacked a positive rate, a completed transaction count \
+                         or an unambiguous zero failure count. Throughput is withheld."
                     )
                 };
                 warnings.push(Warning {
@@ -696,9 +713,9 @@ impl DatabaseOltp {
                 format!("{key}.note"),
                 format!(
                     "{} transactions in {PHASE_SECONDS}s across {THROUGHPUT_CLIENTS} clients, \
-                     {} failed. pgbench's built-in workload, which its own documentation calls \
+                     0 failed. pgbench's built-in workload, which its own documentation calls \
                      loosely based on TPC-B; this is not a TPC result.",
-                    result.transactions, result.failed
+                    result.transactions
                 ),
             ));
         }
@@ -710,35 +727,30 @@ impl DatabaseOltp {
             let label = phase.label;
             let args = self.phase_args(select_only, LATENCY_CLIENTS, &seconds, Some(LATENCY_RATE));
             let result = self.run_phase(sandbox, &args)?;
-            if !result.is_credible()
-                || !result.latency_mean_ms.is_finite()
-                || result.latency_mean_ms <= 0.0
-            {
+            let Some(lag) = result.latency_lag_ms() else {
                 warnings.push(Warning {
                     code: WarningCode::ValidationFailed,
                     message: format!(
-                        "The {label} latency phase did not report a valid mean from an intact run."
+                        "The {label} latency phase requires an intact run with a valid mean and schedule lag."
                     ),
                     metric_key: Some(phase.mean.key.into()),
                 });
                 continue;
-            }
+            };
 
-            if let Some(lag) = result.schedule_lag_ms {
-                if lag > LATENCY_LAG_TOLERANCE_MS {
-                    warnings.push(Warning {
-                        code: WarningCode::GeneratorSaturated,
-                        message: format!(
-                            "the {label} latency phase fell {lag:.1} ms behind its schedule on \
+            if lag > LATENCY_LAG_TOLERANCE_MS {
+                warnings.push(Warning {
+                    code: WarningCode::GeneratorSaturated,
+                    message: format!(
+                        "the {label} latency phase fell {lag:.1} ms behind its schedule on \
                              average, past the {LATENCY_LAG_TOLERANCE_MS} ms tolerance. \
                              Transactions after the backlog began were issued late, so the \
                              latencies recorded are not the latencies of the load this phase \
                              claims to have offered. pgbench shares the container with the \
                              server, so its own CPU is CPU the server did not get."
-                        ),
-                        metric_key: Some(phase.mean.key.into()),
-                    });
-                }
+                    ),
+                    metric_key: Some(phase.mean.key.into()),
+                });
             }
 
             metrics.push(Metric {
@@ -759,11 +771,7 @@ impl DatabaseOltp {
                     "At an offered {LATENCY_RATE} tx/s across {LATENCY_CLIENTS} clients. \
                      Rate-limited, so each transaction is measured from when it was due rather \
                      than when it was sent - the coordinated-omission correction. Schedule lag \
-                     {}.",
-                    result
-                        .schedule_lag_ms
-                        .map(|lag| format!("{lag:.2} ms"))
-                        .unwrap_or_else(|| "not reported".to_string())
+                     {lag:.2} ms."
                 ),
             ));
 
@@ -824,13 +832,7 @@ impl DatabaseOltp {
                 "pgbench exited unsuccessfully, discarding its partial summary".into(),
             ));
         }
-        // pgbench writes its summary to stdout and its complaints to stderr;
-        // both are parsed, because a run that failed halfway still printed the
-        // part that says so.
-        Ok(parse_pgbench(&format!(
-            "{}\n{}",
-            output.stdout, output.stderr
-        )))
+        Ok(parse_pgbench(&output.stdout, &output.stderr))
     }
 
     /// Everything the bundle must disclose about what was measured.
@@ -1018,17 +1020,19 @@ mod tests {
         // summary block says the measurement is void; the only evidence is on
         // stderr, and the run that published 2589 tx/s from this had every
         // number in the summary looking reasonable.
-        let output = "\
+        let stderr = "\
 pgbench: error: client 7 aborted in command 10 (SQL) of script 0; perhaps the backend died while processing
 pgbench: error: client 0 aborted in command 10 (SQL) of script 0; perhaps the backend died while processing
+";
+        let stdout = "\
 number of transactions actually processed: 26178
 number of failed transactions: 0 (0.000%)
 latency average = 3.089 ms
 tps = 2589.225000 (without initial connection time)
 ";
-        let result = parse_pgbench(output);
+        let result = parse_pgbench(stdout, stderr);
         assert_eq!(result.transactions, 26178);
-        assert_eq!(result.failed, 0, "pgbench counts these separately");
+        assert_eq!(result.failed, Some(0), "pgbench counts these separately");
         assert_eq!(result.aborted_clients, 2);
         assert!(
             !result.is_credible(),
@@ -1040,9 +1044,24 @@ tps = 2589.225000 (without initial connection time)
             "number of transactions actually processed: 66559\n\
              number of failed transactions: 0 (0.000%)\n\
              tps = 3325.411547 (without initial connection time)\n",
+            "starting vacuum...end.\n",
         );
         assert_eq!(clean.aborted_clients, 0);
         assert!(clean.is_credible());
+    }
+
+    #[test]
+    fn client_abort_diagnostics_override_an_otherwise_complete_summary() {
+        for diagnostic in [
+            "pgbench: error: client 0 aborted while receiving the transaction status",
+            "pgbench: error: client 1 aborted: end of script reached without completing the last transaction",
+            "aborted in command 10 (SQL) of script 0",
+        ] {
+            let result = parse_pgbench(SAMPLE, diagnostic);
+            assert!(!result.is_credible());
+            assert!(result.latency_lag_ms().is_none());
+            assert!(!parse_pgbench(&format!("{SAMPLE}{diagnostic}"), "").is_credible());
+        }
     }
 
     #[test]
@@ -1130,24 +1149,27 @@ tps = 1234.567890 (without initial connection time)
 
     #[test]
     fn a_pgbench_summary_is_read_field_by_field() {
-        let result = parse_pgbench(SAMPLE);
+        let result = parse_pgbench(SAMPLE, "");
         assert_eq!(result.tps, 1234.567890);
         assert_eq!(result.latency_mean_ms, 6.482);
         assert_eq!(result.latency_stddev_ms, Some(3.117));
         assert_eq!(result.schedule_lag_ms, Some(0.812));
         assert_eq!(result.transactions, 24680);
-        assert_eq!(result.failed, 0);
+        assert_eq!(result.failed, Some(0));
+        assert_eq!(result.latency_lag_ms(), Some(0.812));
         assert!(result.is_credible());
     }
 
     #[test]
     fn failed_transactions_never_earn_a_throughput_or_latency_result() {
-        for count in ["1", "-1", "unknown"] {
+        for count in ["1", "-1", "+0", "unknown"] {
             let summary = SAMPLE.replace(
                 "failed transactions: 0",
                 &format!("failed transactions: {count}"),
             );
-            assert!(!parse_pgbench(&summary).is_credible());
+            let result = parse_pgbench(&summary, "");
+            assert!(!result.is_credible());
+            assert!(result.latency_lag_ms().is_none());
         }
     }
 
@@ -1155,50 +1177,96 @@ tps = 1234.567890 (without initial connection time)
     fn a_summary_that_says_nothing_is_not_credible() {
         // A parse that found nothing produces a zero, and a zero tps reads as
         // a very slow machine rather than as a phase that did not run.
-        let empty = parse_pgbench("could not connect to server\n");
+        let empty = parse_pgbench("", "could not connect to server\n");
         assert_eq!(empty, BenchResult::default());
         assert!(!empty.is_credible());
         // And a phase that ran but committed nothing is equally not a result.
-        let none = parse_pgbench("number of transactions actually processed: 0\ntps = 0.000000\n");
+        let none = parse_pgbench(&SAMPLE.replace("processed: 24680", "processed: 0"), "");
         assert!(!none.is_credible());
     }
 
     #[test]
-    fn a_fixed_count_transaction_line_is_read_as_the_count() {
-        // `4000/4000` on a fixed-count run, a bare number on a timed one.
-        let result =
-            parse_pgbench("number of transactions actually processed: 4000/4000\ntps = 200.0\n");
-        assert_eq!(result.transactions, 4000);
+    fn only_unambiguous_timed_phase_counters_are_credible() {
+        let failures = "number of failed transactions: 0 (0.000%)";
+        let missing = SAMPLE.replace(failures, "");
+        assert!(!parse_pgbench(&missing, failures).is_credible());
+        for extra in [
+            "number of failed transactions: 1 (0.004%)",
+            failures,
+            "number of transactions actually processed: 24680",
+            "tps = 1234.567890 (without initial connection time)",
+        ] {
+            for summary in [format!("{extra}\n{SAMPLE}"), format!("{SAMPLE}{extra}")] {
+                let result = parse_pgbench(&summary, "");
+                assert!(!result.is_credible(), "{extra}");
+                assert!(result.latency_lag_ms().is_none());
+            }
+        }
+        for (original, damaged) in [
+            (failures, ""),
+            (failures, "number of failed transactions: 0 (1.000%)"),
+            (failures, "number of failed transactions: 0 ("),
+            ("24680", "12340/24680"),
+            ("24680", "24680/24680"),
+            ("1234.567890", "1234e+"),
+            ("1234.567890", "1234."),
+            ("1234.567890", "NaN"),
+            (
+                "without initial connection time",
+                "including reconnection times",
+            ),
+        ] {
+            let result = parse_pgbench(&SAMPLE.replace(original, damaged), "");
+            assert!(!result.is_credible(), "{damaged}");
+        }
     }
 
     #[test]
-    fn only_the_first_tps_line_is_taken() {
-        // Older pgbench prints two - including and excluding connection
-        // establishment - and mixing them across versions would make two
-        // machines incomparable.
-        let result = parse_pgbench(
-            "tps = 100.0 (including connections establishing)\n\
-             tps = 110.0 (excluding connections establishing)\n\
-             number of transactions actually processed: 10\n",
-        );
-        assert_eq!(result.tps, 100.0);
+    fn rate_limited_phases_require_a_complete_and_unique_schedule_lag() {
+        let lag = "rate limit schedule lag: avg 0.812 (max 41.203) ms";
+        let missing = SAMPLE.replace(lag, "");
+        assert!(parse_pgbench(&missing, lag).latency_lag_ms().is_none());
+        for replacement in [
+            "",
+            "rate limit schedule lag: avg 0.812",
+            "rate limit schedule lag: avg -0.200 (max 5.000) ms",
+            "rate limit schedule lag: avg NaN (max 5.000) ms",
+            "rate limit schedule lag: avg 2.000 (max 1.000) ms",
+            "rate limit schedule lag: avg 2.000 (max inf) ms",
+            "rate limit schedule lag: avg 1.000 (max 5.000) us",
+        ] {
+            let result = parse_pgbench(&SAMPLE.replace(lag, replacement), "");
+            assert!(result.latency_lag_ms().is_none(), "{replacement}");
+        }
+        for extra in [lag, "latency average = 2.500 ms"] {
+            let result = parse_pgbench(&format!("{SAMPLE}{extra}"), "");
+            assert!(result.latency_lag_ms().is_none(), "{extra}");
+        }
+        for (text, expected) in [("0.000", 0.0), ("5.001", 5.001)] {
+            let result = parse_pgbench(&SAMPLE.replace("0.812", text), "");
+            assert_eq!(result.latency_lag_ms(), Some(expected));
+        }
     }
 
     #[test]
     fn an_unlimited_run_reports_no_schedule_lag_rather_than_zero() {
         // Zero lag and no lag mean different things: one is a schedule that
         // was held, the other is no schedule at all.
-        let result = parse_pgbench(
-            "number of transactions actually processed: 10\nlatency average = 1.0 ms\ntps = 10.0\n",
-        );
+        let unlimited = SAMPLE
+            .replace("rate limit schedule lag: avg 0.812 (max 41.203) ms\n", "")
+            .replace("latency stddev = 3.117 ms\n", "");
+        let result = parse_pgbench(&unlimited, "starting vacuum...end.\n");
+        assert!(result.is_credible());
         assert_eq!(result.schedule_lag_ms, None);
+        assert_eq!(result.latency_lag_ms(), None);
     }
 
     #[test]
     fn an_estimated_p95_is_absent_rather_than_invented_without_a_stddev() {
-        let mut result = parse_pgbench(SAMPLE);
+        let result = parse_pgbench(SAMPLE, "");
         assert_eq!(result.estimated_p95_ms(), Some(6.482 + 1.645 * 3.117));
-        result.latency_stddev_ms = None;
+        let result = parse_pgbench(&SAMPLE.replace("latency stddev = 3.117 ms\n", ""), "");
+        assert_eq!(result.latency_lag_ms(), Some(0.812));
         assert_eq!(
             result.estimated_p95_ms(),
             None,
@@ -1208,7 +1276,7 @@ tps = 1234.567890 (without initial connection time)
 
     #[test]
     fn estimated_p95_is_identified_and_invalid_moments_are_withheld() {
-        let mut result = parse_pgbench(SAMPLE);
+        let mut result = parse_pgbench(SAMPLE, "");
         let metric = result
             .estimated_p95_metric(PHASES[0].estimate, "Select-only")
             .unwrap();
