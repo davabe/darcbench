@@ -47,6 +47,8 @@ pub struct CycleDiagnostics {
     pub external_load_modules: Vec<String>,
     /// The nearest-rank sample sizes, including shapes below the reporting floor.
     pub storage_tails: Vec<StorageTail>,
+    /// Both estimates when the storage screen and report use different widths.
+    pub storage_write_windows: Vec<StorageWriteWindows>,
     /// Sizes apply to one stream. A copy uses two and a triad uses three.
     pub memory_plan: Option<MemoryPlan>,
     /// Open-loop load and order statistics, only when recorded.
@@ -96,6 +98,21 @@ impl MemoryPlan {
             cache_review,
         })
     }
+}
+
+/// Sensitivity of the same ordered storage samples to the number of
+/// observations taken from each end. All ratios are direction-adjusted.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct StorageWriteWindows {
+    pub key: String,
+    pub repetitions: usize,
+    pub workload_width: usize,
+    pub workload_ratio: f64,
+    pub diagnostic_width: usize,
+    pub diagnostic_ratio: f64,
+    pub opposite_directions: bool,
+    /// Whether the two estimates disagree on being strictly below 70%.
+    pub threshold_disagreement: bool,
 }
 
 /// Ranks refer to positions in the sorted sample. Ties can make the number
@@ -411,6 +428,54 @@ fn short_retention(
     performance_ratio(opening, closing, direction)
 }
 
+fn storage_write_windows(module: &ModuleResult) -> impl Iterator<Item = StorageWriteWindows> + '_ {
+    // Only versions with independently replayed write retention may supply
+    // the signed screening ratio. Wider windows are an unscored sensitivity
+    // check. Keep the same direction and original measurement order.
+    let ratios = match (module.module.id.as_str(), module.module.version.as_str()) {
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2") => {
+            module.context.get("short_run_retention_ratio")
+        }
+        _ => None,
+    };
+    module.metrics.iter().filter_map(move |metric| {
+        let workload_ratio = ratios?.get(&metric.key)?.as_f64()?;
+        if metric.summary.n != 5 {
+            return None;
+        }
+        let values: Vec<Point> = metric
+            .samples
+            .iter()
+            .filter(|s| !s.warmup)
+            .map(|s| s.value)
+            .enumerate()
+            .collect();
+        let workload_width = values.len() / 3;
+        let diagnostic = short_windows(&values, 0)?;
+        if workload_width == diagnostic.width
+            || !workload_ratio.is_finite()
+            || workload_ratio <= 0.0
+            || values
+                .iter()
+                .any(|(_, value)| !value.is_finite() || *value <= 0.0)
+        {
+            return None;
+        }
+        let diagnostic_ratio = short_retention(&values, &diagnostic, metric.direction)?;
+        Some(StorageWriteWindows {
+            key: metric.key.clone(),
+            repetitions: values.len(),
+            workload_width,
+            workload_ratio,
+            diagnostic_width: diagnostic.width,
+            diagnostic_ratio,
+            opposite_directions: (workload_ratio < 1.0 && diagnostic_ratio > 1.0)
+                || (workload_ratio > 1.0 && diagnostic_ratio < 1.0),
+            threshold_disagreement: (workload_ratio < 0.70) != (diagnostic_ratio < 0.70),
+        })
+    })
+}
+
 fn storage_tails(module: &ModuleResult) -> impl Iterator<Item = StorageTail> + '_ {
     crate::evidence::storage_tail_rows(module).filter_map(move |(key, counts)| {
         let synchronous_jobs = counts.get("synchronous_jobs")?.as_u64()?;
@@ -477,6 +542,7 @@ fn cycle_diagnostics(
     let mut failed = BTreeSet::new();
     let mut load = BTreeSet::new();
     let mut tails = Vec::new();
+    let mut write_windows = Vec::new();
     let mut memory_plan = None;
     let mut web_latency = None;
     for module in modules {
@@ -485,6 +551,7 @@ fn cycle_diagnostics(
             ModuleStatus::Completed | ModuleStatus::Degraded => {
                 missing.remove(id);
                 tails.extend(storage_tails(module));
+                write_windows.extend(storage_write_windows(module));
                 if id == "memory.bandwidth" {
                     memory_plan = MemoryPlan::recorded(module);
                 }
@@ -516,6 +583,7 @@ fn cycle_diagnostics(
         failed_modules: failed.into_iter().collect(),
         external_load_modules: load.into_iter().collect(),
         storage_tails: tails,
+        storage_write_windows: write_windows,
         memory_plan,
         web_latency,
     }
@@ -1118,6 +1186,54 @@ mod tests {
         assert_eq!(storage_tails(&b.modules[0]).count(), 2);
         b.modules[0].module.version = "1.0.0".into();
         assert_eq!(storage_tails(&b.modules[0]).count(), 0);
+    }
+
+    #[test]
+    fn quick_write_windows_disclose_reversals_and_preserve_the_recorded_check() {
+        use crate::evidence::io_tests::{bound_storage, quick_bundle};
+        let mut module = bound_storage(100);
+        let write = "sequential_write.qd1";
+        let sync = "latency_fsync.mean";
+        for (key, values, retained) in [
+            (write, [100.0, 80.0, 90.0, 125.0, 64.0], 0.64),
+            (sync, [7.0, 3.0, 4.0, 10.0, 10.0], 0.70),
+        ] {
+            let metric = module.metrics.iter_mut().find(|m| m.key == key).unwrap();
+            series(metric, &values);
+            let mut warmup = metric.samples[0].clone();
+            warmup.warmup = true;
+            warmup.value = 12345.0;
+            metric.samples.insert(0, warmup);
+            module.context.get_mut("short_run_retention_ratio").unwrap()[key] = retained.into();
+        }
+        let b = quick_bundle(module);
+        let before = b.digest().unwrap();
+        let report = performance_diagnostics(&b);
+        assert_eq!(b.digest().unwrap(), before);
+        let rows = &report.cycles[0].storage_write_windows;
+        assert_eq!(rows.len(), 5);
+        let a = rows.iter().find(|r| r.key == write).unwrap();
+        assert_eq!(
+            (a.repetitions, a.workload_width, a.diagnostic_width),
+            (5, 1, 2)
+        );
+        assert_eq!((a.workload_ratio, a.diagnostic_ratio), (0.64, 1.05));
+        assert!(a.opposite_directions && a.threshold_disagreement);
+        let b_sync = rows.iter().find(|r| r.key == sync).unwrap();
+        assert_eq!(
+            (b_sync.workload_ratio, b_sync.diagnostic_ratio),
+            (0.70, 0.50)
+        );
+        assert!(!b_sync.opposite_directions && b_sync.threshold_disagreement);
+
+        let mut m = b.modules[0].clone();
+        for metric in &mut m.metrics {
+            series(metric, &[1.0; 7]);
+        }
+        assert_eq!(storage_write_windows(&m).count(), 0);
+        let mut m = b.modules[0].clone();
+        m.module.version = "2.0.0".into();
+        assert_eq!(storage_write_windows(&m).count(), 0);
     }
 
     #[test]

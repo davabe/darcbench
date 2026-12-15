@@ -397,6 +397,25 @@ html=open('$RUN_DIR/report.html').read()
 assert 'Memory working sets' in html and 'Simultaneous LLC' in html
 assert ('Incomplete cache coverage' in html)==(c['cache_domains'] is None)
 "
+pycheck "Quick storage keeps the workload screen separate from the wider diagnostic" "
+import json, math, statistics
+b=json.load(open('$RUN_DIR/bundle.json'))
+m=next(m for m in b['modules'] if m['module']['id']=='storage.mixed')
+signed=m['context']['short_run_retention_ratio']
+rows=json.load(open('$STATE/diagnostics.json'))['diagnostics']['cycles'][0]['storage_write_windows']
+assert len(rows)==len(signed)==5 and set(signed)=={r['key'] for r in rows}
+for r in rows:
+    key=r['key']
+    metric=next(v for v in m['metrics'] if v['key']==key)
+    values=[s['value'] for s in metric['samples'] if not s['warmup']]
+    assert len(values)==r['repetitions']==5 and (r['workload_width'],r['diagnostic_width'])==(1,2)
+    early,late=statistics.median(values[:2]),statistics.median(values[-2:])
+    ratio=early/late if key=='latency_fsync.mean' else late/early
+    assert r['workload_ratio']==signed[key] and math.isclose(r['diagnostic_ratio'],ratio)
+    assert r['threshold_disagreement']==((signed[key]<0.70)!=(ratio<0.70))
+    assert r['opposite_directions']==((signed[key]-1)*(ratio-1)<0)
+assert 'Storage write windows' in open('$RUN_DIR/report.html').read()
+"
 head -n -1 "$RUN_DIR/events.ndjson" > "$STATE/incomplete.ndjson"
 if "$BIN" verify --json "$RUN_DIR/bundle.json" --events "$STATE/incomplete.ndjson" > "$STATE/truncated.json"; then
   bad "incomplete event stream was accepted"

@@ -885,6 +885,49 @@ fn render_memory_plan(html: &mut String, report: &crate::PerformanceDiagnostics)
     html.push_str("</tbody></table></div>");
 }
 
+fn render_write_windows(html: &mut String, report: &crate::PerformanceDiagnostics) {
+    if report
+        .cycles
+        .iter()
+        .all(|row| row.storage_write_windows.is_empty())
+    {
+        return;
+    }
+    html.push_str(
+        "<h3>Storage write windows</h3>
+        <p>With five measured repetitions the workload compares the last value
+        with the first. Only this check triggers the storage warning below 70%.
+        The diagnostic compares the medians of the last two and first two.
+        Both invert sync cost so lower retention always means worse performance.
+        Differences show sensitivity to window size. Neither establishes steady state.</p>
+        <table><thead><tr><th>Cycle</th><th>Metric</th><th>Workload (1 per end)</th>
+        <th>Diagnostic (2 per end)</th><th>Interpretation</th></tr></thead><tbody>",
+    );
+    for cycle in &report.cycles {
+        for row in &cycle.storage_write_windows {
+            let finding = match (row.opposite_directions, row.threshold_disagreement) {
+                (true, true) => "Opposite trends and different sides of 70%",
+                (true, false) => "Opposite trends",
+                (false, true) => "Different sides of 70%",
+                (false, false) => "No reversal or threshold change",
+            };
+            // Keep both thresholds distinct when two decimal places would
+            // make a reversal or a warning appear to contradict the table.
+            let [workload, diagnostic, _, _] = crate::measurement::format_row([
+                row.workload_ratio * 100.0,
+                row.diagnostic_ratio * 100.0,
+                70.0,
+                100.0,
+            ]);
+            html.push_str(&format!(
+                "<tr><td>{}</td><td><code>{}</code></td><td>{workload}%</td><td>{diagnostic}%</td><td>{finding}</td></tr>",
+                cycle.cycle, escape(&row.key)
+            ));
+        }
+    }
+    html.push_str("</tbody></table>");
+}
+
 fn render_tail_depth(html: &mut String, report: &crate::PerformanceDiagnostics) {
     let mut sizes = std::collections::BTreeMap::new();
     let mut changed = false;
@@ -1025,6 +1068,7 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
     }
     render_sensitivity(html, report);
     render_memory_plan(html, report);
+    render_write_windows(html, report);
     render_tail_depth(html, report);
     render_web_latency(html, report);
     for module in &report.missing_modules {
@@ -1520,6 +1564,35 @@ mod tests {
     }
 
     #[test]
+    fn quick_storage_uses_separate_labels_and_preserves_threshold_crossings() {
+        use crate::evidence::io_tests::{bound_storage, quick_bundle};
+        let mut report = crate::performance_diagnostics(&quick_bundle(bound_storage(100)));
+        let rows = &mut report.cycles[0].storage_write_windows;
+        rows.truncate(1);
+        rows[0].key = "<write>".into();
+        rows[0].workload_ratio = 0.69999;
+        rows[0].diagnostic_ratio = 1.00001;
+        rows[0].opposite_directions = true;
+        rows[0].threshold_disagreement = true;
+        let mut html = String::new();
+        render_write_windows(&mut html, &report);
+        for expected in [
+            "Workload (1 per end)",
+            "Diagnostic (2 per end)",
+            "&lt;write&gt;",
+            "69.999%",
+            "100.001%",
+            "Opposite trends and different sides of 70%",
+        ] {
+            assert!(html.contains(expected), "missing {expected}");
+        }
+        report.cycles[0].storage_write_windows.clear();
+        html.clear();
+        render_write_windows(&mut html, &report);
+        assert!(html.is_empty());
+    }
+
+    #[test]
     fn the_report_distinguishes_p99_positions_from_strictly_slower_operations() {
         let mut b = historical();
         let storage = crate::evidence::io_tests::storage_fixture;
@@ -1617,6 +1690,7 @@ mod tests {
             failed_modules: Vec::new(),
             external_load_modules: vec!["<test>".into()],
             storage_tails: Vec::new(),
+            storage_write_windows: Vec::new(),
             memory_plan: None,
             web_latency: None,
         });
