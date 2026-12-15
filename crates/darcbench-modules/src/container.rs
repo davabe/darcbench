@@ -860,6 +860,23 @@ impl<'a> Runtime<'a> {
         self.invoke(args, None, CONTROL_TIMEOUT, None, None).ok()
     }
 
+    /// A foreground command can exit unsuccessfully after the engine has
+    /// already removed its container. Confirm absence in the same local
+    /// store, including stopped containers. A partial name match can only
+    /// force the stricter ownership check. No list output authorises removal.
+    fn already_removed(&self, name: &str) -> bool {
+        self.cleanup(&[
+            "ps",
+            "--all",
+            "--quiet",
+            "--filter",
+            &format!("name={name}"),
+        ])
+        .is_some_and(|out| {
+            out.succeeded() && out.stdout.trim().is_empty() && out.stderr.trim().is_empty()
+        })
+    }
+
     fn remove(&self, args: &[&str], failure: &'static str) -> bool {
         let removed = self.cleanup(args).is_some_and(|out| out.succeeded());
         if !removed {
@@ -1092,6 +1109,15 @@ impl<'a> Runtime<'a> {
             Some(image),
         );
         if !result.as_ref().is_ok_and(|output| output.succeeded()) {
+            // Both CLIs reserve 125–127 for launch problems. Keep the
+            // ownership check on engine failures, signals and cancellation.
+            if result
+                .as_ref()
+                .is_ok_and(|out| matches!(out.status, Some(1..=124)))
+                && self.already_removed(&name)
+            {
+                return result;
+            }
             self.remove_container(&name, None);
             if self.session.cleanup_failure.get().is_some() {
                 return Err(self.after_cleanup(match result {
@@ -2480,8 +2506,15 @@ case "$1" in
     run)
         case "$*" in *--pull=never*) ;; *) exit 3 ;; esac
         if test -e "$HOME/failed"; then echo "simulated launch failure" >&2; exit 125; fi
+        if test -e "$HOME/exit-one"; then echo "command failed" >&2; exit 1; fi
         echo "$id" ;;
-    container) test "$2" = inspect; echo "$id $owner" ;;
+    ps)
+        test "$2" = --all && test "$3" = --quiet && test "$4" = --filter
+        test "$5" = "name=darcbench-${HOME##*-}-testsvc"
+        test ! -e "$HOME/list-error"
+        if test -e "$HOME/list-warning"; then echo "incomplete" >&2; fi
+        if test ! -e "$HOME/gone"; then echo "$id"; fi ;;
+    container) test "$2" = inspect; test ! -e "$HOME/gone"; echo "$id $owner" ;;
     network)
         case "$2" in
             inspect) echo "$id $owner" ;;
@@ -2703,6 +2736,59 @@ esac
             assert!(args
                 .windows(2)
                 .any(|a| a[0] == "--network" && a[1] == options.network.unwrap_or("none")));
+        }
+    }
+
+    #[test]
+    fn a_foreground_failure_preserves_its_status_after_confirmed_auto_removal() {
+        for engine in ["docker", "podman"] {
+            let reporter = StopReporter::default();
+            let (_dir, runtime) = simulated(engine, &reporter);
+            flag(&runtime, "exit-one");
+            flag(&runtime, "gone");
+            let out = runtime
+                .run_ephemeral_with(
+                    &TEST_IMAGE,
+                    runtime.id(),
+                    &["false"],
+                    &Ephemeral::default(),
+                    CONTROL_TIMEOUT,
+                )
+                .unwrap();
+            assert_eq!(out.status, Some(1));
+            assert_eq!(out.stderr.trim(), "command failed");
+            assert!(!runtime.is_cancelled());
+            let log = commands(&runtime);
+            assert!(log.contains(" ps --all --quiet --filter name=darcbench-"));
+            assert!(!log.contains(" rm "));
+            assert!(!log.contains("container inspect"));
+        }
+    }
+
+    #[test]
+    fn a_failed_or_ambiguous_auto_removal_check_cannot_excuse_unverified_cleanup() {
+        for (flags, listed) in [
+            (&["exit-one", "gone", "list-error"][..], true),
+            (&["exit-one", "gone", "list-warning"], true),
+            (&["exit-one", "foreign"], true),
+            (&["failed", "gone"], false),
+        ] {
+            let reporter = StopReporter::default();
+            let (_dir, runtime) = simulated("docker", &reporter);
+            for file in flags {
+                flag(&runtime, file);
+            }
+            let result =
+                runtime.run_ephemeral(&TEST_IMAGE, runtime.id(), &["false"], CONTROL_TIMEOUT);
+            assert!(
+                matches!(result, Err(ContainerError::Cleanup(_))),
+                "{flags:?}"
+            );
+            assert!(runtime.is_cancelled());
+            let log = commands(&runtime);
+            assert_eq!(log.contains(" ps "), listed);
+            assert!(log.contains("container inspect"));
+            assert!(!log.contains(" rm "));
         }
     }
 
