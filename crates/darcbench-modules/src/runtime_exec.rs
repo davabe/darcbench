@@ -915,11 +915,18 @@ pub(crate) fn run_container(
 
 /// Close the observation on every path, including a lost wait handle.
 /// Supervisor ownership and the deadline are independent of telemetry.
-struct InterpreterObservation<'a>(&'a dyn ModuleReporter);
+struct InterpreterObservation<'a> {
+    reporter: &'a dyn ModuleReporter,
+    reaped: bool,
+}
 
 impl Drop for InterpreterObservation<'_> {
     fn drop(&mut self) {
-        self.0.interpreter_event(InterpreterEvent::Finished);
+        self.reporter.interpreter_event(if self.reaped {
+            InterpreterEvent::Finished
+        } else {
+            InterpreterEvent::Unconfirmed
+        });
     }
 }
 
@@ -977,7 +984,10 @@ fn execute(
         })?;
     let observation = observe.map(|reporter| {
         reporter.interpreter_event(InterpreterEvent::Started(child.id()));
-        InterpreterObservation(reporter)
+        InterpreterObservation {
+            reporter,
+            reaped: false,
+        }
     });
 
     // Before the readers, because a child that fills its output pipe while
@@ -1106,7 +1116,7 @@ fn wait_for_group(
     timeout: Duration,
     path: &str,
     startup_waits: Option<&AtomicU8>,
-    observation: Option<InterpreterObservation<'_>>,
+    mut observation: Option<InterpreterObservation<'_>>,
 ) -> Result<Option<i32>, ExecError> {
     use rustix::process::{kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
     let pid = Pid::from_child(child);
@@ -1162,9 +1172,14 @@ fn wait_for_group(
         let _ = child.kill();
     }
     if let Some(observer) = &observation {
-        observer.0.interpreter_event(InterpreterEvent::Reaping);
+        observer
+            .reporter
+            .interpreter_event(InterpreterEvent::Reaping);
     }
-    reap(child);
+    let reaped = reap(child);
+    if let Some(observer) = &mut observation {
+        observer.reaped = reaped;
+    }
     drop(observation);
     if let Some(observed) = startup_waits {
         // Include the selected backend even when the first waitid saw exit.
@@ -1251,14 +1266,16 @@ fn collect(receiver: Option<std::sync::mpsc::Receiver<CapturedOutput>>, stream: 
 ///
 /// Leaves it unreaped if it will not die - a zombie is a bounded, visible cost
 /// and a blocked agent is not.
-fn reap(child: &mut std::process::Child) {
+fn reap(child: &mut std::process::Child) -> bool {
     let deadline = Instant::now() + REAP_GRACE;
     while Instant::now() < deadline {
         match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
+            Ok(Some(_)) => return true,
+            Err(_) => return false,
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -1486,6 +1503,18 @@ mod tests {
         fn interpreter_event(&self, event: InterpreterEvent) {
             self.events.lock().unwrap().push(event);
         }
+    }
+
+    #[test]
+    fn dropping_supervision_before_a_consuming_wait_never_confirms_a_handover() {
+        let reporter = Supervision::default();
+        drop(InterpreterObservation {
+            reporter: &reporter,
+            reaped: false,
+        });
+        let events = reporter.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0], InterpreterEvent::Unconfirmed);
     }
 
     #[test]

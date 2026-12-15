@@ -1271,6 +1271,7 @@ impl ModuleReporter for RunReporter {
                 InterpreterEvent::Started(pid) => interpreter.started(pid),
                 InterpreterEvent::Reaping => interpreter.reaping(),
                 InterpreterEvent::Finished => interpreter.finished(),
+                InterpreterEvent::Unconfirmed => interpreter.unconfirmed(),
             }
         }
     }
@@ -4116,6 +4117,24 @@ mod tests {
         }
         assert!(matches!(
             watchdog.check(&handle, &heavy),
+            Some(WatchdogVerdict::Abort(_))
+        ));
+        let mut watchdog = Watchdog::for_scope(Scope::VirtualMachine);
+        for _ in 1..EXTERNAL_LOAD_WARN_SAMPLES {
+            watchdog.check(&handle, &heavy);
+        }
+        assert!(watchdog.check(&handle, &missing).is_none());
+        assert!(matches!(
+            watchdog.check(&handle, &heavy),
+            Some(WatchdogVerdict::Degrade(_))
+        ));
+        let critical = TelemetrySnapshot {
+            cpu_temp_c: Some(95.0),
+            cpu_critical_margin_c: Some(0.0),
+            ..missing
+        };
+        assert!(matches!(
+            watchdog.check(&handle, &critical),
             Some(WatchdogVerdict::Abort(_))
         ));
     }

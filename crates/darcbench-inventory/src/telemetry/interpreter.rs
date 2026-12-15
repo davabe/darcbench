@@ -14,6 +14,7 @@ const REAPING: u32 = u32::MAX;
 pub struct InterpreterCpu {
     state: AtomicU64,
     incomplete: AtomicBool,
+    discard_endpoint: AtomicBool,
 }
 
 impl InterpreterCpu {
@@ -34,8 +35,16 @@ impl InterpreterCpu {
         self.publish(REAPING);
     }
 
-    /// Resume process-only accounting after the wait, including on errors.
+    /// Resume process-only accounting after a confirmed wait.
     pub fn finished(&self) {
+        self.publish(IDLE);
+    }
+
+    /// A failed wait can lose a child between two observations. Drop the
+    /// next process endpoint even if a new invocation has already started.
+    pub fn unconfirmed(&self) {
+        self.incomplete.store(true, Ordering::Relaxed);
+        self.discard_endpoint.store(true, Ordering::SeqCst);
         self.publish(IDLE);
     }
 
@@ -70,6 +79,9 @@ impl InterpreterCpu {
             });
             if self.state.load(Ordering::SeqCst) != before {
                 continue;
+            }
+            if self.discard_endpoint.swap(false, Ordering::SeqCst) {
+                return None;
             }
             if pid == IDLE || ticks.is_some() {
                 return ticks;
@@ -186,6 +198,17 @@ mod tests {
             assert_eq!(ticks, Some(70));
             assert!(!tracker.incomplete());
         }
+    }
+
+    #[test]
+    fn missing_wait_between_ticks_survives_a_new_spawn() {
+        let tracker = InterpreterCpu::default();
+        tracker.started(42);
+        tracker.unconfirmed();
+        tracker.started(43);
+        assert!(tracker.incomplete());
+        assert_eq!(tracker.total(|_| Some(20)), None);
+        assert_eq!(tracker.total(|_| Some(30)), Some(60));
     }
 
     #[test]

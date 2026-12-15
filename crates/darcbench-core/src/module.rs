@@ -247,6 +247,8 @@ pub enum InterpreterEvent {
     Started(u32),
     Reaping,
     Finished,
+    /// The supervisor cannot establish that a consuming wait succeeded.
+    Unconfirmed,
 }
 
 /// The channel a running module uses to report progress.
