@@ -102,6 +102,39 @@ for mid in live:
               file=sys.stderr)
         status = 1
 
+# Keep the current-workload table and methodology links bound to the same
+# manifests as the API. Historical examples elsewhere may use old versions.
+spec = (root / "docs/BENCHMARK-MODULE-SPEC.md").read_text()
+methodology = (root / "docs/BENCHMARK-METHODOLOGY.md").read_text()
+rows = [line for line in spec.splitlines() if line.startswith("| [`") and "../benchmarks/" in line]
+policies = {"adaptive_cpu_memory": "Adaptive", "fixed": "Fixed", "profiled": "Profiled"}
+
+def capacity(n):
+    for exponent, suffix in [(30, "GiB"), (20, "MiB"), (10, "KiB")]:
+        if n and n % (1 << exponent) == 0:
+            return f"{n >> exponent} {suffix}"
+    return str(n)
+
+for mid, path in documented.items():
+    module = json.loads(path.read_text())
+    location = "../" + path.relative_to(root).as_posix()
+    version = module["version"]
+    row = (f"| [`{mid}`]({location}) | {version} | {policies[module['repetitions']['kind']]} | "
+           f"`{module['safety_class']}` | {capacity(module['max_bytes_written'])} | "
+           f"{len(module['metrics'])} | {module['stability_cv_bound']:.2f} |")
+    if row not in rows:
+        print(f"BENCHMARK-MODULE-SPEC.md expected {row}", file=sys.stderr)
+        status = 1
+    else:
+        rows.remove(row)
+    link = f"[`{mid}` {version}]({location})"
+    if link not in methodology:
+        print(f"BENCHMARK-METHODOLOGY.md expected {link}", file=sys.stderr)
+        status = 1
+for row in rows:
+    print(f"BENCHMARK-MODULE-SPEC.md stale or duplicate row {row}", file=sys.stderr)
+    status = 1
+
 if status == 0:
     print(f"manifests ok ({len(live)} module(s))")
 sys.exit(status)

@@ -84,13 +84,14 @@ pub struct ModuleManifest {
     pub safety_class: SafetyClass,
     /// External binaries or services required. Empty means self-contained.
     pub dependencies: Vec<String>,
-    /// Upper bound on bytes written to disk, for the disk-space guard.
+    /// Declared storage allowance for one pass, including runtime-owned
+    /// space and staging. Repeated writes have a separate volume budget.
     pub max_bytes_written: u64,
-    /// Upper bound on bytes transferred over the network.
+    /// External response byte allowance at the workload boundary.
     pub max_network_bytes: u64,
     /// What the module removes when it finishes or is cancelled.
     pub cleanup: String,
-    /// Conditions under which this module's results must not be scored.
+    /// Measurement, withholding and degradation rules.
     pub validation: Vec<String>,
     /// Known measurement limitations, surfaced in reports.
     pub limitations: Vec<String>,
