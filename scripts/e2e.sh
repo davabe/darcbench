@@ -94,6 +94,13 @@ with tempfile.TemporaryDirectory() as d:
     assert os.listdir(d)==[]
 "
 
+pycheck "run refuses a managed export before creating state or starting work" "
+import os,pathlib,subprocess
+root=pathlib.Path(os.environ['DARCBENCH_HOME'])
+p=subprocess.run([os.environ['DARCBENCH_BIN'],'run','--profile','quick','--modules','cpu.mixed',
+                  '--output',root/'export.json','--json'],capture_output=True,timeout=60)
+assert p.returncode==1 and b'--output' in p.stderr and not p.stdout and not root.exists()
+"
 "$BIN" inspect --json > "$STATE/inv.json"
 pycheck "inspect redacts identifying fields by default" "
 import json
@@ -114,7 +121,13 @@ assert d['cgroup_cpu_quota']==p['cgroup_cpu_limit']
 # --- full run --------------------------------------------------------------
 echo
 echo "Benchmark run"
-"$BIN" run --profile quick --json > "$STATE/run.json"
+"$BIN" run --profile quick --output "$STATE/extra.json" --json > "$STATE/run.json"
+pycheck "the separate export is private and reproduces the signed result" "
+import os,json
+with open('$STATE/extra.json') as extra:
+    assert os.fstat(extra.fileno()).st_mode & 0o077 == 0
+    assert json.load(extra)==json.load(open('$STATE/run.json'))
+"
 pycheck "run produces a signed, correctly-labelled Partial bundle" "
 import json
 b=json.load(open('$STATE/run.json'))

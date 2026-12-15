@@ -51,6 +51,87 @@ pub(crate) fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+/// An optional export is outside the managed layout. Pin the destination
+/// directory before the workload, without reserving an empty output file.
+pub(crate) struct Export<'a> {
+    directory: File,
+    parent: PathBuf,
+    name: &'a std::ffi::OsStr,
+}
+
+impl<'a> Export<'a> {
+    pub(crate) fn plan(root: &Path, path: &'a Path) -> io::Result<Self> {
+        use rustix::fs::{open, Mode, OFlags};
+
+        let name = path
+            .file_name()
+            .filter(|name| {
+                path.as_os_str()
+                    .as_encoded_bytes()
+                    .ends_with(name.as_encoded_bytes())
+            })
+            .ok_or_else(|| invalid("expected a new file name"))?;
+        match fs::symlink_metadata(path) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "refusing to overwrite an existing path",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        // Canonicalise the existing parent only. The final component must
+        // stay absent. Bare relative file names use the working directory.
+        let parent = fs::canonicalize(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?;
+        if parent.starts_with(root) || parent.join(name) == root {
+            return Err(invalid(
+                "the export must be outside the agent state directory",
+            ));
+        }
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let directory = File::from(open(&parent, flags, Mode::empty())?);
+        let export = Self {
+            directory,
+            parent,
+            name,
+        };
+        export.check_parent()?;
+        Ok(export)
+    }
+
+    fn check_parent(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let pinned = self.directory.metadata()?;
+        let current = fs::symlink_metadata(&self.parent)?;
+        if !current.is_dir()
+            || pinned.dev() != current.dev()
+            || pinned.ino() != current.ino()
+            || fs::canonicalize(&self.parent)? != self.parent
+        {
+            return Err(invalid("export directory changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn write(self, data: &[u8]) -> io::Result<()> {
+        use rustix::fs::{openat, Mode, OFlags};
+        self.check_parent()?;
+        let mut file = File::from(openat(
+            &self.directory,
+            self.name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        file.write_all(data)?;
+        file.sync_all()
+    }
+}
+
 pub(crate) fn read_file(runs: &Path, id: &RunId, name: &str) -> io::Result<Vec<u8>> {
     config::validate_directory(runs, true).map_err(io::Error::other)?;
     let dir = runs.join(id.as_str());
@@ -209,6 +290,67 @@ mod tests {
         AgentKey::load_or_create(&root.join("agent.key")).unwrap();
         config::mark_state_dir(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn exports_refuse_managed_directories_and_preserve_their_layout() {
+        use std::os::unix::fs::symlink;
+        let root = state();
+        let parent = root.parent().unwrap();
+        let runs = root.join("runs");
+        config::create_private_directory(&runs).unwrap();
+        let alias = parent.join("alias");
+        symlink(&root, &alias).unwrap();
+        for path in [
+            root.join("out.json"),
+            runs.join("extra"),
+            alias.join("out.json"),
+            alias.join("runs/../out.json"),
+            parent.join("missing/out.json"),
+            parent.join("invalid/"),
+            parent.join("invalid/."),
+        ] {
+            assert!(Export::plan(&root, &path).is_err(), "{path:?}");
+        }
+        fs::remove_file(alias).unwrap();
+        config::validate_state_dir_location(&root).unwrap();
+        assert!(uninstall(&root, true).unwrap());
+        fs::remove_dir(parent).unwrap();
+    }
+
+    #[test]
+    fn exports_remain_exclusive_and_refuse_a_replaced_directory() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let root = state();
+        let parent = root.parent().unwrap();
+        let dir = parent.join("exports");
+        config::create_private_directory(&dir).unwrap();
+        let path = dir.join("out.json");
+        let export = Export::plan(&root, &path).unwrap();
+        assert!(!path.exists());
+        let old = parent.join("old");
+        fs::rename(&dir, &old).unwrap();
+        symlink(&root, &dir).unwrap();
+        assert!(export.write(b"data").is_err());
+        assert!(!root.join("out.json").exists());
+        assert!(!old.join("out.json").exists());
+        fs::remove_file(&dir).unwrap();
+        fs::rename(&old, &dir).unwrap();
+        let export = Export::plan(&root, &path).unwrap();
+        symlink(root.join("absent"), &path).unwrap();
+        assert!(Export::plan(&root, &path).is_err());
+        assert!(export.write(b"data").is_err());
+        assert!(path.is_symlink());
+        fs::remove_file(&path).unwrap();
+        Export::plan(&root, &path).unwrap().write(b"data").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"data");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077, 0);
+        assert!(Export::plan(&root, &path).is_err());
+        assert!(uninstall(&root, true).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"data");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(parent).unwrap();
     }
 
     #[test]

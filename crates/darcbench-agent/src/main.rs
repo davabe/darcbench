@@ -809,13 +809,14 @@ async fn run(
     force: bool,
     output: Option<std::path::PathBuf>,
 ) -> Result<i32> {
-    if let Some(path) = output.as_deref() {
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => anyhow::bail!("refusing to overwrite {}", path.display()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
+    let export = output
+        .as_deref()
+        .map(|path| {
+            artifacts::Export::plan(&state_dir, path).context(
+                "--output requires a new file in an existing directory outside agent state",
+            )
+        })
+        .transpose()?;
     config::prepare_state_dir(&state_dir).context("refusing unsafe agent state directory")?;
     let _state = artifacts::state_lock(&state_dir, false)?;
     let key = Arc::new(AgentKey::load_or_create(&state_dir.join("agent.key"))?);
@@ -860,9 +861,10 @@ async fn run(
         .bundle()
         .ok_or_else(|| anyhow::anyhow!("the run finished without producing a bundle"))?;
 
-    if let Some(path) = output {
-        artifacts::write_new(&path, &serde_json::to_vec_pretty(&bundle)?)
-            .with_context(|| format!("could not write {}", path.display()))?;
+    if let Some(export) = export {
+        export
+            .write(&serde_json::to_vec_pretty(&bundle)?)
+            .context("could not write the additional --output file")?;
     }
 
     let mut out = io::stdout();

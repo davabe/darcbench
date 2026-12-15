@@ -183,7 +183,8 @@ pub(crate) enum Command {
         #[arg(long)]
         force: bool,
 
-        /// Write an additional bundle to a new file. Existing paths are refused.
+        /// Write an additional bundle to a new file in an existing directory
+        /// outside the managed agent state. Existing paths are refused.
         #[arg(long)]
         output: Option<std::path::PathBuf>,
     },
