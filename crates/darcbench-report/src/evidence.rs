@@ -204,7 +204,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "node.v8",
             "node.jitless",
         ],
-        ("php.runtime", "1.0.1") => &[
+        ("php.runtime", "1.0.1" | "1.0.2" | "1.1.0") => &[
             "module.version",
             "agent.build_target",
             "php.version",
@@ -632,7 +632,7 @@ mod contracts {
                 ("module.load", "ops/s", Higher, Runtime),
                 ("startup.cold", "ms", Lower, Runtime),
             ],
-            ("php.runtime", "1.0.1") => &[
+            ("php.runtime", "1.0.1" | "1.0.2" | "1.1.0") => &[
                 ("json.encode", "ops/s", Higher, Runtime),
                 ("json.decode", "ops/s", Higher, Runtime),
                 ("array.ops", "ops/s", Higher, Runtime),
@@ -730,7 +730,16 @@ mod contracts {
         // universal speed ratio between unrelated interpreter operations.
         let (shape, size, check, units) =
             match (metric.key.as_str(), module.module.version.as_str()) {
-                ("hash.password", "1.0.1") => {
+                // The first development builds of PHP 1.0.1 recorded the
+                // configured cost only. Check any supplied work evidence.
+                ("hash.password", "1.0.1") if !module.context.contains_key("bcrypt_check") => {
+                    return module
+                        .context
+                        .get("bcrypt_cost")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(8);
+                }
+                ("hash.password", "1.0.1" | "1.0.2" | "1.1.0") => {
                     ("bcrypt_cost", 8, "bcrypt_check", 60 + 256 * 48 + 56)
                 }
                 ("module.load", "2.0.0") => ("module_tree_size", 64, "module_load_check", 64 * 48),
@@ -748,6 +757,84 @@ mod contracts {
                 .context
                 .get(check)
                 .is_some_and(|v| v["iterations"] == n && v["checksum"] == n * units)
+    }
+
+    /// Independently reconstruct the confirmed PHP batch and account for
+    /// the full elapsed time of all probes, including discarded extremes.
+    fn php_batch(trace: &serde_json::Value, target: f64) -> Option<(u64, f64)> {
+        const LIMIT: u64 = 1 << 24;
+        let steps = trace.get("probes")?.as_array()?;
+        if !(1..=25).contains(&steps.len()) {
+            return None;
+        }
+        let threshold = target / 4.0;
+        let mut n = 1;
+        let mut total_ms = 0.0;
+        for (index, step) in steps.iter().enumerate() {
+            let times = step.get("elapsed_ms")?.as_array()?;
+            if step.get("iterations")?.as_u64()? != n || !(1..=3).contains(&times.len()) {
+                return None;
+            }
+            let mut t = [0.0; 3];
+            for (slot, value) in t.iter_mut().zip(times) {
+                *slot = value.as_f64().filter(|x| x.is_finite() && *x > 0.0)?;
+                total_ms += *slot;
+            }
+            let agree = t[1] >= threshold && t[0].max(t[1]) <= 2.0 * t[0].min(t[1]);
+            let selected_ms = match times.len() {
+                1 if t[0] < threshold => t[0],
+                2 if t[0] >= threshold && agree => (t[0] + t[1]) / 2.0,
+                3 if t[0] >= threshold && !agree => t[2].clamp(t[0].min(t[1]), t[0].max(t[1])),
+                _ => return None,
+            };
+            if selected_ms >= threshold || n == LIMIT {
+                let batch = ((n as f64 * (target / selected_ms)).round() as u64).clamp(1, LIMIT);
+                return (index + 1 == steps.len()
+                    && trace.get("iterations_per_rep")?.as_u64()? == batch)
+                    .then_some((batch, total_ms));
+            }
+            n = ((n as f64 * (threshold / selected_ms).clamp(2.0, 16.0)) as u64).min(LIMIT);
+        }
+        None
+    }
+
+    fn php_calibration(module: &ModuleResult, workload: Profile, rules: &[Rule]) -> bool {
+        let Some(map) = module
+            .context
+            .get("calibration")
+            .and_then(|m| m.as_object())
+        else {
+            return false;
+        };
+        if map.len() + 1 != rules.len() {
+            return false;
+        }
+        let mut elapsed_ms = module
+            .metrics
+            .iter()
+            .flat_map(|m| &m.samples)
+            .map(|s| s.duration_ms)
+            .sum::<f64>();
+        for &(key, _, _, _) in rules {
+            if key == "startup.cold" {
+                continue;
+            }
+            let Some((n, ms)) = map
+                .get(key)
+                .and_then(|trace| php_batch(trace, schedule(workload).2 as f64))
+            else {
+                return false;
+            };
+            elapsed_ms += ms;
+            if let Some(metric) = module.metric(key) {
+                if metric.samples.iter().any(|s| {
+                    s.value != 0.0 && !close_positive(s.value * (s.duration_ms / 1000.0), n as f64)
+                }) {
+                    return false;
+                }
+            }
+        }
+        module.duration_ms.is_finite() && elapsed_ms <= module.duration_ms * (1.0 + 1e-12)
     }
 
     /// Node v2 calibrates file I/O independently of interpreter startup. Replay
@@ -948,6 +1035,9 @@ mod contracts {
         }
         if (id, version) == ("node.runtime", "2.0.0") && !node_file_budget(module, workload) {
             return Err(issue(0, "context.async_fileio"));
+        }
+        if (id, version) == ("php.runtime", "1.1.0") && !php_calibration(module, workload, rules) {
+            return Err(issue(0, "context.calibration"));
         }
         if !paired(module)
             || rules.iter().any(|&(key, _, _, kind)| {
@@ -2612,10 +2702,10 @@ mod contract_tests {
         }
         let mut module = result(
             id,
-            if matches!(id, "database.cache" | "node.runtime") {
-                "2.0.0"
-            } else {
-                "1.0.1"
+            match id {
+                "database.cache" | "node.runtime" => "2.0.0",
+                "php.runtime" => "1.1.0",
+                _ => "1.0.1",
             },
         );
         if id == "node.runtime" {
@@ -2630,6 +2720,21 @@ mod contract_tests {
             }));
         }
         if id == "php.runtime" {
+            let mut calibration = serde_json::Map::new();
+            for &(key, _, _, _) in rules(id, &module.module.version).unwrap() {
+                if key != "startup.cold" {
+                    calibration.insert(
+                        key.into(),
+                        json!({
+                            "iterations_per_rep":2,
+                            "probes":[{"iterations":1,"elapsed_ms":[100.0,100.0]}]
+                        }),
+                    );
+                }
+            }
+            module
+                .context
+                .insert("calibration".into(), calibration.into());
             module.context.insert("bcrypt_cost".into(), json!(8));
             module.context.insert(
                 "bcrypt_check".into(),
@@ -2962,6 +3067,23 @@ mod contract_tests {
             metric.value = metric.summary.median;
         }
         module.duration_ms = 120_000.0;
+        for trace in module
+            .context
+            .get_mut("calibration")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            *trace = json!({
+                "iterations_per_rep": 100,
+                "probes": [
+                    {"iterations": 1, "elapsed_ms": [5.0]},
+                    {"iterations": 16, "elapsed_ms": [80.0]},
+                    {"iterations": 32, "elapsed_ms": [160.0, 160.0]}
+                ]
+            });
+        }
         module.context.insert(
             "bcrypt_check".into(),
             json!({"iterations":100,"checksum":100 * 12404}),
@@ -2992,6 +3114,32 @@ mod contract_tests {
     }
 
     #[test]
+    fn bcrypt_evidence_is_mandatory_from_php_1_0_2() {
+        let mut module = fixture("php.runtime");
+        module.module.version = "1.0.2".into();
+        module
+            .context
+            .insert("workload_version".into(), json!("1.0.2"));
+        module.context.remove("calibration");
+        inspect(&module).unwrap();
+        let mut check = module.context.remove("bcrypt_check").unwrap();
+        assert_eq!(inspect(&module).unwrap_err().field, "samples");
+        module.module.version = "1.0.1".into();
+        module
+            .context
+            .insert("workload_version".into(), json!("1.0.1"));
+        inspect(&module).unwrap();
+        module.context.insert("bcrypt_cost".into(), json!(9));
+        assert_eq!(inspect(&module).unwrap_err().field, "samples");
+        module.context.insert("bcrypt_cost".into(), json!(8));
+        module.context.insert("bcrypt_check".into(), check.clone());
+        inspect(&module).unwrap();
+        check["checksum"] = json!(0);
+        module.context.insert("bcrypt_check".into(), check);
+        assert_eq!(inspect(&module).unwrap_err().field, "samples");
+    }
+
+    #[test]
     fn stable_but_incorrect_interpreter_work_is_not_evidence() {
         for (id, property, check) in [
             ("php.runtime", "bcrypt_cost", "bcrypt_check"),
@@ -3008,6 +3156,52 @@ mod contract_tests {
             wrong.context.insert(property.into(), json!(7));
             assert!(inspect(&wrong).is_err());
         }
+    }
+
+    #[test]
+    fn php_trace_replays_all_timers_and_batch_boundaries() {
+        let mut module = fixture("php.runtime");
+        let trace = json!({"iterations_per_rep":2, "probes":[
+            {"iterations":1,"elapsed_ms":[1000.0,20.0,25.0]},
+            {"iterations":2,"elapsed_ms":[200.0,200.0]}
+        ]});
+        module.context.get_mut("calibration").unwrap()["json.encode"] = trace.clone();
+        inspect(&module).unwrap();
+        for (pointer, invalid) in [
+            ("/iterations_per_rep", json!(3)),
+            ("/probes/0/iterations", json!(2)),
+            ("/probes/1/iterations", json!(3)),
+            ("/probes/0/elapsed_ms", json!([1000.0])),
+            ("/probes/0/elapsed_ms", json!([1000.0, 20.0])),
+            ("/probes/0/elapsed_ms", json!([1000.0, 20.0, 0.0])),
+            ("/probes/0/elapsed_ms", json!([20.0, 20.0, 25.0])),
+            ("/probes/1/elapsed_ms", json!([200.0, 200.0, 200.0])),
+            ("/probes/1/elapsed_ms", json!([100.0, 100.0])),
+            ("/probes/1/elapsed_ms", json!([201.0, 100.0])),
+            ("/probes/1/elapsed_ms", json!([1000.0, 200.0, 200.0, 200.0])),
+        ] {
+            let mut bad = module.clone();
+            *bad.context.get_mut("calibration").unwrap()["json.encode"]
+                .pointer_mut(pointer)
+                .unwrap() = invalid;
+            assert_eq!(
+                inspect(&bad).unwrap_err().field,
+                "context.calibration",
+                "{pointer}"
+            );
+        }
+        let mut short = module.clone();
+        short.duration_ms = 9_000.0;
+        assert_eq!(inspect(&short).unwrap_err().field, "context.calibration");
+        let mut missing = module.clone();
+        missing
+            .context
+            .get_mut("calibration")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("array.ops");
+        assert_eq!(inspect(&missing).unwrap_err().field, "context.calibration");
     }
 
     #[test]

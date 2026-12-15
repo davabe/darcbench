@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "php.runtime",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "title": "PHP runtime",
   "purpose": "Measure how fast this machine runs PHP: JSON, arrays, templating, hashing and interpreter start-up, against the interpreter the operator installed, with its version, SAPI and OPcache state disclosed.",
   "category": "web",
@@ -120,8 +120,9 @@
     "note": "The module is not in the standard profile. It executes an interpreter the operator installed, and most machines have no PHP - a standard run that came back Partial on every machine that is not a PHP host would report the profile's own assumptions as a fault of the machine. It runs in `web` and `deep`, which an operator selects because they want it."
   },
   "validation": [
+    "Repeat the first probe reaching one quarter of the target. If the second is shorter than that threshold or the times differ by more than a factor of two, use the median of three. Otherwise use their mean. Record every probe and keep the selected batch fixed for all repetitions.",
     "The interpreter must be at an allow-listed path that is root-owned and writable only by root, along with every directory above it. A PHP that fails that check is refused and the reason is reported.",
-    "Every workload returns a checksum, and a repetition whose checksum differs from the first is rejected: it means the work performed was not the work that was measured.",
+    "Every repetition must match the first checksum. Each bcrypt probe and measured batch must also encode cost 08 and a 60-byte hash. The signed context records the batch size and checksum for a reported bcrypt rate.",
     "Every metric needs at least three successful repetitions; below that it is withheld rather than reported from noise.",
     "A debug or ZTS build of PHP is disclosed and degrades the result: neither is comparable with the ordinary NTS release build a host serves sites from."
   ],

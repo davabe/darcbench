@@ -561,14 +561,7 @@ impl BenchmarkModule for NodeRuntime {
     }
 
     fn estimated_duration_s(&self, params: &ModuleParams) -> u64 {
-        let reps = u64::from(params.warmup_reps + params.measured_reps);
-        let units = WORKLOADS.len() as u64 + 1;
-        // 250 ms of process overhead per repetition: Node cold start is 30-60 ms
-        // on an idle machine and routinely far more on a loaded shared host,
-        // `startup.cold` pays it eight times per repetition, and calibration
-        // spends a handful of spawns per workload.
-        let per_rep_ms = params.target_rep_ms + 250;
-        (reps * units * per_rep_ms / 1000) + 10
+        runtime_exec::estimated_seconds(params, WORKLOADS.len(), 0)
     }
 
     fn estimated_write_volume_bytes(&self, params: &ModuleParams) -> u64 {

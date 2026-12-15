@@ -67,7 +67,7 @@ use crate::module::{
 use crate::runtime_exec::{self, ScriptFile};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.1";
+pub const VERSION: &str = "1.1.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -207,6 +207,57 @@ struct Measurement {
     peak_memory_bytes: u64,
 }
 
+/// A scheduling pause on an early probe can make a single operation look
+/// expensive enough to end calibration. Only confirm a batch that would
+/// end the search. Keep every timer in order, including the disputed ones.
+fn calibrate(
+    target_ms: u64,
+    reporter: &dyn ModuleReporter,
+    mut measure: impl FnMut(u64) -> Result<f64, ModuleError>,
+) -> Result<(u64, serde_json::Value), ModuleError> {
+    let threshold = target_ms as f64 / 4.0;
+    let mut probes = Vec::new();
+    let iterations = try_calibrate_with(target_ms, reporter, |n| {
+        let mut sample = || {
+            if reporter.is_cancelled() {
+                return Err(ModuleError::Cancelled);
+            }
+            let ms = measure(n)?;
+            if !ms.is_finite() || ms <= 0.0 {
+                return Err(ModuleError::Workload(
+                    "invalid PHP calibration timer".into(),
+                ));
+            }
+            Ok(ms)
+        };
+        let first = sample()?;
+        let mut times = vec![first];
+        let elapsed = if first < threshold {
+            first
+        } else {
+            let second = sample()?;
+            times.push(second);
+            if second < threshold || first.max(second) > 2.0 * first.min(second) {
+                let third = sample()?;
+                times.push(third);
+                let mut ordered = [first, second, third];
+                ordered.sort_by(f64::total_cmp);
+                ordered[1]
+            } else {
+                (first + second) / 2.0
+            }
+        };
+        probes.push(serde_json::json!({"iterations":n, "elapsed_ms":times}));
+        Ok(elapsed)
+    })?;
+    Ok((
+        iterations,
+        serde_json::json!({
+            "iterations_per_rep":iterations, "probes":probes
+        }),
+    ))
+}
+
 pub struct PhpRuntime {
     manifest: ModuleManifest,
 }
@@ -248,13 +299,18 @@ impl PhpRuntime {
                           that subsequent runs never reuse."
                     .into(),
                 validation: vec![
+                    "Repeat the first probe reaching one quarter of the target. If the second \
+                     is shorter than that threshold or the times differ by more than a factor \
+                     of two, use the median of three. Otherwise use their mean. Record every \
+                     probe and keep the selected batch fixed for all repetitions."
+                        .into(),
                     "The interpreter must be at an allow-listed path that is root-owned and \
                      writable only by root, along with every directory above it. A PHP that fails \
                      that check is refused and the reason is reported."
                         .into(),
-                    "Every workload returns a checksum, and a repetition whose checksum differs \
-                     from the first is rejected: it means the work performed was not the work \
-                     that was measured."
+                    "Every repetition must match the first checksum. Each bcrypt probe and \
+                     measured batch must also encode cost 08 and a 60-byte hash. The signed \
+                     context records the batch size and checksum for a reported bcrypt rate."
                         .into(),
                     "Every metric needs at least three successful repetitions; below that it is \
                      withheld rather than reported from noise."
@@ -317,21 +373,7 @@ impl BenchmarkModule for PhpRuntime {
     }
 
     fn estimated_duration_s(&self, params: &ModuleParams) -> u64 {
-        let reps = u64::from(params.warmup_reps + params.measured_reps);
-        let units = WORKLOADS.len() as u64 + 1;
-        // Each repetition is a process spawn plus a calibrated slice of work,
-        // and calibration itself costs a handful of spawns per workload.
-        // Deliberately pessimistic: preflight may overstate and may never
-        // understate.
-        // 250 ms of process overhead per repetition, not 60. Cold start is
-        // 30-40 ms on an idle machine and routinely 150-200 ms on the loaded,
-        // shared hosts this module targets; `startup.cold` pays it eight times
-        // per repetition; and calibration spends a handful of spawns per
-        // workload that were not modelled at all. The comment on preflight is
-        // that it may overstate and may never understate, and the earlier
-        // figure understated exactly on the slow machines where that matters.
-        let per_rep_ms = params.target_rep_ms + 250;
-        (reps * units * per_rep_ms / 1000) + 10
+        runtime_exec::estimated_seconds(params, WORKLOADS.len(), 2)
     }
 
     fn run(
@@ -426,6 +468,7 @@ impl BenchmarkModule for PhpRuntime {
         let mut metrics = Vec::new();
         let mut peak_memory = 0u64;
         let mut password_check = None;
+        let mut calibration = serde_json::Map::new();
 
         for workload in WORKLOADS {
             if reporter.is_cancelled() {
@@ -450,9 +493,10 @@ impl BenchmarkModule for PhpRuntime {
             // start-up does not enter the search. Otherwise a machine with a
             // slow fork would be calibrated to do less work per repetition and
             // then be reported as slow at PHP, which is a different claim.
-            let iterations = try_calibrate_with(params.target_rep_ms, reporter, |n| {
+            let (iterations, trace) = calibrate(params.target_rep_ms, reporter, |n| {
                 measure(n).map(|result| result.elapsed_ms)
             })?;
+            calibration.insert(workload.key.to_owned(), trace);
             // The first repetition's checksum is the reference. A later one
             // that differs means the work performed was not the work measured.
             let mut expected_checksum: Option<i64> = None;
@@ -588,6 +632,7 @@ impl BenchmarkModule for PhpRuntime {
             }),
         );
         context.insert("peak_php_memory_bytes".into(), peak_memory.into());
+        context.insert("calibration".into(), calibration.into());
         context.insert("bcrypt_cost".into(), serde_json::json!(8));
         if let Some(check) = password_check {
             context.insert("bcrypt_check".into(), check);
@@ -785,6 +830,57 @@ mod tests {
     }
 
     /// The full path, when this host has a PHP to run it against.
+    #[test]
+    fn an_isolated_pause_does_not_decide_the_php_batch() {
+        let reporter = NullReporter::default();
+        let mut first = true;
+        let mut probe = |n: u64| {
+            let pause = if std::mem::take(&mut first) {
+                1000.0
+            } else {
+                0.0
+            };
+            Ok(n as f64 * 5.0 + pause)
+        };
+        let previous = try_calibrate_with(200, &reporter, &mut probe).unwrap();
+        assert_eq!(previous, 1);
+        let mut times = [1005., 5., 5., 50., 50.].into_iter();
+        let (n, trace) = calibrate(200, &reporter, |_| Ok(times.next().unwrap())).unwrap();
+        assert_eq!(n, 40);
+        assert_eq!(
+            trace,
+            serde_json::json!({
+                "iterations_per_rep":40, "probes":[
+                    {"iterations":1,"elapsed_ms":[1005.0,5.0,5.0]},
+                    {"iterations":10,"elapsed_ms":[50.0,50.0]}
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn a_repeated_pause_holds_weight_and_a_second_opinion_is_cancellable() {
+        let reporter = NullReporter::default();
+        let mut times = [1005., 5., 1005.].into_iter();
+        let (n, trace) = calibrate(200, &reporter, |_| Ok(times.next().unwrap())).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(
+            trace["probes"][0]["elapsed_ms"].as_array().unwrap().len(),
+            3
+        );
+        for ms in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(calibrate(200, &reporter, |_| Ok(ms)).is_err());
+        }
+        let mut calls = 0;
+        let result = calibrate(200, &reporter, |_| {
+            calls += 1;
+            reporter.cancel();
+            Ok(100.0)
+        });
+        assert!(matches!(result, Err(ModuleError::Cancelled)));
+        assert_eq!(calls, 1);
+    }
+
     #[test]
     fn a_full_run_measures_every_workload_and_discloses_the_runtime() {
         let (found, _) = runtime_exec::discover(PHP_CANDIDATES);

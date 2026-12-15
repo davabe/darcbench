@@ -382,10 +382,41 @@ impl Drop for ScriptFile {
     fn drop(&mut self) {
         if let Err(error) = std::fs::remove_dir_all(&self.directory) {
             if error.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("darcbench: could not remove the private runtime scratch tree: {error}");
+                use std::io::Write;
+                // Cleanup must survive a closed diagnostic pipe.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "darcbench: could not remove the private runtime scratch tree: {error}"
+                );
             }
         }
     }
+}
+
+const COLD_STARTS: u32 = 8;
+
+/// Planning assumption, not a timeout. Charge each interpreter launch,
+/// including all eight in every cold-start batch. Allow five search probes
+/// per workload plus the producer's confirmation allowance. Slow hosts,
+/// longer searches and scheduling pauses can exceed the estimate.
+pub(crate) fn estimated_seconds(
+    params: &ModuleParams,
+    workloads: usize,
+    confirmations: u64,
+) -> u64 {
+    const LAUNCH_MS: u64 = 250;
+    let repetitions = u64::from(params.warmup_reps) + u64::from(params.measured_reps);
+    let work = params.target_rep_ms.saturating_add(LAUNCH_MS);
+    let measured = work
+        .saturating_mul(workloads as u64)
+        .saturating_add(u64::from(COLD_STARTS) * LAUNCH_MS);
+    let probes = (5 + confirmations) * workloads as u64;
+    let calibration = probes.saturating_mul(params.target_rep_ms / 2 + LAUNCH_MS);
+    measured
+        .saturating_mul(repetitions)
+        .saturating_add(calibration)
+        .saturating_add(LAUNCH_MS) // description
+        .div_ceil(1000)
 }
 
 /// Shared wire contract for the two embedded workload scripts. Child output
@@ -601,13 +632,12 @@ impl<'a> Invocation<'a> {
 
     /// An incomplete batch is a failed sample, never a slower cold start.
     pub(crate) fn cold_start(&self) -> (f64, f64) {
-        const INVOCATIONS: u32 = 8;
         let started = Instant::now();
-        let complete = (0..INVOCATIONS).all(|_| self.invoke("noop", None).is_ok());
+        let complete = (0..COLD_STARTS).all(|_| self.invoke("noop", None).is_ok());
         let elapsed = started.elapsed().as_secs_f64() * 1000.0;
         (
             if complete {
-                elapsed / f64::from(INVOCATIONS)
+                elapsed / f64::from(COLD_STARTS)
             } else {
                 0.0
             },
@@ -1092,6 +1122,16 @@ mod tests {
         let nonce = darcbench_protocol::RunId::try_new().unwrap();
         let scratch = std::env::temp_dir().join(format!("darcbench-test-{nonce}"));
         (interpreter, scratch)
+    }
+
+    #[test]
+    fn duration_estimates_include_all_cold_starts_and_confirmation_probes() {
+        let params = ModuleParams::for_profile(darcbench_protocol::Profile::Quick);
+        // Six repetitions, six workloads, one description. Each cold-start
+        // batch invokes eight interpreters. All times rounded up to seconds.
+        assert_eq!(estimated_seconds(&params, 6, 0), 39);
+        assert_eq!(estimated_seconds(&params, 6, 2), 44);
+        assert_eq!(estimated_seconds(&params, 0, 0), 13);
     }
 
     #[test]
