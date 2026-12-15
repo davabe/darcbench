@@ -1216,6 +1216,19 @@ fn check_sampling(
         .ok_or_else(|| mismatch("context.sampling.extended"))?;
     let mut extension_count = 0;
     let mut sampled_ms = 0.0;
+    // CPU 1.1.0 shipped two layouts. In b9037c1 repetitions were numbered
+    // continuously but outliers indexed the measured slice. From 5ae5b89
+    // onward, numbering resets after warm-up and outliers index the entire
+    // sample vector. Select one layout for the whole module, including
+    // extensions. Never rewrite the signed samples.
+    let early_cpu = workload_profile.is_none()
+        && module.module.id.as_str() == "cpu.mixed"
+        && module.module.version == "1.1.0"
+        && module
+            .metrics
+            .first()
+            .and_then(|m| m.samples.get(warmups))
+            .is_some_and(|s| s.rep as usize == warmups);
     for (metric_index, metric) in module.metrics.iter().enumerate() {
         let mismatch = |field| InconsistentMetric {
             module_index,
@@ -1228,7 +1241,7 @@ fn check_sampling(
                 let warmup = i < warmups;
                 sample.duration_ms <= 0.0
                     || sample.warmup != warmup
-                    || sample.rep as usize != (if warmup { i } else { i - warmups })
+                    || sample.rep as usize != (if warmup || early_cpu { i } else { i - warmups })
             })
         {
             return Err(mismatch("samples"));
@@ -1243,7 +1256,12 @@ fn check_sampling(
         if samples.len() != warmups + if extend { max } else { base } {
             return Err(mismatch("samples"));
         }
-        if metric.outliers != metric_outlier_indices(samples, 3.5) {
+        let indexed = if early_cpu {
+            &samples[warmups..]
+        } else {
+            samples
+        };
+        if metric.outliers != metric_outlier_indices(indexed, 3.5) {
             return Err(mismatch("outliers"));
         }
         if matches!(module.module.version.as_str(), "1.1.1" | "3.0.0") {
@@ -4416,6 +4434,60 @@ mod tests {
         m
     }
 
+    fn use_early_cpu_indices(m: &mut ModuleResult) {
+        for metric in &mut m.metrics {
+            let warmups = metric.samples.iter().take_while(|s| s.warmup).count();
+            for (i, sample) in metric.samples.iter_mut().enumerate() {
+                sample.rep = i as u32;
+            }
+            for index in &mut metric.outliers {
+                *index -= warmups;
+            }
+        }
+    }
+
+    #[test]
+    fn cpu_110_accepts_both_signed_index_conventions_but_never_a_mixture() {
+        let mut fixed = quick_fixture("cpu.mixed");
+        fixed.module.version = "1.1.0".into();
+        fixed
+            .context
+            .insert("workload_version".into(), "1.1.0".into());
+        fixed.context.remove("timing");
+        fixed.context.remove("target_rep_ms");
+        let mut early = fixed.clone();
+        use_early_cpu_indices(&mut early);
+        assert_eq!(early.metrics[0].outliers, [4]);
+        assert_eq!(fixed.metrics[0].outliers, [5]);
+
+        let key = crate::AgentKey::generate().unwrap();
+        let inspect = |module: &ModuleResult| {
+            let mut bundle: crate::Bundle = serde_json::from_str(CORPUS[1]).unwrap();
+            bundle.run.profile = Profile::Custom;
+            bundle.run.modules = vec![module.module.clone()];
+            bundle.modules = vec![module.clone()];
+            bundle.sign(&key).unwrap();
+            bundle.verify_signature().unwrap();
+            check_bundle(&bundle, None)
+        };
+        for module in [&fixed, &early] {
+            let counts = inspect(module).unwrap();
+            assert_eq!(counts.sampled_metrics, 10);
+            assert_eq!(counts.missing_comparability_records, 1);
+        }
+
+        let mut mixed = early.clone();
+        mixed.metrics[1] = fixed.metrics[1].clone();
+        assert_eq!(inspect(&mixed).unwrap_err().field, "samples");
+        mixed = early.clone();
+        mixed.metrics[0].outliers = fixed.metrics[0].outliers.clone();
+        assert_eq!(inspect(&mixed).unwrap_err().field, "outliers");
+        assert!(check_sampling(&early, 0, Profile::Custom, Some(Profile::Quick)).is_err());
+        let mut current = quick_fixture("cpu.mixed");
+        use_early_cpu_indices(&mut current);
+        assert!(check_sampling(&current, 0, Profile::Quick, None).is_err());
+    }
+
     #[test]
     fn reject_inconsistent_cpu_and_memory_work_even_if_medians_are_unchanged() {
         use serde_json::json;
@@ -4625,6 +4697,12 @@ mod tests {
         });
         inspect(&m).unwrap();
         assert!(check_sampling(&m, 0, Profile::Quick, Some(Profile::Standard)).is_err());
+        let mut early = m.clone();
+        early.module.version = "1.1.0".into();
+        use_early_cpu_indices(&mut early);
+        check_sampling(&early, 0, Profile::Standard, None).unwrap();
+        early.metrics[0].samples[9].rep = 0;
+        assert!(check_sampling(&early, 0, Profile::Standard, None).is_err());
         m.context.get_mut("sampling").unwrap()["extended"][&key]["initial_cv"] = json!(0.0);
         assert!(inspect(&m).is_err());
         m.context.get_mut("sampling").unwrap()["extended"] = json!({});
