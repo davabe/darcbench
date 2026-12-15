@@ -808,49 +808,11 @@ impl RunIndex {
                 || validation.verdict.state == ResultState::Invalid
             {
                 problems.push(format!("The {side} failed independent validation."));
-            } else if validation
-                .evidence
-                .is_ok_and(|counts| counts.unresolved_cache_latencies != 0)
-            {
-                problems.push(format!(
-                    "The {side} contains Valkey PING latencies reported as zero at the client timer resolution."
-                ));
-            } else if validation
-                .evidence
-                .is_ok_and(|counts| counts.unresolved_web_latencies != 0)
-            {
-                problems.push(format!(
-                    "The {side} contains a zero Web latency despite successful responses."
-                ));
-            } else if validation
-                .evidence
-                .is_ok_and(|counts| counts.unresolved_storage_tails != 0)
-            {
-                problems.push(format!(
-                    "The {side} contains QD1 p99 observations below timer resolution."
-                ));
-            } else if validation
-                .evidence
-                .is_ok_and(|counts| counts.changed_comparability_modules != 0)
-            {
-                problems.push(format!(
-                    "The {side} changed workload settings between cycles."
-                ));
-            } else if validation
-                .evidence
-                .is_ok_and(|counts| counts.cpu_allocation_gaps != 0)
-            {
-                unknown.push(format!(
-                    "The {side} could not establish CPU quota or affinity."
-                ));
-            } else if !validation
-                .evidence
-                .is_ok_and(|counts| counts.comparison_facts_checked())
-                || !bundle.run.comparability_not_recorded.is_empty()
-            {
-                unknown.push(format!(
-                    "The {side} lacks a complete, verified workload and comparison contract."
-                ));
+            } else if let Ok(counts) = validation.evidence {
+                comparison_evidence_gaps(side, &counts, &mut problems, &mut unknown);
+                if !bundle.run.comparability_not_recorded.is_empty() {
+                    unknown.push(format!("The {side} lists unrecorded comparison facts."));
+                }
             }
             if bundle
                 .modules
@@ -1087,13 +1049,22 @@ impl RunIndex {
             ) {
                 (Some(before), Some(after)) if before.fingerprint == after.fingerprint => {}
                 (Some(before), Some(after)) => {
-                    let changed = changed_facts(&before.facts, &after.facts);
-                    let detail = if changed.is_empty() {
-                        "the signed fingerprints differ".to_string()
-                    } else {
-                        format!("different signed facts: {}", changed.join(", "))
-                    };
-                    incomparable_reasons.push(format!("{module} has {detail}"));
+                    let (changed, missing) = fact_gaps(&module, &before.facts, &after.facts);
+                    if !missing.is_empty() {
+                        comparability_unknown_reasons.push(format!(
+                            "{module} lacks matching coverage for {}",
+                            missing.join(", ")
+                        ));
+                    }
+                    if !changed.is_empty() {
+                        incomparable_reasons.push(format!(
+                            "{module} has different signed facts for {}",
+                            changed.join(", ")
+                        ));
+                    } else if missing.is_empty() {
+                        incomparable_reasons
+                            .push(format!("{module} has different signed fingerprints"));
+                    }
                 }
                 _ => comparability_unknown_reasons.push(format!(
                     "{module} lacks a verified comparability fingerprint in one or both runs"
@@ -1500,17 +1471,32 @@ fn module_major_versions(modules: &[String]) -> BTreeMap<String, u64> {
         .collect()
 }
 
-fn changed_facts(
+fn fact_gaps(
+    module: &str,
     before: &BTreeMap<String, serde_json::Value>,
     after: &BTreeMap<String, serde_json::Value>,
-) -> Vec<String> {
-    let keys: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
-    keys.into_iter()
-        .filter(|key| before.get(*key) != after.get(*key))
-        .cloned()
-        .collect()
+) -> (Vec<String>, Vec<String>) {
+    let before = darcbench_report::comparison_fields(before.clone());
+    let after = darcbench_report::comparison_fields(after.clone());
+    let keys: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    let mut changed = Vec::new();
+    let mut missing = Vec::new();
+    for key in keys {
+        match (before.get(key), after.get(key)) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(_), Some(_)) => changed.push(key.clone()),
+            // The first threshold crossing selected the batch in CPU 1.1
+            // and memory 3.0. The next minor versions require confirmation.
+            _ if key == "calibration_policy"
+                && matches!(module, "cpu.mixed" | "memory.bandwidth") =>
+            {
+                changed.push(key.clone());
+            }
+            _ => missing.push(key.clone()),
+        }
+    }
+    (changed, missing)
 }
-
 const COLUMNS: &str = "run_id, profile, result_state, finished_at, duration_ms, total_score, \
                        total_is_standard, scoring_model, agent_version, build_target, \
                        environment_digest, bundle_digest, modules, run_state, stopped_because, \
@@ -1565,6 +1551,58 @@ fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedRun> {
     })
 }
 
+/// Coverage findings are independent. A known conflict cannot conceal an
+/// unrecorded target or a second issue on the same side.
+fn comparison_evidence_gaps(
+    side: &str,
+    counts: &darcbench_report::EvidenceCounts,
+    problems: &mut Vec<String>,
+    unknown: &mut Vec<String>,
+) {
+    for (count, explanation) in [
+        (
+            counts.unresolved_cache_latencies,
+            "contains Valkey PING latencies reported as zero at the client timer resolution",
+        ),
+        (
+            counts.unresolved_web_latencies,
+            "contains a zero Web latency despite successful responses",
+        ),
+        (
+            counts.unresolved_storage_tails,
+            "contains QD1 p99 observations below timer resolution",
+        ),
+        (
+            counts.changed_comparability_modules,
+            "changed workload settings between cycles",
+        ),
+        (
+            counts.empty_web_capacity_windows,
+            "contains Web capacity windows with no requests dispatched",
+        ),
+    ] {
+        if count != 0 {
+            problems.push(format!("The {side} {explanation}."));
+        }
+    }
+    if counts.cpu_allocation_gaps != 0 {
+        unknown.push(format!(
+            "The {side} could not establish CPU quota or affinity."
+        ));
+    }
+    if counts.unresolved_storage_targets != 0 {
+        unknown.push(format!(
+            "The {side} lacks a verified scratch device for storage.mixed."
+        ));
+    }
+    // Network path gaps carry metric names in the per-module check.
+    if !counts.all_contracts_checked() || counts.missing_comparability_records != 0 {
+        unknown.push(format!(
+            "The {side} lacks a complete, verified workload and comparison contract."
+        ));
+    }
+}
+
 /// Missing categories outside a plan are expected for local comparisons.
 /// Other independent validation findings can rule out a comparison even
 /// when fingerprints, module statuses and raw values line up perfectly.
@@ -1577,9 +1615,9 @@ fn comparison_validation_gaps(
     reasons
         .iter()
         .filter_map(|reason| match reason {
-            Reason::ExcessiveVariance { module } => Some(format!(
-                "The {side} exceeds the independent variance limit for {module}."
-            )),
+            Reason::ExcessiveVariance { module } => {
+                Some(format!("The {side} has a variance warning for {module}."))
+            }
             Reason::MissingMetadata { field } => {
                 Some(format!("The {side} lacks required metadata in {field}."))
             }
@@ -1592,7 +1630,7 @@ fn comparison_validation_gaps(
             )),
             Reason::ErrorRateExceeded => Some(format!("The {side} exceeds the error rate limit.")),
             Reason::LoadGeneratorSaturated { module } => Some(format!(
-                "The load generator saturated in {module} on the {side}."
+                "The {side} has a load generation or response warning for {module}."
             )),
             // Covered by the verified state, lifecycle, build and profile checks.
             Reason::CustomProfile
@@ -2599,6 +2637,121 @@ mod tests {
             pair.metrics[0].module = module.into();
             pair.metrics[0].metric_key = key.into();
             assert_eq!(pair.metric_summaries()[0]["change_available"], visible);
+        }
+    }
+
+    #[test]
+    fn comparison_coverage_reports_each_conflict_and_missing_fact() {
+        let counts = darcbench_report::EvidenceCounts {
+            contract_checked_modules: 4,
+            cpu_allocation_gaps: 2,
+            unresolved_storage_targets: 1,
+            unresolved_storage_tails: 1,
+            changed_comparability_modules: 1,
+            unresolved_web_latencies: 1,
+            ..Default::default()
+        };
+        let (mut conflicts, mut gaps) = (vec![], vec![]);
+        comparison_evidence_gaps("candidate", &counts, &mut conflicts, &mut gaps);
+        assert_eq!(conflicts.len(), 3);
+        assert_eq!(gaps.len(), 2);
+        assert!(gaps[0].contains("CPU quota") && gaps[1].contains("scratch device"));
+        let common = BTreeMap::from([("threads".into(), 2.into())]);
+        let mut current = common.clone();
+        current.insert("cache_domains".into(), serde_json::json!({}));
+        let (changed, missing) = fact_gaps("memory.bandwidth", &common, &current);
+        assert!(changed.is_empty());
+        assert_eq!(missing, ["cache_domains"]);
+        current.insert("calibration_policy".into(), "confirm_threshold_v1".into());
+        let (changed, missing) = fact_gaps("memory.bandwidth", &common, &current);
+        assert_eq!(changed, ["calibration_policy"]);
+        assert_eq!(missing, ["cache_domains"]);
+    }
+
+    #[test]
+    fn storage_comparisons_distinguish_a_missing_binding_from_a_different_disk() {
+        let index = RunIndex::in_memory().unwrap();
+        let template = bundle(
+            None,
+            ResultState::Partial,
+            vec![metric(
+                "sequential_read.qd1",
+                100.0,
+                Direction::HigherIsBetter,
+            )],
+        );
+        let record = |atime: &str, device: Option<&str>, direct: bool, legacy: bool| {
+            let mut b = template.clone();
+            b.run.run_id = RunId::try_new().unwrap();
+            let m = &mut b.modules[0];
+            m.module.id = ModuleId::new("storage.mixed").unwrap();
+            m.module.version = if legacy { "3.1.1" } else { "3.1.2" }.into();
+            b.run.modules[0] = m.module.clone();
+            m.context
+                .insert("filesystem".into(), serde_json::json!("ext4"));
+            m.context.insert(
+                "plan".into(),
+                serde_json::json!({"fixture_bytes": 536870912, "direct_io":direct}),
+            );
+            let mut keys = vec![
+                "module.version",
+                "agent.build_target",
+                "filesystem",
+                "plan.fixture_bytes",
+                "plan.direct_io",
+            ];
+            if !legacy {
+                m.context.insert(
+                    "scratch_mount".into(),
+                    serde_json::json!({
+                        "filesystem":"ext4","mount_options":[atime,"rw"],"super_options":["rw"],
+                        "device":device.map(|name| serde_json::json!({
+                            "name":name,"disk_bytes":4294967296_u64,"partition":null,
+                            "start_bytes":0, "size_bytes":4294967296_u64,
+                        }))
+                    }),
+                );
+                keys.push("scratch_mount");
+            }
+            fingerprint_with(&mut b, &keys);
+            index.record_with_source(&b, None).unwrap();
+            b.run.run_id
+        };
+        let a = record("relatime", Some("vda"), true, false);
+        let compare = |other: RunId| index.compare(a.as_str(), other.as_str()).unwrap().unwrap();
+        assert!(compare(record("relatime", Some("vda"), true, false)).comparable);
+        for legacy in [true, false] {
+            let gap = compare(record("relatime", None, true, legacy));
+            assert_eq!(gap.comparability_status, ComparabilityStatus::Unknown);
+            assert!(gap.incomparable_reasons.is_empty());
+            assert!(gap
+                .comparability_unknown_reasons
+                .iter()
+                .any(|s| s.contains("scratch_mount")));
+            let change = compare(record("relatime", None, false, legacy));
+            assert_eq!(
+                change.comparability_status,
+                ComparabilityStatus::Incomparable
+            );
+            assert!(change
+                .incomparable_reasons
+                .iter()
+                .any(|s| s.contains("plan.direct_io")));
+            assert!(!change.comparability_unknown_reasons.is_empty());
+        }
+        for (id, key) in [
+            (record("noatime", None, true, false), "scratch_mount"),
+            (
+                record("relatime", Some("vdb"), true, false),
+                "scratch_mount.device",
+            ),
+        ] {
+            let changed = compare(id);
+            assert_eq!(
+                changed.comparability_status,
+                ComparabilityStatus::Incomparable
+            );
+            assert!(changed.incomparable_reasons.iter().any(|s| s.contains(key)));
         }
     }
 

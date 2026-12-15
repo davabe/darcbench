@@ -1586,6 +1586,12 @@ fn verify(
                         counts.unresolved_cache_latencies
                     );
                 }
+                if counts.unresolved_storage_targets > 0 {
+                    println!(
+                        "  storage          {} results without a verified scratch device, comparisons uncertain",
+                        counts.unresolved_storage_targets
+                    );
+                }
                 if counts.unresolved_storage_tails > 0 {
                     println!(
                         "  storage          {} QD1 p99 series below timer resolution",

@@ -383,6 +383,14 @@ pub fn render(bundle: &Bundle) -> String {
                 counts.unresolved_cache_latencies,
             ));
         }
+        if counts.unresolved_storage_targets != 0 {
+            html.push_str(&format!(
+                "<li>Storage results without a verified scratch device &middot; {}.
+                The visible disk list alone cannot identify which volume held the file.
+                Direct comparison and cross-cycle storage retention are unavailable.</li>",
+                counts.unresolved_storage_targets,
+            ));
+        }
         if counts.unresolved_storage_tails != 0 {
             html.push_str(&format!(
                 "<li>QD1 p99 series with a measured rank below timer resolution &middot; {}.
