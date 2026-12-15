@@ -28,7 +28,7 @@ pub struct Envelope {
     /// Gapless, 0-based, per-run sequence number.
     pub seq: u64,
     /// Wall-clock timestamp (UTC, RFC 3339).
-    pub ts: chrono::DateTime<chrono::Utc>,
+    pub ts: crate::Timestamp,
     /// Milliseconds elapsed on the monotonic clock since run start.
     pub mono_ms: u64,
     #[serde(flatten)]
@@ -343,7 +343,7 @@ mod tests {
             protocol: PROTOCOL_VERSION.to_string(),
             run_id: RunId::try_new().expect("id"),
             seq: 7,
-            ts: chrono::Utc::now(),
+            ts: crate::Timestamp::now(),
             mono_ms: 1234,
             event,
         }

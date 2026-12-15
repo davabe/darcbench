@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*", "apps/control-plane"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0-rc.1"
 edition = "2021"
 # The lowest rustc that can build this workspace, and a promise to anyone
 # building from source. It is NOT the pinned build toolchain - that lives in
@@ -22,16 +22,20 @@ homepage = "https://darcbench.com"
 authors = ["Tombatossals Softworks LLC"]
 
 [workspace.dependencies]
+percent-encoding = "2.3"
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 anyhow = "1.0"
 axum = { version = "0.8", features = ["macros"] }
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 ed25519-dalek = "3"
 flate2 = "1.0"
 futures-core = "0.3"
 getrandom = "0.2"
 hex = "0.4"
+# Use the TLS provider's HMAC implementation for live origin consent.
+ring = "0.17.14"
 # TLS for the network module. `ring` rather than the default `aws-lc-rs`
 # provider: aws-lc-sys needs cmake at build time, and this workspace is
 # otherwise pure Rust with no C toolchain requirement. `rustls-native-certs`
@@ -49,28 +53,9 @@ rustls-native-certs = "0.8"
 # no new native toolchain requirement.
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 rustls-pki-types = "1"
-# The live terminal dashboard (`crates/darcbench-agent/src/tui.rs`).
-#
-# Pinned to 0.29 rather than the current 0.30 because 0.30 raises its MSRV to
-# 1.88 - which the workspace minimum now exceeds, so the condition this pin was
-# waiting on has been met and 0.30 is unblocked. Bumping it is a separate change
-# that has to be compiled and tested, not folded into an MSRV correction.
-#
-# Worth recording why the pin failed at its stated job: it held 0.29 to protect
-# a 1.82 promise, and ratatui 0.29's own transitive `instability` drifted to
-# 0.3.13, which requires 1.88. The promise was broken *through the dependency
-# the pin was defending*. Pinning a direct dependency does not pin its graph -
-# only the lockfile plus a job that checks the lockfile can do that.
-#
-# crossterm is deliberately NOT a direct dependency: ratatui re-exports the
-# exact version it was built against as `ratatui::crossterm`, and depending on
-# it separately is how a workspace ends up linking two incompatible copies of
-# the terminal backend. Note that nothing *enforces* this: `deny.toml` sets
-# `bans.multiple-versions = "warn"`, because the lockfile already carries
-# unavoidable duplicates from the build-tooling crates, so a second crossterm
-# would be reported and CI would still pass. The discipline is the comment you
-# are reading.
-ratatui = "0.29"
+# Use the backend re-exported by ratatui so all terminal code shares crossterm.
+# Only the widgets in the agent and the crossterm backend are needed.
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 # The standalone run index. `bundled` compiles SQLite from the amalgamation
 # shipped in the crate, so the agent keeps its single-static-binary promise on
 # hosts with no libsqlite3 - which is the point of ADR-0005 choosing SQLite at
@@ -95,12 +80,12 @@ tower-http = { version = "0.6", features = ["set-header", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
-darcbench-protocol = { path = "crates/darcbench-protocol", version = "0.2.0" }
-darcbench-core = { path = "crates/darcbench-core", version = "0.2.0" }
-darcbench-inventory = { path = "crates/darcbench-inventory", version = "0.2.0" }
-darcbench-scoring = { path = "crates/darcbench-scoring", version = "0.2.0" }
-darcbench-modules = { path = "crates/darcbench-modules", version = "0.2.0" }
-darcbench-report = { path = "crates/darcbench-report", version = "0.2.0" }
+darcbench-protocol = { path = "crates/darcbench-protocol", version = "0.3.0-rc.1" }
+darcbench-core = { path = "crates/darcbench-core", version = "0.3.0-rc.1" }
+darcbench-inventory = { path = "crates/darcbench-inventory", version = "0.3.0-rc.1" }
+darcbench-scoring = { path = "crates/darcbench-scoring", version = "0.3.0-rc.1" }
+darcbench-modules = { path = "crates/darcbench-modules", version = "0.3.0-rc.1" }
+darcbench-report = { path = "crates/darcbench-report", version = "0.3.0-rc.1" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -484,7 +484,7 @@ pub(crate) struct RunHandle {
     pub(crate) id: RunId,
     pub(crate) profile: Profile,
     pub(crate) modules: Vec<ModuleRef>,
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) created_at: darcbench_protocol::Timestamp,
     /// How long to keep repeating the module set, for a profile that cycles.
     ///
     /// `None` is one pass and stop, which is every profile but `endurance`.
@@ -557,7 +557,7 @@ impl RunHandle {
             id,
             profile,
             modules,
-            created_at: chrono::Utc::now(),
+            created_at: darcbench_protocol::Timestamp::now(),
             cycle_target,
             started: Instant::now(),
             seq: AtomicU64::new(0),
@@ -766,7 +766,7 @@ impl RunHandle {
             protocol: PROTOCOL_VERSION.to_string(),
             run_id: self.id.clone(),
             seq: self.seq.fetch_add(1, Ordering::Relaxed),
-            ts: chrono::Utc::now(),
+            ts: darcbench_protocol::Timestamp::now(),
             mono_ms: self.started.elapsed().as_millis() as u64,
             event,
         };
@@ -1285,7 +1285,7 @@ impl RunManager {
             // ticks at 1 Hz.
             handle.set_load_ceiling_suspended(module.workload_runs_outside_this_process());
 
-            let started_at = chrono::Utc::now();
+            let started_at = darcbench_protocol::Timestamp::now();
             let module_start = Instant::now();
             let reporter = RunReporter {
                 handle: handle.clone(),
@@ -1303,7 +1303,7 @@ impl RunManager {
             .await;
 
             let duration_ms = module_start.elapsed().as_secs_f64() * 1000.0;
-            let finished_at = chrono::Utc::now();
+            let finished_at = darcbench_protocol::Timestamp::now();
             // Resumed for whatever runs next, and before the contention is
             // taken: a sample landing between these two lines belongs to the
             // module that just ended, whose evidence was not admissible.
@@ -1546,7 +1546,7 @@ impl RunManager {
 
         handle.emit(Event::ScoreFinal(score_event(&card, false)));
 
-        let finished_at = chrono::Utc::now();
+        let finished_at = darcbench_protocol::Timestamp::now();
         let events_digest = self.events_digest(handle);
         let event_count = handle.last_seq() + 1;
 

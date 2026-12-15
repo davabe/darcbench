@@ -9,7 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-chrono.workspace = true
+jiff.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 serde.workspace = true

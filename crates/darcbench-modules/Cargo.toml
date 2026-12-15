@@ -11,7 +11,8 @@ authors.workspace = true
 [dependencies]
 darcbench-protocol.workspace = true
 darcbench-core.workspace = true
-chrono.workspace = true
+# Recheck host and cgroup headroom when an open fixture is memory-backed.
+darcbench-inventory.workspace = true
 # For `O_DIRECT` and `statvfs` through safe wrappers; the workspace forbids
 # `unsafe_code`, so raw libc calls are not an option.
 #
@@ -22,6 +23,7 @@ chrono.workspace = true
 # syscalls on x86_64, so neither reaches libc and the musl build is unaffected.
 rustix = { version = "1", features = ["fs", "process"] }
 rcgen.workspace = true
+ring.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-pki-types.workspace = true
@@ -31,6 +33,9 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+darcbench-report.workspace = true
 
 [lints]
 workspace = true

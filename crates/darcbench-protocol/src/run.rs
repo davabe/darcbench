@@ -253,9 +253,9 @@ pub struct RunSummary {
     pub run_id: RunId,
     pub profile: Profile,
     pub state: RunState,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: crate::Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub finished_at: Option<crate::Timestamp>,
     pub modules: Vec<ModuleId>,
     /// Fraction in `[0, 1]`. Derived from completed modules, not from time.
     pub progress: f64,

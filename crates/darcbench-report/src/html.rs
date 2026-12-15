@@ -575,7 +575,7 @@ mod tests {
     use darcbench_protocol::{Profile, RunId, RunState, Verdict};
 
     fn bundle() -> Bundle {
-        let now = chrono::Utc::now();
+        let now = darcbench_protocol::Timestamp::now();
         let inventory = Inventory::collect();
         Bundle {
             meta: BundleMeta::new("0.1.0-test"),

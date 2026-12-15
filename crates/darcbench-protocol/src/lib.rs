@@ -30,6 +30,9 @@ pub mod ids;
 pub mod metrics;
 pub mod run;
 pub mod stats;
+mod timestamp;
+
+pub use timestamp::Timestamp;
 
 pub use events::{Envelope, Event};
 pub use ids::{ModuleId, ModuleRef, RunId};

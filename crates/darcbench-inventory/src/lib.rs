@@ -31,7 +31,7 @@ pub use telemetry::{TelemetrySampler, TelemetrySnapshot};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Inventory {
     pub schema: String,
-    pub collected_at: chrono::DateTime<chrono::Utc>,
+    pub collected_at: darcbench_protocol::Timestamp,
     pub platform: platform::Platform,
     pub cpu: cpu::CpuInfo,
     pub memory: memory::MemoryInfo,
@@ -66,7 +66,7 @@ impl Inventory {
 
         Self {
             schema: INVENTORY_SCHEMA.to_string(),
-            collected_at: chrono::Utc::now(),
+            collected_at: darcbench_protocol::Timestamp::now(),
             platform,
             cpu,
             memory,

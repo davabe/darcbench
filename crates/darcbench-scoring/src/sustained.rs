@@ -272,7 +272,7 @@ mod tests {
     use darcbench_protocol::{ModuleId, ModuleRef};
 
     fn result(module: &str, cycle: u32, metrics: &[(&str, f64, Direction)]) -> ModuleResult {
-        let now = chrono::Utc::now();
+        let now = darcbench_protocol::Timestamp::now();
         ModuleResult {
             module: ModuleRef {
                 id: ModuleId::new(module).expect("id"),

@@ -641,7 +641,7 @@ mod tests {
             }
         };
 
-        let now = chrono::Utc::now();
+        let now = darcbench_protocol::Timestamp::now();
         let module = |metric: Metric| ModuleResult {
             module: ModuleRef {
                 id: ModuleId::new("network.transfer").expect("id"),
@@ -714,7 +714,7 @@ mod tests {
     }
 
     fn bundle_with(state: RunState, profile: Profile) -> Bundle {
-        let now = chrono::Utc::now();
+        let now = darcbench_protocol::Timestamp::now();
         let inventory = Inventory::collect();
         let mut meta = BundleMeta::new("0.1.0-test");
         // Tests run under `cargo test`, which is a debug build unless
@@ -884,7 +884,7 @@ mod tests {
     }
 
     fn degraded_module(code: WarningCode) -> darcbench_protocol::ModuleResult {
-        let now = chrono::Utc::now();
+        let now = darcbench_protocol::Timestamp::now();
         darcbench_protocol::ModuleResult {
             module: darcbench_protocol::ModuleRef {
                 id: darcbench_protocol::ModuleId::new("web.static").unwrap(),
@@ -909,7 +909,11 @@ mod tests {
     #[test]
     fn a_backwards_clock_invalidates_the_run() {
         let mut bundle = bundle_with(RunState::Completed, Profile::Standard);
-        bundle.run.finished_at = bundle.run.started_at - chrono::Duration::seconds(60);
+        bundle.run.finished_at = bundle
+            .run
+            .started_at
+            .checked_sub(std::time::Duration::from_secs(60))
+            .unwrap();
         let outcome = validate_bundle(&bundle, false);
         assert_eq!(outcome.verdict.state, ResultState::Invalid);
         assert!(outcome

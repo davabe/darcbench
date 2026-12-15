@@ -785,7 +785,7 @@ mod tests {
 
     /// Builds a `cpu.mixed` result whose every metric is `factor` x reference.
     fn cpu_result_at(factor: f64, cv: f64) -> ModuleResult {
-        let now = chrono::Utc::now();
+        let now = darcbench_protocol::Timestamp::now();
         let metrics = anchors_for("cpu.mixed")
             .into_iter()
             .map(|(key, p)| {
@@ -814,7 +814,7 @@ mod tests {
 
     /// Builds any registered module's result at `factor` x reference.
     fn module_result_at(module: &str, factor: f64) -> ModuleResult {
-        let now = chrono::Utc::now();
+        let now = darcbench_protocol::Timestamp::now();
         let metrics = anchors_for(module)
             .into_iter()
             .map(|(key, p)| {
@@ -1083,7 +1083,7 @@ mod tests {
         model: &ScoringModel,
         factors: &[(CategoryKey, f64)],
     ) -> ModuleResult {
-        let now = chrono::Utc::now();
+        let now = darcbench_protocol::Timestamp::now();
         let metrics = model
             .reference
             .points

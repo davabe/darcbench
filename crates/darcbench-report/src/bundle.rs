@@ -33,7 +33,7 @@ pub struct BundleMeta {
     /// `release` or `debug`. A debug-built agent must never produce a
     /// comparable score, and validation enforces that.
     pub build_profile: String,
-    pub generated_at: chrono::DateTime<chrono::Utc>,
+    pub generated_at: darcbench_protocol::Timestamp,
     /// SHA-256 of the agent executable that produced this bundle.
     ///
     /// `Verified` requires this to match a published release
@@ -99,7 +99,7 @@ impl BundleMeta {
                 "release"
             }
             .to_string(),
-            generated_at: chrono::Utc::now(),
+            generated_at: darcbench_protocol::Timestamp::now(),
             agent_build_hash: agent_build_hash(),
         }
     }
@@ -111,8 +111,8 @@ pub struct RunRecord {
     pub run_id: RunId,
     pub profile: Profile,
     pub state: RunState,
-    pub started_at: chrono::DateTime<chrono::Utc>,
-    pub finished_at: chrono::DateTime<chrono::Utc>,
+    pub started_at: darcbench_protocol::Timestamp,
+    pub finished_at: darcbench_protocol::Timestamp,
     pub duration_ms: u64,
     pub modules: Vec<ModuleRef>,
     /// Digest of the environment snapshot at run start.
@@ -669,8 +669,8 @@ mod comparability_tests {
             },
             status: darcbench_protocol::metrics::ModuleStatus::Completed,
             cycle: 0,
-            started_at: chrono::Utc::now(),
-            finished_at: chrono::Utc::now(),
+            started_at: darcbench_protocol::Timestamp::now(),
+            finished_at: darcbench_protocol::Timestamp::now(),
             duration_ms: 1.0,
             metrics: vec![],
             warnings: vec![],
@@ -965,7 +965,7 @@ mod tests {
     use darcbench_protocol::VerdictReason;
 
     fn sample_bundle() -> Bundle {
-        let now = chrono::Utc::now();
+        let now = darcbench_protocol::Timestamp::now();
         let inventory = Inventory::collect();
         Bundle {
             meta: BundleMeta::new("0.1.0-test"),

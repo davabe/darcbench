@@ -538,7 +538,7 @@ pub(crate) fn apply(
         backup: backup.clone(),
         port,
         location: location.clone(),
-        written_at: chrono::Utc::now().to_rfc3339(),
+        written_at: darcbench_protocol::Timestamp::now().to_rfc3339(),
     };
     // Undone on failure, not propagated. A full or read-only state directory
     // would otherwise leave the generated file installed, the operator's file

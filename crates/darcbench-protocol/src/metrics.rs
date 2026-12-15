@@ -145,8 +145,8 @@ pub struct ModuleResult {
     /// still deserialises, and reads as the single-pass run it was.
     #[serde(default)]
     pub cycle: u32,
-    pub started_at: chrono::DateTime<chrono::Utc>,
-    pub finished_at: chrono::DateTime<chrono::Utc>,
+    pub started_at: crate::Timestamp,
+    pub finished_at: crate::Timestamp,
     pub duration_ms: f64,
     pub metrics: Vec<Metric>,
     /// Non-fatal observations: high CV, detected throttling, steal time, etc.

@@ -90,7 +90,7 @@ pub(crate) struct IndexedRun {
     /// Why the run stopped early, when it did.
     pub(crate) stopped_because: Option<String>,
     pub(crate) result_state: ResultState,
-    pub(crate) finished_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) finished_at: darcbench_protocol::Timestamp,
     pub(crate) duration_ms: u64,
     pub(crate) total_score: Option<f64>,
     pub(crate) total_is_standard: bool,
@@ -978,7 +978,17 @@ impl RunIndex {
         }
         let cutoff = policy
             .older_than_days
-            .map(|days| chrono::Utc::now() - chrono::Duration::days(i64::from(days)));
+            .map(|days| {
+                darcbench_protocol::Timestamp::now()
+                    .checked_sub(std::time::Duration::from_secs(u64::from(days) * 86_400))
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "retention age is too large",
+                        )
+                    })
+            })
+            .transpose()?;
 
         for (position, run) in all.iter().enumerate() {
             let too_old = cutoff.is_some_and(|cutoff| run.finished_at < cutoff);
@@ -1084,9 +1094,15 @@ fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedRun> {
         run_state: row.get(13)?,
         stopped_because: row.get(14)?,
         result_state: result_state_from_key(&row.get::<_, String>(2)?),
-        finished_at: chrono::DateTime::parse_from_rfc3339(&finished)
-            .map(|t| t.with_timezone(&chrono::Utc))
-            .unwrap_or_else(|_| chrono::DateTime::UNIX_EPOCH),
+        finished_at: finished
+            .parse::<darcbench_protocol::Timestamp>()
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    3,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?,
         duration_ms: row.get::<_, i64>(4)?.max(0) as u64,
         total_score: row.get(5)?,
         total_is_standard: row.get(6)?,
@@ -1255,7 +1271,7 @@ mod tests {
     use darcbench_report::AgentKey;
 
     fn bundle(total: Option<f64>, state: ResultState, metrics: Vec<Metric>) -> Bundle {
-        let now = chrono::Utc::now();
+        let now = darcbench_protocol::Timestamp::now();
         let module = ModuleRef {
             id: ModuleId::new("cpu.mixed").unwrap(),
             version: "1.0.0".into(),
@@ -2082,7 +2098,9 @@ mod tests {
             let mut b = bundle(Some(1.0), state, vec![]);
             // Newest first in `list`, so descending timestamps make the order
             // deterministic regardless of how fast the loop runs.
-            b.run.finished_at = chrono::Utc::now() - chrono::Duration::minutes(position as i64);
+            b.run.finished_at = darcbench_protocol::Timestamp::now()
+                .checked_sub(std::time::Duration::from_secs(position as u64 * 60))
+                .unwrap();
             let dir = runs.join(b.run.run_id.as_str());
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("bundle.json"), b"{}").unwrap();
