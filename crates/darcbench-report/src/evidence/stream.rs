@@ -68,6 +68,28 @@ pub(crate) fn interrupted(m: &ModuleResult) -> bool {
     matches!(m.status, ModuleStatus::Failed | ModuleStatus::Cancelled)
 }
 
+/// Interrupted producers can lose the probe trace. Charge only elapsed
+/// time implied by the first observation in a series. The median tiebreak
+/// also requires two qualifying readings to confirm a threshold crossing.
+pub(crate) fn setup_floor_ms(
+    m: &ModuleResult,
+    sample: &ModuleSampleEvent,
+    profile: Profile,
+) -> Option<f64> {
+    if !interrupted(m) {
+        return super::calibration_floor_ms(m, &sample.metric_key, profile);
+    }
+    let target = schedule(profile).2;
+    Some(match source(m)? {
+        Source::Web if sample.metric_key == "latency.small_mean" => target.max(300) as f64,
+        Source::Kernel(kernel) if kernel.proves_uncapped(sample) => {
+            let probes = if super::confirmed_kernel(m) { 2.0 } else { 1.0 };
+            probes * target as f64 / 4.0
+        }
+        _ => 0.0,
+    })
+}
+
 pub(crate) fn matches_attempt(
     result: &ModuleResult,
     profile: Profile,

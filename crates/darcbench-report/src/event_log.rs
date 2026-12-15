@@ -477,15 +477,10 @@ impl Attempts {
                             "download.multi" => 2400.0,
                             _ => 0.0,
                         }
-                    } else if sample.warmup
-                        && sample.rep == 0
-                        && self.sample_limit.is_some()
-                        && current.is_some_and(|r| !stream::interrupted(r))
-                    {
-                        let result = current.ok_or(LogError::Attempts)?;
-                        crate::evidence::calibration_floor_ms(
-                            result,
-                            &sample.metric_key,
+                    } else if sample.warmup && sample.rep == 0 {
+                        stream::setup_floor_ms(
+                            current.ok_or(LogError::Attempts)?,
+                            sample,
                             bundle.run.workload_profile.unwrap_or(bundle.run.profile),
                         )
                         .ok_or(LogError::Attempts)?
@@ -1659,6 +1654,84 @@ mod tests {
                 Err(LogError::Attempts)
             );
         }
+    }
+
+    #[test]
+    fn partial_runs_charge_the_probes_proven_by_the_first_observation() {
+        use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
+        for (id, key, value, floor) in [
+            ("cpu.mixed", "crypto_sha256.single", 20.0, 100),
+            ("memory.bandwidth", "sequential_read.single", 1000.0, 100),
+            // The final count alone cannot prove that a search at its cap
+            // reached the timing threshold.
+            ("cpu.mixed", "crypto_sha256.single", 5.0 * 16_777_216.0, 0),
+        ] {
+            let mut b = quick_bundle(fixture(id));
+            b.run.state = RunState::Cancelled;
+            let m = &mut b.modules[0];
+            m.status = ModuleStatus::Cancelled;
+            m.context.clear();
+            m.metrics.clear();
+            m.warnings.clear();
+            let replay = |ms| {
+                signed_replay_with(b.clone(), &[preflight()], |events| {
+                    events.insert(
+                        7,
+                        (
+                            ms,
+                            Event::ModuleSample(ModuleSampleEvent {
+                                module: id.parse().unwrap(),
+                                metric_key: key.into(),
+                                unit: "MiB/s".into(),
+                                rep: 0,
+                                value,
+                                warmup: true,
+                                duration_ms: 200.0,
+                                module_progress: 0.01,
+                            }),
+                        ),
+                    );
+                })
+                .map(|_| ())
+            };
+            replay(200 + floor).unwrap();
+            assert_eq!(replay(199 + floor), Err(LogError::Attempts), "{key}");
+        }
+    }
+
+    #[test]
+    fn interrupted_web_latency_cannot_skip_the_first_full_probe() {
+        use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
+        let mut b = quick_bundle(fixture("web.static"));
+        let events = signed_replay(b.clone(), &[preflight()]).unwrap().events;
+        let mut prefix = Vec::new();
+        for e in events {
+            if let Event::ModuleSample(s) = e.event {
+                let stop = s.metric_key == "latency.small_mean";
+                prefix.push((e.mono_ms, Event::ModuleSample(s)));
+                if stop {
+                    break;
+                }
+            }
+        }
+        assert_eq!(prefix.len(), 31);
+        b.run.state = RunState::Cancelled;
+        let m = &mut b.modules[0];
+        m.status = ModuleStatus::Cancelled;
+        m.metrics.clear();
+        m.context.clear();
+        m.warnings.clear();
+        let replay = |remove_ms| {
+            signed_replay_with(b.clone(), &[preflight()], |events| {
+                let mut points = prefix.clone();
+                // Completed fixture used two 300 ms probes.
+                points.last_mut().unwrap().0 -= remove_ms;
+                events.splice(7..7, points);
+            })
+            .map(|_| ())
+        };
+        replay(300).unwrap();
+        assert_eq!(replay(301), Err(LogError::Attempts));
     }
 
     #[test]
