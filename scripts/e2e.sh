@@ -101,6 +101,14 @@ i=json.load(open('$STATE/inv.json'))
 assert i['redacted'] is True
 assert i['inventory']['platform']['hostname'] == '[redacted]', 'hostname must redact'
 assert i['inventory']['cpu']['logical_cpus'] >= 1
+d=json.load(open('$STATE/doctor.json'))
+c=i['inventory']['cpu']
+p=i['inventory']['platform']
+assert d['worker_limit']==d['effective_cpus']==c['logical_cpus']
+assert d['affinity_cpus']==c.get('affinity_cpu_count')
+assert d['proc_stat_cpus']==c.get('proc_stat_cpu_count')
+assert d['cgroup_cpu_budgets']==p.get('cgroup_cpu_budgets')
+assert d['cgroup_cpu_quota']==p['cgroup_cpu_limit']
 "
 
 # --- full run --------------------------------------------------------------
@@ -283,7 +291,7 @@ assert checked['signature_valid'] and checked['scores_recomputed_match']
 unobserved=json.load(open('$STATE/doctor.json'))['memory_plan']['cache_domains'] is None
 assert checked['evidence']==dict(consistent=True, sampled_metrics=33, summary_only_metrics=0,
     contract_checked_modules=3, unknown_contract_modules=0, missing_comparability_records=int(unobserved),
-    changed_comparability_modules=0, unresolved_storage_tails=0, unresolved_cache_latencies=0,
+    changed_comparability_modules=0, cpu_allocation_gaps=0, unresolved_storage_tails=0, unresolved_cache_latencies=0,
     unresolved_network_paths=0, empty_web_capacity_windows=0, unresolved_web_latencies=0, incomplete_modules=0,
     unattempted_modules=0), checked['evidence']
 log=checked['event_log']

@@ -605,14 +605,13 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             blocking: false,
         });
     }
-    if inventory.cpu.affinity_cpu_ids.is_none() && input.cycle_target.is_some() {
+    if inventory.cpu.affinity_cpu_ids.is_none() {
+        let blocking = input.cycle_target.is_some();
         findings.push(PreflightFinding {
             check: "environment.cpu_affinity".into(),
-            severity: Severity::Error,
-            message:
-                "Endurance requires a readable CPU affinity mask to check placement across cycles."
-                    .into(),
-            blocking: true,
+            severity: if blocking { Severity::Error } else { Severity::Warning },
+            message: "Cannot read CPU affinity. Endurance requires this reading. Single-pass measurements will be degraded.".into(),
+            blocking,
         });
     }
     if CpuQuota::from_inventory(inventory) == CpuQuota::Unresolved {
@@ -620,7 +619,7 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
         findings.push(PreflightFinding {
             check: "environment.cgroup_cpu".into(),
             severity: if blocking { Severity::Error } else { Severity::Warning },
-            message: "Cannot establish the CPU quota across visible cgroup ancestors. Endurance needs this reading to compare cycles.".into(),
+            message: "Cannot establish the CPU quota across visible cgroup ancestors. Endurance requires this reading. Single-pass measurements will be degraded.".into(),
             blocking,
         });
     } else if let Some(limit) = inventory.platform.cgroup_cpu_limit {
@@ -636,7 +635,7 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
                 check: "environment.cgroup_cpu".into(),
                 severity: Severity::Warning,
                 message: format!(
-                    "A cgroup quota of {limit:.2} CPUs applies with {capacity} {source}. \
+                    "A cgroup quota of {limit} CPUs applies with {capacity} {source}. \
                      The quota can limit multi-core performance."
                 ),
                 blocking: false,
@@ -1608,6 +1607,16 @@ mod tests {
             .iter()
             .any(|f| f.check == "environment.cgroup_cpu" && !f.blocking));
         inv.cpu.affinity_cpu_ids = None;
+        inv.cpu.affinity_cpu_count = None;
+        let unreadable = run(&input(&inv, &registry, &modules, &dir, &quick_params(&dir)));
+        for check in ["environment.cpu_affinity", "environment.cgroup_cpu"] {
+            assert!(unreadable.findings.iter().any(|f| {
+                f.check == check
+                    && !f.blocking
+                    && f.severity == Severity::Warning
+                    && f.message.contains("degraded")
+            }));
+        }
         let params = ModuleParams::for_profile(Profile::Endurance);
         let repeated = run(&cycling_input(&inv, &registry, &modules, &dir, &params, 2));
         assert!(!repeated.passed);
@@ -1636,6 +1645,20 @@ mod tests {
                 .iter()
                 .any(|f| f.check == check && f.message.contains("64")));
         }
+    }
+
+    #[test]
+    fn a_small_positive_quota_is_never_previewed_as_zero() {
+        let registry = Registry::builtin();
+        let mut inv = quiet_inventory();
+        inv.platform.cgroup_cpu_limit = Some(0.001);
+        let modules = registry.modules_for_profile(Profile::Quick);
+        let dir = std::env::temp_dir();
+        let result = run(&input(&inv, &registry, &modules, &dir, &quick_params(&dir)));
+        assert!(result
+            .findings
+            .iter()
+            .any(|f| { f.check == "environment.cgroup_cpu" && f.message.contains("0.001 CPUs") }));
     }
 
     #[test]

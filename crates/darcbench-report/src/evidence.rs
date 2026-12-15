@@ -41,6 +41,9 @@ pub struct EvidenceCounts {
     pub missing_comparability_records: usize,
     /// Distinct modules whose bound workload facts differ across cycles.
     pub changed_comparability_modules: usize,
+    /// Distinct CPU allocation reads explicitly marked unavailable.
+    /// Older inventories may lack evidence of a read in either direction.
+    pub cpu_allocation_gaps: usize,
     /// Distinct QD1 p99 series with an unresolved measured rank.
     pub unresolved_storage_tails: usize,
     /// Distinct Valkey PING metric keys reported as zero.
@@ -70,6 +73,7 @@ impl EvidenceCounts {
         self.all_contracts_checked()
             && self.missing_comparability_records == 0
             && self.changed_comparability_modules == 0
+            && self.cpu_allocation_gaps == 0
             && self.unresolved_storage_tails == 0
             && self.unresolved_cache_latencies == 0
             && self.unresolved_network_paths == 0
@@ -137,6 +141,7 @@ pub(crate) fn check_bundle(
     let coverage = comparison_coverage(bundle)?;
     counts.missing_comparability_records = coverage.missing_records;
     counts.changed_comparability_modules = coverage.changed.len();
+    counts.cpu_allocation_gaps = coverage.cpu_allocation_gaps;
     counts.unresolved_storage_tails = coverage.unresolved_tails.len();
     counts.unresolved_cache_latencies = coverage.unresolved_cache.len();
     counts.unresolved_network_paths = coverage.unresolved_network.len();
@@ -160,6 +165,7 @@ pub(crate) fn check_bundle(
 #[derive(Debug, Default)]
 pub(crate) struct ComparisonCoverage<'a> {
     pub missing_records: usize,
+    pub cpu_allocation_gaps: usize,
     pub incomplete: BTreeSet<&'a str>,
     pub changed: BTreeSet<&'a str>,
     pub unresolved_tails: BTreeSet<&'static str>,
@@ -272,7 +278,17 @@ pub(crate) fn comparison_coverage(
     bundle: &crate::Bundle,
 ) -> Result<ComparisonCoverage<'_>, InconsistentMetric> {
     let environment = bundle.comparison_environment();
-    let mut coverage = ComparisonCoverage::default();
+    // Allocation is shared by the whole plan. Count explicit inventory
+    // gaps once. A missing historical field alone says nothing about a
+    // failed read, and a valid workload fingerprint cannot resolve one.
+    let cpu_allocation_gaps = ["platform.cgroup_cpu_limit", "cpu.affinity_cpu_ids"]
+        .into_iter()
+        .filter(|&field| bundle.environment.gaps.iter().any(|g| g.field == field))
+        .count();
+    let mut coverage = ComparisonCoverage {
+        cpu_allocation_gaps,
+        ..Default::default()
+    };
     let mut fingerprints = std::collections::BTreeMap::new();
     for (module_index, module) in bundle.modules.iter().enumerate() {
         if !matches!(
@@ -282,6 +298,9 @@ pub(crate) fn comparison_coverage(
             continue;
         }
         let id = module.module.id.as_str();
+        if cpu_allocation_gaps != 0 {
+            coverage.incomplete.insert(id);
+        }
         for key in idle_web_windows(module) {
             *coverage.idle_web.entry(key).or_default() += 1;
         }
@@ -3414,6 +3433,38 @@ pub(crate) mod io_tests {
         let m = &mut b.modules[0];
         m.context.get_mut("plan").unwrap()["direct_io"] = json!(false);
         warn(m, None, WarningCode::ValidationFailed);
+    }
+
+    #[test]
+    fn matching_fingerprints_cannot_establish_an_explicitly_unknown_cpu_allocation() {
+        let mut b = comparable_cycles();
+        let key = crate::AgentKey::generate().unwrap();
+        b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+        b.sign(&key).unwrap();
+        let baseline = crate::verify_offline(&b);
+        assert!(baseline.evidence.unwrap().comparison_facts_checked());
+        for (field, expected) in [
+            ("platform.cgroup_cpu_limit", 1),
+            ("cpu.affinity_cpu_ids", 2),
+            ("cpu.affinity_cpu_ids", 2),
+        ] {
+            b.environment.gaps.push(darcbench_inventory::Gap {
+                field: field.into(),
+                reason: "unreadable".into(),
+            });
+            b.sign(&key).unwrap();
+            let checked = crate::verify_offline(&b);
+            assert_eq!(checked.signature_valid, Some(true));
+            assert_eq!(checked.recomputation_matched, Some(true));
+            let evidence = checked.evidence.unwrap();
+            assert_eq!(evidence.missing_comparability_records, 0);
+            assert_eq!(evidence.cpu_allocation_gaps, expected);
+            assert!(!evidence.comparison_facts_checked());
+            let report = crate::performance_diagnostics(&b);
+            assert!(report.aggregate_retention.is_none());
+            assert!(!report.metrics.is_empty());
+            assert!(report.metrics.iter().all(|m| m.retention.is_none()));
+        }
     }
 
     #[test]

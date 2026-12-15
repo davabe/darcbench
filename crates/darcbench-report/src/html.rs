@@ -355,6 +355,12 @@ pub fn render(bundle: &Bundle) -> String {
                 counts.empty_web_capacity_windows,
             ));
         }
+        if counts.cpu_allocation_gaps != 0 {
+            html.push_str(
+                "<p class=\"note\">CPU quota or affinity could not be established.
+                Comparisons involving this run are uncertain.</p>",
+            );
+        }
         if counts.unresolved_web_latencies != 0 {
             html.push_str(&format!(
                 "<li>Web latency series with a zero timing despite successful responses &middot; {}.
@@ -408,11 +414,23 @@ pub fn render(bundle: &Bundle) -> String {
             "CPU",
             env.cpu.model.clone().unwrap_or_else(|| "unknown".into()),
         ),
+        ("Worker limit", env.cpu.logical_cpus.to_string()),
+        (
+            "Allowed logical CPUs",
+            env.cpu
+                .affinity_cpu_count
+                .map_or_else(|| "unknown".into(), |n| n.to_string()),
+        ),
+        (
+            "System CPU counters",
+            env.cpu
+                .proc_stat_cpu_count
+                .map_or_else(|| "unknown".into(), |n| n.to_string()),
+        ),
         (
             "Topology",
             format!(
-                "{} logical / {} physical core(s) / {} socket(s)",
-                env.cpu.logical_cpus,
+                "{} physical core(s) / {} socket(s)",
                 env.cpu
                     .physical_cores
                     .map(|v| v.to_string())
@@ -452,13 +470,7 @@ pub fn render(bundle: &Bundle) -> String {
                     .unwrap_or_default()
             ),
         ),
-        (
-            "cgroup CPU limit",
-            env.platform
-                .cgroup_cpu_limit
-                .map(|v| format!("{v:.2} CPU"))
-                .unwrap_or_else(|| "none".into()),
-        ),
+        ("cgroup CPU limit", env.cpu_quota_description()),
         (
             "Agent",
             format!(
@@ -1321,6 +1333,36 @@ mod tests {
         assert_eq!(escape(r#"" onload="x"#), "&quot; onload=&quot;x");
         assert_eq!(escape("a & b"), "a &amp; b");
         assert_eq!(escape("it's"), "it&#x27;s");
+    }
+
+    #[test]
+    fn quota_visibility_never_relabels_the_worker_count_as_hardware() {
+        let mut b = historical();
+        b.environment.cpu.logical_cpus = 1;
+        b.environment.cpu.affinity_cpu_count = Some(8);
+        b.environment.cpu.proc_stat_cpu_count = Some(64);
+        b.environment.platform.cgroup_cpu_limit = Some(0.001);
+        let html = render(&b);
+        for fact in [
+            "Worker limit</th><td>1",
+            "Allowed logical CPUs</th><td>8",
+            "System CPU counters</th><td>64",
+            "cgroup CPU limit</th><td>0.001 CPU",
+        ] {
+            assert!(html.contains(fact), "missing {fact}");
+        }
+        assert!(!html.contains("1 logical /"));
+        b.environment.platform.cgroup_cpu_limit = None;
+        b.environment.platform.cgroup_cpu_budgets = None;
+        assert!(render(&b).contains("cgroup CPU limit</th><td>not recorded"));
+        b.environment.platform.cgroup_cpu_budgets = Some(Vec::new());
+        assert!(render(&b).contains("cgroup CPU limit</th><td>no visible limit"));
+        b.environment.platform.cgroup_cpu_budgets = None;
+        b.environment.gaps.push(darcbench_inventory::Gap {
+            field: "platform.cgroup_cpu_limit".into(),
+            reason: "unreadable controller".into(),
+        });
+        assert!(render(&b).contains("cgroup CPU limit</th><td>unresolved"));
     }
 
     #[test]

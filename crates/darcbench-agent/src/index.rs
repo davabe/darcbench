@@ -836,6 +836,13 @@ impl RunIndex {
                 problems.push(format!(
                     "The {side} changed workload settings between cycles."
                 ));
+            } else if validation
+                .evidence
+                .is_ok_and(|counts| counts.cpu_allocation_gaps != 0)
+            {
+                unknown.push(format!(
+                    "The {side} could not establish CPU quota or affinity."
+                ));
             } else if !validation
                 .evidence
                 .is_ok_and(|counts| counts.comparison_facts_checked())
@@ -2087,6 +2094,18 @@ mod tests {
                 .unwrap()
         };
         let warmup = compare(&mut b, &measured);
+        let mut unreadable = b.clone();
+        unreadable.environment.gaps.push(darcbench_inventory::Gap {
+            field: "platform.cgroup_cpu_limit".into(),
+            reason: "quota unavailable".into(),
+        });
+        let unknown_budget = compare(&mut unreadable, &measured);
+        assert!(unknown_budget
+            .comparability_unknown_reasons
+            .iter()
+            .any(|r| { r.contains("candidate") && r.contains("CPU quota") }));
+        assert!(!unknown_budget.comparable);
+        assert_eq!(unknown_budget.metrics, warmup.metrics);
         measured[1]["streams"][0]["ipv6"] = true.into();
         let mixed = compare(&mut b, &measured);
         for record in measured.as_array_mut().unwrap() {

@@ -55,6 +55,21 @@ pub struct Gap {
 }
 
 impl Inventory {
+    /// Keep an explicit failed read distinct from older inventories
+    /// without a recorded quota chain. No limit can refer only to visible
+    /// ancestors. Small positive limits must stay positive on display.
+    pub fn cpu_quota_description(&self) -> String {
+        use cpu::CpuQuota;
+        match CpuQuota::from_inventory(self) {
+            CpuQuota::Unresolved => "unresolved".into(),
+            CpuQuota::Limited(rate) => format!("{rate} CPU"),
+            CpuQuota::NoVisibleLimit if self.platform.cgroup_cpu_budgets.is_none() => {
+                "not recorded".into()
+            }
+            CpuQuota::NoVisibleLimit => "no visible limit".into(),
+        }
+    }
+
     /// Older signed inventories can contain mount paths, network identities
     /// and options that cannot be removed without changing signed bytes.
     /// Refuse export of these artifacts instead of sending a broken signature.

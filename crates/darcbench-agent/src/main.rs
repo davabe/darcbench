@@ -341,9 +341,11 @@ fn doctor(
                 "cpu_critical_margin_c": thermals.cpu_critical_margin_c,
                 "cpu_critical_margin_partial": thermals.cpu_critical_margin_partial,
                 "effective_cpus": inventory.cpu.logical_cpus,
+                "worker_limit": inventory.cpu.logical_cpus,
                 "affinity_cpus": inventory.cpu.affinity_cpu_count,
                 "proc_stat_cpus": inventory.cpu.proc_stat_cpu_count,
                 "cgroup_cpu_quota": inventory.platform.cgroup_cpu_limit,
+                "cgroup_cpu_budgets": inventory.platform.cgroup_cpu_budgets,
                 "memory_plan": memory_plan,
                 "modules": plan.modules(),
                 "preflight": result,
@@ -388,7 +390,11 @@ fn doctor(
     println!("  {}", heading(style, "MACHINE"));
     row("scope", &format!("{:?}", inventory.platform.scope));
     row("cpu", inventory.cpu.model.as_deref().unwrap_or("unknown"));
-    row("effective cpus", &inventory.cpu.logical_cpus.to_string());
+    row("worker limit", &inventory.cpu.logical_cpus.to_string());
+    let count = |n: Option<usize>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
+    row("affinity cpus", &count(inventory.cpu.affinity_cpu_count));
+    row("counter cpus", &count(inventory.cpu.proc_stat_cpu_count));
+    row("cpu quota", &inventory.cpu_quota_description());
     row(
         "cpu temperature",
         &temperature
@@ -1551,6 +1557,11 @@ fn verify(
                     "  comparison       {} results lack verified facts, {} modules changed across cycles",
                     counts.missing_comparability_records, counts.changed_comparability_modules
                 );
+                if counts.cpu_allocation_gaps > 0 {
+                    println!(
+                        "  CPU allocation   quota or affinity unavailable, comparisons uncertain"
+                    );
+                }
                 if counts.empty_web_capacity_windows > 0 {
                     println!(
                         "  web              {} measured capacity windows with no requests dispatched",
