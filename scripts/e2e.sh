@@ -290,6 +290,22 @@ log=checked['event_log']
 assert log['consistent'] and log['telemetry_recomputed']
 assert log['signed_prefix']+2==log['events']==sum(1 for _ in open('$RUN_DIR/events.ndjson'))
 "
+"$BIN" report --diagnostics > "$STATE/diagnostics.json"
+pycheck "the signed memory plan appears in the offline diagnostics" "
+import json
+b=json.load(open('$RUN_DIR/bundle.json'))
+m=next(m for m in b['modules'] if m['module']['id']=='memory.bandwidth')
+c=m['context']
+details=json.load(open('$STATE/diagnostics.json'))
+plan=details['diagnostics']['cycles'][0]['memory_plan']
+assert plan['threads']==c['threads'] and plan['domain_check_supported']
+for key in ['single_bytes','multi_bytes_per_thread','multi_bytes_aggregate','cache_bytes']:
+    assert plan[key]==c['plan'][key]
+assert plan['cache_review']==c['cache_review']
+html=open('$RUN_DIR/report.html').read()
+assert 'Memory working sets' in html and 'Simultaneous LLC' in html
+assert ('Incomplete cache coverage' in html)==(c['cache_domains'] is None)
+"
 head -n -1 "$RUN_DIR/events.ndjson" > "$STATE/incomplete.ndjson"
 if "$BIN" verify --json "$RUN_DIR/bundle.json" --events "$STATE/incomplete.ndjson" > "$STATE/truncated.json"; then
   bad "incomplete event stream was accepted"

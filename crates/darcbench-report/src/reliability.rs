@@ -9,7 +9,7 @@ use darcbench_protocol::{
     Direction, Metric, ModuleResult, Profile,
 };
 use darcbench_scoring::{sustained, CategoryKey, ScoringModel};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::Bundle;
 
@@ -47,8 +47,55 @@ pub struct CycleDiagnostics {
     pub external_load_modules: Vec<String>,
     /// The nearest-rank sample sizes, including shapes below the reporting floor.
     pub storage_tails: Vec<StorageTail>,
+    /// Sizes apply to one stream. A copy uses two and a triad uses three.
+    pub memory_plan: Option<MemoryPlan>,
     /// Open-loop load and order statistics, only when recorded.
     pub web_latency: Option<crate::WebLatency>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct MemoryPlan {
+    pub threads: u64,
+    pub single_bytes: u64,
+    pub multi_bytes_per_thread: u64,
+    pub multi_bytes_aggregate: u64,
+    pub cache_bytes: u64,
+    pub domain_check_supported: bool,
+    pub cache_review: Option<CacheReview>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CacheReview {
+    pub last_level_domains: u64,
+    pub largest_llc_bytes: u64,
+    pub concurrent_llc_bytes: u64,
+    pub largest_l2_bytes: u64,
+    pub shared_l2_bytes_per_worker: u64,
+    pub single_small: bool,
+    pub multi_small: bool,
+    pub cache_may_spill: bool,
+}
+
+impl MemoryPlan {
+    fn recorded(module: &ModuleResult) -> Option<Self> {
+        let context = &module.context;
+        let p = context.get("plan")?;
+        let domain_check_supported = module.module.version == "3.1.2";
+        // Never fill gaps in an older result with the reader's local caches.
+        let cache_review = context
+            .get("cache_review")
+            .filter(|_| domain_check_supported)
+            .and_then(|v| CacheReview::deserialize(v).ok());
+        Some(Self {
+            threads: context.get("threads")?.as_u64()?,
+            single_bytes: p.get("single_bytes")?.as_u64()?,
+            multi_bytes_per_thread: p.get("multi_bytes_per_thread")?.as_u64()?,
+            multi_bytes_aggregate: p.get("multi_bytes_aggregate")?.as_u64()?,
+            cache_bytes: p.get("cache_bytes")?.as_u64()?,
+            domain_check_supported,
+            cache_review,
+        })
+    }
 }
 
 /// Ranks refer to positions in the sorted sample. Ties can make the number
@@ -366,6 +413,7 @@ fn cycle_diagnostics(
     let mut failed = BTreeSet::new();
     let mut load = BTreeSet::new();
     let mut tails = Vec::new();
+    let mut memory_plan = None;
     let mut web_latency = None;
     for module in modules {
         let id = module.module.id.as_str();
@@ -373,6 +421,9 @@ fn cycle_diagnostics(
             ModuleStatus::Completed | ModuleStatus::Degraded => {
                 missing.remove(id);
                 tails.extend(storage_tails(module));
+                if id == "memory.bandwidth" {
+                    memory_plan = MemoryPlan::recorded(module);
+                }
                 if id == "web.static" {
                     web_latency = crate::evidence::latency_diagnostics(module);
                 }
@@ -401,6 +452,7 @@ fn cycle_diagnostics(
         failed_modules: failed.into_iter().collect(),
         external_load_modules: load.into_iter().collect(),
         storage_tails: tails,
+        memory_plan,
         web_latency,
     }
 }

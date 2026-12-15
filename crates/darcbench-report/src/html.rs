@@ -764,6 +764,85 @@ fn render_web_latency(html: &mut String, report: &crate::PerformanceDiagnostics)
     }
 }
 
+fn render_memory_plan(html: &mut String, report: &crate::PerformanceDiagnostics) {
+    let mut plans = report
+        .cycles
+        .iter()
+        .filter_map(|row| Some((row.cycle, row.memory_plan.as_ref()?)))
+        .peekable();
+    if plans.peek().is_none() {
+        return;
+    }
+    html.push_str(
+        r#"<h3>Memory working sets</h3>
+        <p>Sizes apply to one stream. Copy uses two streams and triad uses three.
+        The last-level cache (LLC) total assumes each worker can occupy a different
+        eligible domain until all domains are used. A streaming size below twice
+        the relevant cache capacity can bias the result. The cache probe should
+        fit within a worker's L2 allowance. Placement, migration and actual DRAM
+        traffic remain unknown.</p>
+        <div class="scroll"><table class="metrics"><thead><tr>
+        <th>Cycle</th><th>Workers</th><th>Single</th><th>Per worker</th><th>Multi total</th>
+        <th>LLCs</th><th>Largest LLC</th><th>Simultaneous LLC</th>
+        <th>Largest L2</th><th>L2 per worker</th><th>Probe</th><th>Cache check</th>
+        </tr></thead><tbody>"#,
+    );
+    let size = |bytes: u64| {
+        if bytes > 0 && bytes.is_multiple_of(1 << 20) {
+            format!("{} MiB", bytes >> 20)
+        } else if bytes > 0 && bytes.is_multiple_of(1024) {
+            format!("{} KiB", bytes >> 10)
+        } else {
+            format!("{bytes} B")
+        }
+    };
+    for (cycle, plan) in plans {
+        html.push_str(&format!(
+            "<tr><th>{cycle}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td>",
+            plan.threads,
+            size(plan.single_bytes),
+            size(plan.multi_bytes_per_thread),
+            size(plan.multi_bytes_aggregate)
+        ));
+        let mut issues = Vec::new();
+        if let Some(r) = &plan.cache_review {
+            html.push_str(&format!(
+                "<td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>",
+                r.last_level_domains,
+                size(r.largest_llc_bytes),
+                size(r.concurrent_llc_bytes),
+                size(r.largest_l2_bytes),
+                size(r.shared_l2_bytes_per_worker)
+            ));
+            if r.single_small {
+                issues.push("Small single buffer");
+            }
+            if r.multi_small {
+                issues.push("Small multi working set");
+            }
+            if r.cache_may_spill {
+                issues.push("Probe exceeds L2 share");
+            }
+            if issues.is_empty() {
+                issues.push("Within size thresholds");
+            }
+        } else {
+            html.push_str(r#"<td colspan="5">—</td>"#);
+            issues.push(if plan.domain_check_supported {
+                "Incomplete cache coverage"
+            } else {
+                "No domain check in this version"
+            });
+        }
+        html.push_str(&format!(
+            "<td>{}</td><td>{}</td></tr>",
+            size(plan.cache_bytes),
+            issues.join(" · ")
+        ));
+    }
+    html.push_str("</tbody></table></div>");
+}
+
 fn render_tail_depth(html: &mut String, report: &crate::PerformanceDiagnostics) {
     let mut sizes = std::collections::BTreeMap::new();
     let mut changed = false;
@@ -890,6 +969,7 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
         html.push_str("<p>Short-run retention compares medians over the first and last thirds of measured attempts, with at least two attempts per window. It requires five usable observations overall and every attempt in both windows to succeed. It cannot establish sustained capacity.</p>");
     }
     render_sensitivity(html, report);
+    render_memory_plan(html, report);
     render_tail_depth(html, report);
     render_web_latency(html, report);
     for module in &report.missing_modules {
@@ -1316,6 +1396,29 @@ mod tests {
     }
 
     #[test]
+    fn memory_sizes_distinguish_unknown_sharing_from_a_failed_size_check() {
+        use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
+        let mut b = quick_bundle(fixture("memory.bandwidth"));
+        let table = |b: &Bundle| {
+            let mut html = String::new();
+            render_memory_plan(&mut html, &crate::performance_diagnostics(b));
+            html
+        };
+        assert!(table(&historical()).contains("No domain check in this version"));
+        assert!(table(&b).contains("Incomplete cache coverage"));
+        b.modules[0].context["cache_review"] = serde_json::json!({
+            "last_level_domains":4, "largest_llc_bytes":8388608, "concurrent_llc_bytes":33554432,
+            "largest_l2_bytes":262144, "shared_l2_bytes_per_worker":131072,
+            "single_small":false,"multi_small":true,"cache_may_spill":false,
+        });
+        let html = table(&b);
+        assert!(html.contains("<td>4</td><td>8 MiB</td><td>32 MiB</td>"));
+        assert!(html.contains("<td>128 KiB</td><td>Small multi working set</td>"));
+        assert!(!html.contains("Incomplete cache coverage"));
+        assert!(table(&quick_bundle(fixture("cpu.mixed"))).is_empty());
+    }
+
+    #[test]
     fn web_tail_shows_offered_load_successes_and_ties_per_measured_repetition() {
         use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
         let b = quick_bundle(fixture("web.static"));
@@ -1341,6 +1444,7 @@ mod tests {
             failed_modules: Vec::new(),
             external_load_modules: vec!["<test>".into()],
             storage_tails: Vec::new(),
+            memory_plan: None,
             web_latency: None,
         });
         report.metrics[0].after_scored_cycle = Some((2, 0.41));

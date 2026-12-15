@@ -36,8 +36,8 @@ pub use evidence::{
     WebWindow,
 };
 pub use reliability::{
-    performance_diagnostics, CategoryDiagnostics, CycleDiagnostics, MetricDiagnostics,
-    PerformanceDiagnostics, Separation, SeriesSpread, StorageTail,
+    performance_diagnostics, CacheReview, CategoryDiagnostics, CycleDiagnostics, MemoryPlan,
+    MetricDiagnostics, PerformanceDiagnostics, Separation, SeriesSpread, StorageTail,
 };
 pub use signing::{AgentKey, Signature, SigningError};
 pub use validate::{validate_bundle, verify_offline, ValidationOutcome};
