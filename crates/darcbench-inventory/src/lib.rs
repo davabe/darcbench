@@ -13,6 +13,7 @@
 //!   captured into fields marked [`Sensitive`] and are redacted by default on
 //!   any code path that leaves the machine. See `docs/PRIVACY.md`.
 
+mod cgroup;
 pub mod cpu;
 pub mod memory;
 pub mod network;

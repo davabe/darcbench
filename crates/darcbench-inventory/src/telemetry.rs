@@ -296,8 +296,7 @@ impl TelemetrySampler {
         // Resolve membership on every tick so migration cannot splice the
         // counter histories of two different groups. No path is published.
         let previous = self.previous_cgroup.take();
-        let leaf = crate::platform::cgroup_v2_dirs().into_iter().next()?;
-        let path = leaf.join("cpu.stat");
+        let path = crate::cgroup::cpu_stat()?;
         if !read_into(path.to_str()?, &mut self.buffer) {
             return None;
         }

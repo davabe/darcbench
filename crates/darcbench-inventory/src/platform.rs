@@ -1,9 +1,8 @@
 //! OS, kernel, virtualization and execution-scope detection.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::path::{Component, Path, PathBuf};
 
-use crate::{parse_kv, read_file, read_parse, Gap, Sensitive};
+use crate::{parse_kv, read_file, Gap, Sensitive};
 
 /// What the measurement actually describes.
 ///
@@ -87,12 +86,16 @@ pub struct Platform {
     /// How the virtualization verdict was reached, so it can be audited.
     pub virtualization_evidence: Vec<String>,
     pub container_runtime: Option<String>,
-    /// Effective CPU limit from cgroup v2 `cpu.max`, in whole CPUs.
+    /// Tightest visible CPU quota divided by its period, in CPU equivalents.
     pub cgroup_cpu_limit: Option<f64>,
     pub cgroup_mem_limit_bytes: Option<u64>,
+    /// Controller discovery or a limit read failed. No workload may budget
+    /// against host memory alone in this case. Older inventories omit it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cgroup_mem_unresolved: bool,
     /// Memory still available inside the tightest finite cgroup in the
-    /// process's v2 hierarchy. This accounts for usage by sibling descendants
-    /// at each ancestor, not merely the leaf's `memory.max`.
+    /// process's v1 or v2 hierarchy. Each visible ancestor includes charges
+    /// for its own sibling subtrees.
     #[serde(default, skip_serializing_if = "PresenceTracked::is_missing")]
     pub cgroup_mem_available_bytes: PresenceTracked<u64>,
     pub uptime_seconds: Option<u64>,
@@ -159,11 +162,20 @@ impl Platform {
         let dmi_product = read_file("/sys/class/dmi/id/product_name").map(|s| s.trim().to_string());
         let cloud_hint = cloud_hint_from_dmi(dmi_vendor.as_deref(), dmi_product.as_deref());
 
-        let (cgroup_mem_limit_bytes, cgroup_mem_available_bytes) = cgroup_memory_bounds();
-        if cgroup_mem_limit_bytes.is_some() && cgroup_mem_available_bytes.is_none() {
+        let (memory, cpu) = crate::cgroup::limits();
+        let cgroup_mem_unresolved = memory.is_err();
+        let memory = memory.unwrap_or_default();
+        if cgroup_mem_unresolved || (memory.limit.is_some() && memory.remaining.is_none()) {
             gaps.push(Gap {
                 field: "platform.cgroup_mem_available_bytes".into(),
-                reason: "finite cgroup memory limit found but current usage was unreadable".into(),
+                reason: "cannot establish cgroup memory limits and usage across visible ancestors"
+                    .into(),
+            });
+        }
+        if cpu.is_err() {
+            gaps.push(Gap {
+                field: "platform.cgroup_cpu_limit".into(),
+                reason: "cannot establish CPU quotas across visible cgroup ancestors".into(),
             });
         }
         Self {
@@ -176,9 +188,10 @@ impl Platform {
             virtualization,
             virtualization_evidence: evidence,
             container_runtime,
-            cgroup_cpu_limit: cgroup_cpu_limit(),
-            cgroup_mem_limit_bytes,
-            cgroup_mem_available_bytes: cgroup_mem_available_bytes.into(),
+            cgroup_cpu_limit: cpu.ok().flatten(),
+            cgroup_mem_limit_bytes: memory.limit,
+            cgroup_mem_unresolved,
+            cgroup_mem_available_bytes: memory.remaining.into(),
             uptime_seconds,
             load1,
             load5,
@@ -194,6 +207,9 @@ impl Platform {
 
     /// Host `MemAvailable` constrained by the process's effective cgroup.
     pub fn effective_available_memory(&self, host_available: u64) -> u64 {
+        if self.cgroup_mem_unresolved {
+            return 0;
+        }
         memory_within_limits(
             host_available,
             self.cgroup_mem_limit_bytes,
@@ -208,8 +224,9 @@ pub fn available_memory_now() -> u64 {
     let host = read_file("/proc/meminfo")
         .map(|raw| crate::memory::MemoryUsage::parse(&raw).available_bytes)
         .unwrap_or(0);
-    let (limit, remaining) = cgroup_memory_bounds();
-    memory_within_limits(host, limit, remaining)
+    crate::cgroup::live_memory()
+        .map(|memory| memory_within_limits(host, memory.limit, memory.remaining))
+        .unwrap_or(0)
 }
 
 fn memory_within_limits(host: u64, limit: Option<u64>, remaining: Option<u64>) -> u64 {
@@ -360,107 +377,6 @@ fn dmi_identity<'a>(vendor: &'a str, product: &'a str) -> Option<&'a str> {
         !value.is_empty() && !PLACEHOLDERS.contains(&value)
     };
     [vendor, product].into_iter().find(|v| informative(v))
-}
-
-/// cgroup v2 `cpu.max` -> whole CPUs, or v1 quota/period.
-fn cgroup_cpu_limit() -> Option<f64> {
-    let v2_limit = cgroup_v2_dirs()
-        .iter()
-        .filter_map(|dir| read_file(&dir.join("cpu.max").to_string_lossy()))
-        .filter_map(|value| parse_cpu_max(&value))
-        .reduce(f64::min);
-    if v2_limit.is_some() {
-        return v2_limit;
-    }
-    let quota: i64 = read_parse("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")?;
-    let period: i64 = read_parse("/sys/fs/cgroup/cpu/cpu.cfs_period_us")?;
-    (quota > 0 && period > 0).then(|| quota as f64 / period as f64)
-}
-
-fn v2_memory_bounds(
-    scopes: impl Iterator<Item = (u64, Option<u64>)>,
-) -> (Option<u64>, Option<u64>) {
-    let mut limit: Option<u64> = None;
-    let mut available = Some(u64::MAX);
-    for (maximum, current) in scopes {
-        limit = Some(limit.map_or(maximum, |value| value.min(maximum)));
-        // A readable parent cannot stand in for a child of unknown usage
-        // or vice versa. Propagate missing evidence in either order.
-        available = available
-            .zip(current)
-            .map(|(value, used)| value.min(maximum.saturating_sub(used)));
-    }
-    (limit, limit.and(available))
-}
-
-fn cgroup_memory_bounds() -> (Option<u64>, Option<u64>) {
-    let v2 = v2_memory_bounds(cgroup_v2_dirs().into_iter().filter_map(|dir| {
-        let maximum = parse_memory_max(&read_file(&dir.join("memory.max").to_string_lossy())?)?;
-        let usage = read_parse(&dir.join("memory.current").to_string_lossy());
-        Some((maximum, usage))
-    }));
-    if v2.0.is_some() {
-        return v2;
-    }
-    let Some(v1) = read_parse::<u64>("/sys/fs/cgroup/memory/memory.limit_in_bytes") else {
-        return (None, None);
-    };
-    // cgroup v1 signals "unlimited" with a sentinel close to u64::MAX.
-    let limit = (v1 < (1u64 << 62)).then_some(v1);
-    let available = limit.and_then(|maximum| {
-        read_parse::<u64>("/sys/fs/cgroup/memory/memory.usage_in_bytes")
-            .map(|current| maximum.saturating_sub(current))
-    });
-    (limit, available)
-}
-
-fn parse_cpu_max(value: &str) -> Option<f64> {
-    let mut parts = value.split_whitespace();
-    let quota = parts.next()?;
-    let period: f64 = parts.next()?.parse().ok()?;
-    if quota == "max" || period <= 0.0 {
-        return None;
-    }
-    let quota: f64 = quota.parse().ok()?;
-    Some(quota / period)
-}
-
-fn parse_memory_max(value: &str) -> Option<u64> {
-    let value = value.trim();
-    (value != "max").then(|| value.parse().ok()).flatten()
-}
-
-/// Leaf-to-root cgroup v2 directories for this process.
-pub(crate) fn cgroup_v2_dirs() -> Vec<PathBuf> {
-    const ROOT: &str = "/sys/fs/cgroup";
-    let Some(relative) = read_file("/proc/self/cgroup").and_then(|contents| {
-        contents
-            .lines()
-            .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
-    }) else {
-        return Vec::new();
-    };
-    let relative = Path::new(relative.trim_start_matches('/'));
-    if relative
-        .components()
-        .any(|component| !matches!(component, Component::Normal(_) | Component::CurDir))
-    {
-        return Vec::new();
-    }
-
-    let root = PathBuf::from(ROOT);
-    let mut current = root.join(relative);
-    let mut dirs = Vec::new();
-    loop {
-        if !current.starts_with(&root) {
-            return Vec::new();
-        }
-        dirs.push(current.clone());
-        if current == root || !current.pop() {
-            break;
-        }
-    }
-    dirs
 }
 
 fn is_root() -> bool {
@@ -624,36 +540,12 @@ mod tests {
     }
 
     #[test]
-    fn a_finite_cgroup_with_missing_usage_invalidates_the_whole_headroom_estimate() {
-        for scopes in [
-            [(1024, Some(1)), (256, None)],
-            [(256, None), (1024, Some(1))],
-            [(1024, None), (256, Some(1))],
-        ] {
-            let (limit, remaining) = v2_memory_bounds(scopes.into_iter());
-            assert_eq!((limit, remaining), (Some(256), None));
-            assert_eq!(memory_within_limits(2048, limit, remaining), 0);
-        }
-        assert_eq!(v2_memory_bounds(std::iter::empty()), (None, None));
-        assert_eq!(
-            v2_memory_bounds([(1024, Some(980)), (256, Some(1))].into_iter()),
-            (Some(256), Some(44))
-        );
-    }
-
-    #[test]
-    fn cgroup_limits_are_parsed_without_treating_unlimited_as_zero() {
-        assert_eq!(parse_cpu_max("200000 100000\n"), Some(2.0));
-        assert_eq!(parse_cpu_max("max 100000\n"), None);
-        assert_eq!(parse_cpu_max("100 0\n"), None);
-        assert_eq!(parse_memory_max("1073741824\n"), Some(1 << 30));
-        assert_eq!(parse_memory_max("max\n"), None);
-    }
-
-    #[test]
     fn effective_memory_uses_the_tightest_available_scope() {
         let mut gaps = Vec::new();
         let mut platform = Platform::collect(&mut gaps);
+        platform.cgroup_mem_unresolved = true;
+        assert_eq!(platform.effective_available_memory(8 << 30), 0);
+        platform.cgroup_mem_unresolved = false;
         platform.cgroup_mem_limit_bytes = Some(2 << 30);
         platform.cgroup_mem_available_bytes = Some(384 << 20).into();
         assert_eq!(platform.effective_available_memory(8 << 30), 384 << 20);

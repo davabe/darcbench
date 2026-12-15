@@ -1,0 +1,446 @@
+//! Linux cgroup controllers as seen from this process's mount namespace.
+//!
+//! A controller may be mounted below a subtree, at an arbitrary path, or
+//! alongside another controller on v1. Resolve membership before reading
+//! limits. Only visible ancestors contribute. No paths enter the inventory.
+
+use std::io::{self, BufRead};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Version {
+    V1,
+    V2,
+}
+
+#[derive(Debug)]
+struct Mount {
+    version: Version,
+    root: PathBuf,
+    target: PathBuf,
+    options: String,
+}
+
+/// Mountinfo uses octal escapes even though cgroup membership uses literal
+/// spaces. Decode once so a literal backslash followed by digits stays literal.
+fn mount_path(field: &str) -> Option<PathBuf> {
+    let mut bytes = Vec::with_capacity(field.len());
+    let mut input = field.bytes();
+    while let Some(b) = input.next() {
+        if b != b'\\' {
+            bytes.push(b);
+            continue;
+        }
+        let value = match [input.next()?, input.next()?, input.next()?] {
+            [b'0', b'4', b'0'] => b' ',
+            [b'0', b'1', b'1'] => b'\t',
+            [b'0', b'1', b'2'] => b'\n',
+            [b'1', b'3', b'4'] => b'\\',
+            _ => return None,
+        };
+        bytes.push(value);
+    }
+    let path = PathBuf::from(String::from_utf8(bytes).ok()?);
+    valid_path(&path).then_some(path)
+}
+
+fn valid_path(path: &Path) -> bool {
+    path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn mount(line: &str) -> Option<Mount> {
+    let (fields, fs) = line.split_once(" - ")?;
+    let mut fs = fs.split_ascii_whitespace();
+    let version = match fs.next()? {
+        "cgroup" => Version::V1,
+        "cgroup2" => Version::V2,
+        _ => return None,
+    };
+    let mut fields = fields.split_ascii_whitespace();
+    Some(Mount {
+        version,
+        root: mount_path(fields.nth(3)?)?,
+        target: mount_path(fields.next()?)?,
+        options: fs.nth(1)?.to_string(),
+    })
+}
+
+#[derive(Debug)]
+struct Layout {
+    membership: String,
+    mounts: Vec<Mount>,
+}
+
+#[derive(Debug)]
+struct Hierarchy {
+    version: Version,
+    root: PathBuf,
+    leaf: PathBuf,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "unresolved cgroup controller")
+}
+
+impl Layout {
+    fn current() -> io::Result<Self> {
+        let membership = std::fs::read_to_string("/proc/self/cgroup")?;
+        let file = std::fs::File::open("/proc/self/mountinfo")?;
+        let mut reader = io::BufReader::new(file);
+        let mut buf = Vec::new();
+        let mut mounts = Vec::new();
+        while reader.read_until(b'\n', &mut buf)? != 0 {
+            if let Some(m) = std::str::from_utf8(&buf).ok().and_then(mount) {
+                mounts.push(m);
+            }
+            buf.clear();
+        }
+        Ok(Self { membership, mounts })
+    }
+
+    fn resolve(&self, controller: &str) -> io::Result<Option<Hierarchy>> {
+        let mut unified = None;
+        let mut legacy = None;
+        for entry in self.membership.lines() {
+            let mut fields = entry.splitn(3, ':');
+            let id = fields.next().ok_or_else(invalid)?;
+            let names = fields.next().ok_or_else(invalid)?;
+            let path = Path::new(fields.next().ok_or_else(invalid)?);
+            if names.split(',').any(|c| c == controller) {
+                legacy = Some(path);
+            } else if id == "0" && names.is_empty() {
+                unified = Some(path);
+            }
+        }
+        // On hybrid systems each controller belongs to a single hierarchy.
+        let (version, group) = match (legacy, unified) {
+            (Some(path), _) => (Version::V1, path),
+            (None, Some(path)) => (Version::V2, path),
+            (None, None) => return Ok(None),
+        };
+        if !valid_path(group) {
+            return Err(invalid());
+        }
+        let best = self
+            .mounts
+            .iter()
+            .filter(|m| {
+                m.version == version
+                    && (version == Version::V2 || m.options.split(',').any(|c| c == controller))
+            })
+            .filter_map(|m| Some((m, group.strip_prefix(&m.root).ok()?)))
+            // Prefer the mount exposing the largest set of ancestors.
+            .max_by_key(|(_, tail)| tail.components().count());
+        let (m, tail) = best.ok_or_else(invalid)?;
+        Ok(Some(Hierarchy {
+            version,
+            root: m.target.clone(),
+            leaf: m.target.join(tail),
+        }))
+    }
+
+    fn visible(&self, controller: &str) -> io::Result<Option<Hierarchy>> {
+        let Some(tree) = self.resolve(controller)? else {
+            return Ok(None);
+        };
+        // An overmount or a process migration must not make a missing
+        // controller file look like a confirmed unlimited controller.
+        let magic = match tree.version {
+            Version::V1 => 0x27e0eb,
+            Version::V2 => 0x63677270,
+        };
+        if rustix::fs::statfs(&tree.leaf)?.f_type as u32 != magic {
+            return Err(invalid());
+        }
+        Ok(Some(tree))
+    }
+}
+
+impl Hierarchy {
+    fn directories(&self) -> impl Iterator<Item = &Path> {
+        self.leaf
+            .ancestors()
+            .take_while(|path| path.starts_with(&self.root))
+    }
+}
+
+/// A missing controller file on v2 is normal at the hierarchy root and
+/// when a parent has not enabled delegation. Propagate all other errors.
+fn control(path: &Path) -> io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn number(value: &str) -> io::Result<u64> {
+    value.trim().parse().map_err(|_| invalid())
+}
+
+fn cpu_rate(quota: &str, period: &str, unlimited: &str) -> io::Result<Option<f64>> {
+    let period = number(period)?;
+    if period == 0 {
+        return Err(invalid());
+    }
+    if quota.trim() == unlimited {
+        return Ok(None);
+    }
+    let quota = number(quota)?;
+    if quota == 0 {
+        return Err(invalid());
+    }
+    Ok(Some(quota as f64 / period as f64))
+}
+
+fn cpu_bounds(
+    tree: &Hierarchy,
+    read: impl Fn(&Path) -> io::Result<Option<String>>,
+) -> io::Result<Option<f64>> {
+    let mut tightest: Option<f64> = None;
+    for dir in tree.directories() {
+        let cap = match tree.version {
+            Version::V1 => {
+                let quota = read(&dir.join("cpu.cfs_quota_us"))?.ok_or_else(invalid)?;
+                let period = read(&dir.join("cpu.cfs_period_us"))?.ok_or_else(invalid)?;
+                cpu_rate(&quota, &period, "-1")?
+            }
+            Version::V2 => {
+                let Some(max) = read(&dir.join("cpu.max"))? else {
+                    continue;
+                };
+                let mut parts = max.split_whitespace();
+                let quota = parts.next().ok_or_else(invalid)?;
+                let period = parts.next().ok_or_else(invalid)?;
+                if parts.next().is_some() {
+                    return Err(invalid());
+                }
+                cpu_rate(quota, period, "max")?
+            }
+        };
+        if let Some(value) = cap {
+            tightest = Some(tightest.map_or(value, |old| old.min(value)));
+        }
+    }
+    Ok(tightest)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Memory {
+    pub(crate) limit: Option<u64>,
+    pub(crate) remaining: Option<u64>,
+}
+
+fn memory_bounds(
+    tree: &Hierarchy,
+    read: impl Fn(&Path) -> io::Result<Option<String>>,
+) -> io::Result<Memory> {
+    let (max_name, usage_name) = match tree.version {
+        Version::V1 => ("memory.limit_in_bytes", "memory.usage_in_bytes"),
+        Version::V2 => ("memory.max", "memory.current"),
+    };
+    let mut limit: Option<u64> = None;
+    let mut available = Some(u64::MAX);
+    for dir in tree.directories() {
+        let raw = read(&dir.join(max_name))?;
+        let maximum = match (tree.version, raw.as_deref().map(str::trim)) {
+            (Version::V2, None | Some("max")) => continue,
+            (Version::V1, None) => return Err(invalid()),
+            (_, Some(raw)) => number(raw)?,
+        };
+        // v1's unlimited value is LONG_MAX rounded down to a page on
+        // 64-bit Linux. A real zero limit must constrain the process.
+        if tree.version == Version::V1 && maximum >= (1u64 << 62) {
+            continue;
+        }
+        let current = read(&dir.join(usage_name))
+            .ok()
+            .flatten()
+            .and_then(|s| number(&s).ok());
+        limit = Some(limit.map_or(maximum, |old| old.min(maximum)));
+        // Each ancestor can have a different set of charged siblings.
+        // Missing usage at any finite scope invalidates the whole estimate.
+        available = available
+            .zip(current)
+            .map(|(old, used)| old.min(maximum.saturating_sub(used)));
+    }
+    Ok(Memory {
+        limit,
+        remaining: limit.and(available),
+    })
+}
+
+impl Layout {
+    fn memory(&self) -> io::Result<Memory> {
+        match self.visible("memory")? {
+            None => Ok(Memory::default()),
+            Some(tree) => memory_bounds(&tree, control),
+        }
+    }
+
+    fn cpu(&self) -> io::Result<Option<f64>> {
+        match self.visible("cpu")? {
+            None => Ok(None),
+            Some(tree) => cpu_bounds(&tree, control),
+        }
+    }
+}
+
+pub(crate) fn limits() -> (io::Result<Memory>, io::Result<Option<f64>>) {
+    match Layout::current() {
+        Ok(layout) => (layout.memory(), layout.cpu()),
+        Err(error) => (Err(error), Err(invalid())),
+    }
+}
+
+pub(crate) fn live_memory() -> io::Result<Memory> {
+    Layout::current()?.memory()
+}
+
+pub(crate) fn cpu_stat() -> Option<PathBuf> {
+    let tree = Layout::current().ok()?.visible("cpu").ok()??;
+    (tree.version == Version::V2).then(|| tree.leaf.join("cpu.stat"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn layout(membership: &str, mounts: &str) -> Layout {
+        Layout {
+            membership: membership.to_string(),
+            mounts: mounts.lines().filter_map(mount).collect(),
+        }
+    }
+
+    fn read_files<'a>(
+        entries: &'a [(&str, &str)],
+    ) -> impl Fn(&Path) -> io::Result<Option<String>> + 'a {
+        |path| match entries.iter().find(|(f, _)| Path::new(f) == path) {
+            Some((_, "denied")) => Err(io::ErrorKind::PermissionDenied.into()),
+            Some((_, value)) => Ok(Some(value.to_string())),
+            None => Ok(None),
+        }
+    }
+
+    fn v2() -> Hierarchy {
+        layout(
+            "0::/jobs/bench\n",
+            "1 2 0:32 / /cg rw shared:2 - cgroup2 none rw",
+        )
+        .resolve("memory")
+        .unwrap()
+        .unwrap()
+    }
+
+    #[test]
+    fn combined_v1_controllers_and_named_hierarchies_match_whole_names() {
+        let mounts = "1 2 0:3 / /cpuacct rw - cgroup cpuacct rw,cpuacct\n\
+                      2 3 0:4 / /cores rw - cgroup cpu,cpuacct rw,cpuacct,cpu\n\
+                      3 4 0:5 /jobs /space\\040limit rw - cgroup none rw,memory\n\
+                      4 5 0:6 / /unified rw - cgroup2 cgroup rw";
+        let groups = layout(
+            "0::/system\n2:memory:/jobs/bench\n3:cpu,cpuacct:/jobs/bench\n4:name=systemd:/session",
+            mounts,
+        );
+        let mem = groups.resolve("memory").unwrap().unwrap();
+        assert_eq!(mem.leaf, Path::new("/space limit/bench"));
+        let values = read_files(&[
+            ("/space limit/bench/memory.limit_in_bytes", "268435456"),
+            ("/space limit/bench/memory.usage_in_bytes", "209715200"),
+            ("/space limit/memory.limit_in_bytes", "9223372036854771712"),
+        ]);
+        assert_eq!(
+            memory_bounds(&mem, values).unwrap(),
+            Memory {
+                limit: Some(256 << 20),
+                remaining: Some(56 << 20),
+            }
+        );
+        let cpu = groups.resolve("cpu").unwrap().unwrap();
+        let values = read_files(&[
+            ("/cores/jobs/bench/cpu.cfs_quota_us", "-1"),
+            ("/cores/jobs/bench/cpu.cfs_period_us", "100000"),
+            ("/cores/jobs/cpu.cfs_quota_us", "50000"),
+            ("/cores/jobs/cpu.cfs_period_us", "100000"),
+            ("/cores/cpu.cfs_quota_us", "10000"),
+            ("/cores/cpu.cfs_period_us", "10000"),
+        ]);
+        assert_eq!(cpu_bounds(&cpu, values).unwrap(), Some(0.5));
+        assert!(memory_bounds(&mem, read_files(&[])).is_err());
+    }
+
+    #[test]
+    fn visible_mount_with_most_ancestors_wins_and_paths_do_not_escape() {
+        let mounts = "1 2 0:4 /jobs /cg rw - cgroup2 none rw\n\
+                      2 3 0:4 / /wide\\040space rw - cgroup2 none rw\n\
+                      3 4 0:4 /job /short rw - cgroup2 none rw";
+        let groups = layout("0::/jobs/tenant:a\n", mounts);
+        let tree = groups.resolve("cpu").unwrap().unwrap();
+        assert_eq!(tree.leaf, Path::new("/wide space/jobs/tenant:a"));
+        assert_eq!(tree.directories().count(), 3);
+        assert!(layout("0::/../host", mounts).resolve("cpu").is_err());
+        assert!(layout("0::/jobs/x", "").resolve("memory").is_err());
+        assert!(layout("2:cpuacct:/jobs/x", mounts)
+            .resolve("cpu")
+            .unwrap()
+            .is_none());
+        assert!(layout("0::/jobs/x", "1 2 0:4 /job /a rw - cgroup2 c rw")
+            .resolve("cpu")
+            .is_err());
+        assert_eq!(mount_path("/a\\134040b").unwrap(), Path::new("/a\\040b"));
+    }
+
+    #[test]
+    fn headroom_uses_every_finite_ancestor_and_propagates_missing_usage() {
+        for (child, parent, remaining) in [
+            ("1", "980", Some(44)),
+            ("denied", "1", None),
+            ("1", "denied", None),
+            ("400", "0", Some(0)),
+        ] {
+            let values = [
+                ("/cg/jobs/bench/memory.max", "256"),
+                ("/cg/jobs/bench/memory.current", child),
+                ("/cg/jobs/memory.max", "1024"),
+                ("/cg/jobs/memory.current", parent),
+            ];
+            let bounds = memory_bounds(&v2(), read_files(&values)).unwrap();
+            assert_eq!(
+                bounds,
+                Memory {
+                    limit: Some(256),
+                    remaining
+                }
+            );
+        }
+        let files = read_files(&[("/cg/jobs/bench/memory.max", "1024")]);
+        assert_eq!(memory_bounds(&v2(), files).unwrap().remaining, None);
+    }
+
+    #[test]
+    fn unlimited_disabled_inaccessible_and_zero_are_distinct() {
+        let values = read_files(&[
+            ("/cg/jobs/memory.max", "max\n"),
+            ("/cg/jobs/cpu.max", "max 100000\n"),
+        ]);
+        assert_eq!(memory_bounds(&v2(), &values).unwrap(), Memory::default());
+        assert_eq!(cpu_bounds(&v2(), &values).unwrap(), None);
+        let zero = read_files(&[
+            ("/cg/jobs/memory.max", "0"),
+            ("/cg/jobs/memory.current", "0"),
+        ]);
+        assert_eq!(memory_bounds(&v2(), zero).unwrap().remaining, Some(0));
+        for bad in ["denied", "NaN", "-1", "", "123 extra"] {
+            let files = [("/cg/jobs/memory.max", bad)];
+            assert!(memory_bounds(&v2(), read_files(&files)).is_err());
+        }
+        assert!(cpu_rate("100", "0", "max").is_err());
+        let values = read_files(&[
+            ("/cg/jobs/cpu.max", "200000 100000"),
+            ("/cg/jobs/bench/cpu.max", "25000 100000"),
+        ]);
+        assert_eq!(cpu_bounds(&v2(), values).unwrap(), Some(0.25));
+    }
+}
