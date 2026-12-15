@@ -126,6 +126,50 @@ pub fn try_calibrate_with_limit(
     }
 }
 
+/// A scheduling pause on an early probe can make a single operation look
+/// expensive enough to end calibration. Only confirm a batch that would
+/// end the search. Keep every timer in order, including the disputed ones.
+pub fn try_calibrate_confirmed(
+    target_ms: u64,
+    reporter: &dyn ModuleReporter,
+    mut measure: impl FnMut(u64) -> Result<f64, ModuleError>,
+) -> Result<(u64, Vec<Value>), ModuleError> {
+    let threshold = target_ms as f64 / 4.0;
+    let mut probes = Vec::new();
+    let iterations = try_calibrate_with(target_ms, reporter, |n| {
+        let mut sample = || {
+            if reporter.is_cancelled() {
+                return Err(ModuleError::Cancelled);
+            }
+            let ms = measure(n)?;
+            if !ms.is_finite() || ms <= 0.0 {
+                return Err(ModuleError::Workload("invalid calibration timer".into()));
+            }
+            Ok(ms)
+        };
+        let first = sample()?;
+        let mut times = vec![first];
+        let elapsed = if first < threshold {
+            first
+        } else {
+            let second = sample()?;
+            times.push(second);
+            if second < threshold || first.max(second) > 2.0 * first.min(second) {
+                let third = sample()?;
+                times.push(third);
+                let mut ordered = [first, second, third];
+                ordered.sort_by(f64::total_cmp);
+                ordered[1]
+            } else {
+                (first + second) / 2.0
+            }
+        };
+        probes.push(json!({"iterations":n, "elapsed_ms":times}));
+        Ok(elapsed)
+    })?;
+    Ok((iterations, probes))
+}
+
 /// What the repetition loop produced for one metric.
 pub struct RepOutcome {
     /// Every repetition, warm-ups included and flagged.
@@ -391,6 +435,63 @@ mod tests {
     use super::*;
     use crate::module::NullReporter;
     use std::cell::Cell;
+
+    #[test]
+    fn a_cold_first_batch_does_not_create_a_rate_cliff_at_one_quarter_target() {
+        let batch = |initial: f64| {
+            let mut first = true;
+            try_calibrate_confirmed(200, &NullReporter::default(), |n| {
+                Ok(if std::mem::take(&mut first) {
+                    initial
+                } else {
+                    10.0 + 5.0 * n as f64
+                })
+            })
+            .unwrap()
+            .0
+        };
+        let rate = |n: u64| n as f64 * 1000.0 / (10.0 + 5.0 * n as f64);
+        let (below, at) = (batch(49.9), batch(50.0));
+        assert!(
+            (rate(at) / rate(below) - 1.0).abs() < 0.05,
+            "batch jumped from {below} to {at}"
+        );
+    }
+
+    #[test]
+    fn confirmation_preserves_every_timer_and_propagates_cancellation_and_failure() {
+        let mut timers = [50.0, 15.0, 15.0, 25.0, 40.0, 70.0, 70.0].into_iter();
+        let reporter = NullReporter::default();
+        let (count, trace) =
+            try_calibrate_confirmed(200, &reporter, |_| Ok(timers.next().unwrap())).unwrap();
+        assert_eq!(count, 34);
+        assert_eq!(
+            trace,
+            vec![
+                json!({"iterations":1,"elapsed_ms":[50.0,15.0,15.0]}),
+                json!({"iterations":3,"elapsed_ms":[25.0]}),
+                json!({"iterations":6,"elapsed_ms":[40.0]}),
+                json!({"iterations":12,"elapsed_ms":[70.0,70.0]}),
+            ]
+        );
+
+        let mut calls = 0;
+        let result = try_calibrate_confirmed(200, &reporter, |_| {
+            calls += 1;
+            match calls {
+                1 => Ok(50.0),
+                2 => Ok(101.0),
+                _ => Err(ModuleError::Workload("probe failed".into())),
+            }
+        });
+        assert!(matches!(result, Err(ModuleError::Workload(_))));
+        assert_eq!(calls, 3);
+        let result = try_calibrate_confirmed(200, &reporter, |_| {
+            reporter.cancel();
+            Ok(50.0)
+        });
+        assert!(matches!(result, Err(ModuleError::Cancelled)));
+    }
 
     /// Calibration must converge in a handful of probes.
     ///

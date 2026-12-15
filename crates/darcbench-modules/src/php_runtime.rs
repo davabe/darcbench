@@ -59,7 +59,7 @@ use crate::registry::MetricSpec;
 use darcbench_protocol::metrics::{Warning, WarningCode};
 use darcbench_protocol::ModuleId;
 
-use crate::harness::try_calibrate_with;
+use crate::harness::try_calibrate_confirmed;
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
     RepetitionPolicy, SafetyClass,
@@ -207,49 +207,12 @@ struct Measurement {
     peak_memory_bytes: u64,
 }
 
-/// A scheduling pause on an early probe can make a single operation look
-/// expensive enough to end calibration. Only confirm a batch that would
-/// end the search. Keep every timer in order, including the disputed ones.
 fn calibrate(
     target_ms: u64,
     reporter: &dyn ModuleReporter,
-    mut measure: impl FnMut(u64) -> Result<f64, ModuleError>,
+    measure: impl FnMut(u64) -> Result<f64, ModuleError>,
 ) -> Result<(u64, serde_json::Value), ModuleError> {
-    let threshold = target_ms as f64 / 4.0;
-    let mut probes = Vec::new();
-    let iterations = try_calibrate_with(target_ms, reporter, |n| {
-        let mut sample = || {
-            if reporter.is_cancelled() {
-                return Err(ModuleError::Cancelled);
-            }
-            let ms = measure(n)?;
-            if !ms.is_finite() || ms <= 0.0 {
-                return Err(ModuleError::Workload(
-                    "invalid PHP calibration timer".into(),
-                ));
-            }
-            Ok(ms)
-        };
-        let first = sample()?;
-        let mut times = vec![first];
-        let elapsed = if first < threshold {
-            first
-        } else {
-            let second = sample()?;
-            times.push(second);
-            if second < threshold || first.max(second) > 2.0 * first.min(second) {
-                let third = sample()?;
-                times.push(third);
-                let mut ordered = [first, second, third];
-                ordered.sort_by(f64::total_cmp);
-                ordered[1]
-            } else {
-                (first + second) / 2.0
-            }
-        };
-        probes.push(serde_json::json!({"iterations":n, "elapsed_ms":times}));
-        Ok(elapsed)
-    })?;
+    let (iterations, probes) = try_calibrate_confirmed(target_ms, reporter, measure)?;
     Ok((
         iterations,
         serde_json::json!({
@@ -257,7 +220,6 @@ fn calibrate(
         }),
     ))
 }
-
 pub struct PhpRuntime {
     manifest: ModuleManifest,
 }
@@ -842,7 +804,7 @@ mod tests {
             };
             Ok(n as f64 * 5.0 + pause)
         };
-        let previous = try_calibrate_with(200, &reporter, &mut probe).unwrap();
+        let previous = crate::harness::try_calibrate_with(200, &reporter, &mut probe).unwrap();
         assert_eq!(previous, 1);
         let mut times = [1005., 5., 5., 50., 50.].into_iter();
         let (n, trace) = calibrate(200, &reporter, |_| Ok(times.next().unwrap())).unwrap();

@@ -1037,45 +1037,10 @@ mod contracts {
                 .is_some_and(|v| v["iterations"] == n && v["checksum"] == n * units)
     }
 
-    /// Independently reconstruct the confirmed PHP batch and account for
-    /// the full elapsed time of all probes, including discarded extremes.
     fn php_batch(trace: &serde_json::Value, target: f64) -> Option<(u64, f64)> {
-        const LIMIT: u64 = 1 << 24;
-        let steps = trace.get("probes")?.as_array()?;
-        if !(1..=25).contains(&steps.len()) {
-            return None;
-        }
-        let threshold = target / 4.0;
-        let mut n = 1;
-        let mut total_ms = 0.0;
-        for (index, step) in steps.iter().enumerate() {
-            let times = step.get("elapsed_ms")?.as_array()?;
-            if step.get("iterations")?.as_u64()? != n || !(1..=3).contains(&times.len()) {
-                return None;
-            }
-            let mut t = [0.0; 3];
-            for (slot, value) in t.iter_mut().zip(times) {
-                *slot = value.as_f64().filter(|x| x.is_finite() && *x > 0.0)?;
-                total_ms += *slot;
-            }
-            let agree = t[1] >= threshold && t[0].max(t[1]) <= 2.0 * t[0].min(t[1]);
-            let selected_ms = match times.len() {
-                1 if t[0] < threshold => t[0],
-                2 if t[0] >= threshold && agree => (t[0] + t[1]) / 2.0,
-                3 if t[0] >= threshold && !agree => t[2].clamp(t[0].min(t[1]), t[0].max(t[1])),
-                _ => return None,
-            };
-            if selected_ms >= threshold || n == LIMIT {
-                let batch = ((n as f64 * (target / selected_ms)).round() as u64).clamp(1, LIMIT);
-                return (index + 1 == steps.len()
-                    && trace.get("iterations_per_rep")?.as_u64()? == batch)
-                    .then_some((batch, total_ms));
-            }
-            n = ((n as f64 * (threshold / selected_ms).clamp(2.0, 16.0)) as u64).min(LIMIT);
-        }
-        None
+        let result = super::confirmed_batch(trace.get("probes")?, target)?;
+        (trace.get("iterations_per_rep")?.as_u64()? == result.0).then_some(result)
     }
-
     fn php_calibration(module: &ModuleResult, workload: Profile, rules: &[Rule]) -> bool {
         let Some(map) = module
             .context
@@ -1421,6 +1386,43 @@ fn allows_summary_only(module: &ModuleResult, metric: &Metric) -> bool {
         }
         _ => false,
     }
+}
+
+/// Independently reconstruct a confirmed batch and account for
+/// the full elapsed time of all probes, including discarded extremes.
+fn confirmed_batch(probes: &serde_json::Value, target: f64) -> Option<(u64, f64)> {
+    const LIMIT: u64 = 1 << 24;
+    let steps = probes.as_array()?;
+    if !(1..=25).contains(&steps.len()) {
+        return None;
+    }
+    let threshold = target / 4.0;
+    let mut n = 1;
+    let mut total_ms = 0.0;
+    for (index, step) in steps.iter().enumerate() {
+        let times = step.get("elapsed_ms")?.as_array()?;
+        if step.get("iterations")?.as_u64()? != n || !(1..=3).contains(&times.len()) {
+            return None;
+        }
+        let mut t = [0.0; 3];
+        for (slot, value) in t.iter_mut().zip(times) {
+            *slot = value.as_f64().filter(|x| x.is_finite() && *x > 0.0)?;
+            total_ms += *slot;
+        }
+        let agree = t[1] >= threshold && t[0].max(t[1]) <= 2.0 * t[0].min(t[1]);
+        let selected_ms = match times.len() {
+            1 if t[0] < threshold => t[0],
+            2 if t[0] >= threshold && agree => (t[0] + t[1]) / 2.0,
+            3 if t[0] >= threshold && !agree => t[2].clamp(t[0].min(t[1]), t[0].max(t[1])),
+            _ => return None,
+        };
+        if selected_ms >= threshold || n == LIMIT {
+            let batch = ((n as f64 * (target / selected_ms)).round() as u64).clamp(1, LIMIT);
+            return (index + 1 == steps.len()).then_some((batch, total_ms));
+        }
+        n = ((n as f64 * (threshold / selected_ms).clamp(2.0, 16.0)) as u64).min(LIMIT);
+    }
+    None
 }
 
 /// For these versions the final search probe takes at least one quarter
