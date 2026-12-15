@@ -1,0 +1,80 @@
+//! Validate the fixed worker contract against the inventory from this run.
+//! An earlier agent could resolve parallelism again between Endurance cycles.
+
+use super::InconsistentMetric;
+use darcbench_protocol::{metrics::ModuleStatus, ModuleResult};
+use serde_json::Value;
+
+pub(super) fn check(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
+    let cpu = &bundle.environment.cpu;
+    let platform = &bundle.environment.platform;
+    for (module_index, m) in bundle.modules.iter().enumerate() {
+        if !matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
+            || !matches!(
+                (m.module.id.as_str(), m.module.version.as_str()),
+                ("cpu.mixed", "1.1.2") | ("memory.bandwidth", "3.0.1")
+            )
+        {
+            continue;
+        }
+        let mismatch = |field| InconsistentMetric {
+            module_index,
+            metric_index: 0,
+            field,
+        };
+        let workers = cpu.logical_cpus;
+        if workers == 0
+            || m.context.get("threads").and_then(Value::as_u64) != Some(workers as u64)
+            || m.context.get("threads_fixed").and_then(Value::as_bool) != Some(true)
+            || cpu.affinity_cpu_ids.as_ref().map(Vec::len) != cpu.affinity_cpu_count
+            || cpu.affinity_cpu_count.is_some_and(|n| workers > n)
+            || cpu
+                .affinity_cpu_ids
+                .as_ref()
+                .is_some_and(|ids| ids.windows(2).any(|pair| pair[0] >= pair[1]))
+            || platform
+                .cgroup_cpu_limit
+                .is_some_and(|q| !q.is_finite() || q <= 0.0 || workers > q.ceil() as usize)
+        {
+            return Err(mismatch("context.threads"));
+        }
+        let arch = platform.architecture.as_str();
+        let target = format!("{arch}-{}", platform.os);
+        if m.context.get("build_target").and_then(Value::as_str) != Some(target.as_str())
+            || bundle.meta.build_target.split('-').next() != Some(arch)
+        {
+            return Err(mismatch("context.build_target"));
+        }
+        if m.module.id.as_str() == "cpu.mixed" && !dispatch(m, arch) {
+            return Err(mismatch("context.isa_dispatch"));
+        }
+    }
+    Ok(())
+}
+
+/// Reconstruct eligibility for the locked sha2 0.10.9 default backend.
+/// Kernel flags and runtime detection can differ. Neither proves dispatch.
+fn dispatch(m: &ModuleResult, arch: &str) -> bool {
+    let Some(features) = m.context.get("isa_dispatch").and_then(Value::as_object) else {
+        return false;
+    };
+    let flag = |key: &str| features.get(key).and_then(Value::as_bool);
+    let eligible = match arch {
+        "x86_64" => {
+            let required = ["sha", "sse2", "ssse3", "sse4.1"];
+            if required.iter().any(|key| flag(key).is_none()) {
+                return false;
+            }
+            required.iter().all(|key| flag(key) == Some(true))
+        }
+        "aarch64" => {
+            if flag("sha2").is_none() {
+                return false;
+            }
+            // The bundled dependency lacks the optional ARM assembly feature.
+            false
+        }
+        _ => return features.is_empty(),
+    };
+    flag("sha256_acceleration_eligible") == Some(eligible)
+}

@@ -52,7 +52,8 @@ use crate::workloads::{cpu_workloads, Workload};
 /// per-repetition sizing and score anchors are unchanged.
 /// Version 1.1.1 requires complete work and matching worker checksums.
 /// The operations, work per iteration and scoring units remain unchanged.
-pub const VERSION: &str = "1.1.1";
+/// Version 1.1.2 records whether the worker count was fixed by the caller.
+pub const VERSION: &str = "1.1.2";
 
 const DIRECTION: Direction = Direction::HigherIsBetter;
 
@@ -113,6 +114,7 @@ impl CpuMixed {
                     .to_string(),
                 validation: vec![
                     "Every worker must complete all calibrated iterations and return the same checksum.".to_string(),
+                    "Agent runs fix the worker count from the signed inventory and record SHA-256 feature eligibility.".to_string(),
                     "Measured repetitions under 20 ms are retained with a validation warning.".to_string(),
                     "A high-variance warning requires both CV and relative MAD above 0.15.".to_string(),
                 ],
@@ -247,6 +249,7 @@ impl BenchmarkModule for CpuMixed {
 
         let mut context = serde_json::Map::new();
         context.insert("threads".into(), serde_json::Value::from(threads));
+        context.insert("threads_fixed".into(), (params.threads > 0).into());
         context.insert("shape_single_threads".into(), serde_json::Value::from(1));
         context.insert("workload_version".into(), serde_json::Value::from(VERSION));
         context.insert(

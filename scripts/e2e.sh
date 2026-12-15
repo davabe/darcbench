@@ -129,6 +129,26 @@ for mod in b['modules']:
 directions={m['key']: m['direction'] for mod in b['modules'] for m in mod['metrics']}
 assert directions['latency_random.single']=='lower_is_better'
 assert directions['sequential_read.single']=='higher_is_better'
+workers=b['environment']['cpu']['logical_cpus']
+for mod in b['modules']:
+    mid=mod['module']['id']
+    if mid not in ['cpu.mixed','memory.bandwidth']: continue
+    c=mod['context']
+    assert c['threads_fixed'] and c['threads']==workers
+    if mid=='cpu.mixed':
+        assert mod['module']['version']=='1.1.2'
+        flags=c['isa_dispatch']
+        arch=b['environment']['platform']['architecture']
+        if arch=='x86_64':
+            assert flags['sha256_acceleration_eligible']==all(flags[k] for k in ['sha','sse2','ssse3','sse4.1'])
+        elif arch=='aarch64':
+            assert isinstance(flags['sha2'],bool) and not flags['sha256_acceleration_eligible']
+    else:
+        assert mod['module']['version']=='3.0.1'
+        p=c['plan']
+        assert p['multi_bytes_per_thread']*workers==p['multi_bytes_aggregate']
+        assert 3*max(p['single_bytes'],p['multi_bytes_aggregate'])==p['peak_alloc_bytes']<=p['budget_bytes']
+        assert c['darcbench.comparability']['facts']['plan.l2_bytes']==p['l2_bytes']
 cats={c['key'] for c in b['scores']['categories']}
 assert {'compute','memory','storage'} <= cats, f'expected compute, memory and storage, got {cats}'
 # The storage module writes; the run must leave nothing behind.

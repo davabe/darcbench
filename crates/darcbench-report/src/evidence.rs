@@ -7,6 +7,7 @@ mod oltp;
 mod sandbox;
 pub(crate) mod stream;
 mod wordpress;
+mod workers;
 
 use darcbench_protocol::{
     metrics::ModuleStatus, stats::summary_matches_samples, Metric, ModuleResult, Profile,
@@ -105,6 +106,7 @@ pub(crate) fn check_bundle(
         bundle.run.workload_profile,
         Some(&bundle.environment),
     )?;
+    workers::check(bundle)?;
     let coverage = comparison_coverage(bundle)?;
     counts.missing_comparability_records = coverage.missing_records;
     counts.changed_comparability_modules = coverage.changed.len();
@@ -215,7 +217,7 @@ pub(crate) fn comparison_coverage(
 /// Older and unrecognised versions have no complete comparison contract.
 pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'static str]> {
     let keys: &[&str] = match (id, version) {
-        ("cpu.mixed", "1.1.1") => &[
+        ("cpu.mixed", "1.1.1" | "1.1.2") => &[
             "module.version",
             "platform.architecture",
             "agent.build_target",
@@ -259,18 +261,26 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 &KEYS[..5]
             }
         }
-        ("memory.bandwidth", "3.0.0") => &[
-            "module.version",
-            "platform.architecture",
-            "agent.build_target",
-            "threads",
-            "plan.single_bytes",
-            "plan.multi_bytes_per_thread",
-            "plan.llc_bytes",
-            "plan.cache_bytes",
-            "plan.llc_assumed",
-            "plan.l2_assumed",
-        ],
+        ("memory.bandwidth", "3.0.0" | "3.0.1") => {
+            const KEYS: &[&str] = &[
+                "module.version",
+                "platform.architecture",
+                "agent.build_target",
+                "threads",
+                "plan.single_bytes",
+                "plan.multi_bytes_per_thread",
+                "plan.llc_bytes",
+                "plan.cache_bytes",
+                "plan.llc_assumed",
+                "plan.l2_assumed",
+                "plan.l2_bytes",
+            ];
+            if version == "3.0.0" {
+                &KEYS[..10]
+            } else {
+                KEYS
+            }
+        }
         ("network.transfer", "3.0.0") => &[
             "module.version",
             "agent.build_target",
@@ -638,14 +648,14 @@ fn check(
             });
         }
         let io_evidence = match (id, version) {
-            ("cpu.mixed", "1.1.0" | "1.1.1") => {
+            ("cpu.mixed", "1.1.0" | "1.1.1" | "1.1.2") => {
                 check_sampling(module, module_index, profile, workload_profile)?;
                 check_cpu_work(module, module_index)?;
                 Ok(())
             }
-            ("memory.bandwidth", "3.0.0") => {
+            ("memory.bandwidth", "3.0.0" | "3.0.1") => {
                 check_sampling(module, module_index, profile, workload_profile)?;
-                memory::check(module, module_index, inventory)?;
+                memory::check(module, module_index, inventory, workload)?;
                 Ok(())
             }
             ("web.static", "2.0.0") | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => {
@@ -1350,8 +1360,10 @@ fn check_sampling(
     {
         return Err(mismatch("context.sampling"));
     }
-    if matches!(module.module.version.as_str(), "1.1.1" | "3.0.0")
-        && module.context.get("target_rep_ms").and_then(Value::as_u64) != Some(target_ms)
+    if matches!(
+        module.module.version.as_str(),
+        "1.1.1" | "1.1.2" | "3.0.0" | "3.0.1"
+    ) && module.context.get("target_rep_ms").and_then(Value::as_u64) != Some(target_ms)
     {
         return Err(mismatch("context.target_rep_ms"));
     }
@@ -1409,7 +1421,10 @@ fn check_sampling(
         if metric.outliers != metric_outlier_indices(indexed, 3.5) {
             return Err(mismatch("outliers"));
         }
-        if matches!(module.module.version.as_str(), "1.1.1" | "3.0.0") {
+        if matches!(
+            module.module.version.as_str(),
+            "1.1.1" | "1.1.2" | "3.0.0" | "3.0.1"
+        ) {
             use darcbench_protocol::metrics::WarningCode;
             let warned = |code| {
                 module.status == ModuleStatus::Degraded
@@ -1495,7 +1510,7 @@ fn check_cpu_work(module: &ModuleResult, module_index: usize) -> Result<(), Inco
         return Err(mismatch("metrics"));
     }
 
-    if module.module.version == "1.1.1"
+    if matches!(module.module.version.as_str(), "1.1.1" | "1.1.2")
         && context.get("timing").and_then(|v| v.as_str())
             != Some("wall_clock_including_worker_launch_and_join")
     {
@@ -2900,7 +2915,7 @@ pub(crate) mod contract_tests {
     use super::{
         contracts::{rules, Observation::*},
         io_tests::{constant, inspect, quantile_fixture, result, warn, web_fixture},
-        tests::quick_fixture,
+        tests::frozen_fixture,
         *,
     };
     use darcbench_protocol::{metrics::WarningCode, stats::summarize, Direction};
@@ -2929,7 +2944,7 @@ pub(crate) mod contract_tests {
 
     pub(crate) fn fixture(id: &str) -> ModuleResult {
         match id {
-            "cpu.mixed" | "memory.bandwidth" => return quick_fixture(id),
+            "cpu.mixed" | "memory.bandwidth" => return frozen_fixture(id),
             "web.static" => return web_fixture(),
             "storage.mixed" => return quantile_fixture(100),
             _ => {}
@@ -4747,6 +4762,110 @@ mod tests {
 
     // Build an unsigned, in-memory fixture with real durations and work counts.
     // The historical samples predate phase-local numbering and sampling metadata.
+    pub(super) fn frozen_fixture(id: &str) -> ModuleResult {
+        use serde_json::json;
+        let mut m = quick_fixture(id);
+        m.context.insert("threads_fixed".into(), json!(true));
+        m.module.version = if id == "cpu.mixed" { "1.1.2" } else { "3.0.1" }.into();
+        m.context
+            .insert("workload_version".into(), json!(m.module.version));
+        if id == "cpu.mixed" {
+            m.context.insert(
+                "isa_dispatch".into(),
+                json!({
+                    "sha": true, "sse2": true, "ssse3": true, "sse4.1": true,
+                    "aes": true, "avx2": true, "avx512f": false, "vaes": false,
+                    "pclmulqdq": true, "bmi2": true, "sha256_acceleration_eligible": true
+                }),
+            );
+        } else {
+            let b = super::io_tests::quick_bundle(m.clone());
+            let free = b.environment.memory.available_bytes;
+            m.context["plan"]["budget_bytes"] = json!((free - (free / 16).min(32 << 20)) / 4);
+        }
+        m
+    }
+
+    #[test]
+    fn frozen_workers_match_the_signed_cpu_inventory_and_its_upper_bounds() {
+        use super::io_tests::quick_bundle;
+        for id in ["cpu.mixed", "memory.bandwidth"] {
+            let original = quick_bundle(frozen_fixture(id));
+            check_bundle(&original, None).unwrap();
+            for field in ["threads", "quota", "affinity", "fixed", "target"] {
+                let mut b = original.clone();
+                let cpu = &mut b.environment.cpu;
+                match field {
+                    "threads" => cpu.logical_cpus += 1,
+                    "quota" => b.environment.platform.cgroup_cpu_limit = Some(1.25),
+                    "affinity" => {
+                        cpu.affinity_cpu_ids = Some(vec![2]);
+                        cpu.affinity_cpu_count = Some(1);
+                    }
+                    "fixed" => b.modules[0].context["threads_fixed"] = false.into(),
+                    _ => b.modules[0].context["build_target"] = "other-linux".into(),
+                }
+                b.run.environment_digest = b.environment.performance_digest();
+                assert!(check_bundle(&b, None).is_err(), "{id} {field}");
+            }
+        }
+    }
+
+    #[test]
+    fn aarch64_default_features_only_prove_hardware_availability() {
+        use super::io_tests::quick_bundle;
+        let mut b = quick_bundle(frozen_fixture("cpu.mixed"));
+        b.environment.platform.architecture = "aarch64".into();
+        b.run.environment_digest = b.environment.performance_digest();
+        b.meta.build_target = "aarch64-unknown-linux-musl".into();
+        b.modules[0].context["build_target"] = "aarch64-linux".into();
+        b.modules[0].context["isa_dispatch"] = serde_json::json!({
+            "sha2": true, "sha256_acceleration_eligible": false
+        });
+        check_bundle(&b, None).unwrap();
+        b.modules[0].context["isa_dispatch"]["sha256_acceleration_eligible"] = true.into();
+        assert_eq!(
+            check_bundle(&b, None).unwrap_err().field,
+            "context.isa_dispatch"
+        );
+    }
+
+    #[test]
+    fn constrained_memory_uses_the_tightest_observed_headroom() {
+        use super::io_tests::quick_bundle;
+        let mut b = quick_bundle(frozen_fixture("memory.bandwidth"));
+        let size = 512_u64 << 20;
+        let expected = (size - (32 << 20)) / 4;
+        b.environment.platform.cgroup_mem_limit_bytes = Some(size * 4);
+        b.environment.platform.cgroup_mem_available_bytes = Some(size).into();
+        b.run.environment_digest = b.environment.performance_digest();
+        assert_eq!(check_bundle(&b, None).unwrap_err().field, "context.plan");
+        b.modules[0].context["plan"]["budget_bytes"] = expected.into();
+        check_bundle(&b, None).unwrap();
+        for bad in [expected - 1, expected + 1, 0, u64::MAX] {
+            b.modules[0].context["plan"]["budget_bytes"] = bad.into();
+            assert_eq!(check_bundle(&b, None).unwrap_err().field, "context.plan");
+        }
+        b.modules[0].context["plan"]["budget_bytes"] = expected.into();
+        b.environment.platform.cgroup_mem_available_bytes = None.into();
+        assert_eq!(check_bundle(&b, None).unwrap_err().field, "context.plan");
+    }
+
+    #[test]
+    fn sha_eligibility_requires_the_entire_recorded_feature_set() {
+        use super::io_tests::quick_bundle;
+        for feature in ["sha", "sse2", "ssse3", "sse4.1"] {
+            let mut b = quick_bundle(frozen_fixture("cpu.mixed"));
+            b.modules[0].context["isa_dispatch"][feature] = false.into();
+            assert_eq!(
+                check_bundle(&b, None).unwrap_err().field,
+                "context.isa_dispatch"
+            );
+            b.modules[0].context["isa_dispatch"]["sha256_acceleration_eligible"] = false.into();
+            check_bundle(&b, None).unwrap();
+        }
+    }
+
     pub(super) fn quick_fixture(id: &str) -> ModuleResult {
         use serde_json::json;
         let bundle: crate::Bundle = serde_json::from_str(CORPUS[1]).unwrap();

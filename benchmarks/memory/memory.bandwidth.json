@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "memory.bandwidth",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "title": "Memory bandwidth and latency",
   "purpose": "Measure streaming throughput, random gathers and dependent-load latency using working sets sized from reported cache capacity and constrained by available memory.",
   "category": "memory",
@@ -146,6 +146,7 @@
   },
   "validation": [
     "Each profile requests at least 5 measured repetitions per metric.",
+    "Agent runs fix workers from the signed inventory and report the buffer budget used to size all shapes.",
     "Measured repetitions below 20 ms are retained and flagged.",
     "An aggregate below twice LLC or a worker slice below twice L2 raises a memory pressure warning.",
     "High variance requires both CV and scaled relative MAD above 0.15."
@@ -168,7 +169,8 @@
     "plan.llc_bytes",
     "plan.cache_bytes",
     "plan.llc_assumed",
-    "plan.l2_assumed"
+    "plan.l2_assumed",
+    "plan.l2_bytes"
   ],
   "limitations": [
     "Cache sizes may be assumed. Aggregate sizing uses the reported LLC and cannot establish cache sharing across sockets or DRAM residency. Working buffer estimates exclude worker stacks and allocator overhead.",

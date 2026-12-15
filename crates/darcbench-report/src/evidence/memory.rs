@@ -3,7 +3,7 @@
 //! of the verifier's own machine, page size and cache hierarchy.
 
 use darcbench_inventory::Inventory;
-use darcbench_protocol::{metrics::WarningCode, Direction, ModuleResult};
+use darcbench_protocol::{metrics::WarningCode, Direction, ModuleResult, Profile};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -30,11 +30,56 @@ struct Plan<'a> {
     single_contaminated: bool,
     multi_contaminated: bool,
     peak_alloc_bytes: u64,
+    budget_bytes: Option<u64>,
     memory_budget_fraction: f64,
     first_touch: &'a str,
 }
 
 impl Plan<'_> {
+    /// Recover both buffer sizes from the v3.0.1 allocation budget. Use
+    /// integer division in the same units as the signed byte counts.
+    fn check_sizing(
+        &self,
+        threads: u64,
+        inventory: Option<&Inventory>,
+        workload: Profile,
+    ) -> Result<(), &'static str> {
+        let budget = self.budget_bytes.ok_or(PLAN)?;
+        if budget < self.peak_alloc_bytes {
+            return Err(PLAN);
+        }
+        if let Some(inv) = inventory {
+            let available = inv
+                .platform
+                .effective_available_memory(inv.memory.available_bytes);
+            let headroom = (available / 16).min(32 << 20);
+            let ceiling = (available - headroom) / 4;
+            // Endurance also reserves resident evidence for projected passes.
+            // The run inventory alone only provides an upper bound there.
+            if budget > ceiling || (workload != Profile::Endurance && budget != ceiling) {
+                return Err(PLAN);
+            }
+        }
+        let shared = self.llc_bytes.saturating_mul(4);
+        let size = |target: u64, workers: u64| {
+            let affordable = budget / 3 / workers;
+            target.min(MAX_BYTES).min(affordable).max(GRANULE) / GRANULE * GRANULE
+        };
+        let single = size(shared.max(32 << 20), 1);
+        let multi = if threads == 1 {
+            single
+        } else {
+            size(
+                (shared / threads).max(self.l2_bytes.saturating_mul(4)),
+                threads,
+            )
+        };
+        if self.single_bytes != single || self.multi_bytes_per_thread != multi {
+            return Err(PLAN);
+        }
+        Ok(())
+    }
+
     fn verify(
         &self,
         m: &ModuleResult,
@@ -125,6 +170,7 @@ pub(super) fn check(
     module: &ModuleResult,
     module_index: usize,
     inventory: Option<&Inventory>,
+    workload: Profile,
 ) -> Result<(), InconsistentMetric> {
     const STEPS: u64 = 1 << 16;
     const SEED: u64 = 0x0DA2_C8E0_C4A1_5EED;
@@ -166,6 +212,10 @@ pub(super) fn check(
         .and_then(|p| Plan::deserialize(p).ok())
         .ok_or_else(|| mismatch(PLAN))?;
     plan.verify(module, threads, inventory).map_err(mismatch)?;
+    if module.module.version == "3.0.1" {
+        plan.check_sizing(threads, inventory, workload)
+            .map_err(mismatch)?;
+    }
     let single = plan.single_bytes;
     let multi = plan.multi_bytes_per_thread;
     let cache = plan.cache_bytes;

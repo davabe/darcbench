@@ -73,7 +73,8 @@ use crate::workloads::{SplitMix64, CORPUS_SEED};
 /// single-thread working set on the coordinator that will measure it.
 /// Version 3 uses the earliest worker start and the latest worker finish,
 /// observes the full output of every write pass and checks private cache fit.
-pub const VERSION: &str = "3.0.0";
+/// Version 3.0.1 records the worker policy and the buffer budget used for sizing.
+pub const VERSION: &str = "3.0.1";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -1083,6 +1084,7 @@ impl MemoryBandwidth {
                     .to_string(),
                 validation: vec![
                     "Each profile requests at least 5 measured repetitions per metric.".to_string(),
+                    "Agent runs fix workers from the signed inventory and report the buffer budget used to size all shapes.".to_string(),
                     "Measured repetitions below 20 ms are retained and flagged.".to_string(),
                     "An aggregate below twice LLC or a worker slice below twice L2 raises a \
                      memory pressure warning."
@@ -1126,6 +1128,7 @@ impl MemoryBandwidth {
                     "plan.cache_bytes".to_string(),
                     "plan.llc_assumed".to_string(),
                     "plan.l2_assumed".to_string(),
+                    "plan.l2_bytes".to_string(),
                 ],
                 // Memory bandwidth is physically steadier than mixed CPU work,
                 // so the bound is tighter. `docs/BENCHMARK-METHODOLOGY.md`
@@ -1376,6 +1379,7 @@ impl MemoryBandwidth {
             serde_json::Value::from("earliest_worker_start_to_latest_worker_end"),
         );
         context.insert("threads".into(), serde_json::Value::from(threads));
+        context.insert("threads_fixed".into(), (params.threads > 0).into());
         context.insert("target_rep_ms".into(), params.target_rep_ms.into());
         context.insert("workload_version".into(), serde_json::Value::from(VERSION));
         context.insert(
@@ -1402,6 +1406,7 @@ impl MemoryBandwidth {
                 "single_contaminated": plan.single_contaminated,
                 "multi_contaminated": plan.multi_contaminated,
                 "peak_alloc_bytes": plan.peak_alloc_bytes,
+                "budget_bytes": plan.budget_bytes,
                 "memory_budget_fraction": MEMORY_BUDGET_FRACTION,
                 "first_touch": "single_coordinator_multi_parallel_unpinned_workers",
             }),
