@@ -62,7 +62,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use darcbench_protocol::metrics::{Direction, Metric, MetricSample, Warning, WarningCode};
-use darcbench_protocol::stats::{outlier_indices, summarize};
+use darcbench_protocol::stats::{metric_outlier_indices, outlier_indices, summarize};
 use darcbench_protocol::ModuleId;
 
 use crate::harness::{calibrate_with, time_reps};
@@ -1135,7 +1135,7 @@ impl BenchmarkModule for StorageMixed {
                 unit: workload.unit.to_string(),
                 direction: workload.direction,
                 value: summary.median,
-                outliers: outlier_indices(&outcome.measured, 3.5),
+                outliers: metric_outlier_indices(&outcome.samples, 3.5),
                 summary,
                 samples: outcome.samples,
                 measures_dispersion: false,

@@ -61,7 +61,7 @@
 use std::time::{Duration, Instant};
 
 use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
-use darcbench_protocol::stats::{outlier_indices, summarize};
+use darcbench_protocol::stats::{metric_outlier_indices, summarize};
 use darcbench_protocol::ModuleId;
 
 use crate::harness::{calibrate_with, time_reps};
@@ -665,7 +665,7 @@ fn push_metric(
             value: summary.median,
             unit: unit.into(),
             direction,
-            outliers: outlier_indices(&usable, 3.5),
+            outliers: metric_outlier_indices(&raw, 3.5),
             summary,
             samples: raw,
             measures_dispersion: false,

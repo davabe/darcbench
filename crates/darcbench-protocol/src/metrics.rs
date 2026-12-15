@@ -29,7 +29,8 @@ pub enum Direction {
 /// One timed repetition of one workload.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MetricSample {
-    /// 0-based repetition index within the measured (non-warm-up) phase.
+    /// 0-based repetition index within its phase. Measured repetitions restart
+    /// at zero after warm-up; `warmup` disambiguates the two phase-local ranges.
     pub rep: u32,
     pub value: f64,
     /// Wall-clock duration of the repetition, in milliseconds.

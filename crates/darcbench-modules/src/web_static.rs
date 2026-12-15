@@ -55,7 +55,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
-use darcbench_protocol::stats::{outlier_indices, summarize};
+use darcbench_protocol::stats::{metric_outlier_indices, summarize};
 use darcbench_protocol::ModuleId;
 
 use crate::harness::time_reps;
@@ -722,7 +722,7 @@ impl BenchmarkModule for WebStatic {
                     value: summary.median,
                     unit: shape.unit.into(),
                     direction: Direction::HigherIsBetter,
-                    outliers: outlier_indices(&usable, 3.5),
+                    outliers: metric_outlier_indices(&outcome.samples, 3.5),
                     summary,
                     samples: outcome.samples,
                     measures_dispersion: false,
@@ -982,7 +982,7 @@ fn push_latency(
             value: summary.median,
             unit: "ms".into(),
             direction: Direction::LowerIsBetter,
-            outliers: outlier_indices(&usable, 3.5),
+            outliers: metric_outlier_indices(&raw, 3.5),
             summary,
             samples: raw,
             measures_dispersion: false,

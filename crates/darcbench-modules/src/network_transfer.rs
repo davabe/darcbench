@@ -57,7 +57,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
-use darcbench_protocol::stats::{outlier_indices, summarize};
+use darcbench_protocol::stats::{metric_outlier_indices, outlier_indices, summarize};
 use darcbench_protocol::ModuleId;
 
 use crate::harness::time_reps;
@@ -803,7 +803,7 @@ impl BenchmarkModule for NetworkTransfer {
             unit: "ms".to_string(),
             direction: Direction::LowerIsBetter,
             value: connect_summary.median,
-            outliers: outlier_indices(&connect, 3.5),
+            outliers: metric_outlier_indices(&latency.samples, 3.5),
             summary: connect_summary,
             samples: latency.samples,
             measures_dispersion: false,
@@ -922,7 +922,7 @@ impl BenchmarkModule for NetworkTransfer {
                 unit: "Mbit/s".to_string(),
                 direction: Direction::HigherIsBetter,
                 value: summary.median,
-                outliers: outlier_indices(&usable, 3.5),
+                outliers: metric_outlier_indices(&outcome.samples, 3.5),
                 summary,
                 samples: outcome.samples,
                 measures_dispersion: false,

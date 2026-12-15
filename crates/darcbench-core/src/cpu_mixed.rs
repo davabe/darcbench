@@ -34,7 +34,7 @@
 use std::time::Instant;
 
 use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
-use darcbench_protocol::stats::{outlier_indices, summarize};
+use darcbench_protocol::stats::{metric_outlier_indices, summarize};
 use darcbench_protocol::ModuleId;
 
 use crate::harness::{calibrate_with, Repetitions};
@@ -216,7 +216,7 @@ impl BenchmarkModule for CpuMixed {
                     unit: workload.unit().to_string(),
                     direction: Direction::HigherIsBetter,
                     value: summary.median,
-                    outliers: outlier_indices(&outcome.measured, 3.5),
+                    outliers: metric_outlier_indices(&outcome.samples, 3.5),
                     summary,
                     samples: outcome.samples,
                     key: metric_key,

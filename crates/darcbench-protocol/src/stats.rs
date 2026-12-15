@@ -15,6 +15,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::metrics::MetricSample;
+
 /// Descriptive statistics over a set of repetition samples.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
@@ -275,6 +277,28 @@ pub fn outlier_indices(samples: &[f64], threshold: f64) -> Vec<usize> {
         .enumerate()
         .filter(|(_, v)| (0.6745 * (*v - med) / mad).abs() > threshold)
         .map(|(i, _)| i)
+        .collect()
+}
+
+/// MAD outlier indices mapped back into a metric's retained evidence.
+///
+/// [`outlier_indices`] returns positions in the slice it receives. A metric's
+/// summary excludes warm-ups and unusable non-positive measurements, while
+/// `Metric::samples` retains them. Publishing the former positions as indices
+/// into the latter silently points at the wrong observations. This function
+/// performs the same filtering as reportable physical-rate and latency metrics
+/// and returns indices in the original `samples` vector.
+pub fn metric_outlier_indices(samples: &[MetricSample], threshold: f64) -> Vec<usize> {
+    let usable: Vec<(usize, f64)> = samples
+        .iter()
+        .enumerate()
+        .filter(|(_, sample)| !sample.warmup && sample.value.is_finite() && sample.value > 0.0)
+        .map(|(index, sample)| (index, sample.value))
+        .collect();
+    let values: Vec<f64> = usable.iter().map(|(_, value)| *value).collect();
+    outlier_indices(&values, threshold)
+        .into_iter()
+        .filter_map(|index| usable.get(index).map(|(sample_index, _)| *sample_index))
         .collect()
 }
 
@@ -621,5 +645,47 @@ mod tests {
     #[test]
     fn outliers_none_when_stable() {
         assert!(outlier_indices(&[10.0, 10.1, 9.9, 10.05, 10.02], 3.5).is_empty());
+    }
+
+    #[test]
+    fn metric_outliers_point_into_retained_samples_not_the_filtered_slice() {
+        let sample = |rep, value, warmup| MetricSample {
+            rep,
+            value,
+            duration_ms: 50.0,
+            warmup,
+        };
+        let samples = vec![
+            sample(0, 1_000.0, true),
+            sample(1, 0.0, false),
+            sample(2, 100.0, false),
+            sample(3, 101.0, false),
+            sample(4, 99.0, false),
+            sample(5, 12.0, false),
+            sample(6, 100.2, false),
+        ];
+
+        assert_eq!(metric_outlier_indices(&samples, 3.5), vec![5]);
+    }
+
+    #[test]
+    fn first_measured_outlier_follows_retained_warmups() {
+        let sample = |rep, value, warmup| MetricSample {
+            rep,
+            value,
+            duration_ms: 50.0,
+            warmup,
+        };
+        let samples = vec![
+            sample(0, 500.0, true),
+            sample(1, 600.0, true),
+            sample(0, 12.0, false),
+            sample(1, 100.0, false),
+            sample(2, 101.0, false),
+            sample(3, 99.0, false),
+            sample(4, 100.2, false),
+        ];
+
+        assert_eq!(metric_outlier_indices(&samples, 3.5), vec![2]);
     }
 }

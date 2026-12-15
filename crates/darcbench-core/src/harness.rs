@@ -245,7 +245,15 @@ impl<'a> Repetitions<'a> {
             }
 
             samples.push(MetricSample {
-                rep,
+                // Repetition numbers are phase-local. Warm-ups and measured
+                // observations are distinguished by `warmup`; the first
+                // measured observation is always repetition zero, as the
+                // protocol contract promises.
+                rep: if warmup {
+                    rep
+                } else {
+                    rep - params.warmup_reps
+                },
                 value,
                 duration_ms,
                 warmup,
@@ -443,11 +451,9 @@ mod tests {
             .expect("sample");
         assert_eq!(result.measured.len(), 22);
         assert_eq!(result.samples.len(), 25);
-        assert!(result
-            .samples
-            .iter()
-            .enumerate()
-            .all(|(i, s)| s.rep as usize == i && s.warmup == (i < 3)));
+        assert!(result.samples.iter().enumerate().all(|(i, s)| {
+            s.rep as usize == if i < 3 { i } else { i - 3 } && s.warmup == (i < 3)
+        }));
         assert_eq!(result.measured[0], 30.0);
         assert_eq!(result.measured[21], 240.0);
         let summary = summarize(&result.measured).unwrap();
@@ -500,6 +506,22 @@ mod tests {
             "warm-ups are retained as evidence"
         );
         assert_eq!(outcome.samples.iter().filter(|s| s.warmup).count(), 2);
+        assert_eq!(
+            outcome
+                .samples
+                .iter()
+                .map(|sample| (sample.rep, sample.warmup))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, true),
+                (1, true),
+                (0, false),
+                (1, false),
+                (2, false),
+                (3, false),
+                (4, false)
+            ]
+        );
         assert_eq!(outcome.measured.len(), 5, "warm-ups are not scored");
         assert_eq!(
             outcome.measured[0], 102.0,
