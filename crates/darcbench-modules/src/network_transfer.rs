@@ -639,8 +639,33 @@ impl NetworkTransfer {
                     "A host that cannot resolve or reach any endpoint fails the module rather \
                      than reporting zero."
                         .to_string(),
+                    "A transfer smaller than 512 KiB or shorter than 5 ms is not turned into a \
+                     rate: below that the clock is measuring itself rather than the link."
+                        .to_string(),
+                    "A response that is not a well-formed HTTP/1.x answer fails the measurement \
+                     rather than being timed."
+                        .to_string(),
+                    "A download whose status is not 200 is rejected: an error page or a redirect \
+                     body drained and timed would be published as this machine's throughput. \
+                     Timing-only probes accept any well-formed status, because they measure the \
+                     network rather than the payload."
+                        .to_string(),
+                    "Headers never count as payload. Body bytes coalesced into the opening \
+                     response read are retained only for completeness checking and excluded \
+                     from the throughput numerator because they arrived before the body timer \
+                     began."
+                        .to_string(),
+                    "A download incomplete for any reason, including the transfer ceiling or an \
+                     early endpoint EOF, yields no rate at all because a partial body can \
+                     produce a misleading number."
+                        .to_string(),
                     "Coefficient of variation above 0.30 raises a high-variance warning and \
-                     downgrades the result to Degraded."
+                     downgrades the result to Degraded, for every metric whose samples are one \
+                     per repetition."
+                        .to_string(),
+                    "tcp_connect.jitter is exempt from the variance bound: its samples are one \
+                     per path, so their spread measures how far apart the endpoints are rather \
+                     than how unstable the measurement was."
                         .to_string(),
                 ],
                 limitations: vec![

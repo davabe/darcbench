@@ -33,26 +33,59 @@ curl -s -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/api/v1/modules
 python3 - "$ROOT" "$STATE/live.json" <<'PY'
 import json, sys, pathlib
 root, live_path = pathlib.Path(sys.argv[1]), sys.argv[2]
-live = {m["id"]: m for m in json.load(open(live_path))["modules"]}
+live_modules = json.load(open(live_path))["modules"]
+live = {}
+
+fields = (
+    "version", "title", "purpose", "safety_class", "dependencies",
+    "max_bytes_written", "max_network_bytes", "cleanup", "validation",
+    "limitations", "comparability", "stability_cv_bound",
+)
+unordered_fields = {"dependencies", "validation", "comparability"}
 
 status = 0
+for module in live_modules:
+    mid = module["id"]
+    if mid in live:
+        print(f"compiled registry contains duplicate module '{mid}'", file=sys.stderr)
+        status = 1
+    live[mid] = module
+
+documented = {}
 for path in sorted((root / "benchmarks").rglob("*.json")):
     doc = json.loads(path.read_text())
     mid = doc["id"]
+    if doc.get("schema") != "darcbench.module/1":
+        print(f"{path}: unsupported or missing module schema {doc.get('schema')!r}",
+              file=sys.stderr)
+        status = 1
+    if mid in documented:
+        print(f"{path}: duplicate module '{mid}' (also {documented[mid]})",
+              file=sys.stderr)
+        status = 1
+    documented[mid] = path
+    for field in ("dependencies", "comparability"):
+        values = doc.get(field) or []
+        if len(values) != len(set(values)):
+            print(f"{path}: {field} contains duplicate entries", file=sys.stderr)
+            status = 1
     if mid not in live:
         print(f"{path}: module '{mid}' is not registered in the agent", file=sys.stderr)
         status = 1
         continue
-    for field in ("version", "safety_class", "max_bytes_written",
-                  "max_network_bytes", "stability_cv_bound"):
-        if doc.get(field) != live[mid].get(field):
+    for field in fields:
+        documented_value = doc.get(field)
+        compiled_value = live[mid].get(field)
+        if field in unordered_fields:
+            documented_value = sorted(documented_value or [])
+            compiled_value = sorted(compiled_value or [])
+        if documented_value != compiled_value:
             print(f"{path}: {field} is {doc.get(field)!r} but the agent reports "
                   f"{live[mid].get(field)!r}", file=sys.stderr)
             status = 1
 
 for mid in live:
-    if not any(json.loads(p.read_text()).get("id") == mid
-               for p in (root / "benchmarks").rglob("*.json")):
+    if mid not in documented:
         print(f"module '{mid}' is registered but has no manifest under benchmarks/",
               file=sys.stderr)
         status = 1

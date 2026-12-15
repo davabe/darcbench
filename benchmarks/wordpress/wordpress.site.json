@@ -128,13 +128,13 @@
   ],
   "limitations": [
     "NO page cache and NO object cache are installed, and every figure here is what WordPress costs when it actually renders. docs/BENCHMARK-METHODOLOGY.md requires that disclosure because a cached and an uncached number differ by two orders of magnitude and both are honest until somebody puts them in one table.",
-    "origin.cold and origin.warm are NOT a cached-versus-uncached pair. What differs between them is PHP's opcode cache and the database's buffer pool; both are pages WordPress built from scratch.",
+    "`origin.cold` and `origin.warm` are NOT a cached-versus-uncached pair. What differs between them is PHP's opcode cache and the database's buffer pool; both are pages WordPress built from scratch.",
     "One stack only: Apache with PHP 8.3 against MariaDB, all pinned by digest. A comparison across a different PHP version, web server or database is not one these numbers support, which is why each is declared in comparability.",
     "The theme is whichever one the pinned WordPress ships as its default. A theme is a large part of what a render costs, so this measures WordPress's own theme rather than the operator's - the same choice web.static makes about serving its own origin rather than the operator's nginx.",
     "The measuring process shares the machine with the stack it measures, so every figure is a floor. It is a much smaller share than in the load-driven modules - this issues one request at a time and spends the wait blocked - but it is not zero.",
     "WordPress is served over plaintext HTTP on loopback. TLS termination is a real cost of running a site and is measured by web.static, which does it without a CMS in the way.",
     "origin.capacity is closed-loop and deliberately so: workers looping flat out ask the machine for everything it will give, which is the capacity question, and the phase produces no latency distribution for coordinated omission to distort. It runs last, after every latency metric, so its saturation cannot reach them.",
-    "origin.capacity is a floor twice over. The generator shares the machine with the stack, and on a small host it takes a share of the same cores Apache needs - so the figure understates a machine with threads to spare by less than it understates one without."
+    "origin.capacity is a floor twice over. The generator shares the machine with the stack it drives, so on a small host it takes a share of the same cores Apache needs - which understates a machine with threads to spare by less than it understates one without."
   ],
   "scoring": {
     "category": "web",

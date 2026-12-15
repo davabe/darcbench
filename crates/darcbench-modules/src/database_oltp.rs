@@ -414,6 +414,12 @@ impl DatabaseOltp {
                      official images, and a closed-loop one would report latencies of a server \
                      that was politely never overloaded."
                         .into(),
+                    "Each metric is one phase and one figure, so no coefficient of variation is \
+                     computed and stability_cv_bound is not enforced against these. On an \
+                     oversubscribed host the throughput figures were observed to vary by more \
+                     than a factor of two between runs; comparing single runs across machines \
+                     of very different core counts should account for that."
+                        .into(),
                 ],
                 comparability: vec![
                     "postgres_image".into(),

@@ -760,10 +760,12 @@ impl MemoryBandwidth {
                      container or a hypervisor that exports none, a documented default is used \
                      instead and the result records that it was assumed."
                         .to_string(),
-                    "Thread placement is left to the operating system. Each multi-thread worker \
-                     first-touches its own allocation in parallel, but preparation and timed \
-                     workers are unpinned. Multi-socket figures therefore describe default NUMA \
-                     policy rather than an isolated per-node or explicitly interleaved best case."
+                    "Thread placement is left to the operating system. Single-thread buffers are \
+                     first-touched by the coordinator that measures them. Each multi-thread \
+                     preparation worker first-touches its own allocation in parallel; \
+                     preparation and timed workers are distinct and unpinned. Multi-socket \
+                     figures therefore describe default NUMA policy rather than an isolated \
+                     per-node or explicitly interleaved best case."
                         .to_string(),
                     "The kernels are plain loops: no hand-written SIMD and no explicit \
                      non-temporal stores, so they measure what a normal optimised program \

@@ -262,6 +262,8 @@ impl DeploymentContainer {
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
                     "A container runtime (Docker or Podman) whose daemon is reachable".into(),
+                    "About 72 MiB of free space in the daemon's storage and the scratch directory"
+                        .into(),
                 ],
                 // The context, the archive, and the image in the daemon's
                 // storage - roughly three copies of the context. Declared
@@ -276,15 +278,25 @@ impl DeploymentContainer {
                 max_network_bytes: 877_398,
                 cleanup: "The build context and archive are removed from the scratch directory, \
                           and every image this module creates is removed by tag on the way out. \
-                          Images a killed run leaves behind carry this agent's label and are \
-                          removed at the start of the next run."
+                          Ephemeral containers remove themselves; the health containers are \
+                          removed when their Sandbox drops. Anything a killed run leaves behind \
+                          carries this agent's label and is reaped at the start of the next one, \
+                          images before containers."
                     .into(),
                 validation: vec![
                     "A build that did not succeed produces no metric rather than a duration; a \
                      failed build finishes quickly and would read as a fast machine."
                         .into(),
                     "The cached build must not be slower than the uncached one. If it is, the \
-                     cache did not hit and the pair describes two cold builds."
+                     cache did not hit and the pair describes two cold builds, so the speedup \
+                     ratio is withheld."
+                        .into(),
+                    "A startup metric needs a majority of its repetitions to have succeeded. \
+                     Below that the machine is failing to start containers, which is a finding \
+                     rather than a set of slow samples to average."
+                        .into(),
+                    "Any metric whose coefficient of variation exceeds the stability bound \
+                     raises a warning and degrades the result."
                         .into(),
                 ],
                 limitations: vec![
@@ -309,6 +321,12 @@ impl DeploymentContainer {
                     "The layer cache is warmed by this module's own first build, so the cached \
                      figure is a best case. A CI cache that has to be restored from elsewhere \
                      pays a transfer this does not measure."
+                        .into(),
+                    "Every figure here measures the container daemon as much as the machine. \
+                     The storage driver decides what a layer commit costs, and overlay2 on ext4 \
+                     against the same silicon with a copy-on-write-whole-file driver differ by \
+                     more than any two CPUs in this market do. The runtime is recorded in \
+                     comparability so the comparison layer can refuse on evidence."
                         .into(),
                 ],
                 comparability: vec![

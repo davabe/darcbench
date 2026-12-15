@@ -162,7 +162,7 @@
     "the runtime cannot run the description pass",
     "an invocation exceeds the 120-second timeout"
   ],
-  "cleanup": "The workload script and the module tree and temporary files it generated are removed when the module returns, on every path including cancellation and an error. They are not removed on a panic: the release profile sets panic = \"abort\" and destructors do not run on abort, so the next run removes them before writing its own. No configuration is read or altered and no Node process outlives the run.",
+  "cleanup": "The workload script and everything it generated are removed when the module returns, on every path including cancellation and an error. They are not removed on a panic, because the release profile sets `panic = \"abort\"` and destructors do not run on abort; the next run removes them before writing its own. No configuration is read or altered and no Node process outlives the run.",
   "stability_cv_bound": 0.2,
   "comparability": [
     "module.version",
@@ -173,11 +173,11 @@
   ],
   "limitations": [
     "This measures the Node the operator installed, so results are comparable only between machines running the same major version - V8 changes what the same JavaScript costs between releases. The version is recorded in every bundle for exactly that reason.",
-    "Dependency installation is not measured at all, rather than measured and subtracted. module.load generates its own tree, so the download half of a cold start is structurally absent - which is what the methodology asks for, since package download time is a network measurement.",
+    "Dependency installation is not measured at all, rather than measured and subtracted. `module.load` generates its own tree, so the download half of a cold start is structurally absent - which is what the methodology asks for, since package download time is a network measurement.",
     "Version-manager installs (nvm, fnm, volta, asdf) are not measured. They live under $HOME, owned by an ordinary user, so a benchmark running as root must not execute them. The refusal is reported rather than silent.",
-    "async.fileio deliberately uses small files and shallow batches, so it measures the event loop and the libuv thread pool rather than the device. storage.mixed measures the device; doing it again here would put the same disk in two categories.",
+    "`async.fileio` deliberately uses small files and shallow batches, so it measures the event loop and the libuv thread pool rather than the device. `storage.mixed` measures the device; doing it again here would put the same disk in two categories.",
     "Worker threads and clustering are not measured. Node's concurrency story for a web server is one process per core behind a load balancer, which is a deployment property rather than a machine one.",
-    "startup.cold includes process creation as well as V8 start-up, because that is what an invocation without a warm worker actually pays."
+    "`startup.cold` includes process creation as well as V8 start-up, because that is what an invocation without a warm worker actually pays."
   ],
   "scoring": {
     "category": "web",

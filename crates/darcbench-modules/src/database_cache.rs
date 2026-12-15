@@ -420,6 +420,14 @@ impl DatabaseCache {
                     "The data directory is a tmpfs. An RDB snapshot is still written, but to \
                      RAM, so these figures describe the server and the CPU rather than the disk."
                         .into(),
+                    "Valkey serves commands from a single thread, so these figures track \
+                     per-core speed and barely move with core count. What core count does \
+                     change is whether the benchmark client starves the server, which is why a \
+                     figure from a two-core machine is a floor twice over."
+                        .into(),
+                    "Each metric is one command and one figure, so no coefficient of variation \
+                     is computed and stability_cv_bound is not enforced against these."
+                        .into(),
                     "Redis proper is not measured. Valkey is the fork the major distributions \
                      and cloud providers moved to after the 2024 licence change, and running \
                      both would double the runtime to measure two servers that are, at this \

@@ -849,8 +849,19 @@ impl StorageMixed {
                     "A filesystem that refuses direct I/O downgrades the result: the figures then \
                      describe the page cache as well as the device."
                         .to_string(),
+                    "Fixture creation and measured writes use distinct high-entropy data so \
+                     transparent compression or fixed-block deduplication cannot manufacture \
+                     bandwidth."
+                        .to_string(),
+                    "Tail-latency metrics retain one auditable p99 observation per measured \
+                     repetition."
+                        .to_string(),
                     "Throughput falling below 70% of its opening level across the repetitions is \
                      reported as short-run degradation, not averaged away."
+                        .to_string(),
+                    "A percentile is withheld when any repetition completed fewer than 100 \
+                     operations, because a p99 from a handful of observations is a number \
+                     wearing a statistical name."
                         .to_string(),
                     "Coefficient of variation above 0.20 raises a high-variance warning and \
                      downgrades the result to Degraded."

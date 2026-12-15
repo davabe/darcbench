@@ -131,7 +131,7 @@
     "the interpreter cannot run the description pass",
     "an invocation exceeds the 120-second timeout"
   ],
-  "cleanup": "The workload script is removed from the scratch directory when the module returns, on every path including cancellation and an error. It is not removed on a panic: the release profile sets panic = \"abort\" and destructors do not run on abort, so the next run removes it before writing its own - which is also what handles a machine that lost power mid-run. No configuration is read or altered and no PHP process outlives the run.",
+  "cleanup": "The workload script is removed from the scratch directory when the module returns, on every path including cancellation and an error. It is not removed on a panic, because the release profile sets `panic = \"abort\"` and destructors do not run on abort; the next run removes it before writing its own. No configuration is read or altered and no PHP process outlives the run.",
   "stability_cv_bound": 0.2,
   "comparability": [
     "module.version",

@@ -124,13 +124,13 @@
     "operator cancellation",
     "measurement produced no usable samples"
   ],
-  "cleanup": "None required: the module allocates only heap memory, released when it returns.",
+  "cleanup": "None required: the module allocates only heap memory, which is released when it returns.",
   "stability_cv_bound": 0.15,
   "comparability": [
     "module.version",
-    "cpu.architecture",
+    "platform.architecture",
     "agent.build_target",
-    "params.threads"
+    "threads"
   ],
   "limitations": [
     "Measures the CPU as the operating system presents it. Inside a container or a cgroup-limited VM the result describes that sandbox, not the host.",

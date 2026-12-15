@@ -428,6 +428,9 @@ impl WordpressSite {
                     "A metric needs a majority of its requests to have succeeded, and every \
                      response must be a 200 of plausible size."
                         .into(),
+                    "Any metric whose coefficient of variation exceeds the stability bound \
+                     raises a warning and degrades the result."
+                        .into(),
                 ],
                 limitations: vec![
                     "NO page cache and NO object cache are installed, and every figure here is \
