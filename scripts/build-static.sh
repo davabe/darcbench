@@ -126,7 +126,7 @@ chmod +x "$SHIM"
 # it. A toolchain that is subtly wrong is much cheaper to find here.
 printf 'int main(void){return 0;}\n' > "$probe/probe.c"
 "$SHIM" "$probe/probe.c" -o "$probe/probe"
-file "$probe/probe" | grep -q "statically linked" || {
+file -b -- "$probe/probe" | grep -q "statically linked" || {
     echo "the shim produced a dynamically linked binary; the toolchain is wrong" >&2
     exit 1
 }
@@ -163,7 +163,7 @@ say "building $TARGET"
 cargo build --release --locked --target-dir "$ROOT/target" --target "$TARGET" -p darcbench-agent
 
 BIN="$ROOT/target/$TARGET/release/darcbench"
-file "$BIN" | grep -q "statically linked" || {
+file -b -- "$BIN" | grep -q "statically linked" || {
     echo "the built binary is not statically linked" >&2
     exit 1
 }
@@ -173,7 +173,7 @@ case "$ARCH" in
     x86_64) EXPECT_ARCH="x86-64" ;;
     aarch64) EXPECT_ARCH="ARM aarch64" ;;
 esac
-file "$BIN" | grep -q "$EXPECT_ARCH" || {
+file -b -- "$BIN" | grep -q "$EXPECT_ARCH" || {
     echo "the built binary is not $EXPECT_ARCH: $(file -b "$BIN")" >&2
     exit 1
 }

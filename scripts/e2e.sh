@@ -19,7 +19,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${DARCBENCH_BIN:-$ROOT/target/release/darcbench}"
 export DARCBENCH_BIN="$BIN"
 PORT="${DARCBENCH_E2E_PORT:-7899}"
-[[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || { echo "invalid test port" >&2; exit 2; }
+if [[ ! "$PORT" =~ ^[0-9]{1,5}$ ]] || (( 10#$PORT < 1 || 10#$PORT > 65535 )); then
+  echo "invalid test port" >&2
+  exit 2
+fi
 STATE="$(mktemp -d -t darcbench-e2e-XXXXXX)"
 export DARCBENCH_HOME="$STATE/agent"
 export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
@@ -670,9 +673,10 @@ try "X-Frame-Options DENY" grep -qi 'x-frame-options: DENY' "$STATE/response-hea
 
 # The SPA also returns 200 for a missing asset. Verify the live entry point,
 # relative URLs and actual response types without following links or redirects.
-if python3 -I - "$PORT" "$STATE/doctor.json" "${1:-}" <<'PY'
+if python3 -I - "$PORT" "$STATE/doctor.json" "${1:-}" "$ROOT/apps/web/dist" <<'PY'
 import http.client, json, sys
 from html.parser import HTMLParser
+from pathlib import Path
 
 def fetch(path, mime):
     conn = http.client.HTTPConnection('127.0.0.1', int(sys.argv[1]), timeout=10)
@@ -683,6 +687,11 @@ def fetch(path, mime):
         assert response.headers.get_content_type() == mime, (path, response.getheader('Content-Type'))
         body = response.read()
         assert body.strip(), f'empty response for {path}'
+        if sys.argv[3] == '--require-dashboard':
+            asset = 'index.html' if path == '/' else path.lstrip('/')
+            expected = Path(sys.argv[4], asset)
+            assert expected.is_file() and not expected.is_symlink(), f'missing build asset {asset}'
+            assert body == expected.read_bytes(), f'served bytes differ from tested build for {asset}'
         return body
     finally:
         conn.close()
