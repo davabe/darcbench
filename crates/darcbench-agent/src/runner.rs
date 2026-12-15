@@ -1744,6 +1744,18 @@ impl RunManager {
                 per_pass,
             })
         });
+        #[cfg(test)]
+        if !passed {
+            // Keep test failures actionable without logging the inventory,
+            // exact capacities, service names, paths or free-form messages.
+            eprintln!("Preflight refused the test run (risk {:?})", preflight.risk);
+            for finding in &preflight.findings {
+                eprintln!(
+                    "{} {:?} blocking={}",
+                    finding.check, finding.severity, finding.blocking
+                );
+            }
+        }
         handle.emit(Event::PreflightCompleted(preflight));
 
         if !passed {
@@ -1766,6 +1778,8 @@ impl RunManager {
             .and_then(|()| crate::config::create_private_directory(&working))
         {
             tracing::error!(%error, "could not prepare isolated scratch directory");
+            #[cfg(test)]
+            eprintln!("Test scratch setup failed ({:?})", error.kind());
             self.finalise(
                 &handle,
                 plan.workload,

@@ -69,6 +69,12 @@ jobs:
 
       # Release, not debug: cpu.mixed calibration in a debug build wastes
       # minutes, and debug builds are not comparable anyway.
+      - name: Compile the release tests before checking load
+        run: cargo test --workspace --release --locked --no-run
+      - name: Check Linux runner load
+        run: |
+          python3 -I scripts/test-ci-load.py
+          python3 -I scripts/check-ci-load.py
       - name: Test
         env:
           # Several agent tests saturate all visible CPUs. Competing tests
@@ -236,6 +242,9 @@ jobs:
 
       - name: Module manifests match the compiled registry
         run: ./scripts/check-manifests.sh
+
+      - name: Check Linux runner load
+        run: python3 -I scripts/check-ci-load.py
 
       - name: End-to-end
         run: DARCBENCH_EXPECTED_TARGET=x86_64-unknown-linux-gnu ./scripts/e2e.sh --require-dashboard
@@ -434,6 +443,9 @@ jobs:
           jq -e --arg version "$VERSION" \
             '.agent_version == $version and .ui_bundled == true and .scoring_calibrated == false' \
             doctor.json > /dev/null
+      - name: Check Linux runner load
+        run: python3 -I scripts/check-ci-load.py
+
       - name: Exercise the packaged offline field preview
         run: python3 -I scripts/check-field-preview.py "$DARCBENCH_BIN" "$GITHUB_SHA"
 

@@ -150,10 +150,28 @@ explicitly rather than reading the clock, so tests do not fail at midnight.
 
 ## Running
 
+The [Linux test job](https://github.com/davabe/darcbench/actions/runs/49655935135/job/152941197601)
+recorded five lifecycle failures without a module attempt. Its log cannot
+establish whether preflight or private scratch preparation prevented work.
+Test builds now report the risk class and check codes or the scratch error
+kind on those paths. They omit messages and inventory values.
+
+On Linux CI, compile the test executables first. Before starting the suite
+or an end-to-end job, [check the one-minute load](../scripts/check-ci-load.py)
+per CPU in the affinity mask. Allow up to 180 seconds to reach 0.70 or
+less, sampling every five seconds. A timeout or invalid reading fails
+the job. This reduces exposure to residual build activity. It does not
+identify its source or guarantee isolation. The agent still performs
+its full preflight and runtime checks. Never retry a failed measurement
+to select a better outcome.
+
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --release --locked
+python3 -I scripts/test-ci-load.py
+cargo test --workspace --release --locked --no-run
+python3 -I scripts/check-ci-load.py
+RUST_TEST_THREADS=1 cargo test --workspace --release --locked
 (cd apps/web && pnpm install --frozen-lockfile && pnpm test && pnpm build)
 python3 -I scripts/test-field-study.py
 python3 -I scripts/test-release-notes.py
