@@ -3,6 +3,9 @@
 use std::collections::BTreeSet;
 
 mod cache;
+mod calibration;
+pub(crate) use calibration::calibration_floor_ms;
+use calibration::{confirmed_batch, confirmed_kernel};
 mod deployment;
 mod memory;
 mod network_v3;
@@ -253,12 +256,20 @@ pub(crate) fn comparison_coverage(
 /// Older and unrecognised versions have no complete comparison contract.
 pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'static str]> {
     let keys: &[&str] = match (id, version) {
-        ("cpu.mixed", "1.1.1" | "1.1.2") => &[
-            "module.version",
-            "platform.architecture",
-            "agent.build_target",
-            "threads",
-        ],
+        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0") => {
+            const KEYS: &[&str] = &[
+                "module.version",
+                "platform.architecture",
+                "agent.build_target",
+                "threads",
+                "calibration_policy",
+            ];
+            if version == "1.2.0" {
+                KEYS
+            } else {
+                &KEYS[..4]
+            }
+        }
         ("database.cache", "2.0.0" | "2.1.0" | "2.2.0") => {
             const KEYS: &[&str] = &[
                 "valkey_image",
@@ -297,7 +308,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 &KEYS[..5]
             }
         }
-        ("memory.bandwidth", "3.0.0" | "3.0.1") => {
+        ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0") => {
             const KEYS: &[&str] = &[
                 "module.version",
                 "platform.architecture",
@@ -310,11 +321,12 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 "plan.llc_assumed",
                 "plan.l2_assumed",
                 "plan.l2_bytes",
+                "calibration_policy",
             ];
-            if version == "3.0.0" {
-                &KEYS[..10]
-            } else {
-                KEYS
+            match version {
+                "3.0.0" => &KEYS[..10],
+                "3.0.1" => &KEYS[..11],
+                _ => KEYS,
             }
         }
         ("network.transfer", "3.0.0") => &[
@@ -698,12 +710,12 @@ fn check(
             });
         }
         let io_evidence = match (id, version) {
-            ("cpu.mixed", "1.1.0" | "1.1.1" | "1.1.2") => {
+            ("cpu.mixed", "1.1.0" | "1.1.1" | "1.1.2" | "1.2.0") => {
                 check_sampling(module, module_index, profile, workload_profile)?;
                 check_cpu_work(module, module_index)?;
                 Ok(())
             }
-            ("memory.bandwidth", "3.0.0" | "3.0.1") => {
+            ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0") => {
                 check_sampling(module, module_index, profile, workload_profile)?;
                 memory::check(module, module_index, inventory, workload)?;
                 Ok(())
@@ -1388,65 +1400,6 @@ fn allows_summary_only(module: &ModuleResult, metric: &Metric) -> bool {
     }
 }
 
-/// Independently reconstruct a confirmed batch and account for
-/// the full elapsed time of all probes, including discarded extremes.
-fn confirmed_batch(probes: &serde_json::Value, target: f64) -> Option<(u64, f64)> {
-    const LIMIT: u64 = 1 << 24;
-    let steps = probes.as_array()?;
-    if !(1..=25).contains(&steps.len()) {
-        return None;
-    }
-    let threshold = target / 4.0;
-    let mut n = 1;
-    let mut total_ms = 0.0;
-    for (index, step) in steps.iter().enumerate() {
-        let times = step.get("elapsed_ms")?.as_array()?;
-        if step.get("iterations")?.as_u64()? != n || !(1..=3).contains(&times.len()) {
-            return None;
-        }
-        let mut t = [0.0; 3];
-        for (slot, value) in t.iter_mut().zip(times) {
-            *slot = value.as_f64().filter(|x| x.is_finite() && *x > 0.0)?;
-            total_ms += *slot;
-        }
-        let agree = t[1] >= threshold && t[0].max(t[1]) <= 2.0 * t[0].min(t[1]);
-        let selected_ms = match times.len() {
-            1 if t[0] < threshold => t[0],
-            2 if t[0] >= threshold && agree => (t[0] + t[1]) / 2.0,
-            3 if t[0] >= threshold && !agree => t[2].clamp(t[0].min(t[1]), t[0].max(t[1])),
-            _ => return None,
-        };
-        if selected_ms >= threshold || n == LIMIT {
-            let batch = ((n as f64 * (target / selected_ms)).round() as u64).clamp(1, LIMIT);
-            return (index + 1 == steps.len()).then_some((batch, total_ms));
-        }
-        n = ((n as f64 * (threshold / selected_ms).clamp(2.0, 16.0)) as u64).min(LIMIT);
-    }
-    None
-}
-
-/// For these versions the final search probe takes at least one quarter
-/// of the target, unless the search reaches its iteration ceiling. A
-/// count below that ceiling proves the duration branch was taken. A count
-/// at the ceiling alone proves no lower bound.
-pub(crate) fn calibration_floor_ms(m: &ModuleResult, key: &str, workload: Profile) -> u64 {
-    let suffix = match (m.module.id.as_str(), m.module.version.as_str()) {
-        ("cpu.mixed", "1.1.1" | "1.1.2") => "iterations",
-        ("memory.bandwidth", "3.0.0" | "3.0.1") => "passes",
-        _ => return 0,
-    };
-    let count = m
-        .context
-        .get("calibration")
-        .and_then(|map| map.get(format!("{key}.{suffix}")))
-        .and_then(serde_json::Value::as_u64);
-    if count.is_some_and(|n| (1..1 << 24).contains(&n)) {
-        schedule(workload).2 / 4
-    } else {
-        0
-    }
-}
-
 /// Replay the schedule for complete CPU and memory results. The publication
 /// profile can be Custom when a subset of a named workload was requested.
 /// These schedules are pinned to their producing versions. The reporting
@@ -1473,6 +1426,20 @@ fn check_sampling(
         return Err(mismatch("context.sampling"));
     }
     let (warmups, base, target_ms) = schedule(workload);
+    if confirmed_kernel(module)
+        && (module
+            .context
+            .get("calibration_policy")
+            .and_then(Value::as_str)
+            != Some("confirm_threshold_v1")
+            || module
+                .context
+                .get("calibration_probes")
+                .and_then(Value::as_object)
+                .is_none_or(|p| p.len() != module.metrics.len()))
+    {
+        return Err(mismatch("context.calibration_probes"));
+    }
     const BOUND: f64 = 0.15;
     let adaptive = matches!(workload, Profile::Standard | Profile::Deep);
     let max = if adaptive { 2 * base } else { base };
@@ -1488,7 +1455,7 @@ fn check_sampling(
     }
     if matches!(
         module.module.version.as_str(),
-        "1.1.1" | "1.1.2" | "3.0.0" | "3.0.1"
+        "1.1.1" | "1.1.2" | "1.2.0" | "3.0.0" | "3.0.1" | "3.1.0"
     ) && module.context.get("target_rep_ms").and_then(Value::as_u64) != Some(target_ms)
     {
         return Err(mismatch("context.target_rep_ms"));
@@ -1529,7 +1496,8 @@ fn check_sampling(
         {
             return Err(mismatch("samples"));
         }
-        sampled_ms += calibration_floor_ms(module, &metric.key, workload) as f64;
+        sampled_ms += calibration_floor_ms(module, &metric.key, workload)
+            .ok_or_else(|| mismatch("context.calibration_probes"))?;
         sampled_ms += samples.iter().map(|sample| sample.duration_ms).sum::<f64>();
         let initial: Vec<_> = samples[warmups..warmups + base]
             .iter()
@@ -1550,7 +1518,7 @@ fn check_sampling(
         }
         if matches!(
             module.module.version.as_str(),
-            "1.1.1" | "1.1.2" | "3.0.0" | "3.0.1"
+            "1.1.1" | "1.1.2" | "1.2.0" | "3.0.0" | "3.0.1" | "3.1.0"
         ) {
             use darcbench_protocol::metrics::WarningCode;
             let warned = |code| {
@@ -1637,7 +1605,7 @@ fn check_cpu_work(module: &ModuleResult, module_index: usize) -> Result<(), Inco
         return Err(mismatch("metrics"));
     }
 
-    if matches!(module.module.version.as_str(), "1.1.1" | "1.1.2")
+    if matches!(module.module.version.as_str(), "1.1.1" | "1.1.2" | "1.2.0")
         && context.get("timing").and_then(|v| v.as_str())
             != Some("wall_clock_including_worker_launch_and_join")
     {
@@ -2765,9 +2733,43 @@ pub(crate) mod contract_tests {
         metric.summary.cv = None;
     }
 
+    /// Construct a deterministic search that selects the original work
+    /// counts. The synthetic timers belong only to this in-memory fixture.
+    fn confirmed_fixture(id: &str) -> ModuleResult {
+        let mut m = frozen_fixture(id);
+        let (version, suffix) = if id == "cpu.mixed" {
+            ("1.2.0", "iterations")
+        } else {
+            ("3.1.0", "passes")
+        };
+        m.module.version = version.into();
+        m.context.insert("workload_version".into(), json!(version));
+        m.context
+            .insert("calibration_policy".into(), json!("confirm_threshold_v1"));
+        let mut traces = json!({});
+        for metric in &m.metrics {
+            let count = m.context["calibration"][format!("{}.{suffix}", metric.key)]
+                .as_u64()
+                .unwrap();
+            let mut n = 1_u64;
+            let mut trace = vec![];
+            while n * 4 < count {
+                trace.push(json!({"iterations":n,"elapsed_ms":[25.0]}));
+                m.duration_ms += 25.0;
+                n *= 2;
+            }
+            let ms = 200.0 * n as f64 / count as f64;
+            trace.push(json!({"iterations":n,"elapsed_ms":[ms,ms]}));
+            m.duration_ms += 2.0 * ms;
+            traces[&metric.key] = json!(trace);
+        }
+        m.context.insert("calibration_probes".into(), traces);
+        m
+    }
+
     pub(crate) fn fixture(id: &str) -> ModuleResult {
         match id {
-            "cpu.mixed" | "memory.bandwidth" => return frozen_fixture(id),
+            "cpu.mixed" | "memory.bandwidth" => return confirmed_fixture(id),
             "web.static" => return web_fixture(),
             "storage.mixed" => return quantile_fixture(100),
             _ => {}
@@ -2866,6 +2868,49 @@ pub(crate) mod contract_tests {
             module.metrics.push(metric);
         }
         module
+    }
+
+    #[test]
+    fn confirmed_search_requires_the_selected_count_and_all_probe_time() {
+        for id in ["cpu.mixed", "memory.bandwidth"] {
+            let mut m = confirmed_fixture(id);
+            let mut ms = 0.0;
+            for metric in &m.metrics {
+                ms += calibration_floor_ms(&m, &metric.key, Profile::Quick).unwrap();
+                ms += metric.samples.iter().map(|s| s.duration_ms).sum::<f64>();
+            }
+            m.duration_ms = ms;
+            inspect(&m).unwrap();
+            m.duration_ms -= 0.01;
+            assert_eq!(inspect(&m).unwrap_err().field, "duration_ms");
+            m.duration_ms += 1000.0;
+            let key = &m.metrics[0].key;
+            for field in [
+                "first",
+                "confirmation",
+                "replay",
+                "duration",
+                "extra",
+                "policy",
+            ] {
+                let mut bad = m.clone();
+                let trace = bad.context["calibration_probes"][key]
+                    .as_array_mut()
+                    .unwrap();
+                let last = trace.len() - 1;
+                match field {
+                    "first" => trace[0]["iterations"] = json!(2),
+                    "confirmation" => {
+                        trace[last]["elapsed_ms"].as_array_mut().unwrap().pop();
+                    }
+                    "replay" => trace.push(trace[last].clone()),
+                    "duration" => trace[last]["elapsed_ms"] = json!([100000.0, 100000.0]),
+                    "extra" => bad.context["calibration_probes"]["unknown"] = json!([]),
+                    _ => bad.context["calibration_policy"] = json!("single"),
+                }
+                assert!(inspect(&bad).is_err(), "{id} {field}");
+            }
+        }
     }
 
     #[test]

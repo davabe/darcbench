@@ -436,10 +436,11 @@ impl Attempts {
                             &sample.metric_key,
                             bundle.run.workload_profile.unwrap_or(bundle.run.profile),
                         )
+                        .ok_or(LogError::Attempts)?
                     } else {
-                        0
+                        0.0
                     };
-                    clock.observe(event.mono_ms, sample.duration_ms + setup as f64)?;
+                    clock.observe(event.mono_ms, sample.duration_ms + setup)?;
                 }
                 // A failed or cancelled attempt may still have streamed a
                 // partial series. Keep that evidence inside its own attempt.
@@ -581,8 +582,8 @@ fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Resu
         let seconds = match (m.id.as_str(), m.version.as_str()) {
             // Each shape budgets eight 200 ms phases. Memory adds a
             // second per shape, storage adds fixture fill at 600 MiB/s.
-            ("cpu.mixed", "1.1.1" | "1.1.2") => 16,
-            ("memory.bandwidth", "3.0.0" | "3.0.1") => 34,
+            ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0") => 16,
+            ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0") => 34,
             ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => 13 + (fixture >> 20).div_ceil(600),
             _ => return None,
         };

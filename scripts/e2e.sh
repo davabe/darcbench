@@ -135,8 +135,19 @@ for mod in b['modules']:
     if mid not in ['cpu.mixed','memory.bandwidth']: continue
     c=mod['context']
     assert c['threads_fixed'] and c['threads']==workers
+    assert c['calibration_policy']=='confirm_threshold_v1'
+    assert set(c['calibration_probes'])=={m['key'] for m in mod['metrics']}
+    for probes in c['calibration_probes'].values():
+        assert 1<=len(probes)<=25 and probes[0]['iterations']==1
+        for probe in probes:
+            times=probe['elapsed_ms']
+            assert all(t>0 for t in times)
+            if times[0]<c['target_rep_ms']/4:
+                assert len(times)==1
+            else:
+                assert len(times)==(3 if times[1]<c['target_rep_ms']/4 or max(times[:2])>2*min(times[:2]) else 2)
     if mid=='cpu.mixed':
-        assert mod['module']['version']=='1.1.2'
+        assert mod['module']['version']=='1.2.0'
         flags=c['isa_dispatch']
         arch=b['environment']['platform']['architecture']
         if arch=='x86_64':
@@ -144,7 +155,7 @@ for mod in b['modules']:
         elif arch=='aarch64':
             assert isinstance(flags['sha2'],bool) and not flags['sha256_acceleration_eligible']
     else:
-        assert mod['module']['version']=='3.0.1'
+        assert mod['module']['version']=='3.1.0'
         p=c['plan']
         assert p['multi_bytes_per_thread']*workers==p['multi_bytes_aggregate']
         assert 3*max(p['single_bytes'],p['multi_bytes_aggregate'])==p['peak_alloc_bytes']<=p['budget_bytes']

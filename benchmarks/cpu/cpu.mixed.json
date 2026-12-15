@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "cpu.mixed",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "title": "Mixed CPU workloads",
   "purpose": "Measure per-core and aggregate CPU performance across hashing, compression, serialisation, integer and floating-point work representative of web server duty.",
   "category": "compute",
@@ -20,7 +20,7 @@
   "max_network_bytes": 0,
   "required_capabilities": [],
   "preparation": "Generate five deterministic corpora from CORPUS_SEED via SplitMix64.",
-  "calibration": "Per workload and shape, grow a probe from one iteration by a bounded proportional step until a repetition exceeds a quarter of target_rep_ms, then extrapolate linearly. Capped at 2^24 iterations.",
+  "calibration": "Grow a probe from one iteration by a factor of 2 to 16. At or above one quarter of the target, repeat the same count. Use a third timer and the median if the second is below the threshold or the ratio exceeds two, otherwise average the pair. Extrapolate at the threshold and cap at 2^24. Retain every timer.",
   "warmup": "warmup_reps repetitions per metric, streamed and retained but excluded from statistics.",
   "workloads": [
     {
@@ -134,7 +134,8 @@
     "module.version",
     "platform.architecture",
     "agent.build_target",
-    "threads"
+    "threads",
+    "calibration_policy"
   ],
   "limitations": [
     "Results describe the process under its current affinity, quota and scheduler constraints.",

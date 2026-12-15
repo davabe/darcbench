@@ -34,7 +34,7 @@ use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
 use darcbench_protocol::stats::{metric_outlier_indices, summarize};
 use darcbench_protocol::ModuleId;
 
-use crate::harness::{try_calibrate_with, Repetitions};
+use crate::harness::{try_calibrate_confirmed, Repetitions};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
     RepetitionPolicy, SafetyClass,
@@ -43,17 +43,15 @@ use crate::workloads::{cpu_workloads, Workload};
 
 /// Workload-definition version.
 ///
-/// `1.0.1` replaced the calibration search with a proportional one. It changes
-/// how quickly an iteration count is found, not what is measured - throughput
-/// is work over time and so is independent of the count chosen - so results
-/// stay comparable with `1.0.0` per the compatibility table in
-/// `docs/BENCHMARK-MODULE-SPEC.md`.
+/// Version 1.0.1 introduced proportional calibration. Fixed launch costs
+/// can still affect throughput when the calibrated batch is very small.
 /// Version 1.1 records bounded repeat sampling. The kernel, units, corpus,
 /// per-repetition sizing and score anchors are unchanged.
 /// Version 1.1.1 requires complete work and matching worker checksums.
 /// The operations, work per iteration and scoring units remain unchanged.
 /// Version 1.1.2 records whether the worker count was fixed by the caller.
-pub const VERSION: &str = "1.1.2";
+/// Version 1.2.0 records every probe and confirms threshold crossings.
+pub const VERSION: &str = "1.2.0";
 
 const DIRECTION: Direction = Direction::HigherIsBetter;
 
@@ -133,6 +131,7 @@ impl CpuMixed {
                     // The key the context actually carries. `params.threads` was the name
                     // of the input rather than of the recorded fact.
                     "threads".to_string(),
+                    "calibration_policy".to_string(),
                 ],
                 stability_cv_bound: 0.15,
             },
@@ -181,6 +180,7 @@ impl BenchmarkModule for CpuMixed {
         let mut metrics = Vec::new();
         let mut warnings = Vec::new();
         let mut calibration = serde_json::Map::new();
+        let mut calibration_probes = serde_json::Map::new();
         let mut repetitions = Repetitions::cpu_memory(params, self.manifest.stability_cv_bound);
 
         for workload in &workloads {
@@ -190,12 +190,13 @@ impl BenchmarkModule for CpuMixed {
                 }
                 let metric_key = format!("{}.{}", workload.key(), shape_name);
 
-                let iterations = calibrate(
+                let (iterations, probes) = calibrate(
                     workload.as_ref(),
                     shape_threads,
                     params.target_rep_ms,
                     reporter,
                 )?;
+                calibration_probes.insert(metric_key.clone(), probes.into());
                 calibration.insert(
                     format!("{metric_key}.iterations"),
                     serde_json::Value::from(iterations),
@@ -267,6 +268,8 @@ impl BenchmarkModule for CpuMixed {
             "wall_clock_including_worker_launch_and_join".into(),
         );
         context.insert("calibration".into(), serde_json::Value::Object(calibration));
+        context.insert("calibration_policy".into(), "confirm_threshold_v1".into());
+        context.insert("calibration_probes".into(), calibration_probes.into());
 
         let dispatch = isa_dispatch();
         if dispatch
@@ -356,18 +359,17 @@ fn isa_dispatch() -> serde_json::Map<String, serde_json::Value> {
 }
 
 /// Finds an iteration count whose single-shape execution takes approximately
-/// `target_ms`. See [`try_calibrate_with`] for the search itself.
+/// `target_ms`. See [`try_calibrate_confirmed`] for the search itself.
 fn calibrate(
     workload: &dyn Workload,
     threads: usize,
     target_ms: u64,
     reporter: &dyn ModuleReporter,
-) -> Result<u64, ModuleError> {
-    try_calibrate_with(target_ms, reporter, |iterations| {
+) -> Result<(u64, Vec<serde_json::Value>), ModuleError> {
+    try_calibrate_confirmed(target_ms, reporter, |iterations| {
         time_shape(workload, threads, iterations, reporter).map(|(_, ms)| ms)
     })
 }
-
 /// Include worker creation, start skew and the slowest worker in the window.
 /// Independent copies share deterministic inputs and must agree on a checksum.
 fn time_shape(
@@ -601,7 +603,7 @@ mod tests {
     #[test]
     fn worker_errors_interrupt_calibration_and_never_emit_a_false_sample() {
         let reporter = RecordingReporter::default();
-        let calibration = try_calibrate_with(200, &reporter, |_| {
+        let calibration = try_calibrate_confirmed(200, &reporter, |_| {
             Err(ModuleError::Workload("simulated failure".into()))
         });
         assert!(matches!(calibration, Err(ModuleError::Workload(_))));
@@ -736,7 +738,7 @@ mod tests {
     fn calibration_targets_the_requested_duration() {
         let workload = crate::workloads::IntegerSort::new();
         let reporter = NullReporter::default();
-        let iterations = calibrate(&workload, 1, 120, &reporter).expect("calibrate");
+        let (iterations, _) = calibrate(&workload, 1, 120, &reporter).expect("calibrate");
         assert!(iterations >= 1);
         let (_, ms) = time_shape(&workload, 1, iterations, &reporter).expect("timed shape");
         // Wide bounds: this runs on shared CI hardware. The point is that
@@ -848,7 +850,7 @@ mod tests {
 
         let workload = crate::workloads::CryptoSha256::new();
         let reporter = NullReporter::default();
-        let iterations = calibrate(&workload, 1, 60, &reporter).expect("calibrate");
+        let (iterations, _) = calibrate(&workload, 1, 60, &reporter).expect("calibrate");
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);

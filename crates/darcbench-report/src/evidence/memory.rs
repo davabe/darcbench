@@ -36,7 +36,7 @@ struct Plan<'a> {
 }
 
 impl Plan<'_> {
-    /// Recover both buffer sizes from the v3.0.1 allocation budget. Use
+    /// Recover both buffer sizes from the signed allocation budget. Use
     /// integer division in the same units as the signed byte counts.
     fn check_sizing(
         &self,
@@ -212,7 +212,7 @@ pub(super) fn check(
         .and_then(|p| Plan::deserialize(p).ok())
         .ok_or_else(|| mismatch(PLAN))?;
     plan.verify(module, threads, inventory).map_err(mismatch)?;
-    if module.module.version == "3.0.1" {
+    if matches!(module.module.version.as_str(), "3.0.1" | "3.1.0") {
         plan.check_sizing(threads, inventory, workload)
             .map_err(mismatch)?;
     }

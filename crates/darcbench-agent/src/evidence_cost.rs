@@ -115,8 +115,10 @@ impl EvidencePlan {
             // KiB for non-telemetry events and compact module results, then
             // event slots. Endurance uses one warm-up and five repetitions.
             let (stream, compact, slots) = match id.as_str() {
-                cpu_mixed::MODULE_ID => (40, 16, 80),
-                memory_bandwidth::MODULE_ID => (56, 24, 112),
+                // Each calibration can retain 25 batches of up to three
+                // timers. Reserve another 3 KiB per shape, rounded up.
+                cpu_mixed::MODULE_ID => (40, 48, 80),
+                memory_bandwidth::MODULE_ID => (56, 64, 112),
                 storage_mixed::MODULE_ID => (72, 40, 96),
                 // Unknown selections fail preflight. Reserve space even in
                 // their preview until a new cycling workload has its own rate.

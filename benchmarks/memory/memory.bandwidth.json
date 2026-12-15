@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "memory.bandwidth",
-  "version": "3.0.1",
+  "version": "3.1.0",
   "title": "Memory bandwidth and latency",
   "purpose": "Measure streaming throughput, random gathers and dependent-load latency using working sets sized from reported cache capacity and constrained by available memory.",
   "category": "memory",
@@ -30,7 +30,7 @@
     "l2_multiple": 4
   },
   "preparation": "The coordinator prepares and executes single-thread shapes. For multi-thread shapes a separate unpinned team prepares one buffer set per worker. Each timed team waits for all workers to launch before starting. The interval spans the earliest worker start to the latest worker finish, excluding launch and joins. Buffers are reused across repetitions.",
-  "calibration": "Per access pattern and shape, grow a probe from one pass by a bounded proportional step until a repetition exceeds a quarter of target_rep_ms, then extrapolate linearly. Capped at 2^24 passes.",
+  "calibration": "Grow a probe from one iteration by a factor of 2 to 16. At or above one quarter of the target, repeat the same count. Use a third timer and the median if the second is below the threshold or the ratio exceeds two, otherwise average the pair. Extrapolate at the threshold and cap at 2^24. Retain every timer.",
   "warmup": "warmup_reps repetitions per metric, streamed and retained but excluded from statistics.",
   "workloads": [
     {
@@ -170,7 +170,8 @@
     "plan.cache_bytes",
     "plan.llc_assumed",
     "plan.l2_assumed",
-    "plan.l2_bytes"
+    "plan.l2_bytes",
+    "calibration_policy"
   ],
   "limitations": [
     "Cache sizes may be assumed. Aggregate sizing uses the reported LLC and cannot establish cache sharing across sockets or DRAM residency. Working buffer estimates exclude worker stacks and allocator overhead.",

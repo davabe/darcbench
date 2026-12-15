@@ -60,7 +60,7 @@ use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
 use darcbench_protocol::stats::{metric_outlier_indices, summarize};
 use darcbench_protocol::ModuleId;
 
-use crate::harness::{try_calibrate_with, Repetitions};
+use crate::harness::{try_calibrate_confirmed, Repetitions};
 use crate::module::{
     BenchmarkModule, MachineFacts, ModuleError, ModuleManifest, ModuleOutput, ModuleParams,
     ModuleReporter, RepetitionPolicy, SafetyClass,
@@ -74,7 +74,8 @@ use crate::workloads::{SplitMix64, CORPUS_SEED};
 /// Version 3 uses the earliest worker start and the latest worker finish,
 /// observes the full output of every write pass and checks private cache fit.
 /// Version 3.0.1 records the worker policy and the buffer budget used for sizing.
-pub const VERSION: &str = "3.0.1";
+/// Version 3.1.0 records every probe and confirms threshold crossings.
+pub const VERSION: &str = "3.1.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -1129,6 +1130,7 @@ impl MemoryBandwidth {
                     "plan.llc_assumed".to_string(),
                     "plan.l2_assumed".to_string(),
                     "plan.l2_bytes".to_string(),
+                    "calibration_policy".to_string(),
                 ],
                 // Memory bandwidth is physically steadier than mixed CPU work,
                 // so the bound is tighter. `docs/BENCHMARK-METHODOLOGY.md`
@@ -1194,6 +1196,7 @@ impl MemoryBandwidth {
         let mut metrics = Vec::new();
         let mut warnings = Vec::new();
         let mut calibration = serde_json::Map::new();
+        let mut calibration_probes = serde_json::Map::new();
         let mut repetitions = Repetitions::cpu_memory(params, self.manifest.stability_cv_bound);
 
         if plan.llc_assumed || plan.l2_assumed {
@@ -1272,8 +1275,8 @@ impl MemoryBandwidth {
                 // accounting under both worker lifetime policies.
                 let mut measure = |time: &mut dyn FnMut(u64) -> Result<Duration, ModuleError>| {
                     let mut probes = Vec::new();
-                    let calibrated =
-                        try_calibrate_with(params.target_rep_ms, reporter, |passes| {
+                    let (calibrated, timers) =
+                        try_calibrate_confirmed(params.target_rep_ms, reporter, |passes| {
                             let elapsed = time(passes)?.as_secs_f64() * 1000.0;
                             if diagnostic.is_some() {
                                 probes.push(
@@ -1282,6 +1285,7 @@ impl MemoryBandwidth {
                             }
                             Ok(elapsed)
                         })?;
+                    calibration_probes.insert(metric_key.clone(), timers.into());
                     let passes = calibrated.max(diagnostic.map_or(1, |d| d.min_passes));
                     if let Some(d) = diagnostic {
                         experiment = Some(serde_json::json!({
@@ -1420,6 +1424,8 @@ impl MemoryBandwidth {
         );
         context.insert("sampling".into(), repetitions.evidence());
         context.insert("calibration".into(), serde_json::Value::Object(calibration));
+        context.insert("calibration_policy".into(), "confirm_threshold_v1".into());
+        context.insert("calibration_probes".into(), calibration_probes.into());
 
         // The cache/DRAM cliff: how much faster the same scan is when it fits.
         if let Some(ratio) = cache_cliff(&metrics) {
