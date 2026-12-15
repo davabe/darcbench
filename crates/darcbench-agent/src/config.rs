@@ -159,7 +159,7 @@ pub(crate) enum StateDirError {
 /// Callers create or validate `agent.key` first. This permits safe migration of
 /// pre-marker installations without blessing an arbitrary empty directory.
 pub(crate) fn mark_state_dir(state_dir: &Path) -> Result<(), StateDirError> {
-    validate_state_path(state_dir)?;
+    validate_state_path(state_dir, false)?;
     validate_regular_file(&state_dir.join("agent.key"))?;
 
     let marker = state_dir.join(STATE_MARKER);
@@ -182,17 +182,17 @@ pub(crate) fn mark_state_dir(state_dir: &Path) -> Result<(), StateDirError> {
 
 /// Validates all evidence required before recursively removing agent state.
 pub(crate) fn validate_uninstall_target(state_dir: &Path) -> Result<(), StateDirError> {
-    validate_state_path(state_dir)?;
+    validate_state_path(state_dir, true)?;
     validate_regular_file(&state_dir.join("agent.key"))?;
     validate_marker(&state_dir.join(STATE_MARKER))
 }
 
 /// Validates a state root before any key or database is created inside it.
 pub(crate) fn validate_state_dir_location(state_dir: &Path) -> Result<(), StateDirError> {
-    validate_state_path(state_dir)
+    validate_state_path(state_dir, false)
 }
 
-fn validate_state_path(state_dir: &Path) -> Result<(), StateDirError> {
+fn validate_state_path(state_dir: &Path, for_removal: bool) -> Result<(), StateDirError> {
     if !state_dir.is_absolute()
         || state_dir
             .components()
@@ -205,7 +205,9 @@ fn validate_state_path(state_dir: &Path) -> Result<(), StateDirError> {
         .components()
         .filter(|component| matches!(component, Component::Normal(_)))
         .count();
-    if depth < 3 {
+    let sensitive_root = std::env::var_os("HOME").is_some_and(|home| state_dir == Path::new(&home))
+        || std::env::current_dir().is_ok_and(|cwd| state_dir == cwd);
+    if depth < if for_removal { 3 } else { 2 } || sensitive_root {
         return Err(StateDirError::BroadPath(state_dir.to_path_buf()));
     }
     if state_dir.join(".git").exists() {
