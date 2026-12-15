@@ -8,6 +8,7 @@
 # Use an isolated development machine. Includes a quick storage workload and
 # at least two minutes of CPU load. All preflight protections remain enabled.
 set -euo pipefail
+umask 077
 
 if [[ $# -gt 1 || ( $# -eq 1 && $1 != --require-dashboard ) ]]; then
   echo "usage: scripts/e2e.sh [--require-dashboard]" >&2
@@ -18,6 +19,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${DARCBENCH_BIN:-$ROOT/target/release/darcbench}"
 export DARCBENCH_BIN="$BIN"
 PORT="${DARCBENCH_E2E_PORT:-7899}"
+[[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || { echo "invalid test port" >&2; exit 2; }
 STATE="$(mktemp -d -t darcbench-e2e-XXXXXX)"
 export DARCBENCH_HOME="$STATE/agent"
 export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
@@ -28,7 +30,7 @@ ok()   { printf '  \033[32mok\033[0m   %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
 check(){ if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (expected '$3', got '$2')"; fi; }
 # Runs a python assertion block; a failure is reported, never silently skipped.
-pycheck(){ local label="$1"; shift; if python3 -c "$*" 2>"$STATE/pyerr"; then ok "$label"; else bad "$label"; sed 's/^/       /' "$STATE/pyerr" >&2; fi; }
+pycheck(){ local label="$1"; shift; if python3 -I - <<< "$*" 2>"$STATE/pyerr"; then ok "$label"; else bad "$label"; sed 's/^/       /' "$STATE/pyerr" >&2; fi; }
 # Runs a command; reports either way.
 #
 # This exists because `cmd && ok "label"` is a silent skip, not a check. Under
@@ -245,6 +247,11 @@ assert not url.query
 print(urllib.parse.parse_qs(url.fragment)['token'][0])
 PY
 )
+# Only the private directory holds credentials. Pass curl file paths and give
+# Python source on stdin so subprocess arguments cannot disclose a bearer.
+[[ "$TOKEN" =~ ^[a-f0-9]{64}$ ]] || exit 1
+printf 'Authorization: Bearer %s\n' "$TOKEN" > "$STATE/auth"
+printf 'url = "%s/api/v1/runs?token=%s"\n' "$B" "$TOKEN" > "$STATE/query-auth"
 
 # The run above was made by a *previous* process. Every per-run endpoint used to
 # resolve only through the in-memory run list, so `serve` listed this run and
@@ -254,7 +261,7 @@ PY
 RUN_ID=$(basename "$RUN_DIR")
 for ep in "" "/bundle" "/report"; do
   check "serve answers ${ep:-/} for a run from an earlier process" \
-    "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/$RUN_ID$ep")" "200"
+    "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" "$B/api/v1/runs/$RUN_ID$ep")" "200"
 done
 pycheck "the historical run retains the original times, module IDs and progress" "
 import json, urllib.request
@@ -286,20 +293,21 @@ on_disk = sum(1 for _ in open('$RUN_DIR/events.ndjson'))
 assert len(seqs) == on_disk, f'replayed {len(seqs)} of {on_disk} recorded events'
 "
 check "a cancel against a finished run is still refused" \
-  "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/$RUN_ID/cancel")" "404"
-check "an unknown run id is still 404"  "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/run_$(printf '0%.0s' $(seq 32))/bundle")" "404"
+  "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H "@$STATE/auth" "$B/api/v1/runs/$RUN_ID/cancel")" "404"
+check "an unknown run id is still 404"  "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" "$B/api/v1/runs/run_$(printf '0%.0s' $(seq 32))/bundle")" "404"
 
-check "healthz is unauthenticated"      "$(curl -s -o /dev/null -w '%{http_code}' "$B/healthz")" "200"
-check "inventory requires a token"      "$(curl -s -o /dev/null -w '%{http_code}' "$B/api/v1/inventory")" "401"
-curl -fsS -o /dev/null -c "$STATE/cookies" -X POST -H "Authorization: Bearer $TOKEN" "$B/api/v1/session"
+check "healthz is unauthenticated"      "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/healthz")" "200"
+check "inventory requires a token"      "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/inventory")" "401"
+curl -q -fsS -o /dev/null -c "$STATE/cookies" -X POST -H "@$STATE/auth" "$B/api/v1/session"
 SESSION=$(awk '$6 == "darcbench_session" {print $7}' "$STATE/cookies")
 if [[ -n "$SESSION" && "$SESSION" != "$TOKEN" ]]; then ok "session is a separate credential"; else bad "session separation"; fi
-check "cookie auth reads inventory" "$(curl -s -o /dev/null -w '%{http_code}' -b "$STATE/cookies" "$B/api/v1/inventory")" "200"
-check "cookie cannot reveal identifying fields" "$(curl -fsS -b "$STATE/cookies" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "True"
-check "loopback bearer can request identifying fields" "$(curl -fsS -H "Authorization: Bearer $TOKEN" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "False"
-check "cookie auth cannot start a run" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -b "$STATE/cookies" -H 'Content-Type: application/json' -d '{}' "$B/api/v1/runs")" "403"
-check "session cannot be replayed as bearer" "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $SESSION" "$B/api/v1/inventory")" "401"
-curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"profile":"quick"}' "$B/api/v1/preflight" > "$STATE/preview.json"
+printf 'Authorization: Bearer %s\n' "$SESSION" > "$STATE/session-as-bearer"
+check "cookie auth reads inventory" "$(curl -q -s -o /dev/null -w '%{http_code}' -b "$STATE/cookies" "$B/api/v1/inventory")" "200"
+check "cookie cannot reveal identifying fields" "$(curl -q -fsS -b "$STATE/cookies" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "True"
+check "loopback bearer can request identifying fields" "$(curl -q -fsS -H "@$STATE/auth" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "False"
+check "cookie auth cannot start a run" "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -b "$STATE/cookies" -H 'Content-Type: application/json' -d '{}' "$B/api/v1/runs")" "403"
+check "session cannot be replayed as bearer" "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/session-as-bearer" "$B/api/v1/inventory")" "401"
+curl -q -fsS -H "@$STATE/auth" -H 'Content-Type: application/json' -d '{"profile":"quick"}' "$B/api/v1/preflight" > "$STATE/preview.json"
 pycheck "preview discloses quick costs without executing" "
 import json
 p=json.load(open('$STATE/preview.json'))
@@ -308,7 +316,7 @@ assert p['estimated_network_bytes'] == 0
 assert type(p['passed']) is bool
 "
 "$BIN" doctor --profile standard-local --json > "$STATE/local.json"
-curl -fsS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"profile":"standard_local"}' "$B/api/v1/preflight" > "$STATE/local-api.json"
+curl -q -fsS -H "@$STATE/auth" -H 'Content-Type: application/json' -d '{"profile":"standard_local"}' "$B/api/v1/preflight" > "$STATE/local-api.json"
 pycheck "standard-local uses the same local plan in CLI and API" "
 import json
 d=json.load(open('$STATE/local.json'))
@@ -321,14 +329,14 @@ for key in ('estimated_duration_s','estimated_bytes_written','estimated_write_vo
 "
 # Use only the read-only planner for egress tests, even if validation regresses.
 for plan in '{"profile":"endurance","modules":["network.transfer"]}' '{"profile":"endurance","duration_minutes":2,"modules":["network.transfer"]}' '{"profile":"quick","modules":["network.transfer","network.transfer"]}'; do
-  check "preflight rejects a repeated transfer budget" "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d "$plan" "$B/api/v1/preflight")" "400"
+  check "preflight rejects a repeated transfer budget" "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" -H 'Content-Type: application/json' -d "$plan" "$B/api/v1/preflight")" "400"
 done
 for api in runs preflight; do
-  check "$api rejects duplicate modules" "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"profile":"quick","modules":["cpu.mixed","cpu.mixed"]}' "$B/api/v1/$api")" "400"
+  check "$api rejects duplicate modules" "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" -H 'Content-Type: application/json' -d '{"profile":"quick","modules":["cpu.mixed","cpu.mixed"]}' "$B/api/v1/$api")" "400"
 done
-check "query auth cannot start a run"   "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"profile":"quick"}' "$B/api/v1/runs?token=$TOKEN")" "403"
-check "malformed run id is rejected"    "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/..%2f..%2fetc%2fpasswd")" "400"
-check "unknown profile is rejected"     "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"profile":"nonsense"}' "$B/api/v1/runs")" "400"
+check "query auth cannot start a run"   "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"profile":"quick"}' --config "$STATE/query-auth")" "403"
+check "malformed run id is rejected"    "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" "$B/api/v1/runs/..%2f..%2fetc%2fpasswd")" "400"
+check "unknown profile is rejected"     "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H "@$STATE/auth" -H 'Content-Type: application/json' -d '{"profile":"nonsense"}' "$B/api/v1/runs")" "400"
 # The web profile used to resolve to nothing and be refused. It now runs
 # `web.static`, so the catalogue is what proves it - starting it here would run
 # a second benchmark inside the API phase.
@@ -342,7 +350,7 @@ assert web['modules'] == ['web.static', 'php.runtime', 'node.runtime'], web['mod
 assert 'web.static' in profiles['standard']['modules'], profiles['standard']['modules']
 "
 
-curl -fsSI "$B/" > "$STATE/response-headers"
+curl -q -fsSI "$B/" > "$STATE/response-headers"
 try "CSP header present" grep -qi 'content-security-policy' "$STATE/response-headers"
 try "X-Frame-Options DENY" grep -qi 'x-frame-options: DENY' "$STATE/response-headers"
 
@@ -400,8 +408,8 @@ else bad "embedded UI or linked assets"; fi
 # it. This script executes on every change; a benchmark suite whose test suite
 # pulls megabytes from a third party on every commit is exactly the traffic
 # amplifier the threat model forbids.
-curl -s -H "Authorization: Bearer $TOKEN" "$B/api/v1/profiles" > "$STATE/profiles.json"
-curl -s -H "Authorization: Bearer $TOKEN" "$B/api/v1/modules"  > "$STATE/modules.json"
+curl -q -s -H "@$STATE/auth" "$B/api/v1/profiles" > "$STATE/profiles.json"
+curl -q -s -H "@$STATE/auth" "$B/api/v1/modules"  > "$STATE/modules.json"
 pycheck "quick is egress-free and standard declares its traffic" "
 import json
 p={e['key']: e for e in json.load(open('$STATE/profiles.json'))['profiles']}
@@ -491,9 +499,8 @@ assert all(m.get('cycle',0)==0 for m in b['modules'])
 
 # --- the PHP runtime module ----------------------------------------------------
 #
-# Worth its own leg because it is the only module that executes a program the
-# agent did not build. The interesting assertions are about disclosure and about
-# the module declining to run rather than reporting zeroes.
+# The interpreter can be unavailable. Check its identity and every retained
+# calibration decision on hosts with an approved CLI.
 echo
 echo "Runtime modules"
 if [ -x /usr/bin/php ] || [ -x /usr/local/bin/php ]; then
@@ -506,11 +513,13 @@ mods={m['module']['id']: m for m in b['modules']}
 assert 'php.runtime' in mods, list(mods)
 php=mods['php.runtime']
 assert php['status'] in ('completed','degraded'), php['status']
+assert php['module']['version']=='1.1.0'
 
 keys={m['key'] for m in php['metrics']}
 expected={'json.encode','json.decode','array.ops','template.render','hash.sha256',
           'hash.password','startup.cold'}
 assert keys == expected, f'expected {expected}, got {keys}'
+assert set(php['context']['calibration'])==expected-{'startup.cold'}
 for m in php['metrics']:
     assert m['value'] > 0, m['key']
     assert m['unit'], m['key']
@@ -699,20 +708,20 @@ for run_id in p['removed']:
 # --- live run, SSE and cancellation -------------------------------------------
 echo
 echo "Live run and cancellation"
-RID=$(curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+RID=$(curl -q -s -X POST -H "@$STATE/auth" -H 'Content-Type: application/json' \
       -d '{"profile":"quick"}' "$B/api/v1/runs" \
       | python3 -c "import json,sys; print(json.load(sys.stdin)['run_id'])")
 if [ -n "$RID" ]; then ok "run accepted ($RID)"; else bad "the API did not return a run id"; fi
 
-check "concurrent run refused" "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{"profile":"quick"}' "$B/api/v1/runs")" "409"
+check "concurrent run refused" "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H "@$STATE/auth" -H 'Content-Type: application/json' -d '{"profile":"quick"}' "$B/api/v1/runs")" "409"
 
-timeout 8 curl -sN -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/$RID/events" > "$STATE/sse.txt" 2>/dev/null || true
+timeout 8 curl -q -sN -H "@$STATE/auth" "$B/api/v1/runs/$RID/events" > "$STATE/sse.txt" 2>/dev/null || true
 try "SSE stream delivers events" test "$(grep -c '^data:' "$STATE/sse.txt")" -gt 5
 try "SSE events carry replay ids" grep -q '^id: ' "$STATE/sse.txt"
 
-curl -s -X POST -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/$RID/cancel" >/dev/null
+curl -q -s -X POST -H "@$STATE/auth" "$B/api/v1/runs/$RID/cancel" >/dev/null
 for _ in $(seq 1 200); do
-  STATE_NOW=$(curl -s -H "Authorization: Bearer $TOKEN" "$B/api/v1/runs/$RID" \
+  STATE_NOW=$(curl -q -s -H "@$STATE/auth" "$B/api/v1/runs/$RID" \
     | python3 -c "import json,sys; print(json.load(sys.stdin)['summary']['state'])")
   case "$STATE_NOW" in completed|failed|cancelled) break;; esac
   sleep 0.25
@@ -743,6 +752,54 @@ c=json.load(open('$STATE/cancel-check.json'))
 assert c['signature_valid'] and c['event_log']['consistent'] and c['event_log']['telemetry_recomputed']
 "
 fi
+
+# Wait for a real module start so a fast failure at preflight cannot pass.
+# Only the child we created receives a signal. Each case has its own state.
+if python3 -I - "$BIN" "$STATE" <<'PY'
+import json, os, pathlib, select, signal, subprocess, sys, time
+binary, root = sys.argv[1:]
+for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM), ('pipe', None)):
+    home = pathlib.Path(root) / case
+    child = subprocess.Popen(
+        [binary, 'run', '--profile', 'quick', '--modules', 'cpu.mixed', '--no-tui'],
+        env=dict(os.environ, DARCBENCH_HOME=str(home), NO_COLOR='1'),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 90
+        header = b''
+        while b'start  cpu.mixed' not in header:
+            left = max(0, deadline - time.monotonic())
+            assert select.select([child.stdout], [], [], left)[0], (case, 'start timeout')
+            chunk = os.read(child.stdout.fileno(), 4096)
+            assert chunk and len(header) < 65536, (case, 'missing start')
+            header += chunk
+        if sig is None:
+            child.stdout.close()
+        else:
+            child.send_signal(sig)
+        _, err = child.communicate(timeout=90)
+        assert child.returncode == (130 if sig else 1), (case, child.returncode)
+        assert b'panicked' not in err
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=90)
+    bundle, = (home/'runs').glob('run_*/bundle.json')
+    run = json.loads(bundle.read_bytes())
+    assert run['run']['state'] == 'cancelled' and run['verdict']['state'] == 'invalid'
+    assert [m['status'] for m in run['modules']] == ['cancelled']
+    assert not list((home/'scratch').iterdir())
+    checked = subprocess.run([binary, 'verify', '--json', str(bundle), '--events',
+                              str(bundle.with_name('events.ndjson'))], stdout=subprocess.PIPE, timeout=90)
+    assert checked.returncode == 3
+    result = json.loads(checked.stdout)
+    assert result['signature_valid'] and result['scores_recomputed_match']
+    assert result['evidence']['consistent'] and result['event_log']['consistent']
+    assert result['event_log']['telemetry_recomputed']
+PY
+then ok "CLI signals and a closed progress pipe preserve verifiable cancelled runs"
+else bad "CLI cancellation, output failure or scratch cleanup"; fi
 
 echo
 printf 'passed %d, failed %d\n' "$pass" "$fail"
