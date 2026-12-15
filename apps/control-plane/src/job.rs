@@ -1,6 +1,6 @@
 //! One batch job. No filesystem or network access, no authority to publish.
 
-use darcbench_protocol::{stats::summarize, ResultState, RunId};
+use darcbench_protocol::{stats::summary_matches_samples, ResultState, RunId};
 use darcbench_report::{verify_offline, Bundle};
 use darcbench_scoring::{ScoreCard, ScoringModel};
 use serde::Serialize;
@@ -88,14 +88,7 @@ pub fn rescore(bundle: Bundle, target: &ScoringModel) -> Result<Rescored, Reject
                 .filter(|s| !s.warmup && (!positive_only || s.value > 0.0))
                 .map(|s| s.value)
                 .collect();
-            let Some(mut summary) = summarize(&values) else {
-                return Err(mismatch);
-            };
-            // Preserve compatibility with signed bundles predating MAD.
-            if metric.summary.mad.is_none() {
-                summary.mad = None;
-            }
-            if summary != metric.summary {
+            if !summary_matches_samples(&metric.summary, &values) {
                 return Err(mismatch);
             }
             sampled_metrics += 1;

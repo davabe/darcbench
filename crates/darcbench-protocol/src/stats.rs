@@ -182,6 +182,32 @@ pub fn summarize(samples: &[f64]) -> Option<Summary> {
     })
 }
 
+/// Checks a retained summary against its raw measured samples.
+///
+/// The exact sign-test interval replaced an older normal approximation without
+/// changing the bundle schema. Both intervals are deterministic descriptions
+/// of the same signed samples, so readers must accept either representation
+/// when validating historical bundles. Every scoring-relevant field and all
+/// other descriptive fields still have to match exactly.
+pub fn summary_matches_samples(recorded: &Summary, samples: &[f64]) -> bool {
+    let Some(mut current) = summarize(samples) else {
+        return false;
+    };
+    // MAD was added as an omitted optional field. Preserve the existing
+    // compatibility rule for producers that predate it.
+    if recorded.mad.is_none() {
+        current.mad = None;
+    }
+    if &current == recorded {
+        return true;
+    }
+
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    current.ci95 = legacy_median_ci95(&sorted);
+    &current == recorded
+}
+
 fn median_of_sorted(sorted: &[f64]) -> f64 {
     let n = sorted.len();
     if n % 2 == 1 {
@@ -230,6 +256,21 @@ fn median_ci95(sorted: &[f64]) -> Option<(f64, f64)> {
         return None;
     }
     Some((sorted[lo], sorted[hi]))
+}
+
+/// Median interval emitted before the exact sign-test implementation.
+///
+/// Kept only for validation compatibility; new summaries must use
+/// [`median_ci95`].
+fn legacy_median_ci95(sorted: &[f64]) -> Option<(f64, f64)> {
+    let n = sorted.len();
+    if n < 6 {
+        return None;
+    }
+    let nf = n as f64;
+    let lo = (nf / 2.0 - 0.98 * nf.sqrt()).floor().max(0.0) as usize;
+    let hi = n.saturating_sub(lo + 1);
+    (lo < hi).then(|| (sorted[lo], sorted[hi]))
 }
 
 /// Geometric mean of strictly positive values.
@@ -625,6 +666,23 @@ mod tests {
             let samples: Vec<f64> = (0..n).map(|value| value as f64).collect();
             assert_eq!(median_ci95(&samples), expected, "n={n}");
         }
+    }
+
+    #[test]
+    fn sample_validation_accepts_current_and_historical_median_intervals_only() {
+        let samples: Vec<f64> = (1..=11).map(f64::from).collect();
+        let current = summarize(&samples).expect("summary");
+        assert!(summary_matches_samples(&current, &samples));
+
+        let mut historical = current.clone();
+        let mut sorted = samples.clone();
+        sorted.sort_by(f64::total_cmp);
+        historical.ci95 = legacy_median_ci95(&sorted);
+        assert_ne!(historical.ci95, current.ci95);
+        assert!(summary_matches_samples(&historical, &samples));
+
+        historical.mean += 1.0;
+        assert!(!summary_matches_samples(&historical, &samples));
     }
 
     #[test]
