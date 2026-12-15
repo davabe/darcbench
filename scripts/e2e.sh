@@ -62,9 +62,36 @@ required_run() {
   if (( status != 0 )); then
     printf 'Required run exited %s\n' "$status" >&2
     python3 -I - "$file" >&2 <<'PY' || echo "Run diagnostic unavailable" >&2
-import json,sys
+import json,re,sys
 def known(value, allowed):
     return value if value in allowed else "unknown"
+def memory_stop(bundle, reason):
+    # Distinguish a missing or exhausted live reading from an insufficient
+    # reserve. The reason itself and exact capacities must stay private.
+    fields=re.fullmatch(
+        r"Stopped before allocating ([0-9]{1,20}) bytes for memory\.bandwidth\. "
+        r"That would exceed the 25% limit with ([0-9]{1,20}) bytes currently available\.",
+        reason)
+    if not fields:
+        return ""
+    peak,live=map(int,fields.groups())
+    if not live:
+        return " live=zero"
+    inv=bundle.get("environment",{})
+    host=inv.get("memory",{}).get("available_bytes")
+    group=inv.get("platform",{}).get("cgroup_mem_available_bytes")
+    if type(host) is not int or (group is not None and type(group) is not int):
+        return " live=positive"
+    start=host if group is None else min(host,group)
+    if not 0 < start < 2**64 or not live < 4*peak <= start:
+        return " live=inconsistent"
+    def band(value):
+        for divisor in (256,128,64,32,16,8,4,2):
+            if value*divisor <= start:
+                return "le-1-"+str(divisor)
+        return "gt-half"
+    bound="cgroup" if group is not None and group < host else "host"
+    return f" bound={bound} initial_slack={band(start-4*peak)} lost={band(start-live)}"
 def describe():
     with open(sys.argv[1],"rb") as stream:
         limit=16*1024*1024
@@ -92,7 +119,8 @@ def describe():
     )
     stop=next((label for prefix,label in prefixes if reason.startswith(prefix)),
               "other" if reason else "unspecified")
-    return f"state={state} last={module} status={status} stop={stop}"
+    info=memory_stop(bundle,reason) if stop=="memory" and module=="memory.bandwidth" else ""
+    return f"state={state} last={module} status={status} stop={stop}{info}"
 try:
     print(describe())
 except (OSError,ValueError,KeyError,IndexError,TypeError,AttributeError,RecursionError):
@@ -110,6 +138,14 @@ check_required_run() {
 JSON
   ) || status=$?
   [[ "$status" == 130 && "$message" == $'Required run exited 130\nstate=cancelled last=memory.bandwidth status=failed stop=memory' ]] || return 1
+  status=0
+  message=$(required_run "$file" bash -c 'cat; exit 130' 2>&1 <<'JSON'
+{"run":{"state":"cancelled","stopped_because":"Stopped before allocating 255 bytes for memory.bandwidth. That would exceed the 25% limit with 993 bytes currently available."},
+ "environment":{"memory":{"available_bytes":8192},"platform":{"cgroup_mem_available_bytes":1024,"hostname":"PRIVATE"}},
+ "modules":[{"module":{"id":"memory.bandwidth"},"status":"failed"}]}
+JSON
+  ) || status=$?
+  [[ "$status" == 130 && "$message" == $'Required run exited 130\nstate=cancelled last=memory.bandwidth status=failed stop=memory bound=cgroup initial_slack=le-1-256 lost=le-1-32' ]] || return 1
   status=0
   message=$(required_run "$file" bash -c 'echo "{PRIVATE"; exit 1' 2>&1) || status=$?
   [[ "$status" == 1 && "$message" == $'Required run exited 1\nRun diagnostic unavailable' ]]

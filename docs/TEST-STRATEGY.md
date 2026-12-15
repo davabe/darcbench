@@ -87,6 +87,13 @@ cluster. Check CI on the exact revision for current counts and results.
   Only predefined labels are printed from the bundle. Missing or truncated
   output cannot identify the cause. A cancellation alone cannot distinguish
   resource pressure from a signal.
+- On a memory workload refusal, `live=zero` means that the live reading
+  was unavailable or exhausted. For a positive reading, the harness can
+  compare the initial effective capacity with the minimum required by the
+  attempted allocation and with live capacity. The `initial_slack` and
+  `lost` fields give upper bounds as fractions of initial capacity.
+  For example, `le-1-32` means at most 1/32. Neither measurement identifies
+  which process consumed memory. Exact byte counts stay in private evidence.
 - The event stream is gapless, correctly ordered and terminates.
 - Only one run at a time; a second is refused with 409.
 - Cancellation produces a terminal `Invalid` bundle without corrupting the
