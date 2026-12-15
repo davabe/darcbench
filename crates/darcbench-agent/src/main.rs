@@ -936,7 +936,7 @@ fn open_reconciled_index(
                 eprintln!(
                     "{}",
                     style.yellow(&format!(
-                        "{} run(s) on disk could not be read by this build and are not in the                          index: {}",
+                        "{} run(s) could not be read during the index scan. Affected IDs include {}",
                         outcome.unreadable.len(),
                         outcome.unreadable.join(", ")
                     ))
@@ -948,7 +948,7 @@ fn open_reconciled_index(
             eprintln!(
                 "{}",
                 style.yellow(&format!(
-                    "the run index could not be brought up to date ({error}); what follows                      describes the index as it stands, which may be behind the bundles on disk"
+                    "the run index could not be updated ({error}). Listings may be stale"
                 ))
             );
         }

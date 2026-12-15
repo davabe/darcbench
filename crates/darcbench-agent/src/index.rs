@@ -30,7 +30,7 @@
 //! Deleting them would hide evidence, and the reason a run failed is often more
 //! informative than the run succeeding would have been."*
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -45,7 +45,7 @@ use rusqlite::{Connection, OptionalExtension};
 /// alternative is an older binary silently reading columns that have since
 /// changed meaning. Rebuilding from the bundles is cheap, so refusing is
 /// affordable in a way that guessing is not.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 /// SQLite file identifier for DARCBench's disposable local index.
 const APPLICATION_ID: i64 = 0x4441_5243;
 
@@ -513,13 +513,8 @@ impl RunIndex {
                  bundle_digest      TEXT NOT NULL,
                  modules            TEXT NOT NULL,
                  stopped_because    TEXT,
-                 -- Identity of the bundle file this row was built from, so
-                 -- `reconcile` can tell a row that is merely known from a row
-                 -- that is still true. Size and mtime rather than a digest,
-                 -- because a digest costs parsing every bundle on every
-                 -- startup, which is the scan the index exists to replace.
-                 bundle_size        INTEGER NOT NULL DEFAULT 0,
-                 bundle_mtime       INTEGER NOT NULL DEFAULT 0
+                 -- NULL means the source needs to be read on the next scan.
+                 bundle_identity    TEXT
              );
              CREATE INDEX IF NOT EXISTS runs_by_finish ON runs (finished_at DESC);
              CREATE INDEX IF NOT EXISTS runs_by_machine ON runs (environment_digest);
@@ -571,12 +566,12 @@ impl RunIndex {
     /// produces a new bundle for a run that already exists, and the index has
     /// to follow the file rather than argue with it.
     pub(crate) fn record(&self, bundle: &Bundle, source: &Path) -> Result<(), IndexError> {
-        self.record_with_source(bundle, Some(source))
+        self.record_with_source(bundle, file_identity(source).as_deref())
     }
 
     /// [`Self::record`], additionally stamping the row with the identity of the
     /// file it came from so [`Self::reconcile`] can detect it going stale.
-    fn record_with_source(&self, bundle: &Bundle, source: Option<&Path>) -> Result<(), IndexError> {
+    fn record_with_source(&self, bundle: &Bundle, source: Option<&str>) -> Result<(), IndexError> {
         self.record_as(bundle, source, bundle.verdict.state)
     }
 
@@ -586,10 +581,9 @@ impl RunIndex {
     fn record_as(
         &self,
         bundle: &Bundle,
-        source: Option<&Path>,
+        source: Option<&str>,
         result_state: ResultState,
     ) -> Result<(), IndexError> {
-        let (bundle_size, bundle_mtime) = source.map_or((0, 0), file_identity);
         // A missing or poisoned index is not a failed run: the bundle is
         // already on disk, and `reconcile` picks it up on the next start.
         let Some(mut connection) = self.connection() else {
@@ -619,9 +613,9 @@ impl RunIndex {
                  total_score, total_is_standard, scoring_model, uncalibrated, agent_version,
                  build_target, build_profile, environment_digest, bundle_digest, modules,
                  stopped_because,
-                 bundle_size, bundle_mtime, workload_profile, cycle_target_minutes, progress
+                 bundle_identity, workload_profile, cycle_target_minutes, progress
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-                       ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+                       ?17, ?18, ?19, ?20, ?21, ?22)",
             rusqlite::params![
                 run_id,
                 bundle.run.profile.as_str(),
@@ -641,8 +635,7 @@ impl RunIndex {
                 digest,
                 serde_json::to_string(&modules).unwrap_or_else(|_| "[]".into()),
                 bundle.run.stopped_because,
-                bundle_size,
-                bundle_mtime,
+                source,
                 bundle.run.workload_profile.map(|profile| profile.as_str()),
                 bundle.run.cycle_target_minutes,
                 progress,
@@ -1197,7 +1190,7 @@ impl RunIndex {
     pub(crate) fn reconcile(&self, runs_dir: &Path) -> Result<ReconcileOutcome, IndexError> {
         let mut outcome = ReconcileOutcome::default();
 
-        let mut on_disk: Vec<String> = Vec::new();
+        let mut on_disk = BTreeSet::new();
         if runs_dir.try_exists()? {
             crate::config::validate_directory(runs_dir, true).map_err(std::io::Error::other)?;
             for entry in std::fs::read_dir(runs_dir)? {
@@ -1226,27 +1219,34 @@ impl RunIndex {
                     outcome.unreadable.push(name);
                     continue;
                 }
-                on_disk.push(name);
+                on_disk.insert(name);
             }
         }
 
         for run_id in &on_disk {
             let path = runs_dir.join(run_id).join("bundle.json");
             // Known is not the same as still true. A row is refreshed when the
-            // file behind it has changed size or mtime, so a rewritten bundle -
+            // file behind it has changed identity, so a rewritten bundle -
             // a rescore, or an edit by hand - does not leave the index serving
             // a digest and a result state that no longer describe it. `prune`
             // reads `result_state` from the row, so a stale row is not merely
             // cosmetic: it decides what gets deleted.
-            if self.is_current(run_id, &path)? {
+            let Some(identity) = file_identity(&path) else {
+                outcome.unreadable.push(run_id.clone());
+                continue;
+            };
+            if self.is_current(run_id, &identity)? {
                 continue;
             }
             match std::fs::read(&path)
                 .ok()
                 .and_then(|raw| Bundle::from_json(&raw).ok())
             {
-                Some(bundle) if bundle.run.run_id.as_str() == run_id => {
-                    self.record_with_source(&bundle, Some(&path))?;
+                Some(bundle)
+                    if bundle.run.run_id.as_str() == run_id
+                        && file_identity(&path).as_ref() == Some(&identity) =>
+                {
+                    self.record_with_source(&bundle, Some(&identity))?;
                     outcome.indexed.push(run_id.clone());
                 }
                 // A bundle this build cannot parse is left alone rather than
@@ -1256,13 +1256,18 @@ impl RunIndex {
             }
         }
 
+        // A prior projection of an unreadable bundle is stale. Re-check it
+        // along with missing files before discarding only the cached row.
+        for id in &outcome.unreadable {
+            on_disk.remove(id);
+        }
         let known: Vec<String> = self
             .list(usize::MAX)?
             .into_iter()
             .map(|run| run.run_id)
             .collect();
         for run_id in known {
-            if on_disk.contains(&run_id) || outcome.unreadable.contains(&run_id) {
+            if on_disk.contains(&run_id) {
                 continue;
             }
             // Re-checked against the filesystem rather than against the
@@ -1271,9 +1276,11 @@ impl RunIndex {
             // finishing a run in that window would otherwise have its row
             // deleted by this one.
             let id = run_id.parse::<RunId>().map_err(std::io::Error::other)?;
-            if runs_dir.join(id.as_str()).try_exists()?
-                && crate::artifacts::read_bundle(runs_dir, &id).is_ok()
-            {
+            if let Ok(bundle) = crate::artifacts::read_bundle(runs_dir, &id) {
+                // The source appeared or changed during the scan. Refresh the
+                // projection now, then require a stable read on the next pass.
+                self.record_with_source(&bundle, None)?;
+                outcome.indexed.push(run_id);
                 continue;
             }
             self.forget(&run_id)?;
@@ -1282,38 +1289,16 @@ impl RunIndex {
         Ok(outcome)
     }
 
-    /// True when the indexed row was built from the file that is there now.
-    fn is_current(&self, run_id: &str, bundle_path: &Path) -> Result<bool, IndexError> {
+    /// A quick cache check. Readers of signed evidence verify the file itself.
+    fn is_current(&self, run_id: &str, identity: &str) -> Result<bool, IndexError> {
         let Some(connection) = self.connection() else {
             return Ok(false);
         };
-        let stored: Option<(i64, i64)> = connection
-            .query_row(
-                "SELECT bundle_size, bundle_mtime FROM runs WHERE run_id = ?1",
-                [run_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let Some(stored) = stored else {
-            return Ok(false);
-        };
-        // A row stamped (0, 0) carries no identity, so nothing about it can be
-        // compared to the file on disk. It is treated as **stale** and re-read.
-        //
-        // It used to be treated as current, on the reasoning that `record`
-        // wrote it straight from the bundle it had just persisted. That is true
-        // at the instant of writing and false forever afterwards: the row then
-        // claimed to be current for the life of the index, so a bundle edited
-        // or replaced later kept serving its old verdict, metrics and digest -
-        // and `prune`, which refuses to delete an `Invalid` run, would consult
-        // that stale row and delete a bundle that had since become invalid.
-        //
-        // `record` now stamps the real identity, so this branch only sees rows
-        // written by an older build. Re-reading one costs a parse once.
-        if stored == (0, 0) {
-            return Ok(false);
-        }
-        Ok(stored == file_identity(bundle_path))
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id = ?1 AND bundle_identity = ?2)",
+            [run_id, identity],
+            |row| row.get(0),
+        )?)
     }
 
     fn forget(&self, run_id: &str) -> Result<(), IndexError> {
@@ -1747,24 +1732,25 @@ fn comparability_gaps(baseline: &IndexedRun, candidate: &IndexedRun) -> Vec<Stri
     gaps
 }
 
-/// Size and modification time of a file, as the cheapest available statement
-/// that it is the same file it was.
-///
-/// Not a digest: hashing every bundle at every startup is precisely the scan
-/// the index replaces. Not a proof either - a rewrite that preserves both is
-/// possible - but a bundle is rewritten only by this agent, and it is the
-/// bundle rather than the index that anything authoritative reads.
-fn file_identity(path: &Path) -> (i64, i64) {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return (0, 0);
-    };
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|since| since.as_nanos() as i64)
-        .unwrap_or(0);
-    (meta.len() as i64, mtime)
+/// Catch a restored mtime after an in-place edit and a same-size replacement
+/// by another inode. Coarse timestamps can still collide. This is only a cache
+/// hint, never an authority for verification, comparison or removal.
+fn file_identity(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.is_file().then(|| {
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        )
+    })
 }
 
 /// The direction the *reference profile* declares for a metric, falling back to
@@ -3318,6 +3304,59 @@ mod tests {
         assert_eq!(row.total_score, Some(999.0), "the stale score survived");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restored_timestamps_and_unreadable_files_do_not_resurrect_old_scores() {
+        let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&root).unwrap();
+        let runs = root.join("runs");
+        crate::config::ensure_private_directory(&runs).unwrap();
+        let mut original = bundle(Some(321.0), ResultState::Local, Vec::new());
+        let id = original.run.run_id.to_string();
+        let dir = runs.join(&id);
+        crate::config::create_private_directory(&dir).unwrap();
+        let path = dir.join("bundle.json");
+        let bytes = serde_json::to_vec(&original).unwrap();
+        crate::artifacts::write_new(&path, &bytes).unwrap();
+        let index = RunIndex::in_memory().unwrap();
+        index.reconcile(&runs).unwrap();
+        assert_eq!(index.get(&id).unwrap().unwrap().total_score, Some(321.0));
+
+        // Restoring a file can preserve its exact size and modification time.
+        original.scores.total = Some(123.0);
+        let replacement = serde_json::to_vec(&original).unwrap();
+        assert_eq!(bytes.len(), replacement.len());
+        let incoming = dir.join("replacement");
+        crate::artifacts::write_new(&incoming, &replacement).unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        std::fs::File::open(&incoming)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        std::fs::rename(incoming, &path).unwrap();
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), modified);
+        assert_eq!(index.reconcile(&runs).unwrap().indexed, [id.as_str()]);
+        assert_eq!(index.get(&id).unwrap().unwrap().total_score, Some(123.0));
+
+        let mut extended = serde_json::to_value(&original).unwrap();
+        extended["meta"]["annotation"] = true.into();
+        for broken in [
+            bytes[..100].to_vec(),
+            serde_json::to_vec(&extended).unwrap(),
+        ] {
+            std::fs::write(&path, &broken).unwrap();
+            let outcome = index.reconcile(&runs).unwrap();
+            assert_eq!(outcome.unreadable, [id.as_str()]);
+            assert_eq!(outcome.forgotten, [id.as_str()]);
+            assert!(index.get(&id).unwrap().is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), broken);
+            assert_eq!(index.reconcile(&runs).unwrap().unreadable, [id.as_str()]);
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(index.reconcile(&runs).unwrap().indexed, [id.as_str()]);
+            assert_eq!(index.get(&id).unwrap().unwrap().total_score, Some(321.0));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Retention never deletes evidence of a failure, and never deletes
