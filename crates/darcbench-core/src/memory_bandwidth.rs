@@ -56,11 +56,11 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
+use darcbench_protocol::metrics::{Direction, Metric, MetricSample, Warning, WarningCode};
 use darcbench_protocol::stats::{metric_outlier_indices, summarize};
 use darcbench_protocol::ModuleId;
 
-use crate::harness::{try_calibrate_confirmed, Repetitions};
+use crate::harness::{completed_sample, try_calibrate_confirmed, Repetitions};
 use crate::module::{
     BenchmarkModule, MachineFacts, ModuleError, ModuleManifest, ModuleOutput, ModuleParams,
     ModuleReporter, RepetitionPolicy, SafetyClass,
@@ -975,6 +975,22 @@ pub struct MemoryDiagnostic {
 }
 
 impl MemoryDiagnostic {
+    /// Reproducible request metadata, even if memory admission fails before
+    /// the first allocation. No timing or calibrated work is implied here.
+    pub fn settings(self) -> serde_json::Value {
+        let shape = if self.threads == 1 { SINGLE } else { MULTI };
+        serde_json::json!({
+            "metric": format!("{}.{shape}", self.access.key()),
+            "threads": self.threads,
+            "persistent_workers": self.persistent_workers,
+            "working_set_bytes_per_worker": self.bytes,
+            "min_passes": self.min_passes,
+            "time_limit_s": DIAGNOSTIC_LIMIT.as_secs(),
+            "seed": self.seed.to_string(),
+            "unit": self.access.unit(),
+        })
+    }
+
     /// Reuse each preparation worker only for the bounded two-worker study.
     pub fn with_persistent_workers(mut self) -> Result<Self, ModuleError> {
         if self.threads != 2 {
@@ -1024,6 +1040,28 @@ impl MemoryDiagnostic {
             persistent_workers: false,
             seed: seed.unwrap_or(CORPUS_SEED),
         })
+    }
+}
+
+/// A diagnostic may hit its cooperative deadline after several successful
+/// repetitions. Retain the finished work independently of the harness result.
+/// Only diagnostics append to the trace. Scored runs allocate no extra samples.
+#[derive(Default)]
+struct DiagnosticTrace {
+    probes: Vec<serde_json::Value>,
+    calibrated: Option<u64>,
+    samples: Vec<MetricSample>,
+}
+
+impl DiagnosticTrace {
+    fn context(&self, d: MemoryDiagnostic, target_ms: u64, budget: u64) -> serde_json::Value {
+        let mut context = d.settings();
+        context["target_rep_ms"] = target_ms.into();
+        context["budget_bytes"] = budget.into();
+        context["calibrated_passes"] = self.calibrated.into();
+        context["effective_passes"] = self.calibrated.map(|n| n.max(d.min_passes)).into();
+        context["probes"] = serde_json::json!(self.probes);
+        context
     }
 }
 
@@ -1203,7 +1241,7 @@ impl MemoryBandwidth {
         let plan = Plan::sized(&params.facts, threads, diagnostic.map(|d| d.bytes));
         plan.validate()?;
         let seed = diagnostic.map_or(CORPUS_SEED, |d| d.seed);
-        let mut experiment = None;
+        let mut trace = DiagnosticTrace::default();
 
         let mut metrics = Vec::new();
         let mut warnings = Vec::new();
@@ -1286,12 +1324,11 @@ impl MemoryBandwidth {
                 // The controller runs the same calibration, profile and
                 // accounting under both worker lifetime policies.
                 let mut measure = |time: &mut dyn FnMut(u64) -> Result<Duration, ModuleError>| {
-                    let mut probes = Vec::new();
                     let (calibrated, timers) =
                         try_calibrate_confirmed(params.target_rep_ms, reporter, |passes| {
                             let elapsed = time(passes)?.as_secs_f64() * 1000.0;
                             if diagnostic.is_some() {
-                                probes.push(
+                                trace.probes.push(
                                     serde_json::json!({"passes": passes, "duration_ms": elapsed}),
                                 );
                             }
@@ -1299,20 +1336,8 @@ impl MemoryBandwidth {
                         })?;
                     calibration_probes.insert(metric_key.clone(), timers.into());
                     let passes = calibrated.max(diagnostic.map_or(1, |d| d.min_passes));
-                    if let Some(d) = diagnostic {
-                        experiment = Some(serde_json::json!({
-                            "metric": metric_key,
-                            "threads": d.threads,
-                            "persistent_workers": d.persistent_workers,
-                            "working_set_bytes_per_worker": d.bytes,
-                            "target_rep_ms": params.target_rep_ms,
-                            "min_passes": d.min_passes,
-                            "calibrated_passes": calibrated,
-                            "effective_passes": passes,
-                            "probes": probes,
-                            "time_limit_s": DIAGNOSTIC_LIMIT.as_secs(),
-                            "budget_bytes": plan.budget_bytes,
-                        }));
+                    if diagnostic.is_some() {
+                        trace.calibrated = Some(calibrated);
                     }
                     calibration.insert(
                         format!("{metric_key}.passes"),
@@ -1325,9 +1350,19 @@ impl MemoryBandwidth {
                         access.unit(),
                         completed_units,
                         total_units,
-                        |_| {
+                        |rep| {
                             let elapsed = time(passes)?;
-                            observation(access, working_set, shape_threads, passes, elapsed)
+                            let observed =
+                                observation(access, working_set, shape_threads, passes, elapsed)?;
+                            if diagnostic.is_some() {
+                                trace.samples.push(completed_sample(
+                                    rep,
+                                    params.warmup_reps,
+                                    observed.0,
+                                    observed.1,
+                                ));
+                            }
+                            Ok(observed)
                         },
                     )
                 };
@@ -1337,11 +1372,21 @@ impl MemoryBandwidth {
                 reporter.check_memory(access.preparation_bytes(working_set, shape_threads))?;
                 control.check()?;
                 let outcome = if diagnostic.is_some_and(|d| d.persistent_workers) {
-                    persistent_pair(access, working_set, seed, &control, measure)?
+                    persistent_pair(access, working_set, seed, &control, measure)
                 } else {
                     let mut states =
                         prepare_states(access, working_set, shape_threads, seed, &control)?;
-                    measure(&mut |passes| time_shape(access, &plan, &mut states, passes, &control))?
+                    measure(&mut |passes| time_shape(access, &plan, &mut states, passes, &control))
+                };
+                let outcome = match (outcome, diagnostic) {
+                    (Err(error), Some(d)) => {
+                        let mut evidence =
+                            trace.context(d, params.target_rep_ms, plan.budget_bytes);
+                        evidence["completed_samples"] = serde_json::json!(trace.samples);
+                        evidence["warnings"] = serde_json::json!(warnings);
+                        return Err(error.with_evidence("diagnostic", evidence));
+                    }
+                    (other, _) => other?,
                 };
                 warnings.extend(outcome.warnings);
 
@@ -1383,8 +1428,11 @@ impl MemoryBandwidth {
         }
 
         let mut context = serde_json::Map::new();
-        if let Some(evidence) = experiment {
-            context.insert("diagnostic".into(), evidence);
+        if let Some(d) = diagnostic {
+            context.insert(
+                "diagnostic".into(),
+                trace.context(d, params.target_rep_ms, plan.budget_bytes),
+            );
         }
         context.insert("seed".into(), serde_json::Value::from(seed.to_string()));
         context.insert(
@@ -1759,6 +1807,66 @@ mod tests {
         assert!(matches!(result, Err(ModuleError::Precondition(_))));
         assert!(MemoryDiagnostic::new("latency_random.multi", 32, 1, None).is_err());
         assert!(MemoryDiagnostic::new("cache_read.single", 32, 1, None).is_err());
+    }
+
+    #[test]
+    fn interrupted_calibration_does_not_invent_a_final_pass_count() {
+        let d = MemoryDiagnostic::new("triad.multi", 7, 4, None).unwrap();
+        let mut trace = DiagnosticTrace::default();
+        trace
+            .probes
+            .push(serde_json::json!({"passes":1,"duration_ms":11.0}));
+        let context = trace.context(d, 200, 256 << 20);
+        assert_eq!(context["probes"][0]["duration_ms"], 11.0);
+        assert_eq!(context["min_passes"], 4);
+        for key in ["calibrated_passes", "effective_passes"] {
+            assert!(context.get(key).unwrap().is_null());
+        }
+    }
+
+    #[test]
+    fn interrupted_memory_diagnostics_keep_the_completed_prefix_and_the_stop_reason() {
+        use std::sync::Mutex;
+        #[derive(Default)]
+        struct StopAfterThree(Mutex<Vec<(u32, bool, f64, f64)>>);
+        impl ModuleReporter for StopAfterThree {
+            fn sample(&self, _: &str, _: &str, rep: u32, warm: bool, v: f64, ms: f64, _: f64) {
+                self.0.lock().unwrap().push((rep, warm, v, ms));
+            }
+            fn warn(&self, _: Warning) {}
+            fn is_cancelled(&self) -> bool {
+                self.0.lock().unwrap().len() >= 3
+            }
+        }
+        for persistent in [false, true] {
+            let mut d = MemoryDiagnostic::new("random_read.multi", 1, 2, Some(42)).unwrap();
+            if persistent {
+                d = d.with_persistent_workers().unwrap();
+            }
+            let mut params = fast_params();
+            params.target_rep_ms = 0;
+            let reporter = StopAfterThree::default();
+            let result = MemoryBandwidth::new().run_plan(&params, &reporter, Some(d));
+            let (error, context) = result.unwrap_err().into_parts();
+            assert!(matches!(error, ModuleError::Cancelled));
+            let trace = &context["diagnostic"];
+            assert_eq!(trace["metric"], "random_read.multi");
+            assert_eq!(trace["seed"], "42");
+            assert_eq!(trace["persistent_workers"], persistent);
+            assert_eq!(trace["effective_passes"], 2);
+            assert_eq!(trace["time_limit_s"], 60);
+            assert_eq!(trace["probes"][0]["passes"], 1);
+            let retained = trace["completed_samples"].as_array().unwrap();
+            assert_eq!(retained.len(), 3);
+            for (row, &(index, warm, value, ms)) in
+                retained.iter().zip(reporter.0.lock().unwrap().iter())
+            {
+                assert_eq!(row["warmup"], warm);
+                assert_eq!(row["rep"], index.saturating_sub(1));
+                assert_eq!(row["value"], value);
+                assert_eq!(row["duration_ms"], ms);
+            }
+        }
     }
 
     #[test]

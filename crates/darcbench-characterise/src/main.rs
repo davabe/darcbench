@@ -61,11 +61,12 @@
 //! See `docs/CHARACTERISATION-RUNBOOK.md` for the procedure the output is for.
 
 use std::io::Write as _;
+use std::process::ExitCode;
 
 use darcbench_core::cpu_mixed::CpuMixed;
 use darcbench_core::memory_bandwidth::{MemoryBandwidth, MemoryDiagnostic};
 use darcbench_core::module::NullReporter;
-use darcbench_core::{BenchmarkModule, ModuleParams};
+use darcbench_core::{BenchmarkModule, ModuleError, ModuleManifest, ModuleParams};
 use darcbench_protocol::metrics::Direction;
 use darcbench_protocol::Profile;
 
@@ -96,6 +97,8 @@ LINUX MEMORY DIAGNOSTIC:
 
 OUTPUT:
     CSV on stdout, one row per repetition. NDJSON provenance on stderr.
+    A failed memory diagnostic exits with an error. Completed observations
+    appear only in the failed provenance record, never as a complete CSV run.
     Never a score: raw measurements in physical units only.
 ";
 
@@ -106,22 +109,48 @@ struct Options {
     diagnostic: Option<MemoryDiagnostic>,
 }
 
-fn main() -> std::process::ExitCode {
+fn main() -> ExitCode {
     match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(status) => status,
         Err(message) => {
             eprintln!("darcbench-characterise: {message}");
-            std::process::ExitCode::FAILURE
+            ExitCode::FAILURE
         }
     }
 }
 
-fn run() -> Result<(), String> {
+fn provenance(options: &Options, pass: u32, manifest: &ModuleManifest) -> serde_json::Value {
+    serde_json::json!({
+        "label": options.label,
+        "target": TARGET,
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "profile": options.profile.as_str(),
+        "pass": pass,
+        "module": manifest.id.as_str(),
+        "module_version": manifest.version,
+    })
+}
+
+fn record_failure(
+    record: &mut serde_json::Value,
+    diagnostic: MemoryDiagnostic,
+    error: ModuleError,
+) {
+    let (cause, mut context) = error.into_parts();
+    context
+        .entry("diagnostic")
+        .or_insert_with(|| diagnostic.settings());
+    record["context"] = context.into();
+    record["status"] = "failed".into();
+    record["error"] = cause.to_string().into();
+}
+
+fn run() -> Result<ExitCode, String> {
     let Some(options) = parse_args(std::env::args().skip(1))? else {
         print!("{USAGE}");
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     };
-
     let params = ModuleParams::for_profile(options.profile);
     let cpu_mixed = CpuMixed::new();
     let memory_bandwidth = MemoryBandwidth::new();
@@ -150,17 +179,32 @@ fn run() -> Result<(), String> {
         for module in modules {
             let manifest = module.manifest();
             let id = manifest.id.as_str();
+            let mut record = provenance(&options, pass, manifest);
             let output = match options.diagnostic {
-                Some(diagnostic) => memory_bandwidth.characterise(
-                    options.profile,
-                    diagnostic,
-                    effective_memory()?,
-                    &reporter,
-                ),
-                None => module.run(&params, &reporter),
-            }
-            .map_err(|error| format!("`{id}` failed on pass {pass}: {error}"))?;
-
+                Some(diagnostic) => {
+                    let result = effective_memory()
+                        .map_err(ModuleError::Precondition)
+                        .and_then(|bytes| {
+                            memory_bandwidth.characterise(
+                                options.profile,
+                                diagnostic,
+                                bytes,
+                                &reporter,
+                            )
+                        });
+                    match result {
+                        Ok(output) => output,
+                        Err(error) => {
+                            record_failure(&mut record, diagnostic, error);
+                            eprintln!("{record}");
+                            return Ok(ExitCode::FAILURE);
+                        }
+                    }
+                }
+                None => module
+                    .run(&params, &reporter)
+                    .map_err(|error| format!("`{id}` failed on pass {pass}: {error}"))?,
+            };
             for metric in &output.metrics {
                 let direction = match metric.direction {
                     Direction::HigherIsBetter => "higher_is_better",
@@ -190,32 +234,19 @@ fn run() -> Result<(), String> {
                 }
             }
 
-            // Provenance, not results: the calibrated work sizes, the thread
-            // count and the ISA paths this run actually took. Two CSVs with the
-            // same numbers and different calibrations are not the same
-            // measurement, and this is what makes that visible.
-            let provenance = serde_json::json!({
-                "label": options.label,
-                "target": TARGET,
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-                "profile": options.profile.as_str(),
-                "pass": pass,
-                "module": id,
-                "module_version": manifest.version,
-                "warnings": output
-                    .warnings
-                    .iter()
-                    .map(|warning| warning.message.clone())
-                    .collect::<Vec<_>>(),
-                "context": output.context,
-            });
-            eprintln!("{provenance}");
+            record["warnings"] = serde_json::json!(output
+                .warnings
+                .iter()
+                .map(|warning| &warning.message)
+                .collect::<Vec<_>>());
+            record["context"] = output.context.into();
+            eprintln!("{record}");
         }
     }
 
     out.flush()
-        .map_err(|error| format!("flushing stdout: {error}"))
+        .map_err(|error| format!("flushing stdout: {error}"))?;
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(target_os = "linux")]
@@ -360,6 +391,51 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Option<Options>, String> {
         parse_args(args.iter().map(|arg| (*arg).to_string()))
+    }
+
+    #[test]
+    fn failed_diagnostic_provenance_retains_evidence_and_escapes_errors() {
+        let options = parse(&[
+            "--profile",
+            "quick",
+            "--label",
+            "deadline",
+            "--memory-metric",
+            "random_read.single",
+            "--memory-working-set-mib",
+            "64",
+            "--memory-seed",
+            "18446744073709551615",
+        ])
+        .unwrap()
+        .unwrap();
+        let module = MemoryBandwidth::new();
+        for observed in [false, true] {
+            let mut error = ModuleError::Workload("interrupted\nexample".into());
+            if observed {
+                error = error.with_evidence("diagnostic", serde_json::json!({
+                    "completed_samples": [{"rep":0,"warmup":true,"value":20.1,"duration_ms":3000}],
+                }));
+            }
+            let mut record = provenance(&options, 1, module.manifest());
+            record_failure(&mut record, options.diagnostic.unwrap(), error);
+            assert_eq!(record.to_string().lines().count(), 1);
+            assert_eq!(record["label"], "deadline");
+            assert_eq!(record["profile"], "quick");
+            assert_eq!(record["module"], "memory.bandwidth");
+            assert_eq!(record["module_version"], module.manifest().version);
+            assert_eq!(record["status"], "failed");
+            assert_eq!(record["error"], "workload failed: interrupted\nexample");
+            let d = &record["context"]["diagnostic"];
+            if observed {
+                assert_eq!(d["completed_samples"][0]["value"], 20.1);
+            } else {
+                assert_eq!(d["metric"], "random_read.single");
+                assert_eq!(d["working_set_bytes_per_worker"], 64 << 20);
+                assert_eq!(d["seed"], "18446744073709551615");
+                assert!(d.get("probes").is_none());
+            }
+        }
     }
 
     #[test]

@@ -170,6 +170,23 @@ pub fn try_calibrate_confirmed(
     Ok((iterations, probes))
 }
 
+/// Use phase-local numbers for both completed metrics and partial diagnostics.
+/// The first measured repetition is always zero, regardless of the warm-up count.
+pub(crate) fn completed_sample(
+    rep: u32,
+    warmup_reps: u32,
+    value: f64,
+    duration_ms: f64,
+) -> MetricSample {
+    let warmup = rep < warmup_reps;
+    MetricSample {
+        rep: if warmup { rep } else { rep - warmup_reps },
+        warmup,
+        value,
+        duration_ms,
+    }
+}
+
 /// What the repetition loop produced for one metric.
 pub struct RepOutcome {
     /// Every repetition, warm-ups included and flagged.
@@ -341,8 +358,9 @@ impl<'a> Repetitions<'a> {
             if reporter.is_cancelled() {
                 return Err(ModuleError::Cancelled);
             }
-            let warmup = rep < params.warmup_reps;
             let (value, duration_ms) = run_rep(rep)?;
+            let sample = completed_sample(rep, params.warmup_reps, value, duration_ms);
+            let warmup = sample.warmup;
 
             // A warm-up that came in short is expected - caches are still cold.
             // A *measured* repetition that did is a calibration failure, and the
@@ -358,20 +376,7 @@ impl<'a> Repetitions<'a> {
                 });
             }
 
-            samples.push(MetricSample {
-                // Repetition numbers are phase-local. Warm-ups and measured
-                // observations are distinguished by `warmup`; the first
-                // measured observation is always repetition zero, as the
-                // protocol contract promises.
-                rep: if warmup {
-                    rep
-                } else {
-                    rep - params.warmup_reps
-                },
-                value,
-                duration_ms,
-                warmup,
-            });
+            samples.push(sample);
             if !warmup {
                 measured.push(value);
             }
