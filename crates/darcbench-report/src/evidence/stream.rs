@@ -194,7 +194,8 @@ impl Observations<'_> {
                         // withhold a runtime metric after the complete stream
                         // was emitted. No second copy of these values exists.
                         contracts::withheld(m, key).then_some(())?;
-                        let mut iterations = None;
+                        let mut iterations =
+                            super::calibration::runtime_batch(m, key, profile)?.iterations;
                         for i in 0..count {
                             let s = self.header(key, unit, i, i < warmups)?;
                             contracts::runtime_sample(key, s.value, s.duration_ms, &mut iterations)

@@ -47,10 +47,53 @@ pub(super) fn confirmed_kernel(m: &ModuleResult) -> bool {
     )
 }
 
+/// An absent batch leaves the iteration count unknown. The clock then
+/// charges no time for unrecorded probes.
+#[derive(Default)]
+pub(super) struct RuntimeCalibration {
+    pub(super) iterations: Option<f64>,
+    elapsed_ms: f64,
+}
+
+/// A runtime can withhold a metric after the final checksum even when it
+/// has already reported the invocations and committed the calibration.
+pub(super) fn runtime_batch(
+    m: &ModuleResult,
+    key: &str,
+    workload: Profile,
+) -> Option<RuntimeCalibration> {
+    let (count, elapsed_ms) = match (m.module.id.as_str(), m.module.version.as_str(), key) {
+        ("php.runtime", "1.1.0" | "2.0.0", _) if key != "startup.cold" => {
+            super::contracts::php_batch(
+                m.context.get("calibration")?.get(key)?,
+                schedule(workload).2 as f64,
+            )
+        }
+        ("node.runtime", "2.0.0" | "3.0.0", "async.fileio") => {
+            super::contracts::node_batch(m, workload)
+        }
+        _ => return Some(RuntimeCalibration::default()),
+    }?;
+    Some(RuntimeCalibration {
+        iterations: Some(count as f64),
+        elapsed_ms,
+    })
+}
+
 /// Newer kernels commit every probe and the final count. For older versions
 /// an uncapped count proves only that one probe crossed a quarter target.
 pub(crate) fn calibration_floor_ms(m: &ModuleResult, key: &str, workload: Profile) -> Option<f64> {
     let suffix = match (m.module.id.as_str(), m.module.version.as_str()) {
+        ("php.runtime" | "node.runtime", _) => {
+            return Some(runtime_batch(m, key, workload)?.elapsed_ms);
+        }
+        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1") if key == "latency.small_mean" => {
+            let probes = m.context.get("latency_probes")?.as_array()?.len();
+            let phase = schedule(workload).2.max(300);
+            return (1..=5)
+                .contains(&probes)
+                .then_some(phase as f64 * probes as f64);
+        }
         ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => {
             return super::io_validation::storage::calibration_floor_ms(m, key, workload);
         }

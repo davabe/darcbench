@@ -1092,6 +1092,14 @@ mod tests {
                 if matches!(m.module.id.as_str(), "cpu.mixed" | "memory.bandwidth") {
                     // These fixtures use Quick-sized targets, including in Endurance.
                     work_ms += 50.0;
+                } else if m.module.id.as_str() == "php.runtime" && metric.key != "startup.cold" {
+                    // Two 100 ms calibration probes.
+                    work_ms += 200.0;
+                } else if metric.key == "async.fileio" {
+                    work_ms += 100.0;
+                } else if metric.key == "latency.small_mean" {
+                    // Saturated at the first load, stable at the second.
+                    work_ms += 600.0;
                 } else if m.module.id.as_str() == "storage.mixed" {
                     // An uncapped one-operation probe selecting one operation
                     // needs more than 133 1/3 ms at the Quick target.
@@ -1409,6 +1417,27 @@ mod tests {
     }
 
     #[test]
+    fn recorded_service_probes_have_to_fit_before_the_first_invocation() {
+        use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
+        for (id, key) in [
+            ("php.runtime", "json.encode"),
+            ("node.runtime", "async.fileio"),
+            ("web.static", "latency.small_mean"),
+        ] {
+            let b = quick_bundle(fixture(id));
+            signed_replay(b.clone(), &[preflight()]).unwrap();
+            let replay =
+                signed_replay_with(b, &[preflight()], |events| {
+                    let (time, _) = events.iter_mut().find(|(_, event)| {
+                    matches!(event, Event::ModuleSample(s) if s.metric_key == key)
+                }).unwrap();
+                    *time -= 1;
+                });
+            assert_eq!(replay.map(|_| ()), Err(LogError::Attempts), "{id}");
+        }
+    }
+
+    #[test]
     fn a_withheld_runtime_metric_does_not_erase_the_observations() {
         use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
         let mut b = quick_bundle(fixture("php.runtime"));
@@ -1436,18 +1465,29 @@ mod tests {
             signed_replay(b.clone(), &[preflight()]).map(|_| ()),
             Err(LogError::Attempts)
         );
-        signed_replay_with(b, &[preflight()], |events| {
-            let offset = original.last().unwrap().0;
-            for (ms, _) in events
-                .iter_mut()
-                .skip(7)
-                .take_while(|(_, e)| matches!(e, Event::ModuleSample(_)))
-            {
-                *ms += offset;
-            }
-            events.splice(7..7, original);
-        })
-        .unwrap();
+        let replay = |factor| {
+            signed_replay_with(b.clone(), &[preflight()], |events| {
+                let offset = original.last().unwrap().0;
+                for (ms, _) in events
+                    .iter_mut()
+                    .skip(7)
+                    .take_while(|(_, e)| matches!(e, Event::ModuleSample(_)))
+                {
+                    *ms += offset;
+                }
+                let mut series = original.clone();
+                for (_, event) in &mut series {
+                    if let Event::ModuleSample(s) = event {
+                        s.value *= factor;
+                    }
+                }
+                events.splice(7..7, series);
+            })
+            .map(|_| ())
+        };
+        replay(1.0).unwrap();
+        // A constant integer count can still contradict the signed probes.
+        assert_eq!(replay(2.0), Err(LogError::Attempts));
     }
 
     #[test]

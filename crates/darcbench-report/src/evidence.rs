@@ -1188,7 +1188,7 @@ mod contracts {
                 .is_some_and(|v| v["iterations"] == n && v["checksum"] == n * units)
     }
 
-    fn php_batch(trace: &serde_json::Value, target: f64) -> Option<(u64, f64)> {
+    pub(super) fn php_batch(trace: &serde_json::Value, target: f64) -> Option<(u64, f64)> {
         let result = super::confirmed_batch(trace.get("probes")?, target)?;
         (trace.get("iterations_per_rep")?.as_u64()? == result.0).then_some(result)
     }
@@ -1235,71 +1235,63 @@ mod contracts {
     /// the bounded search from the signed probe timings and account for all
     /// scheduled attempts, including failed ones. This is a logical payload
     /// reservation. It cannot establish the physical bytes written by a device.
-    fn node_file_budget(module: &ModuleResult, workload: Profile) -> bool {
-        use serde_json::Value;
+    pub(super) fn node_batch(module: &ModuleResult, workload: Profile) -> Option<(u64, f64)> {
         const CAP: u64 = 8192;
         const PAYLOAD: u64 = 4096;
         let (warm, measured, target) = schedule(workload);
-        let Some(plan) = module.context.get("async_fileio") else {
-            return false;
-        };
-        let Some(probes) = plan["calibration"]
+        let plan = module.context.get("async_fileio")?;
+        let probes = plan["calibration"]
             .as_array()
-            .filter(|p| (1..=14).contains(&p.len()))
-        else {
-            return false;
-        };
+            .filter(|p| (1..=14).contains(&p.len()))?;
         if plan["payload_bytes"] != PAYLOAD || plan["max_ops_per_invocation"] != CAP {
-            return false;
+            return None;
         }
         let mut n = 1_u64;
         let mut probed = 0_u64;
-        let mut elapsed_ms: f64 = module
+        let mut elapsed_ms = 0.0;
+        let target = target as f64;
+        for (index, probe) in probes.iter().enumerate() {
+            let ms = probe["elapsed_ms"]
+                .as_f64()
+                .filter(|ms| ms.is_finite() && *ms > 0.0)?;
+            if probe["iterations"] != n {
+                return None;
+            }
+            probed += n;
+            elapsed_ms += ms;
+            if ms >= target / 4.0 || n == CAP {
+                let selected = ((n as f64 * (target / ms)).round() as u64).clamp(1, CAP);
+                let expected = PAYLOAD * (probed + selected * (warm + measured) as u64);
+                return (index + 1 == probes.len()
+                    && plan["iterations_per_rep"] == selected
+                    && plan["planned_payload_bytes"] == expected)
+                    .then_some((selected, elapsed_ms));
+            }
+            let growth = (target / 4.0 / ms).clamp(2.0, 16.0);
+            n = ((n as f64 * growth) as u64).min(CAP);
+        }
+        None
+    }
+
+    fn node_file_budget(module: &ModuleResult, workload: Profile) -> bool {
+        let Some((selected, probe_ms)) = node_batch(module, workload) else {
+            return false;
+        };
+        let samples_ms: f64 = module
             .metrics
             .iter()
             .flat_map(|m| &m.samples)
             .map(|s| s.duration_ms)
             .sum();
-        let target = target as f64;
-        for (index, probe) in probes.iter().enumerate() {
-            let Some(ms) = probe
-                .get("elapsed_ms")
-                .and_then(Value::as_f64)
-                .filter(|ms| ms.is_finite() && *ms > 0.0)
-            else {
-                return false;
-            };
-            if probe["iterations"] != n {
-                return false;
-            }
-            probed += n;
-            elapsed_ms += ms;
-            if ms >= target / 4.0 || n == CAP {
-                if index + 1 != probes.len() {
-                    return false;
-                }
-                let selected = ((n as f64 * (target / ms)).round() as u64).clamp(1, CAP);
-                let expected = PAYLOAD * (probed + selected * (warm + measured) as u64);
-                return module.duration_ms.is_finite()
-                    && elapsed_ms <= module.duration_ms * (1.0 + 1e-12)
-                    && plan["iterations_per_rep"] == selected
-                    && plan["planned_payload_bytes"] == expected
-                    && module.metric("async.fileio").is_none_or(|m| {
-                        m.samples.iter().all(|s| {
-                            s.value == 0.0
-                                || close_positive(
-                                    s.value * (s.duration_ms / 1000.0),
-                                    selected as f64,
-                                )
-                        })
-                    });
-            }
-            let growth = (target / 4.0 / ms).clamp(2.0, 16.0);
-            n = ((n as f64 * growth) as u64).min(CAP);
-        }
-        false
+        module.duration_ms.is_finite()
+            && probe_ms + samples_ms <= module.duration_ms * (1.0 + 1e-12)
+            && module.metric("async.fileio").is_none_or(|m| {
+                m.samples.iter().all(|s| {
+                    s.value == 0.0
+                        || close_positive(s.value * (s.duration_ms / 1000.0), selected as f64)
+                })
+            })
     }
-
     /// A GET on an empty cache also returns a rate. Require the producer's
     /// exact phase accounting before accepting either hit-rate measurement.
     fn cache_reads(module: &ModuleResult) -> bool {
