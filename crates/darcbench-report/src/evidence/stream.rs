@@ -2,47 +2,70 @@
 //! A harness invocation emits one stream. Derived metrics computed from
 //! those same invocations do not add events.
 
-use darcbench_protocol::{
-    events::{Envelope, Event, ModuleSampleEvent},
-    MetricSample, ModuleResult, Profile,
-};
+use darcbench_protocol::{events::ModuleSampleEvent, MetricSample, ModuleResult, Profile};
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::{contracts, io_validation::web::SHAPES, schedule};
 
+enum Source {
+    Direct,
+    Web,
+    Network,
+    Services(&'static [contracts::Rule]),
+}
+
+fn source(m: &ModuleResult) -> Option<Source> {
+    Some(match (m.module.id.as_str(), m.module.version.as_str()) {
+        ("cpu.mixed", "1.1.1")
+        | ("memory.bandwidth", "3.0.0")
+        | ("storage.mixed", "3.0.0" | "3.1.0") => Source::Direct,
+        ("web.static", "2.0.0") => Source::Web,
+        ("network.transfer", "3.0.0") => Source::Network,
+        (id, version) => Source::Services(contracts::rules(id, version)?),
+    })
+}
+
+/// Bound retained observations using the signed result or its frozen
+/// harness schedule. Never reserve memory from a declared event count.
+pub(crate) fn limit(m: &ModuleResult, profile: Profile) -> Option<usize> {
+    let (warm, measured, _) = schedule(profile);
+    let count = warm + measured;
+    Some(match source(m)? {
+        Source::Direct => m.metrics.iter().map(|metric| metric.samples.len()).sum(),
+        Source::Web => (SHAPES.len() + 1) * count,
+        Source::Network => 3 * count,
+        Source::Services(rules) => {
+            rules
+                .iter()
+                .filter(|r| matches!(r.3, contracts::Observation::Runtime))
+                .count()
+                * count
+        }
+    })
+}
+
 pub(crate) fn matches_attempt(
     result: &ModuleResult,
     profile: Profile,
-    events: &[Envelope],
+    samples: &[ModuleSampleEvent],
 ) -> bool {
-    let mut stream = Observations(events.iter());
-    stream.check(result, profile).is_some() && stream.next().is_none()
+    let Some(source) = source(result) else {
+        // Unknown versions have no frozen stream contract.
+        return true;
+    };
+    let mut stream = Observations(samples.iter());
+    stream.check(source, result, profile).is_some() && stream.0.len() == 0
 }
 
-struct Observations<'a>(std::slice::Iter<'a, Envelope>);
-
-impl<'a> Iterator for Observations<'a> {
-    type Item = &'a ModuleSampleEvent;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.0.find_map(|e| match &e.event {
-            Event::ModuleSample(s) => Some(s),
-            _ => None,
-        })
-    }
-}
+struct Observations<'a>(std::slice::Iter<'a, ModuleSampleEvent>);
 
 impl Observations<'_> {
-    fn check(&mut self, m: &ModuleResult, profile: Profile) -> Option<()> {
-        let id = m.module.id.as_str();
-        let version = m.module.version.as_str();
+    fn check(&mut self, source: Source, m: &ModuleResult, profile: Profile) -> Option<()> {
         let (warmups, measured, _) = schedule(profile);
         let count = warmups + measured;
-        match (id, version) {
-            ("cpu.mixed", "1.1.1")
-            | ("memory.bandwidth", "3.0.0")
-            | ("storage.mixed", "3.0.0" | "3.1.0") => {
+        match source {
+            Source::Direct => {
                 // This includes the complete adaptive batch. The QD1 read
                 // and write invocations also yield derived p99 metrics.
                 for metric in &m.metrics {
@@ -57,14 +80,9 @@ impl Observations<'_> {
                     }
                 }
             }
-            ("web.static", "2.0.0") => self.web(m, count)?,
-            ("network.transfer", "3.0.0") => self.network(m, count)?,
-            _ => {
-                let Some(rules) = contracts::rules(id, version) else {
-                    // Unknown versions have no frozen stream contract.
-                    self.by_ref().for_each(drop);
-                    return Some(());
-                };
+            Source::Web => self.web(m, count)?,
+            Source::Network => self.network(m, count)?,
+            Source::Services(rules) => {
                 // The container-backed workloads do not use the repetition harness.
                 for &(key, unit, _, kind) in rules {
                     if !matches!(kind, contracts::Observation::Runtime) {
@@ -99,7 +117,7 @@ impl Observations<'_> {
         i: usize,
         warmup: bool,
     ) -> Option<&ModuleSampleEvent> {
-        self.next().filter(|s| {
+        self.0.next().filter(|s| {
             s.metric_key == key && s.unit == unit && s.rep as usize == i && s.warmup == warmup
         })
     }
@@ -182,7 +200,7 @@ impl Observations<'_> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::evidence::io_tests::{quick_bundle, result};
+    use crate::evidence::io_tests::result;
     use serde_json::json;
 
     #[test]
@@ -190,7 +208,6 @@ mod tests {
         // Isolate the stream projection from the separate endpoint, timing
         // and transfer budget checks. No external requests are needed.
         let mut m = result("network.transfer", "3.0.0");
-        let b = quick_bundle(m.clone());
         let mut events = Vec::new();
         let mut downloads = json!({});
         for (key, unit) in [
@@ -206,22 +223,15 @@ mod tests {
                     "rep":rep.saturating_sub(1), "warmup":warmup,
                     "value":value, "duration_ms":200.0,
                 }}));
-                events.push(Envelope {
-                    protocol: b.meta.protocol.clone(),
-                    run_id: b.run.run_id.clone(),
-                    seq: events.len() as u64,
-                    mono_ms: events.len() as u64 * 200,
-                    ts: b.run.started_at,
-                    event: Event::ModuleSample(ModuleSampleEvent {
-                        module: m.module.id.clone(),
-                        metric_key: key.into(),
-                        unit: unit.into(),
-                        rep,
-                        warmup,
-                        value,
-                        duration_ms: 200.0,
-                        module_progress: 0.5,
-                    }),
+                events.push(ModuleSampleEvent {
+                    module: m.module.id.clone(),
+                    metric_key: key.into(),
+                    unit: unit.into(),
+                    rep,
+                    warmup,
+                    value,
+                    duration_ms: 200.0,
+                    module_progress: 0.5,
                 });
             }
             if unit == "ms" {
@@ -231,8 +241,9 @@ mod tests {
             }
         }
         m.context.insert("download_attempts".into(), downloads);
-        let replay =
-            |m: &ModuleResult, events: &[Envelope]| matches_attempt(m, Profile::Quick, events);
+        let replay = |m: &ModuleResult, events: &[ModuleSampleEvent]| {
+            matches_attempt(m, Profile::Quick, events)
+        };
         assert!(replay(&m, &events));
         assert!(!replay(&m, &events[..12]));
         let downloads = m

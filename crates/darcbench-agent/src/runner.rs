@@ -2275,7 +2275,7 @@ impl RunManager {
             .digest()
             .map_err(|error| RunError::Internal(format!("digest failed: {error}")))?;
         let html = darcbench_report::html::render(bundle);
-        let expected = crate::evidence_cost::pretty_bytes(bundle)?;
+        let expected = bundle.pretty_json_len()?;
         crate::evidence_cost::ResultsSpace::at(&runs).check_commit(
             expected,
             html.len() as u64,
@@ -2658,7 +2658,7 @@ mod tests {
         let bundle = manager.stored_bundle(&handle.id).unwrap();
         let persisted = manager.run_dir(&handle.id).join("bundle.json");
         assert_eq!(
-            crate::evidence_cost::pretty_bytes(&bundle).unwrap(),
+            bundle.pretty_json_len().unwrap(),
             std::fs::metadata(&persisted).unwrap().len()
         );
         assert_eq!(

@@ -773,6 +773,26 @@ impl Serialize for CanonicalModules<'_> {
 }
 
 impl Bundle {
+    /// Measure the exact formatted JSON without allocating a second bundle.
+    pub fn pretty_json_len(&self) -> std::io::Result<u64> {
+        struct Counter(u64);
+        impl std::io::Write for Counter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0 = self
+                    .0
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(|| std::io::Error::other("JSON byte count overflow"))?;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut counter = Counter(0);
+        serde_json::to_writer_pretty(&mut counter, self).map_err(std::io::Error::other)?;
+        Ok(counter.0)
+    }
+
     /// Resolve comparison facts with the same redaction used when signing.
     pub fn comparison_environment(&self) -> serde_json::Value {
         use darcbench_inventory::redact::{with_policy, RedactionPolicy};
@@ -1472,6 +1492,10 @@ mod tests {
                 if signed {
                     b.sign(&key).unwrap();
                 }
+                assert_eq!(
+                    b.pretty_json_len().unwrap(),
+                    serde_json::to_vec_pretty(&b).unwrap().len() as u64
+                );
                 // Independent reference for the original darcbench.bundle/1
                 // payload, including null for an absent sustained diagnosis.
                 let original = serde_json::json!({

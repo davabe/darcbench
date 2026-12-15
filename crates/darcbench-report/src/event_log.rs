@@ -5,7 +5,9 @@
 //! result itself. They can be cross-checked but their clocks are unsigned.
 
 use darcbench_inventory::TelemetrySnapshot;
-use darcbench_protocol::events::{Envelope, Event, RunCompleted};
+use darcbench_protocol::events::{
+    Envelope, Event, ModuleSampleEvent, PreflightCompleted, RunCompleted,
+};
 use darcbench_protocol::metrics::ModuleStatus;
 use darcbench_protocol::Profile;
 use sha2::{Digest, Sha256};
@@ -16,6 +18,8 @@ use crate::{bundle::COMPARABILITY_CONTEXT_KEY, Bundle, TelemetrySummary};
 pub enum LogError {
     #[error("bundle signature is invalid")]
     Signature,
+    #[error("could not read the event log at line {0}")]
+    Read(usize),
     #[error("invalid event at line {0}")]
     Event(usize),
     #[error("event count differs from the declared prefix and two notifications")]
@@ -44,26 +48,75 @@ pub struct VerifiedLog {
     pub telemetry_recomputed: bool,
 }
 
-/// Verify the stream independently of the run's performance verdict. A
-/// cancelled run, for example, can have a complete and authentic log.
+/// Evidence checked without retaining the events for subsequent replay.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VerifiedSummary {
+    pub events: usize,
+    pub telemetry_recomputed: bool,
+}
+
+/// Check a stream with an optional need for later replay. No events are
+/// returned to callers until the entire signed prefix and terminal pair pass.
 pub fn verify(bundle: &Bundle, raw: &str) -> Result<VerifiedLog, LogError> {
+    let mut events = Vec::new();
+    let summary = check_stream(bundle, raw.as_bytes(), |event| events.push(event))?;
+    Ok(VerifiedLog {
+        events,
+        telemetry_recomputed: summary.telemetry_recomputed,
+    })
+}
+
+/// The CLI needs only a verdict. Retain the telemetry for diagnosis and the
+/// observations from the current attempt. Do not materialise the whole log.
+pub fn verify_reader(
+    bundle: &Bundle,
+    reader: impl std::io::BufRead,
+) -> Result<VerifiedSummary, LogError> {
+    check_stream(bundle, reader, drop)
+}
+
+fn check_stream(
+    bundle: &Bundle,
+    mut reader: impl std::io::BufRead,
+    mut retain: impl FnMut(Envelope),
+) -> Result<VerifiedSummary, LogError> {
     bundle.verify_signature().map_err(|_| LogError::Signature)?;
     let prefix = usize::try_from(bundle.run.event_count).map_err(|_| LogError::Count)?;
     let expected = prefix.checked_add(2).ok_or(LogError::Count)?;
+    if prefix == 0 {
+        return Err(LogError::Count);
+    }
+    let current = bundle.run.workload_profile.is_some();
     let mut digest = Sha256::new();
-    let mut events = Vec::new();
     let mut samples = Vec::new();
+    let mut attempts = Attempts::default();
+    let mut semantic = Ok(());
     let mut previous = 0;
-    for (i, line) in raw.lines().enumerate() {
+    let mut line = Vec::new();
+    let mut encoded = Vec::new();
+    let mut count = 0;
+    loop {
+        line.clear();
+        if reader
+            .read_until(b'\n', &mut line)
+            .map_err(|_| LogError::Read(count + 1))?
+            == 0
+        {
+            break;
+        }
+        let i = count;
         if i >= expected {
             return Err(LogError::Count);
         }
-        let invalid = |_| LogError::Event(i + 1);
+        count += 1;
+        let invalid = |_| LogError::Event(count);
         // Hash every field on the wire before projecting into today's typed
         // event. Unknown or historically omitted fields matter to the digest.
-        let value: serde_json::Value = serde_json::from_str(line).map_err(invalid)?;
+        let value: serde_json::Value = serde_json::from_slice(&line).map_err(invalid)?;
         if i < prefix {
-            digest.update(serde_json::to_vec(&value).map_err(invalid)?);
+            encoded.clear();
+            serde_json::to_writer(&mut encoded, &value).map_err(invalid)?;
+            digest.update(&encoded);
             digest.update(b"\n");
         }
         let event: Envelope = serde_json::from_value(value).map_err(invalid)?;
@@ -72,53 +125,42 @@ pub fn verify(bundle: &Bundle, raw: &str) -> Result<VerifiedLog, LogError> {
             || event.seq != i as u64
             || event.mono_ms < previous
         {
-            return Err(LogError::Event(i + 1));
+            return Err(LogError::Event(count));
         }
         previous = event.mono_ms;
         if let Event::ModuleTelemetry(_) = &event.event {
             // The wire format flattens all fields of a TelemetrySnapshot.
-            samples.push(serde_json::from_str::<TelemetrySnapshot>(line).map_err(invalid)?);
+            let tick = serde_json::from_slice::<TelemetrySnapshot>(&line).map_err(invalid)?;
+            if samples.len() < bundle.telemetry.samples {
+                samples.push(tick);
+            } else if semantic.is_ok() {
+                semantic = Err(LogError::Telemetry);
+            }
         }
-        events.push(event);
+        // Finish checking the wire digest even after a semantic mismatch.
+        // Corruption must never be diagnosed as a validly signed inconsistency.
+        if semantic.is_ok() {
+            if current && i < prefix {
+                semantic = attempts.observe(bundle, &event);
+            }
+            if i >= prefix - 1 {
+                semantic = semantic.and_then(|()| check_end(bundle, &event, i, prefix));
+            }
+        }
+        retain(event);
     }
-    if events.len() != expected || prefix == 0 {
+    if count != expected {
         return Err(LogError::Count);
     }
     if format!("sha256:{}", hex::encode(digest.finalize())) != bundle.run.events_digest {
         return Err(LogError::Digest);
     }
-    let Event::ScoreFinal(score) = &events[prefix - 1].event else {
-        return Err(LogError::Score);
-    };
-    if *score != bundle.scores.to_event(false) {
-        return Err(LogError::Score);
-    }
-    let Event::ReportGenerated(report) = &events[prefix].event else {
-        return Err(LogError::Terminal);
-    };
-    let Event::RunCompleted(end) = &events[prefix + 1].event else {
-        return Err(LogError::Terminal);
-    };
-    if report.bundle_sha256 != bundle.digest().map_err(|_| LogError::Terminal)?
-        || !matches_terminal(bundle, end, prefix + 1, events[prefix + 1].mono_ms)
-    {
-        return Err(LogError::Terminal);
-    }
+    semantic?;
     if samples.len() != bundle.telemetry.samples || !bundle.telemetry_consistent() {
         return Err(LogError::Telemetry);
     }
-    let current = bundle.run.workload_profile.is_some();
     if current {
-        if report.formats != ["json", "html"]
-            || report.bytes
-                != serde_json::to_vec_pretty(bundle)
-                    .map_err(|_| LogError::Terminal)?
-                    .len() as u64
-        {
-            return Err(LogError::Terminal);
-        }
-        check_attempts(bundle, &events[..prefix])?;
-        check_storage_budget(bundle, &events[..prefix])?;
+        attempts.finish(bundle)?;
         let mut summary = TelemetrySummary::from_samples(&samples);
         summary
             .cycle_windows
@@ -136,10 +178,35 @@ pub fn verify(bundle: &Bundle, raw: &str) -> Result<VerifiedLog, LogError> {
             return Err(LogError::Diagnosis);
         }
     }
-    Ok(VerifiedLog {
-        events,
+    Ok(VerifiedSummary {
+        events: count,
         telemetry_recomputed: current,
     })
+}
+
+fn check_end(bundle: &Bundle, event: &Envelope, i: usize, prefix: usize) -> Result<(), LogError> {
+    if i < prefix {
+        return match &event.event {
+            Event::ScoreFinal(score) if *score == bundle.scores.to_event(false) => Ok(()),
+            _ => Err(LogError::Score),
+        };
+    }
+    if i == prefix {
+        let Event::ReportGenerated(report) = &event.event else {
+            return Err(LogError::Terminal);
+        };
+        if report.bundle_sha256 != bundle.digest().map_err(|_| LogError::Terminal)?
+            || (bundle.run.workload_profile.is_some()
+                && (report.formats != ["json", "html"]
+                    || report.bytes != bundle.pretty_json_len().map_err(|_| LogError::Terminal)?))
+        {
+            return Err(LogError::Terminal);
+        }
+    } else if !matches!(&event.event, Event::RunCompleted(end) if matches_terminal(bundle, end, i, event.mono_ms))
+    {
+        return Err(LogError::Terminal);
+    }
+    Ok(())
 }
 
 fn duration_matches(recorded: u64, notified: u64, emitted: u64, legacy: bool) -> bool {
@@ -174,27 +241,36 @@ fn matches_terminal(bundle: &Bundle, end: &RunCompleted, seq: usize, emitted_ms:
         && end.modules_failed as usize == failed
 }
 
-/// Check each attempt in one pass. Only sampler notifications, warnings
-/// and heartbeats may race the agent's sequential lifecycle.
-fn check_attempts(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> {
-    use Event::*;
-    #[derive(Clone, Copy)]
-    enum Stage {
-        Idle,
-        Queued,
-        Preparing,
-        Warmup,
-        Measuring(usize),
-    }
+#[derive(Default, Clone, Copy)]
+enum Stage {
+    #[default]
+    Idle,
+    Queued,
+    Preparing,
+    Warmup,
+    Measuring(u64),
+}
 
-    if !matches!(events.first().map(|e| &e.event), Some(RunCreated(_))) {
-        return Err(LogError::Attempts);
-    }
-    let width = bundle.run.modules.len();
-    let mut completed = 0;
-    let mut ticks = 0;
-    let mut stage = Stage::Idle;
-    for (index, event) in events.iter().enumerate() {
+/// A single sampler can interleave the sequential module lifecycle.
+#[derive(Default)]
+struct Attempts {
+    stage: Stage,
+    completed: usize,
+    ticks: usize,
+    seen_preflight: bool,
+    preflight: Option<PreflightCompleted>,
+    samples: Vec<ModuleSampleEvent>,
+    sample_limit: Option<usize>,
+}
+
+impl Attempts {
+    fn observe(&mut self, bundle: &Bundle, event: &Envelope) -> Result<(), LogError> {
+        use Event::*;
+        if event.seq == 0 && !matches!(&event.event, RunCreated(_)) {
+            return Err(LogError::Attempts);
+        }
+        let width = bundle.run.modules.len();
+        let completed = self.completed;
         let current = bundle.modules.get(completed);
         let positioned = |info: &darcbench_protocol::events::ModuleLifecycle| {
             width != 0
@@ -208,29 +284,50 @@ fn check_attempts(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> 
         let window = current.and_then(|r| bundle.telemetry.cycle_windows.get(r.cycle as usize));
         let matches = match &event.event {
             RunCreated(info) => {
-                index == 0
+                event.seq == 0
                     && info.profile == bundle.run.profile
                     && info.modules == bundle.run.modules
                     && info.environment_digest == bundle.run.environment_digest
                     && info.agent_version == bundle.meta.agent_version
                     && info.scoring_model == bundle.scores.scoring_model
             }
+            PreflightCompleted(info) => {
+                if self.seen_preflight || completed != 0 || !matches!(self.stage, Stage::Idle) {
+                    self.preflight = None;
+                } else {
+                    self.preflight = Some(info.clone());
+                }
+                self.seen_preflight = true;
+                true
+            }
             ModuleQueued(info)
             | ModulePreparing(info)
             | ModuleWarmup(info)
             | ModuleStarted(info) => {
-                stage = match (&event.event, stage) {
+                self.stage = match (&event.event, self.stage) {
                     (ModuleQueued(_), Stage::Idle) => {
                         // There is one sampler. It pushes each point before
                         // emitting its event and only then starts another.
-                        if window.is_some_and(|w| w.start > ticks + 1) {
+                        if window.is_some_and(|w| w.start > self.ticks + 1) {
                             return Err(LogError::Telemetry);
                         }
                         Stage::Queued
                     }
                     (ModulePreparing(_), Stage::Queued) => Stage::Preparing,
                     (ModuleWarmup(_), Stage::Preparing) => Stage::Warmup,
-                    (ModuleStarted(_), Stage::Warmup) => Stage::Measuring(index),
+                    (ModuleStarted(_), Stage::Warmup) => {
+                        self.sample_limit = current
+                            .filter(|r| {
+                                matches!(r.status, ModuleStatus::Completed | ModuleStatus::Degraded)
+                            })
+                            .and_then(|r| {
+                                crate::evidence::stream::limit(
+                                    r,
+                                    bundle.run.workload_profile.unwrap_or(bundle.run.profile),
+                                )
+                            });
+                        Stage::Measuring(event.mono_ms)
+                    }
                     _ => return Err(LogError::Attempts),
                 };
                 positioned(info)
@@ -238,7 +335,13 @@ fn check_attempts(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> 
             ModuleSample(sample) => {
                 // A failed or cancelled attempt may still have streamed a
                 // partial series. Keep that evidence inside its own attempt.
-                matches!(stage, Stage::Measuring(_))
+                if let Some(limit) = self.sample_limit {
+                    if self.samples.len() >= limit {
+                        return Err(LogError::Attempts);
+                    }
+                    self.samples.push(sample.clone());
+                }
+                matches!(self.stage, Stage::Measuring(_))
                     && current.is_some_and(|r| r.module.id == sample.module)
                     && sample.value.is_finite()
                     && sample.value >= 0.0
@@ -247,15 +350,15 @@ fn check_attempts(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> 
                     && (0.0..=1.0).contains(&sample.module_progress)
             }
             ModuleCompleted(_) | ModuleFailed(_) | ModuleCancelled(_) => {
-                let (Stage::Measuring(start), Some(result)) = (stage, current) else {
+                let (Stage::Measuring(start), Some(result)) = (self.stage, current) else {
                     return Err(LogError::Attempts);
                 };
-                if window.is_some_and(|w| w.end < ticks) {
+                if window.is_some_and(|w| w.end < self.ticks) {
                     return Err(LogError::Telemetry);
                 }
                 // The attempt starts after module.started and finishes before
                 // this envelope. Both envelope clocks truncate to whole ms.
-                let elapsed = event.mono_ms - events[start].mono_ms;
+                let elapsed = event.mono_ms - start;
                 if !(0.0..=elapsed as f64 + 1.0).contains(&result.duration_ms) {
                     return Err(LogError::Attempts);
                 }
@@ -271,7 +374,7 @@ fn check_attempts(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> 
                             && crate::evidence::stream::matches_attempt(
                                 result,
                                 bundle.run.workload_profile.unwrap_or(bundle.run.profile),
-                                &events[start + 1..index],
+                                &self.samples,
                             )
                     }
                     ModuleFailed(info) => {
@@ -284,32 +387,40 @@ fn check_attempts(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> 
                     }
                     _ => false,
                 };
-                completed += 1;
-                stage = Stage::Idle;
+                self.completed += 1;
+                self.samples.clear();
+                self.stage = Stage::Idle;
                 valid
             }
             ModuleTelemetry(_) => {
-                ticks += 1;
+                self.ticks += 1;
                 true
             }
-            ScoreFinal(_) => index + 1 == events.len() && event.mono_ms <= bundle.run.duration_ms,
+            ScoreFinal(_) => {
+                event.seq.checked_add(1) == Some(bundle.run.event_count)
+                    && event.mono_ms <= bundle.run.duration_ms
+            }
             RunCompleted(_) | ReportGenerated(_) | RunInvalidated(_) => false,
             _ => true,
         };
-        if !matches {
+        matches.then_some(()).ok_or(LogError::Attempts)
+    }
+
+    fn finish(self, bundle: &Bundle) -> Result<(), LogError> {
+        if !matches!(self.stage, Stage::Idle) || self.completed != bundle.modules.len() {
             return Err(LogError::Attempts);
         }
+        check_storage_budget(bundle, self.preflight.as_ref())
     }
-    if !matches!(stage, Stage::Idle) || completed != bundle.modules.len() {
-        return Err(LogError::Attempts);
-    }
-    Ok(())
 }
 
 /// Storage v3 is the sole writer in the current Endurance catalogue. The
 /// signed preflight records the fixture footprint once and the logical write
 /// budget across all projected passes. A bundle alone lacks this prefix.
-fn check_storage_budget(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> {
+fn check_storage_budget(
+    bundle: &Bundle,
+    preflight: Option<&PreflightCompleted>,
+) -> Result<(), LogError> {
     let windows = &bundle.telemetry.cycle_windows;
     let run = &bundle.run;
     if windows.is_empty() || run.workload_profile != Some(Profile::Endurance) {
@@ -320,19 +431,9 @@ fn check_storage_budget(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogE
     }) else {
         return Ok(());
     };
-    let mut checks = events.iter().filter_map(|e| match &e.event {
-        Event::PreflightCompleted(p) => Some((e.seq, p)),
-        _ => None,
-    });
-    let (seq, preflight) = checks.next().ok_or(LogError::StorageBudget)?;
+    let preflight = preflight.ok_or(LogError::StorageBudget)?;
     let fixture = preflight.estimated_bytes_written;
-    if !preflight.passed
-        || checks.next().is_some()
-        || events
-            .iter()
-            .any(|e| e.seq < seq && matches!(e.event, Event::ModuleStarted(_)))
-        || !crate::evidence::valid_storage_fixture(fixture)
-    {
+    if !preflight.passed || !crate::evidence::valid_storage_fixture(fixture) {
         return Err(LogError::StorageBudget);
     }
 
@@ -455,10 +556,30 @@ mod tests {
     }
 
     fn signed_replay_with(
-        mut b: Bundle,
+        b: Bundle,
         checks: &[PreflightCompleted],
         mutate: impl FnOnce(&mut Vec<(u64, Event)>),
     ) -> Result<VerifiedLog, LogError> {
+        let (b, raw) = signed_stream(b, checks, mutate);
+        let replay = verify(&b, &raw);
+        let reader = std::io::BufReader::with_capacity(113, raw.as_bytes());
+        let streamed = verify_reader(&b, reader);
+        assert_eq!(
+            streamed
+                .as_ref()
+                .map(|s| (s.events, s.telemetry_recomputed)),
+            replay
+                .as_ref()
+                .map(|r| (r.events.len(), r.telemetry_recomputed)),
+        );
+        replay
+    }
+
+    fn signed_stream(
+        mut b: Bundle,
+        checks: &[PreflightCompleted],
+        mutate: impl FnOnce(&mut Vec<(u64, Event)>),
+    ) -> (Bundle, String) {
         b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
         let mut events = vec![(
             0,
@@ -606,7 +727,41 @@ mod tests {
                 modules_failed,
             }),
         );
-        verify(&b, &raw)
+        (b, raw)
+    }
+
+    #[test]
+    fn verification_requires_a_clean_end_of_stream() {
+        use std::io::{self, BufReader, Read};
+        struct Unreadable;
+        impl Read for Unreadable {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("synthetic read failure"))
+            }
+        }
+        let (b, raw) = signed_stream(endurance_bundle(2), &[preflight()], |_| {});
+        let summary = verify_reader(&b, raw.as_bytes()).unwrap();
+        for bytes in [
+            raw.trim_end().as_bytes(),
+            raw.replace('\n', "\r\n").as_bytes(),
+        ] {
+            assert_eq!(
+                verify_reader(&b, BufReader::with_capacity(7, bytes)).unwrap(),
+                summary
+            );
+        }
+        let broken = BufReader::new(raw.as_bytes().chain(Unreadable));
+        assert_eq!(
+            verify_reader(&b, broken),
+            Err(LogError::Read(summary.events + 1))
+        );
+        let late = BufReader::new(raw.as_bytes().chain(&b"{}"[..]));
+        assert_eq!(verify_reader(&b, late), Err(LogError::Count));
+        let truncated = raw.trim_end().rsplit_once('\n').unwrap().0;
+        assert_eq!(
+            verify_reader(&b, truncated.as_bytes()),
+            Err(LogError::Count)
+        );
     }
 
     #[test]

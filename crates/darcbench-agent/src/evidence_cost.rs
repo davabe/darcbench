@@ -98,23 +98,6 @@ impl ResultsSpace {
     }
 }
 
-/// Measure the exact formatted JSON without allocating a second bundle.
-pub(crate) fn pretty_bytes(bundle: &darcbench_report::Bundle) -> std::io::Result<u64> {
-    struct Counter(u64);
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(bytes.len() as u64);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut counter = Counter(0);
-    serde_json::to_writer_pretty(&mut counter, bundle).map_err(std::io::Error::other)?;
-    Ok(counter.0)
-}
-
 impl EvidencePlan {
     pub(crate) fn new(ids: &[ModuleId], registry: &Registry, params: &ModuleParams) -> Self {
         let mut plan = Self::default();

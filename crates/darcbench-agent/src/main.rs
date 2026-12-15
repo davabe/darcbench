@@ -1379,11 +1379,15 @@ fn verify(
     let bundle: darcbench_report::Bundle = serde_json::from_str(&raw)
         .with_context(|| format!("{} is not a valid bundle", path.display()))?;
 
+    drop(raw);
     let outcome = verify_offline(&bundle);
     let log = if let Some(events) = events {
-        let raw = std::fs::read_to_string(events)
+        let file = std::fs::File::open(events)
             .with_context(|| format!("could not read {}", events.display()))?;
-        Some(darcbench_report::event_log::verify(&bundle, &raw))
+        Some(darcbench_report::event_log::verify_reader(
+            &bundle,
+            std::io::BufReader::new(file),
+        ))
     } else {
         None
     };
@@ -1413,7 +1417,7 @@ fn verify(
                 "event_log": log.as_ref().map(|result| match result {
                     Ok(log) => serde_json::json!({
                         "consistent": true,
-                        "events": log.events.len(),
+                        "events": log.events,
                         "signed_prefix": bundle.run.event_count,
                         "telemetry_recomputed": log.telemetry_recomputed,
                     }),
