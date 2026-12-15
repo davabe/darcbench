@@ -210,7 +210,8 @@ pub enum WarningCode {
     ContainerScoped,
     /// A module-declared validation check failed.
     ValidationFailed,
-    /// The load generator, not the system under test, was the bottleneck.
+    /// The phase missed its dispatch or completion target. The cause may
+    /// involve the generator, the service, or resources shared by both.
     GeneratorSaturated,
     /// Something the module wants a human to read, with no automated meaning.
     Informational,

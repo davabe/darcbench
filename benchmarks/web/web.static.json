@@ -37,7 +37,7 @@
   "generator": {
     "capacity": "closed-loop: connections loop flat out and the module reports what the origin served. The right tool for a capacity question, and it produces no latency distribution for coordinated omission to distort.",
     "latency": "The first open-model probe targets 25% of small-object capacity. Up to five probes halve the rate on saturation. Each latency starts at its scheduled arrival. Every phase discloses the offered rate and whether the generator kept up.",
-    "saturation": "schedule slip, rate shortfall or connection starvation each emit GeneratorSaturated, which degrades the result. Generator CPU is recorded as context rather than used as the criterion; see docs/adr/0012-load-generation.md.",
+    "saturation": "Late pickups, mean dispatch delay or a shortfall in successful requests trigger GeneratorSaturated. Process CPU includes the loopback origin. It provides context and does not determine saturation.",
     "connections": "Capacity uses the effective thread count clamped to [2, 64]. Latency uses twice that count. New TLS connections disable session resumption.",
     "phase_request_limit": 1048576
   },

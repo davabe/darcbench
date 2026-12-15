@@ -49,24 +49,13 @@
 //! begins. Publishing only the first is how a benchmark reports a tail latency
 //! that no user has ever observed.
 //!
-//! # Why saturation is decided by the schedule, not by CPU
+//! # Load integrity
 //!
-//! The methodology asks for generator-side CPU utilisation as the saturation
-//! signal. This module records it - see [`LoadOutcome::generator_cpu_pct`] -
-//! but does not decide on it, because CPU is a proxy for the thing and the
-//! thing is directly observable: *did the generator issue the load it promised,
-//! on time?*
-//!
-//! A generator can be far from CPU-bound and still fall behind, on a system
-//! whose connections are all waiting; and it can be near its CPU ceiling and
-//! still hold the schedule perfectly. Deciding on the proxy would produce both
-//! errors. Missing the schedule cannot be argued with: if request 40,000 went
-//! out two seconds late, no latency recorded after it describes the load the
-//! run claims to have offered.
-//!
-//! CPU is still recorded, and it is what tells an operator *why* a saturated
-//! run saturated - whether to raise the concurrency, or to reach for the
-//! external-generator mode.
+//! The classifier checks whether workers picked up requests on time,
+//! mean dispatch delay and the fraction of scheduled requests that
+//! completed successfully. A failure can originate at either end.
+//! Process CPU includes the origin in a loopback run and cannot identify
+//! the cause. Report it alongside schedule and completion counts.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -176,20 +165,16 @@ pub enum Saturation {
     None,
     /// Requests went out materially later than they were due.
     ///
-    /// The direct evidence that the injector, not the target, was the
-    /// bottleneck. Everything measured after the slip began describes a load
-    /// the run did not actually offer.
+    /// Dispatch delay alone does not locate the source of contention.
     ScheduleSlip,
     /// Fewer requests were completed than the plan owed.
     ///
     /// Distinct from a slip: a run can hold its per-request schedule and still
     /// finish short, when the target stops answering at all.
     RateShortfall,
-    /// Every worker was busy every time a request came due.
-    ///
-    /// The concurrency bound, not the machine, decided the offered load. The
-    /// result describes `workers` concurrent clients rather than the rate that
-    /// was asked for.
+    /// More than 5% of arrivals were already late when a worker picked
+    /// them up. This historical variant name predates the distinction
+    /// between late pickup and observed connection occupancy.
     AllWorkersBusy,
 }
 
@@ -199,15 +184,10 @@ impl Saturation {
     }
 }
 
-/// Fraction by which the achieved rate may fall short of the plan before the
-/// run is declared saturated.
-///
-/// Five percent. A schedule executed by an OS scheduler will never be exact,
-/// and a bound tight enough to catch every millisecond would fail every run on
-/// a busy machine; a bound loose enough to tolerate a tenth of the load would
-/// not be a bound. Five percent is comfortably outside scheduler jitter at the
-/// rates these modules use and comfortably inside the point where a latency
-/// distribution starts describing a different experiment.
+/// A measured phase degrades if more than five percent of scheduled
+/// requests fail or the fraction of late pickups exceeds the same bound.
+/// This fraction counts arrivals, irrespective of time spent draining
+/// the backlog after the planned window.
 const RATE_SHORTFALL_TOLERANCE: f64 = 0.05;
 
 /// Mean lateness, as a multiple of the inter-request period, above which the
@@ -267,54 +247,36 @@ pub struct LoadOutcome {
     pub slip_ms: Vec<f64>,
     /// Requests actually completed per second over the measured window.
     pub achieved_rate_per_s: f64,
-    /// CPU the agent process consumed during the phase, as a percentage of one
-    /// core. Above `100 * cores` is impossible; near it means the injector had
-    /// no headroom left.
-    ///
-    /// Recorded as context, not as the saturation criterion - see the module
-    /// documentation for why.
+    /// CPU of the entire agent process as a percentage of one core.
+    /// This includes the origin for an in-process experiment.
     pub generator_cpu_pct: f64,
-    /// Times the generator wanted a worker and every one was busy.
+    /// Pickups later than both the inter-arrival period and the noise floor.
     pub worker_starvation: u64,
     pub saturation: Saturation,
 }
 
 impl LoadOutcome {
-    /// The warning a saturated run must carry, if it is saturated.
-    ///
-    /// [`WarningCode::GeneratorSaturated`] is in the degrading set, so this is
-    /// what makes the methodology's rule - *"emit `GeneratorSaturated`, which
-    /// invalidates the result, if the injector runs out of headroom"* - hold
-    /// mechanically rather than by a module remembering to check.
+    /// Report the measured condition. Target rejections can produce the
+    /// same completion shortfall as a client-side limit.
     pub fn warning(&self, metric_key: Option<String>) -> Option<Warning> {
         let detail = match self.saturation {
             Saturation::None => return None,
             Saturation::ScheduleSlip => format!(
-                "requests went out {:.1} ms late on average against a {:.2} ms schedule, so the \
-                 load offered after the backlog began is not the load this run claims",
+                "Mean dispatch delay was {:.1} ms.",
                 mean(&self.slip_ms),
-                1000.0 / self.achieved_rate_per_s.max(f64::MIN_POSITIVE),
             ),
-            Saturation::RateShortfall => format!(
-                "the generator completed {:.0} of the {} requests it owed ({:.0}/s achieved)",
-                self.completed as f64, self.scheduled, self.achieved_rate_per_s,
-            ),
+            Saturation::RateShortfall => "Fewer than 95% of scheduled requests succeeded.".into(),
             Saturation::AllWorkersBusy => format!(
-                "every connection was busy on {} occasions when a request came due, so the \
-                 concurrency limit and not the machine decided the offered load",
+                "Workers picked up {} arrivals late. Check connection concurrency and scheduling delays.",
                 self.worker_starvation,
             ),
         };
         Some(Warning {
             code: WarningCode::GeneratorSaturated,
             message: format!(
-                "The load generator, not the system under test, was the bottleneck: {detail}. The \
-                 measurements are kept as evidence and the result is degraded, because a latency \
-                 distribution recorded while the injector could not keep up describes the \
-                 injector. Generator CPU during the phase was {:.0}% of one core. Raising the \
-                 connection count may help; a machine that outruns a local injector needs the \
-                 external-generator mode.",
-                self.generator_cpu_pct,
+                "{detail} Of {} scheduled requests, {} succeeded and {} failed. Process CPU was \
+                 {:.1}% of one core. The phase is degraded. These observations cannot locate the bottleneck.",
+                self.scheduled, self.completed, self.errors, self.generator_cpu_pct,
             ),
             metric_key,
         })
@@ -625,14 +587,8 @@ pub(crate) fn run_until(
 
 /// Decides whether the generator kept its promise.
 ///
-/// Ordered most-specific first, so the warning names the thing that actually
-/// went wrong rather than the most general symptom it caused. A generator that
-/// ran out of workers also slips and also falls short; saying "every connection
-/// was busy" tells an operator to raise the connection count, and saying "the
-/// rate fell short" does not.
+/// Preserve the original precedence when more than one threshold fires.
 fn classify(outcome: &LoadOutcome, plan: &LoadPlan) -> Saturation {
-    // A single starvation event is one unlucky scheduling moment. Starving on a
-    // material share of the schedule is the bound binding.
     if outcome.worker_starvation as f64 > outcome.scheduled as f64 * RATE_SHORTFALL_TOLERANCE {
         return Saturation::AllWorkersBusy;
     }
@@ -956,9 +912,7 @@ mod tests {
         assert!(mean(&slow_outcome.service_ms) > mean(&fast_outcome.service_ms) * 3.0);
     }
 
-    /// The concurrency bound binding is its own diagnosis, because its remedy
-    /// is different: raise the connection count rather than reach for another
-    /// machine.
+    /// A single worker with a long request time cannot keep this schedule.
     #[test]
     fn running_out_of_workers_is_reported_as_such() {
         let target = FixedLatency::new(Duration::from_millis(40));
@@ -998,6 +952,26 @@ mod tests {
         );
         assert_eq!(outcome.error_examples.len(), 3, "kept, and bounded");
         assert_eq!(outcome.error_examples[0], "connection refused");
+        let warning = outcome.warning(None).unwrap();
+        assert!(warning.message.contains("20 failed"), "{}", warning.message);
+        assert!(!warning.message.contains("was the bottleneck"));
+    }
+
+    #[test]
+    fn schedule_slip_does_not_infer_the_planned_period_from_completed_requests() {
+        let target = FixedLatency::new(Duration::ZERO);
+        let mut outcome = run(&target, &plan(50.0, 100, 1)).unwrap();
+        // A classifier can report slip before rate shortfall, even when
+        // every request failed. No completion rate defines the schedule.
+        outcome.saturation = Saturation::ScheduleSlip;
+        outcome.slip_ms = vec![30.0; 5];
+        outcome.achieved_rate_per_s = 0.0;
+        outcome.completed = 0;
+        outcome.errors = outcome.scheduled;
+        let message = outcome.warning(None).unwrap().message;
+        assert!(message.contains("30.0 ms"), "{message}");
+        assert!(!message.contains("inf"), "{message}");
+        assert!(message.contains("Process CPU"), "{message}");
     }
 
     /// Degenerate plans must not produce a division by zero or an empty
