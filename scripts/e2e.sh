@@ -467,8 +467,9 @@ credential='$STATE/dashboard.token'
 with os.fdopen(os.open(credential,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w') as f:
     print(secret,file=f)
 for options,env in [(['--json'],dict(os.environ,DARCBENCH_TOKEN=secret)),(['--token-file',credential],os.environ)]:
+    # An unbuffered readline keeps subsequent lines available to communicate.
     with subprocess.Popen([os.environ['DARCBENCH_BIN'],'serve','--port','$PORT',*options],
-            env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as service:
+            env=env,bufsize=0,stdout=subprocess.PIPE,stderr=subprocess.PIPE) as service:
         try:
             assert select.select([service.stdout],[],[],45)[0], 'startup timeout'
             line=service.stdout.readline()
@@ -482,7 +483,7 @@ for options,env in [(['--json'],dict(os.environ,DARCBENCH_TOKEN=secret)),(['--to
         finally:
             service.terminate()
             rest,err=service.communicate(timeout=45)
-        assert service.returncode==0 and secret.encode() not in rest+err
+        assert service.returncode==0 and secret.encode() not in line+rest and secret.encode() not in err
 os.unlink(credential)
 "
 "$BIN" serve --port "$PORT" --json > "$STATE/serve.json" &
