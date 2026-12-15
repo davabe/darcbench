@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
   workflow_call:
+    outputs:
+      aarch64:
+        description: SHA-256 of the archive tested on arm64
+        value: ${{ jobs.candidate.outputs.aarch64 }}
+      x86_64:
+        description: SHA-256 of the archive tested on x86-64
+        value: ${{ jobs.candidate.outputs.x86_64 }}
     inputs:
       release:
         type: boolean
@@ -148,7 +155,7 @@ jobs:
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22
+          node-version: 24.20.0
           # Release builds consume this dashboard directly. Keep them cache-free.
           cache: ${{ !inputs.release && 'pnpm' || '' }}
           cache-dependency-path: apps/web/pnpm-lock.yaml
@@ -184,6 +191,11 @@ jobs:
       - name: Test
         working-directory: apps/web
         run: pnpm test
+
+      - name: Compare the rebuilt assets and the bundled package inventory
+        run: |
+          node apps/web/scripts/distribution.mjs > "$RUNNER_TEMP/web-components.json"
+          cmp distribution/web-components.json "$RUNNER_TEMP/web-components.json"
 
       - name: Audit dashboard dependencies
         working-directory: apps/web
@@ -300,6 +312,8 @@ jobs:
   docs:
     name: Documentation
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.metadata.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -311,9 +325,155 @@ jobs:
       - name: Every documented path exists
         run: ./scripts/check-links.sh
       - name: Validate prerelease metadata before tagging
+        id: metadata
+        env:
+          RELEASE: ${{ inputs.release }}
         run: |
           python3 -I scripts/test-release-notes.py
           version="$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-          if [[ "$version" == *-* ]]; then
-            ./scripts/release-notes.sh "$version" --check-workspace >/dev/null
+          if [[ "$version" == *-* || "$RELEASE" == true ]]; then
+            ./scripts/release-notes.sh --check-workspace -- "$version" >/dev/null
+            echo "version=$version" >> "$GITHUB_OUTPUT"
           fi
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: [docs, web]
+    if: needs.docs.outputs.version != ''
+    defaults:
+      run:
+        shell: bash
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: true
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.docs.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      # Embed the dashboard built and checked by this run.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: web-dist
+          path: apps/web/dist
+
+      - name: Build the pinned static binary
+        run: |
+          test -s apps/web/dist/index.html
+          test -s apps/web/dist/assets/app.js
+          test -s apps/web/dist/assets/index.css
+          test -z "$(find apps/web/dist -type l -print -quit)"
+          rustup show
+          ./scripts/build-static.sh --target "$TARGET"
+
+      - name: Package the static agent and verify its inventory
+        run: |
+          ./scripts/package-static.sh build "$TARGET" "$VERSION" dist
+          python3 -I scripts/test-distribution.py "$TARGET" "$VERSION" dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.binary.sha256
+          if-no-files-found: error
+
+  native:
+    name: Test the archive (${{ matrix.target }})
+    needs: [docs, build]
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.docs.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: package-${{ matrix.target }}
+          path: incoming
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: web-dist
+          path: apps/web/dist
+
+      - name: Reconstruct the archive before executing the extracted binary
+        run: |
+          ./scripts/package-static.sh verify "$TARGET" "$VERSION" dist incoming
+          echo "DARCBENCH_BIN=$GITHUB_WORKSPACE/dist/darcbench-v$VERSION-$TARGET/darcbench" >> "$GITHUB_ENV"
+
+      - name: Check version, embedded dashboard and model
+        run: |
+          [[ "$("$DARCBENCH_BIN" --version)" == "darcbench $VERSION" ]]
+          status=0
+          "$DARCBENCH_BIN" doctor --json --home "$RUNNER_TEMP/darcbench-home" > doctor.json || status=$?
+          [[ "$status" == 0 || "$status" == 2 ]]
+          jq -e --arg version "$VERSION" \
+            '.agent_version == $version and .ui_bundled == true and .scoring_calibrated == false' \
+            doctor.json > /dev/null
+      - name: Exercise the shipped agent end to end
+        run: |
+          ./scripts/check-manifests.sh
+          DARCBENCH_EXPECTED_TARGET="$TARGET" ./scripts/e2e.sh --require-dashboard
+
+      - name: Record the native test for this target
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tested-${{ matrix.target }}
+          path: dist/${{ matrix.target }}.sha256
+          if-no-files-found: error
+
+  candidate:
+    name: Assemble tested archives
+    needs: [docs, native]
+    runs-on: ubuntu-24.04
+    outputs:
+      aarch64: ${{ steps.digests.outputs.aarch64 }}
+      x86_64: ${{ steps.digests.outputs.x86_64 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: package-*
+          path: inputs
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: tested-*
+          path: inputs
+      - name: Require both matching native test records
+        id: digests
+        shell: bash
+        env:
+          VERSION: ${{ needs.docs.outputs.version }}
+        run: |
+          ./scripts/assemble-candidate.sh "$VERSION" inputs dist
+          for arch in aarch64 x86_64; do
+            hash="$(sha256sum < "dist/darcbench-v$VERSION-$arch-unknown-linux-musl.tar.gz" | cut -d' ' -f1)"
+            echo "$arch=$hash" >> "$GITHUB_OUTPUT"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: candidate-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error

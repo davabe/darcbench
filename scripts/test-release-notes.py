@@ -57,6 +57,15 @@ Historical `memory.bandwidth@1.2.3`
                 self.assertEqual(failure.returncode, 2)
                 self.assertIn(reason, failure.stderr)
 
+    def test_tag_suffixes_are_positional_even_when_they_look_like_options(self):
+        body = "`cpu.mixed@1.2.3` and `memory.bandwidth@1.2.3`"
+        for version in ("--help", "-h", "--", "-", "", "1.0.0-rc.1+metadata", "1.0.0-01"):
+            with self.subTest(version=version):
+                failure = self.check_notes(body, "--check-workspace", "--", version)
+                self.assertEqual(failure.returncode, 2)
+        valid = self.check_notes(body, "--check-workspace", "--", "1.0.0-rc.1")
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

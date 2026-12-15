@@ -65,7 +65,7 @@ jobs:
           [[ "$tag" == v* ]] || { echo "::error::Expected a v-prefixed release tag."; exit 1; }
           version="${tag#v}"
           # The script checks SemVer before tag values enter outputs or commands.
-          ./scripts/release-notes.sh "$version" --check-workspace > changes.md
+          ./scripts/release-notes.sh --check-workspace -- "$version" > changes.md
           existing="$(git rev-parse -q --verify "refs/tags/$tag^{commit}" || true)"
           create_tag=false
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -z "$existing" ]]; then
@@ -106,128 +106,12 @@ jobs:
     with:
       release: true
 
-  build:
-    name: Build (${{ matrix.target }})
-    needs: [verify, checks]
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: true
-      matrix:
-        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
-    env:
-      TARGET: ${{ matrix.target }}
-      VERSION: ${{ needs.verify.outputs.version }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      # The reusable workflow builds and tests this dashboard once, without
-      # restoring a dependency cache for a release.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: web-dist
-          path: apps/web/dist
-
-      - name: Build the pinned static binary
-        run: |
-          test -s apps/web/dist/index.html
-          test -s apps/web/dist/assets/app.js
-          test -s apps/web/dist/assets/index.css
-          test -z "$(find apps/web/dist -type l -print -quit)"
-          rustup show
-          ./scripts/build-static.sh --target "$TARGET"
-
-      - name: Package the binary and record its digest
-        env:
-          DARCBENCH_BIN: target/${{ matrix.target }}/release/darcbench
-        run: &package |
-          export LC_ALL=C
-          umask 022
-          name="darcbench-v$VERSION-$TARGET"
-          mkdir dist
-          install -d -m 0755 "dist/$name"
-          install -m 0755 "$DARCBENCH_BIN" "dist/$name/darcbench"
-          install -m 0644 LICENSE README.md CHANGELOG.md "dist/$name/"
-          mtime="$(git log -1 --format=%ct)"
-          tar --format=ustar --sort=name --mtime="@$mtime" --owner=0 --group=0 --numeric-owner \
-              -C dist -cf - "$name" | gzip -n -9 > "dist/$name.tar.gz"
-          (cd dist && sha256sum "$name/darcbench" > "$name.binary.sha256")
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: package-${{ matrix.target }}
-          path: |
-            dist/*.tar.gz
-            dist/*.binary.sha256
-          if-no-files-found: error
-
-  native:
-    name: Test the archive (${{ matrix.target }})
-    needs: [verify, build]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            runner: ubuntu-24.04
-          - target: aarch64-unknown-linux-musl
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    outputs:
-      x86_64: ${{ steps.check.outputs.x86_64 }}
-      aarch64: ${{ steps.check.outputs.aarch64 }}
-    env:
-      TARGET: ${{ matrix.target }}
-      VERSION: ${{ needs.verify.outputs.version }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: package-${{ matrix.target }}
-          path: incoming
-
-      - name: Read only the expected archived binary
-        run: |
-          name="darcbench-v$VERSION-$TARGET"
-          bin="$RUNNER_TEMP/darcbench"
-          tar -xOzf "incoming/$name.tar.gz" -- "$name/darcbench" > "$bin"
-          chmod 0755 "$bin"
-          echo "DARCBENCH_BIN=$bin" >> "$GITHUB_ENV"
-
-      # Repack independently from the binary bytes and the checked-out docs.
-      # Comparing the archive also checks paths, file types, modes and ordering.
-      - name: Reconstruct the deterministic package
-        run: *package
-
-      - name: Check package bytes, version, embedded dashboard and model
-        id: check
-        run: |
-          name="darcbench-v$VERSION-$TARGET"
-          cmp "incoming/$name.tar.gz" "dist/$name.tar.gz"
-          cmp "incoming/$name.binary.sha256" "dist/$name.binary.sha256"
-          digest="$(sha256sum < "dist/$name.tar.gz" | cut -d' ' -f1)"
-          echo "${TARGET%%-*}=$digest" >> "$GITHUB_OUTPUT"
-          [[ "$("$DARCBENCH_BIN" --version)" == "darcbench $VERSION" ]]
-          status=0
-          "$DARCBENCH_BIN" doctor --json --home "$RUNNER_TEMP/darcbench-home" > doctor.json || status=$?
-          [[ "$status" == 0 || "$status" == 2 ]]
-          jq -e --arg version "$VERSION" \
-            '.agent_version == $version and .ui_bundled == true and .scoring_calibrated == false' \
-            doctor.json > /dev/null
-      - name: Exercise the shipped agent end to end
-        run: |
-          ./scripts/check-manifests.sh
-          DARCBENCH_EXPECTED_TARGET="$TARGET" ./scripts/e2e.sh --require-dashboard
-
   # All compilation, execution of repository code and native testing happen on
   # separate read-only runners. This job has no checkout and runs no binaries
   # from the artifacts.
   publish:
     name: Attest and publish
-    needs: [verify, native]
+    needs: [verify, checks]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -251,17 +135,21 @@ jobs:
       - name: Verify the recorded binary digests and prepare an exact asset set
         env:
           NOTES_SHA256: ${{ needs.verify.outputs.notes_sha256 }}
-          TESTED_X86_64: ${{ needs.native.outputs.x86_64 }}
-          TESTED_AARCH64: ${{ needs.native.outputs.aarch64 }}
+          TESTED_X86_64: ${{ needs.checks.outputs.x86_64 }}
+          TESTED_AARCH64: ${{ needs.checks.outputs.aarch64 }}
         run: |
           export LC_ALL=C
           printf '%s  notes/notes.md\n' "$NOTES_SHA256" | sha256sum --strict --check -
+          [[ "$TESTED_X86_64" =~ ^[0-9a-f]{64}$ && "$TESTED_AARCH64" =~ ^[0-9a-f]{64}$ ]]
           mkdir dist
           for target in aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
             name="darcbench-v$VERSION-$target"
             package="packages/package-$target"
             archive="$name.tar.gz"
             install -m 0644 "$package/$archive" "dist/$archive"
+            tested="$TESTED_AARCH64"
+            if [[ "$target" == x86_64-* ]]; then tested="$TESTED_X86_64"; fi
+            printf '%s  dist/%s\n' "$tested" "$archive" | sha256sum --strict --check -
             # Compare the digest of the archived bytes with the original bare
             # binary digest. Never interpret a downloaded line as a file path.
             hash="$(tar -xOzf "dist/$archive" -- "$name/darcbench" | sha256sum | cut -d' ' -f1)"
@@ -269,9 +157,6 @@ jobs:
             printf 'sha256:%s  %s/darcbench\n' "$hash" "$name" >> dist/AGENT-BUILD-HASHES
           done
           cd dist || exit 1
-          printf '%s  darcbench-v%s-%s-unknown-linux-musl.tar.gz\n' \
-            "$TESTED_X86_64" "$VERSION" x86_64 "$TESTED_AARCH64" "$VERSION" aarch64 \
-            | sha256sum --strict --check -
           sha256sum -- *.tar.gz AGENT-BUILD-HASHES > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
 
