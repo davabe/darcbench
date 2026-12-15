@@ -79,7 +79,7 @@ use crate::module::{
 };
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "2.1.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -423,6 +423,7 @@ impl DatabaseCache {
                 repetition_policy: RepetitionPolicy::Fixed,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
+                    crate::container::LIMITS_REQUIREMENT.into(),
                     "Docker on /var/run/docker.sock or local Podman, with Valkey preloaded by digest".into(),
                     // The ceiling the isolation tier applies, not what a
                     // 10,000-key cache needs, which is a rounding error beside
@@ -448,6 +449,7 @@ impl DatabaseCache {
                     "An image that is not pinned to a digest is not run at all.".into(),
                 ],
                 limitations: vec![
+                    "The service counters include the Valkey client, setup and readiness. Memory peak covers the entire container lifetime.".into(),
                     "There is no latency-under-load metric. redis-benchmark is closed-loop and \
                      has no rate limiter, so its p50/p95/p99 columns are percentiles of an \
                      experiment where offered load fell whenever the server slowed. They are \
@@ -488,6 +490,7 @@ impl DatabaseCache {
                     "save".into(),
                     "io_threads".into(),
                     "data_directory_is_tmpfs".into(),
+                    "sandbox".into(),
                 ],
                 stability_cv_bound: 0.15,
             },
@@ -598,7 +601,10 @@ impl BenchmarkModule for DatabaseCache {
         // password here would protect nothing and would be one more value in
         // an argument vector.
         let sandbox = Sandbox::launch(&runtime, image, runtime.id(), &[]).map_err(not_measured)?;
-        let outcome = self.measure(&sandbox);
+        let outcome = self.measure(&sandbox).and_then(|mut output| {
+            sandbox.record_resources(IMAGE_KEY, &mut output)?;
+            Ok(output)
+        });
         drop(sandbox);
         runtime.finish(outcome)
     }

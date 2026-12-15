@@ -95,7 +95,7 @@ use crate::module::{
 use crate::wordpress_fixture::{Fixture, FixtureSize, FIXTURE_VERSION};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.2";
+pub const VERSION: &str = "1.1.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -454,6 +454,7 @@ impl WordpressSite {
                 repetition_policy: RepetitionPolicy::Fixed,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
+                    crate::container::LIMITS_REQUIREMENT.into(),
                     "Docker on /var/run/docker.sock (Engine 28+ for published ports) or local Podman, with MariaDB, WordPress and WP-CLI preloaded by digest".into(),
                     "3 GiB of free memory for MariaDB, WordPress and one simultaneous WP-CLI container"
                         .into(),
@@ -490,6 +491,7 @@ impl WordpressSite {
                         .into(),
                 ],
                 limitations: vec![
+                    "The MariaDB and WordPress counters cover separate, overlapping service windows. They include setup and readiness and exclude WP-CLI processes.".into(),
                     "WordPress blocks external HTTP through WP_HTTP_BLOCK_EXTERNAL. Its private bridge supports host port publishing and does not enforce an outbound firewall.".into(),
                     "NO page cache and NO object cache are installed, and every figure here is \
                      what WordPress costs when it actually renders. docs/BENCHMARK-METHODOLOGY.md \
@@ -543,6 +545,7 @@ impl WordpressSite {
                     "page_cache".into(),
                     "opcache".into(),
                     "theme".into(),
+                    "sandbox".into(),
                 ],
                 stability_cv_bound: 0.2,
             },
@@ -654,7 +657,7 @@ impl WordpressSite {
             format!("MARIADB_DATABASE={DB_NAME}"),
             format!("MARIADB_USER={DB_USER}"),
         ];
-        let _database = Sandbox::launch_with(
+        let database = Sandbox::launch_with(
             runtime,
             images.database,
             run_id,
@@ -712,7 +715,7 @@ impl WordpressSite {
         }
         let cold = self.cold_request(address, &imported)?;
 
-        self.measure(
+        let mut output = self.measure(
             runtime,
             images,
             run_id,
@@ -723,7 +726,10 @@ impl WordpressSite {
             imported,
             &admin_password,
             reporter,
-        )
+        )?;
+        web.record_resources(WP_IMAGE_KEY, &mut output)?;
+        database.record_resources(DB_IMAGE_KEY, &mut output)?;
+        Ok(output)
     }
 
     /// The first request the site ever serves, timed, and checked.

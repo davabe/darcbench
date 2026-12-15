@@ -73,7 +73,7 @@ use crate::module::{
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.2";
+pub const VERSION: &str = "2.0.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -283,6 +283,7 @@ impl DeploymentContainer {
                 repetition_policy: RepetitionPolicy::Fixed,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
+                    crate::container::LIMITS_REQUIREMENT.into(),
                     "Docker on /var/run/docker.sock (Engine 28+ for published ports) or local Podman, with BusyBox for the startup and health phases preloaded by digest".into(),
                     "1 GiB of free memory for the startup and health containers, run one at a time".into(),
                     "About 72 MiB of free space in the daemon's storage and the scratch directory"
@@ -312,6 +313,7 @@ impl DeploymentContainer {
                         .into(),
                 ],
                 limitations: vec![
+                    "An untimed limits probe starts the same local BusyBox image before startup and health. Every timed container is new. Image pages may already be cached.".into(),
                     "Startup and health are measured against BusyBox rather than an application \
                      image, so they describe what the runtime costs and not what any particular \
                      application costs to boot. A real service adds its own start-up on top, and \
@@ -347,6 +349,7 @@ impl DeploymentContainer {
                     "storage_driver".into(),
                     "context_bytes".into(),
                     "layers".into(),
+                    "sandbox".into(),
                 ],
                 stability_cv_bound: 0.20,
             },

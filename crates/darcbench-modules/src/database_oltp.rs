@@ -113,7 +113,7 @@ use crate::module::{
 };
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "2.1.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -635,6 +635,7 @@ impl DatabaseOltp {
                 repetition_policy: RepetitionPolicy::Fixed,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
+                    crate::container::LIMITS_REQUIREMENT.into(),
                     "Docker on /var/run/docker.sock or local Podman, with PostgreSQL preloaded by digest".into(),
                     // 1 GiB, and it really is resident: the data directory is a
                     // tmpfs, so the dataset is in RAM rather than on a disk the
@@ -671,6 +672,7 @@ impl DatabaseOltp {
                         .into(),
                 ],
                 limitations: vec![
+                    "The service counters include pgbench, setup and readiness. Memory peak covers the entire container lifetime.".into(),
                     "pgbench shares the container with PostgreSQL, so the client competes with the server for CPU time.".into(),
                     "The estimated p95 uses mean + 1.645 times standard deviation. The separate observed percentiles include scheduling delay. Transaction logging on tmpfs adds overhead.".into(),
                     "The data directory is a tmpfs. The WAL is written and fsynced, but to RAM, \
@@ -702,6 +704,7 @@ impl DatabaseOltp {
                     "wal_level".into(),
                     "data_directory_is_tmpfs".into(),
                     "latency_sampling".into(),
+                    "sandbox".into(),
                 ],
                 stability_cv_bound: 0.15,
             },
@@ -834,7 +837,10 @@ impl BenchmarkModule for DatabaseOltp {
         ];
         let sandbox = Sandbox::launch(&runtime, image, runtime.id(), &env).map_err(not_measured)?;
 
-        let outcome = self.measure(&sandbox);
+        let outcome = self.measure(&sandbox).and_then(|mut output| {
+            sandbox.record_resources(IMAGE_KEY, &mut output)?;
+            Ok(output)
+        });
         drop(sandbox);
         runtime.finish(outcome)
     }

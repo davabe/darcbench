@@ -26,6 +26,25 @@ pub(super) fn bundle(output: ModuleOutput) -> Bundle {
     bundle.run.modules = vec![module.module.clone()];
     module.duration_ms = 99_000.0;
     module.context = output.context;
+    module.context.insert(
+        "sandbox".into(),
+        json!({
+            "engine": "docker", "version": "29.1.3",
+            "limits": {"memory_controller": "v2", "memory_bytes": 1073741824,
+                       "swap_bytes": 0, "pids": 512}
+        }),
+    );
+    let counters = json!({
+        "memory_current_bytes": 12, "memory_peak_bytes": 16, "memory_max_events": 0,
+        "oom_kills": 0, "pids_max_events": 0, "cpu_usage_us": 5,
+        "cpu_throttled_us": null, "cpu_throttled_periods": null
+    });
+    module.context.insert(
+        "service_cgroups".into(),
+        json!({
+            "postgres": { "interval_us": 95000000, "before": counters, "after": counters }
+        }),
+    );
     module.metrics = output.metrics;
     module.warnings = output.warnings;
     module.status = if module.warnings.iter().any(|w| w.code.degrades_result()) {
@@ -159,6 +178,16 @@ fn credible_summaries_do_not_excuse_missing_or_changed_observations() {
         ("/read.latency_mean.phase/trace/rows/0/2", json!(11000)),
         ("/read.latency_mean.phase/trace/rows/0/3", json!(3)),
         ("/latency_sampling", json!("service_time")),
+        ("/sandbox/limits/pids", json!(513)),
+        ("/sandbox/limits/memory_bytes", json!(2048)),
+        ("/sandbox/limits/swap_bytes", json!(1)),
+        ("/sandbox/engine", json!("remote")),
+        ("/service_cgroups/postgres/interval_us", json!(120000000)),
+        ("/service_cgroups/postgres/after", json!(null)),
+        ("/service_cgroups/postgres/after/cpu_usage_us", json!(1)),
+        ("/service_cgroups/postgres/after/oom_kills", json!(1)),
+        ("/service_cgroups/postgres/after/pids_max_events", json!(1)),
+        ("/service_cgroups/postgres/after/cpu_throttled_us", json!(0)),
     ] {
         let mut changed = b.clone();
         let mut context = json!(changed.modules[0].context);
@@ -166,4 +195,37 @@ fn credible_summaries_do_not_excuse_missing_or_changed_observations() {
         changed.modules[0].context = serde_json::from_value(context).unwrap();
         assert!(!accepts(&changed), "{path}");
     }
+}
+
+#[test]
+fn a_missing_final_snapshot_requires_a_service_warning_and_degraded_status() {
+    let mut b = simulated(100, 2, true);
+    b.modules[0].context["service_cgroups"]["postgres"]["after"] = json!(null);
+    assert!(!accepts(&b));
+    b.modules[0].warnings.push(Warning {
+        code: WarningCode::ValidationFailed,
+        message: "postgres cgroup observation failed. Service stopped.".into(),
+        metric_key: None,
+    });
+    b.modules[0].status = ModuleStatus::Degraded;
+    assert!(accepts(&b));
+    b.modules[0].warnings.last_mut().unwrap().message = "unrelated failure".into();
+    assert!(!accepts(&b));
+}
+
+#[test]
+fn the_historical_pgbench_contract_does_not_invent_missing_sandbox_evidence() {
+    let mut b = simulated(100, 2, true);
+    let m = &mut b.modules[0];
+    m.context.remove("service_cgroups");
+    m.context.remove("sandbox");
+    assert!(!accepts(&b));
+    let m = &mut b.modules[0];
+    m.module.version = "2.0.0".into();
+    b.run.modules[0] = m.module.clone();
+    assert!(!accepts(&b));
+    b.modules[0]
+        .context
+        .insert("workload_version".into(), json!("2.0.0"));
+    assert!(accepts(&b));
 }

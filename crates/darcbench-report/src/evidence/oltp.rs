@@ -25,10 +25,12 @@ pub(super) fn comparability(version: &str) -> Option<&'static [&'static str]> {
         "wal_level",
         "data_directory_is_tmpfs",
         "latency_sampling",
+        "sandbox",
     ];
     match version {
         "1.0.1" | "1.0.2" => Some(&KEYS[..8]),
-        "2.0.0" => Some(KEYS),
+        "2.0.0" => Some(&KEYS[..9]),
+        "2.1.0" => Some(KEYS),
         _ => None,
     }
 }
@@ -60,7 +62,7 @@ pub(super) fn rules(version: &str) -> Option<&'static [Rule]> {
     ];
     match version {
         "1.0.1" | "1.0.2" => Some(&ALL[..6]),
-        "2.0.0" => Some(ALL),
+        "2.0.0" | "2.1.0" => Some(ALL),
         _ => None,
     }
 }
@@ -181,7 +183,7 @@ type Issue = (&'static str, &'static str);
 
 pub(super) fn check(module: &ModuleResult) -> Result<(), Issue> {
     for (key, expected) in [
-        ("workload_version", "2.0.0"),
+        ("workload_version", module.module.version.as_str()),
         ("scale_factor", "10"),
         ("latency_sampling", "pgbench17_scheduled_us_nearest_rank_v1"),
     ] {

@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
 
+mod counters;
+pub use counters::ContainerCounters;
+
 /// The memory controller version determines what the swap bound means.
 /// The PID controller can live on a separate hierarchy on a hybrid host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +54,7 @@ impl ContainerLimits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ContainerCgroup {
     pub limits: ContainerLimits,
+    pub counters: ContainerCounters,
 }
 
 impl ContainerCgroup {
@@ -66,10 +70,21 @@ impl ContainerCgroup {
         let memory = layout.visible("memory")?.ok_or_else(invalid)?;
         let pids = layout.visible("pids")?.ok_or_else(invalid)?;
         let limits = inspect(&memory, &pids, id, control)?;
+        let cpu = layout
+            .visible("cpu")
+            .ok()
+            .flatten()
+            .filter(|tree| belongs_to(tree, id));
+        let accounting = layout
+            .visible("cpuacct")
+            .ok()
+            .flatten()
+            .filter(|tree| belongs_to(tree, id));
+        let counters = counters::read(&memory, &pids, cpu.as_ref(), accounting.as_ref(), control)?;
         if std::fs::read_to_string(path)? != layout.membership {
             return Err(invalid());
         }
-        Ok(Self { limits })
+        Ok(Self { limits, counters })
     }
 }
 

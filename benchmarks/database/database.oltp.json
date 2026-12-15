@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "database.oltp",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "title": "Transactional database",
   "purpose": "Measure transactional throughput and latency against a PostgreSQL instance this agent creates in a container and destroys when the module ends - never against a database already on this machine.",
   "category": "database",
@@ -14,6 +14,7 @@
     "note": "The server and the load tool both come from the pinned image. pgbench is run through container::Sandbox::exec with a fixed argument vector, so no database driver exists in this workspace and nothing on the host is involved. See docs/adr/0006-module-isolation.md."
   },
   "dependencies": [
+    "Local process and cgroup visibility, with memory, swap and PID controls available for container launches",
     "Docker on /var/run/docker.sock or local Podman, with PostgreSQL preloaded by digest",
     "1 GiB of free memory for the sandboxed database, including its dataset, which is held in a tmpfs rather than on disk"
   ],
@@ -175,9 +176,11 @@
     "synchronous_commit",
     "wal_level",
     "data_directory_is_tmpfs",
-    "latency_sampling"
+    "latency_sampling",
+    "sandbox"
   ],
   "limitations": [
+    "The service counters include pgbench, setup and readiness. Memory peak covers the entire container lifetime.",
     "pgbench shares the container with PostgreSQL, so the client competes with the server for CPU time.",
     "The estimated p95 uses mean + 1.645 times standard deviation. The separate observed percentiles include scheduling delay. Transaction logging on tmpfs adds overhead.",
     "The data directory is a tmpfs. The WAL is written and fsynced, but to RAM, so these figures describe the server and the CPU rather than the disk. storage.mixed is where the disk is measured.",

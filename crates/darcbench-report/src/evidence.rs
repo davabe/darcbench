@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 
 mod oltp;
+mod sandbox;
 pub(crate) mod stream;
 
 use darcbench_protocol::{
@@ -171,28 +172,44 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "agent.build_target",
             "threads",
         ],
-        ("database.cache", "2.0.0") => &[
-            "valkey_image",
-            "valkey_version",
-            "clients",
-            "value_bytes",
-            "keyspace",
-            "preloaded_keys",
-            "requests_per_command",
-            "pipeline_depth",
-            "appendonly",
-            "save",
-            "io_threads",
-            "data_directory_is_tmpfs",
-        ],
+        ("database.cache", "2.0.0" | "2.1.0") => {
+            const KEYS: &[&str] = &[
+                "valkey_image",
+                "valkey_version",
+                "clients",
+                "value_bytes",
+                "keyspace",
+                "preloaded_keys",
+                "requests_per_command",
+                "pipeline_depth",
+                "appendonly",
+                "save",
+                "io_threads",
+                "data_directory_is_tmpfs",
+                "sandbox",
+            ];
+            if version == "2.0.0" {
+                &KEYS[..12]
+            } else {
+                KEYS
+            }
+        }
         ("database.oltp", _) => oltp::comparability(version)?,
-        ("deployment.container", "1.0.1" | "1.0.2") => &[
-            "runtime",
-            "runtime_version",
-            "storage_driver",
-            "context_bytes",
-            "layers",
-        ],
+        ("deployment.container", "1.0.1" | "1.0.2" | "2.0.0") => {
+            const KEYS: &[&str] = &[
+                "runtime",
+                "runtime_version",
+                "storage_driver",
+                "context_bytes",
+                "layers",
+                "sandbox",
+            ];
+            if version == "2.0.0" {
+                KEYS
+            } else {
+                &KEYS[..5]
+            }
+        }
         ("memory.bandwidth", "3.0.0") => &[
             "module.version",
             "platform.architecture",
@@ -260,19 +277,27 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "measured_reps",
             "latency_load_share",
         ],
-        ("wordpress.site", "1.0.1" | "1.0.2") => &[
-            "wordpress_image",
-            "wordpress_version",
-            "php_version",
-            "mariadb_image",
-            "mariadb_version",
-            "fixture_version",
-            "fixture_checksum",
-            "object_cache",
-            "page_cache",
-            "opcache",
-            "theme",
-        ],
+        ("wordpress.site", "1.0.1" | "1.0.2" | "1.1.0") => {
+            const KEYS: &[&str] = &[
+                "wordpress_image",
+                "wordpress_version",
+                "php_version",
+                "mariadb_image",
+                "mariadb_version",
+                "fixture_version",
+                "fixture_checksum",
+                "object_cache",
+                "page_cache",
+                "opcache",
+                "theme",
+                "sandbox",
+            ];
+            if version == "1.1.0" {
+                KEYS
+            } else {
+                &KEYS[..11]
+            }
+        }
         _ => return None,
     };
     Some(keys)
@@ -548,7 +573,7 @@ fn check(
                 contracts::check(module, module_index, workload, rules)?;
                 match (id, version) {
                     ("network.transfer", "3.0.0") => network_v3::check(module, workload),
-                    ("database.oltp", "2.0.0") => oltp::check(module),
+                    ("database.oltp", "2.0.0" | "2.1.0") => oltp::check(module),
                     _ => Ok(()),
                 }
             }
@@ -629,7 +654,7 @@ mod contracts {
     pub(super) fn rules(id: &str, version: &str) -> Option<&'static [Rule]> {
         use Direction::{HigherIsBetter as Higher, LowerIsBetter as Lower};
         let rules: &'static [Rule] = match (id, version) {
-            ("database.cache", "1.0.1" | "2.0.0") => &[
+            ("database.cache", "1.0.1" | "2.0.0" | "2.1.0") => &[
                 ("get.throughput", "ops/s", Higher, Single),
                 ("set.throughput", "ops/s", Higher, Single),
                 ("incr.throughput", "ops/s", Higher, Single),
@@ -638,7 +663,7 @@ mod contracts {
                 ("roundtrip.unloaded_max", "ms", Lower, Single),
             ],
             ("database.oltp", _) => super::oltp::rules(version)?,
-            ("deployment.container", "1.0.1" | "1.0.2") => &[
+            ("deployment.container", "1.0.1" | "1.0.2" | "2.0.0") => &[
                 ("build.uncached", "s", Lower, Single),
                 ("build.cached", "s", Lower, Single),
                 ("cache.speedup", "x", Higher, Single),
@@ -674,7 +699,7 @@ mod contracts {
                 ("hash.password", "ops/s", Higher, Runtime),
                 ("startup.cold", "ms", Lower, Runtime),
             ],
-            ("wordpress.site", "1.0.1" | "1.0.2") => &[
+            ("wordpress.site", "1.0.1" | "1.0.2" | "1.1.0") => &[
                 ("origin.cold", "ms", Lower, Single),
                 ("origin.warm", "ms", Lower, Duration(9)),
                 ("database.archive", "ms", Lower, Duration(9)),
@@ -1074,7 +1099,10 @@ mod contracts {
                 return Err(issue(i, "samples"));
             }
         }
-        if (id, version) == ("database.cache", "2.0.0") && !cache_reads(module) {
+        if !super::sandbox::consistent(module) {
+            return Err(issue(0, "context.sandbox"));
+        }
+        if matches!((id, version), ("database.cache", "2.0.0" | "2.1.0")) && !cache_reads(module) {
             return Err(issue(0, "context.read_phases"));
         }
         if matches!(

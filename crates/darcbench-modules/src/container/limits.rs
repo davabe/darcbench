@@ -5,7 +5,10 @@ use super::{
     common_args, container_name, sandbox_memory_budget_bytes, ContainerError, Image, Mode, Runtime,
     Sandbox, OWNER_KEY, TASK_LIMIT,
 };
-use darcbench_inventory::{ContainerCgroup, ContainerLimits};
+use crate::module::{ModuleError, ModuleOutput};
+use darcbench_inventory::{ContainerCgroup, ContainerCounters, ContainerLimits};
+use darcbench_protocol::metrics::{Warning, WarningCode};
+use serde_json::json;
 
 fn probe_args(image: &Image, owner: &str, name: &str) -> Result<Vec<String>, ContainerError> {
     let mut args = common_args(image, owner, name, Mode::Detached);
@@ -50,6 +53,45 @@ impl Runtime<'_> {
 }
 
 impl Sandbox<'_> {
+    /// Include readiness, setup, any clients executed inside this service
+    /// and final disclosure. Both inspections are outside metric timers.
+    pub(crate) fn record_resources(
+        &self,
+        role: &'static str,
+        output: &mut ModuleOutput,
+    ) -> Result<(), ModuleError> {
+        let (start, before) = self.service_start.ok_or(ContainerError::UnverifiedLimits)?;
+        let after = match self.checked_cgroup() {
+            Ok(snapshot) => Some(snapshot.counters),
+            Err(error) if self.runtime.is_cancelled() => return Err(error.into()),
+            Err(_) => None,
+        };
+        let interval_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        let services = output
+            .context
+            .entry("service_cgroups")
+            .or_insert_with(|| json!({}));
+        let services = services
+            .as_object_mut()
+            .ok_or_else(|| ModuleError::Workload("invalid service resource context".into()))?;
+        services.insert(
+            role.into(),
+            json!({
+                "interval_us": interval_us,
+                "before": before,
+                "after": after,
+            }),
+        );
+        if let Some(reason) = observation_issue(before, after) {
+            output.warnings.push(Warning {
+                code: WarningCode::ValidationFailed,
+                metric_key: None,
+                message: format!("{role} cgroup observation failed. {reason}"),
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn checked_cgroup(&self) -> Result<ContainerCgroup, ContainerError> {
         let template = format!(
             "{} {{{{index .Config.Labels \"{OWNER_KEY}\"}}}} {{{{.State.Pid}}}}",
@@ -77,6 +119,42 @@ impl Sandbox<'_> {
         }
         Ok(scope)
     }
+}
+
+fn observation_issue(
+    before: ContainerCounters,
+    after: Option<ContainerCounters>,
+) -> Option<&'static str> {
+    let Some(after) = after else {
+        return Some("Could not confirm the final limits and counters.");
+    };
+    if [before, after]
+        .iter()
+        .any(|s| s.oom_kills.is_some_and(|n| n > 0) || s.pids_max_events.is_some_and(|n| n > 0))
+    {
+        return Some("The kernel reported an OOM kill or a rejected task creation.");
+    }
+    // Gauges such as memory.current can fall during normal operation.
+    let cumulative = |s: ContainerCounters| {
+        [
+            s.cpu_usage_us,
+            s.cpu_throttled_us,
+            s.cpu_throttled_periods,
+            s.memory_max_events,
+            s.oom_kills,
+            s.pids_max_events,
+        ]
+    };
+    if cumulative(before)
+        .into_iter()
+        .zip(cumulative(after))
+        .any(|(first, last)| {
+            first.is_some() != last.is_some() || first.zip(last).is_some_and(|(a, b)| b < a)
+        })
+    {
+        return Some("Cumulative counters reset or changed availability.");
+    }
+    None
 }
 
 fn inspected_pid(line: &str, id: &str, owner: &str) -> Option<u32> {
@@ -113,6 +191,51 @@ mod tests {
                             ]
                 }))
             );
+        }
+    }
+
+    #[test]
+    fn pressure_and_partial_windows_are_retained_with_a_warning() {
+        let before = ContainerCounters {
+            memory_current_bytes: 1_024,
+            memory_peak_bytes: Some(2_048),
+            memory_max_events: Some(1),
+            oom_kills: Some(0),
+            pids_max_events: Some(0),
+            cpu_usage_us: Some(3),
+            cpu_throttled_us: None,
+            cpu_throttled_periods: None,
+        };
+        let after = ContainerCounters {
+            memory_current_bytes: 100,
+            cpu_usage_us: Some(5),
+            ..before
+        };
+        assert_eq!(observation_issue(before, Some(after)), None);
+        assert!(observation_issue(before, None).is_some());
+        for changed in [
+            ContainerCounters {
+                cpu_usage_us: Some(1),
+                ..after
+            },
+            ContainerCounters {
+                cpu_usage_us: None,
+                ..after
+            },
+            ContainerCounters {
+                cpu_throttled_us: Some(0),
+                ..after
+            },
+            ContainerCounters {
+                pids_max_events: Some(1),
+                ..after
+            },
+            ContainerCounters {
+                oom_kills: Some(1),
+                ..after
+            },
+        ] {
+            assert!(observation_issue(before, Some(changed)).is_some());
         }
     }
 

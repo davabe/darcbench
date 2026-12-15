@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "wordpress.site",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "title": "WordPress site",
   "purpose": "Measure what a WordPress page costs on this machine - cold, warm, an archive and the admin dashboard - against a WordPress and MariaDB this agent creates in containers and destroys when the module ends.",
   "category": "web",
@@ -14,6 +14,7 @@
     "note": "The only module that runs somebody else's application. Everywhere else DARCBench supplies the workload, because a run against the operator's software measures their configuration; here the question is how WordPress runs on this machine and there is no proxy for WordPress."
   },
   "dependencies": [
+    "Local process and cgroup visibility, with memory, swap and PID controls available for container launches",
     "Docker on /var/run/docker.sock (Engine 28+ for published ports) or local Podman, with MariaDB, WordPress and WP-CLI preloaded by digest",
     "3 GiB of free memory for MariaDB, WordPress and one simultaneous WP-CLI container",
     "About 350 MB in the container runtime's storage for the WordPress volume"
@@ -125,9 +126,11 @@
     "object_cache",
     "page_cache",
     "opcache",
-    "theme"
+    "theme",
+    "sandbox"
   ],
   "limitations": [
+    "The MariaDB and WordPress counters cover separate, overlapping service windows. They include setup and readiness and exclude WP-CLI processes.",
     "WordPress blocks external HTTP through WP_HTTP_BLOCK_EXTERNAL. Its private bridge supports host port publishing and does not enforce an outbound firewall.",
     "NO page cache and NO object cache are installed, and every figure here is what WordPress costs when it actually renders. docs/BENCHMARK-METHODOLOGY.md requires that disclosure because a cached and an uncached number differ by two orders of magnitude and both are honest until somebody puts them in one table.",
     "`origin.cold` and `origin.warm` are NOT a cached-versus-uncached pair. What differs between them is PHP's opcode cache and the database's buffer pool; both are pages WordPress built from scratch.",

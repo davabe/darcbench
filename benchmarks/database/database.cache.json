@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "database.cache",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "title": "In-memory cache",
   "purpose": "Measure key-value throughput against a Valkey instance this agent creates in a container and destroys when the module ends - never against a cache already on this machine.",
   "category": "database",
@@ -14,6 +14,7 @@
     "note": "The server and both measurement tools come from the pinned image, run through container::Sandbox::exec with fixed argument vectors. No RESP client exists in this workspace and nothing on the host is involved."
   },
   "dependencies": [
+    "Local process and cgroup visibility, with memory, swap and PID controls available for container launches",
     "Docker on /var/run/docker.sock or local Podman, with Valkey preloaded by digest",
     "1 GiB of free memory, which is the sandbox's ceiling rather than what this workload uses"
   ],
@@ -126,9 +127,11 @@
     "appendonly",
     "save",
     "io_threads",
-    "data_directory_is_tmpfs"
+    "data_directory_is_tmpfs",
+    "sandbox"
   ],
   "limitations": [
+    "The service counters include the Valkey client, setup and readiness. Memory peak covers the entire container lifetime.",
     "There is no latency-under-load metric. redis-benchmark is closed-loop and has no rate limiter, so its p50/p95/p99 columns are percentiles of an experiment where offered load fell whenever the server slowed. They are parsed by nothing here and published nowhere.",
     "`roundtrip.unloaded_*` is measured on an otherwise idle server. It is a floor under every cache hit, not a distribution, and the metric key says `unloaded` so it cannot be read as one.",
     "redis-benchmark shares the container with the server, so its CPU is CPU the server did not get. Every figure here is a floor.",

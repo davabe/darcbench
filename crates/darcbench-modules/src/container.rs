@@ -91,6 +91,7 @@ const RUNTIMES: &[&str] = &[
 
 const OWNER_KEY: &str = "com.getdarc.darcbench.run";
 const TASK_LIMIT: u64 = 512;
+pub(crate) const LIMITS_REQUIREMENT: &str = "Local process and cgroup visibility, with memory, swap and PID controls available for container launches";
 
 /// Tmpfs size for the service's data directory.
 ///
@@ -870,6 +871,19 @@ impl<'a> Runtime<'a> {
         }
         match outcome {
             Ok(_) if self.is_cancelled() => Err(ModuleError::Cancelled),
+            Ok(mut output) => {
+                if let Some(limits) = self.session.checked_limits.get() {
+                    output.context.insert(
+                        "sandbox".into(),
+                        serde_json::json!({
+                            "engine": if self.podman() { "podman" } else { "docker" },
+                            "version": self.server_version,
+                            "limits": limits,
+                        }),
+                    );
+                }
+                Ok(output)
+            }
             other => other,
         }
     }
@@ -1575,6 +1589,7 @@ pub struct Ephemeral<'a> {
 /// A running, isolated service. Drop verifies ownership and attempts removal.
 pub struct Sandbox<'a> {
     runtime: Runtime<'a>,
+    service_start: Option<(Instant, darcbench_inventory::ContainerCounters)>,
     id: String,
     address: Option<SocketAddr>,
     ready_probe: &'static [&'static str],
@@ -1605,8 +1620,12 @@ impl<'a> Sandbox<'a> {
         run_id: &str,
         options: &Launch<'_>,
     ) -> Result<Self, ContainerError> {
-        let sandbox = Self::launch_without_waiting(runtime, image, run_id, options)?;
-        if let Err(error) = sandbox.checked_cgroup().and_then(|_| sandbox.wait_ready()) {
+        let mut sandbox = Self::launch_without_waiting(runtime, image, run_id, options)?;
+        let ready = sandbox.checked_cgroup().and_then(|scope| {
+            sandbox.service_start = Some((Instant::now(), scope.counters));
+            sandbox.wait_ready()
+        });
+        if let Err(error) = ready {
             drop(sandbox);
             return Err(runtime.after_cleanup(error));
         }
@@ -1697,6 +1716,7 @@ impl<'a> Sandbox<'a> {
         // can be reused after a daemon restart or an external removal.
         Ok(Self {
             runtime: runtime.clone(),
+            service_start: None,
             id: started?.stdout.trim().to_owned(),
             address: None,
             ready_probe: credentials.map_or(&[][..], |image| image.ready_probe),
@@ -3207,6 +3227,7 @@ esac
                 "max_network_bytes",
                 "cleanup",
                 "limitations",
+                "comparability",
             ] {
                 assert_eq!(
                     manifest[field], supplied[field],
