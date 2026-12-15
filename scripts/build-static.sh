@@ -54,7 +54,7 @@ ZIG_VERSION="0.16.0"
 ZIG_SHA256="70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
 ZIG_URL="https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 export LC_ALL=C
 # Kept out of `target/`, which `cargo clean` empties - re-downloading a 52 MB
@@ -114,7 +114,9 @@ cat > "$SHIM" <<'SHIM_BODY'
 #!/usr/bin/env python3
 """Translate cc-rs target spelling without embedding shell paths in Python."""
 import os, sys
-args = [a for a in sys.argv[1:] if not a.startswith("--target=")]
+# rustc requests a linker optimization that Zig 0.16 explicitly ignores.
+# Translate just that option. Preserve compiler -O levels and all diagnostics.
+args = [a for a in sys.argv[1:] if not a.startswith("--target=") and a != "-Wl,-O1"]
 zig = os.environ["DARCBENCH_ZIG"]
 os.execv(zig, [zig, "cc", "-target", os.environ["DARCBENCH_ZIG_TARGET"], *args])
 SHIM_BODY
@@ -139,9 +141,20 @@ fi
 export PATH="$SHIM_DIR:$PATH"
 export "CC_${TRIPLE_CC}=$SHIM"
 export "CARGO_TARGET_${TRIPLE_ENV}_LINKER=$SHIM"
-export "CARGO_TARGET_${TRIPLE_ENV}_RUSTFLAGS=-C link-self-contained=no"
-# Cargo gives these ambient variables priority over per-target options.
-unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+# Registry paths occur in panic locations even with debug symbols stripped.
+# Give rustc stable source names and keep spaces inside a single argument.
+# With --target these flags apply only to the target, including dependencies.
+export CARGO_HOME
+CARGO_HOME="$(realpath -m -- "${CARGO_HOME:-$HOME/.cargo}")"
+case "$ROOT$CARGO_HOME" in
+    *$'\x1f'*) echo "build paths cannot contain Cargo's argument separator" >&2; exit 1 ;;
+esac
+unset RUSTFLAGS
+printf -v CARGO_ENCODED_RUSTFLAGS '%s\x1f%s\x1f%s\x1f%s' \
+    -C link-self-contained=no \
+    "--remap-path-prefix=$ROOT=darcbench" \
+    "--remap-path-prefix=$CARGO_HOME/registry/src=cargo/registry/src"
+export CARGO_ENCODED_RUSTFLAGS
 
 say "building $TARGET"
 # `--locked`: a static binary is what gets published and what calibration runs,
@@ -164,6 +177,18 @@ file "$BIN" | grep -q "$EXPECT_ARCH" || {
     echo "the built binary is not $EXPECT_ARCH: $(file -b "$BIN")" >&2
     exit 1
 }
+# Guard the paths this script controls, including C sources and the linker.
+python3 - "$BIN" "$CARGO_HOME/registry/src" "$ROOT/crates" "$ROOT/target" "$probe" <<'PY'
+import os
+from pathlib import Path
+import sys
+
+binary = Path(sys.argv[1]).read_bytes()
+for path in sys.argv[2:]:
+    if os.fsencode(path) + b"/" in binary:
+        raise SystemExit("the static agent contains a local build path")
+PY
+
 # The hash goes in the bundle as `agent_build_hash`, so it is the thing that
 # says two results came from the same code. Printed here so a release never has
 # to guess it.
