@@ -338,7 +338,7 @@ fn cpu_ids_bounded(list: &str, limit: usize) -> Option<Vec<usize>> {
     Some(ids)
 }
 
-fn proc_stat_count(stat: &str) -> Option<usize> {
+pub(crate) fn proc_stat_count(stat: &str) -> Option<usize> {
     let count = stat
         .lines()
         .filter_map(|line| line.split_whitespace().next()?.strip_prefix("cpu"))

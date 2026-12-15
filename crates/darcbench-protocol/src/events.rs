@@ -63,7 +63,7 @@ pub enum Event {
     #[serde(rename = "module.sample")]
     ModuleSample(ModuleSampleEvent),
     #[serde(rename = "module.telemetry")]
-    ModuleTelemetry(TelemetryEvent),
+    ModuleTelemetry(Box<TelemetryEvent>),
     #[serde(rename = "module.warning")]
     ModuleWarning(ModuleWarningEvent),
     #[serde(rename = "module.completed")]
@@ -241,6 +241,10 @@ pub struct TelemetryEvent {
     /// Number of sampler intervals covered by this CPU delta, including gaps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_interval_ticks: Option<u32>,
+    /// Inputs to the residual calculation, absent from historical agents
+    /// and from intervals without a coherent process measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_time: Option<CpuTimeInterval>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_cpu: Option<CgroupCpuInterval>,
     /// Percentage of CPU time stolen by the hypervisor, `[0, 100]`.
@@ -275,6 +279,21 @@ pub struct TelemetryEvent {
     pub disk_write_bytes_per_s: u64,
     pub net_rx_bytes_per_s: u64,
     pub net_tx_bytes_per_s: u64,
+}
+
+/// Linux exports machine and process counters in USER_HZ units. The machine
+/// clock can accumulate fewer ticks than elapsed time times online CPUs.
+/// Keep their denominators separate and retain enough to replay both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuTimeInterval {
+    pub total_ticks: u64,
+    pub busy_ticks: u64,
+    pub steal_ticks: u64,
+    pub iowait_ticks: u64,
+    pub process_ticks: u64,
+    pub elapsed_ns: u64,
+    pub online_cpus: u32,
+    pub ticks_per_second: u32,
 }
 
 /// CPU consumption of this cgroup v2 subtree during a measured time interval.

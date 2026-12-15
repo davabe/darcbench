@@ -190,13 +190,59 @@ fn check_stream(
     })
 }
 
+/// Check the process share independently in seconds. The producer uses
+/// checked integer cross-products to avoid rounding at guard thresholds.
+fn valid_cpu_time(sample: &TelemetrySnapshot) -> bool {
+    let Some(t) = sample.cpu_time else {
+        return sample.cpu_external_unavailable;
+    };
+    if sample.cpu_interval_ticks.is_none()
+        || sample.cpu_external_unavailable
+        || t.elapsed_ns == 0
+        || t.online_cpus == 0
+        || t.ticks_per_second == 0
+        || t.total_ticks == 0
+        || t.busy_ticks
+            .checked_add(t.steal_ticks)
+            .and_then(|v| v.checked_add(t.iowait_ticks))
+            .is_none_or(|v| v > t.total_ticks)
+    {
+        return false;
+    }
+    let pct = |ticks| 100.0 * ticks as f64 / t.total_ticks as f64;
+    let busy = pct(t.busy_ticks);
+    let capacity = t.elapsed_ns as f64 * 1e-9 * f64::from(t.online_cpus);
+    let own = t.process_ticks as f64 / f64::from(t.ticks_per_second);
+    let residual = (busy - 100.0 * own / capacity).max(0.0);
+    // Absolute error in percentage points. Subtraction near zero makes
+    // a relative tolerance unsuitable.
+    let same = |a: f64, b: f64| (a - b).abs() <= 128.0 * f64::EPSILON * 100.0;
+    same(sample.cpu_busy_pct, busy)
+        && same(sample.cpu_iowait_pct, pct(t.iowait_ticks))
+        && same(sample.cpu_steal_pct, pct(t.steal_ticks))
+        && same(sample.cpu_external_busy_pct, residual)
+}
+
 /// The sampler takes a baseline before the first recorded tick. A delta
 /// can bridge missing reads but cannot extend across a successful reading.
 /// Older events omit the span. A counter reset can also start a fresh
 /// baseline on a tick that did not itself supply a percentage.
 fn valid_counter_intervals(samples: &[TelemetrySnapshot]) -> bool {
     let mut missed = 0u32;
+    // Legacy streams omit every interval. Once a clock is supplied it
+    // must account for every available residual in the same stream.
+    let hz = samples
+        .iter()
+        .find_map(|s| s.cpu_time.map(|t| t.ticks_per_second));
     for sample in samples {
+        if hz.is_some()
+            && (!valid_cpu_time(sample)
+                || sample
+                    .cpu_time
+                    .is_some_and(|t| Some(t.ticks_per_second) != hz))
+        {
+            return false;
+        }
         let busy = sample.cpu_busy_pct;
         let residual = sample.cpu_external_busy_pct;
         let steal = sample.cpu_steal_pct;
@@ -372,6 +418,7 @@ struct Attempts {
     completed: usize,
     first_queue_ms: Option<u64>,
     ticks: usize,
+    cpu_elapsed_ns: u64,
     cgroup_elapsed_usec: u64,
     preflight: Option<(u64, PreflightCompleted)>,
     samples: Vec<ModuleSampleEvent>,
@@ -576,6 +623,18 @@ impl Attempts {
                 valid
             }
             ModuleTelemetry(tick) => {
+                if let Some(interval) = tick.cpu_time {
+                    let (setup, _) = self.preflight.as_ref().ok_or(LogError::Preflight)?;
+                    self.cpu_elapsed_ns = self
+                        .cpu_elapsed_ns
+                        .checked_add(interval.elapsed_ns)
+                        .ok_or(LogError::Telemetry)?;
+                    // Process read midpoints delimit disjoint intervals.
+                    // Missing observations never buy extra time.
+                    if self.cpu_elapsed_ns / 1_000_000 > event.mono_ms - setup {
+                        return Err(LogError::Telemetry);
+                    }
+                }
                 if let Some(interval) = tick.cgroup_cpu {
                     let (setup, _) = self.preflight.as_ref().ok_or(LogError::Preflight)?;
                     self.cgroup_elapsed_usec = self
@@ -965,6 +1024,100 @@ mod tests {
             mem_used_bytes: 1025,
             ..Default::default()
         }));
+    }
+
+    fn timed_tick() -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            cpu_busy_pct: 60.0,
+            cpu_steal_pct: 10.0,
+            cpu_iowait_pct: 20.0,
+            cpu_external_busy_pct: 7.0,
+            cpu_interval_ticks: Some(1),
+            cpu_time: Some(darcbench_protocol::events::CpuTimeInterval {
+                total_ticks: 150,
+                busy_ticks: 90,
+                steal_ticks: 15,
+                iowait_ticks: 30,
+                process_ticks: 106,
+                online_cpus: 2,
+                ticks_per_second: 100,
+                elapsed_ns: 1_000_000_000,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cpu_time_explains_each_rate_and_covers_every_available_residual() {
+        assert!(valid_counter_intervals(&[timed_tick()]));
+        let mut clamped = timed_tick();
+        clamped.cpu_external_busy_pct = 0.0;
+        clamped.cpu_time.as_mut().unwrap().process_ticks = 300;
+        assert!(valid_counter_intervals(&[clamped]));
+        for field in [
+            "total_ticks",
+            "busy_ticks",
+            "steal_ticks",
+            "iowait_ticks",
+            "process_ticks",
+            "online_cpus",
+            "ticks_per_second",
+            "elapsed_ns",
+        ] {
+            for bad in [0, 1, u32::MAX] {
+                let mut value = serde_json::to_value(timed_tick()).unwrap();
+                value["cpu_time"][field] = bad.into();
+                let tick = serde_json::from_value(value).unwrap();
+                assert!(!valid_counter_intervals(&[tick]), "{field} = {bad}");
+            }
+        }
+        let mut old = timed_tick();
+        old.cpu_time = None;
+        assert!(valid_counter_intervals(&[old.clone()]));
+        assert!(!valid_counter_intervals(&[old.clone(), timed_tick()]));
+        old.cpu_external_busy_pct = 0.0;
+        old.cpu_external_unavailable = true;
+        assert!(valid_counter_intervals(&[timed_tick(), old.clone()]));
+        old.cpu_time = timed_tick().cpu_time;
+        assert!(!valid_counter_intervals(&[old]));
+        let mut missing_span = timed_tick();
+        missing_span.cpu_interval_ticks = None;
+        assert!(!valid_counter_intervals(&[missing_span]));
+        let mut changed_hz = timed_tick();
+        let interval = changed_hz.cpu_time.as_mut().unwrap();
+        interval.ticks_per_second *= 2;
+        interval.process_ticks *= 2;
+        assert!(!valid_counter_intervals(&[timed_tick(), changed_hz]));
+    }
+
+    #[test]
+    fn cpu_time_fits_the_signed_clock_and_a_recomputed_summary_cannot_mask_wrong_rates() {
+        let replay = |elapsed_ns, residual| {
+            let mut b = endurance_bundle(2);
+            b.telemetry.cycle_windows[0].end = 2;
+            b.telemetry.cycle_windows[1].start = 2;
+            b.telemetry.cycle_windows[1].end = 2;
+            signed_replay_with(b, &[preflight()], |events| {
+                let tick = |elapsed_ns| {
+                    let mut sample = timed_tick();
+                    let interval = sample.cpu_time.as_mut().unwrap();
+                    interval.elapsed_ns = elapsed_ns;
+                    interval.process_ticks = 0;
+                    sample.cpu_external_busy_pct = residual;
+                    let value = serde_json::to_value(sample).unwrap();
+                    (
+                        0,
+                        Event::ModuleTelemetry(serde_json::from_value(value).unwrap()),
+                    )
+                };
+                events.splice(7..7, [tick(400_000), tick(elapsed_ns)]);
+            })
+            .map(|_| ())
+        };
+        replay(599_999, 60.0).unwrap();
+        assert_eq!(replay(600_000, 60.0), Err(LogError::Telemetry));
+        assert_eq!(replay(599_999, 59.0), Err(LogError::Telemetry));
+        assert_eq!(replay(u64::MAX, 60.0), Err(LogError::Telemetry));
     }
 
     #[test]

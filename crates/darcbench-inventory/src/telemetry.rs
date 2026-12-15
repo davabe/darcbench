@@ -21,7 +21,7 @@ pub use interpreter::InterpreterCpu;
 
 use std::path::{Path, PathBuf};
 
-use darcbench_protocol::events::CgroupCpuInterval;
+use darcbench_protocol::events::{CgroupCpuInterval, CpuTimeInterval};
 use serde::{Deserialize, Serialize};
 
 use crate::read_into;
@@ -83,6 +83,9 @@ pub struct TelemetrySnapshot {
     /// Number of sampler intervals covered by this CPU delta, including gaps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_interval_ticks: Option<u32>,
+    /// Counter and clock inputs for every observed residual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_time: Option<CpuTimeInterval>,
     /// Delta for this cgroup subtree, including other members of the group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_cpu: Option<CgroupCpuInterval>,
@@ -106,17 +109,76 @@ struct CpuTotals {
     total: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ProcessTime {
+    at: std::time::Instant,
+    ticks: u64,
+    online_cpus: u32,
+    ticks_per_second: u32,
+}
+
+impl ProcessTime {
+    fn interval(self, before: Self, machine: CpuTotals, busy: u64) -> Option<CpuTimeInterval> {
+        if self.online_cpus != before.online_cpus
+            || self.ticks_per_second != before.ticks_per_second
+        {
+            return None;
+        }
+        Some(CpuTimeInterval {
+            total_ticks: machine.total,
+            busy_ticks: busy,
+            iowait_ticks: machine.iowait,
+            steal_ticks: machine.steal,
+            process_ticks: self.ticks.checked_sub(before.ticks)?,
+            elapsed_ns: self
+                .at
+                .checked_duration_since(before.at)?
+                .as_nanos()
+                .try_into()
+                .ok()?,
+            online_cpus: self.online_cpus,
+            ticks_per_second: self.ticks_per_second,
+        })
+    }
+}
+
+/// Subtract shares. Linux can adjust process times to scheduler runtime
+/// even when /proc/stat has undercounted timer ticks. Subtracting raw ticks
+/// in that case credits the process with too much of the machine.
+fn residual_pct(interval: CpuTimeInterval) -> Option<f64> {
+    let capacity = u128::from(interval.elapsed_ns)
+        .checked_mul(interval.online_cpus.into())?
+        .checked_mul(interval.ticks_per_second.into())?;
+    let total = u128::from(interval.total_ticks);
+    let denominator = total.checked_mul(capacity)?;
+    if denominator == 0 {
+        return None;
+    }
+    let busy = u128::from(interval.busy_ticks).checked_mul(capacity)?;
+    let ours = u128::from(interval.process_ticks)
+        .checked_mul(1_000_000_000)?
+        .checked_mul(total)?;
+    // Subtract before rounding. Subtracting two floating-point percentages
+    // can put a value exactly on a watchdog threshold one ulp below it.
+    let scaled = busy.saturating_sub(ours).checked_mul(100)?;
+    Some((scaled / denominator) as f64 + (scaled % denominator) as f64 / denominator as f64)
+}
+
 /// Keep the process and machine baselines together across missing ticks.
 /// A valid multi-tick delta still supplies the external-load watchdog.
 /// Cycle comparisons also need to know where the interval started.
 #[derive(Debug, Default)]
 struct CpuAccounting {
-    previous: Option<(CpuTotals, Option<u64>)>,
+    previous: Option<(CpuTotals, Option<ProcessTime>)>,
     missed: u32,
 }
 
 impl CpuAccounting {
-    fn sample(&mut self, totals: Option<CpuTotals>, process: Option<u64>) -> TelemetrySnapshot {
+    fn sample(
+        &mut self,
+        totals: Option<CpuTotals>,
+        process: Option<ProcessTime>,
+    ) -> TelemetrySnapshot {
         let mut snapshot = TelemetrySnapshot {
             cpu_unavailable: true,
             cpu_external_unavailable: true,
@@ -141,13 +203,14 @@ impl CpuAccounting {
         snapshot.cpu_busy_pct = pct(busy);
         snapshot.cpu_iowait_pct = pct(delta.iowait);
         snapshot.cpu_steal_pct = pct(delta.steal);
-        if let Some(ours) = process
+        if let Some((interval, residual)) = process
             .zip(previous_process)
-            .and_then(|(a, b)| a.checked_sub(b))
+            .and_then(|(a, b)| a.interval(b, delta, busy))
+            .and_then(|i| Some((i, residual_pct(i)?)))
         {
-            // A jiffy of skew between files can put process time ahead.
+            snapshot.cpu_time = Some(interval);
             snapshot.cpu_external_unavailable = false;
-            snapshot.cpu_external_busy_pct = pct(busy.saturating_sub(ours));
+            snapshot.cpu_external_busy_pct = residual.min(snapshot.cpu_busy_pct);
         }
         snapshot
     }
@@ -394,9 +457,24 @@ impl TelemetrySampler {
     /// the same tracker throughout a run, including between invocations.
     pub fn sample_with_interpreter(&mut self, interpreter: &InterpreterCpu) -> TelemetrySnapshot {
         // Keep the process and machine counter reads as close as possible.
-        let current_self_cpu = interpreter.read(&mut self.buffer);
+        let start = std::time::Instant::now();
+        let ticks = interpreter.read(&mut self.buffer);
+        let end = std::time::Instant::now();
         let totals = read_cpu_totals(&mut self.buffer);
-        let mut snapshot = self.cpu.sample(totals, current_self_cpu);
+        let process = ticks.and_then(|ticks| {
+            // Date the process read itself. Slow sensor or cgroup reads
+            // elsewhere in the sample must not determine this interval.
+            let at = start.checked_add(end.checked_duration_since(start)? / 2)?;
+            let online_cpus = crate::cpu::proc_stat_count(&self.buffer)?.try_into().ok()?;
+            let ticks_per_second = rustix::param::clock_ticks_per_second().try_into().ok()?;
+            Some(ProcessTime {
+                at,
+                ticks,
+                online_cpus,
+                ticks_per_second,
+            })
+        });
+        let mut snapshot = self.cpu.sample(totals, process);
         snapshot.cgroup_cpu = self.sample_cgroup();
 
         // --- load / memory ------------------------------------------------
@@ -647,11 +725,144 @@ fn read_psi(path: &str, buffer: &mut String) -> Option<f64> {
 mod tests {
     use super::*;
 
+    struct Clock {
+        cpu: CpuAccounting,
+        at: std::time::Instant,
+        online_cpus: u32,
+    }
+
+    impl Clock {
+        fn new(online_cpus: u32) -> Self {
+            Self {
+                cpu: CpuAccounting::default(),
+                at: std::time::Instant::now(),
+                online_cpus,
+            }
+        }
+
+        fn sample(&mut self, machine: Option<CpuTotals>, ticks: Option<u64>) -> TelemetrySnapshot {
+            self.at += std::time::Duration::from_secs(1);
+            self.cpu.sample(
+                machine,
+                ticks.map(|ticks| ProcessTime {
+                    at: self.at,
+                    ticks,
+                    online_cpus: self.online_cpus,
+                    ticks_per_second: 100,
+                }),
+            )
+        }
+    }
+
+    #[test]
+    fn a_tick_deficit_must_not_erase_a_seven_percent_peer() {
+        let mut cpu = Clock::new(2);
+        cpu.sample(Some(CpuTotals::default()), Some(0));
+        // One second, two CPUs at 100 Hz. The machine supplied 176 ticks.
+        // The agent spent 111 ticks of the nominal 200 on its own work.
+        let tick = cpu.sample(
+            Some(CpuTotals {
+                total: 176,
+                idle: 66,
+                ..Default::default()
+            }),
+            Some(111),
+        );
+        assert_eq!(tick.cpu_busy_pct, 62.5);
+        assert_eq!(tick.cpu_external_busy_pct, 7.0);
+    }
+
+    #[test]
+    fn the_exact_load_thresholds_do_not_round_down_or_change_with_cadence() {
+        let time = CpuTimeInterval {
+            total_ticks: 200,
+            busy_ticks: 130,
+            process_ticks: 110,
+            steal_ticks: 0,
+            iowait_ticks: 0,
+            elapsed_ns: 1_000_000_000,
+            online_cpus: 2,
+            ticks_per_second: 100,
+        };
+        for (busy_ticks, pct) in [(130, 10.0), (190, 40.0)] {
+            let sample = CpuTimeInterval { busy_ticks, ..time };
+            assert_eq!(residual_pct(sample), Some(pct));
+            assert_eq!(
+                residual_pct(CpuTimeInterval {
+                    elapsed_ns: 500_000_000,
+                    process_ticks: 55,
+                    ..sample
+                }),
+                Some(pct)
+            );
+            assert_eq!(
+                residual_pct(CpuTimeInterval {
+                    ticks_per_second: 250,
+                    process_ticks: 275,
+                    ..sample
+                }),
+                Some(pct)
+            );
+        }
+        for bad in [
+            CpuTimeInterval {
+                online_cpus: 0,
+                ..time
+            },
+            CpuTimeInterval {
+                elapsed_ns: 0,
+                ..time
+            },
+            CpuTimeInterval {
+                total_ticks: 0,
+                ..time
+            },
+            CpuTimeInterval {
+                ticks_per_second: 0,
+                ..time
+            },
+            CpuTimeInterval {
+                total_ticks: u64::MAX,
+                elapsed_ns: u64::MAX,
+                online_cpus: u32::MAX,
+                ..time
+            },
+        ] {
+            assert_eq!(residual_pct(bad), None);
+        }
+    }
+
+    #[test]
+    fn a_clock_reset_or_cpu_count_change_disables_only_the_affected_delta() {
+        let mut clock = Clock::new(2);
+        let machine = |n| {
+            Some(CpuTotals {
+                total: n,
+                ..Default::default()
+            })
+        };
+        clock.sample(machine(0), Some(0));
+        clock.online_cpus = 1;
+        let first = clock.sample(machine(100), Some(60));
+        assert!(
+            first.cpu_external_unavailable && first.cpu_time.is_none() && !first.cpu_unavailable
+        );
+        clock.at -= std::time::Duration::from_secs(1);
+        assert!(
+            clock
+                .sample(machine(200), Some(120))
+                .cpu_external_unavailable
+        );
+        let clean = clock.sample(machine(300), Some(180));
+        assert_eq!(clean.cpu_external_busy_pct, 40.0);
+        assert_eq!(clean.cpu_time.unwrap().elapsed_ns, 1_000_000_000);
+    }
+
     #[test]
     fn interpreter_time_is_charged_in_the_interval_where_it_was_spent() {
         // Every interval has 100 ticks, 80 busy, 60 for the benchmark.
         // In the third interval wait(2) transfers 180 ticks to the agent.
-        let mut cpu = CpuAccounting::default();
+        let mut cpu = Clock::new(1);
         let mut residuals = Vec::new();
         let tracker = InterpreterCpu::default();
         for (i, (parent, live)) in [(10, None), (10, Some(60)), (10, Some(120)), (190, None)]
@@ -689,7 +900,7 @@ mod tests {
     fn a_missing_interpreter_tick_cannot_reset_the_residual_to_zero_on_recovery() {
         let tracker = InterpreterCpu::default();
         tracker.started(42);
-        let mut cpu = CpuAccounting::default();
+        let mut cpu = Clock::new(1);
         let mut read = |i: u64, ticks: Option<u64>| {
             let machine = CpuTotals {
                 total: (i + 1) * 100,
@@ -714,7 +925,7 @@ mod tests {
 
     #[test]
     fn cpu_gaps_keep_watchdog_counters_aligned_and_disclose_the_span() {
-        let mut cpu = CpuAccounting::default();
+        let mut cpu = Clock::new(1);
         let counter = |total, steal| {
             Some(CpuTotals {
                 total,

@@ -267,6 +267,21 @@ for k in ['run.created','run.preflight.completed','module.started','module.sampl
 assert lines[-1]['type']=='run.completed', 'log must end with run.completed, ended with '+lines[-1]['type']
 "
 
+pycheck "CPU counters independently reproduce machine and residual shares" "
+import json, math, os
+events=[json.loads(l) for l in open('$RUN_DIR/events.ndjson')]
+ticks=[e for e in events if e['type']=='module.telemetry']
+available=[e for e in ticks if not e.get('cpu_external_unavailable')]
+assert available and len(available)==sum('cpu_time' in e for e in ticks)
+for e in available:
+    t=e['cpu_time']
+    assert e['cpu_interval_ticks']>=1 and t['ticks_per_second']==os.sysconf('SC_CLK_TCK')
+    busy=100*t['busy_ticks']/t['total_ticks']
+    agent=100*t['process_ticks']*10**9/(t['elapsed_ns']*t['online_cpus']*t['ticks_per_second'])
+    for k in ['busy','steal','iowait']:
+        assert math.isclose(e['cpu_'+k+'_pct'],100*t[k+'_ticks']/t['total_ticks'],abs_tol=1e-11)
+    assert math.isclose(e['cpu_external_busy_pct'],max(0,busy-agent),abs_tol=1e-11)
+"
 try "report carries the uncalibrated banner" grep -q "Provisional scores" "$RUN_DIR/report.html"
 pycheck "Quick shows the weights used in its mean and the recorded stability adjustment" "
 import json

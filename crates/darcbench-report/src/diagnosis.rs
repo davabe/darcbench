@@ -398,6 +398,7 @@ mod tests {
             cpu_unavailable: false,
             cpu_external_unavailable: false,
             cpu_interval_ticks: None,
+            cpu_time: None,
             cgroup_cpu: None,
             disk_unavailable: false,
             net_unavailable: false,

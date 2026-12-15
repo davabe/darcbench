@@ -1002,13 +1002,14 @@ impl RunHandle {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(snapshot.clone());
-        self.emit(Event::ModuleTelemetry(TelemetryEvent {
+        self.emit(Event::ModuleTelemetry(Box::new(TelemetryEvent {
             module,
             cpu_busy_pct: snapshot.cpu_busy_pct,
             cpu_external_busy_pct: snapshot.cpu_external_busy_pct,
             cpu_unavailable: snapshot.cpu_unavailable,
             cpu_external_unavailable: snapshot.cpu_external_unavailable,
             cpu_interval_ticks: snapshot.cpu_interval_ticks,
+            cpu_time: snapshot.cpu_time,
             cgroup_cpu: snapshot.cgroup_cpu,
             cpu_steal_pct: snapshot.cpu_steal_pct,
             cpu_iowait_pct: snapshot.cpu_iowait_pct,
@@ -1029,7 +1030,7 @@ impl RunHandle {
             disk_write_bytes_per_s: snapshot.disk_write_bytes_per_s,
             net_rx_bytes_per_s: snapshot.net_rx_bytes_per_s,
             net_tx_bytes_per_s: snapshot.net_tx_bytes_per_s,
-        }));
+        })));
     }
 
     fn telemetry_count(&self) -> usize {

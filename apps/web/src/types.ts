@@ -160,6 +160,16 @@ export type DarcEvent =
       cpu_unavailable?: boolean;
       cpu_external_unavailable?: boolean;
       cpu_interval_ticks?: number;
+      cpu_time?: {
+        total_ticks: number;
+        busy_ticks: number;
+        steal_ticks: number;
+        iowait_ticks: number;
+        process_ticks: number;
+        elapsed_ns: number;
+        online_cpus: number;
+        ticks_per_second: number;
+      };
       cgroup_cpu?: {
         elapsed_usec: number;
         usage_usec: number;
