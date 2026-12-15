@@ -264,6 +264,23 @@ fn allocation_change(initial: &CpuAllocation, live: &CpuAllocation) -> Option<Wa
     })
 }
 
+/// A read spans several files. Keep the identity of the specific attempt
+/// that was active at its start, even if the next cycle repeats the ID.
+struct TelemetryScope {
+    epoch: u64,
+    attempt: Option<Arc<ModuleId>>,
+}
+
+impl TelemetryScope {
+    fn matching<'a>(&self, current: &'a Option<Arc<ModuleId>>) -> Option<&'a ModuleId> {
+        let start = self.attempt.as_ref()?;
+        current
+            .as_ref()
+            .filter(|now| Arc::ptr_eq(start, now))
+            .map(Arc::as_ref)
+    }
+}
+
 /// Run-scoped watchdog state.
 ///
 /// Held by the telemetry task, which is the only thing already awake once a
@@ -323,7 +340,7 @@ impl Watchdog {
         &mut self,
         handle: &RunHandle,
         snapshot: TelemetrySnapshot,
-        epoch_before_read: Option<u64>,
+        scope: Option<TelemetryScope>,
         allocation_changed: Option<Warning>,
     ) -> bool {
         // Match a contention observation to the same module through the
@@ -332,12 +349,14 @@ impl Watchdog {
             .current_module
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let verdict = match self.check_sample(handle, &snapshot, epoch_before_read.unwrap_or(0)) {
+        let active = scope.as_ref().and_then(|s| s.matching(&current));
+        let epoch = scope.as_ref().map_or(0, |s| s.epoch);
+        let verdict = match self.check_sample(handle, &snapshot, epoch, active.is_some()) {
             abort @ Some(WatchdogVerdict::Abort(_)) => abort,
             other => allocation_changed.map(WatchdogVerdict::Abort).or(other),
         };
-        if epoch_before_read.is_some() || verdict.is_some() || self.consecutive_hot > 0 {
-            handle.record_telemetry(current.clone(), snapshot);
+        if scope.is_some() || verdict.is_some() || self.consecutive_hot > 0 {
+            handle.record_telemetry(active.cloned(), snapshot);
         }
         let (warning, proceed) = match verdict {
             Some(WatchdogVerdict::Abort(warning)) => {
@@ -347,7 +366,7 @@ impl Watchdog {
             Some(WatchdogVerdict::Degrade(warning)) => (warning, true),
             None => return true,
         };
-        if let Some(module) = current.clone() {
+        if let Some(module) = active.cloned() {
             handle.emit(Event::ModuleWarning(ModuleWarningEvent { module, warning }));
         }
         proceed
@@ -359,7 +378,7 @@ impl Watchdog {
         handle: &RunHandle,
         snapshot: &TelemetrySnapshot,
     ) -> Option<WatchdogVerdict> {
-        self.check_sample(handle, snapshot, handle.load_epoch())
+        self.check_sample(handle, snapshot, handle.load_epoch(), true)
     }
 
     /// Always check the hard runtime and thermal limits first, including
@@ -369,6 +388,7 @@ impl Watchdog {
         handle: &RunHandle,
         snapshot: &TelemetrySnapshot,
         epoch_before_read: u64,
+        attributable: bool,
     ) -> Option<WatchdogVerdict> {
         let elapsed = handle.started.elapsed();
         let ceiling = hard_runtime_ceiling(handle);
@@ -413,7 +433,7 @@ impl Watchdog {
             _ => self.consecutive_hot = 0,
         }
 
-        self.check_external_load(handle, snapshot, epoch_before_read)
+        self.check_external_load(handle, snapshot, epoch_before_read, attributable)
     }
 
     /// Record each affected module, and announce the threshold crossing once.
@@ -422,6 +442,7 @@ impl Watchdog {
         handle: &RunHandle,
         snapshot: &TelemetrySnapshot,
         epoch_before_read: u64,
+        attributable: bool,
     ) -> Option<WatchdogVerdict> {
         if self.load_guard == LoadGuard::Unavailable {
             return None;
@@ -470,7 +491,9 @@ impl Watchdog {
             // The threshold can be reached on the first tick of a new
             // module. Preserve the abort on that attempt even if all
             // preceding warnings belonged to a different module.
-            handle.note_contention(&warning);
+            if attributable {
+                handle.note_contention(&warning);
+            }
             return Some(WatchdogVerdict::Abort(warning));
         }
 
@@ -481,7 +504,7 @@ impl Watchdog {
             self.contention_reported = false;
             return None;
         }
-        if self.consecutive_contended < EXTERNAL_LOAD_WARN_SAMPLES {
+        if self.consecutive_contended < EXTERNAL_LOAD_WARN_SAMPLES || !attributable {
             return None;
         }
 
@@ -837,7 +860,7 @@ pub(crate) struct RunHandle {
     completed_in_cycle: AtomicU32,
     telemetry: Mutex<Vec<TelemetrySnapshot>>,
     bundle: RwLock<Option<Bundle>>,
-    current_module: RwLock<Option<ModuleId>>,
+    current_module: RwLock<Option<Arc<ModuleId>>>,
     /// Why the watchdog stopped the run, if it did.
     stopped_because: RwLock<Option<String>>,
     /// The coordinator and the watchdog share this bounded record.
@@ -910,6 +933,17 @@ impl RunHandle {
         self.load_epoch.load(Ordering::SeqCst)
     }
 
+    fn telemetry_scope(&self) -> TelemetryScope {
+        let current = self
+            .current_module
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        TelemetryScope {
+            epoch: self.load_epoch(),
+            attempt: current.clone(),
+        }
+    }
+
     fn begin_module(&self, module: ModuleId, suspend: bool) {
         let mut current = self
             .current_module
@@ -917,7 +951,7 @@ impl RunHandle {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.take_attempt_warnings();
         self.set_load_ceiling_suspended(suspend);
-        *current = Some(module);
+        *current = Some(Arc::new(module));
     }
 
     fn finish_module(&self) -> Vec<Warning> {
@@ -1042,14 +1076,13 @@ impl RunHandle {
         }));
     }
 
-    fn sampled_quota(&self, started: Option<&ModuleId>, warning: Warning) {
-        // A read spanning a module boundary cannot locate a transient
-        // change. A single pass visits each module at most once.
+    fn sampled_quota(&self, started: &TelemetryScope, warning: Warning) {
+        // A read spanning an attempt boundary cannot locate a transient change.
         let current = self
             .current_module
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(id) = current.as_ref().filter(|id| Some(*id) == started) {
+        if let Some(id) = started.matching(&current) {
             self.note_allocation(id, warning);
         }
     }
@@ -2124,12 +2157,7 @@ impl RunManager {
                 if handle.state().is_terminal() {
                     return;
                 }
-                let epoch = handle.load_epoch();
-                let started = handle
-                    .current_module
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
+                let started = handle.telemetry_scope();
                 let snapshot = tokio::task::block_in_place(|| {
                     sampler.sample_with_interpreter(&handle.interpreter)
                 });
@@ -2140,11 +2168,11 @@ impl RunManager {
                     // thread's. Reuse the budget chain already read here.
                     let (quota, budgets) = sampler.cpu_budget();
                     if let Some(change) = quota_change(&allocation, quota, budgets) {
-                        handle.sampled_quota(started.as_ref(), change);
+                        handle.sampled_quota(&started, change);
                     }
                     None
                 };
-                if !watchdog.observe(&handle, snapshot, Some(epoch), change) {
+                if !watchdog.observe(&handle, snapshot, Some(started), change) {
                     return;
                 }
                 // A heartbeat every 10 s lets a client distinguish "nothing is
@@ -2935,13 +2963,14 @@ mod tests {
             module: cpu.clone(),
         };
         handle.begin_module(cpu.clone(), false);
+        let started = handle.telemetry_scope();
         reporter
             .run_on_coordinator(
                 &initial,
                 || initial.clone(),
                 || {
                     for _ in 0..4 {
-                        handle.sampled_quota(Some(&cpu), warning.clone());
+                        handle.sampled_quota(&started, warning.clone());
                     }
                     handle.note_contention(&Warning {
                         code: WarningCode::ExternalLoad,
@@ -2960,10 +2989,11 @@ mod tests {
         assert_eq!(observed.len(), 2);
         assert_eq!(observed[0].code, WarningCode::ExternalLoad);
         assert_eq!(observed[1], warning);
-        handle.sampled_quota(Some(&cpu), warning.clone());
+        handle.sampled_quota(&started, warning.clone());
+        let between = handle.telemetry_scope();
         handle.begin_module(mem.clone(), false);
-        handle.sampled_quota(None, warning.clone());
-        handle.sampled_quota(Some(&cpu), warning);
+        handle.sampled_quota(&between, warning.clone());
+        handle.sampled_quota(&started, warning);
         assert!(handle.finish_module().is_empty());
         let events = handle.events_since(None).unwrap();
         assert_eq!(events.len(), 1);
@@ -3604,7 +3634,12 @@ mod tests {
                 cpu_external_unavailable: tick == 0,
                 ..Default::default()
             };
-            let keep_running = watchdog.observe(&handle, hot, (tick != 0).then_some(0), None);
+            let keep_running = watchdog.observe(
+                &handle,
+                hot,
+                (tick != 0).then(|| handle.telemetry_scope()),
+                None,
+            );
             assert_eq!(keep_running, tick + 1 < THERMAL_ABORT_SAMPLES);
             assert_eq!(handle.telemetry_count() as u32, tick + 1);
         }
@@ -3889,7 +3924,7 @@ mod tests {
         let handle = watchdog_handle();
         let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
         let heavy = external(EXTERNAL_LOAD_ABORT_PCT);
-        let start = handle.load_epoch();
+        let start = handle.telemetry_scope();
         handle.begin_module(ModuleId::new("database.oltp").unwrap(), true);
         assert!(handle.finish_module().is_empty());
         assert!(watchdog.observe(&handle, heavy.clone(), Some(start), None));
@@ -3905,8 +3940,58 @@ mod tests {
             cpu_critical_margin_c: Some(0.0),
             ..heavy
         };
-        assert!(!watchdog.observe(&handle, critical, Some(handle.load_epoch()), None));
+        assert!(!watchdog.observe(&handle, critical, Some(handle.telemetry_scope()), None));
         assert!(handle.is_cancelled());
+    }
+
+    #[test]
+    fn a_slow_telemetry_read_never_marks_an_attempt_that_started_later() {
+        for next in ["memory.bandwidth", "cpu.mixed"] {
+            for abort in [false, true] {
+                let handle = watchdog_handle();
+                let mut watchdog = Watchdog::for_scope(Scope::VirtualMachine);
+                handle.begin_module(ModuleId::new("cpu.mixed").unwrap(), false);
+                let count = if abort {
+                    EXTERNAL_LOAD_ABORT_SAMPLES
+                } else {
+                    EXTERNAL_LOAD_WARN_SAMPLES
+                };
+                for _ in 1..count {
+                    watchdog.check(&handle, &external(EXTERNAL_LOAD_ABORT_PCT));
+                }
+                let start = handle.telemetry_scope();
+                handle.finish_module();
+                handle.begin_module(ModuleId::new(next).unwrap(), false);
+                let proceed = watchdog.observe(
+                    &handle,
+                    external(EXTERNAL_LOAD_ABORT_PCT),
+                    Some(start),
+                    None,
+                );
+                assert_eq!(proceed, !abort);
+                assert_eq!(handle.is_cancelled(), abort);
+                assert!(handle.take_attempt_warnings().contention.is_none());
+                let events = handle.events_since(None).unwrap();
+                assert_eq!(events.len(), 1);
+                assert!(
+                    matches!(&events[0].event, Event::ModuleTelemetry(t) if t.module.is_none())
+                );
+                if !abort {
+                    // This reading belongs to the new attempt. The global
+                    // counter has already crossed its warning threshold.
+                    assert!(watchdog.observe(
+                        &handle,
+                        external(EXTERNAL_LOAD_WARN_PCT),
+                        Some(handle.telemetry_scope()),
+                        None
+                    ));
+                    assert!(handle
+                        .finish_module()
+                        .iter()
+                        .any(|w| w.code == WarningCode::ExternalLoad));
+                }
+            }
+        }
     }
 
     #[test]
@@ -3917,7 +4002,7 @@ mod tests {
             watchdog.observe(
                 &handle,
                 external(EXTERNAL_LOAD_ABORT_PCT),
-                Some(handle.load_epoch()),
+                Some(handle.telemetry_scope()),
                 None,
             )
         };
@@ -3950,7 +4035,7 @@ mod tests {
             assert!(watchdog.observe(
                 &handle,
                 external(EXTERNAL_LOAD_WARN_PCT),
-                Some(handle.load_epoch()),
+                Some(handle.telemetry_scope()),
                 None
             ));
         };
