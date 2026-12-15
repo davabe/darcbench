@@ -33,11 +33,12 @@ use crate::harness::{time_reps, RepOutcome};
 use crate::module::{ModuleError, ModuleParams, ModuleReporter};
 use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
 use darcbench_protocol::stats::{metric_outlier_indices, summarize};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 /// Why a candidate interpreter was not used.
@@ -427,6 +428,7 @@ pub(crate) struct Invocation<'a> {
     timeout: Duration,
     reporter: &'a dyn ModuleReporter,
     timed_out: AtomicBool,
+    startup_waits: AtomicU8,
 }
 
 // The fixed-repetition harness checks the reporter between attempts. A
@@ -468,6 +470,35 @@ impl<'a> Invocation<'a> {
             timeout,
             reporter,
             timed_out: AtomicBool::new(false),
+            startup_waits: AtomicU8::new(0),
+        }
+    }
+
+    /// Combine the supervisors used across all cold starts, including warmups.
+    pub(crate) fn startup_wait_method(&self) -> &'static str {
+        match self.startup_waits.load(Ordering::Relaxed) {
+            0 => "unobserved",
+            PIDFD_POLL => "pidfd_poll",
+            WAITID_FALLBACK => "waitid_250us",
+            _ => "mixed",
+        }
+    }
+
+    pub(crate) fn record_startup_wait(
+        &self,
+        context: &mut serde_json::Map<String, serde_json::Value>,
+        warnings: &mut Vec<Warning>,
+    ) {
+        let method = self.startup_wait_method();
+        context.insert("startup_wait_method".into(), method.into());
+        if method == "mixed" {
+            let warning = Warning {
+                code: WarningCode::ValidationFailed,
+                message: "The process exit wait method changed within this run. Cold start measurements include different supervision delays.".into(),
+                metric_key: Some("startup.cold".into()),
+            };
+            self.reporter.warn(warning.clone());
+            warnings.push(warning);
         }
     }
 
@@ -533,16 +564,22 @@ impl<'a> Invocation<'a> {
                 ModuleError::Workload(message)
             }
         };
-        let output = run_cancellable(self.interpreter, &args, None, self.timeout, self.reporter)
-            .map_err(|error| match error {
-                ExecError::Cancelled => ModuleError::Cancelled,
-                ExecError::Timeout { .. } => {
-                    self.timed_out.store(true, Ordering::Relaxed);
-                    failure("timed out")
-                }
-                ExecError::Spawn { .. } => failure("could not start"),
-                ExecError::Read { .. } => failure("could not be read"),
-            })?;
+        let output = run_cancellable(
+            self.interpreter,
+            &args,
+            self.timeout,
+            self.reporter,
+            (action == "noop").then_some(&self.startup_waits),
+        )
+        .map_err(|error| match error {
+            ExecError::Cancelled => ModuleError::Cancelled,
+            ExecError::Timeout { .. } => {
+                self.timed_out.store(true, Ordering::Relaxed);
+                failure("timed out")
+            }
+            ExecError::Spawn { .. } => failure("could not start"),
+            ExecError::Read { .. } => failure("could not be read"),
+        })?;
         if !output.succeeded() {
             return Err(failure(&format!(
                 "exited unsuccessfully (status {:?})",
@@ -825,19 +862,27 @@ pub fn run_with_stdin(
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Output, ExecError> {
-    execute(interpreter, args, input, timeout, None, None)
+    execute(interpreter, args, input, timeout, None, None, None)
 }
 
 /// A cancellable child gets a private process group. Non-workload callers
 /// such as proxy validators retain their original process semantics.
-pub(crate) fn run_cancellable(
+fn run_cancellable(
     interpreter: &Interpreter,
     args: &[&str],
-    input: Option<&[u8]>,
     timeout: Duration,
     reporter: &dyn ModuleReporter,
+    startup_waits: Option<&AtomicU8>,
 ) -> Result<Output, ExecError> {
-    execute(interpreter, args, input, timeout, Some(reporter), None)
+    execute(
+        interpreter,
+        args,
+        None,
+        timeout,
+        Some(reporter),
+        None,
+        startup_waits,
+    )
 }
 
 /// Give the container CLI a private, empty configuration root even for
@@ -850,7 +895,15 @@ pub(crate) fn run_container(
     reporter: Option<&dyn ModuleReporter>,
     home: &Path,
 ) -> Result<Output, ExecError> {
-    execute(interpreter, args, input, timeout, reporter, Some(home))
+    execute(
+        interpreter,
+        args,
+        input,
+        timeout,
+        reporter,
+        Some(home),
+        None,
+    )
 }
 
 fn execute(
@@ -860,6 +913,7 @@ fn execute(
     timeout: Duration,
     reporter: Option<&dyn ModuleReporter>,
     home: Option<&Path>,
+    startup_waits: Option<&AtomicU8>,
 ) -> Result<Output, ExecError> {
     if reporter.is_some_and(ModuleReporter::is_cancelled) {
         return Err(ExecError::Cancelled);
@@ -926,7 +980,7 @@ fn execute(
     let stderr = drain(child.stderr.take());
 
     if isolated {
-        let status = wait_for_group(&mut child, reporter, started, timeout, &path)?;
+        let status = wait_for_group(&mut child, reporter, started, timeout, &path, startup_waits)?;
         return Ok(Output {
             status,
             stdout: collect(stdout, "stdout"),
@@ -976,6 +1030,40 @@ fn execute(
     })
 }
 
+const PIDFD_POLL: u8 = 1;
+const WAITID_FALLBACK: u8 = 2;
+const CANCEL_INTERVAL: Duration = Duration::from_millis(5);
+const STARTUP_FALLBACK_INTERVAL: Duration = Duration::from_micros(250);
+
+fn startup_pidfd(pid: rustix::process::Pid) -> Option<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// The descriptor only wakes the supervisor. Even on readiness, recheck
+/// ownership, exit and cancellation through the usual waitid path.
+fn poll_startup_exit(fd: &OwnedFd, remaining: Duration) -> rustix::io::Result<()> {
+    use rustix::event::{poll, PollFd, PollFlags, Timespec};
+    let mut fds = [PollFd::new(fd, PollFlags::IN)];
+    let timeout =
+        Timespec::try_from(remaining.min(CANCEL_INTERVAL)).map_err(|_| rustix::io::Errno::INVAL)?;
+    poll(&mut fds, Some(&timeout))?;
+    if fds[0]
+        .revents()
+        .intersects(PollFlags::NVAL | PollFlags::ERR)
+    {
+        return Err(rustix::io::Errno::INVAL);
+    }
+    Ok(())
+}
+
 /// Observe exit without reaping the group leader. Its PID cannot be reused
 /// until we have stopped descendants that inherited the pipes or scratch tree.
 fn wait_for_group(
@@ -984,10 +1072,14 @@ fn wait_for_group(
     started: Instant,
     timeout: Duration,
     path: &str,
+    startup_waits: Option<&AtomicU8>,
 ) -> Result<Option<i32>, ExecError> {
     use rustix::process::{kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
     let pid = Pid::from_child(child);
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    // Only cold starts include the supervisor's wait in the measured value.
+    let mut pidfd = startup_waits.and_then(|_| startup_pidfd(pid));
+    let mut methods = 0;
     let result = loop {
         match waitid(WaitId::Pid(pid), options) {
             Err(rustix::io::Errno::INTR) => continue,
@@ -1013,7 +1105,21 @@ fn wait_for_group(
                     seconds: timeout.as_secs(),
                 });
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            Ok(None) if startup_waits.is_none() => std::thread::sleep(CANCEL_INTERVAL),
+            Ok(None) => {
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if let Some(fd) = &pidfd {
+                    match poll_startup_exit(fd, remaining) {
+                        Ok(()) => methods |= PIDFD_POLL,
+                        Err(rustix::io::Errno::INTR) => continue,
+                        // A policy may allow pidfd_open but deny poll. Check
+                        // the child and deadline again before falling back.
+                        Err(_) => pidfd = None,
+                    }
+                } else {
+                    std::thread::sleep(remaining.min(STARTUP_FALLBACK_INTERVAL));
+                }
+            }
         }
     };
     // A child cannot be the namespace init, but guard the special kill(-1)
@@ -1022,6 +1128,15 @@ fn wait_for_group(
         let _ = child.kill();
     }
     reap(child);
+    if let Some(observed) = startup_waits {
+        // Include the selected backend even when the first waitid saw exit.
+        methods |= if pidfd.is_some() {
+            PIDFD_POLL
+        } else {
+            WAITID_FALLBACK
+        };
+        observed.fetch_or(methods, Ordering::Relaxed);
+    }
     result
 }
 
@@ -1184,7 +1299,33 @@ mod tests {
         for (arg, count) in [("wrong", 3), ("zero", 3), ("other", 3), ("test", 5)] {
             assert!(invocation.measure::<serde_json::Value>(arg, count).is_err());
         }
+        assert_eq!(invocation.startup_wait_method(), "unobserved");
         assert_eq!(invocation.cold_start().0, 0.0);
+        drop(script);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn cold_start_includes_the_batch_and_reports_changes_in_wait_method() {
+        let (shell, dir) = runtime_fixture();
+        let script = ScriptFile::write(&dir, "probe", r#"echo '{"kind":"noop"}'"#).unwrap();
+        let reporter = NullReporter::default();
+        let invocation = Invocation::new(&shell, &script, Duration::from_secs(2), &reporter);
+        let (value, elapsed) = invocation.cold_start();
+        assert!(value > 0.0);
+        assert_eq!(value * f64::from(COLD_STARTS), elapsed);
+        assert!(matches!(
+            invocation.startup_wait_method(),
+            "pidfd_poll" | "waitid_250us" | "mixed"
+        ));
+        // A later change of backend must not overwrite an earlier observation.
+        invocation
+            .startup_waits
+            .fetch_or(WAITID_FALLBACK, Ordering::Relaxed);
+        invocation
+            .startup_waits
+            .fetch_or(PIDFD_POLL, Ordering::Relaxed);
+        assert_eq!(invocation.startup_wait_method(), "mixed");
         drop(script);
         std::fs::remove_dir(dir).unwrap();
     }
@@ -1328,9 +1469,9 @@ mod tests {
                 run_cancellable(
                     &shell,
                     &[script.path.to_str().unwrap(), mode],
-                    None,
                     timeout,
                     &reporter,
+                    Some(&AtomicU8::new(0)),
                 )
             });
             assert!(ready.exists(), "the child must have started");
@@ -1362,7 +1503,7 @@ mod tests {
             path: "/nonexistent".into(),
         };
         assert!(matches!(
-            run_cancellable(&missing, &[], None, Duration::from_secs(1), &reporter),
+            run_cancellable(&missing, &[], Duration::from_secs(1), &reporter, None),
             Err(ExecError::Cancelled)
         ));
         let env = Interpreter {

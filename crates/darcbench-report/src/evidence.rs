@@ -204,6 +204,14 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "node.v8",
             "node.jitless",
         ],
+        ("node.runtime", "3.0.0") => &[
+            "module.version",
+            "agent.build_target",
+            "node.version",
+            "node.v8",
+            "node.jitless",
+            "startup_wait_method",
+        ],
         ("php.runtime", "1.0.1" | "1.0.2" | "1.1.0") => &[
             "module.version",
             "agent.build_target",
@@ -211,6 +219,15 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "php.sapi",
             "php.opcache_enabled",
             "php.zts",
+        ],
+        ("php.runtime", "2.0.0") => &[
+            "module.version",
+            "agent.build_target",
+            "php.version",
+            "php.sapi",
+            "php.opcache_enabled",
+            "php.zts",
+            "startup_wait_method",
         ],
         ("web.static", "2.0.0") => &[
             "module.version",
@@ -623,7 +640,7 @@ mod contracts {
                 ("download.single", "Mbit/s", Higher, Network),
                 ("download.multi", "Mbit/s", Higher, Network),
             ],
-            ("node.runtime", "1.0.1" | "2.0.0") => &[
+            ("node.runtime", "1.0.1" | "2.0.0" | "3.0.0") => &[
                 ("json.stringify", "ops/s", Higher, Runtime),
                 ("json.parse", "ops/s", Higher, Runtime),
                 ("ssr.render", "ops/s", Higher, Runtime),
@@ -632,7 +649,7 @@ mod contracts {
                 ("module.load", "ops/s", Higher, Runtime),
                 ("startup.cold", "ms", Lower, Runtime),
             ],
-            ("php.runtime", "1.0.1" | "1.0.2" | "1.1.0") => &[
+            ("php.runtime", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0") => &[
                 ("json.encode", "ops/s", Higher, Runtime),
                 ("json.decode", "ops/s", Higher, Runtime),
                 ("array.ops", "ops/s", Higher, Runtime),
@@ -739,10 +756,12 @@ mod contracts {
                         .and_then(serde_json::Value::as_u64)
                         == Some(8);
                 }
-                ("hash.password", "1.0.1" | "1.0.2" | "1.1.0") => {
+                ("hash.password", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0") => {
                     ("bcrypt_cost", 8, "bcrypt_check", 60 + 256 * 48 + 56)
                 }
-                ("module.load", "2.0.0") => ("module_tree_size", 64, "module_load_check", 64 * 48),
+                ("module.load", "2.0.0" | "3.0.0") => {
+                    ("module_tree_size", 64, "module_load_check", 64 * 48)
+                }
                 _ => return true,
             };
         let Some(n) = iterations.map(|n| n as u64) else {
@@ -837,7 +856,7 @@ mod contracts {
         module.duration_ms.is_finite() && elapsed_ms <= module.duration_ms * (1.0 + 1e-12)
     }
 
-    /// Node v2 calibrates file I/O independently of interpreter startup. Replay
+    /// Node v2 and later calibrate file I/O independently of interpreter startup. Replay
     /// the bounded search from the signed probe timings and account for all
     /// scheduled attempts, including failed ones. This is a logical payload
     /// reservation. It cannot establish the physical bytes written by a device.
@@ -860,6 +879,12 @@ mod contracts {
         }
         let mut n = 1_u64;
         let mut probed = 0_u64;
+        let mut elapsed_ms: f64 = module
+            .metrics
+            .iter()
+            .flat_map(|m| &m.samples)
+            .map(|s| s.duration_ms)
+            .sum();
         let target = target as f64;
         for (index, probe) in probes.iter().enumerate() {
             let Some(ms) = probe
@@ -873,13 +898,16 @@ mod contracts {
                 return false;
             }
             probed += n;
+            elapsed_ms += ms;
             if ms >= target / 4.0 || n == CAP {
                 if index + 1 != probes.len() {
                     return false;
                 }
                 let selected = ((n as f64 * (target / ms)).round() as u64).clamp(1, CAP);
                 let expected = PAYLOAD * (probed + selected * (warm + measured) as u64);
-                return plan["iterations_per_rep"] == selected
+                return module.duration_ms.is_finite()
+                    && elapsed_ms <= module.duration_ms * (1.0 + 1e-12)
+                    && plan["iterations_per_rep"] == selected
                     && plan["planned_payload_bytes"] == expected
                     && module.metric("async.fileio").is_none_or(|m| {
                         m.samples.iter().all(|s| {
@@ -1033,10 +1061,32 @@ mod contracts {
         if (id, version) == ("database.cache", "2.0.0") && !cache_reads(module) {
             return Err(issue(0, "context.read_phases"));
         }
-        if (id, version) == ("node.runtime", "2.0.0") && !node_file_budget(module, workload) {
+        if matches!(
+            (id, version),
+            ("node.runtime", "3.0.0") | ("php.runtime", "2.0.0")
+        ) {
+            let valid = match module
+                .context
+                .get("startup_wait_method")
+                .and_then(|v| v.as_str())
+            {
+                Some("pidfd_poll" | "waitid_250us") => true,
+                Some("mixed") => withheld(module, "startup.cold"),
+                Some("unobserved") => module.metric("startup.cold").is_none(),
+                _ => false,
+            };
+            if !valid {
+                return Err(issue(0, "context.startup_wait_method"));
+            }
+        }
+        if matches!((id, version), ("node.runtime", "2.0.0" | "3.0.0"))
+            && !node_file_budget(module, workload)
+        {
             return Err(issue(0, "context.async_fileio"));
         }
-        if (id, version) == ("php.runtime", "1.1.0") && !php_calibration(module, workload, rules) {
+        if matches!((id, version), ("php.runtime", "1.1.0" | "2.0.0"))
+            && !php_calibration(module, workload, rules)
+        {
             return Err(issue(0, "context.calibration"));
         }
         if !paired(module)
@@ -2788,11 +2838,16 @@ mod contract_tests {
         let mut module = result(
             id,
             match id {
-                "database.cache" | "node.runtime" => "2.0.0",
-                "php.runtime" => "1.1.0",
+                "database.cache" | "php.runtime" => "2.0.0",
+                "node.runtime" => "3.0.0",
                 _ => "1.0.1",
             },
         );
+        if matches!(id, "node.runtime" | "php.runtime") {
+            module
+                .context
+                .insert("startup_wait_method".into(), json!("pidfd_poll"));
+        }
         if id == "node.runtime" {
             module.context.insert("module_tree_size".into(), json!(64));
             module.context.insert(
@@ -3290,9 +3345,48 @@ mod contract_tests {
     }
 
     #[test]
+    fn cold_start_wait_is_versioned_and_mixing_methods_requires_a_warning() {
+        for (id, previous) in [("php.runtime", "1.1.0"), ("node.runtime", "2.0.0")] {
+            let mut m = fixture(id);
+            inspect(&m).unwrap();
+            let key = "startup_wait_method";
+            m.context.insert(key.into(), json!("waitid_250us"));
+            inspect(&m).unwrap();
+            for invalid in ["mixed", "unobserved", "unknown"] {
+                m.context.insert(key.into(), json!(invalid));
+                assert_eq!(
+                    inspect(&m).unwrap_err().field,
+                    "context.startup_wait_method"
+                );
+            }
+            let mut mixed = m.clone();
+            mixed.context.insert(key.into(), json!("mixed"));
+            warn(
+                &mut mixed,
+                Some("startup.cold"),
+                WarningCode::ValidationFailed,
+            );
+            inspect(&mixed).unwrap();
+            m.context.remove(key);
+            assert!(inspect(&m).is_err());
+            m.module.version = previous.into();
+            m.context.insert("workload_version".into(), json!(previous));
+            inspect(&m).unwrap();
+        }
+    }
+
+    #[test]
     fn node_file_budget_checks_probes_cap_and_warmup_payload() {
         let mut m = fixture("node.runtime");
         inspect(&m).unwrap();
+        let mut impossible = m.clone();
+        impossible.duration_ms = 8499.0;
+        assert_eq!(
+            inspect(&impossible).unwrap_err().field,
+            "context.async_fileio"
+        );
+        impossible.duration_ms = 8500.0;
+        inspect(&impossible).unwrap();
         for (pointer, value) in [
             ("/payload_bytes", json!(4095)),
             ("/max_ops_per_invocation", json!(8193)),

@@ -67,7 +67,7 @@ use crate::module::{
 use crate::runtime_exec::{self, ScriptFile};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.1.0";
+pub const VERSION: &str = "2.0.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -339,9 +339,7 @@ impl PhpRuntime {
                      default. bcrypt cost is exponential, so comparing a cost-10 machine against \
                      a cost-12 one would compare the configurations rather than the machines."
                         .into(),
-                    "`startup.cold` includes process creation as well as interpreter start-up, \
-                     because that is what a request without a warm worker actually pays."
-                        .into(),
+                    "`startup.cold` times eight sequential PHP launches including process creation, exit observation, output collection and validation. Compare runs with the same exit wait method.".into(),
                 ],
                 comparability: vec![
                     "module.version".into(),
@@ -350,6 +348,7 @@ impl PhpRuntime {
                     "php.sapi".into(),
                     "php.opcache_enabled".into(),
                     "php.zts".into(),
+                    "startup_wait_method".into(),
                 ],
                 // The methodology's `web.*` row: warn above 0.20. An
                 // interpreter benchmark is steadier than an HTTP one, but it is
@@ -612,6 +611,7 @@ impl BenchmarkModule for PhpRuntime {
 
         let mut context = serde_json::Map::new();
         context.insert("workload_version".into(), VERSION.into());
+        invocation.record_startup_wait(&mut context, &mut warnings);
         context.insert(
             "build_target".into(),
             format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS).into(),

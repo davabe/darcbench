@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "node.runtime",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "title": "Node.js runtime",
   "purpose": "Measure how fast this machine runs Node.js: JSON, server-side rendering, hashing, event-loop file I/O, module loading and process start-up, against the runtime the operator installed, with its Node and V8 versions disclosed.",
   "category": "web",
@@ -172,7 +172,8 @@
     "agent.build_target",
     "node.version",
     "node.v8",
-    "node.jitless"
+    "node.jitless",
+    "startup_wait_method"
   ],
   "limitations": [
     "This measures the Node the operator installed, so results are comparable only between machines running the same major version - V8 changes what the same JavaScript costs between releases. The version is recorded in every bundle for exactly that reason.",
@@ -180,7 +181,7 @@
     "Version-manager installs (nvm, fnm, volta, asdf) are not measured. They live under $HOME, owned by an ordinary user, so a benchmark running as root must not execute them. The refusal is reported rather than silent.",
     "`async.fileio` deliberately uses small files and shallow batches, so it measures the event loop and the libuv thread pool rather than the device. `storage.mixed` measures the device; doing it again here would put the same disk in two categories.",
     "Worker threads and clustering are not measured. Node's concurrency story for a web server is one process per core behind a load balancer, which is a deployment property rather than a machine one.",
-    "`startup.cold` includes process creation as well as V8 start-up, because that is what an invocation without a warm worker actually pays."
+    "`startup.cold` times eight sequential Node.js launches including process creation, exit observation, output collection and validation. Compare runs with the same exit wait method."
   ],
   "scoring": {
     "category": "web",

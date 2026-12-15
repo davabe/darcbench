@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "php.runtime",
-  "version": "1.1.0",
+  "version": "2.0.0",
   "title": "PHP runtime",
   "purpose": "Measure how fast this machine runs PHP: JSON, arrays, templating, hashing and interpreter start-up, against the interpreter the operator installed, with its version, SAPI and OPcache state disclosed.",
   "category": "web",
@@ -141,14 +141,15 @@
     "php.version",
     "php.sapi",
     "php.opcache_enabled",
-    "php.zts"
+    "php.zts",
+    "startup_wait_method"
   ],
   "limitations": [
     "This measures the PHP the operator installed, so results are comparable only between machines running the same major version, SAPI and OPcache state. Those fields are recorded in every bundle for exactly that reason.",
     "The CLI SAPI is what gets measured, because it is the only one that can be invoked without touching the operator's web server configuration. An FPM pool differs in worker model and usually in OPcache state; the SAPI actually used is recorded so nobody reads one as the other.",
     "OPcache is disclosed, not measured. A framework-free single-file workload compiles once and then loops, so an opcode cache barely touches it - putting a number on it here would put a number on something this workload cannot see. It becomes measurable with the multi-file application workloads in Phase 4.",
     "Password hashing is pinned to bcrypt cost 8 rather than the runtime's default. bcrypt cost is exponential, so comparing a cost-10 machine against a cost-12 one would compare the configurations rather than the machines.",
-    "`startup.cold` includes process creation as well as interpreter start-up, because that is what a request without a warm worker actually pays."
+    "`startup.cold` times eight sequential PHP launches including process creation, exit observation, output collection and validation. Compare runs with the same exit wait method."
   ],
   "scoring": {
     "category": "web",

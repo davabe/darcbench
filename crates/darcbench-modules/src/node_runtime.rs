@@ -72,7 +72,7 @@ use crate::module::{
 use crate::runtime_exec::{self, Interpreter, ScriptFile};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "3.0.0";
 const FILE_BYTES: u64 = 4096;
 const FILE_OPS: u64 = 8192;
 const MODULE_TREE_LIMIT: u64 = 64 * 1024;
@@ -271,9 +271,7 @@ impl NodeRuntime {
                      a web server is one process per core behind a load balancer, which is a \
                      deployment property rather than a machine one."
                         .into(),
-                    "`startup.cold` includes process creation as well as V8 start-up, because \
-                     that is what an invocation without a warm worker actually pays."
-                        .into(),
+                    "`startup.cold` times eight sequential Node.js launches including process creation, exit observation, output collection and validation. Compare runs with the same exit wait method.".into(),
                 ],
                 comparability: vec![
                     "module.version".into(),
@@ -281,6 +279,7 @@ impl NodeRuntime {
                     "node.version".into(),
                     "node.v8".into(),
                     "node.jitless".into(),
+                    "startup_wait_method".into(),
                 ],
                 // The methodology's `web.*` row: warn above 0.20.
                 stability_cv_bound: 0.20,
@@ -501,6 +500,7 @@ impl NodeRuntime {
 
         let mut context = serde_json::Map::new();
         context.insert("workload_version".into(), VERSION.into());
+        invocation.record_startup_wait(&mut context, &mut warnings);
         context.insert(
             "build_target".into(),
             format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS).into(),
