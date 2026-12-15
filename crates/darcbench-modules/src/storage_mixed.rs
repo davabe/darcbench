@@ -1946,13 +1946,16 @@ mod tests {
         assert!(matches!(result, Err(ModuleError::Workload(_))));
     }
 
-    struct CancelAfter(std::sync::atomic::AtomicUsize);
+    struct CancelAfter(std::sync::Mutex<usize>);
 
     impl ModuleReporter for CancelAfter {
         fn is_cancelled(&self) -> bool {
-            self.0
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
-                .is_err()
+            let mut remaining = self.0.lock().unwrap();
+            if *remaining == 0 {
+                return true;
+            }
+            *remaining -= 1;
+            false
         }
         fn sample(&self, _: &str, _: &str, _: u32, _: bool, _: f64, _: f64, _: f64) {}
         fn warn(&self, _: Warning) {}
@@ -1976,6 +1979,7 @@ mod tests {
             attempt: 0,
         };
         assert_eq!(batch.run(4).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(control.is_cancelled());
         // The first write completed. A subsequent write to this one-block
         // fixture would have replaced its generation-zero stamp.
         let mut block = AlignedBuffer::new(SMALL_BLOCK, 0);

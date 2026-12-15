@@ -105,14 +105,27 @@ impl Consent {
     /// Charge a whole response before writing. A failed write never refunds
     /// the budget. All concurrent connections on this listener share it.
     pub(crate) fn reserve(&self, bytes: u64) -> bool {
-        Instant::now() < self.deadline
-            && self
-                .reserved
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                    used.checked_add(bytes)
-                        .filter(|sum| *sum <= MAX_EXTERNAL_BODY_BYTES)
-                })
-                .is_ok()
+        let mut used = self.reserved.load(Ordering::Acquire);
+        // A concurrent reservation can consume both the remaining bytes and
+        // the remaining session time. Recheck both on every retry.
+        while Instant::now() < self.deadline {
+            let Some(total) = used.checked_add(bytes) else {
+                return false;
+            };
+            if total > MAX_EXTERNAL_BODY_BYTES {
+                return false;
+            }
+            match self.reserved.compare_exchange_weak(
+                used,
+                total,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => used = observed,
+            }
+        }
+        false
     }
 
     pub(crate) fn reserved_bytes(&self) -> u64 {
@@ -223,5 +236,31 @@ mod tests {
         assert!(origin.reserve(1));
         assert!(!origin.reserve(1));
         assert_eq!(origin.reserved_bytes(), MAX_EXTERNAL_BODY_BYTES);
+    }
+
+    #[test]
+    fn concurrent_reservations_charge_only_complete_responses() {
+        let origin = consent();
+        assert!(origin.reserve(MAX_EXTERNAL_BODY_BYTES - 13));
+        let start = std::sync::Barrier::new(8);
+        let accepted = std::thread::scope(|scope| {
+            let clients: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        origin.reserve(4)
+                    })
+                })
+                .collect();
+            clients
+                .into_iter()
+                .map(|client| client.join().unwrap())
+                .filter(|&granted| granted)
+                .count()
+        });
+        assert_eq!(accepted, 3);
+        assert_eq!(origin.reserved_bytes(), MAX_EXTERNAL_BODY_BYTES - 1);
+        assert!(origin.reserve(1));
+        assert!(!origin.reserve(1));
     }
 }
