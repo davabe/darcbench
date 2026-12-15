@@ -638,9 +638,47 @@ fn check(
                 .unwrap_or(0),
             field,
         })?;
+        if let Some(bound) = primary_cv_bound(id) {
+            for (metric_index, metric) in module.metrics.iter().enumerate() {
+                // These roles were verified by the workload contract above.
+                if metric.tail_quantile
+                    || (id == "network.transfer"
+                        && !matches!(metric.key.as_str(), "download.single" | "download.multi"))
+                {
+                    continue;
+                }
+                if metric.summary.is_unstable(bound)
+                    && !module.warnings.iter().any(|w| {
+                        w.code == darcbench_protocol::metrics::WarningCode::HighVariance
+                            && w.metric_key.as_deref() == Some(&metric.key)
+                    })
+                {
+                    return Err(InconsistentMetric {
+                        module_index,
+                        metric_index,
+                        field: "warnings",
+                    });
+                }
+            }
+        }
         counts.contract_checked_modules += 1;
     }
     Ok(counts)
+}
+
+/// Only used after checking a known version. CPU and memory check their
+/// own adaptive schedules. Database summaries are single observations.
+fn primary_cv_bound(id: &str) -> Option<f64> {
+    match id {
+        "storage.mixed"
+        | "web.static"
+        | "php.runtime"
+        | "node.runtime"
+        | "deployment.container"
+        | "wordpress.site" => Some(0.20),
+        "network.transfer" => Some(0.30),
+        _ => None,
+    }
 }
 
 /// Base schedules for the workload versions checked in this file. Do not
@@ -2517,10 +2555,42 @@ mod io_validation {
                 .get("direct_io")
                 .and_then(Value::as_bool)
                 .ok_or(BAD_PLAN)?;
+            // Frozen public labels from the storage v3 mountinfo and
+            // fstatfs probes. Never treat a private subtype as a fact.
             let fs = ctx
                 .get("filesystem")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "ext2"
+                            | "ext3"
+                            | "ext4"
+                            | "xfs"
+                            | "btrfs"
+                            | "zfs"
+                            | "overlay"
+                            | "vfat"
+                            | "exfat"
+                            | "ntfs"
+                            | "ntfs3"
+                            | "f2fs"
+                            | "fuseblk"
+                            | "bcachefs"
+                            | "jfs"
+                            | "reiserfs"
+                            | "nfs"
+                            | "nfs4"
+                            | "cifs"
+                            | "smb3"
+                            | "ceph"
+                            | "9p"
+                            | "tmpfs"
+                            | "ramfs"
+                            | "hugetlbfs"
+                            | "unknown"
+                    )
+                })
                 .ok_or(BAD_PLAN)?;
             if !crate::evidence::valid_storage_fixture(fixture)
                 || p.get("constrained_by_free_space").and_then(Value::as_bool)
@@ -3045,6 +3115,9 @@ pub(crate) mod contract_tests {
             let doc: Value = serde_json::from_str(text).unwrap();
             let id = doc["id"].as_str().unwrap();
             let version = doc["version"].as_str().unwrap();
+            if let Some(bound) = super::primary_cv_bound(id) {
+                assert_eq!(doc["stability_cv_bound"].as_f64(), Some(bound), "{id}");
+            }
             assert_eq!(
                 json!(comparability_keys(id, version).unwrap()),
                 doc["comparability"],
@@ -3270,6 +3343,37 @@ pub(crate) mod contract_tests {
             11.0,
         );
         inspect(&m).unwrap();
+    }
+
+    #[test]
+    fn service_dispersion_is_checked_even_when_the_median_is_unchanged() {
+        for (id, key) in [
+            ("deployment.container", "health.to_serving"),
+            ("wordpress.site", "origin.warm"),
+            ("php.runtime", "startup.cold"),
+            ("node.runtime", "startup.cold"),
+        ] {
+            let mut m = fixture(id);
+            let metric = m.metrics.iter_mut().find(|k| k.key == key).unwrap();
+            let n = metric.summary.n;
+            let mut values = Vec::new();
+            for (i, sample) in metric.samples.iter_mut().filter(|s| !s.warmup).enumerate() {
+                let middle = n / 2;
+                let multiplier = match i.cmp(&middle) {
+                    std::cmp::Ordering::Less => 0.7,
+                    std::cmp::Ordering::Equal => 1.0,
+                    std::cmp::Ordering::Greater => 1.3,
+                };
+                sample.value *= multiplier;
+                sample.duration_ms *= multiplier;
+                values.push(sample.value);
+            }
+            metric.summary = summarize(&values).unwrap();
+            assert!(metric.summary.is_unstable(0.20), "{id}");
+            assert_eq!(inspect(&m).unwrap_err().field, "warnings", "{id}");
+            warn(&mut m, Some(key), WarningCode::HighVariance);
+            inspect(&m).unwrap();
+        }
     }
 
     #[test]
@@ -4440,8 +4544,50 @@ pub(crate) mod io_tests {
     }
 
     #[test]
+    fn broad_variation_requires_the_primary_metrics_own_warning() {
+        for mut m in [storage_fixture(100), quantile_fixture(100), web_fixture()] {
+            let web = m.module.id.as_str() == "web.static";
+            let metric = &mut m.metrics[0];
+            let key = metric.key.clone();
+            let values = if web {
+                [2960., 3280., 4000., 4720., 5040.]
+            } else {
+                [7.4, 8.2, 10., 11.8, 12.6]
+            };
+            for (i, (s, value)) in metric.samples[1..].iter_mut().zip(values).enumerate() {
+                s.value = value;
+                if web {
+                    m.context["capacity_attempts"][&key][i + 1]["completed"] =
+                        json!((value / 2.0) as u64);
+                } else {
+                    s.duration_ms = 1000.0 / value;
+                }
+            }
+            metric.summary = summarize(&values).unwrap();
+            assert_eq!(metric.value, metric.summary.median);
+            assert!(metric.summary.is_unstable(0.20));
+            assert!(!metric.summary.is_unstable(0.25));
+            assert_eq!(inspect(&m).unwrap_err().field, "warnings");
+            warn(&mut m, Some("other"), WarningCode::HighVariance);
+            assert_eq!(inspect(&m).unwrap_err().field, "warnings");
+            warn(&mut m, Some(&key), WarningCode::HighVariance);
+            inspect(&m).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_public_storage_filesystem_names_can_be_signed() {
+        for fs in ["TMPFS", "tmpfs ", "fuse.private", "unknown ", "ext42", ""] {
+            let mut m = quantile_fixture(100);
+            m.context.insert("filesystem".into(), json!(fs));
+            warn(&mut m, None, WarningCode::ValidationFailed);
+            assert_eq!(inspect(&m).unwrap_err().field, "context.plan", "{fs}");
+        }
+    }
+
+    #[test]
     fn storage_requires_degradation_on_memory_filesystems() {
-        for fs in ["tmpfs", "ramfs", "hugetlbfs"] {
+        for fs in ["tmpfs", "ramfs", "hugetlbfs", "unknown"] {
             let mut m = storage_fixture(100);
             m.context.insert("filesystem".into(), json!(fs));
             assert_eq!(inspect(&m).unwrap_err().field, "context.plan");
