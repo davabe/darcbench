@@ -724,6 +724,7 @@ impl RunIndex {
         let pair = Self::in_memory()?;
         let mut problems = Vec::new();
         let mut unknown = Vec::new();
+        let mut baseline_paths = std::collections::BTreeMap::new();
         for (side, id) in [("baseline", baseline), ("candidate", candidate)] {
             if !runs.join(id.as_str()).try_exists()? {
                 return Ok(None);
@@ -783,6 +784,29 @@ impl RunIndex {
                 && validation.verdict.state != ResultState::Invalid
             {
                 problems.push(format!("The {side} was marked invalid at the source."));
+            }
+            if validation.evidence.is_ok() {
+                for module in bundle.modules.iter().filter(|m| m.cycle == 0) {
+                    for (key, routes) in darcbench_report::measured_network_paths(module) {
+                        let Some(routes) = routes else {
+                            unknown.push(format!(
+                                "The {side} mixes responding endpoints or IP families for network.transfer/{key}."
+                            ));
+                            continue;
+                        };
+                        let identity = (module.module.version.clone(), key);
+                        if side == "baseline" {
+                            baseline_paths.insert(identity, routes);
+                        } else if baseline_paths
+                            .get(&identity)
+                            .is_some_and(|first| *first != routes)
+                        {
+                            problems.push(format!(
+                                "The measured endpoints or IP families differ for network.transfer/{key}."
+                            ));
+                        }
+                    }
+                }
             }
             pair.record_as(&bundle, None, validation.verdict.state)?;
         }
@@ -1866,6 +1890,85 @@ mod tests {
             );
             assert_eq!(result.metrics.len(), 1);
         }
+    }
+
+    #[test]
+    fn signed_network_comparisons_use_measured_families_instead_of_dns_availability() {
+        let mut b: Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        // A frozen synthetic module from the v3 offline transport double.
+        // No public measurement or original signature enters this comparison.
+        b.modules = vec![serde_json::from_str(include_str!(
+            "../../darcbench-report/tests/fixtures/network-v3-module.json"
+        ))
+        .unwrap()];
+        b.run.profile = Profile::Custom;
+        b.run.workload_profile = Some(Profile::Quick);
+        b.run.modules = vec![b.modules[0].module.clone()];
+        b.run.environment_digest = b.environment.performance_digest();
+        b.scores = darcbench_scoring::ScoringModel::current().score_run(b.run.profile, &b.modules);
+        let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        let runs = root.join("runs");
+        crate::config::prepare_state_dir(&root).unwrap();
+        crate::config::create_private_directory(&runs).unwrap();
+        let save = |b: &mut Bundle| {
+            let id = RunId::try_new().unwrap();
+            b.run.run_id = id.clone();
+            b.modules[0]
+                .context
+                .remove(darcbench_report::bundle::COMPARABILITY_CONTEXT_KEY);
+            fingerprint_with(
+                b,
+                &[
+                    "module.version",
+                    "agent.build_target",
+                    "endpoints",
+                    "ipv6_available",
+                ],
+            );
+            let outcome = darcbench_report::verify_offline(b);
+            assert!(outcome.evidence.is_ok(), "{outcome:?}");
+            assert_eq!(outcome.signature_valid, Some(true));
+            assert_eq!(outcome.recomputation_matched, Some(true));
+            let dir = runs.join(id.as_str());
+            crate::config::create_private_directory(&dir).unwrap();
+            crate::artifacts::write_new(&dir.join("bundle.json"), &serde_json::to_vec(&b).unwrap())
+                .unwrap();
+            id
+        };
+        let baseline = save(&mut b);
+        let mut measured = b.modules[0].context["download_attempts"]["download.single"].clone();
+        measured[0]["streams"][0]["ipv6"] = true.into();
+        let compare = |b: &mut Bundle, attempts: &serde_json::Value| {
+            b.modules[0].context.get_mut("download_attempts").unwrap()["download.single"] =
+                attempts.clone();
+            let candidate = save(b);
+            RunIndex::compare_saved(&runs, &baseline, &candidate)
+                .unwrap()
+                .unwrap()
+        };
+        let warmup = compare(&mut b, &measured);
+        measured[1]["streams"][0]["ipv6"] = true.into();
+        let mixed = compare(&mut b, &measured);
+        for record in measured.as_array_mut().unwrap() {
+            record["streams"][0]["ipv6"] = true.into();
+        }
+        let changed = compare(&mut b, &measured);
+        std::fs::remove_dir_all(root).unwrap();
+        let mentions_family = |s: &String| s.contains("download.single") && s.contains("IP famil");
+        assert!(!warmup.incomparable_reasons.iter().any(mentions_family));
+        assert!(!warmup
+            .comparability_unknown_reasons
+            .iter()
+            .any(mentions_family));
+        assert!(mixed
+            .comparability_unknown_reasons
+            .iter()
+            .any(mentions_family));
+        assert!(changed.incomparable_reasons.iter().any(mentions_family));
+        assert_eq!(changed.metrics, warmup.metrics);
     }
 
     #[test]

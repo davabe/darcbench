@@ -339,6 +339,13 @@ pub fn render(bundle: &Bundle) -> String {
             counts.incomplete_modules, counts.unattempted_modules,
             counts.missing_comparability_records, counts.changed_comparability_modules,
         ));
+        if counts.unresolved_network_paths != 0 {
+            html.push_str(&format!(
+                "<li>Network metrics with changing endpoints or IP families &middot; {}.
+                Their original values remain visible. A retention comparison needs a stable set of contributors.</li>",
+                counts.unresolved_network_paths,
+            ));
+        }
         if counts.unresolved_cache_latencies != 0 {
             html.push_str(&format!(
                 "<li>Valkey PING metrics reported as zero &middot; {}.

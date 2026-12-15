@@ -1392,6 +1392,7 @@ fn verify(
             "changed_comparability_modules": counts.changed_comparability_modules,
             "unresolved_storage_tails": counts.unresolved_storage_tails,
             "unresolved_cache_latencies": counts.unresolved_cache_latencies,
+            "unresolved_network_paths": counts.unresolved_network_paths,
             "incomplete_modules": counts.incomplete_modules,
             "unattempted_modules": counts.unattempted_modules,
         }),
@@ -1459,6 +1460,12 @@ fn verify(
                     "  comparison       {} results lack verified facts, {} modules changed across cycles",
                     counts.missing_comparability_records, counts.changed_comparability_modules
                 );
+                if counts.unresolved_network_paths > 0 {
+                    println!(
+                        "  network          {} series mix responding endpoints or IP families",
+                        counts.unresolved_network_paths
+                    );
+                }
                 if counts.unresolved_cache_latencies > 0 {
                     println!(
                         "  cache            {} Valkey PING metrics reported as zero at the client timer resolution",
