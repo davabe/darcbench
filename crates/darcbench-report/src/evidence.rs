@@ -352,7 +352,18 @@ fn check_plan(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
         return Err(mismatch(0, "run.workload_profile"));
     }
     let mut seen = BTreeSet::new();
+    let mut elapsed = 0.0;
     for (index, m) in bundle.modules.iter().enumerate() {
+        // Worker threads may overlap inside a module. The agent dispatches
+        // modules sequentially, including failed and interrupted attempts.
+        // The run timer, unlike attempt durations, truncates to whole ms.
+        if !m.duration_ms.is_finite() || m.duration_ms < 0.0 {
+            return Err(mismatch(index, "duration_ms"));
+        }
+        elapsed += m.duration_ms;
+        if elapsed > run.duration_ms as f64 + 1.0 {
+            return Err(mismatch(index, "run.duration_ms"));
+        }
         let cycle = index / plan.len();
         if m.cycle as usize != cycle || (cycle > 0 && !cycling && !legacy_custom) {
             return Err(mismatch(index, "cycle"));
@@ -3554,7 +3565,27 @@ pub(crate) mod io_tests {
             storage.context.get_mut("plan").unwrap()["direct_io"] = json!(false);
             warn(storage, None, WarningCode::ValidationFailed);
         }
+        b.run.duration_ms = b.modules.iter().map(|m| m.duration_ms.ceil() as u64).sum();
         b
+    }
+
+    #[test]
+    fn sequential_attempts_must_fit_the_signed_clock_including_failures() {
+        let mut b = endurance_bundle(2);
+        let total: f64 = b.modules.iter().map(|m| m.duration_ms).sum();
+        b.run.duration_ms = total.floor() as u64;
+        check_plan(&b).unwrap();
+        b.run.duration_ms -= 2;
+        assert_eq!(check_plan(&b).unwrap_err().field, "run.duration_ms");
+        b.run.state = darcbench_protocol::RunState::Cancelled;
+        b.modules.last_mut().unwrap().status = ModuleStatus::Cancelled;
+        assert_eq!(check_plan(&b).unwrap_err().field, "run.duration_ms");
+        b.run.duration_ms = total.ceil() as u64;
+        for value in [-0.001, f64::NAN, f64::INFINITY] {
+            b.modules[1].duration_ms = value;
+            let failure = check_plan(&b).unwrap_err();
+            assert_eq!((failure.module_index, failure.field), (1, "duration_ms"));
+        }
     }
 
     fn rejected_after_signing(module: ModuleResult, field: &str) {

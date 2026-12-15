@@ -1149,6 +1149,7 @@ mod tests {
             m.cycle = 1;
         }
         b.modules.extend(second);
+        b.run.duration_ms *= 2;
         evidence(&b).unwrap();
         b.modules[3] = b.modules[2].clone();
         assert_eq!(evidence(&b).unwrap_err().field, "module.id");

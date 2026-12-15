@@ -174,56 +174,117 @@ fn matches_terminal(bundle: &Bundle, end: &RunCompleted, seq: usize, emitted_ms:
         && end.modules_failed as usize == failed
 }
 
+/// Check each attempt in one pass. Only sampler notifications, warnings
+/// and heartbeats may race the agent's sequential lifecycle.
 fn check_attempts(bundle: &Bundle, events: &[Envelope]) -> Result<(), LogError> {
-    if !matches!(events.first().map(|e| &e.event), Some(Event::RunCreated(_))) {
+    use Event::*;
+    #[derive(Clone, Copy)]
+    enum Stage {
+        Idle,
+        Queued,
+        Preparing,
+        Warmup,
+        Measuring(usize),
+    }
+
+    if !matches!(events.first().map(|e| &e.event), Some(RunCreated(_))) {
         return Err(LogError::Attempts);
     }
-    let mut results = bundle.modules.iter();
-    let mut started = None;
-    for event in events {
+    let width = bundle.run.modules.len();
+    let mut completed = 0;
+    let mut ticks = 0;
+    let mut stage = Stage::Idle;
+    for (index, event) in events.iter().enumerate() {
+        let current = bundle.modules.get(completed);
+        let positioned = |info: &darcbench_protocol::events::ModuleLifecycle| {
+            width != 0
+                && info.total as usize == width
+                && info.index as usize == completed % width
+                && info.module == bundle.run.modules[completed % width]
+                && current.is_some_and(|r| {
+                    r.module == info.module && r.cycle as usize == completed / width
+                })
+        };
+        let window = current.and_then(|r| bundle.telemetry.cycle_windows.get(r.cycle as usize));
         let matches = match &event.event {
-            Event::RunCreated(info) => {
-                event.seq == 0
+            RunCreated(info) => {
+                index == 0
                     && info.profile == bundle.run.profile
                     && info.modules == bundle.run.modules
                     && info.environment_digest == bundle.run.environment_digest
                     && info.agent_version == bundle.meta.agent_version
                     && info.scoring_model == bundle.scores.scoring_model
             }
-            Event::ModuleStarted(info) => started.replace(&info.module).is_none(),
-            Event::ModuleCompleted(info) => {
-                let Some(result) = results.next() else {
+            ModuleQueued(info)
+            | ModulePreparing(info)
+            | ModuleWarmup(info)
+            | ModuleStarted(info) => {
+                stage = match (&event.event, stage) {
+                    (ModuleQueued(_), Stage::Idle) => {
+                        // There is one sampler. It pushes each point before
+                        // emitting its event and only then starts another.
+                        if window.is_some_and(|w| w.start > ticks + 1) {
+                            return Err(LogError::Telemetry);
+                        }
+                        Stage::Queued
+                    }
+                    (ModulePreparing(_), Stage::Queued) => Stage::Preparing,
+                    (ModuleWarmup(_), Stage::Preparing) => Stage::Warmup,
+                    (ModuleStarted(_), Stage::Warmup) => Stage::Measuring(index),
+                    _ => return Err(LogError::Attempts),
+                };
+                positioned(info)
+            }
+            ModuleCompleted(_) | ModuleFailed(_) | ModuleCancelled(_) => {
+                let (Stage::Measuring(start), Some(result)) = (stage, current) else {
                     return Err(LogError::Attempts);
                 };
-                // The agent attaches the fingerprint at finalisation after
-                // emitting the module result. No measurements may change.
-                let mut expected = result.clone();
-                expected.context.remove(COMPARABILITY_CONTEXT_KEY);
-                started.take() == Some(&info.result.module) && info.result == expected
+                if window.is_some_and(|w| w.end < ticks) {
+                    return Err(LogError::Telemetry);
+                }
+                // The attempt starts after module.started and finishes before
+                // this envelope. Both envelope clocks truncate to whole ms.
+                let elapsed = event.mono_ms - events[start].mono_ms;
+                if !(0.0..=elapsed as f64 + 1.0).contains(&result.duration_ms) {
+                    return Err(LogError::Attempts);
+                }
+                let valid = match &event.event {
+                    ModuleCompleted(info) => {
+                        // Finalisation adds a fingerprint without changing measurements.
+                        let mut expected = result.clone();
+                        expected.context.remove(COMPARABILITY_CONTEXT_KEY);
+                        matches!(
+                            result.status,
+                            ModuleStatus::Completed | ModuleStatus::Degraded
+                        ) && info.result == expected
+                    }
+                    ModuleFailed(info) => {
+                        result.module == info.module
+                            && result.status == ModuleStatus::Failed
+                            && result.error.as_ref() == Some(&info.error)
+                    }
+                    ModuleCancelled(info) => {
+                        positioned(info) && result.status == ModuleStatus::Cancelled
+                    }
+                    _ => false,
+                };
+                completed += 1;
+                stage = Stage::Idle;
+                valid
             }
-            Event::ModuleFailed(info) => {
-                started.take() == Some(&info.module)
-                    && results.next().is_some_and(|r| {
-                        r.module == info.module
-                            && r.status == ModuleStatus::Failed
-                            && r.error.as_ref() == Some(&info.error)
-                    })
+            ModuleTelemetry(_) => {
+                ticks += 1;
+                true
             }
-            Event::ModuleCancelled(info) => {
-                started.take() == Some(&info.module)
-                    && results.next().is_some_and(|r| {
-                        r.module == info.module && r.status == ModuleStatus::Cancelled
-                    })
-            }
-            Event::ScoreFinal(_) => event.seq.checked_add(1) == Some(bundle.run.event_count),
-            Event::RunCompleted(_) | Event::ReportGenerated(_) | Event::RunInvalidated(_) => false,
+            ScoreFinal(_) => index + 1 == events.len() && event.mono_ms <= bundle.run.duration_ms,
+            RunCompleted(_) | ReportGenerated(_) | RunInvalidated(_) => false,
             _ => true,
         };
         if !matches {
             return Err(LogError::Attempts);
         }
     }
-    if started.is_some() || results.next().is_some() {
+    if !matches!(stage, Stage::Idle) || completed != bundle.modules.len() {
         return Err(LogError::Attempts);
     }
     Ok(())
@@ -373,34 +434,52 @@ mod tests {
 
     // Recompute the score, digest and signature after each mutation. This
     // leaves a self-consistent bundle even when the event budget is wrong.
-    fn signed_replay(
+    fn signed_replay(b: Bundle, checks: &[PreflightCompleted]) -> Result<VerifiedLog, LogError> {
+        signed_replay_with(b, checks, |_| {})
+    }
+
+    fn signed_replay_with(
         mut b: Bundle,
         checks: &[PreflightCompleted],
+        mutate: impl FnOnce(&mut Vec<(u64, Event)>),
     ) -> Result<VerifiedLog, LogError> {
         b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
-        b.sustained_diagnosis = crate::diagnosis::diagnose_cycles(
-            b.scores.sustained.as_ref(),
-            &b.modules,
-            &[],
-            &b.telemetry.cycle_windows,
+        let mut events = vec![(
+            0,
+            Event::RunCreated(RunCreated {
+                profile: b.run.profile,
+                modules: b.run.modules.clone(),
+                agent_version: b.meta.agent_version.clone(),
+                scoring_model: b.scores.scoring_model.clone(),
+                environment_digest: b.run.environment_digest.clone(),
+            }),
+        )];
+        events.extend(
+            checks
+                .iter()
+                .cloned()
+                .map(|c| (0, Event::PreflightCompleted(c))),
         );
-        let mut events = vec![Event::RunCreated(RunCreated {
-            profile: b.run.profile,
-            modules: b.run.modules.clone(),
-            agent_version: b.meta.agent_version.clone(),
-            scoring_model: b.scores.scoring_model.clone(),
-            environment_digest: b.run.environment_digest.clone(),
-        })];
-        events.extend(checks.iter().cloned().map(Event::PreflightCompleted));
         let mut modules_failed = 0;
+        let mut elapsed = 0;
         for (i, m) in b.modules.iter().enumerate() {
-            events.push(Event::ModuleStarted(ModuleLifecycle {
+            let lifecycle = |phase: Option<&str>| ModuleLifecycle {
                 module: m.module.clone(),
                 index: (i % b.run.modules.len()) as u32,
                 total: b.run.modules.len() as u32,
-                phase: None,
-            }));
-            events.push(if m.status == ModuleStatus::Failed {
+                phase: phase.map(str::to_owned),
+            };
+            events.extend([
+                (elapsed, Event::ModuleQueued(lifecycle(None))),
+                (
+                    elapsed,
+                    Event::ModulePreparing(lifecycle(Some("calibration"))),
+                ),
+                (elapsed, Event::ModuleWarmup(lifecycle(Some("warmup")))),
+                (elapsed, Event::ModuleStarted(lifecycle(Some("measure")))),
+            ]);
+            elapsed += m.duration_ms.ceil() as u64;
+            let end = if m.status == ModuleStatus::Failed {
                 modules_failed += 1;
                 Event::ModuleFailed(ModuleFailedEvent {
                     module: m.module.clone(),
@@ -409,16 +488,40 @@ mod tests {
                 })
             } else {
                 Event::ModuleCompleted(Box::new(ModuleCompletedEvent { result: m.clone() }))
-            });
+            };
+            events.push((elapsed, end));
         }
-        events.push(Event::ScoreFinal(b.scores.to_event(false)));
-        fn line(b: &Bundle, seq: u64, event: Event) -> String {
+        events.push((
+            b.run.duration_ms,
+            Event::ScoreFinal(b.scores.to_event(false)),
+        ));
+        mutate(&mut events);
+        let samples: Vec<TelemetrySnapshot> = events
+            .iter()
+            .filter_map(|(_, event)| {
+                if let Event::ModuleTelemetry(tick) = event {
+                    Some(serde_json::from_value(serde_json::to_value(tick).unwrap()).unwrap())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let windows = b.telemetry.cycle_windows;
+        b.telemetry = TelemetrySummary::from_samples(&samples);
+        b.telemetry.cycle_windows = windows;
+        b.sustained_diagnosis = crate::diagnosis::diagnose_cycles(
+            b.scores.sustained.as_ref(),
+            &b.modules,
+            &samples,
+            &b.telemetry.cycle_windows,
+        );
+        fn line(b: &Bundle, seq: u64, mono_ms: u64, event: Event) -> String {
             let bytes = crate::canonical_json(&Envelope {
                 protocol: b.meta.protocol.clone(),
                 run_id: b.run.run_id.clone(),
                 seq,
                 ts: b.run.finished_at,
-                mono_ms: b.run.duration_ms,
+                mono_ms,
                 event,
             })
             .unwrap();
@@ -428,7 +531,7 @@ mod tests {
         let mut raw: String = events
             .into_iter()
             .enumerate()
-            .map(|(i, event)| line(&b, i as u64, event))
+            .map(|(i, (ms, event))| line(&b, i as u64, ms, event))
             .collect();
         b.run.events_digest = format!("sha256:{}", hex::encode(Sha256::digest(raw.as_bytes())));
         b.verdict = crate::validate_bundle(&b, false).verdict;
@@ -439,6 +542,7 @@ mod tests {
         raw += &line(
             &b,
             b.run.event_count,
+            b.run.duration_ms + 1,
             Event::ReportGenerated(ReportGenerated {
                 formats: vec!["json".into(), "html".into()],
                 bytes: serde_json::to_vec_pretty(&b).unwrap().len() as u64,
@@ -449,6 +553,7 @@ mod tests {
         raw += &line(
             &b,
             final_seq,
+            b.run.duration_ms + 1,
             Event::RunCompleted(RunCompleted {
                 final_seq,
                 state: b.run.state,
@@ -459,6 +564,77 @@ mod tests {
             }),
         );
         verify(&b, &raw)
+    }
+
+    #[test]
+    fn lifecycle_coordinates_and_elapsed_time_are_independent_of_the_final_score() {
+        let replay = |mutate: fn(&mut Vec<(u64, Event)>)| {
+            signed_replay_with(endurance_bundle(2), &[preflight()], mutate).map(|_| ())
+        };
+        replay(|_| {}).unwrap();
+        assert_eq!(
+            replay(|events| {
+                if let Event::ModuleStarted(info) = &mut events[5].1 {
+                    info.index = 1;
+                }
+            }),
+            Err(LogError::Attempts)
+        );
+        assert_eq!(
+            replay(|events| {
+                if let Event::ModuleWarmup(info) = &mut events[4].1 {
+                    info.total += 1;
+                }
+            }),
+            Err(LogError::Attempts)
+        );
+        assert_eq!(replay(|events| events.swap(2, 3)), Err(LogError::Attempts));
+        assert_eq!(
+            replay(|events| {
+                events
+                    .iter_mut()
+                    .find(|(_, e)| matches!(e, Event::ModuleCompleted(_)))
+                    .unwrap()
+                    .0 -= 2;
+            }),
+            Err(LogError::Attempts)
+        );
+        assert_eq!(
+            replay(|events| {
+                events.last_mut().unwrap().0 += 1;
+            }),
+            Err(LogError::Attempts)
+        );
+    }
+
+    #[test]
+    fn cycle_windows_track_observed_ticks_including_one_pending_emission() {
+        let replay = |start, end| {
+            let mut b = endurance_bundle(2);
+            b.telemetry.cycle_windows[0].start = start;
+            b.telemetry.cycle_windows[0].end = end;
+            b.telemetry.cycle_windows[1].start = 2;
+            b.telemetry.cycle_windows[1].end = 2;
+            signed_replay_with(b, &[preflight()], |events| {
+                let tick = || {
+                    (
+                        0,
+                        Event::ModuleTelemetry(
+                            serde_json::from_value(
+                                serde_json::to_value(TelemetrySnapshot::default()).unwrap(),
+                            )
+                            .unwrap(),
+                        ),
+                    )
+                };
+                events.splice(6..6, [tick(), tick()]);
+            })
+            .map(|_| ())
+        };
+        replay(0, 2).unwrap();
+        replay(1, 2).unwrap();
+        assert_eq!(replay(2, 2), Err(LogError::Telemetry));
+        assert_eq!(replay(0, 1), Err(LogError::Telemetry));
     }
 
     #[test]
