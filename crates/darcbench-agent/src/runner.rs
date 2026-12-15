@@ -41,7 +41,6 @@ use darcbench_report::bundle::{Bundle, BundleMeta, CycleWindow, RunRecord, Telem
 use darcbench_report::{validate_bundle, AgentKey};
 use darcbench_scoring::{ScoreCard, ScoringModel};
 use tokio::sync::{broadcast, watch};
-use tokio_util::sync::CancellationToken;
 
 use crate::config::StatePath;
 
@@ -791,7 +790,10 @@ pub(crate) struct RunHandle {
     // Drop the live channel on the terminal event even while the handle
     // remains available for replay. Reconnecting at the final ID gets EOF.
     tx: Mutex<Option<broadcast::Sender<Envelope>>>,
-    cancel: CancellationToken,
+    /// Workers poll this one-way flag inside measured loops. There are no
+    /// async waiters or child tokens on a run. The separate server shutdown
+    /// token still wakes async waiters.
+    cancelled: AtomicBool,
     results: Mutex<Vec<ModuleResult>>,
     completed_in_cycle: AtomicU32,
     telemetry: Mutex<Vec<TelemetrySnapshot>>,
@@ -847,7 +849,7 @@ impl RunHandle {
             published: std::sync::OnceLock::new(),
             durability_unconfirmed: AtomicBool::new(false),
             tx: Mutex::new(Some(tx)),
-            cancel: CancellationToken::new(),
+            cancelled: AtomicBool::new(false),
             results: Mutex::new(Vec::new()),
             completed_in_cycle: AtomicU32::new(0),
             telemetry: Mutex::new(Vec::new()),
@@ -1002,7 +1004,8 @@ impl RunHandle {
     }
 
     pub(crate) fn cancel(&self) {
-        self.cancel.cancel();
+        // Publish the preceding stop reason to observers of this request.
+        self.cancelled.store(true, Ordering::Release);
     }
 
     fn stop_with_reason(&self, reason: &str) {
@@ -1013,7 +1016,7 @@ impl RunHandle {
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancel.is_cancelled()
+        self.cancelled.load(Ordering::Acquire)
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Envelope> {
@@ -3278,6 +3281,45 @@ mod tests {
             ceiling <= Duration::from_secs(u64::from(ENDURANCE_MAX_MINUTES) * 60 + 3600),
             "and it may never exceed the absolute ceiling"
         );
+    }
+
+    #[test]
+    fn cancellation_is_one_way_for_all_workers_and_preserves_the_first_stop_reason() {
+        let handle = watchdog_handle();
+        let (ready, workers) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let ready = ready.clone();
+                let handle = &handle;
+                scope.spawn(move || {
+                    assert!(!handle.is_cancelled());
+                    ready.send(()).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while !handle.is_cancelled() {
+                        assert!(Instant::now() < deadline, "worker missed cancellation");
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(
+                        handle.stopped_because.read().unwrap().as_deref(),
+                        Some("first")
+                    );
+                    assert!(handle.is_cancelled());
+                });
+            }
+            drop(ready);
+            for _ in 0..4 {
+                workers.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            handle.stop_with_reason("first");
+            handle.stop_with_reason("later");
+            handle.cancel();
+        });
+        assert!(handle.is_cancelled());
+        let operator = watchdog_handle();
+        operator.cancel();
+        operator.cancel();
+        assert!(operator.is_cancelled());
+        assert!(operator.stopped_because.read().unwrap().is_none());
     }
 
     #[test]
