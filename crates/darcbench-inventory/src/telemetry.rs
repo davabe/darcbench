@@ -377,6 +377,16 @@ impl TelemetrySampler {
         interval
     }
 
+    /// Visible CPU budgets from the most recent counter read. Quota
+    /// distinguishes an unreadable hierarchy from no visible limits.
+    pub fn cpu_budget(&self) -> (crate::cpu::CpuQuota, &[crate::cpu::CpuBudget]) {
+        let budgets = self.sampled_budgets.as_deref();
+        (
+            crate::cpu::CpuQuota::from_budgets(budgets),
+            budgets.unwrap_or_default(),
+        )
+    }
+
     /// Quota resolved with the most recent sample. Affinity belongs to
     /// the calling thread, so read it on the sampler's worker.
     pub fn cpu_allocation(&self) -> crate::cpu::CpuAllocation {
@@ -757,6 +767,30 @@ mod tests {
             );
             assert_eq!(fresh.cpu_interval_ticks, Some(1));
         }
+    }
+
+    #[test]
+    fn a_sampled_budget_keeps_the_full_chain_and_an_explicit_unknown_state() {
+        use crate::cpu::{CpuBudget, CpuQuota};
+        let mut sampler = TelemetrySampler::new();
+        assert_eq!(sampler.cpu_budget(), (CpuQuota::Unresolved, &[][..]));
+        sampler.sampled_budgets = Some(Vec::new());
+        assert_eq!(sampler.cpu_budget(), (CpuQuota::NoVisibleLimit, &[][..]));
+        let leaf = CpuBudget {
+            quota_us: 200_000,
+            period_us: 100_000,
+            burst_us: Some(0),
+        };
+        let parent = CpuBudget {
+            quota_us: 750_000,
+            period_us: 500_000,
+            burst_us: None,
+        };
+        sampler.sampled_budgets = Some(vec![leaf, parent]);
+        assert_eq!(
+            sampler.cpu_budget(),
+            (CpuQuota::Limited(1.5), &[leaf, parent][..])
+        );
     }
 
     #[test]

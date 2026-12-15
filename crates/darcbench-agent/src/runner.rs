@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use crate::index::RunIndex;
 use crate::memory_scope::MemoryScope;
 use crate::preflight::LoadGuard;
-use darcbench_inventory::cpu::{CpuAllocation, CpuInfo, CpuQuota};
+use darcbench_inventory::cpu::{CpuAllocation, CpuBudget, CpuInfo, CpuQuota};
 #[cfg(test)]
 use darcbench_inventory::platform::Scope;
 use darcbench_inventory::{Inventory, TelemetrySampler, TelemetrySnapshot};
@@ -213,12 +213,24 @@ enum WatchdogVerdict {
     Degrade(Warning),
 }
 
-/// A new quota changes how much CPU time a cycle can receive. Even a
-/// same-sized replacement affinity mask can move work to a different socket.
-fn allocation_change(initial: &CpuAllocation, live: &CpuAllocation) -> Option<Warning> {
-    let change = if initial.quota == CpuQuota::Unresolved || live.quota == CpuQuota::Unresolved {
+fn allocation_warning(change: &str) -> Warning {
+    Warning {
+        code: WarningCode::ValidationFailed,
+        message: format!("CPU allocation check failed because {change}. Comparisons require a stable CPU allocation."),
+        metric_key: None,
+    }
+}
+
+/// A changed period or burst allowance can affect short tasks even at
+/// identical nominal capacity.
+fn quota_change(
+    initial: &CpuAllocation,
+    quota: CpuQuota,
+    budgets: &[CpuBudget],
+) -> Option<Warning> {
+    let change = if initial.quota == CpuQuota::Unresolved || quota == CpuQuota::Unresolved {
         "the CPU quota could not be established".into()
-    } else if initial.quota != live.quota {
+    } else if initial.quota != quota {
         let value = |quota| match quota {
             CpuQuota::NoVisibleLimit => "no visible limit".into(),
             CpuQuota::Limited(v) => format!("{v} CPUs"),
@@ -227,21 +239,28 @@ fn allocation_change(initial: &CpuAllocation, live: &CpuAllocation) -> Option<Wa
         format!(
             "the visible CPU quota changed from {} to {}",
             value(initial.quota),
-            value(live.quota)
+            value(quota)
         )
-    } else if initial.budgets != live.budgets {
+    } else if initial.budgets != budgets {
         "a visible CPU quota, period or burst allowance changed".into()
-    } else if initial.affinity.is_none() || live.affinity.is_none() {
-        "the CPU affinity could not be established".into()
-    } else if initial.affinity != live.affinity {
-        "the observed CPU affinity changed".into()
     } else {
         return None;
     };
-    Some(Warning {
-        code: WarningCode::ValidationFailed,
-        message: format!("Endurance stopped because {change}. A retention comparison requires a stable CPU allocation."),
-        metric_key: None,
+    Some(allocation_warning(&change))
+}
+
+/// Even a same-sized replacement affinity mask can move work to a different socket.
+fn allocation_change(initial: &CpuAllocation, live: &CpuAllocation) -> Option<Warning> {
+    quota_change(initial, live.quota, &live.budgets).or_else(|| {
+        if initial.affinity.is_none() || live.affinity.is_none() {
+            Some(allocation_warning(
+                "the CPU affinity could not be established",
+            ))
+        } else if initial.affinity != live.affinity {
+            Some(allocation_warning("the observed CPU affinity changed"))
+        } else {
+            None
+        }
     })
 }
 
@@ -763,6 +782,14 @@ impl RunPlan {
     }
 }
 
+/// At most one of each kind per attempt. An allocation change and
+/// residual load can coincide, and each has a different interpretation.
+#[derive(Default)]
+struct AttemptWarnings {
+    contention: Option<Warning>,
+    allocation: Option<Warning>,
+}
+
 /// Live state of one run.
 pub(crate) struct RunHandle {
     pub(crate) id: RunId,
@@ -808,12 +835,8 @@ pub(crate) struct RunHandle {
     current_module: RwLock<Option<ModuleId>>,
     /// Why the watchdog stopped the run, if it did.
     stopped_because: RwLock<Option<String>>,
-    /// External-load contamination seen since the module in flight started.
-    ///
-    /// Written by the telemetry task, cleared by the module loop when a module
-    /// starts and read when it finishes. Ticks between modules stay in the
-    /// event log, outside the results of both measured intervals.
-    contention: RwLock<Option<Warning>>,
+    /// The coordinator and the watchdog share this bounded record.
+    attempt_warnings: Mutex<AttemptWarnings>,
     /// Guards that could not be armed on this host, recorded into the bundle.
     guards_not_enforced: RwLock<Vec<String>>,
     /// Odd while suspended, even while active. The sole writer is the
@@ -863,7 +886,7 @@ impl RunHandle {
             bundle: RwLock::new(None),
             current_module: RwLock::new(None),
             stopped_because: RwLock::new(None),
-            contention: RwLock::new(None),
+            attempt_warnings: Mutex::new(AttemptWarnings::default()),
             guards_not_enforced: RwLock::new(Vec::new()),
             load_epoch: AtomicU64::new(0),
         })
@@ -884,19 +907,24 @@ impl RunHandle {
             .current_module
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = self.take_contention();
+        self.take_attempt_warnings();
         self.set_load_ceiling_suspended(suspend);
         *current = Some(module);
     }
 
-    fn finish_module(&self) -> Option<Warning> {
+    fn finish_module(&self) -> Vec<Warning> {
         let mut current = self
             .current_module
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *current = None;
         self.set_load_ceiling_suspended(false);
-        self.take_contention()
+        let warnings = self.take_attempt_warnings();
+        warnings
+            .contention
+            .into_iter()
+            .chain(warnings.allocation)
+            .collect()
     }
 
     /// Guards this run did not apply, for the bundle.
@@ -964,22 +992,53 @@ impl RunHandle {
             .len()
     }
 
-    /// Records that external work competed with the measurement in flight.
-    fn note_contention(&self, warning: &Warning) {
-        if let Ok(mut slot) = self.contention.write() {
-            // Overwritten rather than kept: the newest reading carries the
-            // percentage the operator will read, and one warning per module is
-            // the contract with `ModuleResult::warnings`.
-            *slot = Some(warning.clone());
-        }
+    fn take_attempt_warnings(&self) -> AttemptWarnings {
+        std::mem::take(
+            &mut *self
+                .attempt_warnings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
-    /// Takes and clears whatever contention was recorded.
-    fn take_contention(&self) -> Option<Warning> {
-        self.contention
-            .write()
-            .ok()
-            .and_then(|mut slot| slot.take())
+    fn note_contention(&self, warning: &Warning) {
+        // Keep the latest reading of a sustained episode.
+        self.attempt_warnings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contention = Some(warning.clone());
+    }
+
+    /// A persistent change is observed by both the coordinator and the
+    /// periodic sampler. Report it at first detection and keep it even if
+    /// the original assignment is restored before the attempt returns.
+    fn note_allocation(&self, module: &ModuleId, warning: Warning) {
+        {
+            let mut slot = self
+                .attempt_warnings
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.allocation.is_some() {
+                return;
+            }
+            slot.allocation = Some(warning.clone());
+        }
+        self.emit(Event::ModuleWarning(ModuleWarningEvent {
+            module: module.clone(),
+            warning,
+        }));
+    }
+
+    fn sampled_quota(&self, started: Option<&ModuleId>, warning: Warning) {
+        // A read spanning a module boundary cannot locate a transient
+        // change. A single pass visits each module at most once.
+        let current = self
+            .current_module
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(id) = current.as_ref().filter(|id| Some(*id) == started) {
+            self.note_allocation(id, warning);
+        }
     }
 
     pub(crate) fn state(&self) -> RunState {
@@ -1651,9 +1710,8 @@ impl RunManager {
 
         // --- telemetry ------------------------------------------------------
         handle.set_state(RunState::Running);
-        let allocation = handle
-            .cycle_target
-            .map(|_| CpuAllocation::from_inventory(&inventory));
+        let allocation = CpuAllocation::from_inventory(&inventory);
+        let cycling = handle.cycle_target.map(|_| &allocation);
         let telemetry_task = self
             .spawn_telemetry(
                 handle.clone(),
@@ -1681,9 +1739,8 @@ impl RunManager {
             .effective_available_memory(inventory.memory.checked_available_bytes());
         let mut failed = false;
         while !handle.is_cancelled() {
-            if let Some(warning) = allocation
-                .as_ref()
-                .and_then(|initial| allocation_change(initial, &CpuAllocation::current()))
+            if let Some(warning) =
+                cycling.and_then(|initial| allocation_change(initial, &CpuAllocation::current()))
             {
                 handle.stop_with_reason(&warning.message);
                 break;
@@ -1725,13 +1782,12 @@ impl RunManager {
                     &plan.modules,
                     &params,
                     cycle,
-                    allocation.as_ref(),
+                    &allocation,
                     &inventory.cpu,
                 )
                 .await;
-            if let Some(warning) = allocation
-                .as_ref()
-                .and_then(|initial| allocation_change(initial, &CpuAllocation::current()))
+            if let Some(warning) =
+                cycling.and_then(|initial| allocation_change(initial, &CpuAllocation::current()))
             {
                 handle.stop_with_reason(&warning.message);
             }
@@ -1832,7 +1888,7 @@ impl RunManager {
         modules: &[ModuleId],
         params: &ModuleParams,
         cycle: u32,
-        allocation: Option<&CpuAllocation>,
+        allocation: &CpuAllocation,
         cpu: &CpuInfo,
     ) -> bool {
         let mut progress = false;
@@ -1870,7 +1926,7 @@ impl RunManager {
             };
             let module_for_task = module.clone();
             let params_for_task = params.clone();
-            let expected = allocation.cloned();
+            let expected = allocation.clone();
             let memory_cpu = (module_id.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID)
                 .then(|| cpu.clone());
 
@@ -1878,7 +1934,7 @@ impl RunManager {
             // runtime's worker threads: they would starve the HTTP server and
             // the telemetry sampler, and the run would appear frozen in the UI.
             let outcome = tokio::task::spawn_blocking(move || {
-                reporter.run_on_coordinator(expected.as_ref(), CpuAllocation::current, || {
+                reporter.run_on_coordinator(&expected, CpuAllocation::current, || {
                     let scope = memory_cpu
                         .as_ref()
                         .map(|cpu| (cpu, MemoryScope::observe(cpu, &params_for_task)));
@@ -1895,11 +1951,11 @@ impl RunManager {
 
             let duration_ms = module_start.elapsed().as_secs_f64() * 1000.0;
             let finished_at = darcbench_protocol::Timestamp::now();
-            let contention = handle.finish_module();
+            let observed = handle.finish_module();
             // An interrupted module is still an observed attempt. Keep the
             // timing and any contention even when it produced no final metrics.
             // In-flight samples remain in the signed event prefix.
-            let incomplete = |status, error, warning: Option<Warning>, context| {
+            let incomplete = |status, error, warnings, context| {
                 let mut results = handle
                     .results
                     .lock()
@@ -1912,7 +1968,7 @@ impl RunManager {
                     finished_at,
                     duration_ms,
                     metrics: Vec::new(),
-                    warnings: warning.into_iter().collect(),
+                    warnings,
                     error,
                     context,
                 });
@@ -1925,7 +1981,7 @@ impl RunManager {
                     // load degrades the result by the same rule every other
                     // measurement-invalidating warning does rather than by a
                     // second, parallel one.
-                    output.warnings.extend(contention);
+                    output.warnings.extend(observed);
                     // A module that raised any measurement-invalidating warning
                     // is `Degraded`, whatever the warning was. Checking only for
                     // high variance meant a module could promise a downgrade in
@@ -1963,7 +2019,7 @@ impl RunManager {
                 Ok(Err(error)) => {
                     let (error, context) = error.into_parts();
                     if matches!(error, ModuleError::Cancelled) {
-                        incomplete(ModuleStatus::Cancelled, None, contention, context);
+                        incomplete(ModuleStatus::Cancelled, None, observed, context);
                         handle.cancel();
                         handle.emit(Event::ModuleCancelled(lifecycle(None)));
                         break;
@@ -1972,7 +2028,7 @@ impl RunManager {
                     incomplete(
                         ModuleStatus::Failed,
                         Some(message.clone()),
-                        contention,
+                        observed,
                         context,
                     );
                     handle.emit(Event::ModuleFailed(ModuleFailedEvent {
@@ -1989,7 +2045,7 @@ impl RunManager {
                     incomplete(
                         ModuleStatus::Failed,
                         Some(message.into()),
-                        contention,
+                        observed,
                         Default::default(),
                     );
                     handle.emit(Event::ModuleFailed(ModuleFailedEvent {
@@ -2007,7 +2063,7 @@ impl RunManager {
     async fn spawn_telemetry(
         &self,
         handle: Arc<RunHandle>,
-        allocation: Option<CpuAllocation>,
+        allocation: CpuAllocation,
         guard: LoadGuard,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let mut watchdog = Watchdog::new(guard);
@@ -2044,10 +2100,23 @@ impl RunManager {
                     return;
                 }
                 let epoch = handle.load_epoch();
+                let started = handle
+                    .current_module
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let snapshot = tokio::task::block_in_place(|| sampler.sample());
-                let change = allocation
-                    .as_ref()
-                    .and_then(|initial| allocation_change(initial, &sampler.cpu_allocation()));
+                let change = if handle.cycle_target.is_some() {
+                    allocation_change(&allocation, &sampler.cpu_allocation())
+                } else {
+                    // The async sampler's affinity need not be the workload
+                    // thread's. Reuse the budget chain already read here.
+                    let (quota, budgets) = sampler.cpu_budget();
+                    if let Some(change) = quota_change(&allocation, quota, budgets) {
+                        handle.sampled_quota(started.as_ref(), change);
+                    }
+                    None
+                };
                 if !watchdog.observe(&handle, snapshot, Some(epoch), change) {
                     return;
                 }
@@ -2466,31 +2535,27 @@ impl RunReporter {
     /// outside the timed repetitions and preserve any completed work.
     fn run_on_coordinator(
         &self,
-        expected: Option<&CpuAllocation>,
+        expected: &CpuAllocation,
         mut observe: impl FnMut() -> CpuAllocation,
         run: impl FnOnce() -> Result<ModuleOutput, ModuleError>,
     ) -> Result<ModuleOutput, ModuleError> {
-        let Some(expected) = expected else {
-            return run();
-        };
         let mut check = || {
-            let mut warning = allocation_change(expected, &observe())?;
-            warning
-                .message
-                .push_str(" Detected on the workload coordinator.");
-            self.request_stop(&warning.message);
-            self.warn(warning.clone());
-            Some(warning)
+            if let Some(mut warning) = allocation_change(expected, &observe()) {
+                warning
+                    .message
+                    .push_str(" Detected on the workload coordinator.");
+                if self.handle.cycle_target.is_some() {
+                    self.request_stop(&warning.message);
+                }
+                self.handle.note_allocation(&self.module, warning);
+            }
         };
-        if check().is_some() || self.is_cancelled() {
+        check();
+        if self.is_cancelled() {
             return Err(ModuleError::Cancelled);
         }
-        let mut result = run();
-        if let Some(warning) = check() {
-            if let Ok(output) = &mut result {
-                output.warnings.push(warning);
-            }
-        }
+        let result = run();
+        check();
         result
     }
 
@@ -2718,9 +2783,62 @@ mod tests {
     }
 
     #[test]
+    fn a_single_pass_keeps_measurements_and_warns_on_either_coordinator_read() {
+        let initial = CpuAllocation {
+            quota: CpuQuota::NoVisibleLimit,
+            budgets: vec![],
+            affinity: Some(vec![0, 1]),
+        };
+        let moved = CpuAllocation {
+            affinity: Some(vec![1, 2]),
+            ..initial.clone()
+        };
+        for (before, after) in [
+            (&initial, &moved),
+            (&moved, &initial),
+            (&moved, &moved),
+            (&initial, &initial),
+        ] {
+            let reporter = RunReporter {
+                handle: RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None),
+                module: ModuleId::new("cpu.mixed").unwrap(),
+            };
+            let mut readings = [before.clone(), after.clone()].into_iter();
+            reporter.handle.begin_module(reporter.module.clone(), false);
+            let output = reporter
+                .run_on_coordinator(
+                    &initial,
+                    || readings.next().unwrap(),
+                    || {
+                        Ok(ModuleOutput {
+                            context: serde_json::from_value(serde_json::json!({"retained":true}))
+                                .unwrap(),
+                            metrics: vec![],
+                            warnings: vec![],
+                        })
+                    },
+                )
+                .unwrap();
+            assert!(readings.next().is_none());
+            assert_eq!(output.context["retained"], true);
+            assert!(!reporter.is_cancelled());
+            let warnings = reporter.handle.finish_module();
+            if before == &initial && after == &initial {
+                assert!(warnings.is_empty());
+            } else {
+                assert_eq!(warnings.len(), 1);
+                let warning = &warnings[0];
+                assert_eq!(warning.code, WarningCode::ValidationFailed);
+                assert!(warning.message.contains("affinity"));
+                assert!(!warning.message.contains("Endurance"));
+            }
+        }
+    }
+
+    #[test]
     fn coordinator_placement_stops_before_launch_and_keeps_work_on_a_late_change() {
         let make = || RunReporter {
-            handle: RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None),
+            handle: watchdog_handle(),
             module: ModuleId::new("cpu.mixed").unwrap(),
         };
         let original = CpuAllocation {
@@ -2733,7 +2851,7 @@ mod tests {
             ..original.clone()
         };
         let early = make();
-        let result = early.run_on_coordinator(Some(&original), || moved.clone(), || unreachable!());
+        let result = early.run_on_coordinator(&original, || moved.clone(), || unreachable!());
         assert!(matches!(result, Err(ModuleError::Cancelled)));
         assert!(early.is_cancelled());
 
@@ -2747,11 +2865,14 @@ mod tests {
         let mut reads = [original.clone(), moved].into_iter();
         let late = make();
         let output = late
-            .run_on_coordinator(Some(&original), || reads.next().unwrap(), measured)
+            .run_on_coordinator(&original, || reads.next().unwrap(), measured)
             .unwrap();
         assert!(late.is_cancelled());
         assert_eq!(output.context["retained"], true);
-        assert_eq!(output.warnings[0].code, WarningCode::ValidationFailed);
+        assert_eq!(
+            late.handle.finish_module()[0].code,
+            WarningCode::ValidationFailed
+        );
         assert!(late
             .handle
             .stopped_because
@@ -2760,11 +2881,69 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("coordinator"));
-        let once = make();
-        assert!(once
-            .run_on_coordinator(None, || unreachable!(), measured)
-            .is_ok());
-        assert!(!once.is_cancelled());
+    }
+
+    #[test]
+    fn sampled_budget_changes_survive_restoration_without_crossing_module_boundaries() {
+        let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None);
+        let cpu = ModuleId::new("cpu.mixed").unwrap();
+        let mem = ModuleId::new("memory.bandwidth").unwrap();
+        let initial = CpuAllocation {
+            quota: CpuQuota::Limited(2.0),
+            budgets: vec![CpuBudget {
+                quota_us: 200_000,
+                period_us: 100_000,
+                burst_us: Some(0),
+            }],
+            affinity: Some(vec![0, 1]),
+        };
+        let moved = CpuBudget {
+            quota_us: 1_000_000,
+            period_us: 500_000,
+            burst_us: Some(0),
+        };
+        let warning = quota_change(&initial, initial.quota, &[moved]).unwrap();
+        let reporter = RunReporter {
+            handle: handle.clone(),
+            module: cpu.clone(),
+        };
+        handle.begin_module(cpu.clone(), false);
+        reporter
+            .run_on_coordinator(
+                &initial,
+                || initial.clone(),
+                || {
+                    for _ in 0..4 {
+                        handle.sampled_quota(Some(&cpu), warning.clone());
+                    }
+                    handle.note_contention(&Warning {
+                        code: WarningCode::ExternalLoad,
+                        message: "Concurrent residual load".into(),
+                        metric_key: None,
+                    });
+                    Ok(ModuleOutput {
+                        metrics: vec![],
+                        warnings: vec![],
+                        context: Default::default(),
+                    })
+                },
+            )
+            .unwrap();
+        let observed = handle.finish_module();
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0].code, WarningCode::ExternalLoad);
+        assert_eq!(observed[1], warning);
+        handle.sampled_quota(Some(&cpu), warning.clone());
+        handle.begin_module(mem.clone(), false);
+        handle.sampled_quota(None, warning.clone());
+        handle.sampled_quota(Some(&cpu), warning);
+        assert!(handle.finish_module().is_empty());
+        let events = handle.events_since(None).unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(&events[0].event, Event::ModuleWarning(w) if w.module == cpu && w.warning.message.contains("period"))
+        );
+        assert!(!handle.is_cancelled());
     }
 
     #[test]
@@ -3537,7 +3716,7 @@ mod tests {
                 "a fully loaded machine running only this benchmark is the normal case"
             );
         }
-        assert!(handle.take_contention().is_none());
+        assert!(handle.take_attempt_warnings().contention.is_none());
     }
 
     /// Sustained competition degrades the module in flight; a brief spike does
@@ -3555,7 +3734,7 @@ mod tests {
             );
         }
         assert!(
-            handle.take_contention().is_none(),
+            handle.take_attempt_warnings().contention.is_none(),
             "nothing may be charged to the module before the condition is met"
         );
 
@@ -3571,7 +3750,7 @@ mod tests {
 
         // Announced once, but recorded on every sample, so a stretch that
         // outlasts one module degrades all of them.
-        assert!(handle.take_contention().is_some());
+        assert!(handle.take_attempt_warnings().contention.is_some());
         for _ in 0..10 {
             assert!(
                 watchdog.check(&handle, &contended).is_none(),
@@ -3579,7 +3758,7 @@ mod tests {
             );
         }
         assert!(
-            handle.take_contention().is_some(),
+            handle.take_attempt_warnings().contention.is_some(),
             "the next module's window is contended too and must be marked"
         );
     }
@@ -3633,7 +3812,7 @@ mod tests {
         for _ in 0..(EXTERNAL_LOAD_ABORT_SAMPLES * 2) {
             assert!(watchdog.check(&handle, &heavy).is_none());
         }
-        assert!(handle.take_contention().is_none());
+        assert!(handle.take_attempt_warnings().contention.is_none());
 
         // ...and it does run on a VM, where /proc/stat describes the guest the
         // operator actually rented.
@@ -3641,7 +3820,7 @@ mod tests {
         for _ in 0..EXTERNAL_LOAD_WARN_SAMPLES {
             watchdog.check(&handle, &heavy);
         }
-        assert!(handle.take_contention().is_some());
+        assert!(handle.take_attempt_warnings().contention.is_some());
     }
 
     #[test]
@@ -3652,7 +3831,7 @@ mod tests {
         for _ in 1..EXTERNAL_LOAD_ABORT_SAMPLES {
             watchdog.check(&handle, &heavy);
         }
-        assert!(handle.take_contention().is_some());
+        assert!(handle.take_attempt_warnings().contention.is_some());
         handle.set_load_ceiling_suspended(true);
         handle.set_load_ceiling_suspended(false);
         let missing = TelemetrySnapshot {
@@ -3666,7 +3845,7 @@ mod tests {
             ..heavy.clone()
         };
         assert!(watchdog.check(&handle, &delayed).is_none());
-        assert!(handle.take_contention().is_none());
+        assert!(handle.take_attempt_warnings().contention.is_none());
         assert_eq!(watchdog.consecutive_heavily_contended, 0);
         assert_eq!(watchdog.consecutive_contended, 0);
         for _ in 1..EXTERNAL_LOAD_WARN_SAMPLES {
@@ -3685,7 +3864,7 @@ mod tests {
         let heavy = external(EXTERNAL_LOAD_ABORT_PCT);
         let start = handle.load_epoch();
         handle.begin_module(ModuleId::new("database.oltp").unwrap(), true);
-        assert!(handle.finish_module().is_none());
+        assert!(handle.finish_module().is_empty());
         assert!(watchdog.observe(&handle, heavy.clone(), Some(start), None));
         assert_eq!(watchdog.consecutive_contended, 0);
         assert!(watchdog.check(&handle, &heavy).is_none());
@@ -3719,16 +3898,13 @@ mod tests {
         for _ in 1..EXTERNAL_LOAD_WARN_SAMPLES {
             poll(&mut watchdog);
         }
-        assert!(handle.finish_module().is_none());
+        assert!(handle.finish_module().is_empty());
         handle.begin_module(ModuleId::new("memory.bandwidth").unwrap(), false);
         poll(&mut watchdog);
-        assert_eq!(
-            handle.finish_module().unwrap().code,
-            WarningCode::ExternalLoad
-        );
+        assert_eq!(handle.finish_module()[0].code, WarningCode::ExternalLoad);
         poll(&mut watchdog);
         handle.begin_module(ModuleId::new("storage.mixed").unwrap(), false);
-        assert!(handle.finish_module().is_none());
+        assert!(handle.finish_module().is_empty());
         let events = handle.events_since(None).unwrap();
         let warnings: Vec<_> = events
             .iter()
@@ -3794,7 +3970,7 @@ mod tests {
                 "the ceiling fired on the benchmark's own container"
             );
         }
-        assert!(handle.take_contention().is_none());
+        assert!(handle.take_attempt_warnings().contention.is_none());
 
         // And the disclosure survives the suspension being lifted, because the
         // bundle is written after every module has finished.
