@@ -132,7 +132,8 @@ pub struct MachineFacts {
     pub available_bytes: Option<u64>,
     /// NUMA nodes visible to this process.
     pub numa_nodes: Option<usize>,
-    /// Free space on the filesystem backing [`ModuleParams::scratch_dir`].
+    /// Space available for payloads on [`ModuleParams::scratch_dir`],
+    /// after the agent's allowance for directory metadata.
     ///
     /// `None` means it could not be determined, which a module must treat as
     /// unsafe rather than as unlimited - the same rule preflight applies.

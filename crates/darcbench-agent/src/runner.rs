@@ -2366,6 +2366,14 @@ impl RunManager {
     }
 }
 
+/// The agent creates the private per-run directory after preflight. Even
+/// one filesystem block can invalidate a fixture exactly at the 1/8 limit.
+/// This is an allowance for metadata, not a guarantee about concurrent use.
+/// The module still checks the actual free space on its open file.
+fn scratch_payload(free: u64) -> u64 {
+    free.saturating_sub(1 << 20)
+}
+
 /// Projects the inventory onto the facts modules are allowed to see.
 ///
 /// `darcbench-modules` deliberately does not depend on `darcbench-inventory`:
@@ -2412,6 +2420,7 @@ fn machine_facts(inventory: &Inventory, scratch: Option<&StatePath>) -> MachineF
             darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(
                 dir.as_path(),
             )
+            .map(scratch_payload)
         }),
     }
 }
@@ -2529,6 +2538,24 @@ mod tests {
         assert!(matches!(&events.last().unwrap().event,
             Event::RunCompleted(end) if end.state == RunState::Failed));
         std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[test]
+    fn creating_the_run_directory_does_not_spend_the_fixtures_space_share() {
+        use darcbench_modules::storage_mixed::Plan;
+        for mib in [2_912, 4_096, 16_384] {
+            let free = mib << 20;
+            let old = Plan::for_free_space(Some(free));
+            assert!(!old.fits_in(Some(free - 4096)));
+            let reserved = scratch_payload(free);
+            let planned = Plan::for_free_space(Some(reserved));
+            assert_eq!(planned.fixture_bytes, old.fixture_bytes - (1 << 20));
+            assert!(planned.fits_in(Some(reserved)));
+            assert!(planned.fits_in(Some(free - 4096)));
+            assert!(!planned.fits_in(Some(planned.fixture_bytes * 8 - 1)));
+        }
+        assert_eq!(scratch_payload(4096), 0);
+        assert!(!Plan::for_free_space(None).fits_in(None));
     }
 
     #[test]

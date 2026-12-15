@@ -104,7 +104,7 @@ const MIN_FIXTURE_BYTES: u64 = 64 << 20;
 /// The agent's preflight already refuses a run that would not leave a 2 GiB
 /// margin; this is the module declining to be the reason a disk fills up even
 /// when preflight said yes.
-const FREE_SPACE_SHARE: f64 = 0.125;
+const FREE_SPACE_DIVISOR: u64 = 8;
 
 /// Queue depth for the concurrent shapes.
 const DEEP_QUEUE: usize = 16;
@@ -546,7 +546,7 @@ impl Plan {
                 constrained: true,
             };
         };
-        let affordable = (free as f64 * FREE_SPACE_SHARE) as u64;
+        let affordable = free / FREE_SPACE_DIVISOR;
         // `MIN_FIXTURE_BYTES <= PREFERRED_FIXTURE_BYTES` is a compile-time
         // invariant, so the clamp cannot invert.
         const _: () = assert!(MIN_FIXTURE_BYTES <= PREFERRED_FIXTURE_BYTES);
@@ -567,7 +567,7 @@ impl Plan {
 }
 
 fn fits_space(bytes: u64, free: Option<u64>) -> bool {
-    free.is_some_and(|n| bytes <= n / 8 && bytes <= n.saturating_sub(FREE_MARGIN))
+    free.is_some_and(|n| bytes <= n / FREE_SPACE_DIVISOR && bytes <= n.saturating_sub(FREE_MARGIN))
 }
 
 fn peak_memory_bytes(fixture_bytes: u64, memory_backed: bool) -> u64 {
@@ -1728,7 +1728,7 @@ mod tests {
 
         let tight = Plan::for_free_space(Some(4 << 30));
         assert!(
-            tight.fixture_bytes as f64 <= (4u64 << 30) as f64 * FREE_SPACE_SHARE,
+            tight.fixture_bytes <= (4u64 << 30) / FREE_SPACE_DIVISOR,
             "the fixture must stay inside its share of free space"
         );
         assert!(tight.constrained);
