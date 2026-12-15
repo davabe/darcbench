@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+mod memory;
 mod oltp;
 mod sandbox;
 pub(crate) mod stream;
@@ -102,6 +103,7 @@ pub(crate) fn check_bundle(
         model,
         bundle.run.profile,
         bundle.run.workload_profile,
+        Some(&bundle.environment),
     )?;
     let coverage = comparison_coverage(bundle)?;
     counts.missing_comparability_records = coverage.missing_records;
@@ -511,6 +513,7 @@ fn check(
     model: Option<&ScoringModel>,
     profile: Profile,
     workload_profile: Option<Profile>,
+    inventory: Option<&darcbench_inventory::Inventory>,
 ) -> Result<EvidenceCounts, InconsistentMetric> {
     let mut counts = EvidenceCounts::default();
     for (module_index, module) in modules.iter().enumerate() {
@@ -642,7 +645,7 @@ fn check(
             }
             ("memory.bandwidth", "3.0.0") => {
                 check_sampling(module, module_index, profile, workload_profile)?;
-                check_memory_work(module, module_index)?;
+                memory::check(module, module_index, inventory)?;
                 Ok(())
             }
             ("web.static", "2.0.0") | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => {
@@ -1556,130 +1559,6 @@ fn check_cpu_work(module: &ModuleResult, module_index: usize) -> Result<(), Inco
                 .is_some_and(|value| close_positive(value, scaling / 5.0)))
     {
         return Err(mismatch("context.scaling_efficiency"));
-    }
-    Ok(())
-}
-
-/// Reconstruct logical memory traffic, including both directions of copy
-/// and all three streams of triad. A dependent load reports time per step.
-fn check_memory_work(module: &ModuleResult, module_index: usize) -> Result<(), InconsistentMetric> {
-    use darcbench_protocol::metrics::Direction;
-    use serde_json::Value;
-
-    const STEPS: u64 = 1 << 16;
-    const SEED: u64 = 0x0DA2_C8E0_C4A1_5EED;
-    let mismatch = |field| InconsistentMetric {
-        module_index,
-        metric_index: 0,
-        field,
-    };
-    let context = &module.context;
-    if context.get("workload_version").and_then(Value::as_str)
-        != Some(module.module.version.as_str())
-    {
-        return Err(mismatch("context.workload_version"));
-    }
-    if context.get("seed").and_then(Value::as_str) != Some(SEED.to_string().as_str())
-        || context.get("worker_seed_step").and_then(Value::as_u64) != Some(0x9E37_79B9)
-    {
-        return Err(mismatch("context.seed"));
-    }
-    if context.get("timing").and_then(Value::as_str)
-        != Some("earliest_worker_start_to_latest_worker_end")
-    {
-        return Err(mismatch("context.timing"));
-    }
-    if context
-        .get("latency_steps_per_pass")
-        .and_then(Value::as_u64)
-        != Some(STEPS)
-    {
-        return Err(mismatch("context.latency_steps_per_pass"));
-    }
-    let threads = context
-        .get("threads")
-        .and_then(Value::as_u64)
-        .filter(|n| *n > 0)
-        .ok_or_else(|| mismatch("context.threads"))?;
-    let plan = context
-        .get("plan")
-        .ok_or_else(|| mismatch("context.plan"))?;
-    let size = |key: &str| {
-        plan.get(key)
-            .and_then(Value::as_u64)
-            .filter(|n| (4096..=512 << 20).contains(n) && n.is_multiple_of(4096))
-            .ok_or_else(|| mismatch("context.plan"))
-    };
-    let single = size("single_bytes")?;
-    let multi = size("multi_bytes_per_thread")?;
-    let cache = size("cache_bytes")?;
-    let aggregate = multi
-        .checked_mul(threads)
-        .ok_or_else(|| mismatch("context.threads"))?;
-    if (threads == 1 && single != multi)
-        || cache > single.min(multi)
-        || plan.get("multi_bytes_aggregate").and_then(Value::as_u64) != Some(aggregate)
-    {
-        return Err(mismatch("context.plan"));
-    }
-    let calibration = context
-        .get("calibration")
-        .and_then(Value::as_object)
-        .filter(|v| v.len() == 13)
-        .ok_or_else(|| mismatch("context.calibration"))?;
-    if module.metrics.len() != 13 {
-        return Err(mismatch("metrics"));
-    }
-    for (metric_index, metric) in module.metrics.iter().enumerate() {
-        let mismatch = |field| InconsistentMetric {
-            module_index,
-            metric_index,
-            field,
-        };
-        let (access, shape) = metric.key.split_once('.').ok_or_else(|| mismatch("key"))?;
-        let latency = access == "latency_random";
-        let (workers, mut bytes) = match shape {
-            "single" => (1, single),
-            "multi" if !latency => (threads, multi),
-            _ => return Err(mismatch("key")),
-        };
-        let streams = match access {
-            "sequential_read" | "sequential_write" | "random_read" | "latency_random" => 1,
-            "sequential_copy" => 2,
-            "triad" => 3,
-            "cache_read" => {
-                bytes = cache;
-                1
-            }
-            _ => return Err(mismatch("key")),
-        };
-        let (unit, direction) = if latency {
-            ("ns", Direction::LowerIsBetter)
-        } else {
-            ("MiB/s", Direction::HigherIsBetter)
-        };
-        if metric.unit != unit {
-            return Err(mismatch("unit"));
-        }
-        if metric.direction != direction || metric.measures_dispersion || metric.tail_quantile {
-            return Err(mismatch("direction"));
-        }
-        let passes = calibration
-            .get(&format!("{}.passes", metric.key))
-            .and_then(Value::as_u64)
-            .filter(|n| (1..=1 << 24).contains(n))
-            .ok_or_else(|| mismatch("context.calibration"))?;
-        let mib = bytes as f64 / 1_048_576.0 * workers as f64 * streams as f64 * passes as f64;
-        for sample in &metric.samples {
-            let expected = if latency {
-                sample.duration_ms * 1e6 / (STEPS * passes) as f64
-            } else {
-                mib * 1000.0 / sample.duration_ms
-            };
-            if sample.duration_ms <= 0.0 || !close_positive(sample.value, expected) {
-                return Err(mismatch("samples"));
-            }
-        }
     }
     Ok(())
 }
@@ -3483,7 +3362,7 @@ pub(crate) mod contract_tests {
             json!({"iterations":100,"checksum":100 * 12404}),
         );
         let replay = |m: &ModuleResult, workload| {
-            super::check(std::slice::from_ref(m), None, Profile::Deep, workload)
+            super::check(std::slice::from_ref(m), None, Profile::Deep, workload, None)
         };
         let current = Some(Profile::Deep);
         replay(&module, current).unwrap();
@@ -3721,7 +3600,13 @@ pub(crate) mod io_tests {
     use serde_json::{json, Value};
 
     pub(super) fn inspect(module: &ModuleResult) -> Result<EvidenceCounts, InconsistentMetric> {
-        check(std::slice::from_ref(module), None, Profile::Quick, None)
+        check(
+            std::slice::from_ref(module),
+            None,
+            Profile::Quick,
+            None,
+            None,
+        )
     }
 
     pub(crate) fn quick_bundle(module: ModuleResult) -> crate::Bundle {
@@ -4811,7 +4696,7 @@ mod tests {
         modules: &[ModuleResult],
         model: Option<&ScoringModel>,
     ) -> Result<EvidenceCounts, InconsistentMetric> {
-        super::check(modules, model, Profile::Quick, None)
+        super::check(modules, model, Profile::Quick, None, None)
     }
 
     fn module(id: &str, key: &str) -> ModuleResult {
@@ -4905,6 +4790,10 @@ mod tests {
             ctx.insert("seed".into(), json!(0x0DA2_C8E0_C4A1_5EEDu64.to_string()));
             ctx.insert("worker_seed_step".into(), json!(0x9E37_79B9u64));
             ctx.insert("latency_steps_per_pass".into(), json!(65_536));
+            ctx["plan"]["l2_bytes"] = json!(262_144);
+            ctx["plan"]["l2_assumed"] = json!(false);
+            ctx["plan"]["first_touch"] =
+                json!("single_coordinator_multi_parallel_unpinned_workers");
         }
         ctx.insert("workload_version".into(), json!(m.module.version));
         ctx.insert("target_rep_ms".into(), json!(200));
@@ -4969,6 +4858,77 @@ mod tests {
         let mut current = quick_fixture("cpu.mixed");
         use_early_cpu_indices(&mut current);
         assert!(check_sampling(&current, 0, Profile::Quick, None).is_err());
+    }
+
+    #[test]
+    fn memory_cache_flags_and_peak_follow_the_measured_plan() {
+        use serde_json::json;
+        let inspect = |m: &ModuleResult| check(std::slice::from_ref(m), None);
+        let original = quick_fixture("memory.bandwidth");
+        inspect(&original).unwrap();
+        for (key, value) in [
+            ("single_contaminated", json!(true)),
+            ("multi_contaminated", json!(true)),
+            ("l2_bytes", json!(0)),
+            ("llc_bytes", json!(u64::MAX)),
+            ("llc_multiple", json!(3)),
+            ("l2_multiple", json!(2)),
+            ("first_touch", json!("interleaved")),
+            ("peak_alloc_bytes", json!(0)),
+            ("memory_budget_fraction", json!(0.5)),
+        ] {
+            let mut m = original.clone();
+            m.context["plan"][key] = value;
+            assert_eq!(inspect(&m).unwrap_err().field, "context.plan", "{key}");
+        }
+        let mut m = original;
+        m.context.insert("cache_cliff".into(), json!(1.0));
+        assert_eq!(inspect(&m).unwrap_err().field, "context.cache_cliff");
+    }
+
+    #[test]
+    fn assumed_caches_and_contamination_require_their_own_warnings() {
+        use super::io_tests::warn;
+        use darcbench_protocol::metrics::WarningCode;
+        use serde_json::json;
+        let inspect = |m: &ModuleResult| check(std::slice::from_ref(m), None);
+        let mut m = quick_fixture("memory.bandwidth");
+        m.context["plan"]["l2_assumed"] = json!(true);
+        assert_eq!(inspect(&m).unwrap_err().field, "warnings");
+        warn(
+            &mut m,
+            Some("cache_read.single"),
+            WarningCode::ValidationFailed,
+        );
+        assert_eq!(inspect(&m).unwrap_err().field, "warnings");
+        warn(&mut m, None, WarningCode::ValidationFailed);
+        inspect(&m).unwrap();
+        m.context["plan"]["llc_bytes"] = json!(32 << 20);
+        m.context["plan"]["llc_assumed"] = json!(true);
+        m.context["plan"]["single_contaminated"] = json!(true);
+        m.context["plan"]["multi_contaminated"] = json!(true);
+        assert_eq!(inspect(&m).unwrap_err().field, "warnings");
+        warn(&mut m, None, WarningCode::MemoryPressure);
+        assert_eq!(inspect(&m).unwrap_err().field, "warnings");
+        warn(&mut m, None, WarningCode::MemoryPressure);
+        inspect(&m).unwrap();
+    }
+
+    #[test]
+    fn the_memory_plan_must_use_the_signed_cache_and_numa_observations() {
+        use super::io_tests::quick_bundle;
+        let mut b = quick_bundle(quick_fixture("memory.bandwidth"));
+        check_bundle(&b, None).unwrap();
+        b.environment.cpu.numa_nodes = Some(2);
+        b.run.environment_digest = b.environment.performance_digest();
+        assert_eq!(
+            check_bundle(&b, None).unwrap_err().field,
+            "context.numa_nodes"
+        );
+        b.environment.cpu.numa_nodes = Some(1);
+        b.environment.cpu.caches.retain(|cache| cache.level != "L2");
+        b.run.environment_digest = b.environment.performance_digest();
+        assert_eq!(check_bundle(&b, None).unwrap_err().field, "context.plan");
     }
 
     #[test]
@@ -5230,6 +5190,7 @@ mod tests {
             None,
             Profile::Custom,
             Some(Profile::Endurance),
+            None,
         )
         .unwrap();
         m.context.get_mut("sampling").unwrap()["max_reps"] = json!(10);
@@ -5267,8 +5228,9 @@ mod tests {
     #[test]
     fn cancelled_modules_do_not_require_an_adaptive_batch_or_completed_plan() {
         let mut m = quick_fixture("cpu.mixed");
-        let inspect =
-            |m: &ModuleResult| super::check(std::slice::from_ref(m), None, Profile::Deep, None);
+        let inspect = |m: &ModuleResult| {
+            super::check(std::slice::from_ref(m), None, Profile::Deep, None, None)
+        };
         assert!(inspect(&m).is_err());
         m.status = ModuleStatus::Cancelled;
         m.metrics.truncate(1);
