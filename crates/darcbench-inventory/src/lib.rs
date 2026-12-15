@@ -8,10 +8,10 @@
 //! * **No shell.** Every fact is read from `/proc`, `/sys` or a small set of
 //!   well-known files. There is no string interpolation into a command line
 //!   anywhere in this crate, which removes an entire injection class.
-//! * **Privacy by construction.** Values that identify a machine or its owner
-//!   (hostname, serial numbers, MAC and IP addresses, cloud instance ids) are
-//!   captured into fields marked [`Sensitive`] and are redacted by default on
-//!   any code path that leaves the machine. See `docs/PRIVACY.md`.
+//! * **Redaction.** [`Sensitive`] protects hostname and interface MAC addresses
+//!   by default. Mount fields have their own allow-lists. Other facts, names
+//!   and diagnostics can identify a host. Review `docs/PRIVACY.md` before
+//!   sharing an inventory.
 
 mod cgroup;
 pub mod cpu;
@@ -122,16 +122,12 @@ impl Inventory {
     ///
     /// Used to detect a machine changing materially mid-run (a hot-added vCPU,
     /// a live migration to different hardware). Deliberately excludes volatile
-    /// values such as free memory, and excludes identifying values so the
-    /// digest itself is safe to publish.
+    /// values such as free memory and omits hostnames and MAC addresses.
+    /// Repeated values can still link a machine across runs.
     ///
-    /// It must cover every subsystem that is *scored*, and for a long time it
-    /// covered three of the five. Storage and network were absent, and that was
-    /// found the way such things are: one machine's NIC renegotiated from 1000
-    /// to 100 Mbit/s between runs, `download.single` fell from 305 to 76
-    /// Mbit/s, a fourfold move in a scored category, and the digest came out
-    /// byte-identical. Two runs that the digest called the same environment
-    /// differed by a factor of four in Network.
+    /// An earlier digest missed an observed change in reported link speed
+    /// between two series. The available inventory does not establish which
+    /// path carried a transfer or why throughput changed. See FIELD-EVIDENCE.
     ///
     /// What goes in is chosen to be stable across two runs on an unchanged
     /// machine, which is the only property that makes the digest usable:
@@ -144,9 +140,6 @@ impl Inventory {
     ///   changing - though that is a judgement call rather than an obvious one.
     /// * The root filesystem type, because ext4 and ZFS are not the same
     ///   machine as far as `storage.mixed` is concerned.
-    ///
-    /// Device models are already in the visible column of `docs/PRIVACY.md`, so
-    /// including them keeps the digest publishable.
     pub fn performance_digest(&self) -> String {
         use sha2::{Digest, Sha256};
 
