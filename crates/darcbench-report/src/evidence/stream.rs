@@ -19,7 +19,7 @@ fn source(m: &ModuleResult) -> Option<Source> {
     Some(match (m.module.id.as_str(), m.module.version.as_str()) {
         ("cpu.mixed", "1.1.1")
         | ("memory.bandwidth", "3.0.0")
-        | ("storage.mixed", "3.0.0" | "3.1.0") => Source::Direct,
+        | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => Source::Direct,
         ("web.static", "2.0.0") => Source::Web,
         ("network.transfer", "3.0.0") => Source::Network,
         (id, version) => Source::Services(contracts::rules(id, version)?),

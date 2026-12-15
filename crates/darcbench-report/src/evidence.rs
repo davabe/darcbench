@@ -144,7 +144,7 @@ pub(crate) fn unresolved_storage_tails(
         .into_iter()
         .filter_map(move |(shape, key)| {
             if m.module.id.as_str() != "storage.mixed"
-                || !matches!(m.module.version.as_str(), "3.0.0" | "3.1.0")
+                || !matches!(m.module.version.as_str(), "3.0.0" | "3.1.0" | "3.1.1")
             {
                 return None;
             }
@@ -275,7 +275,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "endpoints",
             "ipv6_available",
         ],
-        ("storage.mixed", "3.0.0" | "3.1.0") => &[
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => &[
             "module.version",
             "agent.build_target",
             "filesystem",
@@ -645,7 +645,7 @@ fn check(
                 check_memory_work(module, module_index)?;
                 Ok(())
             }
-            ("web.static", "2.0.0") | ("storage.mixed", "3.0.0" | "3.1.0") => {
+            ("web.static", "2.0.0") | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => {
                 io_validation::check(module, profile, workload_profile)
             }
             _ => {
@@ -2500,7 +2500,7 @@ mod io_validation {
                     if let Some(key) = self.tail {
                         let t = &c.tail_observations[rep as usize];
                         if !fits(t.sum_ms, duration_ms)
-                            || (m.module.version == "3.1.0"
+                            || (matches!(m.module.version.as_str(), "3.1.0" | "3.1.1")
                                 && !t.consistent_quantiles(ops, duration_ms))
                             || !plausible_tail(
                                 ops,
@@ -2529,7 +2529,8 @@ mod io_validation {
                         Direction::LowerIsBetter,
                         true,
                         &tails,
-                        ops >= 100,
+                        ops >= 100
+                            && (m.module.version != "3.1.1" || tails.iter().all(|p| p.value > 0.0)),
                     )?;
                 }
                 if self.writes {
@@ -4409,8 +4410,8 @@ pub(crate) mod io_tests {
 
     pub(crate) fn quantile_fixture(n: u64) -> ModuleResult {
         let mut m = storage_fixture(n);
-        m.module.version = "3.1.0".into();
-        m.context.insert("workload_version".into(), json!("3.1.0"));
+        m.module.version = "3.1.1".into();
+        m.context.insert("workload_version".into(), json!("3.1.1"));
         let values: Vec<_> = (1..=n)
             .map(|i| {
                 if i <= n * 80 / 100 {
@@ -4611,18 +4612,17 @@ pub(crate) mod io_tests {
         }
     }
 
-    #[test]
-    fn unresolved_storage_ranks_are_retained_but_cannot_qualify_a_comparison() {
+    fn tied_read_ranks(value: f64) -> ModuleResult {
         let key = "latency_read_4k.p99";
         let mut m = quantile_fixture(100);
         let rows = &mut m.context["io_counts"]["random_read_4k.qd1"]["tail_observations"];
         for row in rows.as_array_mut().unwrap() {
-            row["p99_ms"] = json!(0.0);
+            row["p99_ms"] = json!(value);
             row["less"] = json!(0);
             row["equal"] = json!(100);
-            row["sum_ms"] = json!(0.0);
+            row["sum_ms"] = json!(value * 100.0);
             for q in row["quantiles"].as_array_mut().unwrap() {
-                q["value_ms"] = json!(0.0);
+                q["value_ms"] = json!(value);
                 q["less"] = json!(0);
                 q["equal"] = json!(100);
             }
@@ -4630,7 +4630,41 @@ pub(crate) mod io_tests {
         *m.metrics
             .iter_mut()
             .find(|metric| metric.key == key)
-            .unwrap() = constant(key, "ms", 0.0, 100.0, false);
+            .unwrap() = constant(key, "ms", value, 100.0, false);
+        m
+    }
+
+    #[test]
+    fn unresolved_storage_ranks_require_withholding_and_a_specific_warning() {
+        let key = "latency_read_4k.p99";
+        let mut m = tied_read_ranks(0.0);
+        assert_eq!(inspect(&m).unwrap_err().field, "samples");
+        m.metrics.retain(|k| k.key != key);
+        assert_eq!(inspect(&m).unwrap_err().field, "samples");
+        warn(&mut m, Some("other"), WarningCode::ValidationFailed);
+        assert_eq!(inspect(&m).unwrap_err().field, "samples");
+        warn(&mut m, Some(key), WarningCode::ValidationFailed);
+        assert_eq!(inspect(&m).unwrap().sampled_metrics, 9);
+        let mut b = quick_bundle(m);
+        b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+        b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+        let checked = crate::verify_offline(&b);
+        assert_eq!(checked.recomputation_matched, Some(true));
+        assert_eq!(checked.evidence.unwrap().unresolved_storage_tails, 1);
+        assert_eq!(
+            inspect(&tied_read_ranks(0.000_001))
+                .unwrap()
+                .sampled_metrics,
+            10
+        );
+    }
+
+    #[test]
+    fn unresolved_storage_ranks_are_retained_but_cannot_qualify_a_comparison() {
+        let key = "latency_read_4k.p99";
+        let mut m = tied_read_ranks(0.0);
+        m.module.version = "3.1.0".into();
+        m.context.insert("workload_version".into(), json!("3.1.0"));
         let mut b = quick_bundle(m);
         bind_cycles(&mut b);
         b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);

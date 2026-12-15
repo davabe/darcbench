@@ -219,7 +219,7 @@ fn storage_tails(module: &ModuleResult) -> impl Iterator<Item = StorageTail> + '
         .into_iter()
         .filter_map(move |(shape, key)| {
             if module.module.id.as_str() != "storage.mixed"
-                || !matches!(module.module.version.as_str(), "3.0.0" | "3.1.0")
+                || !matches!(module.module.version.as_str(), "3.0.0" | "3.1.0" | "3.1.1")
             {
                 return None;
             }
@@ -242,7 +242,9 @@ fn storage_tails(module: &ModuleResult) -> impl Iterator<Item = StorageTail> + '
                 .filter(|_| !crate::evidence::unresolved_storage_tails(module).any(|k| k == key))
                 .map(|metric| metric.value);
             let diagnostic = |level: u64, minimum| {
-                if module.module.version != "3.1.0" || operations_per_repetition < minimum {
+                if !matches!(module.module.version.as_str(), "3.1.0" | "3.1.1")
+                    || operations_per_repetition < minimum
+                {
                     return None;
                 }
                 let rows = counts.get("tail_observations")?.as_array()?;

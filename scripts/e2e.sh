@@ -143,7 +143,7 @@ pycheck "QD1 latency ranks match the observed counts and reported p99" "
 import json
 b=json.load(open('$RUN_DIR/bundle.json'))
 storage=next(m for m in b['modules'] if m['module']['id']=='storage.mixed')
-assert storage['module']['version']=='3.1.0'
+assert storage['module']['version']=='3.1.1'
 c=storage['context']
 for op in ('read','write'):
     row=c['io_counts'][f'random_{op}_4k.qd1']
@@ -155,7 +155,7 @@ for op in ('read','write'):
     tails=row['tail_observations']
     assert len(tails)==len(metric['samples'])==5
     for sample,tail in zip(metric['samples'],tails):
-        assert tail['p99_ms']==sample['value']
+        assert tail['p99_ms']==sample['value']>0
         assert tail['less']<rank<=tail['less']+tail['equal']<=n
         qs=tail['quantiles']
         assert [q['permille'] for q in qs]==([500,950,999] if n>=1000 else [500,950])

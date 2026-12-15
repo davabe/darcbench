@@ -67,7 +67,7 @@ use crate::workloads::{SplitMix64, CORPUS_SEED};
 use darcbench_inventory::storage::{memory_filesystem, StorageInfo};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "3.1.0";
+pub const VERSION: &str = "3.1.1";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -432,7 +432,7 @@ fn enable_direct(file: &File) -> io::Result<bool> {
             return Err(rustix::io::Errno::OPNOTSUPP.into());
         }
         let mut block = AlignedBuffer::new(SMALL_BLOCK, 0);
-        file.read_exact_at(block.as_mut_slice(), 0)
+        probe_direct_read(|| file.read_at(block.as_mut_slice(), 0))
     };
     match probe() {
         Ok(()) => Ok(true),
@@ -445,6 +445,24 @@ fn enable_direct(file: &File) -> io::Result<bool> {
             Ok(false)
         }
         Err(error) => Err(error),
+    }
+}
+
+/// A partial direct read can make the remaining address or offset unaligned.
+/// Retrying that suffix could turn a short read into a misleading EINVAL.
+fn probe_direct_read(mut read: impl FnMut() -> io::Result<usize>) -> io::Result<()> {
+    loop {
+        match read() {
+            Ok(SMALL_BLOCK) => return Ok(()),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short direct I/O probe",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -908,6 +926,25 @@ fn diagnostic_quantiles(sorted: &[f64]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Never drop just the unresolved repetitions. The entire rank trace stays
+/// in io_counts even if it cannot supply a latency ratio.
+fn tail_summary(
+    operations: u64,
+    expected: usize,
+    tails: &[f64],
+) -> Result<darcbench_protocol::stats::Summary, &'static str> {
+    if operations < MIN_LATENCY_SAMPLES as u64 {
+        return Err("a repetition had fewer than 100 operations");
+    }
+    if tails.len() != expected {
+        return Err("the measured rank series was incomplete");
+    }
+    if tails.iter().any(|t| !t.is_finite() || *t <= 0.0) {
+        return Err("at least one p99 was below timer resolution");
+    }
+    summarize(tails).ok_or("no measured ranks were usable")
+}
+
 /// Retains one derived tail observation for every measured repetition.
 fn tail_samples(sources: &[MetricSample], tails: &[f64]) -> Vec<MetricSample> {
     sources
@@ -1023,8 +1060,9 @@ impl StorageMixed {
                      and last 4 KiB blocks must match the generated data before measurement.".into(),
                     "Write limits cover preparation, all probes, warm-ups and measurements. The \
                      first I/O error aborts the module.".into(),
-                    "Each QD1 p99 requires at least 100 operations per measured repetition. Each \
-                     retained p99 is an observed latency at nearest rank.".into(),
+                    "The direct I/O probe requires one full 4 KiB read. A short read aborts the module.".into(),
+                    "Each QD1 p99 requires at least 100 operations and a positive nearest rank latency \
+                     in every measured repetition. Retain unresolved ranks in the observation trace.".into(),
                     "For QD1 random reads and writes, record diagnostic p50, p95 and p99.9 at \
                      nearest rank from at least 2, 20 and 1000 operations per repetition, \
                      respectively. Include ties and exclude warm-ups.".into(),
@@ -1347,10 +1385,8 @@ impl BenchmarkModule for StorageMixed {
 
             if let Some(latency_key) = workload.latency_key {
                 let tails = tail_per_rep;
-                let thin =
-                    ops < MIN_LATENCY_SAMPLES as u64 || tails.len() != outcome.measured.len();
-                match (summarize(&tails), thin) {
-                    (Some(tail_summary), false) => {
+                match tail_summary(ops, outcome.measured.len(), &tails) {
+                    Ok(tail_summary) => {
                         let samples = retained_tail_samples.unwrap_or_default();
                         // An erratic tail is a fact about the device, and this
                         // is the only place that knows enough to say so: the
@@ -1396,19 +1432,14 @@ impl BenchmarkModule for StorageMixed {
                             tail_quantile: true,
                         });
                     }
-                    _ => {
-                        // A percentile computed from a handful of observations
-                        // is a number wearing a statistical name. Reporting the
-                        // absence is honest; reporting the number would not be.
-                        warnings.push(Warning {
+                    Err(reason) => {
+                        let warning = Warning {
                             code: WarningCode::ValidationFailed,
-                            message: format!(
-                                "`{latency_key}` was not reported: a repetition completed fewer \
-                                 than {MIN_LATENCY_SAMPLES} operations, which is too few for a \
-                                 p{TAIL_PERCENTILE:.0} to mean anything."
-                            ),
+                            message: format!("`{latency_key}` withheld because {reason}. Raw observations remain in io_counts."),
                             metric_key: Some(latency_key.to_string()),
-                        });
+                        };
+                        reporter.warn(warning.clone());
+                        warnings.push(warning);
                     }
                 }
             }
@@ -1842,6 +1873,57 @@ mod tests {
             Some(FREE_MARGIN + MIN_FIXTURE_BYTES)
         ));
         assert!(!fits_space(PREFERRED_FIXTURE_BYTES, Some(8 << 30)));
+    }
+
+    #[test]
+    fn the_direct_io_probe_never_retries_a_short_read() {
+        for n in [0, 512, SMALL_BLOCK / 2, SMALL_BLOCK - 1] {
+            let mut calls = 0;
+            let error = probe_direct_read(|| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(n)
+                } else {
+                    Err(rustix::io::Errno::INVAL.into())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+            assert_eq!(calls, 1);
+        }
+        let mut called = false;
+        probe_direct_read(|| {
+            if std::mem::replace(&mut called, true) {
+                Ok(SMALL_BLOCK)
+            } else {
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        })
+        .unwrap();
+        for errno in [
+            rustix::io::Errno::INVAL,
+            rustix::io::Errno::OPNOTSUPP,
+            rustix::io::Errno::IO,
+        ] {
+            let error = probe_direct_read(|| Err(errno.into())).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(errno.raw_os_error()));
+        }
+    }
+
+    #[test]
+    fn a_missing_or_unresolved_rank_withholds_the_whole_series() {
+        const NS_IN_MS: f64 = 0.000_001;
+        assert_eq!(
+            tail_summary(100, 5, &[NS_IN_MS; 5]).unwrap().median,
+            NS_IN_MS
+        );
+        assert!(tail_summary(99, 5, &[0.1; 5]).is_err());
+        assert!(tail_summary(100, 5, &[0.1; 4]).is_err());
+        for lost in [0.0, f64::NAN, f64::INFINITY, -1.0] {
+            let mut tails = [0.1; 5];
+            tails[3] = lost;
+            assert!(tail_summary(100, 5, &tails).is_err());
+        }
     }
 
     #[test]
