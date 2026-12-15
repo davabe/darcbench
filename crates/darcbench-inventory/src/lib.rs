@@ -136,9 +136,8 @@ impl Inventory {
     /// What goes in is chosen to be stable across two runs on an unchanged
     /// machine, which is the only property that makes the digest usable:
     ///
-    /// * The link speed of the *primary* interface only. Secondary interfaces
-    ///   flap, containers come and go with veth pairs, and none of that is what
-    ///   `network.transfer` measures over.
+    /// * The link speed of a unique IPv4 default interface, when known.
+    ///   It is an inventory hint. A particular connection can take another path.
     /// * Block devices by model, size, transport and rotational flag, sorted by
     ///   name. Not free space, which is volatile by definition, and not the
     ///   scheduler, which an administrator may retune without the hardware
