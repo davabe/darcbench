@@ -12,7 +12,7 @@
 //! stops the run. `--force` can override a *warning*, never a blocker.
 
 use crate::evidence_cost::{pass_count, EvidencePlan, ResultsSpace};
-use darcbench_inventory::software::ProductionLikelihood;
+use darcbench_inventory::software::{ProductionLikelihood, LISTENER_FIELD};
 use darcbench_inventory::telemetry::CpuThermals;
 use darcbench_inventory::{cpu::CpuQuota, platform::Scope, Inventory};
 use darcbench_modules::{storage_mixed, ModuleParams, Registry, SafetyClass, MEMORY_BLOCK_SHARE};
@@ -505,6 +505,14 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
 
     // --- production signals --------------------------------------------------
     let production = inventory.software.production_likelihood;
+    if incomplete_listeners(inventory) {
+        findings.push(PreflightFinding {
+            check: "system.listener_coverage".into(),
+            severity: Severity::Warning,
+            message: "The TCP listener inventory is incomplete. Live services may be hidden. Check service activity and the network namespace before applying load.".into(),
+            blocking: false,
+        });
+    }
     if production == ProductionLikelihood::Likely {
         findings.push(PreflightFinding {
             check: "system.production".into(),
@@ -689,6 +697,10 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
     }
 }
 
+fn incomplete_listeners(inventory: &Inventory) -> bool {
+    inventory.gaps.iter().any(|gap| gap.field == LISTENER_FIELD)
+}
+
 fn classify(
     max_safety: SafetyClass,
     production: ProductionLikelihood,
@@ -714,7 +726,9 @@ fn classify(
     };
     // Anything above observational on a machine that looks live is a
     // production risk, regardless of the module's own classification.
-    if production == ProductionLikelihood::Likely && max_safety > SafetyClass::Observational {
+    if max_safety > SafetyClass::Observational
+        && (production == ProductionLikelihood::Likely || incomplete_listeners(inventory))
+    {
         return RiskClass::ProductionRisk;
     }
     // A machine already under heavy load cannot produce a usable measurement.
@@ -777,6 +791,7 @@ mod tests {
 
     fn quiet_inventory() -> Inventory {
         let mut inv = Inventory::collect();
+        inv.gaps.retain(|gap| gap.field != LISTENER_FIELD);
         inv.platform.load1 = Some(0.0);
         inv.memory.swap_total_bytes = 0;
         inv.memory.swap_free_bytes = 0;
@@ -1442,6 +1457,39 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.blocking && f.check == "modules.selected"));
+    }
+
+    #[test]
+    fn incomplete_listener_coverage_requires_review_before_load() {
+        let registry = Registry::builtin();
+        let mut inv = quiet_inventory();
+        inv.software.production_likelihood = ProductionLikelihood::Possible;
+        inv.software.listening_tcp_ports = vec![22];
+        inv.gaps.push(darcbench_inventory::Gap {
+            field: LISTENER_FIELD.into(),
+            reason: "IPv6 TCP listener table unreadable or incomplete".into(),
+        });
+        let modules = registry.modules_for_profile(Profile::Quick);
+        let dir = std::env::temp_dir();
+        let result = run(&input(&inv, &registry, &modules, &dir, &quick_params(&dir)));
+        assert_eq!(result.risk, RiskClass::ProductionRisk);
+        assert!(!result.passed);
+        assert!(result
+            .findings
+            .iter()
+            .any(|f| f.check == "system.listener_coverage"));
+        assert!(!result
+            .findings
+            .iter()
+            .any(|f| f.check == "system.production"));
+        assert_eq!(
+            classify(
+                SafetyClass::Observational,
+                inv.software.production_likelihood,
+                &inv
+            ),
+            RiskClass::Safe
+        );
     }
 
     #[test]
