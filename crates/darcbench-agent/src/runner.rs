@@ -68,8 +68,8 @@ const TELEMETRY_INTERVAL_MS: u64 = 1000;
 ///
 /// Retaining serialised bytes rather than `Envelope` values is deliberate:
 /// it is the smaller of the two, it is exactly what gets written, and it makes
-/// the memory cost of a long run proportional to the file it produces - about
-/// a megabyte an hour.
+/// the memory cost of a long run proportional to the file it produces. The
+/// stream includes every sample and result, so cost varies by cycle rate.
 #[derive(Debug)]
 struct EventRecord {
     ndjson: Vec<u8>,
@@ -809,14 +809,14 @@ pub(crate) struct RunHandle {
     events: RwLock<VecDeque<Envelope>>,
     /// True once the replay buffer has dropped events.
     truncated: AtomicBool,
-    /// The complete stream, for `events.ndjson` and the digest. Never evicted.
+    /// The full stream until a successful durable commit, including failed saves.
     record: Mutex<EventRecord>,
     // Drop the live channel on the terminal event even while the handle
     // remains available for replay. Reconnecting at the final ID gets EOF.
     tx: Mutex<Option<broadcast::Sender<Envelope>>>,
     cancel: CancellationToken,
     results: Mutex<Vec<ModuleResult>>,
-    cycle: AtomicU32,
+    completed_in_cycle: AtomicU32,
     telemetry: Mutex<Vec<TelemetrySnapshot>>,
     bundle: RwLock<Option<Bundle>>,
     current_module: RwLock<Option<ModuleId>>,
@@ -876,7 +876,7 @@ impl RunHandle {
             tx: Mutex::new(Some(tx)),
             cancel: CancellationToken::new(),
             results: Mutex::new(Vec::new()),
-            cycle: AtomicU32::new(0),
+            completed_in_cycle: AtomicU32::new(0),
             telemetry: Mutex::new(Vec::new()),
             bundle: RwLock::new(None),
             current_module: RwLock::new(None),
@@ -1042,13 +1042,12 @@ impl RunHandle {
     }
 
     pub(crate) fn summary(&self) -> RunSummary {
-        let progress = self.results.lock().map_or(0.0, |results| {
-            cycle_progress(
-                &results,
-                self.modules.len(),
-                self.cycle.load(Ordering::Relaxed),
-            )
-        });
+        // Results move into the signed bundle at finalisation. Keep live
+        // progress stable during that handoff without scanning earlier cycles.
+        let progress = completion_share(
+            self.completed_in_cycle.load(Ordering::Relaxed) as usize,
+            self.modules.len(),
+        );
         // Read the three fields that are needed straight out of the stored
         // bundle rather than cloning it. A bundle carries the full inventory,
         // every metric and every per-repetition sample, and `list()` calls this
@@ -1738,7 +1737,7 @@ impl RunManager {
         cycle: u32,
     ) -> bool {
         let mut progress = false;
-        handle.cycle.store(cycle, Ordering::Relaxed);
+        handle.completed_in_cycle.store(0, Ordering::Relaxed);
         let total = modules.len() as u32;
         for (index, module_id) in modules.iter().enumerate() {
             if handle.is_cancelled() {
@@ -1851,9 +1850,12 @@ impl RunManager {
                         error: None,
                         context: output.context,
                     };
-                    if let Ok(mut results) = handle.results.lock() {
-                        results.push(result.clone());
-                    }
+                    handle
+                        .results
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(result.clone());
+                    handle.completed_in_cycle.fetch_add(1, Ordering::Relaxed);
                     handle.emit(Event::ModuleCompleted(Box::new(ModuleCompletedEvent {
                         result,
                     })));
@@ -2040,30 +2042,33 @@ impl RunManager {
     ) {
         handle.set_state(RunState::Finalizing);
 
-        let mut results = handle.results.lock().map(|r| r.clone()).unwrap_or_default();
+        let mut results = std::mem::take(
+            &mut *handle
+                .results
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let card = self.model.score_run(handle.profile, &results);
 
-        // Summarised under the lock: an endurance run accumulates one snapshot
-        // per second for hours, and cloning the series to read it once is the
-        // largest avoidable copy in the whole finalisation path. The diagnosis
-        // is taken in the same visit for the same reason - it is the only other
-        // consumer of the raw series, and the summary it would otherwise have to
-        // read has already thrown away the shape it needs.
-        let (telemetry_summary, sustained_diagnosis) = handle
-            .telemetry
-            .lock()
-            .map(|t| {
-                let mut summary = TelemetrySummary::from_samples(&t);
-                summary.cycle_windows = cycle_windows;
-                let diagnosis = darcbench_report::diagnosis::diagnose_cycles(
-                    card.sustained.as_ref(),
-                    &results,
-                    &t,
-                    &summary.cycle_windows,
-                );
-                (summary, diagnosis)
-            })
-            .unwrap_or_default();
+        // The sampler has joined. Release its working series before signing.
+        // The full telemetry remains in the event record even on a failed save.
+        let (telemetry_summary, sustained_diagnosis) = {
+            let t = std::mem::take(
+                &mut *handle
+                    .telemetry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let mut summary = TelemetrySummary::from_samples(&t);
+            summary.cycle_windows = cycle_windows;
+            let diagnosis = darcbench_report::diagnosis::diagnose_cycles(
+                card.sustained.as_ref(),
+                &results,
+                &t,
+                &summary.cycle_windows,
+            );
+            (summary, diagnosis)
+        };
 
         handle.emit(Event::ScoreFinal(card.to_event(false)));
 
@@ -2156,6 +2161,13 @@ impl RunManager {
                 for envelope in tail {
                     handle.publish(&mut events, envelope);
                 }
+                // Only the durable record can replace this full copy. Keep the
+                // bounded replay queue for viewers already following the run.
+                handle
+                    .record
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ndjson = Vec::new();
                 handle.set_state(state);
             }
             Err(error) => {
@@ -2210,8 +2222,14 @@ impl RunManager {
         let dir = runs.join(format!(".{}.partial", handle.id));
         let final_dir = self.run_dir(&handle.id);
         crate::config::create_private_directory(&dir)?;
-        let json = serde_json::to_vec_pretty(bundle)
-            .map_err(|error| RunError::Internal(format!("bundle serialisation failed: {error}")))?;
+        let bytes = {
+            let file = crate::config::new_private_file(&dir.join("bundle.json"))?;
+            let mut writer = std::io::BufWriter::new(file);
+            serde_json::to_writer_pretty(&mut writer, bundle).map_err(std::io::Error::other)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            writer.get_ref().metadata()?.len()
+        };
         let digest = bundle
             .digest()
             .map_err(|error| RunError::Internal(format!("digest failed: {error}")))?;
@@ -2222,12 +2240,11 @@ impl RunManager {
                 Event::ReportGenerated(ReportGenerated {
                     formats: vec!["json".into(), "html".into()],
                     bundle_sha256: digest,
-                    bytes: json.len() as u64,
+                    bytes,
                 }),
             ),
             handle.envelope(first + 1, Self::completed(bundle, first + 1)),
         ];
-        write_new(&dir.join("bundle.json"), &json)?;
         write_new(
             &dir.join("report.html"),
             darcbench_report::html::render(bundle).as_bytes(),
@@ -2375,6 +2392,10 @@ pub(crate) fn cycle_progress(results: &[ModuleResult], planned: usize, cycle: u3
             r.cycle == cycle && matches!(r.status, ModuleStatus::Completed | ModuleStatus::Degraded)
         })
         .count();
+    completion_share(completed, planned)
+}
+
+fn completion_share(completed: usize, planned: usize) -> f64 {
     completed.min(planned) as f64 / planned.max(1) as f64
 }
 
@@ -2432,6 +2453,7 @@ mod tests {
             .await;
         assert_eq!(handle.state(), RunState::Failed);
         let failed = handle.bundle().expect("recoverable failure evidence");
+        assert!(!handle.record.lock().unwrap().ndjson.is_empty());
         assert_eq!(failed.run.state, RunState::Failed);
         assert_eq!(failed.verdict.state, ResultState::Invalid);
         failed.verify_signature().unwrap();
@@ -2532,7 +2554,13 @@ mod tests {
             .stored_events(&handle.id)
             .expect("valid recorded failure");
         assert_eq!(handle.events_since(None).unwrap(), events);
+        assert_eq!(handle.record.lock().unwrap().ndjson.capacity(), 0);
         let bundle = manager.stored_bundle(&handle.id).unwrap();
+        let persisted = manager.run_dir(&handle.id).join("bundle.json");
+        assert_eq!(
+            std::fs::read(persisted).unwrap(),
+            serde_json::to_vec_pretty(&bundle).unwrap()
+        );
         assert_eq!(bundle.run.workload_profile, Some(Profile::Deep));
         assert_eq!(bundle.run.event_count + 2, events.len() as u64);
         let path = manager.run_dir(&handle.id).join("events.ndjson");
@@ -2878,6 +2906,11 @@ mod tests {
             .filter(|event| matches!(event.event, Event::ModuleTelemetry(_)))
             .count();
         assert_eq!(ticks, bundle.telemetry.samples);
+        assert_eq!(handle.summary().progress, 1.0);
+        assert_eq!(handle.telemetry.lock().unwrap().capacity(), 0);
+        assert_eq!(handle.results.lock().unwrap().capacity(), 0);
+        assert_eq!(handle.record.lock().unwrap().ndjson.capacity(), 0);
+        assert_eq!(manager.stored_bundle(&handle.id).unwrap(), bundle);
 
         let _ = std::fs::remove_dir_all(&manager.state_dir);
     }

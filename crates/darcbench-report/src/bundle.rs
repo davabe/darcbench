@@ -749,6 +749,29 @@ pub struct Bundle {
     pub signature: Option<Signature>,
 }
 
+#[derive(Clone, Copy)]
+enum Document {
+    SigningPayload,
+    FullBundle,
+}
+
+/// Canonicalize one module at a time. In an Endurance run the same workload
+/// can contribute thousands of independent sets of samples.
+struct CanonicalModules<'a>(&'a [darcbench_protocol::ModuleResult]);
+
+impl Serialize for CanonicalModules<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for result in self.0 {
+            let value =
+                crate::canonical::canonical_value(result).map_err(serde::ser::Error::custom)?;
+            seq.serialize_element(&value)?;
+        }
+        seq.end()
+    }
+}
+
 impl Bundle {
     /// Resolve comparison facts with the same redaction used when signing.
     pub fn comparison_environment(&self) -> serde_json::Value {
@@ -793,52 +816,61 @@ impl Bundle {
                 .all(|m| (m.cycle as usize) < t.cycle_windows.len())
     }
 
-    /// The subset of the bundle a signature covers: everything except the
-    /// signature itself.
-    ///
-    /// # Why the redaction policy is pinned here
-    ///
-    /// `Inventory` contains [`Sensitive`](darcbench_inventory::redact::Sensitive)
-    /// fields whose `Serialize` consults a *thread-local* policy. Left ambient,
-    /// the bytes a signature covers would depend on which thread signed and on
-    /// whatever `with_policy` scope happened to enclose it - so a bundle signed
-    /// under one policy and verified under another would fail its own signature
-    /// check with nothing wrong in it. Nothing exports bundles under `Reveal`
-    /// today, which is the only reason this has never bitten; pinning removes
-    /// the possibility rather than relying on it staying true.
-    ///
-    /// `Redact` rather than `Reveal` because a bundle is the artifact meant to
-    /// travel, and because a redacted value deserialises back to the literal
-    /// redacted string - so a bundle written either way re-serialises to the
-    /// same signed bytes.
-    fn signable(&self) -> serde_json::Value {
-        darcbench_inventory::redact::with_policy(
-            darcbench_inventory::redact::RedactionPolicy::Redact,
-            || self.signable_under_current_policy(),
-        )
+    /// Emit the outer object in DCJ/1 key order. Destructure every field so
+    /// adding a member to the schema requires an explicit encoding decision.
+    /// The signed payload always includes a diagnosis (possibly null). The
+    /// stored document omits both absent optional fields.
+    fn canonical_document(
+        &self,
+        document: Document,
+    ) -> Result<Vec<u8>, crate::canonical::CanonicalError> {
+        use crate::canonical::canonical_value;
+        use serde::ser::{SerializeMap, Serializer};
+        let Self {
+            environment,
+            meta,
+            modules,
+            run,
+            scores,
+            signature,
+            sustained_diagnosis,
+            telemetry,
+            verdict,
+        } = self;
+        let mut bytes = Vec::new();
+        let mut serializer = serde_json::Serializer::new(&mut bytes);
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("environment", &canonical_value(environment)?)?;
+        map.serialize_entry("meta", &canonical_value(meta)?)?;
+        map.serialize_entry("modules", &CanonicalModules(modules))?;
+        map.serialize_entry("run", &canonical_value(run)?)?;
+        map.serialize_entry("scores", &canonical_value(scores)?)?;
+        if let (Document::FullBundle, Some(sig)) = (document, signature) {
+            map.serialize_entry("signature", &canonical_value(sig)?)?;
+        }
+        if matches!(document, Document::SigningPayload) || sustained_diagnosis.is_some() {
+            map.serialize_entry(
+                "sustained_diagnosis",
+                &canonical_value(sustained_diagnosis)?,
+            )?;
+        }
+        map.serialize_entry("telemetry", &canonical_value(telemetry)?)?;
+        map.serialize_entry("verdict", &canonical_value(verdict)?)?;
+        map.end()?;
+        Ok(bytes)
     }
-
-    fn signable_under_current_policy(&self) -> serde_json::Value {
-        serde_json::json!({
-            "meta": self.meta,
-            "run": self.run,
-            "environment": self.environment,
-            "modules": self.modules,
-            "scores": self.scores,
-            "verdict": self.verdict,
-            "telemetry": self.telemetry,
-            "sustained_diagnosis": self.sustained_diagnosis,
-        })
-    }
-
     /// Signs the bundle in place.
     pub fn sign(&mut self, key: &AgentKey) -> Result<(), SigningError> {
         // New signatures must survive ordinary serialization even when the
         // caller explicitly re-signs a historical inventory. Remove private
         // mount details from the object itself before constructing the payload.
         self.environment.redact_for_signing();
-        let signature = key.sign(&self.signable())?;
-        self.signature = Some(signature);
+        // The ambient thread policy must never affect the signed bytes.
+        let bytes = darcbench_inventory::redact::with_policy(
+            darcbench_inventory::redact::RedactionPolicy::Redact,
+            || self.canonical_document(Document::SigningPayload),
+        )?;
+        self.signature = Some(key.sign_canonical(&bytes));
         Ok(())
     }
 
@@ -851,7 +883,9 @@ impl Bundle {
         // including on new bundles, so inserting private data into a redacted
         // mount after signing cannot pass verification through normalization.
         darcbench_inventory::redact::with_legacy_mounts(|| {
-            crate::signing::verify(&self.signable_under_current_policy(), signature)
+            crate::signing::verify_canonical(signature, || {
+                self.canonical_document(Document::SigningPayload)
+            })
         })
     }
 
@@ -860,7 +894,11 @@ impl Bundle {
     /// detection.
     pub fn digest(&self) -> Result<String, crate::canonical::CanonicalError> {
         // Preserve the identity of historical evidence without exporting it.
-        darcbench_inventory::redact::with_legacy_mounts(|| crate::canonical::canonical_digest(self))
+        use sha2::{Digest, Sha256};
+        let bytes = darcbench_inventory::redact::with_legacy_mounts(|| {
+            self.canonical_document(Document::FullBundle)
+        })?;
+        Ok(format!("sha256:{}", hex::encode(Sha256::digest(bytes))))
     }
 
     /// Result state a purely local bundle is entitled to claim.
@@ -1406,6 +1444,55 @@ mod tests {
         assert!(b.telemetry_consistent());
         b.run.cycle_target_minutes = None;
         assert!(!b.telemetry_consistent());
+    }
+
+    #[test]
+    fn streamed_documents_match_the_original_dcj_bytes_and_signatures() {
+        use crate::canonical::canonical_json;
+        use crate::diagnosis::{SustainedCause, SustainedDiagnosis};
+        let key = AgentKey::generate().unwrap();
+        let mut b = crate::evidence::io_tests::endurance_bundle(3);
+        b.modules[0].context.insert(
+            "nested".into(),
+            serde_json::json!({
+                "z": [{"β": -0.0, "a": 1.5e-120}, null], "": ["一", true, u64::MAX],
+            }),
+        );
+        for diagnosis in [
+            None,
+            Some(SustainedDiagnosis {
+                cause: SustainedCause::Sustained,
+                explanation: "multi-cycle".into(),
+                evidence: Default::default(),
+            }),
+        ] {
+            b.sustained_diagnosis = diagnosis;
+            b.signature = None;
+            for signed in [false, true] {
+                if signed {
+                    b.sign(&key).unwrap();
+                }
+                // Independent reference for the original darcbench.bundle/1
+                // payload, including null for an absent sustained diagnosis.
+                let original = serde_json::json!({
+                    "meta": b.meta, "run": b.run, "environment": b.environment,
+                    "modules": b.modules, "scores": b.scores, "verdict": b.verdict,
+                    "telemetry": b.telemetry, "sustained_diagnosis": b.sustained_diagnosis,
+                });
+                assert_eq!(
+                    b.canonical_document(Document::SigningPayload).unwrap(),
+                    canonical_json(&original).unwrap()
+                );
+                assert_eq!(
+                    b.canonical_document(Document::FullBundle).unwrap(),
+                    canonical_json(&b).unwrap()
+                );
+                if let Some(sig) = &b.signature {
+                    assert_eq!(&key.sign(&original).unwrap(), sig);
+                    crate::signing::verify(&original, sig).unwrap();
+                }
+            }
+        }
     }
 
     #[test]

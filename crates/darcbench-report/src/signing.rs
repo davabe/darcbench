@@ -169,14 +169,18 @@ impl AgentKey {
     /// Signs the canonical form of `payload`.
     pub fn sign<T: Serialize>(&self, payload: &T) -> Result<Signature, SigningError> {
         let bytes = crate::canonical::canonical_json(payload)?;
-        let signature = self.signing.sign(&bytes);
-        Ok(Signature {
+        Ok(self.sign_canonical(&bytes))
+    }
+
+    pub(crate) fn sign_canonical(&self, bytes: &[u8]) -> Signature {
+        let signature = self.signing.sign(bytes);
+        Signature {
             algorithm: "ed25519".into(),
             canonicalization: crate::canonical::CANONICALIZATION.into(),
             public_key: self.public_key_b64(),
             value: base64::engine::general_purpose::STANDARD.encode(signature.to_bytes()),
             key_id: self.key_id(),
-        })
+        }
     }
 }
 
@@ -209,6 +213,14 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 /// `signature.public_key` signed exactly these bytes. Whether that key belongs
 /// to a trustworthy agent is a separate question the control plane answers.
 pub fn verify<T: Serialize>(payload: &T, signature: &Signature) -> Result<(), SigningError> {
+    verify_canonical(signature, || crate::canonical::canonical_json(payload))
+}
+
+/// Check the key and signature encoding before allocating the full message.
+pub(crate) fn verify_canonical(
+    signature: &Signature,
+    encode: impl FnOnce() -> Result<Vec<u8>, crate::canonical::CanonicalError>,
+) -> Result<(), SigningError> {
     if signature.algorithm != "ed25519" {
         return Err(SigningError::BadSignature);
     }
@@ -241,7 +253,7 @@ pub fn verify<T: Serialize>(payload: &T, signature: &Signature) -> Result<(), Si
         .map_err(|_| SigningError::BadSignature)?;
     let sig = ed25519_dalek::Signature::from_bytes(&sig_array);
 
-    let payload_bytes = crate::canonical::canonical_json(payload)?;
+    let payload_bytes = encode()?;
     verifying
         .verify_strict(&payload_bytes, &sig)
         .map_err(|_| SigningError::BadSignature)
