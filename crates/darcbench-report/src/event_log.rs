@@ -12,6 +12,7 @@ use darcbench_protocol::metrics::ModuleStatus;
 use darcbench_protocol::Profile;
 use sha2::{Digest, Sha256};
 
+use crate::evidence::stream;
 use crate::{bundle::COMPARABILITY_CONTEXT_KEY, Bundle, TelemetrySummary};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -425,16 +426,12 @@ impl Attempts {
                         self.sample_clock = current
                             .filter(|r| crate::evidence::stream::sequential(r))
                             .map(|_| SampleClock::new(event.mono_ms));
-                        self.sample_limit = current
-                            .filter(|r| {
-                                matches!(r.status, ModuleStatus::Completed | ModuleStatus::Degraded)
-                            })
-                            .and_then(|r| {
-                                crate::evidence::stream::limit(
-                                    r,
-                                    bundle.run.workload_profile.unwrap_or(bundle.run.profile),
-                                )
-                            });
+                        self.sample_limit = current.and_then(|r| {
+                            stream::limit(
+                                r,
+                                bundle.run.workload_profile.unwrap_or(bundle.run.profile),
+                            )
+                        });
                         Stage::Measuring(event.mono_ms)
                     }
                     _ => return Err(LogError::Attempts),
@@ -456,7 +453,11 @@ impl Attempts {
                             "download.multi" => 2400.0,
                             _ => 0.0,
                         }
-                    } else if sample.warmup && sample.rep == 0 && self.sample_limit.is_some() {
+                    } else if sample.warmup
+                        && sample.rep == 0
+                        && self.sample_limit.is_some()
+                        && current.is_some_and(|r| !stream::interrupted(r))
+                    {
                         let result = current.ok_or(LogError::Attempts)?;
                         crate::evidence::calibration_floor_ms(
                             result,
@@ -498,6 +499,11 @@ impl Attempts {
                         .sample_clock
                         .take()
                         .is_some_and(|clock| !clock.fits(result.duration_ms))
+                    || !stream::matches_attempt(
+                        result,
+                        bundle.run.workload_profile.unwrap_or(bundle.run.profile),
+                        &self.samples,
+                    )
                 {
                     return Err(LogError::Attempts);
                 }
@@ -510,11 +516,6 @@ impl Attempts {
                             result.status,
                             ModuleStatus::Completed | ModuleStatus::Degraded
                         ) && info.result == expected
-                            && crate::evidence::stream::matches_attempt(
-                                result,
-                                bundle.run.workload_profile.unwrap_or(bundle.run.profile),
-                                &self.samples,
-                            )
                     }
                     ModuleFailed(info) => {
                         result.module == info.module
@@ -1458,7 +1459,7 @@ mod tests {
         attempt.metrics.clear();
         attempt.warnings.clear();
         attempt.context.clear();
-        let replay = |module: &str, clock| {
+        let replay = |module: &str, clock, change: fn(&mut ModuleSampleEvent)| {
             signed_replay_with(b.clone(), &[preflight()], |events| {
                 events.insert(
                     7,
@@ -1476,12 +1477,34 @@ mod tests {
                         }),
                     ),
                 );
+                let Event::ModuleSample(sample) = &mut events[7].1 else {
+                    unreachable!();
+                };
+                change(sample);
             })
             .map(|_| ())
         };
-        replay("storage.mixed", 250).unwrap();
-        assert_eq!(replay("cpu.mixed", 250), Err(LogError::Attempts));
-        assert!(replay("storage.mixed", 0).is_err());
+        replay("storage.mixed", 250, |_| {}).unwrap();
+        assert_eq!(replay("cpu.mixed", 250, |_| {}), Err(LogError::Attempts));
+        assert!(replay("storage.mixed", 0, |_| {}).is_err());
+        type Change = fn(&mut ModuleSampleEvent);
+        for change in [
+            (|s| s.metric_key = "sequential_write.qd1".into()) as Change,
+            |s| {
+                s.metric_key = "random_read_4k.qd16".into();
+                s.unit = "IOPS".into();
+            },
+            |s| s.unit = "IOPS".into(),
+            |s| s.warmup = false,
+            |s| s.rep = 1,
+            |s| s.value = 99.5,
+            |s| s.value = 8196.0,
+        ] {
+            assert_eq!(
+                replay("storage.mixed", 250, change),
+                Err(LogError::Attempts)
+            );
+        }
     }
 
     #[test]
@@ -1522,7 +1545,7 @@ mod tests {
                                 module: "storage.mixed".parse().unwrap(),
                                 metric_key: "sequential_read.qd1".into(),
                                 unit: "MiB/s".into(),
-                                rep: 0,
+                                rep: rep as u32,
                                 value: 100.0,
                                 warmup: rep == 0,
                                 duration_ms: 100.0,

@@ -2,14 +2,22 @@
 //! A harness invocation emits one stream. Derived metrics computed from
 //! those same invocations do not add events.
 
-use darcbench_protocol::{events::ModuleSampleEvent, MetricSample, ModuleResult, Profile};
+use darcbench_protocol::{
+    events::ModuleSampleEvent, metrics::ModuleStatus, MetricSample, ModuleResult, Profile,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{contracts, io_validation::web::SHAPES, schedule};
+use super::{
+    contracts,
+    io_validation::{storage, web::SHAPES},
+    schedule,
+};
 
+#[derive(Clone, Copy)]
 enum Source {
     Direct,
+    Storage,
     Web,
     Network,
     Services(&'static [contracts::Rule]),
@@ -18,8 +26,8 @@ enum Source {
 fn source(m: &ModuleResult) -> Option<Source> {
     Some(match (m.module.id.as_str(), m.module.version.as_str()) {
         ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1")
-        | ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2")
-        | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => Source::Direct,
+        | ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2") => Source::Direct,
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => Source::Storage,
         ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1") => Source::Web,
         ("network.transfer", "3.0.0" | "4.0.0") => Source::Network,
         (id, version) => Source::Services(contracts::rules(id, version)?),
@@ -39,6 +47,8 @@ pub(crate) fn limit(m: &ModuleResult, profile: Profile) -> Option<usize> {
     let (warm, measured, _) = schedule(profile);
     let count = warm + measured;
     Some(match source(m)? {
+        Source::Storage => storage::KEYS.len() * count,
+        _ if interrupted(m) => return None,
         Source::Direct => m.metrics.iter().map(|metric| metric.samples.len()).sum(),
         Source::Web => (SHAPES.len() + 1) * count,
         Source::Network => 3 * count,
@@ -52,6 +62,10 @@ pub(crate) fn limit(m: &ModuleResult, profile: Profile) -> Option<usize> {
     })
 }
 
+pub(crate) fn interrupted(m: &ModuleResult) -> bool {
+    matches!(m.status, ModuleStatus::Failed | ModuleStatus::Cancelled)
+}
+
 pub(crate) fn matches_attempt(
     result: &ModuleResult,
     profile: Profile,
@@ -61,6 +75,13 @@ pub(crate) fn matches_attempt(
         // Unknown versions have no frozen stream contract.
         return true;
     };
+    if matches!(source, Source::Storage) && !storage::matches_prefix(samples, profile) {
+        return false;
+    }
+    if interrupted(result) {
+        // An interrupted invocation need not publish a metric or its plan.
+        return true;
+    }
     let mut stream = Observations(samples.iter());
     stream.check(source, result, profile).is_some() && stream.0.len() == 0
 }
@@ -72,7 +93,7 @@ impl Observations<'_> {
         let (warmups, measured, _) = schedule(profile);
         let count = warmups + measured;
         match source {
-            Source::Direct => {
+            Source::Direct | Source::Storage => {
                 // This includes the complete adaptive batch. The QD1 read
                 // and write invocations also yield derived p99 metrics.
                 for metric in &m.metrics {
@@ -209,6 +230,56 @@ mod tests {
     use super::*;
     use crate::evidence::io_tests::result;
     use serde_json::json;
+
+    fn direct_events(m: &ModuleResult) -> Vec<ModuleSampleEvent> {
+        let mut events = Vec::new();
+        for metric in m.metrics.iter().filter(|m| !m.tail_quantile) {
+            for (rep, s) in metric.samples.iter().enumerate() {
+                events.push(ModuleSampleEvent {
+                    module: m.module.id.clone(),
+                    metric_key: metric.key.clone(),
+                    unit: metric.unit.clone(),
+                    rep: rep as u32,
+                    warmup: s.warmup,
+                    value: s.value,
+                    duration_ms: s.duration_ms,
+                    module_progress: 0.5,
+                });
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn storage_prefixes_obey_order_queue_depth_and_one_batch_per_shape() {
+        let mut m = crate::evidence::io_tests::storage_fixture(100);
+        let events = direct_events(&m);
+        assert_eq!(events.len(), 48);
+        assert!(matches_attempt(&m, Profile::Quick, &events));
+        m.metrics.swap(0, 1);
+        assert!(!matches_attempt(&m, Profile::Quick, &direct_events(&m)));
+        m.status = ModuleStatus::Failed;
+        m.context.clear();
+        m.metrics.clear();
+        let accepts = |s: &[ModuleSampleEvent]| matches_attempt(&m, Profile::Quick, s);
+        assert_eq!(limit(&m, Profile::Quick), Some(48));
+        for end in 0..=events.len() {
+            assert!(accepts(&events[..end]), "prefix {end}");
+        }
+        for (index, value) in [
+            (1, 20.0),   // two operations after a one-operation warm-up
+            (6, 2410.0), // Quick reserves at most 240 MiB in this phase
+            (18, 250.0), // 25 operations cannot fill 16 equal queues
+            (42, 30.0),  // 100 ms / 30 ms is not an integer sync count
+        ] {
+            let mut altered = events[..=index].to_vec();
+            altered[index].value = value;
+            assert!(!accepts(&altered), "index {index}");
+        }
+        let mut extra = events.clone();
+        extra.push(events[0].clone());
+        assert!(!accepts(&extra));
+    }
 
     #[test]
     fn transfer_events_preserve_failures_and_stop_at_the_byte_ceiling() {

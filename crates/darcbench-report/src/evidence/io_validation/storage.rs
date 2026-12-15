@@ -2,6 +2,7 @@
 //! and order statistics. Verification never touches the benchmark fixture.
 
 use super::*;
+use darcbench_protocol::events::ModuleSampleEvent;
 
 const MIB: u64 = 1 << 20;
 const BLOCK: u64 = 4096;
@@ -10,7 +11,7 @@ const WRITES: Issue = ("", "context.logical_write_bytes");
 const RETENTION: Issue = ("", "context.short_run_retention_ratio");
 const MIXED: &str = "random_mixed_4k.qd16";
 const SYNC: &str = "latency_fsync.mean";
-const KEYS: [&str; 8] = [
+pub(in crate::evidence) const KEYS: [&str; 8] = [
     "sequential_read.qd1",
     "sequential_write.qd1",
     "random_read_4k.qd1",
@@ -185,6 +186,36 @@ impl Shape {
         }
     }
 
+    fn unit(&self) -> &'static str {
+        if self.key == SYNC {
+            "ms"
+        } else if self.block == MIB {
+            "MiB/s"
+        } else {
+            "IOPS"
+        }
+    }
+
+    // Each shape fixes the batch before the first warm-up. Even when
+    // cancellation loses the counters, its rate and clock still encode
+    // the same integer batch in every observation.
+    fn operations(&self, sample: &ModuleSampleEvent) -> Option<u64> {
+        let elapsed = sample.duration_ms;
+        if !fits(TICK_MS, elapsed) || sample.value <= 0.0 {
+            return None;
+        }
+        let work = if self.key == SYNC {
+            elapsed / sample.value
+        } else {
+            elapsed * sample.value / 1000.0
+        };
+        let ops = work.round() as u64;
+        ((1..=self.limit).contains(&ops)
+            && ops.is_multiple_of(self.depth)
+            && close_positive(work, ops as f64))
+        .then_some(ops)
+    }
+
     /// Validate all bounds before replaying the mixed sequence. Only
     /// the last probe can be clipped to the remaining phase budget.
     fn probe_floor_ms(&self, c: &Counts, plan: &Plan<'_>) -> Result<f64> {
@@ -281,12 +312,10 @@ impl Shape {
         let metric = m.metric(self.key).ok_or((self.key, "samples"))?;
         let ops = c.operations_per_repetition;
         let sync = self.key == SYNC;
-        let (unit, direction) = if sync {
-            ("ms", Direction::LowerIsBetter)
-        } else if self.block == MIB {
-            ("MiB/s", Direction::HigherIsBetter)
+        let direction = if sync {
+            Direction::LowerIsBetter
         } else {
-            ("IOPS", Direction::HigherIsBetter)
+            Direction::HigherIsBetter
         };
         if metric.samples.len() != plan.reps() {
             return Err((self.key, "samples"));
@@ -341,7 +370,7 @@ impl Shape {
                 });
             }
         }
-        plan.series(self.key, unit, direction, false, &series, true)?;
+        plan.series(self.key, self.unit(), direction, false, &series, true)?;
         if let Some(key) = self.tail {
             plan.series(
                 key,
@@ -373,6 +402,32 @@ impl Shape {
         }
         Ok(elapsed)
     }
+}
+
+/// A failed attempt can end at any repetition, including the last.
+/// Derived latency statistics are never a second invocation.
+pub(in crate::evidence) fn matches_prefix(samples: &[ModuleSampleEvent], profile: Profile) -> bool {
+    let (warmups, measured, target_ms) = crate::evidence::schedule(profile);
+    let share = crate::evidence::storage_share(target_ms);
+    samples
+        .chunks(warmups + measured)
+        .enumerate()
+        .all(|(index, series)| {
+            let Some(&key) = KEYS.get(index) else {
+                return false;
+            };
+            let shape = Shape::new(key, share);
+            let Some(ops) = shape.operations(&series[0]) else {
+                return false;
+            };
+            series.iter().enumerate().all(|(rep, s)| {
+                s.metric_key == key
+                    && s.unit == shape.unit()
+                    && s.rep as usize == rep
+                    && s.warmup == (rep < warmups)
+                    && shape.operations(s) == Some(ops)
+            })
+        })
 }
 
 /// SplitMix64 output from a known counter value. Each worker consumes
