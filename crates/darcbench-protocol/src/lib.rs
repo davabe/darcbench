@@ -24,6 +24,7 @@
 //! report on a *run built from an allow-listed module set*. This is a security
 //! property, not an oversight - see `docs/THREAT-MODEL.md` (T-AGENT-RCE).
 
+pub mod cache;
 pub mod deployment;
 pub mod events;
 pub mod external;

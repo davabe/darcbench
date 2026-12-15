@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+mod cache;
 mod deployment;
 mod memory;
 mod oltp;
@@ -224,7 +225,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "agent.build_target",
             "threads",
         ],
-        ("database.cache", "2.0.0" | "2.1.0") => {
+        ("database.cache", "2.0.0" | "2.1.0" | "2.2.0") => {
             const KEYS: &[&str] = &[
                 "valkey_image",
                 "valkey_version",
@@ -626,6 +627,13 @@ fn check(
             }
             counts.sampled_metrics += 1;
         }
+        if (id, version) == ("database.cache", "2.2.0") && !cache::consistent(module) {
+            return Err(InconsistentMetric {
+                module_index,
+                metric_index: 0,
+                field: "context.cache_trace",
+            });
+        }
         if (id, version) == ("deployment.container", "3.1.0") && !deployment::consistent(module) {
             return Err(InconsistentMetric {
                 module_index,
@@ -822,7 +830,7 @@ mod contracts {
     pub(super) fn rules(id: &str, version: &str) -> Option<&'static [Rule]> {
         use Direction::{HigherIsBetter as Higher, LowerIsBetter as Lower};
         let rules: &'static [Rule] = match (id, version) {
-            ("database.cache", "1.0.1" | "2.0.0" | "2.1.0") => &[
+            ("database.cache", "1.0.1" | "2.0.0" | "2.1.0" | "2.2.0") => &[
                 ("get.throughput", "ops/s", Higher, Single),
                 ("set.throughput", "ops/s", Higher, Single),
                 ("incr.throughput", "ops/s", Higher, Single),
@@ -1291,7 +1299,11 @@ mod contracts {
         if !super::sandbox::consistent(module) {
             return Err(issue(0, "context.sandbox"));
         }
-        if matches!((id, version), ("database.cache", "2.0.0" | "2.1.0")) && !cache_reads(module) {
+        if matches!(
+            (id, version),
+            ("database.cache", "2.0.0" | "2.1.0" | "2.2.0")
+        ) && !cache_reads(module)
+        {
             return Err(issue(0, "context.read_phases"));
         }
         if matches!(
@@ -3258,6 +3270,127 @@ pub(crate) mod contract_tests {
             module.status = ModuleStatus::Failed;
             inspect(&module).unwrap();
         }
+    }
+
+    fn cache_with_windows() -> ModuleResult {
+        let mut m = fixture("database.cache");
+        m.module.version = "2.2.0".into();
+        m.duration_ms = 20_000.0;
+        m.context.insert("sandbox".into(), json!({
+            "engine": "podman", "version": "4.9.3",
+            "limits":{"memory_bytes":1073741824,"memory_controller":"v2","pids":512,"swap_bytes":0}
+        }));
+        let counters = json!({
+            "memory_current_bytes":2048,"memory_peak_bytes":4096,
+            "memory_max_events":0,"oom_kills":0,"pids_max_events":0,
+            "cpu_usage_us":null,"cpu_throttled_us":null,"cpu_throttled_periods":null,
+        });
+        m.context.insert(
+            "service_cgroups".into(),
+            json!({"valkey":{
+                "before":counters,"after":counters,"interval_us":9_000_000
+            }}),
+        );
+        let observed = |reads: u64, writes: u64, increments: u64| {
+            json!({
+                "hits":reads,"misses":0,"get":reads,"set":writes,"incr":increments,
+                "failed":0,"rejected":0
+            })
+        };
+        let window = |after: Value| {
+            json!({
+                "elapsed_ns":1_000_000_000,"reported_ops_per_second":100000.0,"after":after
+            })
+        };
+        m.context.insert(
+            "cache_trace".into(),
+            json!({
+                "initial":observed(10000,10000,0),
+                "phases":[window(observed(110000,10000,0)),window(observed(210000,10000,0)),
+                    window(observed(210000,110000,0)),window(observed(210000,110000,100000))],
+                "probe":{"elapsed_ns":5_000_000_000_u64,
+                    "reported":{"min_ms":0,"max_ms":2,"mean_ms":0.23,"samples":471}}
+            }),
+        );
+        for metric in &mut m.metrics {
+            let value = match metric.key.as_str() {
+                "roundtrip.unloaded_mean" => 0.23,
+                "roundtrip.unloaded_max" => 2.0,
+                _ => 100_000.0,
+            };
+            set_single(metric, value);
+        }
+        for key in ["get.throughput", "pipelined.throughput"] {
+            m.context["read_phases"][key]["ops_per_second"] = json!(100_000.0);
+        }
+        m
+    }
+
+    #[test]
+    fn valkey_checks_server_work_and_timer_windows_even_if_summaries_agree() {
+        let m = cache_with_windows();
+        assert_eq!(inspect(&m).unwrap().contract_checked_modules, 1);
+        for (pointer, bad) in [
+            ("/initial/get", json!(20000)),
+            ("/phases/2/after/set", json!(109999)),
+            ("/phases/1/after/hits", json!(209999)),
+            ("/phases/2/after/failed", json!(1)),
+            ("/phases/3/after/rejected", json!(1)),
+            ("/phases/3/after/incr", json!(100001)),
+            ("/phases/3/elapsed_ns", json!(998_999_999)),
+            ("/probe/elapsed_ns", json!(4_999_999_999_u64)),
+            ("/probe/reported/min_ms", json!(1)),
+            ("/probe/reported/samples", json!(470)),
+            ("/probe/reported/max_ms", json!(3)),
+            ("/probe/reported/mean_ms", json!(0.22)),
+            ("/probe/reported", Value::Null),
+        ] {
+            let mut changed = m.clone();
+            *changed.context["cache_trace"].pointer_mut(pointer).unwrap() = bad;
+            assert!(inspect(&changed).is_err(), "{pointer}");
+        }
+
+        let mut short = m.clone();
+        short.context["service_cgroups"]["valkey"]["interval_us"] = json!(8_999_999);
+        assert!(inspect(&short).is_err());
+        let mut slow = m;
+        for metric in &mut slow.metrics {
+            if metric.key.ends_with(".throughput") {
+                set_single(metric, 10.0);
+            }
+        }
+        for key in ["get.throughput", "pipelined.throughput"] {
+            slow.context["read_phases"][key]["ops_per_second"] = json!(10.0);
+        }
+        for window in slow.context["cache_trace"]["phases"]
+            .as_array_mut()
+            .unwrap()
+        {
+            window["reported_ops_per_second"] = json!(10.0);
+        }
+        assert!(inspect(&slow).is_err());
+        slow.module.version = "2.1.0".into();
+        slow.context.remove("cache_trace");
+        inspect(&slow).unwrap(); // The old contract did not collect phase clocks.
+    }
+
+    #[test]
+    fn valkey_preserves_zero_measurements_and_requires_the_resolution_warning() {
+        let mut m = cache_with_windows();
+        let key = "roundtrip.unloaded_mean";
+        let metric = m.metrics.iter_mut().find(|v| v.key == key).unwrap();
+        set_single(metric, 0.0);
+        m.context["cache_trace"]["probe"]["reported"]["mean_ms"] = json!(0.0);
+        // Two elapsed ticks in 471 samples round to 0.00 ms.
+        assert!(inspect(&m).is_err());
+        warn(&mut m, Some(key), WarningCode::ValidationFailed);
+        inspect(&m).unwrap();
+        let max = "roundtrip.unloaded_max";
+        m.context["cache_trace"]["probe"]["reported"]["max_ms"] = json!(0);
+        set_single(m.metrics.iter_mut().find(|v| v.key == max).unwrap(), 0.0);
+        assert!(inspect(&m).is_err());
+        warn(&mut m, Some(max), WarningCode::ValidationFailed);
+        inspect(&m).unwrap();
     }
 
     #[test]

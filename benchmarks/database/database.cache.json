@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "database.cache",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "title": "In-memory cache",
   "purpose": "Measure key-value throughput against a Valkey instance this agent creates in a container and destroys when the module ends - never against a cache already on this machine.",
   "category": "database",
@@ -103,10 +103,11 @@
     "note": "Fixed at 100,000 requests per command regardless of profile, for the same reason database.oltp fixes its phase duration: a profile-dependent request count would make two runs of the same machine incomparable."
   },
   "validation": [
+    "Each phase must add exactly 100,000 calls of the requested command and no rejected or failed commands. Duplicate rate rows invalidate the workload.",
     "Both GET phases must each add 100,000 keyspace hits and zero misses after verification of 10,000 preloaded 64-byte values. Missing counters or a missing GET rate invalidate the workload.",
-    "A command that reported no operations per second is withheld rather than published as a zero, which would read as a server that could not perform it at all.",
-    "The unloaded round-trip probe is withheld unless it collected samples; a mean of zero from a parse that found nothing would read as an extraordinarily fast machine.",
-    "An image that is not pinned to a digest is not run at all."
+    "Check each reported rate against the client's integer millisecond ticks and the enclosing monotonic duration. Withhold missing write rates.",
+    "The idle PING probe must have an attainable rounded mean, consistent extrema and a compatible clock. Preserve zero values, flag limited resolution and exclude zero denominators from scoring.",
+    "Run only the image pinned by digest."
   ],
   "abort_conditions": [
     "operator cancellation",
@@ -132,13 +133,13 @@
   ],
   "limitations": [
     "The service counters include the Valkey client, setup and readiness. Memory peak covers the entire container lifetime.",
-    "There is no latency-under-load metric. redis-benchmark is closed-loop and has no rate limiter, so its p50/p95/p99 columns are percentiles of an experiment where offered load fell whenever the server slowed. They are parsed by nothing here and published nowhere.",
-    "`roundtrip.unloaded_*` is measured on an otherwise idle server. It is a floor under every cache hit, not a distribution, and the metric key says `unloaded` so it cannot be read as one.",
-    "redis-benchmark shares the container with the server, so its CPU is CPU the server did not get. Every figure here is a floor.",
+    "The load generator is closed-loop. The client slows when the server stalls. Latency percentiles under load are published nowhere.",
+    "The idle PING client measures integer milliseconds with a ten millisecond sleep between replies. Decimal digits in its mean describe rounding across samples.",
+    "The benchmark client and server share a container. Their combined contention can limit observed throughput.",
     "Valkey uses the image's persistence settings. The data directory is a tmpfs, so any RDB snapshots go to memory.",
-    "Valkey serves commands from a single thread, so these figures track per-core speed and barely move with core count. What core count does change is whether the benchmark client starves the server, which is why a figure from a two-core machine is a floor twice over.",
-    "Each metric is one command and one figure, so no coefficient of variation is computed and stability_cv_bound is not enforced against these.",
-    "Redis proper is not measured. Valkey is the fork the major distributions and cloud providers moved to after the 2024 licence change, and running both would double the runtime to measure two servers that are, at this workload, the same program."
+    "The workload uses the configured thread count. The service may also run background operations including snapshots.",
+    "Each throughput metric is a single observation. The agent cannot estimate run-to-run variation from a single invocation.",
+    "Redis proper is not measured. These figures apply to the pinned Valkey image."
   ],
   "scoring": {
     "category": "database",
