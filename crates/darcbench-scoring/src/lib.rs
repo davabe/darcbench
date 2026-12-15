@@ -30,12 +30,14 @@
 //! test that fails if that flag is ever silently cleared.
 
 pub mod model;
+mod provisional;
 pub mod reference;
 pub mod sustained;
 
 pub use model::{
     CategoryKey, CategoryOutcome, CompositeOutcome, ScoreCard, ScoringModel, REFERENCE_ANCHOR,
 };
+pub use provisional::ProvisionalScores;
 pub use reference::{ReferencePoint, ReferenceProfile};
 pub use sustained::SustainedOutcome;
 

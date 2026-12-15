@@ -40,7 +40,7 @@ use darcbench_protocol::{
 };
 use darcbench_report::bundle::{Bundle, BundleMeta, CycleWindow, RunRecord, TelemetrySummary};
 use darcbench_report::{validate_bundle, AgentKey};
-use darcbench_scoring::{ScoreCard, ScoringModel};
+use darcbench_scoring::{ProvisionalScores, ScoringModel};
 use tokio::sync::{broadcast, watch};
 
 use crate::config::StatePath;
@@ -1802,6 +1802,7 @@ impl RunManager {
         let started = Instant::now();
         let mut cycle: u32 = 0;
         let mut cycle_windows = Vec::new();
+        let mut provisional = ProvisionalScores::default();
         let evidence_plan = handle.cycle_target.map(|_| {
             crate::evidence_cost::EvidencePlan::new(&plan.modules, &self.registry, &params)
         });
@@ -1850,7 +1851,7 @@ impl RunManager {
             let progress = self
                 .run_cycle(
                     &handle,
-                    &plan.modules,
+                    &mut provisional,
                     &params,
                     cycle,
                     &allocation,
@@ -1956,7 +1957,7 @@ impl RunManager {
     async fn run_cycle(
         &self,
         handle: &Arc<RunHandle>,
-        modules: &[ModuleId],
+        provisional: &mut ProvisionalScores,
         params: &ModuleParams,
         cycle: u32,
         allocation: &CpuAllocation,
@@ -1964,8 +1965,9 @@ impl RunManager {
     ) -> bool {
         let mut progress = false;
         handle.completed_in_cycle.store(0, Ordering::Relaxed);
-        let total = modules.len() as u32;
-        for (index, module_id) in modules.iter().enumerate() {
+        let total = handle.modules.len() as u32;
+        for (index, planned) in handle.modules.iter().enumerate() {
+            let module_id = &planned.id;
             if handle.is_cancelled() {
                 break;
             }
@@ -2085,7 +2087,7 @@ impl RunManager {
                     handle.emit(Event::ModuleCompleted(Box::new(ModuleCompletedEvent {
                         result,
                     })));
-                    self.emit_provisional_score(handle);
+                    self.emit_provisional_score(handle, provisional);
                 }
                 Ok(Err(error)) => {
                     let (error, context) = error.into_parts();
@@ -2201,19 +2203,24 @@ impl RunManager {
         }))
     }
 
-    /// Scores the results accumulated so far, without copying them.
-    ///
-    /// The guard is released before the caller emits, so the events lock is
-    /// never taken while the results lock is held.
-    fn score(&self, handle: &RunHandle) -> Option<ScoreCard> {
-        let results = handle.results.lock().ok()?;
-        Some(self.model.score_run(handle.profile, &results))
-    }
-
-    fn emit_provisional_score(&self, handle: &Arc<RunHandle>) {
-        if let Some(card) = self.score(handle) {
-            handle.emit(Event::ScoreProvisional(card.to_event(true)));
-        }
+    /// Release the results lock before publishing. Full retention analysis
+    /// only runs once at finalisation on an ordered run.
+    fn emit_provisional_score(&self, handle: &RunHandle, provisional: &mut ProvisionalScores) {
+        let event = {
+            let results = handle
+                .results
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            provisional
+                .event(&self.model, handle.profile, &results)
+                .unwrap_or_else(|| {
+                    tracing::error!("unexpected result order during live scoring");
+                    self.model
+                        .score_run(handle.profile, &results)
+                        .to_event(true)
+                })
+        };
+        handle.emit(Event::ScoreProvisional(event));
     }
 
     async fn finalise(
@@ -3502,6 +3509,20 @@ mod tests {
         let history = manager
             .stored_events(&handle.id)
             .expect("signed event stream");
+        let projections: Vec<_> = history
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::ScoreProvisional(score) => Some(score),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(projections.len(), bundle.modules.len());
+        for (i, score) in projections.into_iter().enumerate() {
+            let expected = manager
+                .model()
+                .score_run(bundle.run.profile, &bundle.modules[..=i]);
+            assert_eq!(score, &expected.to_event(true));
+        }
         let ticks = history
             .iter()
             .filter(|event| matches!(event.event, Event::ModuleTelemetry(_)))

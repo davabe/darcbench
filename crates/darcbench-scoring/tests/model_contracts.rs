@@ -101,6 +101,59 @@ fn at_reference(
 }
 
 #[test]
+fn every_provisional_score_reproduces_the_full_prefix_in_both_models() {
+    use darcbench_scoring::ProvisionalScores;
+
+    for model in FROZEN.map(frozen) {
+        let profile = Profile::Custom;
+        let template: Vec<_> = (0..4)
+            .flat_map(|cycle| {
+                let factor = 1.0 + f64::from(cycle) / 10.0;
+                at_reference(&model, Profile::Endurance, |_| factor)
+                    .into_iter()
+                    .take(2)
+                    .map(move |mut m| {
+                        m.cycle = cycle;
+                        m
+                    })
+            })
+            .collect();
+        assert_eq!(template.len(), 8);
+        // Every success mask for two modules across four passes. This
+        // includes recovery, no complete pass, permanent failure and
+        // later failures after multiple complete cycles.
+        for mask in 0..256 {
+            let mut live = ProvisionalScores::default();
+            let mut attempts = Vec::new();
+            for (index, mut result) in template.iter().cloned().enumerate() {
+                let success = mask & (1 << index) != 0;
+                if !success {
+                    result.status = ModuleStatus::Failed;
+                    result.metrics.clear();
+                } else if index % 3 == 0 {
+                    result.status = ModuleStatus::Degraded;
+                }
+                attempts.push(result);
+                if success {
+                    let expected = model.score_run(profile, &attempts).to_event(true);
+                    let actual = live.event(&model, profile, &attempts).unwrap();
+                    assert_eq!(actual, expected, "mask {mask}, prefix {}", index + 1);
+                }
+            }
+        }
+        let mut live = ProvisionalScores::default();
+        assert!(live.event(&model, profile, &[]).is_none());
+        assert!(live.event(&model, profile, &template[4..]).is_none());
+        let mut cancelled = template.clone();
+        cancelled[7].status = ModuleStatus::Cancelled;
+        cancelled[7].metrics.clear();
+        assert!(live.event(&model, profile, &cancelled[..7]).is_some());
+        assert!(live.event(&model, profile, &cancelled[..7]).is_none());
+        assert!(live.event(&model, profile, &cancelled).is_none());
+    }
+}
+
+#[test]
 fn observed_pgbench_percentiles_are_diagnostic_in_both_frozen_models() {
     for input in FROZEN {
         let model = ScoringModel::for_version(&frozen(input).version).unwrap();
