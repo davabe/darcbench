@@ -4,6 +4,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::{parse_kv, read_file, Gap};
 
+fn kib_bytes(value: &str) -> Option<u64> {
+    let mut fields = value.split_whitespace();
+    let kib = fields.next()?.parse::<u64>().ok()?;
+    if fields.next()? != "kB" || fields.next().is_some() {
+        return None;
+    }
+    kib.checked_mul(1024)
+}
+
+pub(crate) fn checked_headroom(total: u64, available: u64) -> u64 {
+    if available <= total {
+        available
+    } else {
+        0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryInfo {
     pub total_bytes: u64,
@@ -36,8 +53,7 @@ impl MemoryInfo {
             fields
                 .iter()
                 .find(|(k, _)| k == key)
-                .and_then(|(_, v)| v.split_whitespace().next()?.parse::<u64>().ok())
-                .map(|kib| kib * 1024)
+                .and_then(|(_, v)| kib_bytes(v))
                 .unwrap_or(0)
         };
         let count = |key: &str| -> u64 {
@@ -60,6 +76,12 @@ impl MemoryInfo {
             swappiness: crate::read_parse("/proc/sys/vm/swappiness"),
             psi_available: std::path::Path::new("/proc/pressure/memory").exists(),
         }
+    }
+
+    /// Reject an impossible host estimate for allocations while preserving
+    /// the reported fields for diagnostics and signed evidence.
+    pub fn checked_available_bytes(&self) -> u64 {
+        checked_headroom(self.total_bytes, self.available_bytes)
     }
 
     pub fn used_bytes(&self) -> u64 {
@@ -100,13 +122,7 @@ impl MemoryUsage {
                 "SwapFree" => &mut out.swap_free_bytes,
                 _ => continue,
             };
-            if let Some(kib) = value
-                .split_whitespace()
-                .next()
-                .and_then(|v| v.parse::<u64>().ok())
-            {
-                *slot = kib.saturating_mul(1024);
-            }
+            *slot = kib_bytes(value).unwrap_or(0);
         }
         out
     }
@@ -163,6 +179,17 @@ mod tests {
         assert_eq!(usage.available_bytes, 8_000_000 * 1024);
         assert_eq!(usage.used_bytes(), (16_266_152 - 8_000_000) * 1024);
         assert_eq!(usage.swap_used_bytes(), 0);
+    }
+
+    #[test]
+    fn allocations_require_consistent_host_bytes() {
+        for value in ["1 MB", "1024", "1 kB extra", "18014398509481984 kB"] {
+            let usage = MemoryUsage::parse(&format!("MemTotal: 1 kB\nMemAvailable: {value}\n"));
+            assert_eq!(usage.available_bytes, 0);
+        }
+        assert_eq!(checked_headroom(0, 1), 0);
+        assert_eq!(checked_headroom(1024, 1025), 0);
+        assert_eq!(checked_headroom(1024, 1024), 1024);
     }
 
     #[test]

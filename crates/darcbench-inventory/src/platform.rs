@@ -224,7 +224,10 @@ impl Platform {
 /// A failed host read or unreadable usage under a known limit yields zero.
 pub fn available_memory_now() -> u64 {
     let host = read_file("/proc/meminfo")
-        .map(|raw| crate::memory::MemoryUsage::parse(&raw).available_bytes)
+        .map(|raw| {
+            let usage = crate::memory::MemoryUsage::parse(&raw);
+            crate::memory::checked_headroom(usage.total_bytes, usage.available_bytes)
+        })
         .unwrap_or(0);
     crate::cgroup::live_memory()
         .map(|memory| memory_within_limits(host, memory.limit, memory.remaining))
@@ -233,9 +236,11 @@ pub fn available_memory_now() -> u64 {
 
 fn memory_within_limits(host: u64, limit: Option<u64>, remaining: Option<u64>) -> u64 {
     match (remaining, limit) {
-        (Some(bytes), _) => host.min(bytes),
-        (None, Some(_)) => 0,
+        (Some(bytes), Some(cap)) if bytes <= cap => host.min(bytes),
         (None, None) => host,
+        // A finite bound and its remaining bytes must describe the same
+        // hierarchy. A missing half or headroom above the cap is unusable.
+        _ => 0,
     }
 }
 /// Detects execution scope without shelling out.
@@ -553,6 +558,12 @@ mod tests {
         assert_eq!(platform.effective_available_memory(8 << 30), 384 << 20);
         assert_eq!(platform.effective_available_memory(128 << 20), 128 << 20);
 
+        platform.cgroup_mem_limit_bytes = None;
+        assert_eq!(platform.effective_available_memory(8 << 30), 0);
+        platform.cgroup_mem_limit_bytes = Some(383 << 20);
+        assert_eq!(platform.effective_available_memory(8 << 30), 0);
+        platform.cgroup_mem_limit_bytes = Some(384 << 20);
+        assert_eq!(platform.effective_available_memory(8 << 30), 384 << 20);
         platform.cgroup_mem_available_bytes = None.into();
         assert_eq!(platform.effective_available_memory(8 << 30), 0);
     }

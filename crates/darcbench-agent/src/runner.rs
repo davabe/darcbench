@@ -1651,7 +1651,7 @@ impl RunManager {
         });
         let initial_memory = inventory
             .platform
-            .effective_available_memory(inventory.memory.available_bytes);
+            .effective_available_memory(inventory.memory.checked_available_bytes());
         let mut failed = false;
         loop {
             if let Some(warning) = allocation
@@ -2462,7 +2462,7 @@ fn machine_facts(inventory: &Inventory, scratch: Option<&StatePath>) -> MachineF
         available_bytes: Some(
             inventory
                 .platform
-                .effective_available_memory(inventory.memory.available_bytes),
+                .effective_available_memory(inventory.memory.checked_available_bytes()),
         )
         .filter(|bytes| *bytes > 0),
         numa_nodes: inventory.cpu.numa_nodes,

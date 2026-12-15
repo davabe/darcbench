@@ -4898,6 +4898,23 @@ mod tests {
         assert_eq!(check_bundle(&b, None).unwrap_err().field, "context.plan");
         b.modules[0].context["plan"]["budget_bytes"] = expected.into();
         check_bundle(&b, None).unwrap();
+        for limit in [None, Some(64 << 20), Some(size - 1)] {
+            let mut inconsistent = b.clone();
+            inconsistent.environment.platform.cgroup_mem_limit_bytes = limit;
+            inconsistent.run.environment_digest = inconsistent.environment.performance_digest();
+            assert_eq!(
+                check_bundle(&inconsistent, None).unwrap_err().field,
+                "context.plan"
+            );
+        }
+        let mut inconsistent = b.clone();
+        inconsistent.environment.memory.total_bytes = size;
+        inconsistent.environment.memory.available_bytes = size + 1;
+        inconsistent.run.environment_digest = inconsistent.environment.performance_digest();
+        assert_eq!(
+            check_bundle(&inconsistent, None).unwrap_err().field,
+            "context.plan"
+        );
         for bad in [expected - 1, expected + 1, 0, u64::MAX] {
             b.modules[0].context["plan"]["budget_bytes"] = bad.into();
             assert_eq!(check_bundle(&b, None).unwrap_err().field, "context.plan");

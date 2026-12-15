@@ -224,7 +224,7 @@ fn effective_memory() -> Result<u64, String> {
     let mut gaps = Vec::new();
     let platform = Platform::collect(&mut gaps);
     let memory = MemoryInfo::collect(&mut gaps);
-    match platform.effective_available_memory(memory.available_bytes) {
+    match platform.effective_available_memory(memory.checked_available_bytes()) {
         0 => Err("no verified memory headroom for the diagnostic".into()),
         bytes => Ok(bytes),
     }

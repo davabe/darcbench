@@ -193,7 +193,7 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
                 darcbench_modules::memory_bandwidth::Plan::minimum_available_bytes(threads);
             let available = inventory
                 .platform
-                .effective_available_memory(inventory.memory.available_bytes);
+                .effective_available_memory(inventory.memory.checked_available_bytes());
             let minimum = minimum.saturating_add(evidence.memory);
             if available < minimum {
                 findings.push(PreflightFinding {
@@ -459,7 +459,7 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
     if estimated_peak_memory_bytes > 0 {
         let available = inventory
             .platform
-            .effective_available_memory(inventory.memory.available_bytes);
+            .effective_available_memory(inventory.memory.checked_available_bytes());
         let share = if available > 0 {
             estimated_peak_memory_bytes as f64 / available as f64
         } else {

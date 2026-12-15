@@ -51,7 +51,7 @@ impl Plan<'_> {
         if let Some(inv) = inventory {
             let available = inv
                 .platform
-                .effective_available_memory(inv.memory.available_bytes);
+                .effective_available_memory(inv.memory.checked_available_bytes());
             let headroom = (available / 16).min(32 << 20);
             let ceiling = (available - headroom) / 4;
             // Endurance also reserves resident evidence for projected passes.
