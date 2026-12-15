@@ -322,6 +322,31 @@ pub enum ModuleError {
     Workload(String),
     #[error("measurement produced no usable samples for `{0}`")]
     NoSamples(String),
+    /// Bounded, public diagnostics recorded before a failed or cancelled
+    /// attempt stopped. These observations can never become scored metrics.
+    #[error("{source}")]
+    WithEvidence {
+        source: Box<ModuleError>,
+        context: serde_json::Map<String, serde_json::Value>,
+    },
+}
+
+impl ModuleError {
+    pub fn with_evidence(self, key: &str, value: serde_json::Value) -> Self {
+        let (error, mut context) = self.into_parts();
+        context.insert(key.to_owned(), value);
+        Self::WithEvidence {
+            source: Box::new(error),
+            context,
+        }
+    }
+
+    pub fn into_parts(self) -> (Self, serde_json::Map<String, serde_json::Value>) {
+        match self {
+            Self::WithEvidence { source, context } => (*source, context),
+            other => (other, serde_json::Map::new()),
+        }
+    }
 }
 
 /// A benchmark module.
@@ -414,6 +439,21 @@ pub trait BenchmarkModule: Send + Sync {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_evidence_does_not_change_a_cancellation_into_a_failure() {
+        let error = ModuleError::Cancelled
+            .with_evidence("first", 42.into())
+            .with_evidence("next", 7.into());
+        assert_eq!(error.to_string(), ModuleError::Cancelled.to_string());
+        let (cause, context) = error.into_parts();
+        assert!(matches!(cause, ModuleError::Cancelled));
+        assert_eq!(context["first"], 42);
+        assert_eq!(context["next"], 7);
+        let (cause, context) = ModuleError::Workload("failure".into()).into_parts();
+        assert!(context.is_empty());
+        assert!(matches!(cause, ModuleError::Workload(_)));
+    }
 
     #[test]
     fn profile_parameters_scale_with_depth() {

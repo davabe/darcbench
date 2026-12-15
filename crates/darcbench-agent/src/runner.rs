@@ -1861,7 +1861,7 @@ impl RunManager {
             // An interrupted module is still an observed attempt. Keep the
             // timing and any contention even when it produced no final metrics.
             // In-flight samples remain in the signed event prefix.
-            let incomplete = |status, error, warning: Option<Warning>| {
+            let incomplete = |status, error, warning: Option<Warning>, context| {
                 let mut results = handle
                     .results
                     .lock()
@@ -1876,7 +1876,7 @@ impl RunManager {
                     metrics: Vec::new(),
                     warnings: warning.into_iter().collect(),
                     error,
-                    context: Default::default(),
+                    context,
                 });
             };
 
@@ -1922,15 +1922,21 @@ impl RunManager {
                     })));
                     self.emit_provisional_score(handle);
                 }
-                Ok(Err(ModuleError::Cancelled)) => {
-                    incomplete(ModuleStatus::Cancelled, None, contention);
-                    handle.cancel();
-                    handle.emit(Event::ModuleCancelled(lifecycle(None)));
-                    break;
-                }
                 Ok(Err(error)) => {
+                    let (error, context) = error.into_parts();
+                    if matches!(error, ModuleError::Cancelled) {
+                        incomplete(ModuleStatus::Cancelled, None, contention, context);
+                        handle.cancel();
+                        handle.emit(Event::ModuleCancelled(lifecycle(None)));
+                        break;
+                    }
                     let message = error.to_string();
-                    incomplete(ModuleStatus::Failed, Some(message.clone()), contention);
+                    incomplete(
+                        ModuleStatus::Failed,
+                        Some(message.clone()),
+                        contention,
+                        context,
+                    );
                     handle.emit(Event::ModuleFailed(ModuleFailedEvent {
                         module: module_ref.clone(),
                         error: message,
@@ -1942,7 +1948,12 @@ impl RunManager {
                     // earlier modules produced usable results. Do not repeat it.
                     tracing::error!(%join_error, "module worker did not complete");
                     let message = "The module worker did not complete.";
-                    incomplete(ModuleStatus::Failed, Some(message.into()), contention);
+                    incomplete(
+                        ModuleStatus::Failed,
+                        Some(message.into()),
+                        contention,
+                        Default::default(),
+                    );
                     handle.emit(Event::ModuleFailed(ModuleFailedEvent {
                         module: module_ref.clone(),
                         error: message.into(),
