@@ -22,8 +22,69 @@ use darcbench_protocol::{ModuleId, Profile};
 /// Free space below which no write-capable module may start.
 pub(crate) use darcbench_modules::MIN_FREE_BYTES;
 
-/// Load average per CPU above which the machine is considered already busy.
-const BUSY_LOAD_PER_CPU: f64 = 0.70;
+/// Load average per available worker above which the machine is considered busy.
+const BUSY_LOAD_PER_WORKER: f64 = 0.70;
+
+/// A known scope mismatch makes residual load unsuitable for this run.
+/// Ambiguous evidence keeps the conservative guard active and disclosed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadGuard {
+    Active,
+    Uncertain,
+    Unavailable,
+}
+
+impl LoadGuard {
+    pub(crate) fn for_inventory(inventory: &Inventory) -> Self {
+        Self::classify(
+            inventory.platform.scope,
+            CpuQuota::from_inventory(inventory),
+            inventory.cpu.proc_stat_cpu_count,
+            inventory.cpu.affinity_cpu_count,
+            inventory.cpu.logical_cpus,
+        )
+    }
+
+    pub(crate) fn classify(
+        scope: Scope,
+        quota: CpuQuota,
+        counters: Option<usize>,
+        affinity: Option<usize>,
+        workers: usize,
+    ) -> Self {
+        // Keep the existing fallback when a quota is already tighter than
+        // affinity or the worker plan. Neither proves the scope of /proc/stat.
+        let capacity = counters.or(affinity).unwrap_or(workers);
+        if scope == Scope::Container
+            || affinity.is_some_and(|allowed| allowed < capacity)
+            || matches!(quota, CpuQuota::Limited(limit) if limit > 0.0 && limit < capacity as f64)
+        {
+            Self::Unavailable
+        } else if quota == CpuQuota::Unresolved
+            || counters.is_none()
+            || counters != affinity
+            || scope == Scope::Unknown
+        {
+            Self::Uncertain
+        } else {
+            Self::Active
+        }
+    }
+
+    pub(crate) fn disclosure(self) -> Option<&'static str> {
+        match self {
+            Self::Active => None,
+            Self::Uncertain => Some(
+                "The external load ceiling remains active. CPU quota, affinity or counter scope is uncertain. \
+                 System activity can include other workloads outside the available CPUs.",
+            ),
+            Self::Unavailable => Some(
+                "The external load ceiling is unavailable. Container scope, CPU affinity or a \
+                 cgroup quota can make system activity an unreliable indicator of contention.",
+            ),
+        }
+    }
+}
 
 /// Share of available memory above which the run's allocation is disclosed to
 /// the operator rather than passing silently.
@@ -401,14 +462,15 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
     // --- existing load ------------------------------------------------------
     let cpus = inventory.cpu.logical_cpus.max(1) as f64;
     if let Some(load1) = inventory.platform.load1 {
-        let per_cpu = load1 / cpus;
-        if per_cpu > BUSY_LOAD_PER_CPU {
+        let per_worker = load1 / cpus;
+        if per_worker > BUSY_LOAD_PER_WORKER {
             findings.push(PreflightFinding {
                 check: "system.load".into(),
                 severity: Severity::Warning,
                 message: format!(
-                    "Load average is {load1:.2} across {cpus:.0} CPU(s) ({per_cpu:.2} per CPU). \
-                     Results will reflect the competing work, not the hardware."
+                    "The one-minute load average is {load1:.2}. Dividing by {cpus:.0} available \
+                     workers gives {per_worker:.2} per worker. The load can be system-wide and \
+                     includes tasks waiting for I/O."
                 ),
                 blocking: false,
             });
@@ -523,14 +585,17 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             blocking: false,
         });
     }
-    // available_parallelism may already be reduced by the quota. Compare it
-    // with the observed host counters and affinity mask independently.
-    let visible = inventory
-        .cpu
-        .proc_stat_cpu_count
-        .or(inventory.cpu.affinity_cpu_count)
-        .unwrap_or(inventory.cpu.logical_cpus);
-    if let Some(allowed) = inventory.cpu.affinity_cpu_count.filter(|n| *n < visible) {
+    if let Some(message) = LoadGuard::for_inventory(inventory).disclosure() {
+        findings.push(PreflightFinding {
+            check: "environment.load_ceiling".into(),
+            severity: Severity::Warning,
+            message: message.into(),
+            blocking: false,
+        });
+    }
+    let counters = inventory.cpu.proc_stat_cpu_count;
+    let affinity = inventory.cpu.affinity_cpu_count;
+    if let Some((allowed, visible)) = affinity.zip(counters).filter(|(n, total)| n < total) {
         findings.push(PreflightFinding {
             check: "environment.cpu_affinity".into(),
             severity: Severity::Warning,
@@ -559,12 +624,19 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
             blocking,
         });
     } else if let Some(limit) = inventory.platform.cgroup_cpu_limit {
-        if limit > 0.0 && limit < visible as f64 {
+        let (capacity, source) = if let Some(n) = counters {
+            (n, "CPUs visible in system counters")
+        } else if let Some(n) = affinity {
+            (n, "CPUs in the affinity mask")
+        } else {
+            (inventory.cpu.logical_cpus, "available workers")
+        };
+        if limit > 0.0 && limit < capacity as f64 {
             findings.push(PreflightFinding {
                 check: "environment.cgroup_cpu".into(),
                 severity: Severity::Warning,
                 message: format!(
-                    "A cgroup quota of {limit:.2} CPUs applies with {visible} CPUs visible. \
+                    "A cgroup quota of {limit:.2} CPUs applies with {capacity} {source}. \
                      The quota can limit multi-core performance."
                 ),
                 blocking: false,
@@ -1467,6 +1539,56 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.check == "environment.scope"));
+    }
+
+    #[test]
+    fn load_disclosures_keep_the_counter_scope_distinct_from_worker_capacity() {
+        let registry = Registry::builtin();
+        let modules = [ModuleId::new("cpu.mixed").unwrap()];
+        let dir = std::env::temp_dir();
+        let params = quick_params(&dir);
+        let mut inv = quiet_inventory();
+        inv.gaps.retain(|g| g.field != "platform.cgroup_cpu_limit");
+        inv.cpu.logical_cpus = 2;
+        inv.platform.load1 = Some(5.0);
+        inv.cpu.affinity_cpu_count = Some(8);
+        inv.cpu.proc_stat_cpu_count = Some(8);
+        let inspect =
+            |inventory: &Inventory| run(&input(inventory, &registry, &modules, &dir, &params));
+        let result = inspect(&inv);
+        assert_eq!(result.risk, RiskClass::ProductionRisk);
+        assert!(result.findings.iter().any(|f| f.check == "system.load"
+            && f.message.contains("2.50 per worker")
+            && f.message.contains("system-wide")));
+        let scope = |inventory: &Inventory| {
+            inspect(inventory)
+                .findings
+                .into_iter()
+                .find(|f| f.check == "environment.load_ceiling")
+        };
+        assert!(scope(&inv).is_none());
+        inv.cpu.proc_stat_cpu_count = None;
+        let warning = scope(&inv).unwrap();
+        assert!(warning.message.contains("remains active") && !warning.blocking);
+        inv.platform.cgroup_cpu_limit = Some(2.0);
+        let result = inspect(&inv);
+        assert!(scope(&inv).unwrap().message.contains("unavailable"));
+        assert!(result
+            .findings
+            .iter()
+            .any(|f| f.check == "environment.cgroup_cpu"
+                && f.message.contains("affinity")
+                && !f.message.contains("8 CPUs visible")));
+        inv.platform.cgroup_cpu_limit = None;
+        inv.cpu.proc_stat_cpu_count = Some(8);
+        inv.cpu.affinity_cpu_count = None;
+        assert!(scope(&inv).unwrap().message.contains("remains active"));
+        inv.cpu.affinity_cpu_count = Some(8);
+        inv.gaps.push(darcbench_inventory::Gap {
+            field: "platform.cgroup_cpu_limit".into(),
+            reason: "unreadable".into(),
+        });
+        assert!(scope(&inv).unwrap().message.contains("remains active"));
     }
 
     #[test]

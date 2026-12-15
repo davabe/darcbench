@@ -98,6 +98,13 @@ impl CpuInfo {
             .as_ref()
             .and_then(|ids| ids.first().copied());
         let proc_stat_cpu_count = read_file("/proc/stat").and_then(|s| proc_stat_count(&s));
+        if proc_stat_cpu_count.is_none() {
+            gaps.push(Gap {
+                field: "cpu.proc_stat_cpu_count".into(),
+                reason: "Cannot establish how many CPUs contribute to system activity counters."
+                    .into(),
+            });
+        }
         let cpuinfo = read_file("/proc/cpuinfo").unwrap_or_default();
         let first_block = frequency_cpu
             .and_then(|cpu| processor_block(&cpuinfo, cpu))

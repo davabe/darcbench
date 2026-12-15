@@ -20,7 +20,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::index::RunIndex;
+use crate::preflight::LoadGuard;
 use darcbench_inventory::cpu::{CpuAllocation, CpuQuota};
+#[cfg(test)]
 use darcbench_inventory::platform::Scope;
 use darcbench_inventory::{Inventory, TelemetrySampler, TelemetrySnapshot};
 use darcbench_modules::module::ModuleReporter;
@@ -195,35 +197,14 @@ fn hard_runtime_ceiling(handle: &RunHandle) -> Duration {
     ))
 }
 
-/// External CPU use above which the measurement in flight is contaminated.
-///
-/// A percentage of the *whole machine*, not of one core, and it counts only
-/// work this process did not do (see
-/// [`TelemetrySnapshot::cpu_external_busy_pct`]). Ten percent of a machine is
-/// well beyond a cron job or an ssh session and comfortably below a
-/// co-resident service doing real work, which is the line that matters: the
-/// first must not degrade a run and the second must.
+/// Residual CPU as a percentage of the whole machine. Process accounting
+/// includes reaped children. Unreaped children and kernel work can still
+/// contribute to the residual. Neither threshold establishes its cause.
 const EXTERNAL_LOAD_WARN_PCT: f64 = 10.0;
-
-/// Consecutive seconds above [`EXTERNAL_LOAD_WARN_PCT`] before the module in
-/// flight is degraded.
-///
-/// Twenty, because a benchmark's own process transitions - a module finishing,
-/// the scoring pass, the report writer - briefly show up as external work in
-/// the kernel's accounting, and none of them lasts twenty seconds.
+/// Count consecutive valid observations. A missed tick has no vote.
 const EXTERNAL_LOAD_WARN_SAMPLES: u32 = 20;
-
-/// External CPU use at which the run is not worth continuing.
 const EXTERNAL_LOAD_ABORT_PCT: f64 = 40.0;
-
-/// Consecutive seconds above [`EXTERNAL_LOAD_ABORT_PCT`] before the run stops.
-///
-/// Deliberately long. Aborting is the right answer to a machine that has been
-/// given other work to do, and the wrong answer to a two-minute backup window;
-/// five minutes distinguishes them, and every module measured in the meantime
-/// has already been marked contaminated by the warn tier.
 const EXTERNAL_LOAD_ABORT_SAMPLES: u32 = 300;
-
 /// What the watchdog decided about the latest telemetry sample.
 enum WatchdogVerdict {
     /// Stop the run. The warning explains why, and reaches the bundle.
@@ -264,55 +245,14 @@ fn allocation_change(initial: &CpuAllocation, live: &CpuAllocation) -> Option<Wa
     })
 }
 
-/// The facts about this host that decide whether the load ceiling can be armed.
-#[derive(Clone, Copy, Debug)]
-struct HostView {
-    scope: Scope,
-    /// Effective cgroup CPU quota in CPU equivalents, when one is set.
-    cgroup_cpu_limit: Option<f64>,
-    proc_stat_cpus: usize,
-    affinity_cpus: Option<usize>,
-}
-
-impl HostView {
-    /// True when `/proc/stat` probably counts CPUs this run is not entitled to.
-    ///
-    /// # Why this is not just `scope == Container`
-    ///
-    /// It was, and that failed open. Scope detection is a heuristic over
-    /// `/.dockerenv`, `/proc/1/cgroup` substrings and `container=` in
-    /// `/proc/1/environ`, and it falls through to `BareMetal` whenever DMI is
-    /// readable - which it is inside a container, because `/sys` is mounted. A
-    /// containerd pod under cgroup v2 whose `/proc/1/cgroup` reads `0::/` is
-    /// therefore labelled bare metal, and the guard would abort a
-    /// correctly-behaving run for a co-tenant's work while the bundle claimed
-    /// the ceiling was enforced. Failing open on a *guard that stops runs* is
-    /// the wrong direction.
-    ///
-    /// So the label is only one of two signals. The other is positive evidence:
-    /// a cgroup CPU quota smaller than the CPU count `/proc/stat` reports means
-    /// this run is entitled to a fraction of what that file counts, whatever
-    /// any label says.
-    ///
-    /// A container with no CPU quota and no detectable marker is still missed.
-    /// That case needs a namespaced-`/proc` test rather than an inference, and
-    /// it is on the backlog; this closes the common one and says so either way.
-    fn proc_stat_may_describe_the_host(self) -> bool {
-        if self.scope == Scope::Container {
-            return true;
-        }
-        self.affinity_cpus.is_some_and(|n| n < self.proc_stat_cpus)
-            || self
-                .cgroup_cpu_limit
-                .is_some_and(|limit| limit > 0.0 && limit < self.proc_stat_cpus as f64)
-    }
-}
-
 /// Run-scoped watchdog state.
 ///
 /// Held by the telemetry task, which is the only thing already awake once a
 /// second holding a live view of the machine.
 struct Watchdog {
+    /// State when the preceding CPU counter was read. A change disqualifies
+    /// a delta even if a whole container workload fit between polls.
+    load_epoch: u64,
     consecutive_hot: u32,
     consecutive_contended: u32,
     consecutive_heavily_contended: u32,
@@ -320,59 +260,43 @@ struct Watchdog {
     /// an hour of competition produces one event rather than 3600. Cleared when
     /// the machine goes quiet again, so a second stretch is announced too.
     contention_reported: bool,
-    /// False when `/proc/stat` cannot be trusted to describe the CPUs this run
-    /// is entitled to, in which case the load ceiling is not enforced at all.
-    external_load_enforced: bool,
+    load_guard: LoadGuard,
 }
 
 impl Watchdog {
-    /// Builds the watchdog for a run on a host with this execution scope.
-    ///
-    /// # Why scope decides whether the ceiling exists
-    ///
-    /// The external-load figure is `/proc/stat` busy time minus this process's
-    /// own. Inside a container whose `/proc` is not namespaced - the common
-    /// case, without lxcfs - `/proc/stat` describes the *host*, so every other
-    /// tenant's work is counted as external load and a correctly-behaving run
-    /// would be aborted for the machine merely being shared.
-    ///
-    /// Rather than guess whether `/proc` is namespaced, the guard is not
-    /// enforced under container scope and the run says so. That is the same
-    /// choice the network module makes about packet loss: a guard that fires on
-    /// the wrong evidence is worse than a guard that declares itself absent.
-    fn new(host: HostView) -> Self {
+    fn new(load_guard: LoadGuard) -> Self {
         Self {
+            load_epoch: 0,
             consecutive_hot: 0,
             consecutive_contended: 0,
             consecutive_heavily_contended: 0,
             contention_reported: false,
-            external_load_enforced: !host.proc_stat_may_describe_the_host(),
+            load_guard,
         }
     }
 
-    /// The guards this watchdog could not arm on this host, in the operator's
-    /// words, for `RunRecord::guards_not_enforced`.
     #[cfg(test)]
     fn for_scope(scope: Scope) -> Self {
-        Self::new(HostView {
+        Self::new(LoadGuard::classify(
             scope,
-            cgroup_cpu_limit: None,
-            proc_stat_cpus: 8,
-            affinity_cpus: Some(8),
-        })
+            CpuQuota::NoVisibleLimit,
+            Some(8),
+            Some(8),
+            8,
+        ))
     }
 
     fn disclosures(&self) -> Vec<String> {
-        if self.external_load_enforced {
-            return Vec::new();
+        if self.load_guard == LoadGuard::Unavailable {
+            self.load_guard
+                .disclosure()
+                .map(str::to_owned)
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
         }
-        vec![
-            "The external load ceiling was unavailable. Container scope, CPU affinity or a \
-             cgroup quota can make host-wide CPU activity an unreliable indicator of contention."
-                .to_string(),
-        ]
     }
-
     /// Apply a sample to both the safety checks and the signed record.
     /// A normal baseline has no rates. Keep one that causes a stop or
     /// contributes to the consecutive absolute temperature limit.
@@ -380,16 +304,21 @@ impl Watchdog {
         &mut self,
         handle: &RunHandle,
         snapshot: TelemetrySnapshot,
-        baseline: bool,
+        epoch_before_read: Option<u64>,
         allocation_changed: Option<Warning>,
     ) -> bool {
-        let verdict = match self.check(handle, &snapshot) {
+        // Match a contention observation to the same module through the
+        // warning and event writes. No system reads happen under this lock.
+        let current = handle
+            .current_module
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let verdict = match self.check_sample(handle, &snapshot, epoch_before_read.unwrap_or(0)) {
             abort @ Some(WatchdogVerdict::Abort(_)) => abort,
             other => allocation_changed.map(WatchdogVerdict::Abort).or(other),
         };
-        let module = handle.current_module.read().ok().and_then(|m| m.clone());
-        if !baseline || verdict.is_some() || self.consecutive_hot > 0 {
-            handle.record_telemetry(module.clone(), snapshot);
+        if epoch_before_read.is_some() || verdict.is_some() || self.consecutive_hot > 0 {
+            handle.record_telemetry(current.clone(), snapshot);
         }
         let (warning, proceed) = match verdict {
             Some(WatchdogVerdict::Abort(warning)) => {
@@ -399,21 +328,28 @@ impl Watchdog {
             Some(WatchdogVerdict::Degrade(warning)) => (warning, true),
             None => return true,
         };
-        if let Some(module) = module {
+        if let Some(module) = current.clone() {
             handle.emit(Event::ModuleWarning(ModuleWarningEvent { module, warning }));
         }
         proceed
     }
 
-    /// Decides what to do about one telemetry sample.
-    ///
-    /// Ordered by severity: the two abort conditions are checked before the
-    /// degrade condition, so a run that is both overheating and contended stops
-    /// for the reason that matters.
+    #[cfg(test)]
     fn check(
         &mut self,
         handle: &RunHandle,
         snapshot: &TelemetrySnapshot,
+    ) -> Option<WatchdogVerdict> {
+        self.check_sample(handle, snapshot, handle.load_epoch())
+    }
+
+    /// Always check the hard runtime and thermal limits first, including
+    /// intervals where attribution of residual CPU is impossible.
+    fn check_sample(
+        &mut self,
+        handle: &RunHandle,
+        snapshot: &TelemetrySnapshot,
+        epoch_before_read: u64,
     ) -> Option<WatchdogVerdict> {
         let elapsed = handle.started.elapsed();
         let ceiling = hard_runtime_ceiling(handle);
@@ -458,32 +394,29 @@ impl Watchdog {
             _ => self.consecutive_hot = 0,
         }
 
-        self.check_external_load(handle, snapshot)
+        self.check_external_load(handle, snapshot, epoch_before_read)
     }
 
-    /// The load ceiling proper: work that is not this benchmark, during the
-    /// window this benchmark is publishing numbers for.
-    ///
-    /// The contamination is recorded on the handle on *every* sustained sample,
-    /// not only on the one that first crosses the line, because a contended
-    /// stretch that outlasts one module has to degrade all of them. The return
-    /// value is only about whether to announce it.
+    /// Record each affected module, and announce the threshold crossing once.
     fn check_external_load(
         &mut self,
         handle: &RunHandle,
         snapshot: &TelemetrySnapshot,
+        epoch_before_read: u64,
     ) -> Option<WatchdogVerdict> {
-        if !self.external_load_enforced {
+        if self.load_guard == LoadGuard::Unavailable {
             return None;
         }
-        // Suspended for a module whose workload runs in a container. Its CPU
-        // cannot be attributed to this process, so what the subtraction leaves
-        // is the benchmark's own work in the "somebody else" column - and the
-        // ceiling fires on an idle machine. The counters are reset rather than
-        // merely skipped, so a stretch that spanned the suspension does not
-        // resume mid-tally and announce a contention the guard did not
-        // actually observe continuously.
-        if handle.load_ceiling_suspended() {
+        let epoch = handle.load_epoch();
+        let crossed = self.load_epoch != epoch || epoch_before_read != epoch;
+        // A failed /proc/stat read can extend the next delta back across
+        // this tick. Keep the prior epoch until we have a new endpoint.
+        // If the scope changed during sampling, the next delta can still
+        // contain work done under suspension, hence the pre-read epoch.
+        if !snapshot.cpu_unavailable {
+            self.load_epoch = epoch_before_read;
+        }
+        if crossed || epoch % 2 == 1 {
             self.consecutive_contended = 0;
             self.consecutive_heavily_contended = 0;
             self.contention_reported = false;
@@ -509,14 +442,9 @@ impl Watchdog {
             return Some(WatchdogVerdict::Abort(Warning {
                 code: WarningCode::ExternalLoad,
                 message: format!(
-                    "Stopped by the watchdog: work other than this benchmark used {external:.0}% \
-                     of the machine's CPU for at least {} minutes, past the \
-                     {EXTERNAL_LOAD_ABORT_PCT:.0}% load ceiling. Nothing measured under that much \
-                     competition describes the machine, so the run is stopped rather than \
-                     continued to a number that would have to be thrown away - and the machine is \
-                     handed back to whatever else needs it. The results collected before the \
-                     contention began are kept.",
-                    EXTERNAL_LOAD_ABORT_SAMPLES / 60,
+                    "The watchdog stopped the run at the load ceiling. Residual CPU was at least \
+                     {EXTERNAL_LOAD_ABORT_PCT:.0}% of machine capacity for {EXTERNAL_LOAD_ABORT_SAMPLES} consecutive valid observations. \
+                     The latest estimate was {external:.0}%. Kernel work or child processes can contribute."
                 ),
                 metric_key: None,
             }));
@@ -536,11 +464,9 @@ impl Watchdog {
         let warning = Warning {
             code: WarningCode::ExternalLoad,
             message: format!(
-                "Work other than this benchmark used {external:.0}% of the machine's CPU for at \
-                 least {EXTERNAL_LOAD_WARN_SAMPLES} seconds during the measured window. The \
-                 measurements are kept as evidence, and every module taken while it lasted is \
-                 reported as degraded: they describe a machine sharing its CPU with something \
-                 else, which is not the machine anyone is asking about."
+                "Residual CPU reached at least {EXTERNAL_LOAD_WARN_PCT:.0}% of machine capacity \
+                 for {EXTERNAL_LOAD_WARN_SAMPLES} consecutive valid observations across the run. \
+                 The latest estimate was {external:.0}%. Kernel work or child processes can contribute."
             ),
             metric_key: None,
         };
@@ -881,15 +807,9 @@ pub(crate) struct RunHandle {
     contention: RwLock<Option<Warning>>,
     /// Guards that could not be armed on this host, recorded into the bundle.
     guards_not_enforced: RwLock<Vec<String>>,
-    /// True while a module whose workload runs outside this process is in
-    /// flight, during which the load ceiling has no valid evidence to fire on.
-    ///
-    /// Set by the module loop and read by the telemetry task, so it is atomic
-    /// rather than a lock: the sampler must never block on it.
-    load_ceiling_suspended: AtomicBool,
-    /// True once any module has suspended the ceiling, so the bundle can
-    /// disclose it even though the flag itself is cleared by then.
-    load_ceiling_was_suspended: AtomicBool,
+    /// Odd while suspended, even while active. The sole writer is the
+    /// module loop. Each change invalidates outstanding CPU deltas.
+    load_epoch: AtomicU64,
 }
 
 impl std::fmt::Debug for RunHandle {
@@ -936,28 +856,38 @@ impl RunHandle {
             stopped_because: RwLock::new(None),
             contention: RwLock::new(None),
             guards_not_enforced: RwLock::new(Vec::new()),
-            load_ceiling_suspended: AtomicBool::new(false),
-            load_ceiling_was_suspended: AtomicBool::new(false),
+            load_epoch: AtomicU64::new(0),
         })
     }
 
-    /// Suspends or resumes the runtime load ceiling for the module in flight.
-    ///
-    /// See `BenchmarkModule::workload_runs_outside_this_process`. The thermal
-    /// guard and the hard runtime ceiling are untouched: both read the machine
-    /// directly and neither depends on being able to attribute CPU to this
-    /// process.
     fn set_load_ceiling_suspended(&self, suspended: bool) {
-        self.load_ceiling_suspended
-            .store(suspended, Ordering::SeqCst);
-        if suspended {
-            self.load_ceiling_was_suspended
-                .store(true, Ordering::SeqCst);
+        if (self.load_epoch() % 2 == 1) != suspended {
+            self.load_epoch.fetch_add(1, Ordering::SeqCst);
         }
     }
 
-    fn load_ceiling_suspended(&self) -> bool {
-        self.load_ceiling_suspended.load(Ordering::SeqCst)
+    fn load_epoch(&self) -> u64 {
+        self.load_epoch.load(Ordering::SeqCst)
+    }
+
+    fn begin_module(&self, module: ModuleId, suspend: bool) {
+        let mut current = self
+            .current_module
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self.take_contention();
+        self.set_load_ceiling_suspended(suspend);
+        *current = Some(module);
+    }
+
+    fn finish_module(&self) -> Option<Warning> {
+        let mut current = self
+            .current_module
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *current = None;
+        self.set_load_ceiling_suspended(false);
+        self.take_contention()
     }
 
     /// Guards this run did not apply, for the bundle.
@@ -973,13 +903,10 @@ impl RunHandle {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
-        if self.load_ceiling_was_suspended.load(Ordering::SeqCst) {
+        if self.load_epoch() > 0 {
             guards.push(
-                "The runtime load ceiling was suspended while the container-based modules ran. \
-                 Their workload executes in a container this process did not fork, so its CPU \
-                 cannot be told apart from a competing tenant's, and enforcing the ceiling would \
-                 have degraded every such module on an idle machine. Nothing here reports on \
-                 whether those measurements had the CPU to themselves."
+                "The runtime load ceiling was suspended for container workloads. CPU intervals \
+                 overlapping those workloads cannot distinguish their cost from other activity."
                     .to_string(),
             );
         }
@@ -1647,6 +1574,7 @@ impl RunManager {
                 "cpu.thermal_coverage".into(),
                 "memory.worker_budget".into(),
                 "environment.scope".into(),
+                "environment.load_ceiling".into(),
                 "environment.cpu_affinity".into(),
                 "environment.cgroup_cpu".into(),
                 "process.privileges".into(),
@@ -1720,16 +1648,7 @@ impl RunManager {
             .spawn_telemetry(
                 handle.clone(),
                 allocation.clone(),
-                HostView {
-                    scope: inventory.platform.scope,
-                    cgroup_cpu_limit: inventory.platform.cgroup_cpu_limit,
-                    proc_stat_cpus: inventory
-                        .cpu
-                        .proc_stat_cpu_count
-                        .or(inventory.cpu.affinity_cpu_count)
-                        .unwrap_or(inventory.cpu.logical_cpus),
-                    affinity_cpus: inventory.cpu.affinity_cpu_count,
-                },
+                LoadGuard::for_inventory(&inventory),
             )
             .await;
 
@@ -1871,9 +1790,6 @@ impl RunManager {
         if let Err(error) = std::fs::remove_dir(&working) {
             tracing::warn!(%error, "retaining non-empty or inaccessible run scratch");
         }
-        if let Ok(mut current) = handle.current_module.write() {
-            *current = None;
-        }
 
         let final_state = if handle.is_cancelled() {
             RunState::Cancelled
@@ -1920,13 +1836,10 @@ impl RunManager {
                 phase: phase.map(str::to_string),
             };
 
-            if let Ok(mut current) = handle.current_module.write() {
-                *current = Some(module_id.clone());
-            }
-
-            // Clear the preceding interval before advertising this attempt.
-            let _ = handle.take_contention();
-            handle.set_load_ceiling_suspended(module.workload_runs_outside_this_process());
+            handle.begin_module(
+                module_id.clone(),
+                module.workload_runs_outside_this_process(),
+            );
             handle.emit(Event::ModuleQueued(lifecycle(None)));
             handle.emit(Event::ModulePreparing(lifecycle(Some("calibration"))));
             handle.emit(Event::ModuleWarmup(lifecycle(Some("warmup"))));
@@ -1956,13 +1869,7 @@ impl RunManager {
 
             let duration_ms = module_start.elapsed().as_secs_f64() * 1000.0;
             let finished_at = darcbench_protocol::Timestamp::now();
-            // Resumed for whatever runs next, and before the contention is
-            // taken: a sample landing between these two lines belongs to the
-            // module that just ended, whose evidence was not admissible.
-            handle.set_load_ceiling_suspended(false);
-            // The load ceiling's verdict on the window that just closed. Taken
-            // once, so it lands on exactly one result.
-            let contention = handle.take_contention();
+            let contention = handle.finish_module();
             // An interrupted module is still an observed attempt. Keep the
             // timing and any contention even when it produced no final metrics.
             // In-flight samples remain in the signed event prefix.
@@ -2075,9 +1982,9 @@ impl RunManager {
         &self,
         handle: Arc<RunHandle>,
         allocation: Option<CpuAllocation>,
-        host: HostView,
+        guard: LoadGuard,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        let mut watchdog = Watchdog::new(host);
+        let mut watchdog = Watchdog::new(guard);
         if let Ok(mut guards) = handle.guards_not_enforced.write() {
             *guards = watchdog.disclosures();
         }
@@ -2093,7 +2000,7 @@ impl RunManager {
             handle.stop_with_reason("The watchdog could not establish its initial observation.");
             return None;
         };
-        if !watchdog.observe(&handle, first, true, None) {
+        if !watchdog.observe(&handle, first, None, None) {
             return None;
         }
         Some(tokio::spawn(async move {
@@ -2110,11 +2017,12 @@ impl RunManager {
                 if handle.state().is_terminal() {
                     return;
                 }
+                let epoch = handle.load_epoch();
                 let snapshot = tokio::task::block_in_place(|| sampler.sample());
                 let change = allocation
                     .as_ref()
                     .and_then(|initial| allocation_change(initial, &sampler.cpu_allocation()));
-                if !watchdog.observe(&handle, snapshot, false, change) {
+                if !watchdog.observe(&handle, snapshot, Some(epoch), change) {
                     return;
                 }
                 // A heartbeat every 10 s lets a client distinguish "nothing is
@@ -3384,7 +3292,7 @@ mod tests {
             ..Default::default()
         };
         let handle = watchdog_handle();
-        assert!(Watchdog::for_scope(Scope::BareMetal).observe(&handle, quiet.clone(), true, None));
+        assert!(Watchdog::for_scope(Scope::BareMetal).observe(&handle, quiet.clone(), None, None));
         assert_eq!(handle.telemetry_count(), 0);
         assert!(!handle.is_cancelled());
 
@@ -3394,7 +3302,7 @@ mod tests {
             ..quiet
         };
         let handle = watchdog_handle();
-        assert!(!Watchdog::for_scope(Scope::Container).observe(&handle, critical, true, None));
+        assert!(!Watchdog::for_scope(Scope::Container).observe(&handle, critical, None, None));
         assert!(handle.is_cancelled());
         assert!(handle
             .stopped_because
@@ -3425,7 +3333,7 @@ mod tests {
                 cpu_external_unavailable: tick == 0,
                 ..Default::default()
             };
-            let keep_running = watchdog.observe(&handle, hot, tick == 0, None);
+            let keep_running = watchdog.observe(&handle, hot, (tick != 0).then_some(0), None);
             assert_eq!(keep_running, tick + 1 < THERMAL_ABORT_SAMPLES);
             assert_eq!(handle.telemetry_count() as u32, tick + 1);
         }
@@ -3671,6 +3579,134 @@ mod tests {
         assert!(handle.take_contention().is_some());
     }
 
+    #[test]
+    fn a_suspension_between_polls_excludes_even_a_delayed_cpu_interval() {
+        let handle = watchdog_handle();
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        let heavy = external(EXTERNAL_LOAD_ABORT_PCT);
+        for _ in 1..EXTERNAL_LOAD_ABORT_SAMPLES {
+            watchdog.check(&handle, &heavy);
+        }
+        assert!(handle.take_contention().is_some());
+        handle.set_load_ceiling_suspended(true);
+        handle.set_load_ceiling_suspended(false);
+        let missing = TelemetrySnapshot {
+            cpu_unavailable: true,
+            cpu_external_unavailable: true,
+            ..Default::default()
+        };
+        assert!(watchdog.check(&handle, &missing).is_none());
+        let delayed = TelemetrySnapshot {
+            cpu_interval_ticks: Some(2),
+            ..heavy.clone()
+        };
+        assert!(watchdog.check(&handle, &delayed).is_none());
+        assert!(handle.take_contention().is_none());
+        assert_eq!(watchdog.consecutive_heavily_contended, 0);
+        assert_eq!(watchdog.consecutive_contended, 0);
+        for _ in 1..EXTERNAL_LOAD_WARN_SAMPLES {
+            assert!(watchdog.check(&handle, &heavy).is_none());
+        }
+        assert!(matches!(
+            watchdog.check(&handle, &heavy),
+            Some(WatchdogVerdict::Degrade(_))
+        ));
+    }
+
+    #[test]
+    fn a_change_during_a_counter_read_can_affect_both_neighbouring_deltas() {
+        let handle = watchdog_handle();
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        let heavy = external(EXTERNAL_LOAD_ABORT_PCT);
+        let start = handle.load_epoch();
+        handle.begin_module(ModuleId::new("database.oltp").unwrap(), true);
+        assert!(handle.finish_module().is_none());
+        assert!(watchdog.observe(&handle, heavy.clone(), Some(start), None));
+        assert_eq!(watchdog.consecutive_contended, 0);
+        assert!(watchdog.check(&handle, &heavy).is_none());
+        assert_eq!(watchdog.consecutive_contended, 0);
+        assert!(watchdog.check(&handle, &heavy).is_none());
+        assert_eq!(watchdog.consecutive_contended, 1);
+
+        // The transition never masks immediate sensor limits.
+        handle.set_load_ceiling_suspended(true);
+        let critical = TelemetrySnapshot {
+            cpu_critical_margin_c: Some(0.0),
+            ..heavy
+        };
+        assert!(!watchdog.observe(&handle, critical, Some(handle.load_epoch()), None));
+        assert!(handle.is_cancelled());
+    }
+
+    #[test]
+    fn a_run_wide_threshold_crossing_marks_only_the_module_in_flight() {
+        let handle = watchdog_handle();
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        let poll = |watchdog: &mut Watchdog| {
+            assert!(watchdog.observe(
+                &handle,
+                external(EXTERNAL_LOAD_WARN_PCT),
+                Some(handle.load_epoch()),
+                None
+            ));
+        };
+        handle.begin_module(ModuleId::new("cpu.mixed").unwrap(), false);
+        for _ in 1..EXTERNAL_LOAD_WARN_SAMPLES {
+            poll(&mut watchdog);
+        }
+        assert!(handle.finish_module().is_none());
+        handle.begin_module(ModuleId::new("memory.bandwidth").unwrap(), false);
+        poll(&mut watchdog);
+        assert_eq!(
+            handle.finish_module().unwrap().code,
+            WarningCode::ExternalLoad
+        );
+        poll(&mut watchdog);
+        handle.begin_module(ModuleId::new("storage.mixed").unwrap(), false);
+        assert!(handle.finish_module().is_none());
+        let events = handle.events_since(None).unwrap();
+        let warnings: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::ModuleWarning(warning) => Some(warning.module.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings, ["memory.bandwidth"]);
+        assert!(matches!(&events.last().unwrap().event,
+            Event::ModuleTelemetry(tick) if tick.module.is_none()));
+    }
+
+    #[test]
+    fn the_load_warning_distinguishes_the_threshold_from_the_latest_observation() {
+        let handle = watchdog_handle();
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        for _ in 1..EXTERNAL_LOAD_WARN_SAMPLES {
+            watchdog.check(&handle, &external(EXTERNAL_LOAD_WARN_PCT));
+        }
+        let Some(WatchdogVerdict::Degrade(warning)) = watchdog.check(&handle, &external(60.0))
+        else {
+            panic!("expected a warning");
+        };
+        assert!(warning
+            .message
+            .contains("20 consecutive valid observations"));
+        assert!(warning.message.contains("at least 10%"));
+        assert!(warning.message.contains("latest estimate was 60%"));
+        assert!(!warning.message.contains("seconds"));
+        let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+        for _ in 1..EXTERNAL_LOAD_ABORT_SAMPLES {
+            watchdog.check(&handle, &external(EXTERNAL_LOAD_ABORT_PCT));
+        }
+        let Some(WatchdogVerdict::Abort(stop)) = watchdog.check(&handle, &external(90.0)) else {
+            panic!("expected the ceiling to stop the run");
+        };
+        assert!(stop.message.contains("300 consecutive valid observations"));
+        assert!(stop.message.contains("at least 40%"));
+        assert!(stop.message.contains("latest estimate was 90%"));
+        assert!(!stop.message.contains("minutes"));
+    }
+
     /// A container's CPU is not this process's, so the ceiling has no evidence
     /// while a container-based module runs.
     #[test]
@@ -3707,10 +3743,10 @@ mod tests {
             handle.guards_not_enforced()
         );
 
-        // The suspension is not a permanent disarm. Once the container module
-        // is done the guard works again, and it does so from a clean tally
-        // rather than resuming mid-count on samples it was not allowed to
-        // judge.
+        // The first delta can include the container's final interval.
+        assert!(watchdog.check(&handle, &heavy).is_none());
+        assert_eq!(watchdog.consecutive_contended, 0);
+        // Every subsequent eligible delta counts from a clean tally.
         for _ in 0..(EXTERNAL_LOAD_WARN_SAMPLES - 1) {
             assert!(watchdog.check(&handle, &heavy).is_none());
         }
@@ -3727,35 +3763,26 @@ mod tests {
         // reached by evidence rather than by a label, and it is the case scope
         // detection misses: `/sys` is mounted inside a container, so DMI reads
         // fine and the scope comes back `BareMetal`.
-        let quota_bound = Watchdog::new(HostView {
-            scope: Scope::BareMetal,
-            cgroup_cpu_limit: Some(2.0),
-            proc_stat_cpus: 64,
-            affinity_cpus: Some(64),
-        });
+        let host =
+            |quota, affinity| LoadGuard::classify(Scope::BareMetal, quota, Some(64), affinity, 2);
+        let quota_bound = Watchdog::new(host(CpuQuota::Limited(2.0), Some(64)));
+        assert_eq!(quota_bound.disclosures().len(), 1);
+        assert_eq!(host(CpuQuota::Limited(64.0), Some(64)), LoadGuard::Active);
         assert_eq!(
-            quota_bound.disclosures().len(),
-            1,
-            "a run entitled to 2 of 64 CPUs cannot tell a co-tenant from a competitor"
+            host(CpuQuota::NoVisibleLimit, Some(2)),
+            LoadGuard::Unavailable
         );
-        assert!(
-            Watchdog::new(HostView {
-                scope: Scope::BareMetal,
-                cgroup_cpu_limit: Some(64.0),
-                proc_stat_cpus: 64,
-                affinity_cpus: Some(64),
-            })
-            .disclosures()
-            .is_empty(),
-            "a quota equal to the machine confines nothing"
-        );
-        assert!(HostView {
-            scope: Scope::BareMetal,
-            cgroup_cpu_limit: None,
-            proc_stat_cpus: 64,
-            affinity_cpus: Some(2)
+        assert_eq!(host(CpuQuota::Unresolved, Some(64)), LoadGuard::Uncertain);
+        let mut uncertain = Watchdog::new(LoadGuard::Uncertain);
+        assert!(uncertain.disclosures().is_empty());
+        let handle = watchdog_handle();
+        for _ in 1..EXTERNAL_LOAD_ABORT_SAMPLES {
+            uncertain.check(&handle, &external(EXTERNAL_LOAD_ABORT_PCT));
         }
-        .proc_stat_may_describe_the_host());
+        assert!(matches!(
+            uncertain.check(&handle, &external(EXTERNAL_LOAD_ABORT_PCT)),
+            Some(WatchdogVerdict::Abort(_))
+        ));
         assert_eq!(absent.len(), 1, "{absent:?}");
         assert!(
             absent[0].contains("load ceiling") && absent[0].to_lowercase().contains("container"),
