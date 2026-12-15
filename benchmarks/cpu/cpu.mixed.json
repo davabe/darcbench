@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "cpu.mixed",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "title": "Mixed CPU workloads",
   "purpose": "Measure per-core and aggregate CPU performance across hashing, compression, serialisation, integer and floating-point work representative of web server duty.",
   "category": "compute",
@@ -135,7 +135,8 @@
     "platform.architecture",
     "agent.build_target",
     "threads",
-    "calibration_policy"
+    "calibration_policy",
+    "isa_dispatch"
   ],
   "limitations": [
     "Results describe the process under its current affinity, quota and scheduler constraints.",

@@ -51,7 +51,8 @@ use crate::workloads::{cpu_workloads, Workload};
 /// The operations, work per iteration and scoring units remain unchanged.
 /// Version 1.1.2 records whether the worker count was fixed by the caller.
 /// Version 1.2.0 records every probe and confirms threshold crossings.
-pub const VERSION: &str = "1.2.0";
+/// Version 1.2.1 binds runtime instruction checks to comparisons.
+pub const VERSION: &str = "1.2.1";
 
 const DIRECTION: Direction = Direction::HigherIsBetter;
 
@@ -132,6 +133,7 @@ impl CpuMixed {
                     // of the input rather than of the recorded fact.
                     "threads".to_string(),
                     "calibration_policy".to_string(),
+                    "isa_dispatch".to_string(),
                 ],
                 stability_cv_bound: 0.15,
             },

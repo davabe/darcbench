@@ -36,7 +36,7 @@ use std::sync::Mutex;
 
 use darcbench_protocol::metrics::Direction;
 use darcbench_protocol::{ResultState, RunId};
-use darcbench_report::{bundle::bound_comparability_record, Bundle};
+use darcbench_report::{effective_comparability_record, Bundle};
 use rusqlite::{Connection, OptionalExtension};
 
 /// Schema version, stored in SQLite's own `user_version` pragma.
@@ -597,7 +597,7 @@ impl RunIndex {
         for module in &bundle.modules {
             if signature_verified {
                 if let Ok(Some(record)) =
-                    bound_comparability_record(module, &bundle.meta, &environment)
+                    effective_comparability_record(module, &bundle.meta, &environment)
                 {
                     transaction.execute(
                         "INSERT OR REPLACE INTO module_comparability
@@ -2024,6 +2024,85 @@ mod tests {
             .any(mentions_family));
         assert!(changed.incomparable_reasons.iter().any(mentions_family));
         assert_eq!(changed.metrics, warmup.metrics);
+    }
+
+    #[test]
+    fn comparisons_bind_legacy_runtime_flags_without_replacing_the_signed_record() {
+        let index = RunIndex::in_memory().unwrap();
+        let mut template = bundle(
+            None,
+            ResultState::Partial,
+            vec![metric(
+                "crypto_sha256.multi",
+                42.0,
+                Direction::HigherIsBetter,
+            )],
+        );
+        template.environment.platform.architecture = "x86_64".into();
+        template.meta.build_target = "x86_64-linux".into();
+        let record = |version: &str, ssse3: Option<bool>| {
+            let mut b = template.clone();
+            b.run.run_id = RunId::try_new().unwrap();
+            b.run.modules[0].version = version.into();
+            b.modules[0].module.version = version.into();
+            let ctx = &mut b.modules[0].context;
+            ctx.insert("threads".into(), 2.into());
+            ctx.insert("calibration_policy".into(), "confirm_threshold_v1".into());
+            if let Some(ssse3) = ssse3 {
+                ctx.insert(
+                    "isa_dispatch".into(),
+                    serde_json::json!({
+                        "sha": true, "sse2": true, "ssse3": ssse3, "sse4.1": true,
+                        "aes": true, "avx2": true, "avx512f": false, "vaes": false,
+                        "pclmulqdq": true, "bmi2": true, "sha256_acceleration_eligible": ssse3
+                    }),
+                );
+            }
+            let mut keys = vec![
+                "module.version",
+                "platform.architecture",
+                "agent.build_target",
+                "threads",
+                "calibration_policy",
+            ];
+            if version == "1.2.1" {
+                keys.push("isa_dispatch");
+            }
+            fingerprint_with(&mut b, &keys);
+            index.record_with_source(&b, None).unwrap();
+            b.verify_signature().unwrap();
+            let original = darcbench_report::bundle::verified_comparability_record(&b.modules[0])
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                original.facts.contains_key("isa_dispatch"),
+                version == "1.2.1"
+            );
+            b.run.run_id
+        };
+        let baseline = record("1.2.0", Some(true));
+        let compare = |other: RunId| {
+            index
+                .compare(baseline.as_str(), other.as_str())
+                .unwrap()
+                .unwrap()
+        };
+        assert!(compare(record("1.2.1", Some(true))).comparable);
+        for version in ["1.2.0", "1.2.1"] {
+            let changed = compare(record(version, Some(false)));
+            assert_eq!(
+                changed.comparability_status,
+                ComparabilityStatus::Incomparable
+            );
+            assert!(changed
+                .incomparable_reasons
+                .iter()
+                .any(|s| s.contains("isa_dispatch")));
+        }
+        assert_eq!(
+            compare(record("1.2.0", None)).comparability_status,
+            ComparabilityStatus::Unknown
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ enum Source {
 
 fn source(m: &ModuleResult) -> Option<Source> {
     Some(match (m.module.id.as_str(), m.module.version.as_str()) {
-        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0")
+        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1")
         | ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1")
         | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => Source::Direct,
         ("web.static", "2.0.0") => Source::Web,

@@ -28,7 +28,10 @@ pub mod validate;
 pub use bundle::{Bundle, BundleMeta, RunRecord, TelemetrySummary};
 pub use canonical::{canonical_json, CANONICALIZATION};
 pub use diagnosis::{diagnose, SustainedCause, SustainedDiagnosis};
-pub use evidence::{measured_network_paths, EvidenceCounts, InconsistentMetric, NetworkPath};
+pub use evidence::{
+    effective_comparability_record, measured_network_paths, EvidenceCounts, InconsistentMetric,
+    NetworkPath,
+};
 pub use reliability::{
     performance_diagnostics, CategoryDiagnostics, CycleDiagnostics, MetricDiagnostics,
     PerformanceDiagnostics, Separation, SeriesSpread, StorageTail,

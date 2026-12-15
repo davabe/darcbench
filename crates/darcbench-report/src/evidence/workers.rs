@@ -30,7 +30,8 @@ pub(super) fn check(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
         let workload = (m.module.id.as_str(), m.module.version.as_str());
         let fixed = matches!(
             workload,
-            ("cpu.mixed", "1.1.2" | "1.2.0") | ("memory.bandwidth", "3.0.1" | "3.1.0" | "3.1.1")
+            ("cpu.mixed", "1.1.2" | "1.2.0" | "1.2.1")
+                | ("memory.bandwidth", "3.0.1" | "3.1.0" | "3.1.1")
         );
         // A blocked preflight may record missing readings. A successful cycle
         // with the fixed allocation guard could not have started without them.
@@ -80,11 +81,39 @@ pub(super) fn check(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
         {
             return Err(mismatch("context.build_target"));
         }
-        if m.module.id.as_str() == "cpu.mixed" && !dispatch(m, arch) {
-            return Err(mismatch("context.isa_dispatch"));
+        if m.module.id.as_str() == "cpu.mixed" {
+            let valid = if m.module.version == "1.2.1" {
+                complete_dispatch(m, arch)
+            } else {
+                dispatch(m, arch)
+            };
+            if !valid {
+                return Err(mismatch("context.isa_dispatch"));
+            }
         }
     }
     Ok(())
+}
+
+/// The other signed runtime flags are part of the comparison even though
+/// they are not prerequisites for SHA-256 acceleration.
+pub(super) fn complete_dispatch(m: &ModuleResult, arch: &str) -> bool {
+    if !dispatch(m, arch) {
+        return false;
+    }
+    let Some(features) = m.context.get("isa_dispatch").and_then(Value::as_object) else {
+        return false;
+    };
+    match arch {
+        "x86_64" => {
+            features.len() == 11
+                && ["aes", "avx2", "avx512f", "vaes", "pclmulqdq", "bmi2"]
+                    .iter()
+                    .all(|key| features.get(*key).is_some_and(Value::is_boolean))
+        }
+        "aarch64" => features.len() == 2,
+        _ => features.is_empty(),
+    }
 }
 
 /// Reconstruct eligibility for the locked sha2 0.10.9 default backend.

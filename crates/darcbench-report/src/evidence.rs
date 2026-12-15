@@ -195,6 +195,39 @@ pub(crate) fn unresolved_cache_latencies(
         })
 }
 
+/// Derive a local comparison key after verifying the original fingerprint
+/// against this bundle. CPU 1.1.1 through 1.2.0 recorded runtime feature
+/// checks separately. Include those signed facts when available, so a change
+/// between cycles or runs cannot disappear behind a matching architecture.
+/// This derived key is never written back to the signed bundle.
+pub fn effective_comparability_record(
+    module: &ModuleResult,
+    meta: &crate::BundleMeta,
+    environment: &serde_json::Value,
+) -> Result<Option<crate::bundle::ComparabilityRecord>, crate::bundle::ComparabilityRecordError> {
+    let Some(record) = crate::bundle::bound_comparability_record(module, meta, environment)? else {
+        return Ok(None);
+    };
+    if module.module.id.as_str() != "cpu.mixed"
+        || !matches!(module.module.version.as_str(), "1.1.1" | "1.1.2" | "1.2.0")
+    {
+        return Ok(Some(record));
+    }
+    let Some(arch) = record
+        .facts
+        .get("platform.architecture")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return Ok(None);
+    };
+    if !workers::complete_dispatch(module, arch) {
+        return Ok(None);
+    }
+    let mut keys: Vec<_> = record.facts.into_keys().collect();
+    keys.push("isa_dispatch".into());
+    crate::bundle::build_comparability_record(module, meta, environment, &keys).map(Some)
+}
+
 /// A changing configuration can faithfully describe a signed run. Keep its
 /// historical arithmetic reproducible and withhold comparison eligibility.
 pub(crate) fn comparison_coverage(
@@ -223,7 +256,7 @@ pub(crate) fn comparison_coverage(
                 .filter_map(|(key, paths)| paths.is_none().then_some(key)),
         );
         let binding = if comparability_keys(id, &module.module.version).is_some() {
-            crate::bundle::bound_comparability_record(module, &bundle.meta, &environment)
+            effective_comparability_record(module, &bundle.meta, &environment)
         } else {
             Ok(None)
         };
@@ -258,18 +291,19 @@ pub(crate) fn comparison_coverage(
 /// Older and unrecognised versions have no complete comparison contract.
 pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'static str]> {
     let keys: &[&str] = match (id, version) {
-        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0") => {
+        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1") => {
             const KEYS: &[&str] = &[
                 "module.version",
                 "platform.architecture",
                 "agent.build_target",
                 "threads",
                 "calibration_policy",
+                "isa_dispatch",
             ];
-            if version == "1.2.0" {
-                KEYS
-            } else {
-                &KEYS[..4]
+            match version {
+                "1.2.1" => KEYS,
+                "1.2.0" => &KEYS[..5],
+                _ => &KEYS[..4],
             }
         }
         ("database.cache", "2.0.0" | "2.1.0" | "2.2.0") => {
@@ -719,7 +753,7 @@ fn check(
             });
         }
         let io_evidence = match (id, version) {
-            ("cpu.mixed", "1.1.0" | "1.1.1" | "1.1.2" | "1.2.0") => {
+            ("cpu.mixed", "1.1.0" | "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1") => {
                 check_sampling(module, module_index, profile, workload_profile)?;
                 check_cpu_work(module, module_index)?;
                 Ok(())
@@ -1464,7 +1498,7 @@ fn check_sampling(
     }
     if matches!(
         module.module.version.as_str(),
-        "1.1.1" | "1.1.2" | "1.2.0" | "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1"
+        "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1"
     ) && module.context.get("target_rep_ms").and_then(Value::as_u64) != Some(target_ms)
     {
         return Err(mismatch("context.target_rep_ms"));
@@ -1527,7 +1561,7 @@ fn check_sampling(
         }
         if matches!(
             module.module.version.as_str(),
-            "1.1.1" | "1.1.2" | "1.2.0" | "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1"
+            "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1"
         ) {
             use darcbench_protocol::metrics::WarningCode;
             let warned = |code| {
@@ -1614,9 +1648,11 @@ fn check_cpu_work(module: &ModuleResult, module_index: usize) -> Result<(), Inco
         return Err(mismatch("metrics"));
     }
 
-    if matches!(module.module.version.as_str(), "1.1.1" | "1.1.2" | "1.2.0")
-        && context.get("timing").and_then(|v| v.as_str())
-            != Some("wall_clock_including_worker_launch_and_join")
+    if matches!(
+        module.module.version.as_str(),
+        "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1"
+    ) && context.get("timing").and_then(|v| v.as_str())
+        != Some("wall_clock_including_worker_launch_and_join")
     {
         return Err(mismatch("context.timing"));
     }
@@ -2747,7 +2783,7 @@ pub(crate) mod contract_tests {
     fn confirmed_fixture(id: &str) -> ModuleResult {
         let mut m = frozen_fixture(id);
         let (version, suffix) = if id == "cpu.mixed" {
-            ("1.2.0", "iterations")
+            ("1.2.1", "iterations")
         } else {
             ("3.1.1", "passes")
         };
@@ -2920,6 +2956,30 @@ pub(crate) mod contract_tests {
                 assert!(inspect(&bad).is_err(), "{id} {field}");
             }
         }
+    }
+
+    #[test]
+    fn current_dispatch_requires_all_signed_runtime_flags_with_boolean_values() {
+        let b = super::io_tests::quick_bundle(confirmed_fixture("cpu.mixed"));
+        check_bundle(&b, None).unwrap();
+        for invalid in [json!(1), json!(null), json!("enabled")] {
+            let mut m = b.clone();
+            m.modules[0].context["isa_dispatch"]["avx2"] = invalid;
+            assert_eq!(
+                check_bundle(&m, None).unwrap_err().field,
+                "context.isa_dispatch"
+            );
+        }
+        let mut m = b;
+        let flags = m.modules[0].context["isa_dispatch"]
+            .as_object_mut()
+            .unwrap();
+        flags.remove("vaes");
+        flags.insert("other".into(), json!(false));
+        assert_eq!(
+            check_bundle(&m, None).unwrap_err().field,
+            "context.isa_dispatch"
+        );
     }
 
     #[test]
@@ -4157,6 +4217,54 @@ pub(crate) mod io_tests {
     }
 
     #[test]
+    fn a_changed_sha_feature_mask_cannot_support_retention_even_with_valid_scores() {
+        let mut b = comparable_cycles();
+        let cpu = &mut b.environment.cpu;
+        cpu.affinity_cpu_ids = Some((0..cpu.logical_cpus).collect());
+        cpu.affinity_cpu_count = Some(cpu.logical_cpus);
+        b.run.environment_digest = b.environment.performance_digest();
+        let template = super::tests::frozen_fixture("cpu.mixed");
+        b.run.modules[1] = template.module.clone();
+        for module in b
+            .modules
+            .iter_mut()
+            .filter(|m| m.module.id == template.module.id)
+        {
+            let cycle = module.cycle;
+            *module = template.clone();
+            module.cycle = cycle;
+        }
+        bind_cycles(&mut b);
+        b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+        let key = crate::AgentKey::generate().unwrap();
+        b.sign(&key).unwrap();
+        let before = crate::verify_offline(&b);
+        assert!(before.evidence.unwrap().comparison_facts_checked());
+        let m = &mut b.modules[3];
+        let dispatch = m.context.get_mut("isa_dispatch").unwrap();
+        dispatch["ssse3"] = false.into();
+        dispatch["sha256_acceleration_eligible"] = false.into();
+        // These two fields were signed separately from the 1.1.2 fingerprint.
+        b.sign(&key).unwrap();
+        let after = crate::verify_offline(&b);
+        assert_eq!(after.signature_valid, Some(true));
+        assert_eq!(after.recomputation_matched, Some(true));
+        let counts = after.evidence.unwrap();
+        assert_eq!(counts.changed_comparability_modules, 1);
+        assert!(!counts.comparison_facts_checked());
+        let report = crate::performance_diagnostics(&b);
+        assert_eq!(report.changed_modules, ["cpu.mixed"]);
+        assert!(report.aggregate_retention.is_none());
+        for m in report.metrics {
+            if m.key.starts_with("cpu.mixed/") {
+                assert!(!m.consistent_series && m.retention.is_none());
+            } else {
+                assert!(m.consistent_series && m.retention.is_some());
+            }
+        }
+    }
+
+    #[test]
     fn a_changed_configuration_preserves_signed_arithmetic_but_precludes_comparison() {
         let mut b = comparable_cycles();
         buffered_first_cycle(&mut b);
@@ -4918,16 +5026,7 @@ mod tests {
         m.module.version = if id == "cpu.mixed" { "1.1.2" } else { "3.0.1" }.into();
         m.context
             .insert("workload_version".into(), json!(m.module.version));
-        if id == "cpu.mixed" {
-            m.context.insert(
-                "isa_dispatch".into(),
-                json!({
-                    "sha": true, "sse2": true, "ssse3": true, "sse4.1": true,
-                    "aes": true, "avx2": true, "avx512f": false, "vaes": false,
-                    "pclmulqdq": true, "bmi2": true, "sha256_acceleration_eligible": true
-                }),
-            );
-        } else {
+        if id == "memory.bandwidth" {
             let b = super::io_tests::quick_bundle(m.clone());
             let free = b.environment.memory.available_bytes;
             m.context["plan"]["budget_bytes"] = json!((free - (free / 16).min(32 << 20)) / 4);
@@ -5205,6 +5304,14 @@ mod tests {
         let ctx = &mut m.context;
         if id == "cpu.mixed" {
             m.module.version = "1.1.1".into();
+            ctx.insert(
+                "isa_dispatch".into(),
+                json!({
+                    "sha": true, "sse2": true, "ssse3": true, "sse4.1": true,
+                    "aes": true, "avx2": true, "avx512f": false, "vaes": false,
+                    "pclmulqdq": true, "bmi2": true, "sha256_acceleration_eligible": true
+                }),
+            );
             ctx.insert(
                 "timing".into(),
                 json!("wall_clock_including_worker_launch_and_join"),

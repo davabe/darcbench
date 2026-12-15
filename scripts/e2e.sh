@@ -147,8 +147,9 @@ for mod in b['modules']:
             else:
                 assert len(times)==(3 if times[1]<c['target_rep_ms']/4 or max(times[:2])>2*min(times[:2]) else 2)
     if mid=='cpu.mixed':
-        assert mod['module']['version']=='1.2.0'
+        assert mod['module']['version']=='1.2.1'
         flags=c['isa_dispatch']
+        assert c['darcbench.comparability']['facts']['isa_dispatch']==flags
         arch=b['environment']['platform']['architecture']
         if arch=='x86_64':
             assert flags['sha256_acceleration_eligible']==all(flags[k] for k in ['sha','sse2','ssse3','sse4.1'])
