@@ -80,6 +80,19 @@ assert d['preflight']['estimated_network_bytes'] == 0, \
 assert not any(f['check']=='network.egress' for f in d['preflight']['findings']), \
     'nothing to disclose means nothing to say'
 "
+pycheck "doctor blocks an unsafe state directory without creating any files" "
+import json,os,pathlib,subprocess,tempfile
+assert not pathlib.Path(os.environ['DARCBENCH_HOME']).exists()
+with tempfile.TemporaryDirectory() as d:
+    env=dict(os.environ,DARCBENCH_HOME=d)
+    cmd=[os.path.abspath(os.environ['DARCBENCH_BIN']),'doctor','--json','--modules','cpu.mixed']
+    p=subprocess.run(cmd,cwd=d,env=env,capture_output=True,timeout=60)
+    assert p.returncode==2,p.stderr
+    result=json.loads(p.stdout)['preflight']
+    assert not result['passed']
+    assert any(f['blocking'] and f['check']=='state.directory' for f in result['findings'])
+    assert os.listdir(d)==[]
+"
 
 "$BIN" inspect --json > "$STATE/inv.json"
 pycheck "inspect redacts identifying fields by default" "

@@ -73,7 +73,8 @@ pub(crate) struct PreflightInput<'a> {
     pub(crate) modules: &'a [ModuleId],
     pub(crate) profile: Profile,
     pub(crate) params: &'a ModuleParams,
-    pub(crate) state_dir: &'a std::path::Path,
+    /// A rejected path must never reach a filesystem capacity probe.
+    pub(crate) state_dir: Option<&'a std::path::Path>,
     /// Set by `--force`: allows non-blocking warnings to be overridden.
     pub(crate) force: bool,
     /// How long a cycling profile will keep repeating its module set.
@@ -252,13 +253,22 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
     }
 
     // --- disk space --------------------------------------------------------
-    check_space(
-        &mut findings,
-        darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(input.state_dir),
-        scratch_free,
-        estimated_bytes_written,
-        storage,
-    );
+    if let Some(dir) = input.state_dir {
+        check_space(
+            &mut findings,
+            darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(dir),
+            scratch_free,
+            estimated_bytes_written,
+            storage,
+        );
+    } else {
+        findings.push(PreflightFinding {
+            check: "state.directory".into(),
+            severity: Severity::Error,
+            message: "Cannot use the state directory. Choose a dedicated writable subdirectory with an absolute path. Check ownership, permissions, links and unexpected entries. Space estimates are provisional.".into(),
+            blocking: true,
+        });
+    }
     // --- flash endurance ------------------------------------------------------
     //
     // `docs/BENCHMARK-METHODOLOGY.md` requires that estimated bytes written are
@@ -575,7 +585,7 @@ mod tests {
             modules,
             profile: Profile::Quick,
             params,
-            state_dir,
+            state_dir: Some(state_dir),
             force: false,
             cycle_target: None,
         }
@@ -1133,6 +1143,28 @@ mod tests {
             !result.passed,
             "a production-risk run must not start unattended"
         );
+    }
+
+    #[test]
+    fn a_rejected_state_directory_blocks_even_cpu_only_plans() {
+        let registry = Registry::builtin();
+        let inv = quiet_inventory();
+        let dir = std::env::temp_dir();
+        let modules = [ModuleId::new("cpu.mixed").unwrap()];
+        let params = ModuleParams::for_profile(Profile::Quick);
+        let mut plan = input(&inv, &registry, &modules, &dir, &params);
+        plan.state_dir = None;
+        plan.force = true;
+        let result = run(&plan);
+        assert!(!result.passed);
+        assert!(result
+            .findings
+            .iter()
+            .any(|f| f.blocking && f.check == "state.directory"));
+        assert!(!result
+            .findings
+            .iter()
+            .any(|f| f.check == "storage.free_space"));
     }
 
     #[test]

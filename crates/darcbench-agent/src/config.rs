@@ -196,6 +196,46 @@ pub(crate) fn validate_state_dir_location(state_dir: &Path) -> Result<(), StateD
     validate_layout(state_dir)
 }
 
+/// Preview the same path policy as preparation, without creating even a
+/// missing parent. Admission is provisional. Creation, locking and scratch
+/// allocation each recheck the directory that they will actually use.
+pub(crate) fn planned_state_dir(state_dir: &Path) -> Result<&Path, StateDirError> {
+    validate_shape(state_dir, false)?;
+    for path in state_dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        match validate_directory(path, path == state_dir) {
+            Ok(()) => {}
+            Err(StateDirError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                let parent = path.parent().ok_or(StateDirError::Io(e))?;
+                check_directory_access(parent)?;
+                return Ok(state_dir);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    reject_repository(state_dir)?;
+    validate_layout(state_dir)?;
+    check_directory_access(state_dir)?;
+    for name in ["runs", "scratch"] {
+        let path = state_dir.join(name);
+        if path.try_exists()? {
+            check_directory_access(&path)?;
+        }
+    }
+    Ok(state_dir)
+}
+
+fn check_directory_access(path: &Path) -> Result<(), StateDirError> {
+    use rustix::fs::{accessat, Access, AtFlags, CWD};
+    accessat(
+        CWD,
+        path,
+        Access::WRITE_OK | Access::EXEC_OK,
+        AtFlags::EACCESS,
+    )
+    .map_err(std::io::Error::from)?;
+    Ok(())
+}
+
 /// Create missing components privately, after validating every existing parent.
 /// Calling create_dir_all first would follow a link before we could reject it.
 pub(crate) fn prepare_state_dir(state_dir: &Path) -> std::io::Result<()> {
@@ -238,6 +278,10 @@ fn validate_state_path(state_dir: &Path, for_removal: bool) -> Result<(), StateD
     for path in state_dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
         validate_directory(path, path == state_dir)?;
     }
+    reject_repository(state_dir)
+}
+
+fn reject_repository(state_dir: &Path) -> Result<(), StateDirError> {
     if state_dir.join(".git").try_exists()? {
         return Err(StateDirError::SourceRepository(state_dir.to_path_buf()));
     }
@@ -427,6 +471,50 @@ mod tests {
             ));
         prepare_state_dir(&path).expect("create test state directory");
         path.canonicalize().expect("canonical test state directory")
+    }
+
+    #[test]
+    fn planning_state_validates_existing_parents_without_creating_missing_children() {
+        let root = temporary_state_dir("preview");
+        let path = root.join("missing/state");
+        assert_eq!(planned_state_dir(&path).unwrap(), path);
+        assert!(!root.join("missing").exists());
+        assert!(matches!(
+            planned_state_dir(&std::env::current_dir().unwrap()),
+            Err(StateDirError::BroadPath(_))
+        ));
+        assert!(planned_state_dir(std::path::Path::new("relative")).is_err());
+        let other = root.join("other");
+        std::fs::write(&other, "unrelated").unwrap();
+        assert!(matches!(
+            planned_state_dir(&root),
+            Err(StateDirError::Unexpected(_))
+        ));
+        assert!(planned_state_dir(&other.join("state")).is_err());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "unrelated");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planning_state_rejects_dangling_links_and_writable_ancestors() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = temporary_state_dir("preview-links");
+        let link = root.join("link");
+        symlink(root.join("absent"), &link).unwrap();
+        assert!(matches!(
+            planned_state_dir(&link.join("state")),
+            Err(StateDirError::SymlinkedPath(_))
+        ));
+        assert!(!root.join("absent").exists());
+        let shared = root.join("shared");
+        create_private_directory(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(matches!(
+            planned_state_dir(&shared.join("state")),
+            Err(StateDirError::Untrusted(_))
+        ));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

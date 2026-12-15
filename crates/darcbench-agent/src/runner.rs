@@ -608,8 +608,12 @@ impl RunPlan {
         self.profile
     }
 
-    fn parameters(&self, state_dir: &std::path::Path, inventory: &Inventory) -> ModuleParams {
-        let scratch = StatePath::join(state_dir, &["scratch"]).ok();
+    fn parameters(
+        &self,
+        state_dir: Option<&std::path::Path>,
+        inventory: &Inventory,
+    ) -> ModuleParams {
+        let scratch = state_dir.and_then(|root| StatePath::join(root, &["scratch"]).ok());
         let mut facts = machine_facts(inventory, scratch.as_ref());
         if self
             .modules
@@ -631,7 +635,7 @@ impl RunPlan {
     fn preflight(
         &self,
         registry: &Registry,
-        state_dir: &std::path::Path,
+        state_dir: Option<&std::path::Path>,
         inventory: &Inventory,
         params: &ModuleParams,
         force: bool,
@@ -657,6 +661,7 @@ impl RunPlan {
         inventory: &Inventory,
         thermals: darcbench_inventory::telemetry::CpuThermals,
     ) -> darcbench_protocol::events::PreflightCompleted {
+        let state_dir = crate::config::planned_state_dir(state_dir).ok();
         self.preflight(
             registry,
             state_dir,
@@ -1455,7 +1460,8 @@ impl RunManager {
     async fn execute(&self, handle: Arc<RunHandle>, plan: RunPlan, force: bool) {
         let inventory = Inventory::collect();
         let environment_digest = inventory.performance_digest();
-        let mut params = plan.parameters(&self.state_dir, &inventory);
+        let state_dir = crate::config::planned_state_dir(&self.state_dir).ok();
+        let mut params = plan.parameters(state_dir, &inventory);
         handle.emit(Event::RunCreated(RunCreated {
             profile: handle.profile,
             modules: handle.modules.clone(),
@@ -1470,6 +1476,7 @@ impl RunManager {
             checks: vec![
                 "modules.selected".into(),
                 "modules.known".into(),
+                "state.directory".into(),
                 "storage.free_space".into(),
                 "storage.scratch_space".into(),
                 "system.load".into(),
@@ -1488,7 +1495,7 @@ impl RunManager {
 
         let preflight = plan.preflight(
             &self.registry,
-            &self.state_dir,
+            state_dir,
             &inventory,
             &params,
             force,
