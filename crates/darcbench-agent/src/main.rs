@@ -722,6 +722,42 @@ async fn supervise<T>(
     result
 }
 
+fn write_score_summary(
+    out: &mut impl Write,
+    scores: &darcbench_scoring::ScoreCard,
+) -> io::Result<()> {
+    use darcbench_report::score_notes;
+
+    if scores.uncalibrated {
+        writeln!(
+            out,
+            "  Provisional scores · {} is uncalibrated",
+            scores.scoring_model
+        )?;
+    }
+    writeln!(out, "  {}", score_notes::coverage(scores))?;
+    for (key, value) in &scores.facets {
+        writeln!(out, "  {key:<12} {value:.0}  derived facet")?;
+    }
+    for category in &scores.categories {
+        writeln!(
+            out,
+            "  {:<12} {:.0}  {}",
+            category.key.key(),
+            category.score,
+            score_notes::weight(scores, category),
+        )?;
+    }
+    writeln!(out, "  stability    {}", score_notes::stability(scores))?;
+    if let Some(uncapped) = scores.uncapped_total.filter(|_| scores.weak_link_applied) {
+        writeln!(out, "  before cap   {uncapped:.2}  weak-link cap applied")?;
+    }
+    match scores.total {
+        Some(total) => writeln!(out, "  total        {total:.0}"),
+        None => writeln!(out, "  total        n/a"),
+    }
+}
+
 async fn run(
     cli: &Cli,
     style: &Style,
@@ -794,22 +830,7 @@ async fn run(
         writeln!(out, "  run          {}", handle.id)?;
         writeln!(out, "  state        {:?}", handle.state())?;
         writeln!(out, "  verdict      {:?}", bundle.verdict.state)?;
-        for (key, value) in &bundle.scores.facets {
-            writeln!(out, "  {key:<12} {value:.0}")?;
-        }
-        for category in &bundle.scores.categories {
-            writeln!(out, "  {:<12} {:.0}", category.key.key(), category.score)?;
-        }
-        writeln!(
-            out,
-            "  {:<12} {}",
-            "total",
-            bundle
-                .scores
-                .total
-                .map(|v| format!("{v:.0}"))
-                .unwrap_or_else(|| "n/a".into())
-        )?;
+        write_score_summary(&mut out, &bundle.scores)?;
         if manager.run_dir(&handle.id).join("bundle.json").is_file() {
             writeln!(out)?;
             writeln!(
@@ -1592,6 +1613,36 @@ fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: boo
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_summary_keeps_grade_coverage_and_stability_evidence_separate() {
+        let bundle: darcbench_report::Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        let render = |scores: &darcbench_scoring::ScoreCard| {
+            let mut bytes = Vec::new();
+            write_score_summary(&mut bytes, scores).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        let measured = render(&bundle.scores);
+        assert!(measured.contains("dbs/0.1.0-dev is uncalibrated"));
+        assert!(measured.contains("Standard categories 5/5"));
+        assert!(measured.contains("nominal 8% · mean weight 9.52%"));
+        assert!(measured.contains("median CV 0.41% · factor ×0.9979"));
+        let mut empty = darcbench_scoring::ScoringModel::current()
+            .score_run(darcbench_protocol::Profile::Custom, &[]);
+        let text = render(&empty);
+        assert!(text.contains("No stability estimate"));
+        assert!(text.contains("total        n/a"));
+        assert!(!text.contains("factor"));
+        empty.total = Some(400.0);
+        empty.uncapped_total = Some(950.0);
+        empty.weak_link_applied = true;
+        let fallback = render(&empty);
+        assert!(fallback.contains("default factor ×0.9500"));
+        assert!(fallback.contains("950.00  weak-link cap applied"));
+    }
 
     #[test]
     fn wrapping_keeps_every_line_inside_the_column() {

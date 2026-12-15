@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use darcbench_protocol::ResultState;
 
 use crate::bundle::Bundle;
+use crate::score_notes;
 
 /// Characters that must not reach the document as themselves.
 fn needs_escaping(ch: char) -> bool {
@@ -114,12 +115,7 @@ pub fn render(bundle: &Bundle) -> String {
   <div class="grid">"#,
         tclass = state_class(checked.verdict.state),
         total = fmt_score(bundle.scores.total),
-        tnote = match bundle.scores.missing_required_categories.len() {
-            0 if bundle.scores.total_is_standard => "All required categories measured".to_string(),
-            0 => "Custom workload".to_string(),
-            1 => "1 required category missing".to_string(),
-            n => format!("{n} required categories missing"),
-        },
+        tnote = score_notes::coverage(&bundle.scores),
     ));
 
     for category in &bundle.scores.categories {
@@ -137,11 +133,11 @@ pub fn render(bundle: &Bundle) -> String {
         };
         html.push_str(&format!(
             r#"<div class="card"><div class="label">{label}</div><div class="value">{score}</div>
-               <div class="note">{n} metric(s) &middot; nominal weight {w:.0}%</div>{basket}</div>"#,
+               <div class="note">{n} metric(s) &middot; {weights}</div>{basket}</div>"#,
             label = escape(&category.label),
             score = fmt_score(Some(category.score)),
             n = category.metric_count,
-            w = category.weight * 100.0,
+            weights = score_notes::weight(&bundle.scores, category),
         ));
     }
     for (key, value) in &bundle.scores.facets {
@@ -154,13 +150,14 @@ pub fn render(bundle: &Bundle) -> String {
     }
     html.push_str(&format!(
         r#"<div class="card"><div class="label">Stability Score</div><div class="value">{stab}</div>
-           <div class="note">median CV {cv}</div></div>"#,
-        stab = fmt_score(Some(bundle.scores.stability_score)),
-        cv = bundle
-            .scores
-            .median_cv
-            .map(|v| format!("{:.1}%", v * 100.0))
-            .unwrap_or_else(|| "n/a".into()),
+           <div class="note">{note}</div></div>"#,
+        stab = fmt_score(
+            bundle
+                .scores
+                .median_cv
+                .map(|_| bundle.scores.stability_score)
+        ),
+        note = score_notes::stability(&bundle.scores),
     ));
     let diagnostics = (checked.evidence.is_ok()
         && (!bundle.modules.is_empty() || !bundle.run.modules.is_empty()))
@@ -181,7 +178,18 @@ pub fn render(bundle: &Bundle) -> String {
             cycles = sustained.cycles,
         ));
     }
-    html.push_str("</div></section>");
+    html.push_str("</div>");
+    if bundle.scores.total.is_some() {
+        html.push_str(
+            "<p class=\"note\">Mean weights describe the geometric mean before stability and
+             the weak-link cap. Facets carry no extra weight. Category coverage does not
+             establish that every planned module completed.</p>",
+        );
+        if !bundle.scores.weak_link_applied {
+            html.push_str("<p class=\"note\">No weak-link reduction recorded.</p>");
+        }
+    }
+    html.push_str("</section>");
 
     if let Some(report) = diagnostics
         .as_ref()
@@ -295,9 +303,9 @@ pub fn render(bundle: &Bundle) -> String {
     if bundle.scores.weak_link_applied {
         html.push_str(&format!(
             r#"<div class="banner warn-banner"><strong>Weak-link cap applied.</strong>
-            The aggregate before the cap was {uncapped}; it was reduced to {capped} because one
-            subsystem is far slower than the rest of the machine (balance index
-            {balance}). See <code>docs/SCORING-SYSTEM.md</code>.</div>"#,
+            The aggregate after stability was {uncapped}. The model limited it to {capped},
+            four times the weakest category (balance index {balance}).
+            See <code>docs/SCORING-SYSTEM.md</code>.</div>"#,
             uncapped = fmt_score(bundle.scores.uncapped_total),
             capped = fmt_score(bundle.scores.total),
             balance = bundle
@@ -1225,7 +1233,12 @@ mod tests {
         let html = render(&historical());
         assert!(html.contains("<code>dbs/0.1.0-dev</code>"));
         assert!(!html.contains("dbs/0.2.0-dev"));
-        assert!(html.contains("All required categories measured"));
+        assert!(html.contains("Standard categories 5/5"));
+        assert!(html.contains("6 incomplete attempts"));
+        assert!(html.contains("nominal 26% · mean weight 30.95%"));
+        assert!(html.contains("nominal 8% · mean weight 9.52%"));
+        assert!(html.contains("nominal 18% · mean weight 21.43%"));
+        assert!(html.contains("median CV 0.41% · factor ×0.9979"));
         assert!(!html.contains("standard profile"));
         assert!(html.contains("Partial"));
         assert!(html.contains("&middot; valid &middot;"));
@@ -1235,6 +1248,23 @@ mod tests {
         assert!(html.contains("Median interval"));
         assert!(html.contains("Older bundles used an approximation"));
         assert!(!html.contains("95% CI"));
+    }
+
+    #[test]
+    fn missing_variance_is_distinct_from_a_real_cv_at_the_midpoint() {
+        let mut b = bundle();
+        let empty = render(&b);
+        assert!(empty.contains("No stability estimate"));
+        assert!(!empty.contains("factor ×0.9500"));
+        assert!(!empty.contains(">500</div>"));
+        b.scores.total = Some(950.0);
+        let fallback = render(&b);
+        assert!(fallback.contains("No stability estimate · default factor ×0.9500"));
+        assert!(!fallback.contains(">500</div>"));
+        b.scores.median_cv = Some(0.10);
+        let observed = render(&b);
+        assert!(observed.contains("median CV 10.00% · factor ×0.9500"));
+        assert!(observed.contains(">500</div>"));
     }
 
     #[test]

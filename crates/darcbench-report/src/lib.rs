@@ -21,6 +21,7 @@ pub mod event_log;
 mod evidence;
 pub mod html;
 pub mod reliability;
+pub mod score_notes;
 pub mod signing;
 pub mod transfer;
 pub mod validate;

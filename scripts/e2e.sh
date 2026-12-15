@@ -214,6 +214,17 @@ assert lines[-1]['type']=='run.completed', 'log must end with run.completed, end
 "
 
 try "report carries the uncalibrated banner" grep -q "Provisional scores" "$RUN_DIR/report.html"
+pycheck "Quick shows the weights used in its mean and the recorded stability adjustment" "
+import json
+s=json.load(open('$RUN_DIR/bundle.json'))['scores']
+text=open('$RUN_DIR/report.html',encoding='utf-8').read()
+assert 'Standard categories 3/5' in text and 'mean weight 44.83%' in text
+w=sum(c['weight'] for c in s['categories'])
+for c in s['categories']:
+    assert 'nominal {:.0f}% · mean weight {:.2f}%'.format(c['weight']*100,c['weight']/w*100) in text
+assert 'factor ×{:.4f}'.format(s['stability_multiplier']) in text
+assert ('Weak-link cap applied.' in text)==s['weak_link_applied']
+"
 if grep -qE 'https?://' "$RUN_DIR/report.html"; then
   bad "report references an external URL"
 else

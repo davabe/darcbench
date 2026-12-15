@@ -162,6 +162,60 @@ fn every_anchor_has_its_expected_local_effect_in_both_models() {
 }
 
 #[test]
+fn mean_weights_renormalize_over_only_the_present_categories() {
+    for input in FROZEN {
+        let model = frozen(input);
+        let empty = model.score_run(Profile::Quick, &[]);
+        assert_eq!(empty.mean_weight(CategoryKey::Compute), None);
+        for (profile, weight) in [
+            (Profile::Quick, 0.58),
+            (Profile::Standard, 0.84),
+            (Profile::WebOnly, 0.18),
+            (Profile::Deep, 1.0),
+        ] {
+            let modules = at_reference(&model, profile, |_| 1.0);
+            let card = model.score_run(profile, &modules);
+            let before = serde_json::to_vec(&card).unwrap();
+            let mut sum = 0.0;
+            for key in CategoryKey::ALL {
+                if card.category(key).is_some() {
+                    let fraction = card.mean_weight(key).unwrap();
+                    assert!((fraction - key.standard_weight() / weight).abs() < 1e-12);
+                    sum += fraction;
+                } else {
+                    assert_eq!(card.mean_weight(key), None);
+                }
+            }
+            assert!((sum - 1.0).abs() < 1e-12);
+            assert_eq!(serde_json::to_vec(&card).unwrap(), before);
+        }
+    }
+}
+
+#[test]
+fn missing_variance_and_a_ten_percent_cv_have_the_same_factor_but_different_evidence() {
+    for input in FROZEN {
+        let model = frozen(input);
+        let mut modules = at_reference(&model, Profile::Deep, |_| 1.0);
+        modules.retain(|m| m.module.id.as_str() == "database.cache");
+        for (cv, factor) in [
+            (None, 0.95),
+            (Some(0.), 1.),
+            (Some(0.1), 0.95),
+            (Some(0.25), 0.9),
+        ] {
+            for metric in &mut modules[0].metrics {
+                metric.summary.cv = cv;
+            }
+            let card = model.score_run(Profile::Custom, &modules);
+            assert_eq!(card.median_cv, cv);
+            assert!((card.stability_multiplier - factor).abs() < 1e-12);
+            assert!((card.total.unwrap() - 1000.0 * factor).abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
 fn sha_sensitivity_depends_on_category_coverage_and_efficiency_repeats_compute() {
     let model = frozen(FROZEN[1]);
     for (profile, weight) in [

@@ -660,6 +660,15 @@ pub struct ScoreCard {
 }
 
 impl ScoreCard {
+    /// Exponent of a present category in the weighted geometric mean.
+    /// This is a view of the recorded weights before stability and capping.
+    /// Facets are outside the category vector and carry no additional weight.
+    pub fn mean_weight(&self, key: CategoryKey) -> Option<f64> {
+        let weight = self.categories.iter().find(|row| row.key == key)?.weight;
+        let sum: f64 = self.categories.iter().map(|row| row.weight).sum();
+        (weight > 0.0 && sum.is_finite() && sum >= weight).then(|| weight / sum)
+    }
+
     /// Project a score onto the event wire format. Facets have zero weight
     /// to keep them distinct from the aggregate's category contributions.
     pub fn to_event(&self, provisional: bool) -> ScoreEvent {
