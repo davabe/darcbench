@@ -288,10 +288,12 @@ export interface MetricDelta {
 export interface RunComparison {
   baseline: ComparedRun;
   candidate: ComparedRun;
-  /** False when the two runs disagree about anything that makes their numbers
-   *  non-comparable. The comparison is still produced; it is labelled. */
+  /** True only when the available signed evidence proves comparability. The
+   *  comparison is still produced for false/unknown cases; it is labelled. */
   comparable: boolean;
+  comparability_status: 'comparable' | 'incomparable' | 'unknown';
   incomparable_reasons: string[];
+  comparability_unknown_reasons: string[];
   metrics: MetricDelta[];
   /** Metrics present in one run only, or not a positive measurement in both. */
   unmatched: string[];

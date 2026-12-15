@@ -674,9 +674,8 @@ impl NetworkTransfer {
                 comparability: vec![
                     "module.version".to_string(),
                     "agent.build_target".to_string(),
-                    "endpoint.host".to_string(),
-                    "endpoint.operator".to_string(),
-                    "network.address_family".to_string(),
+                    "endpoints".to_string(),
+                    "ipv6_available".to_string(),
                 ],
                 // The internet is the noisiest thing DARCBench measures.
                 // `docs/BENCHMARK-METHODOLOGY.md` targets < 0.15 for a good run

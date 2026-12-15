@@ -130,8 +130,8 @@
   "comparability": [
     "module.version",
     "agent.build_target",
-    "web.connections",
-    "web.object_sizes"
+    "connections",
+    "object_sizes"
   ],
   "limitations": [
     "The load generator shares the machine with the origin it measures, so every figure here is a floor: the CPU the generator used is CPU the origin did not get. An external-generator mode is on the roadmap for machines fast enough to outrun a local injector.",

@@ -211,9 +211,8 @@
   "comparability": [
     "module.version",
     "agent.build_target",
-    "endpoint.host",
-    "endpoint.operator",
-    "network.address_family"
+    "endpoints",
+    "ipv6_available"
   ],
   "limitations": [
     "Throughput is measured against one provider's anycast network. It describes how well this machine reaches a nearby major edge, which is a reasonable proxy for serving the internet and is NOT universal network capacity. A different provider, a different continent or a congested peer would give a different number.",

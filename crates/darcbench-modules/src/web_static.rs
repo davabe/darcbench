@@ -570,8 +570,8 @@ impl WebStatic {
                 comparability: vec![
                     "module.version".into(),
                     "agent.build_target".into(),
-                    "web.connections".into(),
-                    "web.object_sizes".into(),
+                    "connections".into(),
+                    "object_sizes".into(),
                 ],
                 // The methodology's `web.*` row: warn above 0.20.
                 stability_cv_bound: 0.20,

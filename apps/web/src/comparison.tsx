@@ -304,13 +304,24 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
       {/* First, above everything it qualifies. A reader who scrolls to the
           table and stops must not be able to miss the reason the numbers in it
           are not what they look like. */}
-      {comparison.incomparable_reasons.length > 0 ? (
+      {comparison.comparability_status === 'incomparable' ? (
         <div className="banner" role="note">
           <strong>Not directly comparable.</strong> The comparison below is still real — these are
           the measurements both runs produced — but part of the difference is the difference between
           the runs themselves, not between the machine at two points in time:
           <ul className="reasons">
             {comparison.incomparable_reasons.map((reason) => (
+              <li key={reason}>{reason}</li>
+            ))}
+          </ul>
+        </div>
+      ) : comparison.comparability_status === 'unknown' ? (
+        <div className="banner" role="note">
+          <strong>Comparability unknown.</strong> At least one run predates complete signed
+          comparability evidence. The shared measurements are shown, but equality of workload
+          conditions cannot be demonstrated:
+          <ul className="reasons">
+            {comparison.comparability_unknown_reasons.map((reason) => (
               <li key={reason}>{reason}</li>
             ))}
           </ul>

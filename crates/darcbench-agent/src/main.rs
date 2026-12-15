@@ -971,7 +971,9 @@ fn compare(
                 "baseline": comparison.baseline.run_id,
                 "candidate": comparison.candidate.run_id,
                 "comparable": comparison.comparable,
+                "comparability_status": comparison.comparability_status.as_str(),
                 "incomparable_reasons": comparison.incomparable_reasons,
+                "comparability_unknown_reasons": comparison.comparability_unknown_reasons,
                 "total": {
                     "baseline": comparison.baseline.total_score,
                     "candidate": comparison.candidate.total_score,
@@ -1009,20 +1011,31 @@ fn compare(
     // below may be quoted. Two runs from different machines still produce a
     // full table of tidy percentages, and the only thing standing between that
     // table and a false claim is this line being read.
-    if comparison.comparable {
-        println!(
+    match comparison.comparability_status {
+        index::ComparabilityStatus::Comparable => println!(
             "  {} {}",
             style.green(&style.invert(" COMPARABLE ")),
-            style.dim("same machine, profile, scoring model and agent build")
-        );
-    } else {
-        println!(
-            "  {} {}",
-            style.yellow(&style.invert(" NOT COMPARABLE ")),
-            style.dim("the differences below are not attributable to one cause")
-        );
-        for reason in &comparison.incomparable_reasons {
-            println!("    {} {reason}", style.yellow("·"));
+            style.dim("same machine and verified workload conditions")
+        ),
+        index::ComparabilityStatus::Incomparable => {
+            println!(
+                "  {} {}",
+                style.yellow(&style.invert(" NOT COMPARABLE ")),
+                style.dim("the differences below are not attributable to one cause")
+            );
+            for reason in &comparison.incomparable_reasons {
+                println!("    {} {reason}", style.yellow("·"));
+            }
+        }
+        index::ComparabilityStatus::Unknown => {
+            println!(
+                "  {} {}",
+                style.yellow(&style.invert(" COMPARABILITY UNKNOWN ")),
+                style.dim("the bundles do not contain enough signed evidence")
+            );
+            for reason in &comparison.comparability_unknown_reasons {
+                println!("    {} {reason}", style.yellow("·"));
+            }
         }
     }
 

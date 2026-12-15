@@ -37,7 +37,9 @@ function comparison(overrides: Partial<RunComparison> = {}): RunComparison {
     baseline: { run_id: 'run_old', profile: 'standard', finished_at: '2026-10-01T00:00:00Z', total_score: 1000 },
     candidate: { run_id: 'run_new', profile: 'standard', finished_at: '2026-10-02T00:00:00Z', total_score: 900 },
     comparable: true,
+    comparability_status: 'comparable',
     incomparable_reasons: [],
+    comparability_unknown_reasons: [],
     metrics: [],
     unmatched: [],
     ...overrides,
@@ -183,6 +185,7 @@ describe('a comparison', () => {
     await compareWith(
       comparison({
         comparable: false,
+        comparability_status: 'incomparable',
         incomparable_reasons: ['different scoring model'],
         metrics: [delta('a', 1.1)],
       }),
@@ -192,6 +195,20 @@ describe('a comparison', () => {
     expect(banner.textContent).toContain('Not directly comparable');
     expect(banner.textContent).toContain('different scoring model');
     expect(banner.compareDocumentPosition(screen.getByRole('table')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('labels historical comparisons whose workload facts cannot be proven', async () => {
+    await compareWith(
+      comparison({
+        comparable: false,
+        comparability_status: 'unknown',
+        comparability_unknown_reasons: ['cpu.mixed lacks a verified fingerprint'],
+      }),
+    );
+
+    const banner = screen.getByRole('note');
+    expect(banner.textContent).toContain('Comparability unknown');
+    expect(banner.textContent).toContain('lacks a verified fingerprint');
   });
 
   it('names the metrics it could not line up instead of dropping them', async () => {

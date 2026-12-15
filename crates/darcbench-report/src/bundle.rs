@@ -7,6 +7,7 @@ use darcbench_protocol::{
 };
 use darcbench_scoring::ScoreCard;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::signing::{AgentKey, Signature, SigningError};
 
@@ -167,6 +168,211 @@ pub struct RunRecord {
     pub comparability_not_recorded: Vec<String>,
 }
 
+pub const COMPARABILITY_CONTEXT_KEY: &str = "darcbench.comparability";
+pub const COMPARABILITY_SCHEMA: &str = "darcbench.comparability/1";
+
+/// Canonical comparability evidence embedded in a module's open context map.
+///
+/// Keeping this inside `ModuleResult.context` is intentional: readers of
+/// `darcbench.bundle/1` already preserve unknown context entries, whereas a
+/// new structural field would be discarded by an older reader and invalidate
+/// a newer bundle's signature when it was reconstructed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ComparabilityRecord {
+    pub schema: String,
+    pub module_major: u64,
+    pub facts: BTreeMap<String, serde_json::Value>,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ComparabilityRecordError {
+    #[error("module version is not semantic: {0}")]
+    InvalidModuleVersion(String),
+    #[error("comparability fact is missing: {0}")]
+    MissingFact(String),
+    #[error("comparability context record is malformed")]
+    Malformed,
+    #[error("comparability schema is unsupported: {0}")]
+    UnsupportedSchema(String),
+    #[error("comparability fingerprint does not match its facts")]
+    FingerprintMismatch,
+    #[error("comparability record could not be canonicalised: {0}")]
+    Canonical(#[from] crate::canonical::CanonicalError),
+}
+
+fn module_major(version: &str) -> Result<u64, ComparabilityRecordError> {
+    let mut parts = version.split('.');
+    let major = parts
+        .next()
+        .and_then(|part| part.parse().ok())
+        .ok_or_else(|| ComparabilityRecordError::InvalidModuleVersion(version.to_string()))?;
+    let minor = parts.next().and_then(|part| part.parse::<u64>().ok());
+    let patch = parts.next().and_then(|part| part.parse::<u64>().ok());
+    if minor.is_none() || patch.is_none() || parts.next().is_some() {
+        return Err(ComparabilityRecordError::InvalidModuleVersion(
+            version.to_string(),
+        ));
+    }
+    Ok(major)
+}
+
+fn comparability_payload(
+    module: &darcbench_protocol::ModuleResult,
+    module_major: u64,
+    facts: &BTreeMap<String, serde_json::Value>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "schema": COMPARABILITY_SCHEMA,
+        "module_id": module.module.id.as_str(),
+        "module_major": module_major,
+        "facts": facts,
+    })
+}
+
+/// Resolves one declared fact to the exact JSON value the module used.
+pub fn comparability_value(
+    key: &str,
+    module: &darcbench_protocol::ModuleResult,
+    meta: &BundleMeta,
+    environment: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    if let Some(rest) = key.strip_prefix("module.") {
+        return match rest {
+            "version" => module_major(&module.module.version)
+                .ok()
+                .map(serde_json::Value::from),
+            "id" => Some(serde_json::Value::String(module.module.id.to_string())),
+            _ => None,
+        };
+    }
+    if let Some(rest) = key.strip_prefix("agent.") {
+        return match rest {
+            "build_target" if !meta.build_target.is_empty() => {
+                Some(serde_json::Value::String(meta.build_target.clone()))
+            }
+            "build_profile" if !meta.build_profile.is_empty() => {
+                Some(serde_json::Value::String(meta.build_profile.clone()))
+            }
+            "version" if !meta.agent_version.is_empty() => {
+                Some(serde_json::Value::String(meta.agent_version.clone()))
+            }
+            _ => None,
+        };
+    }
+    let context = serde_json::Value::Object(module.context.clone().into_iter().collect());
+    walk(&context, key)
+        .or_else(|| walk(environment, key))
+        .cloned()
+}
+
+pub fn build_comparability_record(
+    module: &darcbench_protocol::ModuleResult,
+    meta: &BundleMeta,
+    environment: &serde_json::Value,
+    declared: &[String],
+) -> Result<ComparabilityRecord, ComparabilityRecordError> {
+    let module_major = module_major(&module.module.version)?;
+    let mut keys = declared.to_vec();
+    keys.push("module.version".to_string());
+    keys.sort();
+    keys.dedup();
+
+    let mut facts = BTreeMap::new();
+    for key in keys {
+        let value = comparability_value(&key, module, meta, environment)
+            .ok_or_else(|| ComparabilityRecordError::MissingFact(key.clone()))?;
+        facts.insert(key, value);
+    }
+    let fingerprint =
+        crate::canonical::canonical_digest(&comparability_payload(module, module_major, &facts))?;
+    Ok(ComparabilityRecord {
+        schema: COMPARABILITY_SCHEMA.to_string(),
+        module_major,
+        facts,
+        fingerprint,
+    })
+}
+
+/// Attaches complete records and returns every fact that could not be recorded.
+pub fn attach_comparability_records(
+    modules: &mut [darcbench_protocol::ModuleResult],
+    meta: &BundleMeta,
+    environment: &serde_json::Value,
+    declared: &dyn Fn(&darcbench_protocol::ModuleId) -> Vec<String>,
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    for module in modules {
+        if module.metrics.is_empty() {
+            continue;
+        }
+        if module.context.contains_key(COMPARABILITY_CONTEXT_KEY) {
+            missing.push(format!("{}/reserved_context_collision", module.module.id));
+            continue;
+        }
+        let declared = declared(&module.module.id);
+        let mut required = declared.clone();
+        required.push("module.version".to_string());
+        required.sort();
+        required.dedup();
+        let unresolved = required
+            .into_iter()
+            .filter(|key| comparability_value(key, module, meta, environment).is_none())
+            .collect::<Vec<_>>();
+        if !unresolved.is_empty() {
+            missing.extend(
+                unresolved
+                    .into_iter()
+                    .map(|key| format!("{}/{key}", module.module.id)),
+            );
+            continue;
+        }
+        match build_comparability_record(module, meta, environment, &declared) {
+            Ok(record) => match serde_json::to_value(record) {
+                Ok(value) => {
+                    module
+                        .context
+                        .insert(COMPARABILITY_CONTEXT_KEY.to_string(), value);
+                }
+                Err(_) => missing.push(format!("{}/fingerprint", module.module.id)),
+            },
+            Err(ComparabilityRecordError::MissingFact(key)) => {
+                missing.push(format!("{}/{key}", module.module.id));
+            }
+            Err(_) => missing.push(format!("{}/fingerprint", module.module.id)),
+        }
+    }
+    missing.sort();
+    missing.dedup();
+    missing
+}
+
+/// Reads and cryptographically checks a record without trusting its digest.
+pub fn verified_comparability_record(
+    module: &darcbench_protocol::ModuleResult,
+) -> Result<Option<ComparabilityRecord>, ComparabilityRecordError> {
+    let Some(value) = module.context.get(COMPARABILITY_CONTEXT_KEY) else {
+        return Ok(None);
+    };
+    let record: ComparabilityRecord =
+        serde_json::from_value(value.clone()).map_err(|_| ComparabilityRecordError::Malformed)?;
+    if record.schema != COMPARABILITY_SCHEMA {
+        return Err(ComparabilityRecordError::UnsupportedSchema(record.schema));
+    }
+    if module_major(&module.module.version)? != record.module_major {
+        return Err(ComparabilityRecordError::FingerprintMismatch);
+    }
+    let expected = crate::canonical::canonical_digest(&comparability_payload(
+        module,
+        record.module_major,
+        &record.facts,
+    ))?;
+    if expected != record.fingerprint {
+        return Err(ComparabilityRecordError::FingerprintMismatch);
+    }
+    Ok(Some(record))
+}
+
 /// Whether a declared comparability key resolves to a fact this bundle carries.
 ///
 /// A key is a dotted path, and it is looked for in three places in this order:
@@ -190,19 +396,7 @@ pub fn comparability_key_resolves(
     meta: &BundleMeta,
     environment: &serde_json::Value,
 ) -> bool {
-    if let Some(rest) = key.strip_prefix("module.") {
-        return match rest {
-            "version" => !module.module.version.is_empty(),
-            "id" => true,
-            _ => false,
-        };
-    }
-    if let Some(rest) = key.strip_prefix("agent.") {
-        return matches!(rest, "build_target" | "build_profile" | "version")
-            && !meta.agent_version.is_empty();
-    }
-    let context = serde_json::Value::Object(module.context.clone().into_iter().collect());
-    walk(&context, key).is_some() || walk(environment, key).is_some()
+    comparability_value(key, module, meta, environment).is_some()
 }
 
 /// Follows a dotted path into a JSON value.
@@ -561,6 +755,117 @@ mod comparability_tests {
             &|_| vec!["threads".to_string(), "params.threads".to_string()],
         );
         assert_eq!(missing, vec!["cpu.mixed/params.threads".to_string()]);
+    }
+
+    fn measured_module(
+        context: serde_json::Value,
+        version: &str,
+    ) -> darcbench_protocol::ModuleResult {
+        let mut result = module(context);
+        result.module.version = version.to_string();
+        result.metrics.push(darcbench_protocol::metrics::Metric {
+            key: "x".into(),
+            label: "x".into(),
+            unit: "x".into(),
+            value: 1.0,
+            direction: darcbench_protocol::Direction::HigherIsBetter,
+            summary: darcbench_protocol::stats::summarize(&[1.0]).unwrap(),
+            samples: vec![],
+            outliers: vec![],
+            measures_dispersion: false,
+            tail_quantile: false,
+        });
+        result
+    }
+
+    #[test]
+    fn fingerprints_are_order_independent_and_compare_module_majors() {
+        let meta = BundleMeta::new("0.1.0");
+        let environment = serde_json::json!({ "platform": { "architecture": "x86_64" } });
+        let v1 = measured_module(serde_json::json!({ "threads": 8 }), "1.0.0");
+        let v1_minor = measured_module(serde_json::json!({ "threads": 8 }), "1.9.7");
+        let v2 = measured_module(serde_json::json!({ "threads": 8 }), "2.0.0");
+        let a = build_comparability_record(
+            &v1,
+            &meta,
+            &environment,
+            &["threads".into(), "platform.architecture".into()],
+        )
+        .unwrap();
+        let b = build_comparability_record(
+            &v1_minor,
+            &meta,
+            &environment,
+            &[
+                "platform.architecture".into(),
+                "threads".into(),
+                "threads".into(),
+            ],
+        )
+        .unwrap();
+        let c = build_comparability_record(
+            &v2,
+            &meta,
+            &environment,
+            &["threads".into(), "platform.architecture".into()],
+        )
+        .unwrap();
+        assert_eq!(a.fingerprint, b.fingerprint);
+        assert_ne!(a.fingerprint, c.fingerprint);
+        assert_eq!(a.facts["module.version"], serde_json::json!(1));
+    }
+
+    #[test]
+    fn attached_fingerprints_are_verified_and_never_overwrite_context() {
+        let meta = BundleMeta::new("0.1.0");
+        let environment = serde_json::json!({ "platform": { "architecture": "x86_64" } });
+        let mut modules = vec![measured_module(
+            serde_json::json!({ "threads": 8 }),
+            "1.1.0",
+        )];
+        let missing = attach_comparability_records(&mut modules, &meta, &environment, &|_| {
+            vec!["threads".into(), "platform.architecture".into()]
+        });
+        assert!(missing.is_empty(), "{missing:?}");
+        let record = verified_comparability_record(&modules[0])
+            .unwrap()
+            .expect("record");
+        assert_eq!(record.module_major, 1);
+
+        modules[0].context[COMPARABILITY_CONTEXT_KEY]["facts"]["threads"] = serde_json::json!(16);
+        assert!(matches!(
+            verified_comparability_record(&modules[0]),
+            Err(ComparabilityRecordError::FingerprintMismatch)
+        ));
+
+        let planted = serde_json::json!({ "owner": "module" });
+        let mut collision = vec![measured_module(
+            serde_json::json!({ (COMPARABILITY_CONTEXT_KEY): planted.clone() }),
+            "1.1.0",
+        )];
+        let missing = attach_comparability_records(&mut collision, &meta, &environment, &|_| {
+            vec!["threads".into()]
+        });
+        assert_eq!(collision[0].context[COMPARABILITY_CONTEXT_KEY], planted);
+        assert_eq!(
+            missing,
+            vec!["cpu.mixed/reserved_context_collision".to_string()]
+        );
+    }
+
+    #[test]
+    fn every_missing_fact_is_reported_before_a_record_is_attached() {
+        let meta = BundleMeta::new("0.1.0");
+        let mut modules = vec![measured_module(serde_json::json!({}), "1.1.0")];
+        let missing =
+            attach_comparability_records(&mut modules, &meta, &serde_json::json!({}), &|_| {
+                vec!["alpha".into(), "beta".into()]
+            });
+        assert_eq!(
+            missing,
+            vec!["cpu.mixed/alpha".to_string(), "cpu.mixed/beta".to_string()]
+        );
+        assert!(!modules[0].context.contains_key(COMPARABILITY_CONTEXT_KEY));
     }
 }
 

@@ -1520,7 +1520,7 @@ impl RunManager {
     ) {
         handle.set_state(RunState::Finalizing);
 
-        let results = handle.results.lock().map(|r| r.clone()).unwrap_or_default();
+        let mut results = handle.results.lock().map(|r| r.clone()).unwrap_or_default();
         let card = self.model.score_run(handle.profile, &results);
 
         // Summarised under the lock: an endurance run accumulates one snapshot
@@ -1555,10 +1555,13 @@ impl RunManager {
         // exists. See `RunRecord::comparability_not_recorded` for what an
         // audit of a live bundle found the first time anyone looked.
         let meta = BundleMeta::new(AGENT_VERSION);
-        let environment_json = serde_json::to_value(&inventory).unwrap_or(serde_json::Value::Null);
+        let environment_json = darcbench_inventory::redact::with_policy(
+            darcbench_inventory::redact::RedactionPolicy::Redact,
+            || serde_json::to_value(&inventory).unwrap_or(serde_json::Value::Null),
+        );
         let registry = self.registry.clone();
-        let comparability_not_recorded = darcbench_report::bundle::comparability_not_recorded(
-            &results,
+        let comparability_not_recorded = darcbench_report::bundle::attach_comparability_records(
+            &mut results,
             &meta,
             &environment_json,
             &|id| {
@@ -1920,6 +1923,12 @@ mod tests {
         bundle
             .verify_signature()
             .expect("the bundle must be signed and verifiable");
+        assert!(bundle.run.comparability_not_recorded.is_empty());
+        assert!(
+            darcbench_report::bundle::verified_comparability_record(&bundle.modules[0])
+                .expect("valid comparability record")
+                .is_some()
+        );
 
         // Compute score exists; total is not standard because only one
         // category was measured.

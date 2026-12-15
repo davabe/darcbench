@@ -36,7 +36,7 @@ use std::sync::Mutex;
 
 use darcbench_protocol::metrics::Direction;
 use darcbench_protocol::{ResultState, RunId};
-use darcbench_report::Bundle;
+use darcbench_report::{bundle::verified_comparability_record, Bundle};
 use rusqlite::{Connection, OptionalExtension};
 
 /// Schema version, stored in SQLite's own `user_version` pragma.
@@ -45,7 +45,7 @@ use rusqlite::{Connection, OptionalExtension};
 /// alternative is an older binary silently reading columns that have since
 /// changed meaning. Rebuilding from the bundles is cheap, so refusing is
 /// affordable in a way that guessing is not.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// File name under the state directory. Sibling of `runs/`, not inside it, so
 /// the run directories stay exactly what the on-disk layout documents.
@@ -136,7 +136,26 @@ pub(crate) struct Comparison {
     /// True when the two runs disagree about anything that makes their numbers
     /// non-comparable. The comparison is still produced; it is labelled.
     pub(crate) comparable: bool,
+    pub(crate) comparability_status: ComparabilityStatus,
     pub(crate) incomparable_reasons: Vec<String>,
+    pub(crate) comparability_unknown_reasons: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComparabilityStatus {
+    Comparable,
+    Incomparable,
+    Unknown,
+}
+
+impl ComparabilityStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Comparable => "comparable",
+            Self::Incomparable => "incomparable",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// What a prune would do, or did.
@@ -291,6 +310,7 @@ impl RunIndex {
                 "BEGIN;
                  DROP TABLE IF EXISTS metrics;
                  DROP TABLE IF EXISTS categories;
+                 DROP TABLE IF EXISTS module_comparability;
                  DROP TABLE IF EXISTS runs;
                  COMMIT;",
             )?;
@@ -352,6 +372,16 @@ impl RunIndex {
                  modules TEXT NOT NULL DEFAULT '',
                  PRIMARY KEY (run_id, key)
              );
+             CREATE TABLE IF NOT EXISTS module_comparability (
+                 run_id       TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+                 module       TEXT NOT NULL,
+                 cycle        INTEGER NOT NULL,
+                 schema       TEXT NOT NULL,
+                 module_major INTEGER NOT NULL,
+                 fingerprint  TEXT NOT NULL,
+                 facts        TEXT NOT NULL,
+                 PRIMARY KEY (run_id, module, cycle)
+             );
              COMMIT;",
         )?;
         connection.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -380,6 +410,7 @@ impl RunIndex {
         let model = darcbench_scoring::ScoringModel::current();
         let run_id = bundle.run.run_id.as_str();
         let digest = bundle.digest().unwrap_or_default();
+        let signature_verified = bundle.verify_signature().is_ok();
         let modules: Vec<String> = bundle
             .run
             .modules
@@ -425,8 +456,30 @@ impl RunIndex {
         // behind would invent measurements the run does not contain.
         transaction.execute("DELETE FROM metrics WHERE run_id = ?1", [run_id])?;
         transaction.execute("DELETE FROM categories WHERE run_id = ?1", [run_id])?;
+        transaction.execute(
+            "DELETE FROM module_comparability WHERE run_id = ?1",
+            [run_id],
+        )?;
 
         for module in &bundle.modules {
+            if signature_verified {
+                if let Ok(Some(record)) = verified_comparability_record(module) {
+                    transaction.execute(
+                        "INSERT OR REPLACE INTO module_comparability
+                         (run_id, module, cycle, schema, module_major, fingerprint, facts)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        rusqlite::params![
+                            run_id,
+                            module.module.id.as_str(),
+                            module.cycle,
+                            record.schema,
+                            record.module_major as i64,
+                            record.fingerprint,
+                            serde_json::to_string(&record.facts).unwrap_or_else(|_| "{}".into()),
+                        ],
+                    )?;
+                }
+            }
             for metric in &module.metrics {
                 transaction.execute(
                     "INSERT OR REPLACE INTO metrics
@@ -617,9 +670,68 @@ impl RunIndex {
             ));
         }
 
+        let shared_modules: std::collections::BTreeSet<String> =
+            metrics.iter().map(|metric| metric.module.clone()).collect();
+        let baseline_versions = module_major_versions(&baseline.modules);
+        let candidate_versions = module_major_versions(&candidate.modules);
+        let baseline_comparability = self.comparability_of(baseline_id)?;
+        let candidate_comparability = self.comparability_of(candidate_id)?;
+        let mut comparability_unknown_reasons = Vec::new();
+        for module in shared_modules {
+            match (
+                baseline_versions.get(&module),
+                candidate_versions.get(&module),
+            ) {
+                (Some(before), Some(after)) if before != after => {
+                    incomparable_reasons.push(format!(
+                        "{module} uses different workload major versions ({before} then {after})"
+                    ));
+                    continue;
+                }
+                (Some(_), Some(_)) => {}
+                _ => {
+                    comparability_unknown_reasons.push(format!(
+                        "{module} does not record a parseable workload major version in both runs"
+                    ));
+                    continue;
+                }
+            }
+
+            match (
+                baseline_comparability.get(&module),
+                candidate_comparability.get(&module),
+            ) {
+                (Some(before), Some(after)) if before.fingerprint == after.fingerprint => {}
+                (Some(before), Some(after)) => {
+                    let changed = changed_facts(&before.facts, &after.facts);
+                    let detail = if changed.is_empty() {
+                        "the signed fingerprints differ".to_string()
+                    } else {
+                        format!("different signed facts: {}", changed.join(", "))
+                    };
+                    incomparable_reasons.push(format!("{module} has {detail}"));
+                }
+                _ => comparability_unknown_reasons.push(format!(
+                    "{module} lacks a verified comparability fingerprint in one or both runs"
+                )),
+            }
+        }
+
+        let comparability_status = if incomparable_reasons.is_empty() {
+            if comparability_unknown_reasons.is_empty() {
+                ComparabilityStatus::Comparable
+            } else {
+                ComparabilityStatus::Unknown
+            }
+        } else {
+            ComparabilityStatus::Incomparable
+        };
+
         Ok(Some(Comparison {
-            comparable: incomparable_reasons.is_empty(),
+            comparable: comparability_status == ComparabilityStatus::Comparable,
+            comparability_status,
             incomparable_reasons,
+            comparability_unknown_reasons,
             baseline,
             candidate,
             metrics,
@@ -658,6 +770,32 @@ impl RunIndex {
                         .collect(),
                 )
             })
+            .collect())
+    }
+
+    /// Verified cycle-0 comparability records, keyed by module id.
+    fn comparability_of(
+        &self,
+        run_id: &str,
+    ) -> Result<BTreeMap<String, IndexedComparability>, IndexError> {
+        let Some(connection) = self.connection() else {
+            return Ok(BTreeMap::new());
+        };
+        let mut statement = connection.prepare(
+            "SELECT module, fingerprint, facts FROM module_comparability
+             WHERE run_id = ?1 AND cycle = 0",
+        )?;
+        let rows = statement.query_map([run_id], |row| {
+            let facts: String = row.get(2)?;
+            Ok(IndexedComparability {
+                module: row.get(0)?,
+                fingerprint: row.get(1)?,
+                facts: serde_json::from_str(&facts).unwrap_or_default(),
+            })
+        })?;
+        Ok(rows
+            .filter_map(Result::ok)
+            .map(|record| (record.module.clone(), record))
             .collect())
     }
 
@@ -904,6 +1042,35 @@ struct IndexedMetric {
     direction: Direction,
 }
 
+#[derive(Clone, Debug)]
+struct IndexedComparability {
+    module: String,
+    fingerprint: String,
+    facts: BTreeMap<String, serde_json::Value>,
+}
+
+fn module_major_versions(modules: &[String]) -> BTreeMap<String, u64> {
+    modules
+        .iter()
+        .filter_map(|module| {
+            let (id, version) = module.rsplit_once('@')?;
+            let major = version.split('.').next()?.parse().ok()?;
+            Some((id.to_string(), major))
+        })
+        .collect()
+}
+
+fn changed_facts(
+    before: &BTreeMap<String, serde_json::Value>,
+    after: &BTreeMap<String, serde_json::Value>,
+) -> Vec<String> {
+    let keys: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    keys.into_iter()
+        .filter(|key| before.get(*key) != after.get(*key))
+        .cloned()
+        .collect()
+}
+
 const COLUMNS: &str = "run_id, profile, result_state, finished_at, duration_ms, total_score, \
                        total_is_standard, scoring_model, agent_version, build_target, \
                        environment_digest, bundle_digest, modules, run_state, stopped_because";
@@ -1082,7 +1249,10 @@ mod tests {
     use darcbench_protocol::metrics::{Metric, ModuleResult, ModuleStatus};
     use darcbench_protocol::stats::Summary;
     use darcbench_protocol::{ModuleId, ModuleRef, Profile, RunState, Verdict};
-    use darcbench_report::bundle::{BundleMeta, RunRecord, TelemetrySummary};
+    use darcbench_report::bundle::{
+        attach_comparability_records, BundleMeta, RunRecord, TelemetrySummary,
+    };
+    use darcbench_report::AgentKey;
 
     fn bundle(total: Option<f64>, state: ResultState, metrics: Vec<Metric>) -> Bundle {
         let now = chrono::Utc::now();
@@ -1154,6 +1324,29 @@ mod tests {
         }
     }
 
+    fn fingerprint(bundle: &mut Bundle) {
+        fingerprint_with(bundle, &[]);
+    }
+
+    fn fingerprint_with(bundle: &mut Bundle, keys: &[&str]) {
+        let environment = serde_json::to_value(&bundle.environment).unwrap();
+        let declared = keys
+            .iter()
+            .map(|key| (*key).to_string())
+            .collect::<Vec<_>>();
+        let missing =
+            attach_comparability_records(&mut bundle.modules, &bundle.meta, &environment, &|_| {
+                declared.clone()
+            });
+        assert!(
+            missing.is_empty(),
+            "missing comparability facts: {missing:?}"
+        );
+        bundle
+            .sign(&AgentKey::generate().expect("key generation"))
+            .expect("bundle signing");
+    }
+
     #[test]
     fn a_recorded_bundle_comes_back_without_opening_the_file() {
         let index = RunIndex::in_memory().unwrap();
@@ -1213,7 +1406,7 @@ mod tests {
     #[test]
     fn comparison_ratios_are_direction_adjusted() {
         let index = RunIndex::in_memory().unwrap();
-        let baseline = bundle(
+        let mut baseline = bundle(
             Some(500.0),
             ResultState::Local,
             vec![
@@ -1230,6 +1423,8 @@ mod tests {
             ],
         );
         candidate.run.environment_digest = baseline.run.environment_digest.clone();
+        fingerprint(&mut baseline);
+        fingerprint(&mut candidate);
         index
             .record(&baseline, std::path::Path::new("/nonexistent/bundle.json"))
             .unwrap();
@@ -1260,6 +1455,148 @@ mod tests {
             "{:?}",
             comparison.incomparable_reasons
         );
+    }
+
+    #[test]
+    fn historical_runs_without_fingerprints_have_unknown_comparability() {
+        let index = RunIndex::in_memory().unwrap();
+        let baseline = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        let mut candidate = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        candidate.run.environment_digest = baseline.run.environment_digest.clone();
+        for bundle in [&baseline, &candidate] {
+            index
+                .record(bundle, std::path::Path::new("/nonexistent/bundle.json"))
+                .unwrap();
+        }
+
+        let comparison = index
+            .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            comparison.comparability_status,
+            ComparabilityStatus::Unknown
+        );
+        assert!(!comparison.comparable);
+        assert_eq!(comparison.comparability_unknown_reasons.len(), 1);
+        assert!(comparison.incomparable_reasons.is_empty());
+    }
+
+    #[test]
+    fn different_workload_major_versions_are_incomparable_without_fingerprints() {
+        let index = RunIndex::in_memory().unwrap();
+        let baseline = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        let mut candidate = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        candidate.run.environment_digest = baseline.run.environment_digest.clone();
+        candidate.run.modules[0].version = "2.0.0".into();
+        candidate.modules[0].module.version = "2.0.0".into();
+        for bundle in [&baseline, &candidate] {
+            index
+                .record(bundle, std::path::Path::new("/nonexistent/bundle.json"))
+                .unwrap();
+        }
+
+        let comparison = index
+            .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            comparison.comparability_status,
+            ComparabilityStatus::Incomparable
+        );
+        assert!(!comparison.comparable);
+        assert!(comparison.incomparable_reasons[0].contains("major versions"));
+    }
+
+    #[test]
+    fn different_signed_workload_facts_name_the_changed_fact() {
+        let index = RunIndex::in_memory().unwrap();
+        let mut baseline = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        let mut candidate = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        candidate.run.environment_digest = baseline.run.environment_digest.clone();
+        baseline.modules[0]
+            .context
+            .insert("threads".into(), serde_json::json!(1));
+        candidate.modules[0]
+            .context
+            .insert("threads".into(), serde_json::json!(2));
+        fingerprint_with(&mut baseline, &["threads"]);
+        fingerprint_with(&mut candidate, &["threads"]);
+        for bundle in [&baseline, &candidate] {
+            index
+                .record(bundle, std::path::Path::new("/nonexistent/bundle.json"))
+                .unwrap();
+        }
+
+        let comparison = index
+            .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            comparison.comparability_status,
+            ComparabilityStatus::Incomparable
+        );
+        assert_eq!(comparison.incomparable_reasons.len(), 1);
+        assert!(comparison.incomparable_reasons[0].contains("threads"));
+    }
+
+    #[test]
+    fn an_invalid_bundle_signature_cannot_authorise_a_fingerprint() {
+        let index = RunIndex::in_memory().unwrap();
+        let mut baseline = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        let mut candidate = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("throughput", 100.0, Direction::HigherIsBetter)],
+        );
+        candidate.run.environment_digest = baseline.run.environment_digest.clone();
+        fingerprint(&mut baseline);
+        fingerprint(&mut candidate);
+        candidate.scores.total = Some(501.0);
+        assert!(candidate.verify_signature().is_err());
+        for bundle in [&baseline, &candidate] {
+            index
+                .record(bundle, std::path::Path::new("/nonexistent/bundle.json"))
+                .unwrap();
+        }
+
+        let comparison = index
+            .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            comparison.comparability_status,
+            ComparabilityStatus::Unknown
+        );
+        assert!(!comparison.comparable);
     }
 
     /// A retention window computed from an incomplete list would delete the
@@ -1440,6 +1777,8 @@ mod tests {
             metric_count: 4,
             modules: vec!["web.static".to_string()],
         }];
+        fingerprint(&mut baseline);
+        fingerprint(&mut candidate);
 
         let index = RunIndex::in_memory().unwrap();
         for b in [&baseline, &candidate] {
@@ -1483,6 +1822,8 @@ mod tests {
         );
         candidate.run.environment_digest = baseline.run.environment_digest.clone();
         candidate.scores.categories = vec![basket];
+        fingerprint(&mut baseline);
+        fingerprint(&mut candidate);
 
         let index = RunIndex::in_memory().unwrap();
         for b in [&baseline, &candidate] {
