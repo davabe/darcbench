@@ -8,8 +8,8 @@ pub(crate) use calibration::calibration_floor_ms;
 use calibration::{confirmed_batch, confirmed_kernel};
 mod deployment;
 mod memory;
-mod network_v3;
-pub use network_v3::paths::{measured_network_paths, NetworkPath};
+mod network;
+pub use network::paths::{measured_network_paths, NetworkPath};
 mod oltp;
 mod sandbox;
 pub(crate) mod stream;
@@ -733,7 +733,7 @@ fn check(
                 };
                 contracts::check(module, module_index, workload, rules)?;
                 match (id, version) {
-                    ("network.transfer", "3.0.0") => network_v3::check(module, workload),
+                    ("network.transfer", "3.0.0") => network::check(module, workload),
                     ("database.oltp", "2.0.0" | "2.1.0") => oltp::check(module),
                     ("wordpress.site", "2.0.0" | "2.0.1") => wordpress::check(module),
                     _ => Ok(()),
