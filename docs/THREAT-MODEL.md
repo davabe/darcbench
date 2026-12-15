@@ -1,539 +1,466 @@
 # DARCBench threat model
 
-Method: STRIDE over the assets and trust boundaries in
-`docs/ARCHITECTURE.md`. Every mitigation marked ✅ is implemented and covered by
-a test; ⏳ is planned with a phase; ⚠️ is an accepted residual risk.
-
-The framing that shapes everything below: **DARCBench is installed on machines
-that are already doing something.** The likely host is a production web server
-with customer sites on it, and the operator will often run the agent as root.
-A benchmark tool that is careless in that environment is a liability regardless
-of how good its numbers are.
-
----
+This analysis uses STRIDE and the trust boundaries in
+[the architecture](ARCHITECTURE.md). It describes the implementation prepared
+for the local `0.3.0-rc.1` candidate. References to code and tests explain
+how to inspect a control. They imply no external audit, approval, deployment
+or execution of a release workflow.
 
 ## 1. Assets
 
-| # | Asset | Why it matters |
-|---|---|---|
-| A1 | Availability of the host and the sites on it | A benchmark that causes an outage is a failure, however accurate |
-| A2 | Existing configuration (nginx, Apache, Plesk/cPanel, firewall, systemd) | Damage here is often unrecoverable without a restore |
-| A3 | Customer data on the host | Databases, site files, backups |
-| A4 | The agent's Ed25519 signing key | Compromise lets an attacker mint "authentic" results |
-| A5 | The dashboard access token | Grants full agent API access |
-| A6 | Result integrity | The product's entire value |
-| A7 | Identifying metadata | Hostnames, MACs, IPs, instance ids, panel inventory |
-| A8 | Third parties | The host must never be used to attack them |
+| Asset | Impact of compromise |
+|---|---|
+| Host availability, production applications and stored data | Service disruption, data loss and storage wear |
+| Existing web server, panel and firewall configuration | Unexpected exposure or a failed reload |
+| Agent signing seed, dashboard credentials and external tickets | Forged claims, disclosure or unauthorised load |
+| Private team grants, staged bytes, objects, job results and audit records | Cross-team access, lost evidence or incorrect history |
+| Inventory, measurements and reports | Identification of a host or disclosure of operational information |
+| Build inputs and distributed executables | Execution of modified code and loss of provenance |
+| Other machines and network endpoints | Unintended requests or load |
 
 ## 2. Adversaries
 
-| # | Adversary | Capability |
-|---|---|---|
-| a1 | Unauthenticated network attacker | Can reach any listening port |
-| a2 | Local unprivileged user on the host | Shared/reseller hosting is common |
-| a3 | Malicious operator | Wants a better score than the hardware deserves; controls the machine completely |
-| a4 | Malicious third-party module author | Phase 8 |
-| a5 | Supply-chain attacker | Compromised dependency or release artifact |
-| a6 | Curious insider at DARCBench | Control plane operator, Phase 5 |
-
----
+| Actor | Capability and trust boundary |
+|---|---|
+| Network client or unrelated website | Can address exposed listeners or trigger requests from a browser |
+| Other local account | Can manipulate its own files and connect to reachable local ports |
+| Operator or process running under the same UID | Can read that account's credentials and alter its data. Host administrators and the selected local container runtime remain trusted |
+| Submitting installation | Can sign fabricated data with its own key. Team access must remain scoped even if its input is hostile |
+| Dependency or artifact supplier | Can influence code that runs during builds, installation or a workload |
+| Private database administrator | Can manage roles, change stored evidence and recover an owner. API-level role checks cannot constrain this administrator |
 
 ## 3. Findings
 
 ### T-AGENT-RCE — Remote command execution via the API
-**STRIDE:** Elevation of privilege · **Adversary:** a1, a2 · **Severity:** critical
 
-The dashboard exposes a "start benchmark" button. The naive implementation
-accepts a command, or a test name interpolated into one, and is a remote shell.
+**Elevation of privilege · Critical**
 
-**Mitigation ✅ — structural, not filtering.** The API accepts a *module id
-string*; `Registry::get` maps it to a compiled-in Rust implementation or rejects
-it. There is no code path from an HTTP request to a process, a path or a command
-line. `ModuleId` has a restricted grammar (`[a-z][a-z0-9_]*` segments) that
-makes it safe as a path component, and `RunId` is `run_` plus 32 lowercase hex
-characters. Both reject traversal attempts at parse time, before any use.
-
-**Tests:** `unknown_modules_are_rejected_not_interpreted`,
-`run_ids_from_the_path_are_validated_before_use`, `module_id_grammar`.
-**Verified live:** `GET /api/v1/runs/..%2f..%2fetc%2fpasswd` → `400
-invalid_run_id`.
-
----
+The [agent router](../crates/darcbench-agent/src/server.rs) accepts a
+profile and module identifiers that resolve against the compiled registry.
+Run IDs use `run_` followed by 32 lowercase hex digits. The API has no
+arbitrary shell, executable, script, path or target URL parameter. A
+permitted workload can launch its own interpreter or container CLI. Those
+calls use the restrictions in T-EXEC and T-CONTAINER.
 
 ### T-DASH-UNAUTH — Unauthenticated dashboard
-**STRIDE:** Information disclosure, Elevation · **Adversary:** a1 · **Severity:** critical
 
-**Mitigation ✅.** Every endpoint except `/healthz` and `/api/v1/meta` requires a
-256-bit token. Default bind is `127.0.0.1`. `/api/v1/meta` deliberately reveals
-nothing about the machine — only that an agent is here and which protocol it
-speaks. Token comparison is constant-time. There is no "convenience" mode that
-disables auth on loopback.
+**Information disclosure and elevation of privilege · Critical**
 
-**Verified live:** `GET /api/v1/inventory` with no credential → `401`.
+The default listener binds to `127.0.0.1`. Static UI assets, `/healthz` and
+`/api/v1/meta` are public so a browser can load the interface and discover
+capabilities. Inventory, reports, run state, events and workload actions
+require authentication, including on loopback. The agent generates a random
+256-bit access token on startup unless the operator supplies a fixed one.
+A supplied token must be at least 32 printable ASCII bytes without
+surrounding whitespace. The agent omits it from startup output. Protect
+it from process listings and shell history and rotate it explicitly.
+Prefer [a dedicated private file](OPERATIONS.md#as-a-systemd-service)
+for a long-running service. Restrict access to the parent directory.
 
----
+The agent speaks HTTP. A non-loopback bind exposes the listener to other
+hosts and plaintext traffic discloses credentials. Prefer a protected
+tunnel or a TLS proxy on a trusted origin. Inventory reveal requires
+`include_sensitive=true`, a loopback bind and the access token presented as
+a bearer header. Cookie and query authentication receive redacted inventory.
+A proxy reaching a loopback listener can forward a bearer-authenticated
+request, so control who can reach the proxy and protect its logs.
 
 ### T-CSRF — Cross-site request forgery starting or cancelling runs
-**STRIDE:** Tampering, Denial of service · **Adversary:** a1 · **Severity:** high
 
-The operator's browser holds a session cookie. A malicious page they visit could
-`POST /api/v1/runs` and start a CPU-saturating benchmark on a production server.
+**Tampering and denial of service · High**
 
-**Mitigation ✅ — capability split.** Authentication produces one of two
-capabilities:
+Preflight, starting and cancelling a run require the access token in
+`Authorization: Bearer`. A valid session cookie or legacy token in a query
+grants read access. The agent emits no CORS permission headers.
 
-- `Auth::Header` — token in `Authorization: Bearer`. May mutate.
-- `Auth::Ambient` — token in the session cookie or query string. **Read-only.**
+`POST /api/v1/session` accepts authenticated readers. It sets
+`darcbench_session` to a separate random secret generated for this server
+process. The server rejects that value as a mutation bearer. Browser
+`EventSource` uses the cookie to read progress. The cookie has `HttpOnly`,
+`SameSite=Strict` and `Max-Age=86400`. Restarting the server invalidates
+the session secret. All readers of one process share it.
 
-A browser can be made to send a cookie cross-site; it cannot attach a custom
-header without a CORS preflight, which is refused (no CORS headers are emitted
-at all). SSE rides the cookie because `EventSource` cannot set headers, and
-streaming is read-only, so that is not a CSRF surface. The cookie is `HttpOnly`
-and `SameSite=Strict`, and is marked `Secure` when the browser reached the agent
-over TLS — determined from a terminating proxy's `X-Forwarded-Proto`, not from
-the bind address, because the agent itself always speaks plain HTTP. Marking it
-`Secure` on a plain-HTTP connection would make the browser discard it and break
-the SSE stream, which has no other way to authenticate.
-
-**Tests:** `cookie_auth_cannot_start_or_cancel_a_run`,
-`query_token_cannot_start_a_run_either`.
-**Verified live:** cookie-only and query-only `POST /api/v1/runs` → `403
-csrf_protection`.
-
----
+The cookie path defaults to `/`. A validated `X-Forwarded-Prefix` scopes
+it to the public dashboard directory. Invalid prefixes fail session
+creation. The first `X-Forwarded-Proto` value determines whether the cookie
+gets `Secure`. Neither forwarding header authorises requests. A custom TLS
+proxy must overwrite client values and pass the actual public scheme and
+prefix. Cookie paths do not isolate untrusted applications on the same
+origin.
 
 ### T-TOKEN-URL — Token leakage via the URL
-**STRIDE:** Information disclosure · **Adversary:** a1 · **Severity:** medium
 
-The agent prints `http://127.0.0.1:7842/?token=…` because `EventSource` cannot
-send headers, so the bootstrap has to arrive somehow.
+**Information disclosure · High**
 
-**Mitigation ✅.** The UI immediately exchanges the token for an `HttpOnly`
-cookie and calls `history.replaceState` to strip it from the address bar — so it
-does not persist in history, in a `Referer`, or in a URL the operator
-copy-pastes into a ticket. `Referrer-Policy: no-referrer` is set globally.
+The generated bootstrap URL uses a `#token=` fragment. Browsers omit it
+from HTTP requests. The [dashboard client](../apps/web/src/api.ts) reads it,
+uses a bearer header to obtain the read-only cookie, retains the bearer in
+memory for actions and removes the bootstrap parameters from the displayed
+URL. The server sets `Referrer-Policy: no-referrer`.
 
-**Verified live:** the browser's URL after load is `http://127.0.0.1:7843/`.
-
-**⚠️ Residual risk.** The token is in the operator's shell scrollback and, if
-the agent is behind a reverse proxy, in that proxy's access log. Documented in
-`docs/OPERATIONS.md`. Mitigated in practice by short-lived per-start tokens.
-
----
+Legacy `?token=` URLs still work. They can expose the full access token to
+proxy logs and intermediaries. A party that learns this value can reuse it
+as a mutation bearer. Terminal scrollback, command output including JSON,
+copied URLs, browser extensions and logging of headers can also expose
+secrets. Avoid recording access or cookie values.
 
 ### T-XSS — Script injection into the dashboard or a report
-**STRIDE:** Tampering · **Adversary:** a2 · **Severity:** medium
 
-Inventory strings come from `/proc`, `/sys` and DMI on a machine DARCBench does
-not control. A local user who can influence a DMI string or an interface name
-could try to inject markup into a shared report.
+**Tampering and disclosure · High**
 
-**Mitigation ✅.**
-- The HTML report escapes every dynamic value (`&`, `<`, `>`, `"`, `'`), tested
-  against a hostile CPU model string and kernel release.
-- React escapes by default; the UI never uses `dangerouslySetInnerHTML`.
-- The fallback console builds DOM nodes with `textContent`, never HTML strings.
-- CSP: `default-src 'self'; script-src 'self'; frame-ancestors 'none';
-  base-uri 'none'; form-action 'none'; object-src 'none'`.
-- The fallback console's script is served from its own route specifically so
-  `script-src` needs no `'unsafe-inline'`. A test fails the build if an inline
-  `<script>` reappears.
-
-**Verified live:** all CSP and hardening headers present on every response.
-
----
+The local report escapes dynamic strings. The dashboard uses React's text
+rendering and the fallback console uses DOM text nodes. The agent's content
+security policy limits scripts and connections to the same origin, denies
+framing and disallows object embedding. The offline history view projects
+a subset of job fields, escapes `<` in embedded JSON, renders text with DOM
+methods and pins its embedded script by hash. Keep the HTML private. It
+contains the full set of exported rows even when printing just one pair.
 
 ### T-SSRF-METADATA — Cloud metadata endpoint access
-**STRIDE:** Information disclosure · **Adversary:** a1, a2 · **Severity:** high
 
-Reading `169.254.169.254` would let a benchmark harvest IAM credentials, and any
-API that accepted a URL could be steered there.
+**Information disclosure · High**
 
-**Mitigation ✅.** DARCBench **never** queries a metadata endpoint. Cloud
-platform is inferred from DMI strings only. No API accepts a URL, a hostname or
-a path from a caller. Phase 2's network module will use a compile-time
-allow-list of endpoints, not caller-supplied ones.
-
----
+Discovery uses local information such as DMI. It has no cloud metadata
+client. The network workload uses a compiled
+[endpoint list](../crates/darcbench-modules/src/network_endpoints.rs).
+Neither the agent API nor a submitted bundle supplies an arbitrary fetch
+URL. The host resolver, network configuration and local runtime remain
+trusted. External load tickets have a separate boundary described in
+T-AMPLIFY.
 
 ### T-PATH — Path traversal and symlink attacks
-**STRIDE:** Tampering, Elevation · **Adversary:** a2 · **Severity:** high
 
-**Mitigation ✅.** All filesystem writes go through `StatePath::join`, which
-rejects empty, `.`, `..`, and any component containing `/`, `\` or NUL, and
-asserts the result is still under the root. Static asset lookup normalises to a
-compile-time table key and drops — rather than resolves — any segment containing
-`..`, including percent-encoded forms.
+**Tampering and elevation of privilege · High**
 
-**⏳ Phase 2.** When storage modules land, temporary files must additionally be
-created with `O_NOFOLLOW|O_EXCL` in a directory the agent owns, to close the
-symlink-swap race that only appears once we create files an attacker might
-predict.
+[State validation](../crates/darcbench-agent/src/config.rs) checks absolute
+paths, directory ownership, writable ancestors and symbolic links before
+preparing the state directory. A root-owned sticky ancestor such as
+`/tmp` can contain a private directory. New directories are created
+privately. `StatePath` restricts generated components. Regular agent files
+must be owned, singly linked and protected from writes by other accounts.
+Signing keys have additional restrictions in T-KEY.
 
----
+[State removal](../crates/darcbench-agent/src/artifacts.rs) uses an
+exclusive state lock. Runs and pruning also coordinate through an operation
+lock. An index row alone cannot authorise removal. Uninstall checks the
+managed-state marker, signing key, index if present, run directory IDs,
+signatures and recognised files before deleting a selection. It rejects
+an outstanding proxy receipt, unexpected entries and nonempty scratch or
+external directories. Preview applies the same checks. Confirmation removes
+individual files and empty directories. A late file can make removal fail
+partway through. Keep backups of evidence and the identity you need.
+
+These checks assume a trusted account. Path checks and later operations
+are not a general sandbox against another process with that account's
+authority. Avoid running the agent with unnecessary privileges.
 
 ### T-DISK — Filling the filesystem
-**STRIDE:** Denial of service · **Adversary:** a3 (self-inflicted) · **Severity:** high
 
-**Mitigation ✅.** Preflight refuses to start unless estimated writes plus a
-2 GiB margin fit in the free space reported by `statvfs`. `f_bavail` is used
-rather than `f_bfree`, so a root-run benchmark cannot eat the reserved-blocks
-margin that keeps a full filesystem recoverable. **Unknown free space is treated
-as unsafe, never as unlimited.**
+**Denial of service · High**
 
----
+[Preflight](../crates/darcbench-agent/src/preflight.rs) requires estimated
+writes plus a 2 GiB margin on the state filesystem. Unknown or insufficient
+space is blocking. Estimated logical writes and peak memory are planning
+figures. Other processes, filesystem compression, storage layers and
+concurrent use can change actual costs. Container daemon storage and the
+private history database can live on other filesystems. Monitor each one.
 
 ### T-PROD — Degrading a live production server
-**STRIDE:** Denial of service · **Adversary:** a3 (unintentional) · **Severity:** high
 
-**Mitigation ✅.** Read-only discovery detects hosting panels, web servers,
-databases, container runtimes and listening ports. `ProductionLikelihood` plus
-module safety class produce a `RiskClass`; anything above observational on a
-machine that looks live is `ProductionRisk` and does not start unattended.
-Preflight shows estimated duration, bytes written and network transfer before
-anything runs. `--force` overrides **warnings only** — a blocking finding can
-never be forced.
+**Denial of service · High**
 
-**Tests:** `a_live_looking_server_is_classified_production_risk`,
-`force_can_override_a_warning_but_never_a_blocker`.
-
----
+Read-only discovery identifies hosting panels, services, listeners and
+resource constraints. Preflight considers production likelihood and the
+selected workloads. A missing or incomplete listener survey can conceal
+live services. It raises production risk for load tests even when some
+other listeners are visible. A complete survey covers only the current
+network namespace. Operators still need to check colocated services.
+Preflight reports estimated resource use and distinguishes
+warnings from blocking findings. `--force` can acknowledge warnings.
+Blocking findings still prevent a run. Resource limits and cancellation
+reduce exposure but cannot guarantee the availability of colocated sites.
 
 ### T-CONFIG — Damaging existing server configuration
-**STRIDE:** Tampering · **Adversary:** a3 (unintentional) · **Severity:** critical
 
-Corrupting a Plesk vhost or restarting nginx on a live box is worse than any
-benchmark result is worth.
+**Tampering and service disruption · Critical**
 
-**Mitigation ✅.** The agent **never** modifies configuration. Detection is
-purely filesystem existence checks and `/proc` reads; discovered binaries are
-never executed to ask for a version. *Discovery* still executes nothing at all;
-what a Phase 3 runtime module executes, and under what constraints, is
-T-EXEC below — the two are deliberately separate, because "run it to see what
-version it is" is a convenience and "run it because measuring it is the
-deliverable" is not. The agent refuses to bind a port that
-already has a listener, and `FORBIDDEN_PORTS` hard-blocks 80, 443, 22, 21, 25,
-3306, 5432, 6379 and 8443 regardless of flags. Uninstall removes only the state
-directory, because that is genuinely all that was ever created.
+Discovery reads local state without modifying server or firewall rules.
+Dashboard startup refuses reserved service ports and an occupied address.
+The explicit [proxy command](../crates/darcbench-agent/src/proxy.rs) is
+the exception for writing under a server configuration directory.
 
-**✅ Phase 3 — `darcbench proxy`, and it still never modifies configuration.**
-The deliverable required generate, preview, validate, back up and rollback
-before activation. It is delivered under a stronger rule than the one asked
-for: *DARCBench never writes a byte into a path the web server reads.*
+- Preview generates text. `proxy apply --confirm` stages a snippet at a
+  fixed nginx or Apache location. Detected panel-managed hosts are refused.
+  The command checks for existing managed files, backups and references.
+  It locks the state and configuration directories, writes a recovery
+  receipt before moving any original aside and records the backup digest.
+- The generated prefix is a normalised absolute path with a trailing slash
+  and a restricted alphabet. For a non-root prefix the snippet redirects
+  the directory URL without its slash using HTTP 308. The proxy removes the
+  public prefix upstream and overwrites `X-Forwarded-Prefix` and
+  `X-Forwarded-Proto`. The agent still serves at `/` over loopback HTTP.
+- An isolated validator can reject the snippet and trigger rollback.
+  An unavailable validator leaves syntax unconfirmed. The operator reviews
+  the snippet, controls the include inside the chosen virtual host,
+  validates the live configuration and performs any reload. A reference
+  scan cannot account for every custom include or generated configuration.
+- Remove the operator-managed include before `proxy rollback --confirm`.
+  `--force` skips the reference scan only. Rollback checks the recorded
+  location, ownership, generated bytes and backup digest. Modified files,
+  unverifiable legacy backups and failed restoration require manual review.
+  Keep the receipt and backup until recovery succeeds.
 
-| Attack / accident | Mitigation |
-|---|---|
-| A generated file breaks a live server | ✅ The file goes to `/etc/nginx/darcbench-location.conf`, which nothing scans. It is inert until the operator adds one `include` themselves |
-| A syntactically broken snippet is handed to the operator | ✅ `apply` validates it in isolation against a generated wrapper, and removes it if the server's own validator rejects it |
-| DARCBench reloads the server at a bad moment | ✅ It never reloads. `apply` prints the command |
-| An existing file at our path is destroyed | ✅ Moved aside; and if the backup exists too, the whole operation is refused |
-| Rollback leaves a dangling `include` and the server will not start | ✅ The config tree is searched for references first; a live one refuses the rollback, naming file and line. `--force` overrides |
-| A URL prefix closes the config block and injects directives | ✅ Allow-list grammar `[A-Za-z0-9/._~-]`, so no character that terminates a block can appear |
-| A planted `nginx` on `PATH` is executed as root to "validate" | ✅ Validation goes through `runtime_exec` — compile-time allow-list, ownership check on the binary and every ancestor, fixed argv, cleared environment, hard timeout (T-EXEC) |
-| A panel regenerates the vhost and the snippet breaks or vanishes | ✅ Refused outright on Plesk, cPanel and DirectAdmin. No `--force` |
-| The operator's `include` line is edited or removed by DARCBench | ✅ It never writes that line and cannot remove it; rollback says so |
-
-**Verified live** against nginx 1.24: `apply` → isolated check passes → the
-operator adds the `include` → `nginx -t` parses the snippet → `rollback` is
-*refused* while the include is present → the line is removed → `rollback`
-succeeds → the server is byte-for-byte as it started. See
-[ADR-0014](adr/0014-reverse-proxy-integration.md), including the first design
-that wrote into `conf.d/` and was rejected by a real nginx on its first run.
-
-**⚠️ Accepted residual risk.** The dashboard becomes reachable on whatever
-hostnames that server block answers, protected only by its token — which will
-appear in the web server's access log the first time a browser follows the
-bootstrap URL (T-TOKEN-URL). `apply` says so and tells the operator to put the
-prefix behind whatever authentication their other admin paths use.
-
----
+An include can expose the dashboard on every hostname served by that
+virtual host. Restrict access and protect the browser-facing connection.
+See [ADR-0014](adr/0014-reverse-proxy-integration.md).
 
 ### T-EXEC — Executing a binary an attacker planted
-**STRIDE:** Elevation of privilege · **Adversary:** a2 · **Severity:** critical
 
-`php.runtime` and `node.runtime` (Phase 3) cannot measure how a machine runs PHP
-or JavaScript without executing the interpreter the operator installed. Every
-module before them executed nothing.
+**Elevation of privilege · Critical**
 
-The adversary is not the operator, who controls the machine anyway. It is **a2,
-a local unprivileged user** — shared and reseller hosting is the common case in
-this market, and the agent is frequently run as root. If a compromised account
-can write `/usr/local/bin/php`, a benchmark that executes "the PHP it found"
-hands that account root.
-
-**Mitigation ✅ (Phase 3), specified in [ADR-0013](adr/0013-executing-a-discovered-runtime.md):**
-
-- **A compile-time allow-list of absolute paths.** `$PATH` is never consulted:
-  it is environment, and a benchmark that runs whatever `php` resolves to runs
-  whatever the environment says.
-- **A safe-path check before execution.** The resolved binary and every ancestor
-  directory must be owned by uid 0 and must not be group- or world-writable. A
-  path that fails is skipped and the reason is reported, never silently used.
-- **Fixed argv, no shell.** Nothing from any caller reaches the command line;
-  the script is a compile-time constant written to the agent's own scratch
-  directory at mode `0600` and passed by absolute path.
-- **The environment is cleared, not filtered.** PHP reads `PHP_INI_SCAN_DIR` and
-  Node reads `NODE_OPTIONS`; both turn an environment variable into code
-  execution, and a filter is a list of the ones somebody thought of.
-- **A hard timeout**, with the child killed on every exit path including
-  cancellation.
-- **Everything executed is disclosed** in the bundle: path, version, SAPI,
-  OPcache state and limits. A result whose runtime cannot be described is not a
-  result anyone can compare.
-
-**Residual risk.** A root-owned interpreter that is itself malicious is outside
-this boundary, and so is a machine whose root is already compromised. Both are
-`a3`, and against `a3` no local measurement is trustworthy — which is why
-`SelfReported` exists.
-
----
+The [runtime executor](../crates/darcbench-modules/src/runtime_exec.rs)
+uses declared absolute locations, checks ownership and write permissions
+and invokes programs with argument vectors. It clears the inherited
+environment. PHP and Node workloads use agent-provided scripts. Container
+commands receive a private home and isolated configuration settings.
+Cancellable calls use a separate process group with timeout and cleanup.
+A detached descendant or work already submitted to a daemon can outlive the
+client. Administrators must trust the installed programs and their system
+configuration. See [ADR-0013](adr/0013-executing-a-discovered-runtime.md).
 
 ### T-CONTAINER — The container isolation tier
-**STRIDE:** Elevation of privilege, Tampering · **Adversary:** a2, a5 ·
-**Severity:** critical · **New in Phase 4**
 
-Anything that can run containers can mount the host root. Phase 4 needs
-containers anyway, because the alternative — measuring the database already on
-the machine — is T-DB.
+**Elevation of privilege, tampering and resource exhaustion · Critical**
 
-| Attack | Mitigation |
+Container runtime access can confer extensive host privileges. Treat the
+daemon, its configuration and the preloaded images as trusted dependencies.
+The [container implementation](../crates/darcbench-modules/src/container.rs)
+applies the following controls.
+
+| Boundary | Implementation and limit |
 |---|---|
-| A planted `docker` on `PATH` is executed as root | ✅ Compile-time path allow-list and the `runtime_exec` safe-path check on the binary and every ancestor (T-EXEC) |
-| A bind mount gives the container the host filesystem | ✅ `run_args` is a pure function and a test reads the whole vector for `-v`, `--volume`, `--mount`, `--privileged`, `--device` and anything shaped like a bind mount |
-| The benchmark database is reachable from the network | ✅ Published to `127.0.0.1` only, and a non-loopback binding reported by the runtime is refused rather than connected to |
-| A container escalates inside itself | ✅ `--cap-drop ALL`, `--security-opt no-new-privileges` |
-| A runaway container takes the host down | ✅ Memory, memory-swap and pid ceilings |
-| Benchmark data is written to a host disk, or survives the run | ✅ The data directory is a tmpfs; every run starts from an identical empty instance |
-| An environment value becomes a flag | ✅ Each `KEY=VALUE` follows its own `--env`, never spliced into a string |
-| A mutable tag changes what is measured | ✅ Images pinned by digest, enforced by a test over the allow-list (T-SUPPLY) |
-| An image is named into existence from config or an API call | ✅ `Image` has private fields and no public constructor; the allow-list is the only source |
-| DARCBench removes the operator's containers | ✅ `reap` filters on a label this agent sets, never on a name prefix an operator could collide with |
-| No runtime available, so the module measures the host's database instead | ✅ **No fallback path exists in the type.** Every failure is "not measured", and a test reads the operator-facing text to confirm none offers one |
+| Local runtime | Docker commands select `unix:///var/run/docker.sock`. Podman uses `--remote=false`. The client environment excludes inherited remote contexts, configuration and registry credentials |
+| Images | Required image references are compiled in and pinned by digest. The operator preloads them separately. Local inspection precedes use and launches specify `--pull=never`. The deployment Dockerfile starts `FROM scratch` with build networking disabled |
+| Privileges | Service containers use declared user IDs, drop all capabilities, request `no-new-privileges` and receive no host bind mount, device or privileged flag |
+| Resource use | Memory, memory-plus-swap and PID limits are requested from the runtime. The service budget includes a 512 MiB tmpfs allowance. WordPress accounts for MariaDB, the web service and a concurrent WP-CLI container, a 3 GiB peak budget. Daemon caches and image layers can still consume disk |
+| Ports | The harness requests publication on `127.0.0.1` only when needed and checks the reported binding. Local processes may reach a published port. PostgreSQL, Valkey and MariaDB publish no host database port |
+| Networking | Standalone database services use `--network none`. WordPress uses a dedicated bridge for its stack and blocks external HTTP in WordPress. A bridge allows routing and supplies no outbound firewall. Disabling automatic pulls gives no general guarantee of zero daemon traffic |
 
-**⚠️ Accepted residual risk.** The release profile aborts on panic and nothing
-runs on `SIGKILL`, so an agent that dies mid-run leaves its container running;
-`--rm` reaps on container exit, not agent exit. `reap` clears it at the start
-of the next run, which bounds the cost rather than eliminating it. Stated
-rather than hidden — it is the one guarantee the tier cannot make.
-
----
+**Cleanup limits.** Each module invocation gets a fresh
+`com.getdarc.darcbench.run` label value. Cleanup checks resource identity
+and ownership before removal. The agent does not sweep other runs or adopt
+old resources using a shared label. Cancellation and normal error handling
+attempt cleanup. A process abort, SIGKILL or an unavailable runtime can
+leave containers, networks or image tags behind. Inspect the local runtime
+and verify that the owning invocation has stopped before removing leftovers.
+A label by itself proves neither inactivity nor exclusive control.
 
 ### T-DB — Destroying a production database
-**STRIDE:** Tampering · **Adversary:** a3 (unintentional) · **Severity:** critical
 
-**⏳ Phase 4, specified now.** Database modules must create their own isolated
-instance and destroy only what they created. Connecting to an existing database
-server is refused. Every created object carries a `darcbench_<run_id>_` prefix,
-and cleanup deletes by prefix, never by pattern match on user data.
+**Tampering · Critical**
 
----
+Database and WordPress benchmarks use disposable fixtures. Their credentials
+are fixture values. These modules accept no operator database address,
+password or socket and have no fallback to a production database. Private
+history uses a separate, explicitly configured PostgreSQL database. It
+never acts as a benchmark target.
+
+### T-PRIVATE — Private history and team isolation
+
+**Disclosure, tampering and denial of service · High**
+
+The [private service](../apps/control-plane/PRIVATE.md) uses a Unix socket
+inside a private, owned directory. The agent checks the connected peer UID
+against its own effective UID before transmitting a credential. Each
+database connection checks role privileges and UTF-8 encoding. Commands
+using an existing database also check schema version 1. PostgreSQL forces
+row-level policies for uploads, runs, jobs and audit entries. Queries and
+role checks also enforce team membership.
+
+The API uses one bearer header, with no cookie login. Stored credentials are
+hashed. One-use invitations expire after 15 minutes and require a proof
+signed by the registered key. Rotation invalidates the previous credential
+at commit. Local owner recovery locks the owner, verifies a preview bound
+to the existing credential, creates and syncs a fresh private file and
+records the recovery. It revokes that owner's active direct invitations.
+An ambiguous commit requires checking the new key before discarding it.
+
+Team admission serialises reservations. The first chunk reserves the
+declared size. Uploads have an 8 MiB limit and 256 KiB chunks. Idle
+reservations expire after 24 hours. The logical quota excludes orphaned
+files, temporary copies, backups and database overhead. The API limits
+concurrent handlers, request time and per-credential request rates.
+
+Local publication uses a create-only staging file and hard link before
+committing the database row. Retry and worker reads require an owned,
+private, singly linked regular file of the expected size. A missing or
+damaged object is quarantined for restoration and explicit retry. Back
+up the database and object root together. A different valid directory can
+cause quarantine because the service has no database-to-directory binding.
 
 ### T-SCORE-FRAUD — Faking a good result
-**STRIDE:** Spoofing, Tampering · **Adversary:** a3 · **Severity:** high
 
-| Attack | Mitigation |
-|---|---|
-| Edit `bundle.json` scores | ✅ Signature breaks; server recomputes scores from raw metrics |
-| Edit raw metrics | ✅ Signature breaks |
-| Run only favourable modules | ✅ Explicit module list forces `Custom`, never rankable |
-| Hide failed modules | ✅ Failures are retained in the bundle and downgrade to `Partial` |
-| Claim a container is a machine | ✅ Scope detected with evidence and always displayed |
-| Debug build to game a threshold | ✅ `build_profile` recorded; non-release is not comparable |
-| Upload scores under a scoring model the server does not implement | ✅ Unrecognised model is fatal; a score the server cannot recompute is never `Validated` |
-| Clear `missing_required_categories` to dodge the `Partial` downgrade | ✅ Eligibility is decided from the *recomputed* card; every score field is compared |
-| Replay an old good result | ⏳ Phase 6: server-issued nonce + run token |
-| Patch the agent binary | ⏳ Phase 6: build hash must match a published release for `Verified` |
-| Clock manipulation | ✅ Backwards clock → `ClockAnomaly` → `Invalid`; durations use a monotonic clock |
-| Publish a custom run as standard | ✅ `Profile::is_standard()`, enforced in scoring and validation |
+**Spoofing and tampering · High**
 
-**Verified live:** editing `scores.total` in a stored bundle produces
-`signature INVALID` **and** `score recompute MISMATCH`, exit code 3.
+The [validator](../crates/darcbench-report/src/validate.rs) checks the
+bundle schema, run completion, clock ordering, build profile and reported
+evidence. The strict path verifies the Ed25519 signature and recomputes
+the original score using the model named in the bundle. An unsupported
+source model, contradictory metric evidence or a score mismatch prevents
+a successful rescore. Category coverage is derived from the recomputed
+claim. Explicit custom selections and incomplete results are unranked.
 
-**⚠️ Accepted residual risk.** An operator who controls the machine can always
-patch the agent and sign fabricated numbers with their own key. This is
-unfixable without hardware attestation, which DARCBench will not require. It is
-handled by *classification*, not prevention: a locally-signed bundle can never
-exceed `SelfReported`, and only `Validated`/`Verified`/`Official` are rankable.
-We do not build invasive hardware fingerprinting to chase it.
+The [evidence checks](../crates/darcbench-report/src/evidence.rs) can
+recompute summaries where samples remain. Historical and summary-only
+metrics have less evidence. A valid signature establishes what a key signed.
+An operator can generate internally consistent false data with that key,
+including a claimed executable digest and timestamps.
 
----
+On Linux the agent hashes the executing file through `/proc/self/exe`
+once per process. This preserves the original executable identity across
+an atomic replacement during a run. Inaccessible bytes leave the field
+absent. The release test also hashes the packaged executable independently
+and checks the claim on a run interrupted after replacing a private copy.
+
+Offline and private checks award at most `SelfReported`. Scores under
+`dbs/0.2.0-dev` are uncalibrated. A public service with nonce redemption,
+build checks and higher verification tiers is [design work](PUBLIC-RESULTS.md).
+A release artifact attestation alone cannot prevent replay of old results.
 
 ### T-KEY — Agent signing key compromise
-**STRIDE:** Spoofing · **Adversary:** a2 · **Severity:** medium
 
-**Mitigation ✅.** The key file is created with mode `0600` **at creation time**,
-via `OpenOptions::mode()` with `create_new`, so there is no window where it
-exists world-readable. It is never logged (`Debug` prints only the key id), never
-transmitted, and never included in a bundle. A truncated or malformed key file is
-rejected rather than padded.
+**Spoofing · High**
 
-**Tests:** `persisted_key_is_owner_only_and_reloads_identically`,
-`a_truncated_key_file_is_rejected_rather_than_padded`,
-`debug_never_prints_the_private_key`.
-
----
+The [key manager](../crates/darcbench-report/src/signing.rs) creates a
+fresh signing seed with exclusive creation and mode `0600`. Unix reads
+use a nonblocking, no-follow open and check the opened descriptor for a
+regular 32-byte file owned by the current UID with one link and no group or
+other access. Debug output omits the private seed. Enrolment and uploads
+send public keys and signatures. The seed stays local. A stolen key can
+sign new claims, so protect backups as carefully as live state.
 
 ### T-PRIVACY — Leaking identifying data in a shared report
-**STRIDE:** Information disclosure · **Adversary:** a6, accidental · **Severity:** medium
 
-**Mitigation ✅ — redaction by default, in the type system.** Identifying values
-are wrapped in `Sensitive<T>`, whose `Serialize` emits `[redacted]` unless a
-scoped policy says otherwise. The failure mode of forgetting to think about
-privacy is *over*-redaction, not a leaked hostname on a public page. Revealing
-is opt-in, thread-scoped, and refused entirely on non-loopback binds. DMI serial
-numbers and UUIDs are never collected at all. Run ids are random, not derived
-from any host property.
+**Information disclosure · High**
 
-**Verified live:** hostname and MAC addresses render as `[redacted]` in a bundle
-fetched over the API.
+The default inventory serializer redacts identifying fields. New signatures
+cover redacted mount data. The reader preserves the original signed
+representation for verification of older bundles. A legacy bundle that
+signs private mount information cannot be safely redacted in place while
+keeping its signature. Verify the original locally and use a redacted
+report when appropriate. The agent refuses private upload of such a file.
 
----
+Review free-form context, warnings, timestamps and hardware details before
+sharing any report. Redaction is not anonymisation. Run IDs are random,
+but the same signing key can link multiple results.
 
 ### T-DOS-STREAM — Resource exhaustion via slow SSE clients
-**STRIDE:** Denial of service · **Adversary:** a1 · **Severity:** low
 
-**Mitigation ✅.** Bounded broadcast channel and a 4096-event replay buffer. A
-lagging consumer's stream ends rather than growing without bound, forcing a
-reconnect with `Last-Event-ID` — which is the path that can actually recover the
-gap. Telemetry is capped at 1 Hz. The UI bounds its own log and telemetry
-buffers.
+**Denial of service · Medium**
 
----
+Live event delivery uses bounded buffers. Sequence numbers allow clients
+to discard duplicates. A lagging subscriber may lose the connection.
+Reconnect with `Last-Event-ID`. A replay position outside the live buffer
+returns `410 replay_unavailable` and requires fetching current state.
+Stored runs use their event log. A signed bundle can survive independently
+of that log. A bundle alone cannot demonstrate the contents of a missing
+event stream. See the [event protocol](REALTIME-PROTOCOL.md).
 
 ### T-SUPPLY — Compromised dependency or release artifact
-**STRIDE:** Tampering · **Adversary:** a5 · **Severity:** high
 
-**⏳ Phase 8.** SBOM generation, `cargo audit` and `pnpm audit` in CI,
-reproducible builds, signed release artifacts and container images, published
-checksums. The install script must offer a verifiable alternative to
-`curl | sh` — a documented download-verify-run sequence with published
-signatures.
+**Tampering and elevation of privilege · High**
 
-**Mitigation ✅ today.** The dependency set is small and deliberate; `unsafe`
-code is forbidden workspace-wide; no third-party benchmark binaries are bundled.
+[CI](../.github/workflows/ci.yml) checks the pinned Rust and pnpm versions,
+locked Rust builds, the frozen web lockfile, Rust advisories, dependency
+policy and high-severity web dependency findings. External workflow
+actions are pinned to commits. The workspace forbids unsafe Rust in its
+own crates. Native libraries, build scripts and external tools remain
+dependencies that execute with the build account's privileges.
 
----
+The [release workflow](../.github/workflows/release.yml) keeps source
+builds and native execution on read-only runners. The publishing job
+checks archive and executable hashes against the tested inputs, verifies
+the tag and requests provenance for both archives and both manifests.
+Use the [release verification procedure](RELEASE-STRATEGY.md) with actual
+published files. Checksums from the same untrusted source cannot
+authenticate a download. Each candidate archive carries a target-specific
+CycloneDX inventory and third-party notices. A component list does not
+authenticate a build. Independent rebuild comparisons remain open.
 
 ### T-MODULE — Malicious third-party module
-**STRIDE:** Elevation · **Adversary:** a4 · **Severity:** high
 
-**Mitigation ✅ by omission.** There is no dynamic module loading. The registry
-is a compile-time table.
+**Elevation of privilege · High**
 
-**⏳ Phase 8.** If third-party modules ship, they require signed manifests,
-integrity hashes, declared resource bounds, execution under seccomp + namespaces
-+ cgroups, and they may **never** contribute to the official total score
-(ADR-0006).
-
----
+The registry contains compiled modules. It has no dynamic loader.
+[ADR-0006](adr/0006-module-isolation.md) describes isolation requirements
+for possible future extensions. The Phase 8 design calls for signed
+manifests, integrity hashes, declared resource bounds and sandboxing with
+seccomp, namespaces and cgroups. Third-party modules are excluded from
+the official total.
 
 ### T-AMPLIFY — Using DARCBench to attack third parties
-**STRIDE:** Denial of service (of others) · **Adversary:** a3 · **Severity:** high
 
-A benchmark suite that lets you point a load generator at an arbitrary URL is a
-DDoS tool with a scoring model.
+**Denial of service · High**
 
-**Mitigation ✅ today:** no module accepts a URL or hostname.
-**⏳ Phase 2/3, binding:** network endpoints come from a compile-time
-allow-list; HTTP load generation targets **only** a server the agent started.
-There will be no "benchmark this URL" feature. This is a permanent product
-constraint, not a backlog item.
+Ordinary HTTP workloads target fixtures created by the harness. The network
+module uses [compiled measurement APIs](BENCHMARK-METHODOLOGY.md#network).
+Network 4.0.0 accepts no URL or target parameter. It requests at most
+70 downloads per run, paces each group, follows no redirect and stops
+after a rejected HTTP status. In-flight requests can have reached the
+service before the rejection. The 512 MiB allowance covers HTTP response
+bytes read by the application. Network overhead can increase real traffic,
+and multiple installations or NAT clients can share a provider's quota.
+Use default Quick or Standard Local to avoid external measurement traffic.
 
-**Amended in Phase 3 for the external load-generator mode, and the wording
-above changed with it.** It previously said "a server the agent started *on
-loopback*". The external mode lets the generator run on a second machine, so
-the origin it drives is on a different host and the loopback clause is no
-longer literally true — but the substance is unchanged and is what the clause
-was protecting:
-
-* The generator still cannot be pointed at an arbitrary URL. It takes a
-  host and a port, and before it sends a single request of load it must
-  receive a `SessionOffer` (`darcbench-protocol::external`) carrying a
-  protocol version it recognises, from a peer that accepted a 256-bit token
-  the operator carried from the target machine by hand. A stranger's web
-  server cannot produce one, so a stranger's web server is never loaded.
-* The property is **consent, not access control**, and the difference is
-  stated plainly rather than glossed: nothing can stop somebody writing their
-  own load generator. What this stops is *this* binary being usable as one,
-  and an operator accidentally pointing a benchmark at production.
-
-**Verified live:** `an_external_origin_without_a_token_never_starts_listening`
-and the `Refusal::*` tests in `darcbench-protocol::external`.
-
----
+External mode adds a separate trust boundary.
+The operator carries a ticket issued by `web-target` to `web-drive`. Treat
+the entire ticket as a secret from a trusted machine. The ticket contains
+the destination, control endpoint and session credential. It can also carry
+a certificate for TLS. Encoding the ticket for transport provides no
+authentication of its sender. Accept tickets only from targets you control
+through a trusted channel.
 
 ### T-EXPOSE — The benchmark origin reachable by strangers
-**STRIDE:** Denial of service, Information disclosure · **Adversary:** a3 ·
-**Severity:** medium · **New in Phase 3**
 
-The external load-generator mode is the first time DARCBench opens a listening
-socket on something other than loopback for a *benchmark* (the dashboard's
-`serve --bind` has always been able to, and warns loudly). A benchmark origin
-on a datacentre network is a thing strangers can find.
+**Disclosure and denial of service · High**
 
-| Attack | Mitigation |
-|---|---|
-| Reach the origin without the token | ✅ Every request must carry `x-darcbench-session`; a request without it is `401` and the connection is closed |
-| Probe with something that is not a well-formed request at all | ✅ On a gated origin a malformed or oversized head is also `401` and also counted. It used to answer `400`/`431` and count nothing, which told a scanner it had found an HTTP server and left no trace — and most scanner traffic is exactly that shape |
-| Map which object sizes exist by reading status codes | ✅ The token gate runs *before* the body table, so an unauthenticated client cannot tell a configured size from an unconfigured one |
-| Hold the origin's bounded connection slots while guessing | ✅ A refused request ends the connection; slots are bounded by `MAX_LIVE_CONNECTIONS` |
-| Hold a slot indefinitely by trickling a head that never ends | ✅ `HEAD_DEADLINE` is checked on every pass of the read loop. It used to be checked only when a read would have blocked, so a peer producing one byte per poll window never reached it — about 26 minutes per slot, renewable, and needing no token because the head is never finished |
-| Invalidate a competitor's run by port-scanning it | ✅ Unauthorised requests are counted in `Origin::refused`, never in `Origin::served`, so they cannot fail the reconciliation |
-| Get the origin listening on a network the operator did not intend | ✅ A wildcard bind is refused, including the IPv4-mapped spelling `::ffff:0.0.0.0`, which `IpAddr::is_unspecified` does not recognise and a dual-stack kernel binds as `INADDR_ANY` |
-| Start an unauthenticated external origin by omitting the token | ✅ `OriginError::ExternalWithoutToken`, checked before the listener is created |
-| Leave a listener open indefinitely | ✅ `TargetSession::start` refuses a TTL outside `MIN_SESSION_SECS..=MAX_SESSION_SECS` (4 hours) and the session shuts the origin down when it expires. *This row read ✅ before either constant was referenced by anything; it is true now* |
+An external target binds a specific interface and requires a session
+credential. It refuses wildcard addresses. The origin checks the token
+before serving objects, bounds concurrent connections and enforces request
+header deadlines. The target limits session lifetime to 30 seconds through
+four hours. The generator checks a fresh proof of the ticket at the object
+listener before each phase. Object requests and control reports use
+different credentials derived from the ticket. Plain HTTP exposes those
+credentials on their respective channels. Use TLS or a trusted private
+network and protect ticket output from logs and shell history.
 
-**⚠️ Accepted residual risk.** The token travels in clear on a plaintext
-origin, exactly as the dashboard's does. An operator on an untrusted network
-should use the TLS origin or a private link. This is disclosed rather than
-prevented, because the alternative — refusing to run without TLS — would
-prevent the plaintext measurement the module exists to take.
-
----
+Each issued target session shares a 512 MiB object body allowance across
+connections. The origin reserves the whole body before writing it. A
+concurrent reservation can alter both the remaining time and byte budget,
+so the origin checks both again on contention. Failed writes consume their
+reservation. The allowance excludes requests, headers, control messages,
+TLS and transport overhead. It cannot establish a billing limit.
 
 ### T-EXT-FRAUD — A dishonest external generator
-**STRIDE:** Tampering · **Adversary:** a3 · **Severity:** medium ·
-**New in Phase 3**
 
-The external generator is a different machine reporting numbers about a machine
-it does not own, and the headline figure is throughput — exactly what a
-dishonest generator would inflate.
+**Spoofing and tampering · Medium**
 
-| Attack | Mitigation |
-|---|---|
-| Report more requests than were issued | ✅ `SessionReport::reconcile` rejects a successful count exceeding the origin's own `served`; a response the generator read is a response the origin sent |
-| Request a size the origin does not serve and report the 404s as 1 MiB transfers | ✅ `served` counts only requests answered with a body. A 404 is 46 bytes and no work, and counting it would have let a fabricated byte-throughput reconcile perfectly against a machine that did essentially nothing |
-| Sum shape counts past `u64::MAX` so the total wraps to something small | ✅ `claimed_requests` saturates |
-| Report a run while a third party also loads the origin | ✅ A served count materially above everything the generator says it attempted is rejected — the surplus came from somewhere, and the numbers then describe the origin serving two clients |
-| Hide work by discarding a phase and not reporting it | ✅ Warm-up is a reported field and counts toward the claim. The allowance is for requests in flight and nothing else; anything a generator issues and does not report is indistinguishable from a stranger, by design |
-| Submit a report for a different session | ✅ Session id checked |
-| Report a flattering latency distribution for requests it really did issue | ⚠️ **Not mitigated.** See below |
-| Misreport the completed/failed split within a shape | ⚠️ **Not mitigated.** The two-sided bound constrains the sum, not the split |
+The [external protocol](../crates/darcbench-protocol/src/external.rs)
+checks the session identifier and reconciles reported request counts,
+including warm-ups, against responses served by the origin. A bounded
+allowance covers requests in flight. This constrains the reported totals.
+It cannot independently validate latency percentiles or the distribution
+of failures among shapes. Trust in the generator remains necessary.
 
-**⚠️ Accepted residual risk, stated precisely.** Reconciliation proves how many
-requests the origin answered with a body, and bounds the generator's claims
-above and below by it. It does **not** prove their *timing*, and it does not
-prove the split between completed and failed within a shape. A generator that
-genuinely issued a million requests and then reported invented percentiles for
-them would pass every check. This is why the mode is opt-in, why the generator's identity is
-recorded in the bundle, and why an externally-generated result is trusted
-exactly as far as the operator running both machines is — which, since both
-machines are theirs, is the same trust T-SCORE-FRAUD already accepts for a
-local run.
+## 4. Residual risks
 
----
-
-## 4. Residual risks, accepted
-
-| Risk | Why accepted |
-|---|---|
-| Operator can fabricate results on their own machine | Unfixable without attestation; handled by verification tiers |
-| Token in shell scrollback / proxy logs | Inherent to a printable bootstrap URL; mitigated by short-lived tokens |
-| Benchmarking degrades a production host the operator chose to test | Legitimate use; made explicit and informed, never silent |
-| Container-scoped results misread as host results | Detected, labelled and displayed; cannot be prevented, only disclosed |
-| Uncalibrated scoring model | Disclosed everywhere; enforced by a test |
+Local operators and administrators retain broad authority. A production
+benchmark can affect other workloads. A proxy can widen exposure, a daemon
+can outlive its caller and a private object store can drift from its
+database. Review these boundaries before enabling the corresponding
+features. Keep uncalibrated results out of rankings.
 
 ## 5. Reporting
 
-`SECURITY.md` has the disclosure process. Security issues go to
-`security@getdarc.com`, not to the public issue tracker.
+Follow the [security policy](../SECURITY.md) and send vulnerability reports
+privately to `security@getdarc.com`.

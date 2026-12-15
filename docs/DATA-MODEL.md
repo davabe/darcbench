@@ -1,12 +1,22 @@
 # Data model
 
-The governing principle: **immutable evidence is separated from derived scores.**
-Raw measurements are facts about what a machine did. Scores are an opinion about
-what those facts mean, expressed by a versioned model. Keeping them apart is what
-makes rescoring, verification and tamper detection all possible with the same
-mechanism.
+The Linux agent keeps measurements, context and versioned scores in a signed
+bundle. The run index and reports are derived views. Keep the bundle and its
+event log together for independent checks.
+
+Verification requires unique decoded JSON object members at every depth,
+including in terminal notifications. Each event is limited to 16 MiB of
+JSON excluding its line ending. A bundle may have an authentic signature
+even when the accompanying log is incomplete or ambiguous. Check signature,
+score reconstruction, evidence coverage and event consistency separately.
+See the [negative controls](experiments/2026-12-15-bundle-input.md).
 
 ## Entities
+
+The original model below includes planned public and organisational entities.
+It describes the product design across phases. The current private service
+uses a narrower schema documented in
+[Private operation](../apps/control-plane/PRIVATE.md).
 
 ```mermaid
 erDiagram
@@ -33,129 +43,332 @@ erDiagram
   USER ||--o{ AUDIT_EVENT : generates
 ```
 
-Entities above the line exist in Phase 1 as concrete Rust types; organisations,
-teams, providers, plans, public reports, comparisons and audit events are the
-control-plane schema (Phase 5), specified here so nothing built earlier blocks
-them.
-
-## The evidence layer (immutable)
+## The evidence layer
 
 | Type | Rust | Key fields |
 |---|---|---|
 | `Sample` | `MetricSample` | `rep`, `value`, `duration_ms`, `warmup` |
-| `Metric` | `Metric` | `key`, `label`, `unit`, `direction`, `value` (median), `summary`, `samples[]`, `outliers[]` |
+| `Metric` | `Metric` | `key`, `label`, `unit`, `direction`, `value`, `summary`, `samples[]`, `outliers[]` |
 | `Summary` | `stats::Summary` | `n`, `min`, `max`, `mean`, `median`, `stddev`, `cv`, `ci95` |
-| `ModuleResult` | `ModuleResult` | `module` (id + version), `status`, timestamps, `metrics[]`, `warnings[]`, `context` |
-| `EnvironmentSnapshot` | `Inventory` | platform, cpu, memory, storage, network, software, `gaps[]` |
-| `TelemetryPoint` | `TelemetrySnapshot` | CPU busy/steal/iowait, load, memory, swap, frequency, temperature, PSI, I/O rates |
+| `ModuleResult` | `ModuleResult` | Module ID and version, cycle, status, timestamps, metrics, warnings and context |
+| `EnvironmentSnapshot` | `Inventory` | Platform, CPU, memory, storage, network, software and collection gaps |
+| `TelemetryPoint` | `TelemetrySnapshot` | CPU and cgroup counters, load, memory, swap, frequency, thermal readings, PSI and I/O rates where available |
 
-Every repetition is retained, in physical units, warm-ups included and flagged.
-Outliers are recorded as indices, never removed.
+Sampled metrics retain physical units. A warm-up sample has `warmup: true`
+and is excluded from the measured summary. Measured repetitions can restart
+`rep` at zero. Outlier indices preserve the underlying observations. Some
+metrics support summary-only evidence. The verifier reports these separately
+from metrics it can check against samples.
 
-`gaps[]` is important: a fact the collector could not determine is *reported*,
-not defaulted. A silently-zero core count would corrupt every score derived
-from it.
+The agent records workload comparability under
+`context["darcbench.comparability"]`. The fingerprint covers the module ID,
+workload major version and the manifest-declared facts resolved from module
+context, agent metadata and the redacted environment. Keeping this record in
+the existing context map lets earlier `darcbench.bundle/1` readers retain it.
+Verification recomputes the fingerprint. A missing record leaves comparability
+unknown. `run.comparability_not_recorded` can identify unresolved facts.
+The inventory's `gaps` describe missing observations.
 
-## The derived layer (recomputable)
+The local comparison key can include observations already signed outside
+the original fingerprint. CPU 1.1.1 through 1.2.0 require the complete
+`isa_dispatch` map for this derivation. The index and cycle diagnostics
+verify the version's own fingerprint first. CPU 1.2.1 includes this map
+directly. The original record, signature and score card remain unchanged.
 
-| Type | Rust | Notes |
-|---|---|---|
-| `ScoreCard` | `ScoreCard` | Total, categories, facets, composites, stability, efficiency, `uncalibrated`, `uncapped_total`, `weak_link_applied`, `balance_index`, `missing_required_categories`, `unreferenced_metrics` |
-| `Verdict` | `Verdict` | `state`, typed `reasons[]`, `validator_version` |
+## The derived layer
 
-`ScoringModel::score_run(profile, &[ModuleResult]) -> ScoreCard` is a pure
-function. Given the evidence layer and a model version, the derived layer is
-reproducible byte for byte — which is what server-side recomputation checks.
+`ScoringModel::score_run` takes the selected profile and module results.
+The score card records the scoring model, category and composite scores,
+stability, efficiency, missing required categories and unreferenced metrics.
+`total_is_standard` and `uncalibrated` describe separate properties. A
+provisional model can produce a standard total that remains uncalibrated.
 
-`unreferenced_metrics` deserves a note: a metric with no reference anchor is
-*surfaced*, not dropped, so a module that silently stopped contributing to a
-score is visible rather than invisible.
+Validation returns a verdict with a state, typed reasons and validator version.
+The lifecycle in `run.state` describes completion, cancellation or failure.
+It is possible to finish a run and receive a `Partial` verdict.
 
 ## The bundle
 
-`darcbench.bundle/1`:
+The `darcbench.bundle/1` schema separates the run plan, evidence and derived
+outputs. Optional fields can be absent in earlier records.
 
-```
+```text
 Bundle
-├── meta       schema, protocol, agent_version, build_target, build_profile, generated_at
-├── run        run_id, profile, state, timestamps, duration, modules[],
-│              environment_digest, events_digest, event_count
-├── environment  full Inventory, serialised under the ambient redaction policy
-├── modules[]  ModuleResult — the evidence
-├── scores     ScoreCard — derived
-├── verdict    Verdict
-├── telemetry  TelemetrySummary (aggregated; the full series stays on disk)
-└── signature  Ed25519 over canonical JSON of everything above
+├── meta       schema, protocol, agent_version, build_target, build_profile,
+│              generated_at, optional agent_build_hash
+├── run        run_id, profile, workload_profile, cycle_target_minutes, state,
+│              started_at, finished_at, duration_ms, modules, environment_digest,
+│              events_digest, event_count, stopped_because, guards_not_enforced,
+│              comparability_not_recorded
+├── environment  redacted inventory
+├── modules[]  measured attempts with cycle and status
+├── scores     versioned ScoreCard
+├── verdict    recorded validation result
+├── telemetry  summary with available counter coverage and cycle windows
+├── sustained_diagnosis  optional observations for cycling runs
+└── signature  Ed25519 over DCJ/1 canonical JSON excluding this field
 ```
 
-Two digests, doing different jobs. `environment_digest` covers only
-performance-relevant facts — CPU model, topology, memory size, kernel,
-virtualization, cgroup limits — so it detects a machine changing materially
-mid-run while excluding volatile values like free memory and identifying values
-like hostname. It is therefore safe to publish. `events_digest` covers the
-ordered event stream, so a viewer can prove the events they saw match the bundle
-they were given.
+`run.profile` records the classification. `run.workload_profile` identifies
+the sampling plan used even if explicit module selection made the run custom.
+`run.modules` is the plan. `modules[]` contains the recorded attempts, which
+can span multiple cycles or stop before all modules have run.
 
-Telemetry is summarised in the bundle rather than shipped raw: a 60-minute
-endurance run at 1 Hz is 3600 samples per field, which does not belong in a
-shareable artifact. The full series stays in the run directory.
+`environment_digest` fingerprints performance-relevant inventory such as CPU
+topology, memory size, kernel, storage devices, link speed and cgroup limits.
+Available affinity information also contributes. A digest can link results
+across runs. It cannot establish machine identity or continuous stability.
+
+The [memory capacity view](API.md#get-apiv1inventory) uses signed
+`environment.memory` and `environment.platform` fields when rendering a
+stored report. Visible memory use is total minus MemAvailable and can
+include other processes. Neither it nor swap use estimates per-process
+consumption. A historical inventory without the remaining allowance
+cannot establish current-style headroom. Volatile usage and headroom are
+excluded from the environment digest.
+
+`events_digest` covers the first `event_count` ordered envelopes. The two
+final notifications refer back to the completed bundle. The full telemetry
+series is in `events.ndjson`. See the
+[event integrity contract](REALTIME-PROTOCOL.md#5-integrity).
 
 ## On-disk layout
 
-```
-$DARCBENCH_HOME/                 # or $XDG_STATE_HOME/darcbench, ~/.local/state/darcbench
-├── agent.key                    # Ed25519 seed, mode 0600
-├── index.db                     # SQLite run index. Derived; delete it and the
-│                                # agent rebuilds it from the bundles at startup
+The [state directory](INSTALLER-AND-DISCOVERY.md#state-and-removal) contains
+the local installation identity, derived metadata and run artifacts. Optional
+entries depend on the commands used.
+
+```text
+<state>/
+├── .darcbench-state-v1          managed state marker and operation lock
+├── agent.key                    private Ed25519 seed, created with mode 0600
+├── index.db                     local SQLite projection
+├── proxy.json                   optional reverse proxy receipt
+├── scratch/                     temporary workload data
+├── external/<session_id>.json   separate external load session record
 └── runs/<run_id>/
     ├── bundle.json
     ├── report.html
     └── events.ndjson
 ```
 
-Every write goes through `StatePath::join`, which rejects `.`, `..`, separators
-and NUL, and asserts the result is under the root.
+SQLite may also create journal, WAL and shared-memory files. Proxy or
+external-session commands can create state before the signing identity exists.
+The key must be private, owned by the effective user and have one link.
+The agent validates the directory layout and regular files. Run paths use
+parsed run IDs and fixed artifact names.
+
+On Linux the agent prepares `runs/.<run_id>.partial`, writes and syncs the
+three files, then renames the directory into place without replacing an
+existing run. Interrupted writes can leave a staging directory. Inspect
+unexpected files before attempting removal. A separately requested
+`run --output` writes an additional bundle in an existing directory outside
+agent state. The agent resolves the parent before the run and holds it
+open until export. Only a new private file can be created. A failed
+export leaves the original run in the managed history.
+
+## Local index and API
+
+The standalone index uses SQLite `user_version = 7`. It projects run metadata,
+metrics, categories and module comparability from bundles. The agent recognises
+its database layout before migration. It can rebuild older supported projections
+from the bundles and refuses foreign or newer schemas. If opening the index
+fails, the run manager can fall back to an in-memory index. A missing history row
+alone does not establish that a bundle was lost.
+
+At startup and for history commands, reconciliation considers run directories
+with valid IDs. It records new or changed bundles, checks directory IDs against
+bundle IDs and forgets missing runs. A file that stays unreadable during
+reconciliation loses its cached row. Its contents remain untouched. Restoring
+the original makes it eligible for indexing again. The cache compares device,
+inode, size, change time and modification time. A restore that preserves size
+and modification time on another inode now triggers a refresh. Timestamps
+can collide. A listing is a cache view. Verify the actual evidence before
+trusting a result.
+
+| Operation | Behaviour |
+|---|---|
+| `darcbench status --limit 20` | List recent indexed runs. The default limit is 20. |
+| `GET /api/v1/runs` | Return in-process summaries followed by rows from the most recent 200 indexed runs, skipping IDs already listed. |
+| `GET /api/v1/runs/{id}` | Return `summary` and `last_seq`. The cursor is null for a run represented only by the index. |
+| `GET /api/v1/runs/{id}/bundle` | Return the signed JSON for a finished run, subject to legacy privacy checks. |
+| `GET /api/v1/runs/{id}/report` | Render HTML from the bundle. |
+| `GET /api/v1/runs/{id}/events` | Stream live events or replay a verified stored log. |
+| `GET /api/v1/runs/{baseline}/compare/{candidate}` | Load the two saved bundles and validate the pair independently of the cached listing. |
+
+These endpoints require [authenticated access](INSTALLER-AND-DISCOVERY.md#dashboard-access).
+Historical summaries map `started_at` to `created_at` and expose module IDs.
+The index retains versioned module references. `progress` is the number of
+`Completed` or `Degraded` attempts in the last cycle divided by the number
+of planned modules, bounded to the interval from 0 to 1. An empty plan has
+zero progress. For cycling runs the last recorded telemetry window identifies
+the cycle, falling back to the latest module cycle when windows are absent.
+An incomplete last cycle can leave progress below 1 after a run stops.
+
+`darcbench compare <baseline> <candidate>` and the comparison endpoint expose
+comparability and its reasons separately from metric ratios. Check
+`comparability_status` and the row's `change_available` flag before using
+the direction-adjusted ratio. For eligible rows a ratio above one favours
+the candidate. Web latency needs a matching offer on both sides. The
+`web_latency` object retains the absolute rate, fraction of capacity and
+range of successes per window from each verified result when available.
+Invalid signatures prevent comparison. Degraded or incomplete modules and
+failed independent checks can make a pair incomparable.
+
+## Reports and verification
+
+`darcbench report [run_id]` prints a stored bundle. Without an ID the agent
+checks signed bundles and selects the completed run with the latest signed
+`finished_at`. The smallest run ID breaks a tie, as in local history and
+retention. Copying an old file or rebuilding the index preserves that order.
+Unreadable or unverified runs are skipped with a warning. An explicit ID
+also allows inspection of a cancelled or failed run and never falls back
+to a different run. Signature verification alone does not establish
+measurement validity or the accuracy of the machine clock.
+
+`--html` renders the report. `--diagnostics` prints derived JSON separate
+from signed evidence. Diagnostics require a verified signature, consistent
+measurement evidence and a matching score card under a supported model.
+The independent `verdict` accompanies the diagnostics. A cancelled run
+can have consistent observations and still have an invalid verdict.
+For `web.static` 2.0.0 through 2.1.1, `cycles[].web_latency` describes
+the offered rate, small-object capacity fraction and each measured
+repetition. A missing phase gives null. A window without successes
+keeps its errors and has null `p99`. Otherwise `rank` is one-based and
+`positions_above_rank` counts sorted positions. `strictly_slower`
+counts only responses above the tied group. Dispatch-delay p99 covers
+scheduled requests including failures. Process CPU covers every thread.
+
+Independent verification counts distinct Web latency keys with a zero
+timing despite successful responses in a measured window. The field
+`unresolved_web_latencies` includes series withheld by the producer.
+An all-error window is a request failure. A warm-up is outside the count.
+Neither case establishes a zero response time.
+
+For `storage.mixed` 3.0.0 through 3.1.3, each diagnostic cycle includes
+`storage_write_windows` for writes with five measured repetitions.
+`workload_ratio` comes from the verified online check. `diagnostic_ratio`
+uses two observations per end. `workload_width` and `diagnostic_width`
+count observations per end. Both ratios invert sync cost.
+`opposite_directions` means one ratio is above 1 and the other below 1.
+`threshold_disagreement` means exactly one ratio is below 0.70. This view
+adds no scoring inputs. No rows are needed when window widths agree.
+
+Starting in storage 3.1.2, `scratch_mount.device` can describe the disk
+and optional partition that back the open fixture. Version 3.1.3 also
+accepts a whole Linux MD mirror with `name`, `disk_bytes`,
+`metadata_version`, `bitmap_chunk_bytes` (null without a bitmap) and
+`raid1`, an ordered pair of objects with `extent`, `offset_bytes` and
+`usable_bytes`. Each extent has the original disk or partition shape.
+The offset is relative to the beginning of that extent. A null device
+means the agent could not substantiate a binding. It prevents a direct
+storage comparison even if the mount options are known.
+
+For these versions, `undersampled_storage_tails`
+counts distinct QD1 p99 keys with fewer than 100 operations per
+repetition in any measured pass. `unresolved_storage_tails` counts
+keys with a zero rank time. The sets can overlap. Each issue prevents
+comparison of that series and the aggregate retention estimate.
+Category coverage includes each affected reference key once, even
+when no cycle published it. Unaffected metrics retain their diagnostics.
+The score card keeps its original arithmetic. A separately counted
+`unresolved_storage_targets` is the number of measured module attempts
+without a verified binding to the storage device.
+
+For legacy signatures covering private mount data, the CLI and API withhold
+raw bundle export. Verify the original file locally or use a redacted view.
+
+```bash
+darcbench verify bundle.json
+darcbench verify bundle.json --events events.ndjson --json
+```
+
+Use `Bundle::from_json` to read signed source files. The CLI, index, private
+client and batch reader check that the complete JSON survives the typed
+round trip. Key order, whitespace, escape spelling and equivalent floating
+point spellings can vary. Duplicate keys, discarded fields, private values
+that would be silently redacted, defaulted omissions that change the object,
+and rewritten timestamps make an input malformed. A newer schema may
+require a newer reader. Keep the original file. The typed
+`verify_signature` method cannot detect fields discarded by another parser.
+The private server additionally requires the exact compact redacted encoding.
+
+Verification separates the signature, measurement evidence, recomputed
+score card and verdict. `score_card_matched` checks the declared model
+against the reported metrics. Its value is null for an unsupported model.
+`score_card_mismatch_field` names the first differing card field. A match
+can coexist with `evidence.consistent=false`, for example if telemetry
+coverage is impossible. For compatibility, `scores_recomputed_match` still
+requires both checks when the model is known. The older
+`score_mismatch_field` names the first mismatch across both checks, with
+evidence first. Either failure produces the same protocol reason.
+
+`evidence.cpu_allocation_gaps` counts explicit failures to read worker
+parallelism, quota and affinity. `evidence.system_inventory_gaps` covers
+other required reads. Kernel release, CPU counter scope, memory and
+cgroup headroom are shared. Disk inventory applies to measured
+`storage.mixed` attempts and network interfaces to measured
+`network.transfer` attempts. Each field counts once across cycles.
+Historical omissions alone are not failed reads. The absence of a web
+listener does not imply a missing hardware observation.
+
+An affected module loses its cross-cycle retention estimate. This also
+withholds aggregate retention and its sensitivity analysis. Independent
+modules retain their own estimates. Missing information makes a pair
+uncertain unless an observed conflict rules it out. The original
+measurements and arithmetic remain available.
+
+The optional log check reports `event_log.consistent` and, on success,
+the event count, signed prefix length and whether telemetry was recomputed.
+A consistent log can document a cancelled or invalid result. The signature
+associates the evidence with a key. A key holder can still fabricate evidence.
 
 ## Result states
 
-| State | Meaning | Rankable |
+| State | Meaning | Rankable in the protocol |
 |---|---|---|
-| `Local` | Never left the machine | ❌ |
-| `SelfReported` | Validly signed, without a qualifying server verdict | ❌ |
-| `Validated` | Server confirmed a calibrated standard total and all required checks passed | ✅ |
-| `Verified` | Validated + server nonce + known agent build hash | ✅ |
-| `Official` | Verified + DARCBench-controlled provisioning | ✅ |
-| `Partial` | Required modules missing or degraded | ❌ |
-| `Custom` | Non-standard module set or profile | ❌ |
-| `Invalid` | Failed validation — **retained**, never deleted | ❌ |
+| `Local` | Local result without a stronger claim | No |
+| `SelfReported` | Signed result without a qualifying server verdict | No |
+| `Validated` | Server confirmed a calibrated standard total and required checks passed | Yes |
+| `Verified` | Validated with additional server-issued evidence and a known build | Yes |
+| `Official` | Verified under controlled provisioning | Yes |
+| `Partial` | Missing required evidence or other quality limitations | No |
+| `Custom` | Non-standard module selection or parameters | No |
+| `Invalid` | Fatal validation failure | No |
 
-Invalid results are kept. Deleting them would hide evidence, and the reason a run
-failed is often more informative than the run succeeding would have been.
+The rankable tiers describe the protocol design. This candidate uses an
+uncalibrated model and offers no public ranking service.
 
 ## Retention
 
-- Bundles and event streams are immutable once written.
-- Rescoring under a new model **adds** a score card; it never overwrites one.
-- Deleting a public report unpublishes it; the underlying evidence is retained
-  for audit under the policy in [PRIVACY.md](PRIVACY.md).
+Standalone pruning is explicit. Preview the same policy before confirming it.
 
-Standalone pruning is an **explicit command**, never a background sweep:
-
-```
-darcbench prune --older-than-days 90            # reports what it would remove
-darcbench prune --keep-last 50 --confirm        # applies it
+```bash
+darcbench prune --older-than-days 90 --keep-last 50
+darcbench prune --older-than-days 90 --keep-last 50 --confirm
 ```
 
-Three rules, each of which exists because deleting a benchmark result cannot be
-undone and the bundle is the only copy:
+- Supply at least one positive limit. The CLI rejects a missing policy or zero.
+- Either condition selects a run. The age threshold uses finish time. The
+  count window orders all runs by descending finish time with run ID as
+  the tie-breaker.
+- The agent checks the selected state, signatures, local signing identity,
+  timestamps, verdicts and bundle digests before deletion. An incomplete
+  index or a failed ownership check can block confirmed pruning.
+- Pruning retains `Invalid` runs as evidence even when the policy selects them.
+  Full [state removal](INSTALLER-AND-DISCOVERY.md#state-and-removal) is a
+  different operation and can remove those runs.
+- A deletion removes only inspected artifacts, with the bundle last. The
+  corresponding index entry is removed after the directory disappears.
+  A filesystem error can leave a partial removal. Review the reported failures.
+- If removal succeeds but the index update fails, the JSON report lists
+  the run under both `removed` and `failed`. Its artifact sizes contribute
+  to `bytes_freed`. Text and JSON return exit status 1 for any item failure.
+  Run `darcbench status` to reconcile the index before retrying.
+- After pruning, new dashboard requests cannot retrieve the deleted runs
+  from a live replay buffer. A failed initial save leaves its only copy in
+  memory for recovery while the process remains alive.
 
-- **No policy selects nothing.** `darcbench prune` with neither flag exits
-  non-zero rather than treating "no policy" as "everything".
-- **Nothing is deleted without `--confirm`.** The default is a report.
-- **`Invalid` runs are never removed**, whatever the policy selects. They are
-  listed as retained so the operator can see the policy did not silently apply
-  in full.
-
-The run index is updated to match; it is derived from the bundles either way, so
-deleting `index.db` by hand costs a rebuild at the next startup and nothing
-else.
+The original design keeps rescoring separate from the signed evidence and
+distinguishes public report withdrawal from evidence retention. Future public
+publication is discussed in [Public results](PUBLIC-RESULTS.md).

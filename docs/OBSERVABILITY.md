@@ -10,31 +10,40 @@ be a design error:
 
 ## Measurement telemetry
 
-Sampled at **1 Hz**, deliberately slow: the observer is part of the system under
-test. A unit test fails if sampling costs more than 25 ms per sample.
+The sampler targets **1 Hz** and skips missed deadlines. The watchdog
+checks its initial reading before any module can start. The event stream
+includes that reading if it stops the run or counts toward the absolute
+temperature limit. Its CPU and I/O rates are unavailable. The next sample
+is due one interval later. The smoke test times a batch of 20 calls and requires
+its mean to stay below 25 ms. See the [counter experiment](experiments/2026-12-15-telemetry-counters.md)
+for measurements and failure cases.
 
-| Series | Source | Why it matters |
+| Series | Source | Interpretation |
 |---|---|---|
-| CPU busy / iowait / **steal** | `/proc/stat` deltas | Steal reveals oversubscription or exhausted burst credits |
-| Load 1m | `/proc/loadavg` | Competing work |
-| Memory used / total, swap used | `/proc/meminfo` | Pressure and paging |
-| CPU frequency | `cpufreq/scaling_cur_freq` | Throttling across a long run |
-| Temperature | `/sys/class/thermal` | Thermal saturation; often absent in VMs, reported as `None` not 0 |
-| PSI cpu/io/memory `avg10` | `/proc/pressure/*` | Real contention the load average hides |
-| Disk read/write rates | `/proc/diskstats` deltas | Whole devices only, partitions excluded |
-| Network rx/tx rates | `/proc/net/dev` deltas | Loopback excluded |
+| CPU busy, wait and steal | `/proc/stat` deltas | Busy excludes wait and steal. Steal alone cannot identify a cause. |
+| External CPU busy | Host busy minus agent and reaped child CPU | Estimates residual work. Live children and delayed accounting can distort individual values. |
+| Cgroup CPU | Visible v2 subtree counters | Usage and reported throttling can include other processes. |
+| Load 1m | `/proc/loadavg` | Runnable and uninterruptible work |
+| Memory used, total and swap | `/proc/meminfo` | System memory pressure can differ from cgroup headroom. |
+| CPU frequency | The selected CPU's scaling frequency or CPU information | A point reading subject to frequency policy and scheduling |
+| Temperature | Identified thermal and package sensors | Availability and critical margins depend on exposed channels. |
+| PSI CPU, I/O and memory | `/proc/pressure/*` | Some-stall averages over ten seconds |
+| Disk rates | `/proc/diskstats` deltas and sysfs topology | Whole leaf devices, excluding partitions, loop and RAM disks |
+| Network rates | `/proc/net/dev` deltas | All non-loopback interfaces. Traffic can cross multiple virtual interfaces. |
 
-`busy` deliberately **excludes** iowait and steal. Neither is the workload making
-progress, and folding them into one "CPU used" number is exactly how monitoring
-tools hide noisy neighbours.
+The full sequence is stored in `events.ndjson`. The bundle contains a
+summary and cycle coordinates. The [event protocol](REALTIME-PROTOCOL.md)
+defines missing-value flags. An unavailable read cannot establish idle
+capacity. An interval spanning a failed CPU read still informs the load
+guard when both machine and process counters are aligned and the entire
+interval is eligible. A container workload between samples invalidates the
+overlapping delta for this guard. Exclude the interval
+from a cycle mean if it began in an earlier cycle.
 
-The full series is written to the run directory; the bundle carries a summary
-(means, maxima, first/last frequency) because a 60-minute run at 1 Hz is 3600
-samples per field and does not belong in a shareable artifact.
-
-`frequency_drop()` — the fractional decline between first and last observation —
-is the throttling signature: sustained decline means thermal or power limits on
-bare metal, and credit exhaustion on burstable cloud instances.
+A frequency drop compares observations. Thermal control, workload mix,
+power policy and scheduling can all affect frequency. The sustained
+diagnosis presents independent signals. Identifying credit exhaustion
+requires provider evidence or a controlled experiment.
 
 ## Operational observability
 

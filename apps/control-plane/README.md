@@ -55,7 +55,12 @@ cargo run --locked --release -p darcbench-rescore -- --html corpus/2026-08/*.jso
 Open the file offline to compare the original and recalculated cards, or
 select two runs to see both under one target model. Each category uses its
 own scale. A missing score is shown as a dash. The view never ranks runs.
-It accepts at most 50 input files and keeps rejected records in the index.
+It accepts at most 50 input files and keeps each input's ordinal in the
+index, including rejected files. Repeated copies of the same verified
+bundle appear once in the selectors. If different verified bundles
+share a run ID, every record with that ID is marked as a conflict and
+excluded from comparisons. The NDJSON output still records each
+verification independently.
 Choose **Print / PDF** to open the browser print dialog for the current
 selection. Use A4 portrait and disable browser headers and footers to avoid
 printing a local file path. The printed sheet shows the selected run IDs,

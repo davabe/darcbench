@@ -5,27 +5,38 @@
 ```bash
 darcbench serve                          # loopback, generated token
 darcbench serve --port 9000              # alternative port
-darcbench serve --token "$LONG_SECRET"   # fixed token (>= 32 chars)
 darcbench serve --json                   # machine-readable startup info
 ```
 
-Startup prints the dashboard URL including a one-time token. Nothing runs until
-someone asks for a run.
+By default the startup URL contains a bearer valid for the lifetime of
+the process. Protect that URL and any captured startup output. When a
+fixed token is configured, the agent prints the base URL and omits the
+secret. In a trusted browser append `#token=` followed by the URL-encoded
+value. The bearer remains valid after the read-only cookie exchange.
+Starting the server never starts a benchmark.
 
 ### Remote access
 
-**Use an SSH tunnel.** It is the recommended path and requires no firewall
-change:
+**Use an SSH tunnel** to reach the default loopback address.
 
 ```bash
 ssh -N -L 7842:127.0.0.1:7842 user@server
 ```
 
-Binding a non-loopback address is possible and produces a loud warning: the
-token is the only protection and it travels in clear over plain HTTP. If you do
-it, put TLS in front.
+The loopback listener can reveal identifying inventory to a bearer
+holder through the tunnel. The agent speaks plain HTTP. Keep it private.
+For a reverse proxy use a trusted HTTPS origin, restrict access and
+avoid logging credentials.
 
 ### As a systemd service
+
+Use a dedicated unprivileged user. Its home must differ from the
+managed state directory. Give it a private file at
+`/etc/darcbench/dashboard.token` outside that state. Use a trusted
+parent directory and a single regular file owned by the service user,
+mode `0400`, with one link. Supply 32 random bytes encoded as 64 hex
+characters on one line. A final LF or CRLF is optional. Keep all
+credentials out of the unit text and command line.
 
 ```ini
 [Unit]
@@ -37,8 +48,10 @@ Type=simple
 User=darcbench
 Group=darcbench
 Environment=DARCBENCH_HOME=/var/lib/darcbench
-Environment=DARCBENCH_TOKEN=%%TOKEN%%
-ExecStart=/usr/local/bin/darcbench serve --port 7842
+StateDirectory=darcbench
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/darcbench serve --port 7842 --token-file /etc/darcbench/dashboard.token
+StandardOutput=null
 Restart=on-failure
 
 # The agent needs none of this. Deny it.
@@ -57,76 +70,109 @@ MemoryDenyWriteExecute=true
 WantedBy=multi-user.target
 ```
 
-Store the token in a systemd credential or an `EnvironmentFile` with mode 0600 —
-not in the unit file, which is world-readable.
+The service reads the file at startup. To rotate the token, replace
+the file privately and restart the service. Supply only one of
+`--token-file`, `--token` or `DARCBENCH_TOKEN`. A file token can contain
+32 to 4,096 printable ASCII bytes without surrounding whitespace.
+The agent refuses symlinks at the final component, multiple links and
+group or other permissions. A systemd credential made accessible by
+[an ACL](https://github.com/systemd/systemd/blob/v255/src/core/exec-credential.c#L176-L194)
+can fail these checks. This example uses a dedicated file directly.
+See the [systemd environment guidance](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Environment=).
+
+The sandbox can limit JIT compilation, temporary storage and the
+visibility of the host. Run preflight in the same service context.
+Check the effective CPU, memory and scratch configuration before
+interpreting the results.
 
 ## Before running on production
 
-1. `darcbench doctor` — read the risk class and every finding.
-2. Confirm the estimated duration and bytes written are acceptable.
-3. Prefer a maintenance window. `cpu.mixed` saturates every core.
-4. Have the cancel path ready: the dashboard button, or
-   `POST /api/v1/runs/{id}/cancel`.
-
-The agent will refuse to start a heavy run on a machine that looks live unless
-you explicitly acknowledge it. That refusal is the feature.
+1. Run `darcbench doctor` with the profile, duration and modules you plan to
+   use. Read every finding. A production warning warrants a maintenance
+   window or an isolated development server.
+2. Check thermal headroom, effective CPU and memory limits, scratch space,
+   retained evidence, expected duration, logical writes and external traffic.
+   Even a CPU-only run writes artifacts. Multi-worker tests can occupy the
+   entire CPU allowance.
+3. Check other tenants and services independently. A quiet listener table
+   cannot establish that a host is idle. Use a dedicated machine for
+   calibration and for tests where a failure would disrupt users.
+4. Keep cancellation available through the dashboard, an interrupt in
+   the CLI or an authenticated `POST /api/v1/runs/{id}/cancel`. Retain
+   interrupted results when investigating a failure.
 
 ## Interpreting results
 
-| Observation | Likely meaning |
+| Observation | Checks to make |
 |---|---|
-| High CV (>15%) | Noisy neighbour, or competing local work |
-| Steal time >1% sustained | Oversubscription, or burst credits exhausted |
-| Multi-core ≪ single-core × threads | SMT, thermal limits, or shared vCPUs |
-| CPU clock declining across a run | Thermal/power throttling, or credit exhaustion |
-| `Partial` verdict | Required categories missing — expected in this build |
-| `Invalid` verdict | Read `verdict.reasons`; the run was cancelled or failed a check |
-
-A high CV is not a failed benchmark. On shared infrastructure it is frequently
-the most useful thing on the page.
+| High coefficient of variation | Inspect every sample, the median absolute deviation, sample count, order, timing and concurrent work. |
+| Sustained steal time | Check hypervisor scheduling, CPU counter scope and coverage. Look for separate provider evidence before attributing a cause. |
+| Weak scaling across workers | Review physical cores, SMT siblings, scheduling quotas, affinity, memory bandwidth and workload size. |
+| Falling clocks | Check sensor availability, thermal headroom, power limits, frequency policy and the active set of cores. |
+| Partial verdict | Read the independent reasons, coverage and calibration status. |
+| Invalid verdict | Check cancellation, missing evidence, contract violations, signatures and arithmetic independently. |
 
 ## Artifacts
 
-```
+```text
 $DARCBENCH_HOME/runs/<run_id>/
-  bundle.json     signed result — the thing to keep
-  report.html     self-contained, safe to open offline or print
-  events.ndjson   full event stream, one envelope per line
+  bundle.json     signed measurements, context, scores and digests
+  events.ndjson   stream including per-tick observations and terminal events
+  report.html     self-contained presentation for the recorded build
 ```
 
-Back up `bundle.json`; everything else regenerates from it.
+Back up the complete run directory privately. The signed summary cannot
+reconstruct the event stream. For a restored run, point `run` at its directory
+and check the actual files together.
 
-`agent.key` is the agent's Ed25519 identity, mode 0600. Losing it means future
-bundles are signed by a new identity; it does not invalidate past ones. **Do not
-copy it between machines** — one key, one agent.
+```sh
+darcbench verify "$run/bundle.json" --events "$run/events.ndjson" --json
+```
+
+A valid signature covers the recorded digest of the event prefix. Terminal
+notifications require separate consistency checks. Keep the original report
+when its exact rendering matters. Follow the
+[privacy guidance](PRIVACY.md) before sharing any artifacts.
+
+Protect `agent.key`, the installation's private Ed25519 seed, separately with
+mode 0600. Its loss can break access to existing state and private enrolment.
+Old signatures remain verifiable with the embedded public keys. Avoid cloning
+a signing identity across machines.
 
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `port 7842 already has a listener` | Something else is bound | `--port 9000`. The agent will not displace a service |
-| `401 unauthenticated` | Token missing or wrong | Open the URL the agent printed, with `?token=` |
+| `401 unauthenticated` | Token missing or wrong | Open the private dashboard URL with the correct `#token=` fragment |
 | `403 csrf_protection` | Mutation attempted with cookie/query auth | Send `Authorization: Bearer` |
 | `409 run_in_progress` | Another run active | Wait or cancel it; concurrent runs measure each other |
 | `410 replay_unavailable` | SSE position evicted from the buffer | Refetch the run, then resubscribe |
 | Dashboard shows the built-in console | UI not compiled in | `(cd apps/web && pnpm build) && cargo build --release` |
-| Preflight blocks on free space | Under the estimate plus 2 GiB margin | Free space, or use a profile that writes nothing |
-| `verify` exits 3 | Signature or recomputation failed | The bundle was edited or is corrupt |
+| Preflight blocks on free space | Missing capacity or an unreadable filesystem | Check state, results and scratch mounts separately. Preserve the 2 GiB reserve and the storage fixture's one-eighth limit. |
+| `verify` exits 1 | Read or parse error, including a lossy JSON conversion | Check paths, schema compatibility and original bytes. |
+| `verify` exits 3 | Signature failure, invalid independent verdict or inconsistent event log | Inspect each JSON field. A correctly signed cancellation can also return 3. |
 
 Logs go to **stderr** (`--log debug`), so `--json` output on stdout stays a
 clean parseable document.
 
 ## Security notes for operators
 
-- The token appears in your shell scrollback and, behind a reverse proxy, in its
-  access log. Prefer generated per-start tokens over a fixed one.
-- Never expose the dashboard publicly without TLS.
-- Run as an unprivileged user; the modules in this build need no root.
-- `darcbench uninstall` removes only the state directory — that is genuinely all
-  the agent ever created. No configuration was modified, so none needs undoing.
+- Fragments stay out of HTTP request targets. Legacy query tokens can
+  appear in access logs. Header logging can expose both kinds of credentials.
+- Keep access private. Use a trusted tunnel or authenticated HTTPS proxy.
+- Use an unprivileged account. Access to a container engine can grant
+  substantial control over the machine. Review its privileges separately.
+- `darcbench uninstall` previews removal. Confirmation can remove the
+  signing seed and invalid results as well as completed runs. Roll back
+  installed proxy integration first. Check separately managed service
+  units, secrets, exported files, images and remote history. See
+  [state and removal](INSTALLER-AND-DISCOVERY.md#state-and-removal).
 
 ## Upgrading
 
-Replace the binary. Bundles are versioned by schema, protocol and scoring model,
-so old bundles remain readable and `verify` keeps working. A scoring model change
-never rewrites a stored score; it produces an additional one.
+Back up the state before upgrading. Verify the release and stop running
+agents before replacing the binary. The index may be rebuilt from bundles.
+An older binary can refuse a newer schema. Keep the versioned original
+artifacts, then verify representative runs with the new build. A separate
+rescore preserves the original measurements and scores.

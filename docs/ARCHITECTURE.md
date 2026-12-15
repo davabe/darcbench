@@ -1,9 +1,8 @@
 # DARCBench architecture
 
-Authoritative for how the system is built. Decisions are recorded individually
-in `docs/adr/`; this document explains how they fit together.
-
----
+This document describes the local `0.3.0-rc.1` Linux candidate. The
+[architecture decision records](adr/README.md) preserve the decisions and
+trade-offs behind earlier phases.
 
 ## 1. System context
 
@@ -12,73 +11,131 @@ flowchart LR
   Operator([Operator])
   Browser[Browser]
   subgraph Server["Server under test"]
-    Agent["darcbench agent<br/>single static binary"]
-    Modules["Benchmark modules<br/>(compiled in)"]
-    State[("State dir<br/>~/.local/state/darcbench")]
+    Agent["darcbench<br/>CLI and optional dashboard"]
+    Modules["Compiled module registry"]
+    Local["Optional runtimes and containers"]
+    State[("State directory<br/>bundles, logs, index and key")]
     Agent --> Modules
+    Modules --> Local
     Agent --> State
   end
-  CP["Control plane<br/>(optional, Phase 5)"]
-  Operator -->|SSH / CLI| Agent
+  CP["Optional private history service"]
+  Operator -->|SSH or CLI| Agent
   Operator --> Browser
-  Browser -->|"HTTP + SSE<br/>loopback or tunnel"| Agent
-  Agent -.->|"opt-in, signed bundles"| CP
-  Browser -.-> CP
+  Browser -->|"HTTP and SSE via loopback, tunnel or proxy"| Agent
+  Agent -.->|"Explicit bundle upload via Unix socket"| CP
 ```
 
-Two operating modes, one binary:
+`darcbench run` and `darcbench serve` work without an account. Neither
+automatically contacts a DARCBench service. Workload traffic depends on the
+selection. The `quick` preset uses compute, memory and storage. `standard` and
+`deep` include an external network test. `standard-local` keeps Standard
+sampling while omitting that transfer and classifies the selection as custom.
+The separate `web-target` and `web-drive` commands require explicit session
+setup and authorisation. See the [threat model](THREAT-MODEL.md).
 
-- **Standalone.** `darcbench serve` or `darcbench run`. No account, no network
-  egress, no contact with any DARCBench service. Fully useful on its own — this
-  is a hard product requirement, not a fallback.
-- **Connected.** The same agent optionally uploads signed result bundles to a
-  control plane for history, comparison, fleets and leaderboards. Phase 5.
-
----
+Private history is opt-in. `darcbench connect` supports identity, enrolment,
+upload and cancellation of an incomplete transfer over a local Unix socket.
+The Linux agent checks the server peer UID against its effective UID before
+sending a credential. The operator supplies a signed bundle explicitly.
+[Private operation](../apps/control-plane/PRIVATE.md) covers credential
+handling, resumable uploads and worker verification. The service has no
+remote run initiation or public submission interface.
 
 ## 2. Components
 
 | Component | Language | Responsibility |
 |---|---|---|
-| `darcbench-protocol` | Rust | Wire types: ids, metrics, statistics, events, run lifecycle, result states |
-| `darcbench-inventory` | Rust | Read-only system discovery, environment classification, telemetry sampling, redaction |
-| `darcbench-scoring` | Rust | Pure scoring model: normalisation, aggregation, composites |
-| `darcbench-core` | Rust | The portable measurement engine: module contract, timing harness, workloads, `cpu.mixed`, `memory.bandwidth`. No OS dependency; shared by both product lines (ADR-0015) |
-| `darcbench-characterise` | Rust | Runs the engine and emits raw per-repetition CSV. Characterisation only; never scores |
-| `darcbench-modules` | Rust | The server line's workloads - web, database, CMS, storage, network, deployment - and the allow-list registry |
-| `darcbench-report` | Rust | Result bundles, canonical JSON, Ed25519 signing, validation, HTML rendering |
-| `darcbench-agent` | Rust | CLI, dashboard server, run orchestration, preflight safety |
-| `apps/web` | TypeScript / React | The dashboard, compiled into the agent binary |
-| `apps/control-plane` | — | Phase 5. Not started; see ADR-0010 |
+| `darcbench-protocol` | Rust | IDs, wire types, events, metrics, statistics and result states |
+| `darcbench-inventory` | Rust | Host discovery, redaction and telemetry sampling |
+| `darcbench-scoring` | Rust | Normalisation, aggregation, composites and versioned scoring |
+| `darcbench-core` | Rust | Portable module contract, timing harness, `cpu.mixed` and `memory.bandwidth` shared by both product lines under [ADR-0015](adr/0015-two-product-lines-one-engine.md) |
+| `darcbench-characterise` | Rust | Raw repetition CSV for engine characterisation without scoring |
+| `darcbench-modules` | Rust | Linux workload registry, server workloads, interpreter execution and container control |
+| `darcbench-report` | Rust | Canonical JSON, bundle signing, validation, diagnostics and HTML rendering |
+| `darcbench-agent` | Rust | CLI, HTTP API, embedded UI, orchestration, preflight, run artifacts and SQLite index |
+| `apps/web` | TypeScript / React | Dashboard built before compiling the agent |
+| `apps/control-plane` | Rust | Offline batch checks, private history service and worker |
 
-Dependency direction is strictly downward. `protocol` depends on nothing in the
-workspace; `scoring` depends only on `protocol`; the agent depends on all of
-them. Nothing depends on the agent. That is what makes the scoring model
-reusable by a server that never runs a benchmark.
-
----
+`protocol` has no workspace dependencies. `scoring` depends on `protocol`
+within the workspace. The private worker can validate evidence without
+depending on the agent or executing the workload.
 
 ## 3. Why Rust, and why one binary
 
-Recorded fully in ADR-0001. The short version:
+[ADR-0001](adr/0001-agent-language.md) records the choice of Rust for control
+over allocation, timing and distribution. The workspace forbids unsafe Rust
+in its own crates. The [static build](../scripts/build-static.sh) targets
+Linux musl on x86-64 and arm64 and links bundled SQLite. A normal Cargo build
+uses the selected host target.
 
-- **No GC.** A collector pause during a timed repetition is measurement error
-  attributed to the machine under test. Go was the main alternative and was
-  rejected primarily for this.
-- **Single static binary.** `scp` it to a server and run it. No runtime, no
-  package manager, no dependency on the Python or PHP the customer's site needs.
-- **`unsafe_code = "forbid"`** across the workspace. A benchmark tool runs as a
-  privileged-adjacent process on production machines; memory-safety bugs are
-  not an acceptable class of risk here.
-- **The workloads themselves are Rust**, so they compile to the same code on
-  every target and there is no interpreter version to confound results.
+`crates/darcbench-agent/build.rs` embeds files from `apps/web/dist`. Without
+a web build the agent serves a built-in console. Both run without a separate
+web server. The portable measurements run in-process. Linux server workloads
+can invoke additional trusted programs as described below.
 
-The web UI is compiled into the binary by `crates/darcbench-agent/build.rs`. If
-`apps/web/dist` is absent, the build emits an empty asset table and the agent
-serves a small built-in console instead — so a Rust-only checkout, a minimal
-container image and a distribution package all still produce a *working* agent.
+### Workload prerequisites
 
----
+The [registry](../crates/darcbench-modules/src/registry.rs) includes
+`php.runtime` and `node.runtime` in `web` and `deep`. The four container
+workloads belong to `deep`. An explicit list selects a custom run. To inspect
+the resource estimates for a subset without running it, use `doctor`.
+
+```bash
+darcbench doctor --profile web --modules php.runtime,node.runtime
+darcbench doctor --profile deep --modules database.oltp,database.cache,wordpress.site,deployment.container
+```
+
+**PHP and Node.** Inventory collection never starts an interpreter. When a
+runtime module runs, it searches a compiled list of absolute paths. It checks
+that the executable and its ancestors are root-owned and protected against
+group and other writes. It invokes a bundled script in a private scratch
+directory. The command
+uses fixed arguments, a cleared environment and bounded waits. On Linux the
+agent can stop the child process group during cancellation. A process that
+deliberately detaches can escape that group. See
+[ADR-0013](adr/0013-executing-a-discovered-runtime.md).
+
+PHP uses the installed CLI. Its version, SAPI and OPcache state affect
+comparisons. The Node workload records Node and V8 details. Compare matching
+runtime configurations and check the signed comparability facts. The web
+application's Node build requirements apply separately to building the UI.
+
+**Containers.** The client candidates are Docker and Podman in `/usr/bin`
+or `/usr/local/bin`. Docker selects `unix:///var/run/docker.sock` and Podman
+uses `--remote=false`. Commands start with a cleared environment and private
+client configuration, excluding inherited remote contexts and registry
+credentials. The runtime, its administrator and its images remain trusted.
+Access to a container daemon can confer extensive host privileges.
+
+Preload the exact digest references from
+[`ALLOWED_IMAGES`](../crates/darcbench-modules/src/container.rs) in the
+selected local runtime before running a workload. A tag alone is insufficient.
+The harness checks local images and launches containers with `--pull=never`.
+Image acquisition is a separate operator action and its traffic falls outside
+the run estimates.
+
+| Workload | Required image keys | Resource and network scope |
+|---|---|---|
+| [`database.oltp`](../benchmarks/database/database.oltp.json) | `postgres` | PostgreSQL on tmpfs, 1 GiB container budget, no host database port |
+| [`database.cache`](../benchmarks/database/database.cache.json) | `valkey` | Valkey on tmpfs, 1 GiB container budget, no host cache port |
+| [`wordpress.site`](../benchmarks/wordpress/wordpress.site.json) | `mariadb`, `wordpress`, `wordpress-cli` | 3 GiB for up to three concurrent containers, dedicated bridge and loopback web port |
+| [`deployment.container`](../benchmarks/deployment/deployment.container.json) | `busybox` | Build from `scratch` with networking disabled. Startup and health phases use the preloaded image, one 1 GiB container at a time |
+
+These are container budgets. Allow additional space for the daemon, image
+layers and caches. Standalone databases use `--network none`. Where an HTTP
+probe needs a host port, the harness asks for a dynamic `127.0.0.1` binding
+and checks the runtime's answer. Other local processes may reach that port.
+The WordPress bridge permits routing. WordPress blocks external application
+HTTP, but the bridge and daemon have no general egress restriction imposed by
+the agent.
+
+Each invocation uses a fresh `com.getdarc.darcbench.run` label value.
+Cleanup on return, failure or cancellation targets that invocation's resources.
+There is no global reaper. A crash, forced termination or runtime failure can
+leave resources behind. Inspect the exact label value and confirm ownership
+and inactivity before manual removal. A shared label key alone also matches
+active runs.
 
 ## 4. Run lifecycle
 
@@ -89,171 +146,122 @@ sequenceDiagram
   participant M as RunManager
   participant T as Telemetry task
   participant W as Blocking worker
-
-  B->>S: POST /api/v1/runs (Bearer token)
-  S->>M: start(profile)
-  M-->>S: 202 run_id
-  B->>S: GET /runs/{id}/events (SSE, cookie)
-  M->>M: emit run.created
-  M->>M: preflight -> risk class
-  alt preflight blocked
-    M->>M: emit run.completed (Failed)
-  else passed
-    M->>T: spawn telemetry (1 Hz)
-    loop each module
-      M->>M: emit module.queued/preparing/warmup/started
+  B->>S: POST /api/v1/preflight (bearer)
+  S-->>B: Estimated resources and findings
+  B->>S: POST /api/v1/runs (bearer)
+  S->>M: start(plan, force)
+  S-->>B: 202 and run_id
+  B->>S: GET /api/v1/runs/{id}/events (SSE, cookie)
+  M->>M: run.created and preflight
+  alt preflight accepted
+    M->>T: Start periodic telemetry
+    loop Each planned module and cycle
       M->>W: spawn_blocking(module.run)
-      W-->>M: samples via reporter -> module.sample
-      T-->>B: module.telemetry
-      W-->>M: ModuleOutput
-      M->>M: emit module.completed + score.provisional
+      W-->>M: Reporter samples and warnings
+      T-->>M: Telemetry
+      W-->>M: Module outcome
+      M->>M: Record result and provisional score
     end
-    M->>T: abort
-    M->>M: score.final, validate, sign, persist
-    M->>M: emit report.generated, run.completed
+    M->>T: Stop sampling
+  else preflight blocked
+    M->>M: Mark failed
+  end
+  M->>M: Final score, validation and signature
+  alt artifacts committed
+    M-->>S: report.generated and run.completed
+  else signing or storage failed
+    M-->>S: run.completed with failed state
   end
 ```
 
-Three properties worth calling out:
+The authenticated `GET /api/v1/profiles` and `GET /api/v1/modules` endpoints
+expose the available choices. Both POST endpoints accept a JSON plan with
+optional `profile`, `modules` and `duration_minutes` fields. The default
+profile is `quick`. The duration override applies to `endurance` and makes
+the result custom. A `force` flag on run creation can acknowledge warnings.
+Preview leaves that override off.
 
-**Benchmarks never run on the async runtime.** Every module executes inside
-`tokio::task::spawn_blocking`. A CPU-saturating workload on a worker thread
-would starve the HTTP server and the telemetry sampler, and the UI would appear
-frozen exactly when it matters most.
+Preview is optional and execution repeats preflight. Acceptance by the HTTP
+handler reserves a run slot. A subsequent blocking finding can still fail
+the run. `spawn_blocking` keeps module code off the asynchronous executor.
+It does not reserve host CPU time for the dashboard.
 
-**One run at a time.** `RunManager::start` returns `AlreadyRunning` if a run is
-in flight. Two benchmarks sharing a machine measure each other.
+`RunManager` claims one active slot and the state marker lock excludes runs
+and pruning across cooperating processes using that state directory. An
+idle dashboard permits CLI runs. Other state roots and unrelated processes
+can still compete for resources.
 
-**Cancellation always produces a bundle.** A cancelled run is written out and
-marked `Invalid` with an `Interrupted` reason. "The operator stopped it" is
-itself a fact worth recording, and half-written state is worse than a
-clearly-labelled incomplete result.
-
----
+An authenticated `POST /api/v1/runs/{run_id}/cancel` with the bearer header
+signals the runner. Normal finalisation preserves
+available evidence with the interrupted outcome. A crash, signing failure or
+storage error can prevent durable publication. The agent announces a generated
+report only after all three run artifacts are visible. Once the directory
+rename succeeds, live readers, history and replay keep the same signed run
+even if syncing the parent directory fails. In that case the agent logs an
+error, the live summary carries `durability_unconfirmed` and a completed CLI
+run exits 1 after writing its normal output. Cancellation retains exit 130.
 
 ## 5. Trust boundaries
 
-```mermaid
-flowchart TB
-  subgraph Untrusted["Untrusted"]
-    Net["Anything on the network"]
-    Panel["Existing panel / site content"]
-  end
-  subgraph SemiTrusted["Authenticated, still constrained"]
-    Browser["Browser holding the token"]
-  end
-  subgraph Trusted["Agent process"]
-    API["HTTP API<br/>allow-listed inputs only"]
-    Registry["Module registry<br/>compile-time table"]
-    Runner["Run orchestrator"]
-    Key["Ed25519 key<br/>mode 0600"]
-  end
-  Net -.->|"blocked: no unauthenticated surface<br/>beyond /healthz and /api/v1/meta"| API
-  Browser -->|"Bearer header for mutation<br/>cookie for read-only SSE"| API
-  API --> Registry
-  Registry --> Runner
-  Runner --> Key
-  Panel -.->|"read-only detection<br/>never modified"| Runner
-```
+The shell and static assets, health check and metadata are public. The
+dashboard exchanges a private URL fragment for a separate read-only session
+cookie. The bearer header authorises preflight, run creation and cancellation.
+A request for sensitive inventory also requires a loopback bind. Proxying a
+loopback agent extends access to that origin. See
+[dashboard access](INSTALLER-AND-DISCOVERY.md#dashboard-access).
 
-The critical boundary is `API → Registry`. A caller submits a *module id
-string*; the registry either maps it to a compiled-in implementation or rejects
-it. **There is no code path from an HTTP request to a shell, a filesystem path
-or a command line.** That is what makes it acceptable to put a "start benchmark"
-button in a browser at all. Full analysis in `docs/THREAT-MODEL.md`.
-
----
+The API resolves profile and module IDs through a compiled registry. The
+request supplies no shell program, arbitrary interpreter path, image reference
+or database endpoint. A permitted module can still execute a trusted runtime,
+provision services, write data or generate traffic. See the
+[threat model](THREAT-MODEL.md) for those separate boundaries.
 
 ## 6. Real-time transport
 
-Server-Sent Events, not WebSocket. ADR-0004 has the full reasoning; the summary:
+[ADR-0004](adr/0004-realtime-transport.md) selected Server-Sent Events for
+agent-to-browser progress and ordinary HTTP requests for control. Live
+subscriptions replay from a bounded queue. A separate complete run record
+feeds the signed digest and the stored log. The
+[real-time protocol](REALTIME-PROTOCOL.md) defines replay, disconnects and
+verification of the terminal records.
 
-- The traffic is overwhelmingly **one-directional** (agent → browser). Control
-  is a handful of ordinary HTTP requests.
-- SSE survives reverse proxies and corporate middleboxes that break WebSocket
-  upgrades — and DARCBench is specifically designed to be reachable through
-  whatever proxy a hosting server already runs.
-- **Reconnection and replay are built in.** The browser retries automatically
-  with `Last-Event-ID`; the agent replays from its buffer.
-- A lagging consumer ends the stream rather than being silently truncated,
-  forcing a reconnect that can actually recover the gap.
+## 7. Evidence and scores
 
-Ordering, idempotency and backpressure are specified in
-`docs/REALTIME-PROTOCOL.md`.
-
----
-
-## 7. Data flow and the evidence/score split
-
-```mermaid
-flowchart LR
-  W[Workload] --> Samples["Samples<br/>(per repetition)"]
-  Samples --> Metric["Metric<br/>median, CV, CI, outliers"]
-  Metric --> Bundle[("Result bundle<br/>immutable evidence")]
-  Bundle --> Score["ScoreCard<br/>derived, recomputable"]
-  Bundle --> Sig["Ed25519 signature<br/>over canonical JSON"]
-  Score --> Bundle
-  Bundle --> Report["HTML / JSON / NDJSON"]
-```
-
-Raw measurements are immutable evidence; scores are a pure function of them.
-That separation is what lets a new scoring model rescore every historical run
-without re-running a single benchmark — and it is also the anti-tamper
-mechanism: editing a score without editing the metrics is caught by
-recomputation, and editing the metrics breaks the signature.
-
-Verified live: editing `scores.total` in a stored bundle yields
-`signature INVALID` **and** `score recompute MISMATCH`.
-
----
+The [data model](DATA-MODEL.md) separates retained measurements and runtime
+context from versioned scores. The signature covers the canonical bundle
+except the signature itself. Verification checks that signature, available
+sample evidence and the derived scores. Summary-only metrics limit independent
+reconstruction. A local signature identifies a key and offers no proof that
+the installation is honest. Scores in this candidate remain uncalibrated.
 
 ## 8. Storage
 
-| Data | Standalone | Control plane (Phase 5) |
+[ADR-0005](adr/0005-database-and-storage.md) selected SQLite for local
+metadata and PostgreSQL with separate object storage for connected operation.
+The first standalone implementation scanned run directories directly. The
+current local index is a derived projection of signed bundles.
+
+| Data | Standalone | Private history |
 |---|---|---|
-| Run artifacts | `<state>/runs/<run_id>/{bundle.json,report.html,events.ndjson}` | Object storage |
-| Agent key | `<state>/agent.key`, mode `0600` | n/a |
-| Run index | `<state>/index.db` (SQLite), rebuilt from the bundles at startup | PostgreSQL |
-
-ADR-0005 selects SQLite for standalone metadata and PostgreSQL + object storage
-for the control plane. Phase 1 uses a plain filesystem layout because a run
-index over a handful of directories does not need a database yet; the migration
-is bounded because `RunManager` is the only thing that touches persistence.
-
----
+| Evidence | `runs/<run_id>/bundle.json`, `report.html` and `events.ndjson` | Explicitly uploaded signed bundle in a private object directory |
+| Signing identity | Local `agent.key`, created with mode `0600` | Enrolled public key |
+| Metadata | SQLite `index.db`, schema 7 | PostgreSQL |
 
 ## 9. Extensibility
 
-The module contract (`docs/BENCHMARK-MODULE-SPEC.md`) is versioned. A module
-declares, before it runs: its safety class, maximum bytes written, maximum
-network bytes, dependencies, cleanup behaviour, validation conditions,
-comparability fields and known limitations. Preflight consumes those
-declarations to compute the risk class and to refuse unsafe runs.
+The [module contract](BENCHMARK-MODULE-SPEC.md) describes versioned workloads,
+resource estimates, comparability and validation. The registry is compiled
+into the binary. The extension model in [ADR-0006](adr/0006-module-isolation.md)
+keeps third-party modules outside the official total. The current agent
+offers no dynamic module loader.
 
-Third-party modules **cannot** contribute to the official total score. This is
-deliberate and conservative: a total score whose inputs anyone can extend is not
-a score anyone can trust. They can be run, they can produce their own scores,
-and they are labelled `Custom`. Revisiting this requires a signed-module
-registry and is out of scope until Phase 8 (ADR-0006).
+## 10. Operational boundaries
 
----
-
-## 10. What is deliberately not here
-
-- **No plugin system in Phase 1.** The registry is a compile-time table. Dynamic
-  loading is a security decision, not a convenience one.
-- **No cloud metadata queries.** DARCBench never reads `169.254.169.254`. Those
-  responses carry credentials, and an SSRF-shaped read is not something a
-  benchmark should perform. Cloud platform is inferred from DMI strings only.
-- **No configuration management.** The agent never edits nginx, Apache, Plesk,
-  cPanel, firewall or systemd configuration. `docs/INSTALLER-AND-DISCOVERY.md`
-  specifies the exposure hierarchy that makes this possible.
-- **No telemetry to us.** Standalone mode sends nothing anywhere: no telemetry,
-  no update check, no analytics, no crash reporting. Since `network.transfer`
-  shipped that is a statement about *what* is sent, not about whether a socket
-  is ever opened — measuring a network requires contacting one. The traffic that
-  module generates goes to a compile-time allow-list of measurement endpoints
-  (`crates/darcbench-modules/src/network_endpoints.rs`), carries no inventory,
-  result or identifier, is bounded by a ceiling the module enforces, and is
-  disclosed in preflight before the run starts. The `quick` profile excludes it,
-  so the first run anyone makes on an unfamiliar server still opens no socket.
+- Discovery reads local evidence and avoids cloud metadata endpoints.
+- The optional [proxy workflow](INSTALLER-AND-DISCOVERY.md#reverse-proxy)
+  stages a single fixed-path snippet with a receipt and rollback checks.
+  The operator controls virtual-host edits and reloads.
+- Standalone operation sends no automatic analytics, updates or crash reports.
+  `network.transfer` contacts compiled measurement endpoints under a declared
+  traffic budget. The selected workload and its prerequisites determine which
+  connections can occur.
