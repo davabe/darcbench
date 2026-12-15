@@ -1,6 +1,6 @@
 //! One batch job. No filesystem or network access, no authority to publish.
 
-use darcbench_protocol::{stats::summary_matches_samples, ResultState, RunId};
+use darcbench_protocol::{ResultState, RunId};
 use darcbench_report::{verify_offline, Bundle};
 use darcbench_scoring::{ScoreCard, ScoringModel};
 use serde::Serialize;
@@ -18,9 +18,13 @@ pub enum Rejection {
         field: Option<String>,
     },
     InvalidRun,
+    InconsistentEvidence {
+        field: &'static str,
+    },
     InconsistentMetric {
         module_index: usize,
         metric_index: usize,
+        field: &'static str,
     },
 }
 
@@ -34,6 +38,11 @@ pub struct Rescored {
     source_state: ResultState,
     sampled_metrics: usize,
     summary_only_metrics: usize,
+    contract_checked_modules: usize,
+    unknown_contract_modules: usize,
+    missing_comparability_records: usize,
+    incomplete_modules: usize,
+    unattempted_modules: usize,
     original: ScoreCard,
     rescored: ScoreCard,
 }
@@ -46,53 +55,27 @@ pub fn rescore(bundle: Bundle, target: &ScoringModel) -> Result<Rescored, Reject
     if checked.signature_valid != Some(true) {
         return Err(Rejection::InvalidSignature);
     }
-    match checked.recomputation_matched {
-        None => return Err(Rejection::UnsupportedSourceModel),
-        Some(false) => {
-            return Err(Rejection::ScoreMismatch {
-                field: checked.mismatch_field,
-            })
+    let matched = checked
+        .recomputation_matched
+        .ok_or(Rejection::UnsupportedSourceModel)?;
+    let evidence = checked.evidence.map_err(|issue| {
+        if issue.field.starts_with("run.") || issue.field == "telemetry" {
+            Rejection::InconsistentEvidence { field: issue.field }
+        } else {
+            Rejection::InconsistentMetric {
+                module_index: issue.module_index,
+                metric_index: issue.metric_index,
+                field: issue.field,
+            }
         }
-        Some(true) => {}
+    })?;
+    if !matched {
+        return Err(Rejection::ScoreMismatch {
+            field: checked.mismatch_field,
+        });
     }
     if checked.verdict.state == ResultState::Invalid {
         return Err(Rejection::InvalidRun);
-    }
-
-    let mut sampled_metrics = 0;
-    let mut summary_only_metrics = 0;
-    for (module_index, module) in bundle.modules.iter().enumerate() {
-        for (metric_index, metric) in module.metrics.iter().enumerate() {
-            let mismatch = Rejection::InconsistentMetric {
-                module_index,
-                metric_index,
-            };
-            if metric.summary.n == 0 || metric.value != metric.summary.median {
-                return Err(mismatch);
-            }
-            // Some producers (e.g. storage p99) only retained a summary.
-            // Never describe those metrics as checked against repetitions.
-            if metric.samples.is_empty() {
-                summary_only_metrics += 1;
-                continue;
-            }
-            // These workloads record failed attempts as zero but summarise
-            // only successful attempts. Warm-ups never count, outliers do.
-            let positive_only = matches!(
-                module.module.id.as_str(),
-                "network.transfer" | "web.static" | "php.runtime" | "node.runtime"
-            );
-            let values: Vec<_> = metric
-                .samples
-                .iter()
-                .filter(|s| !s.warmup && (!positive_only || s.value > 0.0))
-                .map(|s| s.value)
-                .collect();
-            if !summary_matches_samples(&metric.summary, &values) {
-                return Err(mismatch);
-            }
-            sampled_metrics += 1;
-        }
     }
 
     Ok(Rescored {
@@ -101,8 +84,13 @@ pub fn rescore(bundle: Bundle, target: &ScoringModel) -> Result<Rescored, Reject
         started_at: bundle.run.started_at.to_rfc3339(),
         source_state: checked.verdict.state,
         validator_version: checked.verdict.validator_version,
-        sampled_metrics,
-        summary_only_metrics,
+        sampled_metrics: evidence.sampled_metrics,
+        summary_only_metrics: evidence.summary_only_metrics,
+        contract_checked_modules: evidence.contract_checked_modules,
+        unknown_contract_modules: evidence.unknown_contract_modules,
+        missing_comparability_records: evidence.missing_comparability_records,
+        incomplete_modules: evidence.incomplete_modules,
+        unattempted_modules: evidence.unattempted_modules,
         original: bundle.scores,
         rescored: target.score_run(bundle.run.profile, &bundle.modules),
     })
@@ -160,6 +148,16 @@ mod tests {
     }
 
     #[test]
+    fn invalid_global_coverage_is_not_attributed_to_the_first_metric() {
+        let mut bundle = fixture();
+        bundle.telemetry.cpu_samples = Some(bundle.telemetry.samples + 1);
+        assert!(matches!(
+            signed(bundle),
+            Err(Rejection::InconsistentEvidence { field: "telemetry" })
+        ));
+    }
+
+    #[test]
     fn signed_samples_must_back_their_summary() {
         let mut bundle = fixture();
         for sample in &mut bundle.modules[0].metrics[0].samples {
@@ -169,7 +167,8 @@ mod tests {
             signed(bundle),
             Err(Rejection::InconsistentMetric {
                 module_index: 0,
-                metric_index: 0
+                metric_index: 0,
+                field: "summary",
             })
         ));
     }

@@ -2,7 +2,7 @@
 //! neither a filesystem name nor a destination.
 use super::{
     access::{secret, Actor},
-    api::{Error, Reply, BAD, BUSY, CONFLICT, INVALID},
+    api::{single_header, Error, Reply, BAD, BUSY, CONFLICT, INVALID},
     audit, Service,
 };
 use axum::{body::Bytes, http::HeaderMap};
@@ -11,20 +11,43 @@ use darcbench_report::{
     Bundle,
 };
 use darcbench_scoring::SCORING_MODEL_VERSION;
+use rustix::fs::{Mode, OFlags};
 use serde_json::json;
 use std::{
     fs,
-    io::{self, Write},
-    os::unix::fs::OpenOptionsExt,
+    io::{self, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 use tokio_postgres::Transaction;
 
 fn number(headers: &HeaderMap, key: &str) -> Result<usize, Error> {
-    headers
-        .get(key)
-        .and_then(|v| v.to_str().ok()?.parse().ok())
+    single_header(headers, key)?
+        .filter(|v| v.bytes().all(|c| c.is_ascii_digit()))
+        .and_then(|v| v.parse().ok())
         .ok_or(BAD)
+}
+
+struct Chunk {
+    offset: usize,
+    total: usize,
+    bytes: Bytes,
+}
+
+fn parse_chunk((headers, bytes): (&HeaderMap, Bytes)) -> Result<Chunk, Error> {
+    let total = number(headers, "upload-length")?;
+    let offset = number(headers, "upload-offset")?;
+    if !(1..=MAX_UPLOAD).contains(&total)
+        || bytes.is_empty()
+        || bytes.len() > total.saturating_sub(offset)
+    {
+        return Err(BAD);
+    }
+    Ok(Chunk {
+        offset,
+        total,
+        bytes,
+    })
 }
 
 // Reservations cover the whole declared object from the first accepted byte.
@@ -70,6 +93,7 @@ pub(super) async fn receive(
     id: &str,
     chunk: Option<(&HeaderMap, Bytes)>,
 ) -> Reply {
+    let chunk = chunk.map(parse_chunk).transpose()?;
     let key: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&a.team, &a.id, &id];
     if let Some(row) = tx
         .query_opt(
@@ -78,9 +102,12 @@ pub(super) async fn receive(
         )
         .await?
     {
-        return Ok(
-            json!({"offset":row.get::<_,i32>(0),"run_id":row.get::<_,String>(1),"complete":true}),
-        );
+        // A client may retry the final append after a lost response.
+        let size = row.get::<_, i32>(0) as usize;
+        if chunk.is_some_and(|c| c.total != size || c.offset + c.bytes.len() != size) {
+            return Err(CONFLICT);
+        }
+        return Ok(json!({"offset":size,"run_id":row.get::<_,String>(1),"complete":true}));
     }
     // Serialize admissions across agents, including a transfer that resumes
     // near expiry. Other teams proceed independently.
@@ -106,15 +133,16 @@ pub(super) async fn receive(
         )
         .await?;
     let offset = row.as_ref().map_or(0, |r| r.get::<_, i32>(0) as usize);
-    let Some((headers, bytes)) = chunk else {
+    let Some(Chunk {
+        offset: requested,
+        total,
+        bytes,
+    }) = chunk
+    else {
         return Ok(json!({"offset":offset,"complete":false}));
     };
-    let total = number(headers, "upload-length")?;
     let next = offset + bytes.len();
-    if total > MAX_UPLOAD || next > total || bytes.is_empty() {
-        return Err(BAD);
-    }
-    if number(headers, "upload-offset")? != offset
+    if requested != offset
         || row
             .as_ref()
             .is_some_and(|r| r.get::<_, i32>(1) as usize != total)
@@ -193,13 +221,27 @@ pub(super) async fn receive(
     Ok(json!({"offset":next,"run_id":run,"complete":true}))
 }
 
+// PostgreSQL JSONB cannot represent a NUL in a derived string. Skip each
+// escaped character so a literal backslash followed by "u0000" remains valid.
+fn contains_nul_escape(data: &[u8]) -> bool {
+    let mut bytes = data.iter();
+    while let Some(byte) = bytes.next() {
+        if *byte == b'\\' {
+            if bytes.as_slice().starts_with(b"u0000") {
+                return true;
+            }
+            bytes.next();
+        }
+    }
+    false
+}
+
 fn check(
     data: Vec<u8>,
     id: &str,
     public_key: Option<&str>,
 ) -> Option<(String, String, String, Vec<u8>)> {
-    // PostgreSQL JSONB cannot store a NUL in a derived metric name.
-    if transfer_id(&data) != id || data.windows(6).any(|s| s == br"\u0000") {
+    if transfer_id(&data) != id || contains_nul_escape(&data) {
         return None;
     }
     let bundle: Bundle = serde_json::from_slice(&data).ok()?;
@@ -236,6 +278,31 @@ pub(super) fn object(root: &Path, team: i64, digest: &str) -> io::Result<PathBuf
     Ok(root.join(format!("{team}-{hash}.json")))
 }
 
+/// Both a retry after a failed commit and a worker reading a restored backup
+/// must reject links, special files and oversized or truncated evidence.
+pub(super) fn read_object(path: &Path, size: usize) -> io::Result<Vec<u8>> {
+    if !(1..=MAX_UPLOAD).contains(&size) || !path.symlink_metadata()?.is_file() {
+        return Err(io::Error::other("invalid object"));
+    }
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW;
+    let file = fs::File::from(rustix::fs::open(path, flags, Mode::empty())?);
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.nlink() != 1
+        || !matches!(meta.mode() & 0o777, 0o400 | 0o600)
+        || meta.len() != size as u64
+    {
+        return Err(io::Error::other("unsafe object or unexpected size"));
+    }
+    let mut bytes = Vec::with_capacity(size);
+    file.take(size as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() != size {
+        return Err(io::Error::other("object size changed"));
+    }
+    Ok(bytes)
+}
+
 fn publish(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension(secret()?);
     let mut file = fs::OpenOptions::new()
@@ -243,19 +310,122 @@ fn publish(path: &Path, data: &[u8]) -> io::Result<()> {
         .write(true)
         .mode(0o400)
         .open(&tmp)?;
-    let result = (|| {
+    let result: io::Result<()> = (|| {
+        file.set_permissions(fs::Permissions::from_mode(0o400))?;
         file.write_all(data)?;
         file.sync_all()?;
-        match fs::hard_link(&tmp, path) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && fs::read(path)? == data => (),
-            other => other?,
+        if let Err(e) = fs::hard_link(&tmp, path) {
+            if e.kind() != io::ErrorKind::AlreadyExists || read_object(path, data.len())? != data {
+                return Err(e);
+            }
         }
-        fs::File::open(
-            path.parent()
-                .ok_or_else(|| io::Error::other("object directory"))?,
-        )?
-        .sync_all()
+        Ok(())
     })();
     fs::remove_file(tmp)?;
-    result
+    result?;
+    fs::File::open(
+        path.parent()
+            .ok_or_else(|| io::Error::other("object directory"))?,
+    )?
+    .sync_all()
+}
+
+#[cfg(test)]
+#[allow(clippy::panic_in_result_fn)] // Assertions test the contract, ? propagates fixture failures.
+mod tests {
+    use super::*;
+    use crate::local::TestDir;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn distinguish_escaped_nul_from_text_describing_an_escape() -> serde_json::Result<()> {
+        for count in 0..5 {
+            let prefix = "\\".repeat(count);
+            let literal = serde_json::to_vec(&format!("{prefix}\\u0000"))?;
+            let nul = serde_json::to_vec(&format!("{prefix}\0"))?;
+            assert!(!contains_nul_escape(&literal));
+            assert!(contains_nul_escape(&nul));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn chunk_boundaries_are_unique_unsigned_and_in_range() -> anyhow::Result<()> {
+        let mut headers = HeaderMap::new();
+        let parse = |h: &HeaderMap| parse_chunk((h, Bytes::from_static(b"ab")));
+        assert!(parse(&headers).is_err());
+        headers.insert("upload-length", "4".parse()?);
+        assert!(parse(&headers).is_err());
+        for invalid in ["", "+1", "-1", "0, 1", "3", "4", "18446744073709551615"] {
+            headers.insert("upload-offset", invalid.parse()?);
+            assert!(parse(&headers).is_err());
+        }
+        headers.insert("upload-offset", "2".parse()?);
+        assert!(parse(&headers).is_ok());
+        assert!(parse_chunk((&headers, Bytes::new())).is_err());
+        for name in ["upload-offset", "upload-length"] {
+            let mut duplicated = headers.clone();
+            duplicated.append(name, "2".parse()?);
+            assert!(parse(&duplicated).is_err());
+        }
+        for invalid in ["0", "1", "3", "8388609"] {
+            headers.insert("upload-length", invalid.parse()?);
+            assert!(parse(&headers).is_err());
+        }
+        headers.insert("upload-length", MAX_UPLOAD.into());
+        assert!(parse(&headers).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn publish_retries_require_identical_private_bytes() -> io::Result<()> {
+        let root = TestDir::new()?;
+        let path = root.0.join("object");
+        publish(&path, b"data")?;
+        publish(&path, b"data")?;
+        assert!(publish(&path, b"edit").is_err());
+        assert_eq!(read_object(&path, 4)?, b"data");
+        assert_eq!(path.metadata()?.mode() & 0o777, 0o400);
+        assert_eq!(fs::read_dir(&root.0)?.count(), 1);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        assert!(publish(&path, b"data").is_err());
+        assert!(read_object(&path, 4).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn both_readers_reject_links_and_special_files() -> io::Result<()> {
+        let root = TestDir::new()?;
+        let target = root.0.join("target");
+        publish(&target, b"data")?;
+        let link = root.0.join("symlink");
+        let alias = root.0.join("hardlink");
+        let fifo = root.0.join("fifo");
+        symlink(&target, &link)?;
+        fs::hard_link(&target, &alias)?;
+        rustix::fs::mkfifoat(rustix::fs::CWD, &fifo, Mode::RUSR | Mode::WUSR)?;
+        for path in [&link, &alias, &fifo] {
+            assert!(read_object(path, 4).is_err());
+            assert!(publish(path, b"data").is_err());
+        }
+        assert_eq!(fs::read(target)?, b"data");
+        Ok(())
+    }
+
+    #[test]
+    fn worker_enforces_declared_length_and_upload_ceiling() -> io::Result<()> {
+        let root = TestDir::new()?;
+        let path = root.0.join("backup");
+        let file = fs::File::create(&path)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        assert!(read_object(&path, 0).is_err());
+        file.set_len(4)?;
+        assert!(read_object(&path, 3).is_err());
+        assert!(read_object(&path, 5).is_err());
+        assert_eq!(read_object(&path, 4)?, [0u8; 4]);
+        file.set_len(MAX_UPLOAD as u64 + 1)?;
+        assert!(read_object(&path, MAX_UPLOAD).is_err());
+        assert!(read_object(&path, MAX_UPLOAD + 1).is_err());
+        Ok(())
+    }
 }

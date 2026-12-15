@@ -26,7 +26,10 @@ pub fn snapshot(rows: &[Value]) -> String {
             }
             json!({"id":result["run_id"],"started":result["started_at"],"status":"processed","state":result["source_state"],
             "a":card(&result["original"]),"b":card(&result["rescored"]),
-            "sampled":result["sampled_metrics"],"summaries":result["summary_only_metrics"]})
+            "sampled":result["sampled_metrics"],"summaries":result["summary_only_metrics"],
+            "checked":result["contract_checked_modules"],"unknown":result["unknown_contract_modules"],
+            "unverified":result["missing_comparability_records"],
+            "incomplete":result["incomplete_modules"],"unattempted":result["unattempted_modules"]})
         })
         .collect();
     let js = include_str!("../view/history.js");
@@ -52,6 +55,25 @@ pub fn snapshot(rows: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_contract_coverage_without_assuming_older_jobs_checked_every_module() {
+        let html = snapshot(&[
+            json!({"result":{"contract_checked_modules":4, "unknown_contract_modules":1,
+                "incomplete_modules":2, "unattempted_modules":3, "environment":"SECRET"}}),
+            json!({"result":{"sampled_metrics":5}}),
+        ]);
+        for (key, count) in [
+            ("checked", 4),
+            ("unknown", 1),
+            ("incomplete", 2),
+            ("unattempted", 3),
+        ] {
+            assert!(html.contains(&format!("\"{key}\":{count}")));
+            assert!(html.contains(&format!("\"{key}\":null")));
+        }
+        assert!(!html.contains("SECRET"));
+    }
 
     #[test]
     fn markup_cannot_escape_the_data_element() {

@@ -3,6 +3,7 @@ import concurrent.futures
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -50,6 +51,28 @@ def provision(org, team):
     return execute(control, "provision", "--org", org, "--team", team, "--owner", "lead")["token"]
 
 
+def snapshot_rows(report):
+    data = report.split('<script id="data" type="application/json">', 1)[1].split("</script>", 1)[0]
+    return {row["id"]: row for row in json.loads(data)}
+
+
+def check_snapshot(row, job):
+    assert row["status"] == "processed" and row["id"] == job["run_id"]
+    assert row["state"] == job["source_state"] and row["started"] == job["started_at"]
+    assert row["sampled"] == job["sampled_metrics"] and row["summaries"] == job["summary_only_metrics"]
+    for display, detail in ((row["a"], job["original"]), (row["b"], job["rescored"])):
+        assert display["model"] == detail["scoring_model"] and display["profile"] == detail["profile"]
+        assert display["uncalibrated"] == detail["uncalibrated"]
+        if detail["total"] is None:
+            assert display["total"] is None
+        else:
+            assert math.isclose(display["total"], detail["total"])
+        assert len(display["categories"]) == len(detail["categories"])
+        for item, full in zip(display["categories"], detail["categories"]):
+            assert item["key"] == full["key"] and item["count"] == full["metric_count"]
+            assert math.isclose(item["score"], full["score"])
+
+
 def start():
     server = subprocess.Popen([control, "serve", "--socket", sock, "--objects", objects, "--team-quota-mib", "1"])
     for _ in range(200):
@@ -72,7 +95,7 @@ def sql(query):
 
 
 def upload(name, token):
-    return execute(agent, "--home", root, "connect", "upload", "--socket", sock, root / name,
+    return execute(agent, "--home", root / "agent", "connect", "upload", "--socket", sock, root / name,
                    token=token)["run_id"]
 
 
@@ -99,7 +122,7 @@ try:
     request(op["token"], "members", "POST", {}, 403)
     request(other, "principals/" + str(reader["id"]), "DELETE", status=404)
     request(owner, "members", "POST", {"role": "owner", "name": "second"}, 400)
-    identity = execute(agent, "--home", root, "connect", "identity")
+    identity = execute(agent, "--home", root / "agent", "connect", "identity")
     invite = {"name": "test agent", "public_key": identity["public_key"]}
     expired = request(owner, "invites", "POST", invite)
     sql(f"UPDATE darc.principals SET expires=now()-interval '1 hour' WHERE id={expired['id']}")
@@ -108,7 +131,7 @@ try:
     enrol = ["connect", "enrol", "--socket", sock]
     execute(agent, "--home", root/"wrong", "connect", "identity")
     execute(agent, "--home", root/"wrong", *enrol, token=ticket["token"], ok=False)
-    issued = execute(agent, "--home", root, *enrol, token=ticket["token"])
+    issued = execute(agent, "--home", root / "agent", *enrol, token=ticket["token"])
     request(ticket["token"], "enrol", "POST", {}, 401)
     key = issued["token"]
     request(key, "runs", status=403)
@@ -128,6 +151,9 @@ try:
     keys = (key, agent2["token"])
     assert len(data) > limit // 2
     path = "uploads/" + hashlib.sha256(data).hexdigest()
+    request(key, path, "PUT", data[:1], 400,
+            **{"Upload-Offset": "0", "upload-offset": "1", "Upload-Length": str(len(data))})
+    assert request(owner, "storage") == empty
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         replies = list(pool.map(lambda k: chunk(k, data, 1, status=(200, 507)), keys))
     winner = replies.index({"offset": 1, "complete": False})
@@ -139,7 +165,7 @@ try:
     assert not request(keys[winner], path, "DELETE")["cancelled"]
     assert request(owner, "storage") == empty
     chunk(key, data, 1)
-    assert execute(agent, "--home", root, "connect", "cancel", "--socket", sock,
+    assert execute(agent, "--home", root / "agent", "connect", "cancel", "--socket", sock,
                    root/"large", token=key)["cancelled"]
     chunk(keys[1], b"a" * limit, 1)
     chunk(key, b"x", 1, status=507)
@@ -157,6 +183,9 @@ try:
     server = start()
     assert request(owner, "storage")["reserved_bytes"] == len(data)
     large = upload("large", key)
+    request(key, path, "PUT", data[:1], 400)
+    chunk(key, data, 1, status=409)
+    assert chunk(key, data, 1, len(data)-1)["run_id"] == large
     assert not request(key, path, "DELETE")["cancelled"]
     chunk(keys[1], data, 1, status=507)
     assert upload("large", key) == large
@@ -173,6 +202,8 @@ try:
     request(sibling, "runs/" + large, status=404)
     assert sql("SELECT count(*) FROM darc.runs") == "0"
     assert all(r["status"] == "queued" for r in request(owner, "runs"))
+    queued = snapshot_rows(request(owner, "history.html"))
+    assert set(queued) == {large, small, invalid} and all(r["status"] == "queued" for r in queued.values())
     print("OK resume after restart, duplicate, conflict, redaction and row isolation")
     schedule = "runs/" + small + "/rescore"
     model = {"model": "dbs/0.1.0-dev"}
@@ -183,6 +214,9 @@ try:
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         list(pool.map(lambda _: execute(control, "work", "--objects", objects), range(2)))
     report = request(reader["token"], "history.html")
+    snapshot = snapshot_rows(report)
+    assert set(snapshot) == {large, small, invalid}
+    assert snapshot[invalid]["status"] == "rejected" and snapshot[invalid]["error"] == "score_mismatch"
     assert small in report and large in report and "score_mismatch" in report
     assert "test_payload" not in report and key not in report
     assert small not in request(other, "history.html")
@@ -190,7 +224,10 @@ try:
     rows = request(reader["token"], "runs")
     assert len(rows) == 3
     assert len(request(owner, "runs", **{"Before-Seq": str(rows[0]["seq"])})) == 2
-    assert len(request(owner, "runs/" + small)) == 2
+    small_jobs = request(owner, "runs/" + small)
+    assert len(small_jobs) == 2
+    current = next(r["model"] for r in rows if r["run_id"] == small)
+    check_snapshot(snapshot[small], next(j["result"] for j in small_jobs if j["model"] == current))
     bad = request(owner, "runs/" + invalid)[0]
     assert bad["error"]["code"] == "score_mismatch" and not bad["result"]
     pair = request(reader["token"], f"compare/{large}/{small}")

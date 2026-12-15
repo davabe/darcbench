@@ -78,6 +78,20 @@ fn valid_hash(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+pub(super) fn single_header<'a>(
+    headers: &'a HeaderMap,
+    key: &str,
+) -> Result<Option<&'a str>, Error> {
+    let mut values = headers.get_all(key).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(BAD);
+    }
+    Ok(Some(value.to_str().map_err(|_| BAD)?))
+}
+
 async fn dispatch(app: &Service, request: Request) -> Reply {
     let _permit = app.permits.try_acquire().map_err(|_| BUSY)?;
     let (parts, body) = request.into_parts();
@@ -98,7 +112,7 @@ async fn dispatch(app: &Service, request: Request) -> Reply {
     let bytes: Bytes = to_bytes(body, limit)
         .await
         .map_err(|_| Error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"))?;
-    let mut client = connect(&app.db).await?;
+    let mut client = connect(&app.db, false).await.map_err(|_| INTERNAL)?;
     let hash = access::hash(token);
     // Charge even rejected requests. The transaction below checks the grant
     // again under lock so revocation cannot race an upload or redemption.

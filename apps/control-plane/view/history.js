@@ -46,6 +46,19 @@ function dial(a, b) {
     svg('text', { class: 'sub', x: 205, y: 240 }, 'METRICS'));
 }
 let compare = false;
+function evidence(row) {
+  const metrics = row.state.toUpperCase() + ' · ' + row.sampled + ' metrics with samples, ' +
+    row.summaries + ' summary only.';
+  const counts = [row.checked, row.unknown, row.incomplete, row.unattempted];
+  if (!counts.every(n => Number.isSafeInteger(n) && n >= 0)) {
+    return metrics + ' Module contract coverage unavailable.';
+  }
+  const facts = Number.isSafeInteger(row.unverified) && row.unverified >= 0
+    ? ' Modules without verified comparison facts · ' + row.unverified + '.'
+    : ' Comparison coverage unavailable.';
+  return metrics + ' Module slots · ' + row.checked + ' checked, ' + row.unknown +
+    ' unknown contract, ' + row.incomplete + ' incomplete, ' + row.unattempted + ' unattempted.' + facts;
+}
 function paper(left, right) {
   const selected = compare ? [left, right] : [left];
   get('plate').textContent = compare ? '02 RUNS  /  SIDE BY SIDE' : '01 RUN  /  SCORE CHECK';
@@ -108,8 +121,6 @@ function render() {
   }
   dial(a,b);
   paper(left, right);
-  const evidence = row => row.state.toUpperCase() + ' · ' + row.sampled + ' metrics with samples, ' +
-    row.summaries + ' summary only.';
   get('evidence').textContent = 'Bars scale within each category. ' +
     (compare ? 'A · ' + evidence(left) + ' B · ' + evidence(right) : evidence(left));
 }

@@ -4,8 +4,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
+for name in "${!PG@}"; do
+    unset "$name"
+done
 pgbin="$(pg_config --bindir)"
-export DARC_TEST_ROOT="$(mktemp -d /tmp/darc-private.XXXXXXXX)"
+export PATH="$pgbin:$PATH"
+DARC_TEST_ROOT="$(mktemp -d /tmp/darc-private.XXXXXXXX)"
+export DARC_TEST_ROOT
 export DARC_PG_SOCKET="$DARC_TEST_ROOT" DARC_PG_DATABASE=darc DARC_PG_USER=darc
 export DARC_AGENT="$PWD/target/release/darcbench"
 mode=(--release)
@@ -15,12 +20,14 @@ if [[ "${1:-}" == --debug ]]; then
 fi
 cleanup() {
     if [[ -f "$DARC_TEST_ROOT/pg/postmaster.pid" ]]; then
-        "$pgbin/pg_ctl" -D "$DARC_TEST_ROOT/pg" -m fast -w stop
+        if ! "$pgbin/pg_ctl" -D "$DARC_TEST_ROOT/pg" -m fast -w stop; then
+            printf 'PostgreSQL shutdown failed. Preserving %s\n' "$DARC_TEST_ROOT" >&2
+            exit 1
+        fi
     fi
     rm -rf "$DARC_TEST_ROOT"
 }
 trap cleanup EXIT
-unset PGHOST PGHOSTADDR PGSERVICE PGPORT PGPASSWORD PGOPTIONS PGUSER PGDATABASE
 cargo build --locked "${mode[@]}" -p darcbench-agent
 "$pgbin/initdb" -U bootstrap -D "$DARC_TEST_ROOT/pg" --auth-local=trust --auth-host=reject --no-locale -E UTF8 >/dev/null
 "$pgbin/pg_ctl" -D "$DARC_TEST_ROOT/pg" -l "$DARC_TEST_ROOT/server.log" \
