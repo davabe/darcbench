@@ -5,8 +5,8 @@
 //! | Metric | Unit | What it predicts |
 //! |---|---|---|
 //! | `get.throughput` | ops/s | Cache reads: a session lookup, a rendered fragment, a rate-limit counter |
-//! | `set.throughput` | ops/s | Cache writes: populating a page cache, storing a session |
-//! | `incr.throughput` | ops/s | Read-modify-write on one key: counters, rate limiters, the contended case |
+//! | `set.throughput` | ops/s | Cache writes: updating a page fragment or stored session |
+//! | `incr.throughput` | ops/s | Read-modify-write on counters distributed across the key space |
 //! | `pipelined.throughput` | ops/s | The same GETs sixteen at a time - what batching is worth on this machine |
 //! | `roundtrip.unloaded_mean` | ms | Round-trip on an otherwise idle server: the floor under every cache hit |
 //! | `roundtrip.unloaded_max` | ms | The worst round-trip observed while idle - scheduler and allocator jitter |
@@ -63,13 +63,12 @@
 //! that quietly disabled durability publishes a number no production system can
 //! reproduce.
 //!
-//! The data directory is a tmpfs, and that is disclosed too - an RDB snapshot
-//! is still written, but to RAM, so these figures describe the server and the
-//! CPU rather than the disk.
+//! The data directory is a tmpfs. Any RDB snapshots go to memory.
 
 use std::time::Duration;
 
-use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
+use crate::registry::MetricSpec;
+use darcbench_protocol::metrics::{Metric, Warning, WarningCode};
 use darcbench_protocol::stats::Summary;
 use darcbench_protocol::ModuleId;
 
@@ -80,11 +79,29 @@ use crate::module::{
 };
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "2.0.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
 pub const MODULE_ID: &str = "database.cache";
+
+const ROUNDTRIP_MEAN: MetricSpec = MetricSpec::lower("roundtrip.unloaded_mean", "ms");
+const ROUNDTRIP_MAX: MetricSpec = MetricSpec::lower("roundtrip.unloaded_max", "ms");
+
+impl Shape {
+    const fn metric(&self) -> MetricSpec {
+        MetricSpec::higher(self.key, "ops/s")
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn metric_specs() -> Vec<MetricSpec> {
+    SHAPES
+        .iter()
+        .map(Shape::metric)
+        .chain([ROUNDTRIP_MEAN, ROUNDTRIP_MAX])
+        .collect()
+}
 
 /// The allow-list key for the image this module needs.
 const IMAGE_KEY: &str = "valkey";
@@ -103,7 +120,7 @@ const CLIENTS: &str = "50";
 /// the time budget its manifest declares. A duration-based bound would make two
 /// machines do different amounts of work, which is fine for a rate and not fine
 /// for the key-space behaviour below.
-const REQUESTS: &str = "100000";
+const REQUESTS: u64 = 100_000;
 
 /// Distinct keys the workload touches.
 ///
@@ -131,19 +148,84 @@ const VALUE_BYTES: &str = "64";
 /// calls".
 const PIPELINE: &str = "16";
 
-/// How many round-trip samples the unloaded latency probe takes.
+/// Duration of the unloaded latency probe in seconds.
 const LATENCY_SECONDS: &str = "5";
-
-/// How long fetching the image may take before it is given up on.
-///
-/// Ten minutes, which is generous and deliberately so: this is a one-off on a
-/// machine that has never run DARCBench, it happens before any clock starts,
-/// and the alternative to waiting is reporting the module as not measured on a
-/// slow link.
-const PULL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long any one measurement may take before it is killed.
 const EXEC_TIMEOUT: Duration = Duration::from_secs(180);
+
+// Valkey's built-in GET substitutes twelve decimal digits for __rand_int__.
+// The 1.x plan issued GET on an empty server. Seed every possible key and
+// read it back before taking the first counter snapshot. Keep this script
+// fixed and run it only through the disposable container's own client.
+const PRELOAD: &str = r#"local n = tonumber(ARGV[1])
+local value = string.rep('v', tonumber(ARGV[2]))
+if redis.call('DBSIZE') ~= 0 then return -1 end
+for i = 0, n - 1 do
+    redis.call('SET', string.format('key:%012d', i), value)
+end
+for i = 0, n - 1 do
+    if redis.call('GET', string.format('key:%012d', i)) ~= value then return -1 end
+end
+return redis.call('DBSIZE')"#;
+const PRELOAD_ARGS: &[&str] = &[
+    "redis-cli",
+    "-h",
+    "127.0.0.1",
+    "--raw",
+    "EVAL",
+    PRELOAD,
+    "0",
+    KEYSPACE,
+    VALUE_BYTES,
+];
+const STATS_ARGS: &[&str] = &["redis-cli", "-h", "127.0.0.1", "--raw", "INFO", "stats"];
+
+#[derive(Clone, Copy, Debug)]
+struct ReadCounters {
+    hits: u64,
+    misses: u64,
+}
+
+impl ReadCounters {
+    fn parse(stats: &str) -> Result<Self, ModuleError> {
+        let count = |name: &str| {
+            let mut fields = stats.lines().filter_map(|line| {
+                let (field, value) = line.split_once(':')?;
+                (field == name).then_some(value)
+            });
+            fields
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|_| fields.next().is_none())
+                .ok_or_else(|| {
+                    ModuleError::Workload(format!(
+                        "Valkey returned missing or invalid {name} counter"
+                    ))
+                })
+        };
+        Ok(Self {
+            hits: count("keyspace_hits")?,
+            misses: count("keyspace_misses")?,
+        })
+    }
+
+    fn delta(self, before: Self, key: &str) -> Result<Self, ModuleError> {
+        let difference = |after: u64, prior| {
+            after.checked_sub(prior).ok_or_else(|| {
+                ModuleError::Workload(format!("Valkey counters decreased during {key}"))
+            })
+        };
+        let hits = difference(self.hits, before.hits)?;
+        let misses = difference(self.misses, before.misses)?;
+        if hits != REQUESTS || misses != 0 {
+            return Err(ModuleError::Workload(format!(
+                "Valkey reported {hits} hits and {misses} misses during {key}. Expected {REQUESTS} hits and zero misses."
+            )));
+        }
+        Ok(Self { hits, misses })
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Parsing redis-benchmark
@@ -223,69 +305,34 @@ pub(crate) struct LatencyProbe {
 /// one. A fixture written from the documentation agrees with a parser written
 /// from the documentation.
 ///
-/// The labelled form is still parsed, and deliberately first: it costs four
-/// lines, and someone will eventually run this attached to a terminal.
-///
-/// Written against the format rather than with a regular expression, for the
-/// same reason as the pgbench parser: a pattern that silently matched nothing
-/// would produce a confident zero, and a round-trip of zero milliseconds reads
-/// as an extraordinarily fast machine rather than as a probe that did not run.
-/// [`LatencyProbe::is_credible`] is what catches that — and it is what turned
-/// this defect into a withheld metric rather than a fabricated one.
+/// Parse sample counts as integers in both formats. Converting a float to an
+/// integer would silently truncate a fractional count or saturate on overflow.
 pub(crate) fn parse_latency(output: &str) -> LatencyProbe {
-    let mut probe = LatencyProbe::default();
-    // The tool redraws one line in place; the last complete one is the result.
-    if let Some(line) = output
-        .lines()
-        .map(str::trim)
-        .rfind(|line| line.contains("avg:"))
-    {
-        for part in line.split(',') {
-            let part = part.trim();
-            if let Some(rest) = part.strip_prefix("min:") {
-                probe.min_ms = leading_number(rest).unwrap_or(0.0);
-            } else if let Some(rest) = part.strip_prefix("max:") {
-                probe.max_ms = leading_number(rest).unwrap_or(0.0);
-            } else if let Some(rest) = part.strip_prefix("avg:") {
-                probe.mean_ms = leading_number(rest).unwrap_or(0.0);
-                if let Some(open) = rest.find('(') {
-                    probe.samples = leading_number(&rest[open + 1..]).unwrap_or(0.0) as u64;
-                }
-            }
-        }
-        return probe;
-    }
-
-    // The piped format: `min max avg samples`, and nothing else on the line.
-    // Requiring exactly four fields is what keeps this from matching a stray
-    // line of a banner or an error - a looser match here would resurrect the
-    // confident zero the labelled parser was careful to avoid.
-    let Some(fields) = output
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            line.split_whitespace()
-                .map(str::parse::<f64>)
-                .collect::<Result<Vec<f64>, _>>()
+    // A terminal may redraw a line with a carriage return. Use the last
+    // complete line and require all four fields, including the sample count.
+    output
+        .rsplit(['\r', '\n'])
+        .find_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let (min, max, mean, count) = match fields.as_slice() {
+                [min, max, mean, count] => (*min, *max, *mean, *count),
+                ["min:", min, "max:", max, "avg:", mean, count, "samples)" | "sample)"] => (
+                    min.strip_suffix(',')?,
+                    max.strip_suffix(',')?,
+                    *mean,
+                    count.strip_prefix('(')?,
+                ),
+                _ => return None,
+            };
+            Some(LatencyProbe {
+                min_ms: min.parse().ok()?,
+                max_ms: max.parse().ok()?,
+                mean_ms: mean.parse().ok()?,
+                samples: count.parse().ok()?,
+            })
         })
-        .filter_map(Result::ok)
-        .rfind(|fields| fields.len() == 4)
-    else {
-        return probe;
-    };
-    probe.min_ms = fields[0];
-    probe.max_ms = fields[1];
-    probe.mean_ms = fields[2];
-    // Negative or fractional sample counts are not a thing the tool emits, and
-    // `as u64` on a negative float saturates to zero rather than wrapping - so
-    // a malformed line lands on "not credible" rather than on a huge count.
-    probe.samples = if fields[3] >= 0.0 {
-        fields[3] as u64
-    } else {
-        0
-    };
-    probe
+        .filter(LatencyProbe::is_credible)
+        .unwrap_or_default()
 }
 
 impl LatencyProbe {
@@ -294,16 +341,14 @@ impl LatencyProbe {
     /// A mean of zero with no samples is a parse that found nothing, and
     /// reporting it would put an extraordinarily fast machine in a comparison.
     pub(crate) fn is_credible(&self) -> bool {
-        self.samples > 0 && self.mean_ms.is_finite() && self.max_ms >= self.mean_ms
+        self.samples > 0
+            && self.min_ms.is_finite()
+            && self.min_ms >= 0.0
+            && self.mean_ms.is_finite()
+            && self.mean_ms >= self.min_ms
+            && self.max_ms.is_finite()
+            && self.max_ms >= self.mean_ms
     }
-}
-
-fn leading_number(text: &str) -> Option<f64> {
-    let trimmed = text.trim_start();
-    let end = trimmed
-        .find(|c: char| !c.is_ascii_digit() && c != '.' && c != '-' && c != '+')
-        .unwrap_or(trimmed.len());
-    trimmed[..end].parse().ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -329,6 +374,13 @@ const SHAPES: &[Shape] = &[
         pipeline: None,
     },
     Shape {
+        command: "get",
+        key: "pipelined.throughput",
+        label: "GET, pipelined 16 deep",
+        pipeline: Some(PIPELINE),
+    },
+    // Writes run last so that both GET phases see the same verified fixture.
+    Shape {
         command: "set",
         key: "set.throughput",
         label: "SET",
@@ -339,12 +391,6 @@ const SHAPES: &[Shape] = &[
         key: "incr.throughput",
         label: "INCR",
         pipeline: None,
-    },
-    Shape {
-        command: "get",
-        key: "pipelined.throughput",
-        label: "GET, pipelined 16 deep",
-        pipeline: Some(PIPELINE),
     },
 ];
 
@@ -377,7 +423,7 @@ impl DatabaseCache {
                 repetition_policy: RepetitionPolicy::Fixed,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
-                    "A container runtime (Docker or Podman) whose daemon is reachable".into(),
+                    "Docker on /var/run/docker.sock or local Podman, with Valkey preloaded by digest".into(),
                     // The ceiling the isolation tier applies, not what a
                     // 10,000-key cache needs, which is a rounding error beside
                     // it. Preflight is where an operator agrees to the largest
@@ -387,14 +433,10 @@ impl DatabaseCache {
                         .into(),
                 ],
                 max_bytes_written: 0,
-                // The image, once, on a machine that does not already have it.
-                // See `database.oltp` for why this is no longer zero.
-                max_network_bytes: 17_456_505,
-                cleanup: "The container is removed when the module ends, including on failure. \
-                          Anything a crashed run leaves behind carries this agent's label and is \
-                          removed at the start of the next run."
-                    .into(),
+                max_network_bytes: 0,
+                cleanup: "The module removes its container, including on failure. After a crash or daemon outage, check the per-run label com.getdarc.darcbench.run and confirm the run has stopped before removing leftovers.".into(),
                 validation: vec![
+                    "Both GET phases must each add 100,000 keyspace hits and zero misses after verification of 10,000 preloaded 64-byte values. Missing counters or a missing GET rate invalidate the workload.".into(),
                     "A command that reported no operations per second is withheld rather than \
                      published as a zero, which would read as a server that could not perform it \
                      at all."
@@ -418,9 +460,7 @@ impl DatabaseCache {
                     "redis-benchmark shares the container with the server, so its CPU is CPU the \
                      server did not get. Every figure here is a floor."
                         .into(),
-                    "The data directory is a tmpfs. An RDB snapshot is still written, but to \
-                     RAM, so these figures describe the server and the CPU rather than the disk."
-                        .into(),
+                    "Valkey uses the image's persistence settings. The data directory is a tmpfs, so any RDB snapshots go to memory.".into(),
                     "Valkey serves commands from a single thread, so these figures track \
                      per-core speed and barely move with core count. What core count does \
                      change is whether the benchmark client starves the server, which is why a \
@@ -441,6 +481,9 @@ impl DatabaseCache {
                     "clients".into(),
                     "value_bytes".into(),
                     "keyspace".into(),
+                    "preloaded_keys".into(),
+                    "requests_per_command".into(),
+                    "pipeline_depth".into(),
                     "appendonly".into(),
                     "save".into(),
                     "io_threads".into(),
@@ -466,7 +509,7 @@ impl DatabaseCache {
             "-c".into(),
             CLIENTS.into(),
             "-n".into(),
-            REQUESTS.into(),
+            REQUESTS.to_string(),
             "-d".into(),
             VALUE_BYTES.into(),
             // Spread over a key space, so this measures a data structure
@@ -523,17 +566,17 @@ impl BenchmarkModule for DatabaseCache {
     }
 
     fn estimated_duration_s(&self, _params: &ModuleParams) -> u64 {
-        // Four throughput shapes plus the latency probe and container start.
+        // Includes fixture validation and the three untimed counter snapshots.
         // Fixed rather than derived from `params`: a repetition count that
         // varied with the profile would make two runs of the same machine
         // incomparable.
-        90
+        100
     }
 
     fn run(
         &self,
         _params: &ModuleParams,
-        _reporter: &dyn ModuleReporter,
+        reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
         let image = Image::from_allow_list(IMAGE_KEY).ok_or_else(|| {
             ModuleError::Precondition(format!(
@@ -546,62 +589,83 @@ impl BenchmarkModule for DatabaseCache {
         // misleading "no container runtime".
         image.reference().map_err(not_measured)?;
 
-        let runtime = Runtime::discover().map_err(not_measured)?;
-
-        // Before anything is timed and before the container is asked for. An
-        // implicit pull inside `docker run` would be an undeclared transfer and
-        // would land inside the measurement - see `ensure_image_present`.
-        let fetched = runtime
-            .ensure_image_present(image, PULL_TIMEOUT)
-            .map_err(not_measured)?;
-        let reaped = runtime.reap().map_err(not_measured)?;
+        let runtime = Runtime::discover(reporter).map_err(not_measured)?;
+        runtime.ensure_image_present(image).map_err(not_measured)?;
 
         // No environment at all. Valkey's image needs no credential to start,
         // and the container is on loopback for the length of one module - so a
         // password here would protect nothing and would be one more value in
         // an argument vector.
-        let sandbox =
-            Sandbox::launch(&runtime, image, &unique_suffix(), &[]).map_err(not_measured)?;
-        let outcome = self.measure(&sandbox, reaped, fetched);
+        let sandbox = Sandbox::launch(&runtime, image, runtime.id(), &[]).map_err(not_measured)?;
+        let outcome = self.measure(&sandbox);
         drop(sandbox);
-        outcome
+        runtime.finish(outcome)
     }
 }
 
 impl DatabaseCache {
-    fn measure(
+    // Keeping the command sequence here lets an offline test drive the same
+    // ordering, output parsing and refusal paths as a real sandbox.
+    fn throughput(
         &self,
-        sandbox: &Sandbox,
-        reaped: usize,
-        fetched: bool,
+        mut run: impl FnMut(&[&str]) -> Result<String, ModuleError>,
     ) -> Result<ModuleOutput, ModuleError> {
         let mut metrics = Vec::new();
         let mut warnings = Vec::new();
+        let mut context = serde_json::Map::new();
+        let mut reads = serde_json::Map::new();
+        let preloaded = run(PRELOAD_ARGS)?;
+        let preloaded_keys = preloaded
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|_| preloaded.trim() == KEYSPACE)
+            .ok_or_else(|| {
+                ModuleError::Workload(format!(
+                    "Valkey did not verify the {KEYSPACE} expected keys of {VALUE_BYTES} bytes"
+                ))
+            })?;
+        let mut before = ReadCounters::parse(&run(STATS_ARGS)?)?;
 
         for shape in SHAPES {
             let args = self.shape_args(shape);
             let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
-            let output = sandbox
-                .exec(&borrowed, EXEC_TIMEOUT)
-                .map_err(not_measured)?;
-            let results = parse_csv(&format!("{}\n{}", output.stdout, output.stderr));
+            let results = parse_csv(&run(&borrowed)?);
 
-            // `-t get` can print more than one row on some versions. The row
-            // whose name matches the command is taken rather than the first,
-            // so a version that adds a summary line does not get measured
-            // instead of the command.
-            let found = results
+            // Ignore unrelated summary rows. Each read phase has one rate
+            // and one counter delta, so two matching rates are ambiguous.
+            let mut matching = results
                 .iter()
-                .find(|result| result.name.eq_ignore_ascii_case(shape.command))
-                .or_else(|| results.first());
+                .filter(|result| result.name.eq_ignore_ascii_case(shape.command));
+            let found = matching.next();
+
+            if shape.command == "get" {
+                let result = found.filter(|_| matching.next().is_none()).ok_or_else(|| {
+                    ModuleError::Workload(format!(
+                        "Valkey must report exactly one usable rate for {}",
+                        shape.key
+                    ))
+                })?;
+                let after = ReadCounters::parse(&run(STATS_ARGS)?)?;
+                let delta = after.delta(before, shape.key)?;
+                reads.insert(
+                    shape.key.into(),
+                    serde_json::json!({
+                        "hits": delta.hits,
+                        "misses": delta.misses,
+                        "ops_per_second": result.ops_per_second,
+                    }),
+                );
+                before = after;
+            }
 
             match found {
                 Some(result) => metrics.push(Metric {
-                    key: shape.key.into(),
+                    key: shape.metric().key.into(),
                     label: format!("{}, throughput", shape.label),
-                    unit: "ops/s".into(),
+                    unit: shape.metric().unit.into(),
                     value: result.ops_per_second,
-                    direction: Direction::HigherIsBetter,
+                    direction: shape.metric().direction,
                     summary: single(result.ops_per_second),
                     samples: Vec::new(),
                     outliers: Vec::new(),
@@ -622,6 +686,31 @@ impl DatabaseCache {
             }
         }
 
+        context.insert("preloaded_keys".into(), preloaded_keys.into());
+        context.insert("read_phases".into(), reads.into());
+        Ok(ModuleOutput {
+            metrics,
+            warnings,
+            context,
+        })
+    }
+
+    fn measure(&self, sandbox: &Sandbox<'_>) -> Result<ModuleOutput, ModuleError> {
+        let ModuleOutput {
+            mut metrics,
+            mut warnings,
+            mut context,
+        } = self.throughput(|args| {
+            let output = sandbox.exec(args, EXEC_TIMEOUT).map_err(not_measured)?;
+            if !output.succeeded() {
+                return Err(ModuleError::Workload(format!(
+                    "{} exited unsuccessfully during the Valkey workload",
+                    args[0]
+                )));
+            }
+            Ok(output.stdout)
+        })?;
+
         // The unloaded round-trip. Last, so nothing this module started is
         // still loading the server while it runs - the whole point of the
         // metric is that the server is idle.
@@ -629,16 +718,20 @@ impl DatabaseCache {
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
         let probe = sandbox
             .exec(&borrowed, EXEC_TIMEOUT)
-            .map(|output| parse_latency(&format!("{}\n{}", output.stdout, output.stderr)))
-            .unwrap_or_default();
+            .map_err(not_measured)?;
+        let probe = if probe.succeeded() {
+            parse_latency(&probe.stdout)
+        } else {
+            LatencyProbe::default()
+        };
 
         if probe.is_credible() {
             metrics.push(Metric {
-                key: "roundtrip.unloaded_mean".into(),
+                key: ROUNDTRIP_MEAN.key.into(),
                 label: "Round-trip on an idle server, mean".into(),
-                unit: "ms".into(),
+                unit: ROUNDTRIP_MEAN.unit.into(),
                 value: probe.mean_ms,
-                direction: Direction::LowerIsBetter,
+                direction: ROUNDTRIP_MEAN.direction,
                 summary: single(probe.mean_ms),
                 samples: Vec::new(),
                 outliers: Vec::new(),
@@ -646,11 +739,11 @@ impl DatabaseCache {
                 tail_quantile: false,
             });
             metrics.push(Metric {
-                key: "roundtrip.unloaded_max".into(),
+                key: ROUNDTRIP_MAX.key.into(),
                 label: "Round-trip on an idle server, worst observed".into(),
-                unit: "ms".into(),
+                unit: ROUNDTRIP_MAX.unit.into(),
                 value: probe.max_ms,
-                direction: Direction::LowerIsBetter,
+                direction: ROUNDTRIP_MAX.direction,
                 summary: single(probe.max_ms),
                 samples: Vec::new(),
                 outliers: Vec::new(),
@@ -660,27 +753,14 @@ impl DatabaseCache {
         } else {
             warnings.push(Warning {
                 code: WarningCode::ValidationFailed,
-                message: "the unloaded round-trip probe collected no samples, so it is withheld. \
-                          A mean of zero from a parse that found nothing would read as an \
-                          extraordinarily fast machine."
+                message: "The unloaded round-trip probe returned no valid sample summary. \
+                          Both round-trip metrics are withheld."
                     .into(),
-                metric_key: Some("roundtrip.unloaded_mean".into()),
+                metric_key: Some(ROUNDTRIP_MEAN.key.into()),
             });
         }
 
-        let mut context = self.disclosure(sandbox, &probe);
-        if reaped > 0 {
-            // Disclosed rather than done silently: a container left by an
-            // earlier run means that run was killed, and an operator reading
-            // this bundle should know their last one did not finish.
-            context.insert(
-                "containers_reaped_from_earlier_runs".into(),
-                serde_json::Value::from(reaped as u64),
-            );
-        }
-        // Whether this run paid for the image. Always recorded, including when
-        // it is `false`: a key that only appears sometimes is one a reader
-        // cannot rely on.
+        context.extend(self.disclosure(sandbox, &probe));
         // The digest, not just the version. Two runs of the same server version
         // from two different images are not the same measurement, and this key
         // was declared in `comparability` and recorded nowhere.
@@ -695,7 +775,7 @@ impl DatabaseCache {
         );
         context.insert(
             "image_fetched_during_this_run".into(),
-            serde_json::Value::Bool(fetched),
+            serde_json::Value::Bool(false),
         );
 
         Ok(ModuleOutput {
@@ -708,7 +788,7 @@ impl DatabaseCache {
     /// Everything the bundle must disclose about what was measured.
     fn disclosure(
         &self,
-        sandbox: &Sandbox,
+        sandbox: &Sandbox<'_>,
         probe: &LatencyProbe,
     ) -> serde_json::Map<String, serde_json::Value> {
         let config = |name: &str| -> String {
@@ -728,7 +808,8 @@ impl DatabaseCache {
                         .nth(1)
                         .map(|value| value.trim().to_string())
                 })
-                .filter(|value| !value.is_empty())
+                // An empty "save" is a real configuration with no snapshot schedule.
+                .filter(|value| !value.is_empty() || name == "save")
                 .unwrap_or_else(|| "unknown".to_string())
         };
 
@@ -738,6 +819,7 @@ impl DatabaseCache {
                 Duration::from_secs(30),
             )
             .ok()
+            .filter(|output| output.succeeded())
             .and_then(|output| {
                 output
                     .stdout
@@ -780,9 +862,7 @@ impl DatabaseCache {
             ),
             (
                 "data_directory_is_tmpfs".to_string(),
-                "yes - an RDB snapshot is still written, but to RAM. These figures describe the \
-                 server and the CPU rather than the disk."
-                    .to_string(),
+                "yes - any RDB snapshots go to memory".to_string(),
             ),
             (
                 "latency_under_load".to_string(),
@@ -833,18 +913,7 @@ fn single(value: f64) -> Summary {
 /// store, and this workload writes keys - so there is no value of any container
 /// error for which pointing at a cache on this machine would be acceptable.
 fn not_measured(error: ContainerError) -> ModuleError {
-    ModuleError::Precondition(error.to_string())
-}
-
-/// A short unique token for a container name. See `database_oltp`.
-fn unique_suffix() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
+    error.into()
 }
 
 #[cfg(test)]
@@ -865,7 +934,20 @@ mod tests {
             SafetyClass::ProvisionsServices
         );
         assert_eq!(module.manifest().max_bytes_written, 0);
-        assert!(module.manifest().max_network_bytes >= 17_000_000);
+        assert_eq!(module.manifest().max_network_bytes, 0);
+    }
+
+    #[test]
+    fn published_validation_and_comparability_match_the_cache_workload() {
+        let module = DatabaseCache::new();
+        let published: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../benchmarks/database/database.cache.json"
+        ))
+        .unwrap();
+        let manifest = serde_json::to_value(module.manifest()).unwrap();
+        for field in ["validation", "comparability"] {
+            assert_eq!(published[field], manifest[field], "{field}");
+        }
     }
 
     #[test]
@@ -876,6 +958,9 @@ mod tests {
         let module = DatabaseCache::new();
         let mut vectors: Vec<Vec<String>> = SHAPES.iter().map(|s| module.shape_args(s)).collect();
         vectors.push(module.latency_args());
+        for args in [PRELOAD_ARGS, STATS_ARGS] {
+            vectors.push(args.iter().map(|s| s.to_string()).collect());
+        }
         for args in vectors {
             let host = args.iter().position(|a| a == "-h").expect("no host");
             assert_eq!(args[host + 1], "127.0.0.1");
@@ -885,6 +970,118 @@ mod tests {
                     "`{forbidden}` reached the argument vector: {args:?}"
                 );
             }
+        }
+    }
+
+    // An offline transcript. The nonzero baselines include preparation and
+    // make it impossible to pass by treating the cumulative counters as deltas.
+    const RESPONSES: [&str; 8] = [
+        "10000\n",
+        "# Stats\r\nkeyspace_hits:10000\r\nkeyspace_misses:2\r\n",
+        "\"GET\",\"95432.1\"\n",
+        "keyspace_hits:110000\nkeyspace_misses:2\n",
+        "\"GET\",\"347821.6\"\n",
+        "keyspace_hits:210000\nkeyspace_misses:2\n",
+        "\"SET\",\"71820.0\"\n",
+        "\"INCR\",\"69420.0\"\n",
+    ];
+
+    #[test]
+    fn both_gets_read_the_verified_fixture_before_any_measured_write() {
+        let module = DatabaseCache::new();
+        let get: Vec<_> =
+            "redis-benchmark -h 127.0.0.1 -c 50 -n 100000 -d 64 -r 10000 -t get --csv"
+                .split_ascii_whitespace()
+                .collect();
+        let mut pipelined = get.clone();
+        pipelined.extend(["-P", "16"]);
+        let expected = [
+            PRELOAD_ARGS,
+            STATS_ARGS,
+            &get,
+            STATS_ARGS,
+            &pipelined,
+            STATS_ARGS,
+        ];
+        assert_eq!(PRELOAD_ARGS[4..], ["EVAL", PRELOAD, "0", "10000", "64"]);
+        assert!(PRELOAD.contains("string.format('key:%012d', i)"));
+        assert!(PRELOAD.contains("redis.call('GET'"));
+        let mut step = 0;
+        let output = module
+            .throughput(|args| {
+                if let Some(expected) = expected.get(step) {
+                    assert_eq!(args, *expected);
+                } else {
+                    assert_eq!(args[12], if step == 6 { "set" } else { "incr" });
+                }
+                let reply = RESPONSES[step].to_string();
+                step += 1;
+                Ok(reply)
+            })
+            .unwrap();
+        assert_eq!(step, RESPONSES.len());
+        assert!(output.warnings.is_empty());
+        assert_eq!(output.metrics.len(), 4);
+        assert_eq!(output.context["preloaded_keys"], 10_000);
+        let reads = &output.context["read_phases"];
+        assert_eq!(reads.as_object().unwrap().len(), 2);
+        for (key, rate) in [
+            ("get.throughput", 95432.1),
+            ("pipelined.throughput", 347821.6),
+        ] {
+            assert_eq!(output.metric_value(key), Some(rate));
+            assert_eq!(
+                reads[key],
+                serde_json::json!({
+                    "hits": 100_000, "misses": 0, "ops_per_second": rate
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_cache_or_inconsistent_read_evidence_stops_the_workload() {
+        for (index, replacement) in [
+            (0, "-1"),
+            (0, "9999"),
+            (0, "10001"),
+            (0, "ERR script failed"),
+            (1, "keyspace_hits:0"),
+            (1, "keyspace_hits:0\nkeyspace_misses:2\nkeyspace_hits:10000"),
+            (2, "\"SET\",\"121313.7\""),
+            (2, "\"GET\",\"100000.0\"\n\"GET\",\"250000.0\""),
+            (3, "keyspace_hits:10000\nkeyspace_misses:100002"),
+            (3, "keyspace_hits:109999\nkeyspace_misses:3"),
+            (3, "keyspace_hits:110001\nkeyspace_misses:2"),
+            (4, "\"GET\",\"0\""),
+            (5, "keyspace_hits:210000\nkeyspace_misses:3"),
+            (5, "keyspace_hits:100000\nkeyspace_misses:2"),
+            (5, "keyspace_hits:210000\nkeyspace_misses:1"),
+            (5, "keyspace_hits:210000\nkeyspace_misses:2.5"),
+        ] {
+            let mut transcript = RESPONSES;
+            transcript[index] = replacement;
+            let mut replies = transcript.into_iter();
+            let result = DatabaseCache::new().throughput(|_| Ok(replies.next().unwrap().into()));
+            assert!(
+                matches!(result, Err(ModuleError::Workload(_))),
+                "step {index}: {replacement:?}"
+            );
+            assert_eq!(replies.len(), RESPONSES.len() - index - 1);
+        }
+    }
+
+    #[test]
+    fn cancellation_stops_before_the_next_cache_command() {
+        for stop in 0..RESPONSES.len() {
+            let mut replies = RESPONSES.iter().take(stop);
+            let result = DatabaseCache::new().throughput(|_| {
+                replies
+                    .next()
+                    .map(|s| s.to_string())
+                    .ok_or(ModuleError::Cancelled)
+            });
+            assert!(matches!(result, Err(ModuleError::Cancelled)));
         }
     }
 
@@ -1002,6 +1199,20 @@ mod tests {
         // And a well-shaped line still has to describe a probe that ran.
         assert!(!parse_latency("0 0 0.00 0\n").is_credible());
         assert!(!parse_latency("0 2 0.23 -5\n").is_credible());
+    }
+
+    #[test]
+    fn latency_requires_complete_fields_and_a_whole_sample_count() {
+        for count in ["4.5", "inf", "18446744073709551616"] {
+            assert!(!parse_latency(&format!("0 2 0.23 {count}")).is_credible());
+            let labelled = format!("min: 0, max: 2, avg: 0.23 ({count} samples)");
+            assert!(!parse_latency(&labelled).is_credible());
+        }
+        assert!(!parse_latency("avg: 0.00 (1 sample)").is_credible());
+        assert!(!parse_latency("min: 0, max: 1, avg: ? (12 samples)").is_credible());
+        assert_eq!(parse_latency("0 1 2.00 12").samples, 0);
+        let redraw = "min: 0, max: 0, avg: 0.00 (1 sample)\rmin: 0, max: 1, avg: 0.50 (2 samples)";
+        assert_eq!(parse_latency(redraw).samples, 2);
     }
 
     #[test]

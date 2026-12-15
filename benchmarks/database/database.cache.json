@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "database.cache",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "title": "In-memory cache",
   "purpose": "Measure key-value throughput against a Valkey instance this agent creates in a container and destroys when the module ends - never against a cache already on this machine.",
   "category": "database",
@@ -14,15 +14,15 @@
     "note": "The server and both measurement tools come from the pinned image, run through container::Sandbox::exec with fixed argument vectors. No RESP client exists in this workspace and nothing on the host is involved."
   },
   "dependencies": [
-    "A container runtime (Docker or Podman) whose daemon is reachable",
+    "Docker on /var/run/docker.sock or local Podman, with Valkey preloaded by digest",
     "1 GiB of free memory, which is the sandbox's ceiling rather than what this workload uses"
   ],
   "max_bytes_written": 0,
-  "max_network_bytes": 17456505,
-  "max_network_bytes_note": "The Valkey image, once, on a machine that does not already have it. The fetch is explicit and happens before anything is timed; nothing crosses the network during the measurement itself.",
+  "max_network_bytes": 0,
+  "max_network_bytes_note": "Only preloaded images are accepted. Automatic registry downloads are disabled.",
   "required_capabilities": [],
   "safety": {
-    "target": "a Valkey container this module starts, published on 127.0.0.1 on a port the runtime assigns",
+    "target": "a Valkey container this module starts, with --network none and no published host port",
     "never": [
       "a cache already running on this machine",
       "an operator-supplied host, port or socket",
@@ -39,17 +39,17 @@
     "data_directory": "/data on a 512 MiB tmpfs owned by the service account, mode 0700",
     "memory": "1 GiB, the isolation tier's ceiling rather than this workload's need",
     "readiness": "redis-cli -h 127.0.0.1 ping, run inside the container. It exits 1 on a refused connection, which is what makes it a probe rather than a command that runs.",
-    "lifetime": "removed when the module returns, on every path including failure. Anything a killed run leaves behind carries this agent's label and is reaped at the start of the next one."
+    "lifetime": "The module removes its container, including on failure. After a crash or daemon outage, check the per-run label com.getdarc.darcbench.run and confirm the run has stopped before removing leftovers."
   },
-  "preparation": "None. The server starts empty and redis-benchmark populates the key space as it measures, which is the workload rather than a setup step.",
+  "preparation": "In the empty disposable database, an embedded Lua script writes all 10,000 keys from key:000000000000 through key:000000009999, reads each back and verifies that it contains 64 copies of the byte 0x76. A different database size or content aborts the workload.",
   "calibration": "Fixed request counts rather than a duration target, because redis-benchmark reports a rate over a request count and a duration-calibrated run would measure a different number of keys on every machine.",
-  "warmup": "None. Each shape's first requests populate the key space it then reads, and the rate reported is over the whole command; on a 10,000-key space at 100,000 requests the populating fraction is small and identical on every machine.",
+  "warmup": "The verification pass reads every key once before timing. GET and pipelined GET run on the same fixture before SET and INCR. Snapshots of INFO stats taken before, between and after the reads exclude preparation from the measured hit and miss counts.",
   "workloads": [
     {
       "key": "get.throughput",
       "unit": "ops/s",
       "direction": "higher_is_better",
-      "description": "GET across a 10,000-key space, 50 clients, 64-byte values",
+      "description": "100,000 GET hits across 10,000 preloaded keys with 50 clients and 64-byte values",
       "represents": "The read a cache exists to serve - a page fragment, a session, a query result"
     },
     {
@@ -57,7 +57,7 @@
       "unit": "ops/s",
       "direction": "higher_is_better",
       "description": "SET over the same space and value size",
-      "represents": "Populating the cache, and every write-through"
+      "represents": "Updating existing cache entries on a write-through path"
     },
     {
       "key": "incr.throughput",
@@ -70,7 +70,7 @@
       "key": "pipelined.throughput",
       "unit": "ops/s",
       "direction": "higher_is_better",
-      "description": "GET at pipeline depth 16",
+      "description": "100,000 GET hits on the same 64-byte values at pipeline depth 16",
       "represents": "What the machine does once the per-command round trip is amortised away - the difference between `buy a faster machine` and `batch your calls`"
     },
     {
@@ -102,6 +102,7 @@
     "note": "Fixed at 100,000 requests per command regardless of profile, for the same reason database.oltp fixes its phase duration: a profile-dependent request count would make two runs of the same machine incomparable."
   },
   "validation": [
+    "Both GET phases must each add 100,000 keyspace hits and zero misses after verification of 10,000 preloaded 64-byte values. Missing counters or a missing GET rate invalidate the workload.",
     "A command that reported no operations per second is withheld rather than published as a zero, which would read as a server that could not perform it at all.",
     "The unloaded round-trip probe is withheld unless it collected samples; a mean of zero from a parse that found nothing would read as an extraordinarily fast machine.",
     "An image that is not pinned to a digest is not run at all."
@@ -111,7 +112,7 @@
     "no container runtime, or a runtime whose daemon does not answer",
     "the container exits during startup, in which case its own log is reported"
   ],
-  "cleanup": "The container is removed when the module ends, including on failure. Anything a crashed run leaves behind carries this agent's label and is removed at the start of the next run.",
+  "cleanup": "The module removes its container, including on failure. After a crash or daemon outage, check the per-run label com.getdarc.darcbench.run and confirm the run has stopped before removing leftovers.",
   "stability_cv_bound": 0.15,
   "comparability": [
     "valkey_image",
@@ -119,6 +120,9 @@
     "clients",
     "value_bytes",
     "keyspace",
+    "preloaded_keys",
+    "requests_per_command",
+    "pipeline_depth",
     "appendonly",
     "save",
     "io_threads",
@@ -128,7 +132,7 @@
     "There is no latency-under-load metric. redis-benchmark is closed-loop and has no rate limiter, so its p50/p95/p99 columns are percentiles of an experiment where offered load fell whenever the server slowed. They are parsed by nothing here and published nowhere.",
     "`roundtrip.unloaded_*` is measured on an otherwise idle server. It is a floor under every cache hit, not a distribution, and the metric key says `unloaded` so it cannot be read as one.",
     "redis-benchmark shares the container with the server, so its CPU is CPU the server did not get. Every figure here is a floor.",
-    "The data directory is a tmpfs. An RDB snapshot is still written, but to RAM, so these figures describe the server and the CPU rather than the disk.",
+    "Valkey uses the image's persistence settings. The data directory is a tmpfs, so any RDB snapshots go to memory.",
     "Valkey serves commands from a single thread, so these figures track per-core speed and barely move with core count. What core count does change is whether the benchmark client starves the server, which is why a figure from a two-core machine is a floor twice over.",
     "Each metric is one command and one figure, so no coefficient of variation is computed and stability_cv_bound is not enforced against these.",
     "Redis proper is not measured. Valkey is the fork the major distributions and cloud providers moved to after the 2024 licence change, and running both would double the runtime to measure two servers that are, at this workload, the same program."

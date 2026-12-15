@@ -810,6 +810,19 @@ pub(crate) fn run_cancellable(
     execute(interpreter, args, input, timeout, Some(reporter), None)
 }
 
+/// Give the container CLI a private, empty configuration root even for
+/// cleanup calls, which must continue after benchmark cancellation.
+pub(crate) fn run_container(
+    interpreter: &Interpreter,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+    reporter: Option<&dyn ModuleReporter>,
+    home: &Path,
+) -> Result<Output, ExecError> {
+    execute(interpreter, args, input, timeout, reporter, Some(home))
+}
+
 fn execute(
     interpreter: &Interpreter,
     args: &[&str],
@@ -1299,6 +1312,36 @@ mod tests {
         }
         drop(script);
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_contract_stops_before_spawn_and_uses_only_private_container_configuration() {
+        let reporter = NullReporter::default();
+        reporter.cancel();
+        let missing = Interpreter {
+            path: "/nonexistent".into(),
+        };
+        assert!(matches!(
+            run_cancellable(&missing, &[], None, Duration::from_secs(1), &reporter),
+            Err(ExecError::Cancelled)
+        ));
+        let env = Interpreter {
+            path: "/usr/bin/env".into(),
+        };
+        let home = Path::new("/private/container");
+        let output = run_container(&env, &[], None, Duration::from_secs(2), None, home).unwrap();
+        let mut variables: Vec<_> = output.stdout.lines().collect();
+        variables.sort_unstable();
+        assert_eq!(
+            variables,
+            [
+                "CONTAINERS_CONF=/dev/null",
+                "DOCKER_CONFIG=/private/container",
+                "HOME=/private/container",
+                "REGISTRY_AUTH_FILE=/private/container/auth.json",
+                "XDG_CONFIG_HOME=/private/container",
+            ]
+        );
     }
 
     /// A directory symlink somebody else controls chooses which binary an

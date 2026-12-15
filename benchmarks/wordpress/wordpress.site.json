@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "wordpress.site",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "title": "WordPress site",
   "purpose": "Measure what a WordPress page costs on this machine - cold, warm, an archive and the admin dashboard - against a WordPress and MariaDB this agent creates in containers and destroys when the module ends.",
   "category": "web",
@@ -14,13 +14,13 @@
     "note": "The only module that runs somebody else's application. Everywhere else DARCBench supplies the workload, because a run against the operator's software measures their configuration; here the question is how WordPress runs on this machine and there is no proxy for WordPress."
   },
   "dependencies": [
-    "A container runtime (Docker or Podman) whose daemon is reachable",
-    "2 GiB of free memory: two sandboxed services, each with the tier's ceiling",
+    "Docker on /var/run/docker.sock or local Podman, with MariaDB, WordPress and WP-CLI preloaded by digest",
+    "3 GiB of free memory for MariaDB, WordPress and one simultaneous WP-CLI container",
     "About 350 MB in the container runtime's storage for the WordPress volume"
   ],
   "max_bytes_written": 367001600,
-  "max_network_bytes": 441613439,
-  "max_network_bytes_note": "Three images - WordPress, MariaDB and WP-CLI - once, on a machine that does not already have them. Fetched explicitly before any clock starts. Nothing crosses the network during a measurement: the containers share a private network and WordPress itself is refused outbound HTTP by WP_HTTP_BLOCK_EXTERNAL.",
+  "max_network_bytes": 0,
+  "max_network_bytes_note": "Only preloaded images are accepted. Automatic registry downloads are disabled.",
   "required_capabilities": [],
   "safety": {
     "target": "a WordPress and a MariaDB this module starts, on a private per-run network, with only the web server published and only on 127.0.0.1",
@@ -38,14 +38,14 @@
     "mariadb_image": "mariadb@sha256:d9f7eb2637296652f24b484afd5d246f759f49f5babcadc6a9e344c9acb75fbf",
     "cli_image": "wordpress@sha256:2b5e9d4d3e51909dca1aaa4732e9f5e5bf0377c2114dbd8ff39f060bff202586",
     "resolved_from": "wordpress:6-php8.3-apache, mariadb:11 and wordpress:cli-php8.3, against Docker Hub on 2026-08-15",
-    "network": "a private network created for the run and removed with it, so the two containers can find each other by name. Not --internal: an internal network has no port publishing, and the outbound block moved to WordPress's own WP_HTTP_BLOCK_EXTERNAL where it is actually enforceable.",
-    "user": "33:33 (www-data) for WordPress and WP-CLI, 999:999 for MariaDB. Neither container is ever root.",
+    "network": "A private network connects the stack. Only WordPress publishes a port on host loopback.",
+    "user": "33:33 (www-data) for WordPress and WP-CLI, 999:999 for MariaDB. All three containers run as unprivileged users.",
     "capabilities": "all dropped, no-new-privileges set, no host path mounted, no device passed",
     "port_80_without_root": "net.ipv4.ip_unprivileged_port_start=0, a namespaced sysctl, rather than --cap-add NET_BIND_SERVICE. The same trade the PostgreSQL entry makes: remove the need for the privilege instead of granting it.",
     "wordpress_files": "a container volume in the daemon's storage, on a host filesystem, and the one sandbox here that is not a tmpfs. WP-CLI has to see the same files Apache is serving and a tmpfs is visible to exactly one container. Removed with the container.",
     "database_files": "a tmpfs. Nothing MariaDB writes reaches a host disk or outlives the run."
   },
-  "preparation": "MariaDB starts and is waited on with mariadb-admin ping. WordPress starts and is waited on with an in-container PHP connect to port 80, which the image's entrypoint only reaches after it has unpacked WordPress and written wp-config.php. wp core install runs, then the fixture is inserted. None of it is timed.",
+  "preparation": "MariaDB starts and is waited on with mariadb-admin ping. WordPress starts and is waited on with an in-container PHP connect to port 80, which the image's entrypoint only reaches after it has unpacked WordPress and written wp-config.php. wp core install receives a fresh administrator password over standard input, then the fixture is inserted. None of it is timed.",
   "fixture": {
     "source": "darcbench_modules::wordpress_fixture, checksum-pinned",
     "size": "standard - 300 posts, 12 pages, 772 comments",
@@ -96,7 +96,7 @@
   "derived_metrics": [],
   "repetitions": {
     "kind": "fixed",
-    "note": "Nine timed requests per steady-state metric, median taken. origin.cold is one observation by definition: a site is only cold once, and repeating it would need the whole stack rebuilt. It is published with no distribution rather than with a fabricated one."
+    "note": "Nine timed requests per steady-state latency metric, summarised by the median. origin.cold is one observation per new stack and has no distribution. origin.capacity uses one 10-second closed-loop window with 2–32 clients."
   },
   "validation": [
     "The install is verified before anything is timed, by evidence rather than by an exit code: the homepage must be a page of plausible size containing a title the fixture generated. A WordPress serving a setup screen would produce fast, meaningless numbers.",
@@ -108,11 +108,11 @@
   "abort_conditions": [
     "operator cancellation",
     "no container runtime, or a runtime whose daemon does not answer",
-    "any of the three images cannot be fetched",
+    "any of the three pinned images is missing locally",
     "WordPress cannot be installed, or the fixture cannot be imported",
     "the homepage is not a rendered page containing the fixture"
   ],
-  "cleanup": "Both containers, the WordPress volume and the run's private network are removed when the module ends, including on failure. Anything a crashed run leaves behind carries this agent's label and is removed at the start of the next run - containers first, then the network they were attached to.",
+  "cleanup": "The module removes its containers, anonymous volume and network, including on failure. After a crash or daemon outage, check the per-run label com.getdarc.darcbench.run and confirm the run has stopped before removing leftovers.",
   "stability_cv_bound": 0.2,
   "comparability": [
     "wordpress_image",
@@ -128,6 +128,7 @@
     "theme"
   ],
   "limitations": [
+    "WordPress blocks external HTTP through WP_HTTP_BLOCK_EXTERNAL. Its private bridge supports host port publishing and does not enforce an outbound firewall.",
     "NO page cache and NO object cache are installed, and every figure here is what WordPress costs when it actually renders. docs/BENCHMARK-METHODOLOGY.md requires that disclosure because a cached and an uncached number differ by two orders of magnitude and both are honest until somebody puts them in one table.",
     "`origin.cold` and `origin.warm` are NOT a cached-versus-uncached pair. What differs between them is PHP's opcode cache and the database's buffer pool; both are pages WordPress built from scratch.",
     "One stack only: Apache with PHP 8.3 against MariaDB, all pinned by digest. A comparison across a different PHP version, web server or database is not one these numbers support, which is why each is declared in comparability.",

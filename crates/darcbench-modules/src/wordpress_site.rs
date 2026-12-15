@@ -82,7 +82,8 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
-use darcbench_protocol::metrics::{Direction, Metric, MetricSample, Warning, WarningCode};
+use crate::registry::MetricSpec;
+use darcbench_protocol::metrics::{Metric, MetricSample, Warning, WarningCode};
 use darcbench_protocol::stats::{outlier_indices, summarize, Summary};
 use darcbench_protocol::ModuleId;
 
@@ -94,28 +95,56 @@ use crate::module::{
 use crate::wordpress_fixture::{Fixture, FixtureSize, FIXTURE_VERSION};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "1.0.1";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
 pub const MODULE_ID: &str = "wordpress.site";
 
+const COLD: MetricSpec = MetricSpec::lower("origin.cold", "ms");
+const WARM: MetricSpec = MetricSpec::lower("origin.warm", "ms");
+const ARCHIVE: MetricSpec = MetricSpec::lower("database.archive", "ms");
+const ADMIN: MetricSpec = MetricSpec::lower("admin.dashboard", "ms");
+const CAPACITY: MetricSpec = MetricSpec::higher("origin.capacity", "req/s");
+
+#[cfg(test)]
+pub(crate) fn metric_specs() -> Vec<MetricSpec> {
+    vec![COLD, WARM, ARCHIVE, ADMIN, CAPACITY]
+}
+
 const DB_IMAGE_KEY: &str = "mariadb";
 const WP_IMAGE_KEY: &str = "wordpress";
 const CLI_IMAGE_KEY: &str = "wordpress-cli";
 
-/// Database and administrator credentials the stack is created with.
-///
-/// Fixed rather than generated, for the reason `database.oltp` gives: the
-/// containers are on loopback, they live for one module, and a generated
-/// credential would protect nothing while making a failed run impossible to
-/// reproduce by hand.
+/// Fixture credentials only. MariaDB has no published host port. The WordPress
+/// administrator has a separate, random password because host loopback is shared.
 const DB_NAME: &str = "wordpress";
 const DB_USER: &str = "wordpress";
 const DB_PASSWORD: &str = "darcbench";
 const DB_ROOT_PASSWORD: &str = "darcbench";
 const ADMIN_USER: &str = "darcbench";
-const ADMIN_PASSWORD: &str = "darcbench";
+
+/// Keep the password separate from the public run label and process arguments.
+/// Hex is safe in the login form without a second escaping step.
+fn admin_password() -> std::io::Result<String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(hex::encode(bytes))
+}
+
+fn install_command<'a>(url: &'a str, user: &'a str) -> [&'a str; 9] {
+    [
+        "wp",
+        "core",
+        "install",
+        url,
+        "--title=darcbench",
+        user,
+        "--prompt=admin_password",
+        "--admin_email=darcbench@example.invalid",
+        "--skip-email",
+    ]
+}
 
 /// The corpus size this module measures against.
 ///
@@ -156,9 +185,6 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// How long one HTTP request may take before it is abandoned.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// How long fetching the three images may take.
-const PULL_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// Workers for the capacity phase, clamped.
 ///
@@ -223,6 +249,23 @@ pub(crate) fn parse_response(raw: &[u8]) -> Option<(u16, usize, Vec<String>)> {
         .parse()
         .ok()?;
 
+    // Even on loopback a peer may close the connection halfway through a page.
+    let mut length = None;
+    for line in head.lines().skip(1) {
+        let (field, value) = line.split_once(':')?;
+        if field.eq_ignore_ascii_case("Content-Length") {
+            if length.is_some() {
+                return None;
+            }
+            length = Some(value.trim().parse::<usize>().ok()?);
+        } else if field.eq_ignore_ascii_case("Transfer-Encoding") {
+            return None;
+        }
+    }
+    if length.is_some_and(|expected| expected != body_len) {
+        return None;
+    }
+
     let cookies = head
         .lines()
         .filter_map(|line| {
@@ -244,6 +287,25 @@ pub(crate) fn parse_response(raw: &[u8]) -> Option<(u16, usize, Vec<String>)> {
         .collect();
 
     Some((status, body_len, cookies))
+}
+
+/// Bound a misbehaving local peer independently of its declared body size.
+fn read_page(stream: &mut TcpStream, started: Instant) -> Option<Vec<u8>> {
+    const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+    let mut raw = Vec::with_capacity(128 * 1024);
+    let mut buf = [0; 16 * 1024];
+    loop {
+        let remaining = REQUEST_TIMEOUT.checked_sub(started.elapsed())?;
+        stream.set_read_timeout(Some(remaining)).ok()?;
+        let n = stream.read(&mut buf).ok()?;
+        if n == 0 {
+            return Some(raw);
+        }
+        if raw.len() + n > MAX_RESPONSE {
+            return None;
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
 }
 
 /// Sends one HTTP request and times it.
@@ -281,7 +343,6 @@ fn request(
 
     let started = Instant::now();
     let mut stream = TcpStream::connect_timeout(&address, REQUEST_TIMEOUT).ok()?;
-    stream.set_read_timeout(Some(REQUEST_TIMEOUT)).ok()?;
     stream.set_write_timeout(Some(REQUEST_TIMEOUT)).ok()?;
     stream.write_all(head.as_bytes()).ok()?;
     if let Some(body) = body {
@@ -292,8 +353,7 @@ fn request(
     // Read to the end, because the whole body is what the server had to
     // produce. Stopping at the headers would time how fast PHP can start
     // sending rather than how long the page took to build.
-    let mut raw = Vec::with_capacity(128 * 1024);
-    stream.read_to_end(&mut raw).ok()?;
+    let raw = read_page(&mut stream, started)?;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let (status, body_bytes, cookies) = parse_response(&raw)?;
@@ -315,10 +375,12 @@ fn fetch_text(address: SocketAddr, path: &str, cookies: &[String]) -> Option<Str
     }
     head.push_str("\r\n");
     let mut stream = TcpStream::connect_timeout(&address, REQUEST_TIMEOUT).ok()?;
-    stream.set_read_timeout(Some(REQUEST_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(REQUEST_TIMEOUT)).ok()?;
     stream.write_all(head.as_bytes()).ok()?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).ok()?;
+    let raw = read_page(&mut stream, Instant::now())?;
+    if parse_response(&raw)?.0 != 200 {
+        return None;
+    }
     Some(String::from_utf8_lossy(&raw).into_owned())
 }
 
@@ -330,11 +392,16 @@ fn fetch_text(address: SocketAddr, path: &str, cookies: &[String]) -> Option<Str
 /// orders of magnitude more expensive than the connection in front of it. A
 /// pooled connection would shave a rounding error off a number dominated by
 /// PHP and MariaDB.
-struct SiteUnderLoad {
+struct SiteUnderLoad<'a> {
     address: SocketAddr,
+    reporter: &'a dyn ModuleReporter,
 }
 
-impl crate::loadgen::LoadTarget for SiteUnderLoad {
+impl crate::loadgen::LoadTarget for SiteUnderLoad<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.reporter.is_cancelled()
+    }
+
     fn request(&self, _worker: usize) -> Result<u64, String> {
         // A failure has to be an error rather than a fast success, for the same
         // reason the latency phases refuse anything that is not a 200 of
@@ -389,8 +456,8 @@ impl WordpressSite {
                 repetition_policy: RepetitionPolicy::Fixed,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
-                    "A container runtime (Docker or Podman) whose daemon is reachable".into(),
-                    "2 GiB of free memory: two sandboxed services, each with the tier's ceiling"
+                    "Docker on /var/run/docker.sock or local Podman, with MariaDB, WordPress and WP-CLI preloaded by digest".into(),
+                    "3 GiB of free memory for MariaDB, WordPress and one simultaneous WP-CLI container"
                         .into(),
                     "About 350 MB in the container runtime's storage for the WordPress volume"
                         .into(),
@@ -401,17 +468,8 @@ impl WordpressSite {
                 // this writes to the daemon's storage, like
                 // `deployment.container` and for a different reason.
                 max_bytes_written: 350 * 1024 * 1024,
-                // Three images, once, on a machine that does not already have
-                // them. Nothing crosses the network during the measurement:
-                // the two containers share a private network and WordPress
-                // itself is refused outbound HTTP by WP_HTTP_BLOCK_EXTERNAL.
-                max_network_bytes: 266_322_653 + 106_220_996 + 69_069_790,
-                cleanup: "Both containers, the WordPress volume and the run's private network are \
-                          removed when the module ends, including on failure. Anything a crashed \
-                          run leaves behind carries this agent's label and is removed at the \
-                          start of the next run - containers first, then the network they were \
-                          attached to."
-                    .into(),
+                max_network_bytes: 0,
+                cleanup: "The module removes its containers, anonymous volume and network, including on failure. After a crash or daemon outage, check the per-run label com.getdarc.darcbench.run and confirm the run has stopped before removing leftovers.".into(),
                 validation: vec![
                     "The install is verified before anything is timed, by evidence rather than by \
                      an exit code: the homepage must be a page of plausible size containing a \
@@ -434,6 +492,7 @@ impl WordpressSite {
                         .into(),
                 ],
                 limitations: vec![
+                    "WordPress blocks external HTTP through WP_HTTP_BLOCK_EXTERNAL. Its private bridge supports host port publishing and does not enforce an outbound firewall.".into(),
                     "NO page cache and NO object cache are installed, and every figure here is \
                      what WordPress costs when it actually renders. docs/BENCHMARK-METHODOLOGY.md \
                      requires that disclosure because a cached and an uncached number differ by \
@@ -504,9 +563,9 @@ impl BenchmarkModule for WordpressSite {
         true
     }
 
-    /// Two sandboxes, so twice the tier's ceiling.
+    /// WP-CLI runs alongside MariaDB and WordPress during setup and disclosure.
     fn estimated_peak_memory_bytes(&self, _params: &ModuleParams) -> u64 {
-        crate::container::sandbox_memory_budget_bytes() * 2
+        crate::container::sandbox_memory_budget_bytes() * 3
     }
 
     /// Dominated by setup rather than by measurement.
@@ -528,24 +587,13 @@ impl BenchmarkModule for WordpressSite {
         reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
         let images = StackImages::resolve()?;
-        let runtime = Runtime::discover().map_err(not_measured)?;
-
-        // Containers first, then the network they were attached to: a network
-        // with a container on it refuses to be removed.
-        let reaped = runtime.reap().map_err(not_measured)?;
-        let _ = runtime.reap_networks();
-
-        let fetched = images.ensure_present(&runtime)?;
-
-        let run_id = unique_suffix();
-        let network = runtime.create_network(&run_id).map_err(not_measured)?;
-        let outcome = self.with_stack(
-            &runtime, &images, &run_id, &network, reaped, fetched, reporter,
-        );
-        // After the sandboxes inside `with_stack` have dropped, which is what
-        // makes the network removable at all.
+        let runtime = Runtime::discover(reporter).map_err(not_measured)?;
+        images.ensure_present(&runtime)?;
+        let run_id = runtime.id();
+        let network = runtime.create_network().map_err(not_measured)?;
+        let outcome = self.with_stack(&runtime, &images, run_id, &network, reporter);
         runtime.remove_network(&network);
-        outcome
+        runtime.finish(outcome)
     }
 }
 
@@ -579,15 +627,11 @@ impl StackImages {
         })
     }
 
-    /// Fetches whichever are missing, before any clock starts.
-    fn ensure_present(&self, runtime: &Runtime) -> Result<bool, ModuleError> {
-        let mut fetched = false;
+    fn ensure_present(&self, runtime: &Runtime<'_>) -> Result<(), ModuleError> {
         for image in [self.database, self.web, self.cli] {
-            fetched |= runtime
-                .ensure_image_present(image, PULL_TIMEOUT)
-                .map_err(not_measured)?;
+            runtime.ensure_image_present(image).map_err(not_measured)?;
         }
-        Ok(fetched)
+        Ok(())
     }
 }
 
@@ -599,12 +643,10 @@ impl WordpressSite {
     #[allow(clippy::too_many_arguments)]
     fn with_stack(
         &self,
-        runtime: &Runtime,
+        runtime: &Runtime<'_>,
         images: &StackImages,
         run_id: &str,
         network: &str,
-        reaped: usize,
-        fetched: bool,
         reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
         let db_env = vec![
@@ -654,21 +696,34 @@ impl WordpressSite {
         )
         .map_err(not_measured)?;
 
-        let address = web.address();
+        let address = web
+            .address()
+            .ok_or_else(|| ModuleError::Precondition("no WordPress loopback address".into()))?;
         let base = format!("http://127.0.0.1:{}", address.port());
 
-        self.install(runtime, images, run_id, network, &wp_env, &base)?;
-        let imported = self.import(runtime, images, run_id, network, &wp_env)?;
+        let admin_password = self.install(runtime, images, web.id(), network, &wp_env, &base)?;
+        let imported = self.import(runtime, images, web.id(), network, &wp_env)?;
 
         // The cold request has to be the *first* request, so it is taken here
         // rather than after a verification pass that would have warmed
         // everything it was measuring. Its body is what the verification then
         // reads: one request, both jobs, and no way for the two to disagree
         // about which page was looked at.
+        if reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
         let cold = self.cold_request(address, &imported)?;
 
         self.measure(
-            runtime, images, run_id, network, &wp_env, &web, cold, imported, reaped, fetched,
+            runtime,
+            images,
+            run_id,
+            network,
+            &wp_env,
+            &web,
+            cold,
+            imported,
+            &admin_password,
             reporter,
         )
     }
@@ -690,24 +745,24 @@ impl WordpressSite {
     /// Runs `wp core install`, then confirms WordPress agrees that it worked.
     fn install(
         &self,
-        runtime: &Runtime,
+        runtime: &Runtime<'_>,
         images: &StackImages,
-        run_id: &str,
+        web_id: &str,
         network: &str,
         env: &[String],
         base: &str,
-    ) -> Result<(), ModuleError> {
-        // Bound rather than inlined into the struct literal: as a temporary it
-        // is freed at the end of that statement while `options` still borrows it,
-        // which rustc 1.88 - the declared MSRV - rejects with E0716. Later
-        // compilers accept it, so inlining this again would compile here and
-        // break the MSRV job.
-        let web_container = container_name(run_id, images.web.key());
+    ) -> Result<String, ModuleError> {
+        let password = admin_password().map_err(|error| {
+            ModuleError::Precondition(format!(
+                "cannot generate a temporary WordPress password ({error})"
+            ))
+        })?;
+        let input = format!("{password}\n");
         let options = Ephemeral {
             env,
             network: Some(network),
-            volumes_from: Some(&web_container),
-            stdin: None,
+            volumes_from: Some(web_id),
+            stdin: Some(input.as_bytes()),
         };
         // `wp` explicitly rather than relying on the image's entrypoint to add
         // it. It does not always: the same invocation without it came back
@@ -715,37 +770,30 @@ impl WordpressSite {
         let installed = runtime
             .run_ephemeral_with(
                 images.cli,
-                &format!("{run_id}-install"),
-                &[
-                    "wp",
-                    "core",
-                    "install",
+                &format!("{}-install", runtime.id()),
+                &install_command(
                     &format!("--url={base}"),
-                    "--title=darcbench",
                     &format!("--admin_user={ADMIN_USER}"),
-                    &format!("--admin_password={ADMIN_PASSWORD}"),
-                    "--admin_email=darcbench@example.invalid",
-                    "--skip-email",
-                ],
+                ),
                 &options,
                 SETUP_TIMEOUT,
             )
             .map_err(not_measured)?;
         if !installed.succeeded() {
-            return Err(ModuleError::Precondition(format!(
-                "WordPress could not be installed, so there is nothing to measure: {}",
-                first_line(&format!("{}{}", installed.stderr, installed.stdout))
-            )));
+            // A prompt can echo input. Never put its output in a bundle.
+            return Err(ModuleError::Precondition(
+                "WP-CLI could not install WordPress".into(),
+            ));
         }
-        Ok(())
+        Ok(password)
     }
 
     /// Inserts the fixture and returns what WordPress says it inserted.
     fn import(
         &self,
-        runtime: &Runtime,
+        runtime: &Runtime<'_>,
         images: &StackImages,
-        run_id: &str,
+        web_id: &str,
         network: &str,
         env: &[String],
     ) -> Result<Imported, ModuleError> {
@@ -758,26 +806,30 @@ impl WordpressSite {
         let output = runtime
             .run_ephemeral_with(
                 images.cli,
-                &format!("{run_id}-import"),
+                &format!("{}-import", runtime.id()),
                 &["wp", "eval-file", "-"],
                 &Ephemeral {
                     env,
                     network: Some(network),
-                    volumes_from: Some(&container_name(run_id, images.web.key())),
+                    volumes_from: Some(web_id),
                     stdin: Some(script.as_bytes()),
                 },
                 SETUP_TIMEOUT,
             )
             .map_err(not_measured)?;
 
-        let reported =
-            parse_import(&format!("{}{}", output.stdout, output.stderr)).ok_or_else(|| {
-                ModuleError::Precondition(format!(
-                    "the fixture was not imported, so the site is not the one this module \
+        if !output.succeeded() {
+            return Err(ModuleError::Precondition(
+                "WP-CLI exited unsuccessfully during fixture import".into(),
+            ));
+        }
+        let reported = parse_import(&output.stdout).ok_or_else(|| {
+            ModuleError::Precondition(format!(
+                "the fixture was not imported, so the site is not the one this module \
                      measures: {}",
-                    first_line(&format!("{}{}", output.stderr, output.stdout))
-                ))
-            })?;
+                first_line(&format!("{}{}", output.stderr, output.stdout))
+            ))
+        })?;
 
         let expected_posts = fixture.posts.len();
         let expected_comments: usize = fixture.posts.iter().map(|p| p.comments.len()).sum();
@@ -849,19 +901,20 @@ impl WordpressSite {
     #[allow(clippy::too_many_arguments)]
     fn measure(
         &self,
-        runtime: &Runtime,
+        runtime: &Runtime<'_>,
         images: &StackImages,
         run_id: &str,
         network: &str,
         env: &[String],
-        web: &Sandbox,
+        web: &Sandbox<'_>,
         cold_ms: f64,
         imported: Imported,
-        reaped: usize,
-        fetched: bool,
+        admin_password: &str,
         reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
-        let address = web.address();
+        let address = web
+            .address()
+            .ok_or_else(|| ModuleError::Precondition("no WordPress loopback address".into()))?;
         let mut metrics = Vec::new();
         let mut warnings = Vec::new();
 
@@ -869,11 +922,11 @@ impl WordpressSite {
         // it again would need the whole stack rebuilt. Published with no
         // distribution rather than with a fabricated one.
         metrics.push(Metric {
-            key: "origin.cold".into(),
+            key: COLD.key.into(),
             label: "Homepage, cold".into(),
-            unit: "ms".into(),
+            unit: COLD.unit.into(),
             value: cold_ms,
-            direction: Direction::LowerIsBetter,
+            direction: COLD.direction,
             summary: single(cold_ms),
             samples: Vec::new(),
             outliers: Vec::new(),
@@ -913,19 +966,22 @@ impl WordpressSite {
         // machines.
         for path in ["/", archive.as_str()] {
             for _ in 0..WARMUPS {
+                if reporter.is_cancelled() {
+                    return Err(ModuleError::Cancelled);
+                }
                 let _ = request(address, "GET", path, &[], None);
             }
         }
 
-        for (key, label, path) in [
-            ("origin.warm", "Homepage, warm", "/"),
-            ("database.archive", "Category archive", archive.as_str()),
+        for (spec, label, path) in [
+            (WARM, "Homepage, warm", "/"),
+            (ARCHIVE, "Category archive", archive.as_str()),
         ] {
             if reporter.is_cancelled() {
                 return Err(ModuleError::Cancelled);
             }
-            let samples = self.time_path(address, path, &[]);
-            push_distribution(&mut metrics, &mut warnings, key, label, samples);
+            let samples = self.time_path(address, path, &[], reporter);
+            push_distribution(&mut metrics, &mut warnings, spec, label, samples);
         }
 
         // Admin last, because it is the only phase that needs a session and the
@@ -934,13 +990,13 @@ impl WordpressSite {
         if reporter.is_cancelled() {
             return Err(ModuleError::Cancelled);
         }
-        match self.log_in(address) {
+        match self.log_in(address, admin_password) {
             Some(session) => {
-                let samples = self.time_path(address, "/wp-admin/", &session);
+                let samples = self.time_path(address, "/wp-admin/", &session, reporter);
                 push_distribution(
                     &mut metrics,
                     &mut warnings,
-                    "admin.dashboard",
+                    ADMIN,
                     "Admin dashboard",
                     samples,
                 );
@@ -952,7 +1008,7 @@ impl WordpressSite {
                           unauthenticated wp-admin request is a redirect with an empty body - the \
                           fastest response the site can produce and a measurement of nothing."
                     .into(),
-                metric_key: Some("admin.dashboard".into()),
+                metric_key: Some(ADMIN.key.into()),
             }),
         }
 
@@ -970,7 +1026,7 @@ impl WordpressSite {
         // out ask the machine for everything it will give and report what it
         // gave. That is exactly the capacity question, and the phase produces
         // no latency distribution for the omission to distort. See
-        // `loadgen::measure_capacity`.
+        // `loadgen::capacity_sample`.
         if reporter.is_cancelled() {
             return Err(ModuleError::Cancelled);
         }
@@ -978,18 +1034,29 @@ impl WordpressSite {
             .map(|n| n.get())
             .unwrap_or(CAPACITY_WORKERS.0)
             .clamp(CAPACITY_WORKERS.0, CAPACITY_WORKERS.1);
-        let capacity = crate::loadgen::measure_capacity(
-            &SiteUnderLoad { address },
+        let sample = crate::loadgen::capacity_sample(
+            &SiteUnderLoad { address, reporter },
             workers,
             Duration::from_secs(CAPACITY_SECONDS),
         )?;
-        if capacity > 0.0 {
+        if reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
+        let capacity = sample.rate();
+        if sample.errors > 0 {
+            warnings.push(Warning {
+                code: WarningCode::ValidationFailed,
+                message: format!("{} requests failed during the WordPress capacity phase, with {} successful responses.", sample.errors, sample.completed),
+                metric_key: Some(CAPACITY.key.into()),
+            });
+        }
+        if sample.completed > sample.errors && capacity > 0.0 {
             metrics.push(Metric {
-                key: "origin.capacity".into(),
+                key: CAPACITY.key.into(),
                 label: "Homepage renders sustained".into(),
-                unit: "req/s".into(),
+                unit: CAPACITY.unit.into(),
                 value: capacity,
-                direction: Direction::HigherIsBetter,
+                direction: CAPACITY.direction,
                 summary: single(capacity),
                 samples: Vec::new(),
                 outliers: Vec::new(),
@@ -999,12 +1066,13 @@ impl WordpressSite {
         } else {
             warnings.push(Warning {
                 code: WarningCode::ValidationFailed,
-                message: "the capacity phase served no successful request, so no rate is \
+                message:
+                    "the capacity phase lacked a majority of successful requests, so no rate is \
                           reported. A rate of zero would read as a machine that cannot serve \
                           WordPress at all, which is a claim this phase is not entitled to make \
                           on its own."
-                    .into(),
-                metric_key: Some("origin.capacity".into()),
+                        .into(),
+                metric_key: Some(CAPACITY.key.into()),
             });
         }
 
@@ -1034,7 +1102,7 @@ impl WordpressSite {
         }
 
         let context = self.disclosure(
-            runtime, images, run_id, network, env, web, imported, reaped, fetched, workers,
+            runtime, images, run_id, network, env, web, imported, workers,
         );
         Ok(ModuleOutput {
             metrics,
@@ -1050,15 +1118,25 @@ impl WordpressSite {
     /// clothes: an error page and a redirect are the two fastest things a
     /// WordPress can return, so admitting either would reward the site for
     /// breaking.
-    fn time_path(&self, address: SocketAddr, path: &str, cookies: &[String]) -> Vec<f64> {
+    fn time_path(
+        &self,
+        address: SocketAddr,
+        path: &str,
+        cookies: &[String],
+        reporter: &dyn ModuleReporter,
+    ) -> Vec<f64> {
         // Warms this path again even though the caller warmed every path
         // already. The second pass is cheap and covers the case the first
         // cannot: a path that needs a session, which does not exist until
         // after the global pass has run.
         for _ in 0..WARMUPS {
+            if reporter.is_cancelled() {
+                return Vec::new();
+            }
             let _ = request(address, "GET", path, cookies, None);
         }
         (0..REQUESTS)
+            .take_while(|_| !reporter.is_cancelled())
             .filter_map(|_| {
                 let response = request(address, "GET", path, cookies, None)?;
                 (response.status == 200 && response.body_bytes >= PLAUSIBLE_PAGE_BYTES)
@@ -1076,13 +1154,13 @@ impl WordpressSite {
     /// `None` rather than an error, because a failure here costs one metric
     /// and not the run - and because the caller says so in a warning instead
     /// of measuring a signed-out redirect.
-    fn log_in(&self, address: SocketAddr) -> Option<Vec<String>> {
+    fn log_in(&self, address: SocketAddr, admin_password: &str) -> Option<Vec<String>> {
         // WordPress refuses a login unless the client demonstrates it keeps
         // cookies, by sending back one the login form set. Sending it up front
         // is what a browser does on its second attempt.
         let test_cookie = "wordpress_test_cookie=WP%20Cookie%20check".to_string();
         let body = format!(
-            "log={ADMIN_USER}&pwd={ADMIN_PASSWORD}&wp-submit=Log+In&testcookie=1&redirect_to=%2Fwp-admin%2F"
+            "log={ADMIN_USER}&pwd={admin_password}&wp-submit=Log+In&testcookie=1&redirect_to=%2Fwp-admin%2F"
         );
         let response = request(
             address,
@@ -1120,15 +1198,13 @@ impl WordpressSite {
     #[allow(clippy::too_many_arguments)]
     fn disclosure(
         &self,
-        runtime: &Runtime,
+        runtime: &Runtime<'_>,
         images: &StackImages,
         run_id: &str,
         network: &str,
         env: &[String],
-        web: &Sandbox,
+        web: &Sandbox<'_>,
         imported: Imported,
-        reaped: usize,
-        fetched: bool,
         workers: usize,
     ) -> serde_json::Map<String, serde_json::Value> {
         // **Asked of the container that served the requests, not of WP-CLI.**
@@ -1158,7 +1234,7 @@ impl WordpressSite {
                     &Ephemeral {
                         env,
                         network: Some(network),
-                        volumes_from: Some(&container_name(run_id, images.web.key())),
+                        volumes_from: Some(web.id()),
                         stdin: None,
                     },
                     SETUP_TIMEOUT,
@@ -1273,14 +1349,8 @@ impl WordpressSite {
         );
         context.insert(
             "images_fetched_during_this_run".to_string(),
-            serde_json::Value::Bool(fetched),
+            serde_json::Value::Bool(false),
         );
-        if reaped > 0 {
-            context.insert(
-                "containers_reaped_from_earlier_runs".to_string(),
-                serde_json::Value::from(reaped as u64),
-            );
-        }
         context
     }
 }
@@ -1289,10 +1359,11 @@ impl WordpressSite {
 fn push_distribution(
     metrics: &mut Vec<Metric>,
     warnings: &mut Vec<Warning>,
-    key: &str,
+    spec: MetricSpec,
     label: &str,
     samples: Vec<f64>,
 ) {
+    let key = spec.key;
     let needed = REQUESTS.div_ceil(2);
     let Some(summary) = summarize(&samples).filter(|_| samples.len() >= needed) else {
         warnings.push(Warning {
@@ -1308,15 +1379,22 @@ fn push_distribution(
         });
         return;
     };
+    if samples.len() < REQUESTS {
+        warnings.push(Warning {
+            code: WarningCode::ValidationFailed,
+            message: format!("Only {} of {REQUESTS} requests for `{key}` produced usable responses. The distribution includes those responses.", samples.len()),
+            metric_key: Some(key.into()),
+        });
+    }
     metrics.push(Metric {
         key: key.into(),
         label: label.into(),
-        unit: "ms".into(),
+        unit: spec.unit.into(),
         // The median rather than the mean, because a request that collided
         // with something else on the machine is a long tail and the mean
         // follows it.
         value: summary.median,
-        direction: Direction::LowerIsBetter,
+        direction: spec.direction,
         outliers: outlier_indices(&samples, 3.5),
         summary,
         samples: samples
@@ -1404,33 +1482,7 @@ fn first_line(text: &str) -> String {
 }
 
 fn not_measured(error: ContainerError) -> ModuleError {
-    ModuleError::Precondition(error.to_string())
-}
-
-/// The container name the tier will have given a launched image.
-///
-/// Duplicated from the tier deliberately rather than exposed from it: the
-/// only reason this module needs it is `--volumes-from`, which names a
-/// container, and widening the tier's surface for one caller would make the
-/// name part of its contract.
-fn container_name(run_id: &str, key: &str) -> String {
-    let safe: String = run_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(48)
-        .collect();
-    format!("darcbench-{safe}-{key}")
-}
-
-/// A per-run suffix, unique within this process.
-fn unique_suffix() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
+    error.into()
 }
 
 #[cfg(test)]
@@ -1442,6 +1494,31 @@ mod tests {
     #[test]
     fn the_module_id_is_valid() {
         assert!(ModuleId::new(MODULE_ID).is_ok());
+    }
+
+    #[test]
+    fn partial_response_series_are_disclosed_without_losing_the_timings() {
+        let mut metrics = vec![];
+        let mut warnings = vec![];
+        push_distribution(
+            &mut metrics,
+            &mut warnings,
+            WARM,
+            "warm",
+            vec![10.0; REQUESTS - 1],
+        );
+        assert_eq!(metrics[0].samples.len(), REQUESTS - 1);
+        assert_eq!(warnings[0].metric_key.as_deref(), Some("origin.warm"));
+        assert!(warnings[0].code.degrades_result());
+        warnings.clear();
+        push_distribution(
+            &mut metrics,
+            &mut warnings,
+            ADMIN,
+            "admin",
+            vec![10.0; REQUESTS],
+        );
+        assert!(warnings.is_empty());
     }
 
     #[test]
@@ -1475,10 +1552,12 @@ mod tests {
     fn the_manifest_admits_what_it_costs_and_what_it_runs() {
         let manifest = WordpressSite::new().manifest;
         assert_eq!(manifest.safety_class, SafetyClass::ProvisionsServices);
-        // Three images have to reach the machine, and the WordPress volume is
-        // on a host filesystem. Both were zero in an earlier generation of
-        // these modules and both were wrong.
-        assert!(manifest.max_network_bytes > 400_000_000);
+        assert_eq!(manifest.max_network_bytes, 0);
+        let params = ModuleParams::for_profile(darcbench_protocol::Profile::Standard);
+        assert_eq!(
+            WordpressSite::new().estimated_peak_memory_bytes(&params),
+            3 * 1024 * 1024 * 1024
+        );
         assert!(manifest.max_bytes_written > 0);
         assert!(manifest
             .validation
@@ -1531,11 +1610,30 @@ mod tests {
     }
 
     #[test]
+    fn admin_passwords_are_fresh_and_safe_as_form_fields() {
+        let first = admin_password().unwrap();
+        assert_eq!(first.len(), 32);
+        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(first, admin_password().unwrap());
+        let args = install_command("--url=http://127.0.0.1:49152", "--admin_user=fixture");
+        assert!(args.contains(&"--prompt=admin_password"));
+        assert!(args
+            .iter()
+            .all(|arg| !arg.starts_with("--admin_password=") && !arg.contains(&first)));
+    }
+
+    #[test]
     fn a_truncated_response_is_not_a_response() {
         // No blank line means the head never ended, so there is no status to
         // read and no body length to believe. Returning `None` is what keeps a
         // connection that died mid-header out of the distribution.
         assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Type: text/html").is_none());
         assert!(parse_response(b"").is_none());
+        assert!(parse_response(b"HTTP/1.0 200 OK\r\nContent-Length: 12\r\n\r\nshort").is_none());
+        assert!(parse_response(
+            b"HTTP/1.0 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na"
+        )
+        .is_none());
+        assert!(parse_response(b"HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\na").is_some());
     }
 }

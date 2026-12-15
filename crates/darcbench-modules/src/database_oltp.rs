@@ -15,9 +15,7 @@
 //! computed from the mean and standard deviation assuming a normal
 //! distribution, because real percentiles need `pgbench --log`, which writes a
 //! line per transaction and would put megabytes of I/O inside the measurement.
-//! A latency distribution is not normal and its tail is exactly where that
-//! matters, so each is a floor on the real p95: useful for "is this machine
-//! acceptable", wrong for "what is my worst case".
+//! The approximation may overestimate or underestimate the actual p95.
 //!
 //! # It never touches a database on this machine
 //!
@@ -55,8 +53,7 @@
 //! What that costs is stated rather than buried: **the numbers include the
 //! client.** `pgbench` runs in the same container as the server, so its CPU is
 //! CPU the server did not get - the same disclosure `web.static` makes about
-//! its in-process load generator, and for the same reason. Every figure here
-//! is a floor.
+//! its in-process load generator, and for the same reason.
 //!
 //! # Coordinated omission, again
 //!
@@ -100,7 +97,8 @@
 
 use std::time::Duration;
 
-use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
+use crate::registry::MetricSpec;
+use darcbench_protocol::metrics::{Metric, Warning, WarningCode};
 use darcbench_protocol::stats::Summary;
 use darcbench_protocol::ModuleId;
 
@@ -111,21 +109,52 @@ use crate::module::{
 };
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "1.0.1";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
 pub const MODULE_ID: &str = "database.oltp";
+
+struct PhaseMetrics {
+    select_only: bool,
+    label: &'static str,
+    tps: MetricSpec,
+    mean: MetricSpec,
+    estimate: MetricSpec,
+}
+
+const PHASES: [PhaseMetrics; 2] = [
+    PhaseMetrics {
+        select_only: true,
+        label: "Select-only",
+        tps: MetricSpec::higher("read.tps", "tx/s"),
+        mean: MetricSpec::lower("read.latency_mean", "ms"),
+        estimate: MetricSpec::lower("read.latency_estimated_p95", "ms"),
+    },
+    PhaseMetrics {
+        select_only: false,
+        label: "Read-write",
+        tps: MetricSpec::higher("write.tps", "tx/s"),
+        mean: MetricSpec::lower("write.latency_mean", "ms"),
+        estimate: MetricSpec::lower("write.latency_estimated_p95", "ms"),
+    },
+];
+
+#[cfg(test)]
+pub(crate) fn metric_specs() -> Vec<MetricSpec> {
+    PHASES
+        .iter()
+        .flat_map(|p| [p.tps, p.mean, p.estimate])
+        .collect()
+}
 
 /// The allow-list key for the image this module needs.
 const IMAGE_KEY: &str = "postgres";
 
 /// Database and superuser the sandbox is created with.
 ///
-/// Fixed, not generated. The container is on loopback, its lifetime is one
-/// module, its data directory is a tmpfs and its password is only ever seen by
-/// this process - so a generated credential would protect nothing and would
-/// make the run harder to reproduce by hand when something goes wrong.
+/// The password belongs only to this test database. Its container has a
+/// private loopback interface and publishes no host ports.
 const DB_USER: &str = "darcbench";
 const DB_NAME: &str = "darcbench";
 const DB_PASSWORD: &str = "darcbench";
@@ -174,14 +203,6 @@ const PHASE_SECONDS: u64 = 20;
 /// the same reasoning, and the same conclusion, as
 /// [`crate::loadgen::Saturation::ScheduleSlip`].
 const LATENCY_LAG_TOLERANCE_MS: f64 = 5.0;
-
-/// How long fetching the image may take before it is given up on.
-///
-/// Ten minutes, which is generous and deliberately so: this is a one-off on a
-/// machine that has never run DARCBench, it happens before any clock starts,
-/// and the alternative to waiting is reporting the module as not measured on a
-/// slow link. PostgreSQL is 156 MB, which is minutes on a modest connection.
-const PULL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long any one `pgbench` invocation may take before it is killed.
 ///
@@ -253,7 +274,14 @@ pub(crate) fn parse_pgbench(output: &str) -> BenchResult {
                 .and_then(|value| value.trim().parse().ok())
                 .unwrap_or(0);
         } else if let Some(rest) = line.strip_prefix("number of failed transactions: ") {
-            result.failed = leading_number(rest).unwrap_or(0.0) as u64;
+            let Some(failed) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|count| count.parse::<u64>().ok())
+            else {
+                return BenchResult::default();
+            };
+            result.failed = failed;
         } else if line.contains("aborted in command") {
             // `pgbench: error: client 7 aborted in command 10 (SQL) of script
             // 0; perhaps the backend died while processing`. One line per
@@ -292,7 +320,11 @@ impl BenchResult {
     /// itself: this is a plausible number that is simply wrong, and the run
     /// that produced it published exactly that before this check existed.
     pub(crate) fn is_credible(&self) -> bool {
-        self.transactions > 0 && self.tps > 0.0 && self.tps.is_finite() && self.aborted_clients == 0
+        self.transactions > 0
+            && self.tps > 0.0
+            && self.tps.is_finite()
+            && self.aborted_clients == 0
+            && self.failed == 0
     }
 
     /// The 95th percentile, estimated from the mean and standard deviation.
@@ -303,15 +335,35 @@ impl BenchResult {
     /// as an estimate everywhere it appears - `estimated_p95` in the metric
     /// key, and a `context` note in the bundle - because a latency
     /// distribution is not normal and its tail is exactly where that matters
-    /// most. It is a floor on the real p95, which makes it useful for
-    /// "is this machine acceptable" and wrong for "what is my worst case".
+    /// most. The approximation can err in either direction.
     ///
     /// `None` when `pgbench` reported no standard deviation, rather than a
     /// number that pretends the distribution had no spread.
     pub(crate) fn estimated_p95_ms(&self) -> Option<f64> {
         // 1.645 standard deviations is the 95th percentile of a normal.
+        if !self.latency_mean_ms.is_finite() || self.latency_mean_ms <= 0.0 {
+            return None;
+        }
         self.latency_stddev_ms
+            .filter(|stddev| stddev.is_finite() && *stddev >= 0.0)
             .map(|stddev| self.latency_mean_ms + 1.645 * stddev)
+            .filter(|estimate| estimate.is_finite())
+    }
+
+    fn estimated_p95_metric(&self, spec: MetricSpec, label: &str) -> Option<Metric> {
+        let p95 = self.estimated_p95_ms()?;
+        Some(Metric {
+            key: spec.key.into(),
+            label: format!("{label} latency, estimated 95th percentile"),
+            unit: spec.unit.into(),
+            value: p95,
+            direction: spec.direction,
+            summary: single(p95),
+            samples: Vec::new(),
+            outliers: Vec::new(),
+            measures_dispersion: false,
+            tail_quantile: true,
+        })
     }
 }
 
@@ -349,7 +401,7 @@ impl DatabaseOltp {
                 repetition_policy: RepetitionPolicy::Fixed,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
-                    "A container runtime (Docker or Podman) whose daemon is reachable".into(),
+                    "Docker on /var/run/docker.sock or local Podman, with PostgreSQL preloaded by digest".into(),
                     // 1 GiB, and it really is resident: the data directory is a
                     // tmpfs, so the dataset is in RAM rather than on a disk the
                     // container merely has a limit against. An earlier "roughly
@@ -363,23 +415,10 @@ impl DatabaseOltp {
                 // The data directory is a tmpfs, so the database writes to RAM
                 // and nothing reaches a host filesystem.
                 max_bytes_written: 0,
-                // The image, once, on a machine that does not already have it.
-                //
-                // This said `0` and the comment beside it said the runtime
-                // pulled the image "before the run" - an assumption nothing
-                // enforced. On a machine that has never run DARCBench, this
-                // module fetched 156 MB while preflight promised the operator
-                // no network at all. The fetch is now explicit and untimed, and
-                // this is what it costs. Nothing crosses the network during the
-                // measurement itself: pgbench and the server share a namespace.
-                max_network_bytes: 156_190_575,
-                cleanup: "The container is removed when the module ends, including on failure. \
-                          Anything a crashed run leaves behind carries this agent's label and is \
-                          removed at the start of the next run - which is the only cleanup \
-                          available, because the release profile aborts on panic and nothing \
-                          runs on SIGKILL."
-                    .into(),
+                max_network_bytes: 0,
+                cleanup: "The module removes its container, including on failure. After a crash or daemon outage, check the per-run label com.getdarc.darcbench.run and confirm the run has stopped before removing leftovers.".into(),
                 validation: vec![
+                    "A phase with failed transactions is withheld even if pgbench reports a positive rate.".into(),
                     "A latency phase whose schedule lag exceeded the tolerance is reported \
                      GeneratorSaturated and degrades the result: transactions issued late do not \
                      describe the load the phase claims to have offered."
@@ -396,13 +435,8 @@ impl DatabaseOltp {
                         .into(),
                 ],
                 limitations: vec![
-                    "pgbench shares the container with the server, so its CPU is CPU the server \
-                     did not get. Every figure here is a floor, not an estimate."
-                        .into(),
-                    "The 95th percentile is ESTIMATED from the mean and standard deviation \
-                     assuming a normal distribution. A latency distribution is not normal and \
-                     its tail is exactly where that matters, so it is a floor on the real p95."
-                        .into(),
+                    "pgbench shares the container with PostgreSQL, so the client competes with the server for CPU time.".into(),
+                    "The 95th percentile is ESTIMATED as mean + 1.645 times standard deviation. This normal approximation can be above or below the observed p95.".into(),
                     "The data directory is a tmpfs. The WAL is written and fsynced, but to RAM, \
                      so these figures describe the server and the CPU rather than the disk. \
                      storage.mixed is where the disk is measured."
@@ -530,7 +564,7 @@ impl BenchmarkModule for DatabaseOltp {
     fn run(
         &self,
         _params: &ModuleParams,
-        _reporter: &dyn ModuleReporter,
+        reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
         let image = Image::from_allow_list(IMAGE_KEY).ok_or_else(|| {
             ModuleError::Precondition(format!(
@@ -549,18 +583,8 @@ impl BenchmarkModule for DatabaseOltp {
         // and this one exists to make the failure legible.
         image.reference().map_err(not_measured)?;
 
-        let runtime = Runtime::discover().map_err(not_measured)?;
-
-        // Before anything is timed and before the container is asked for. An
-        // implicit pull inside `docker run` would be an undeclared transfer and
-        // would land inside the measurement - see `ensure_image_present`.
-        let fetched = runtime
-            .ensure_image_present(image, PULL_TIMEOUT)
-            .map_err(not_measured)?;
-
-        // Before starting, because a previous run that was killed leaves its
-        // container behind and only the next run can clear it.
-        let reaped = runtime.reap().map_err(not_measured)?;
+        let runtime = Runtime::discover(reporter).map_err(not_measured)?;
+        runtime.ensure_image_present(image).map_err(not_measured)?;
 
         let env = vec![
             format!("POSTGRES_USER={DB_USER}"),
@@ -571,27 +595,18 @@ impl BenchmarkModule for DatabaseOltp {
             // production system can reproduce.
             format!("PGPASSWORD={DB_PASSWORD}"),
         ];
-        let sandbox =
-            Sandbox::launch(&runtime, image, &unique_suffix(), &env).map_err(not_measured)?;
+        let sandbox = Sandbox::launch(&runtime, image, runtime.id(), &env).map_err(not_measured)?;
 
-        let outcome = self.measure(&sandbox, reaped, fetched);
-        // The sandbox is dropped here whatever happened, and `Drop` removes
-        // the container. On a panic it is not - the release profile aborts -
-        // which is what `reap` above exists for.
+        let outcome = self.measure(&sandbox);
         drop(sandbox);
-        outcome
+        runtime.finish(outcome)
     }
 }
 
 impl DatabaseOltp {
     /// Everything after the container is up. Split out so the container's
     /// lifetime is visible in one place in [`BenchmarkModule::run`].
-    fn measure(
-        &self,
-        sandbox: &Sandbox,
-        reaped: usize,
-        fetched: bool,
-    ) -> Result<ModuleOutput, ModuleError> {
+    fn measure(&self, sandbox: &Sandbox<'_>) -> Result<ModuleOutput, ModuleError> {
         let seconds = PHASE_SECONDS.to_string();
 
         let build = sandbox
@@ -628,15 +643,13 @@ impl DatabaseOltp {
 
         // Throughput: no rate limit, because "how many can this machine do" is
         // a saturation question with no schedule to slip against.
-        for (select_only, key, label) in [
-            (true, "read.tps", "Select-only transactions"),
-            (false, "write.tps", "Read-write transactions"),
-        ] {
+        for phase in &PHASES {
+            let key = phase.tps.key;
+            let select_only = phase.select_only;
+            let label = format!("{} transactions", phase.label);
             let args = self.phase_args(select_only, THROUGHPUT_CLIENTS, &seconds, None);
             let result = self.run_phase(sandbox, &args)?;
             if !result.is_credible() {
-                // Two different failures, and the operator acts on them
-                // differently, so they are not collapsed into one sentence.
                 let message = if result.aborted_clients > 0 {
                     format!(
                         "the {label} phase lost {} of its {THROUGHPUT_CLIENTS} clients part-way \
@@ -646,6 +659,8 @@ impl DatabaseOltp {
                          is why this is refused rather than published with a caveat",
                         result.aborted_clients
                     )
+                } else if result.failed > 0 {
+                    format!("The {label} phase had {} failed transactions, so its throughput is withheld.", result.failed)
                 } else {
                     format!(
                         "the {label} phase processed no transactions, so it is not a slow machine \
@@ -663,9 +678,9 @@ impl DatabaseOltp {
             metrics.push(Metric {
                 key: key.to_string(),
                 label: format!("{label}, throughput"),
-                unit: "tx/s".to_string(),
+                unit: phase.tps.unit.into(),
                 value: result.tps,
-                direction: Direction::HigherIsBetter,
+                direction: phase.tps.direction,
                 // One phase, one figure: pgbench reports a summary rather than
                 // per-transaction samples, so there is nothing to build a
                 // distribution from and a fabricated one-element `samples`
@@ -690,34 +705,25 @@ impl DatabaseOltp {
 
         // Latency: rate-limited, so each transaction is measured from when it
         // was due rather than when it was sent.
-        for (select_only, prefix, label) in [
-            (true, "read", "Select-only"),
-            (false, "write", "Read-write"),
-        ] {
+        for phase in &PHASES {
+            let select_only = phase.select_only;
+            let label = phase.label;
             let args = self.phase_args(select_only, LATENCY_CLIENTS, &seconds, Some(LATENCY_RATE));
             let result = self.run_phase(sandbox, &args)?;
-            if !result.is_credible() {
-                // This used to be a bare `continue`, and the throughput loop
-                // above has always warned. The asymmetry cost four metrics
-                // once: a run where the server was OOM-killed part-way through
-                // published two throughput figures and said nothing whatever
-                // about the four latency ones. Absent and unexplained is the
-                // one outcome this codebase does not allow - see the
-                // `limitations` list on every module.
+            if !result.is_credible()
+                || !result.latency_mean_ms.is_finite()
+                || result.latency_mean_ms <= 0.0
+            {
                 warnings.push(Warning {
                     code: WarningCode::ValidationFailed,
                     message: format!(
-                        "the {label} latency phase processed no transactions, so no latency is \
-                         reported for it. It is not a slow machine - it is a phase that did not \
-                         run, and the most likely reason is that the server was no longer \
-                         answering by the time it started"
+                        "The {label} latency phase did not report a valid mean from an intact run."
                     ),
-                    metric_key: Some(format!("{prefix}.latency_mean")),
+                    metric_key: Some(phase.mean.key.into()),
                 });
                 continue;
             }
 
-            // A phase that could not hold its schedule describes the client.
             if let Some(lag) = result.schedule_lag_ms {
                 if lag > LATENCY_LAG_TOLERANCE_MS {
                     warnings.push(Warning {
@@ -730,17 +736,17 @@ impl DatabaseOltp {
                              claims to have offered. pgbench shares the container with the \
                              server, so its own CPU is CPU the server did not get."
                         ),
-                        metric_key: Some(format!("{prefix}.latency_mean")),
+                        metric_key: Some(phase.mean.key.into()),
                     });
                 }
             }
 
             metrics.push(Metric {
-                key: format!("{prefix}.latency_mean"),
+                key: phase.mean.key.into(),
                 label: format!("{label} latency, mean"),
-                unit: "ms".to_string(),
+                unit: phase.mean.unit.into(),
                 value: result.latency_mean_ms,
-                direction: Direction::LowerIsBetter,
+                direction: phase.mean.direction,
                 summary: single(result.latency_mean_ms),
                 samples: Vec::new(),
                 outliers: Vec::new(),
@@ -748,7 +754,7 @@ impl DatabaseOltp {
                 tail_quantile: false,
             });
             notes.push((
-                format!("{prefix}.latency_mean.note"),
+                format!("{}.note", phase.mean.key),
                 format!(
                     "At an offered {LATENCY_RATE} tx/s across {LATENCY_CLIENTS} clients. \
                      Rate-limited, so each transaction is measured from when it was due rather \
@@ -761,47 +767,23 @@ impl DatabaseOltp {
                 ),
             ));
 
-            if let Some(p95) = result.estimated_p95_ms() {
-                metrics.push(Metric {
-                    key: format!("{prefix}.latency_estimated_p95"),
-                    label: format!("{label} latency, estimated 95th percentile"),
-                    unit: "ms".to_string(),
-                    value: p95,
-                    direction: Direction::LowerIsBetter,
-                    summary: single(p95),
-                    samples: Vec::new(),
-                    outliers: Vec::new(),
-                    measures_dispersion: false,
-                    tail_quantile: false,
-                });
+            if let Some(metric) = result.estimated_p95_metric(phase.estimate, label) {
+                metrics.push(metric);
                 notes.push((
-                    format!("{prefix}.latency_estimated_p95.note"),
-                    "ESTIMATED from the mean and standard deviation assuming a normal \
-                     distribution, because publishing real percentiles needs pgbench's \
-                     per-transaction log and that much I/O inside the measurement would change \
-                     it. A latency distribution is not normal and its tail is exactly where that \
-                     matters, so this is a floor on the real p95: useful for `is this machine \
-                     acceptable`, wrong for `what is my worst case`."
+                    format!("{}.note", phase.estimate.key),
+                    "ESTIMATED as mean + 1.645 times standard deviation. This normal approximation can be above or below the observed p95."
                         .to_string(),
                 ));
+            } else {
+                warnings.push(Warning {
+                    code: WarningCode::ValidationFailed,
+                    message: format!("The {label} phase lacked a usable standard deviation for the p95 estimate."),
+                    metric_key: Some(phase.estimate.key.into()),
+                });
             }
         }
 
         let mut context = self.disclosure(sandbox);
-        if reaped > 0 {
-            // Disclosed rather than done silently: a container left by an
-            // earlier run means that run was killed, and an operator reading
-            // this bundle should know their last one did not finish.
-            context.insert(
-                "containers_reaped_from_earlier_runs".to_string(),
-                serde_json::Value::from(reaped as u64),
-            );
-        }
-        // Whether this run paid for the image, which is the difference between
-        // a run that used the network and one that did not. Always recorded,
-        // including when it is `false`: "no transfer happened" is a fact about
-        // this run, and a key that only appears sometimes is one a reader
-        // cannot rely on.
         // The digest, not just the version. Two runs of the same server version
         // from two different images are not the same measurement, and this key
         // was declared in `comparability` and recorded nowhere.
@@ -816,7 +798,7 @@ impl DatabaseOltp {
         );
         context.insert(
             "image_fetched_during_this_run".to_string(),
-            serde_json::Value::Bool(fetched),
+            serde_json::Value::Bool(false),
         );
         for (key, value) in notes {
             context.insert(key, serde_json::Value::String(value));
@@ -828,11 +810,20 @@ impl DatabaseOltp {
         })
     }
 
-    fn run_phase(&self, sandbox: &Sandbox, args: &[String]) -> Result<BenchResult, ModuleError> {
+    fn run_phase(
+        &self,
+        sandbox: &Sandbox<'_>,
+        args: &[String],
+    ) -> Result<BenchResult, ModuleError> {
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = sandbox
             .exec(&borrowed, EXEC_TIMEOUT)
             .map_err(not_measured)?;
+        if !output.succeeded() {
+            return Err(ModuleError::Workload(
+                "pgbench exited unsuccessfully, discarding its partial summary".into(),
+            ));
+        }
         // pgbench writes its summary to stdout and its complaints to stderr;
         // both are parsed, because a run that failed halfway still printed the
         // part that says so.
@@ -848,7 +839,7 @@ impl DatabaseOltp {
     /// names each key: two results taken under different durability settings,
     /// scale factors or PostgreSQL versions are not comparable, and the
     /// comparison layer can only refuse if it is told.
-    fn disclosure(&self, sandbox: &Sandbox) -> serde_json::Map<String, serde_json::Value> {
+    fn disclosure(&self, sandbox: &Sandbox<'_>) -> serde_json::Map<String, serde_json::Value> {
         let ask = |argv: &[&str]| -> String {
             sandbox
                 .exec(argv, Duration::from_secs(30))
@@ -906,8 +897,7 @@ impl DatabaseOltp {
             ),
             (
                 "client_shares_the_container".to_string(),
-                "yes - pgbench runs beside the server, so its CPU is CPU the server did not get. \
-                 Every figure here is a floor."
+                "yes - pgbench runs beside the server and competes with it for CPU time."
                     .to_string(),
             ),
         ] {
@@ -924,7 +914,7 @@ impl DatabaseOltp {
 /// value of any container error for which pointing at a database on this
 /// machine would be the right response.
 fn not_measured(error: ContainerError) -> ModuleError {
-    ModuleError::Precondition(error.to_string())
+    error.into()
 }
 
 /// A [`Summary`] for a figure that has exactly one observation.
@@ -950,23 +940,6 @@ fn single(value: f64) -> Summary {
         mad: None,
         ci95: None,
     }
-}
-
-/// A short unique token for a container name.
-///
-/// `ModuleParams` carries no run id, and the name only has to be unique on
-/// this machine for the life of one module - reaping is by label, not by name,
-/// so nothing downstream depends on the name meaning anything. The process id
-/// plus a counter gives that without this crate growing a randomness
-/// dependency for a value that is not a secret.
-fn unique_suffix() -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    format!(
-        "{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
 }
 
 fn first_line(text: &str) -> String {
@@ -998,10 +971,7 @@ mod tests {
             SafetyClass::ProvisionsServices
         );
         assert_eq!(module.manifest().max_bytes_written, 0);
-        // Not zero: the image has to reach the machine somehow, and a manifest
-        // that says a run uses no network while the runtime fetches 156 MB is
-        // a broken promise rather than a rounding error.
-        assert!(module.manifest().max_network_bytes >= 150_000_000);
+        assert_eq!(module.manifest().max_network_bytes, 0);
     }
 
     #[test]
@@ -1171,6 +1141,17 @@ tps = 1234.567890 (without initial connection time)
     }
 
     #[test]
+    fn failed_transactions_never_earn_a_throughput_or_latency_result() {
+        for count in ["1", "-1", "unknown"] {
+            let summary = SAMPLE.replace(
+                "failed transactions: 0",
+                &format!("failed transactions: {count}"),
+            );
+            assert!(!parse_pgbench(&summary).is_credible());
+        }
+    }
+
+    #[test]
     fn a_summary_that_says_nothing_is_not_credible() {
         // A parse that found nothing produces a zero, and a zero tps reads as
         // a very slow machine rather than as a phase that did not run.
@@ -1226,19 +1207,28 @@ tps = 1234.567890 (without initial connection time)
     }
 
     #[test]
-    fn the_estimated_p95_says_so_in_its_own_metric_key() {
-        // A latency distribution is not normal and its tail is exactly where
-        // that matters. The estimate must not be readable as a measurement.
-        let module = DatabaseOltp::new();
-        assert!(module.manifest().purpose.contains("creates in a container"));
-        // The key is built in `measure`; asserted here as the literal so a
-        // rename that drops `estimated` fails.
-        let key = format!("{}.latency_estimated_p95", "read");
-        assert!(key.contains("estimated"));
+    fn estimated_p95_is_identified_and_invalid_moments_are_withheld() {
+        let mut result = parse_pgbench(SAMPLE);
+        let metric = result
+            .estimated_p95_metric(PHASES[0].estimate, "Select-only")
+            .unwrap();
+        assert_eq!(metric.key, "read.latency_estimated_p95");
+        assert!(metric.tail_quantile);
+        assert!(metric.label.contains("estimated"));
+        assert_eq!(metric.value, 6.482 + 1.645 * 3.117);
+        for bad in [f64::NAN, f64::INFINITY, -1.0, f64::MAX] {
+            result.latency_stddev_ms = Some(bad);
+            assert!(result.estimated_p95_ms().is_none());
+        }
+        result.latency_stddev_ms = Some(0.0);
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 0.0] {
+            result.latency_mean_ms = bad;
+            assert!(result.estimated_p95_ms().is_none());
+        }
     }
 
     #[test]
-    fn the_manifest_promises_cleanup_including_after_a_crash() {
+    fn the_manifest_explains_recovery_after_a_crash() {
         let manifest = DatabaseOltp::new().manifest().clone();
         assert!(manifest.cleanup.contains("including on failure"));
         assert!(

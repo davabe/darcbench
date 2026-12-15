@@ -362,6 +362,98 @@ mod tests {
         }
     }
 
+    fn emitted(id: &str) -> Vec<(String, &'static str, darcbench_protocol::Direction)> {
+        let specs = match id {
+            "cpu.mixed" => return CpuMixed::metric_specs(),
+            "memory.bandwidth" => return MemoryBandwidth::metric_specs(),
+            "storage.mixed" => crate::storage_mixed::metric_specs(),
+            "network.transfer" => crate::network_transfer::metric_specs(),
+            "web.static" => crate::web_static::metric_specs(),
+            "php.runtime" => crate::php_runtime::metric_specs(),
+            "node.runtime" => crate::node_runtime::metric_specs(),
+            "database.oltp" => crate::database_oltp::metric_specs(),
+            "database.cache" => crate::database_cache::metric_specs(),
+            "wordpress.site" => crate::wordpress_site::metric_specs(),
+            "deployment.container" => crate::deployment_container::metric_specs(),
+            _ => panic!("missing emitted metric contract for {id}"),
+        };
+        specs
+            .into_iter()
+            .map(|s| (s.key.to_owned(), s.unit, s.direction))
+            .collect()
+    }
+
+    #[test]
+    fn documented_metrics_match_every_producer_without_running_it() {
+        use darcbench_protocol::Direction;
+        use std::collections::BTreeSet;
+        #[derive(serde::Deserialize)]
+        struct Workload {
+            key: String,
+            unit: String,
+            direction: Direction,
+        }
+        #[derive(serde::Deserialize)]
+        struct Catalogue {
+            id: String,
+            version: String,
+            metrics: Vec<String>,
+            workloads: Vec<Workload>,
+        }
+
+        let registry = Registry::builtin();
+        let mut checked = BTreeSet::new();
+        for path in catalogue_paths() {
+            let doc: Catalogue = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            let id = ModuleId::new(&doc.id).unwrap();
+            let module = registry.get(&id).unwrap();
+            assert_eq!(module.manifest().version, doc.version, "{id}");
+            assert!(checked.insert(id.clone()), "duplicate manifest {id}");
+
+            let mut actual = BTreeMap::new();
+            for (key, unit, direction) in emitted(&doc.id) {
+                assert!(
+                    actual.insert(key.clone(), (unit, direction)).is_none(),
+                    "duplicate emitted key {id}/{key}"
+                );
+            }
+            let mut declared = BTreeSet::new();
+            let mut used = BTreeSet::new();
+            for key in &doc.metrics {
+                assert!(
+                    declared.insert(key.clone()),
+                    "duplicate documented metric {id}/{key}"
+                );
+                let workload_key = match doc.id.as_str() {
+                    "cpu.mixed" | "memory.bandwidth" => key.rsplit_once('.').unwrap().0,
+                    _ => key,
+                };
+                let workload = doc
+                    .workloads
+                    .iter()
+                    .find(|w| w.key == workload_key)
+                    .unwrap_or_else(|| panic!("no workload for {id}/{key}"));
+                used.insert(&workload.key);
+                assert_eq!(
+                    actual.get(key),
+                    Some(&(workload.unit.as_str(), workload.direction)),
+                    "{id}/{key}"
+                );
+            }
+            assert_eq!(
+                used.len(),
+                doc.workloads.len(),
+                "duplicate or unused workload in {id}"
+            );
+            assert_eq!(
+                actual.into_keys().collect::<BTreeSet<_>>(),
+                declared,
+                "{id}"
+            );
+        }
+        assert_eq!(checked, registry.ids().into_iter().collect());
+    }
+
     fn catalogue_paths() -> Vec<std::path::PathBuf> {
         let catalogue = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks");
         let mut paths = Vec::new();
