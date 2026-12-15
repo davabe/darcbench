@@ -17,6 +17,9 @@ can break comparability even when the scoring model matches.
 
 ### Changed
 
+- A provider name in firmware alone leaves execution scope unknown.
+  Explicit virtualisation and container signals still exclude a host
+  from the supervised physical study.
 - `cpu.mixed@1.2.1` records instruction eligibility, the selected worker
   count and every calibration timer. CPU and memory confirm threshold
   crossings. Standard and Deep can add one batch per unstable metric.

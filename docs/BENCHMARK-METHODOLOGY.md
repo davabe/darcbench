@@ -964,6 +964,16 @@ machine and competing work that starts during the test require different
 evidence. A single CPU frequency reading may come from the first allowed
 CPU while workers execute elsewhere.
 
+Execution scope is a local observation. Container evidence takes
+precedence. An explicit virtual-machine product, a hypervisor CPU
+flag or the kernel hypervisor type can identify a guest. A DMI
+provider name alone leaves scope unknown. Keep the cloud hint
+separate from the hypervisor identity. An unrecognised hypervisor
+type cannot identify Xen. A bare-metal classification still relies
+on negative evidence and a meaningful DMI identity. It provides no
+hardware attestation. The [field protocol](FIELD-STUDY.md) requires
+independent operator confirmation.
+
 The [runner watchdog](../crates/darcbench-agent/src/runner.rs) samples
 during one-shot and cycling runs. It checks the initial temperature before
 queuing the first module, including the first observation in both thermal

@@ -146,7 +146,10 @@ impl Platform {
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|| "unknown".to_string());
 
-        let (scope, virtualization, container_runtime, evidence) = detect_scope();
+        let dmi_vendor = read_file("/sys/class/dmi/id/sys_vendor").map(|s| s.trim().to_string());
+        let dmi_product = read_file("/sys/class/dmi/id/product_name").map(|s| s.trim().to_string());
+        let (scope, virtualization, container_runtime, evidence) =
+            detect_scope(dmi_vendor.as_deref(), dmi_product.as_deref());
 
         let (load1, load5, load15) = read_file("/proc/loadavg")
             .and_then(|s| {
@@ -163,8 +166,6 @@ impl Platform {
             .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
             .map(|v| v as u64);
 
-        let dmi_vendor = read_file("/sys/class/dmi/id/sys_vendor").map(|s| s.trim().to_string());
-        let dmi_product = read_file("/sys/class/dmi/id/product_name").map(|s| s.trim().to_string());
         let cloud_hint = cloud_hint_from_dmi(dmi_vendor.as_deref(), dmi_product.as_deref());
 
         let (memory, cpu) = crate::cgroup::limits();
@@ -261,7 +262,10 @@ fn memory_within_limits(host: u64, limit: Option<u64>, remaining: Option<u64>) -
 ///
 /// Evidence is collected and returned rather than reduced to a bare verdict,
 /// because "this is a VM" is a claim a reader may reasonably want to check.
-fn detect_scope() -> (Scope, Option<String>, Option<String>, Vec<String>) {
+fn detect_scope(
+    vendor: Option<&str>,
+    product: Option<&str>,
+) -> (Scope, Option<String>, Option<String>, Vec<String>) {
     let mut evidence = Vec::new();
     let mut container_runtime = None;
 
@@ -295,55 +299,91 @@ fn detect_scope() -> (Scope, Option<String>, Option<String>, Vec<String>) {
     }
 
     // --- hypervisor ------------------------------------------------------
+    let guest_flag = read_file("/proc/cpuinfo").is_some_and(|raw| {
+        raw.lines().any(|line| {
+            line.starts_with("flags") && line.split_whitespace().any(|s| s == "hypervisor")
+        })
+    });
+    let kind = read_file("/sys/hypervisor/type");
+    let (machine, hypervisor) = machine_scope(
+        vendor.unwrap_or_default(),
+        product.unwrap_or_default(),
+        guest_flag,
+        kind.as_deref(),
+        &mut evidence,
+    );
+    let scope = if container_runtime.is_some() {
+        Scope::Container
+    } else {
+        machine
+    };
+    (scope, hypervisor, container_runtime, evidence)
+}
+
+fn machine_scope(
+    vendor: &str,
+    product: &str,
+    guest_flag: bool,
+    kind: Option<&str>,
+    evidence: &mut Vec<String>,
+) -> (Scope, Option<String>) {
+    let vendor = vendor.trim().to_lowercase();
+    let product = product.trim().to_lowercase();
     let mut hypervisor = None;
-    if let Some(cpuinfo) = read_file("/proc/cpuinfo") {
-        if cpuinfo
-            .lines()
-            .any(|l| l.starts_with("flags") && l.contains(" hypervisor"))
-        {
-            evidence.push("CPUID hypervisor flag set".into());
-            hypervisor = Some("unknown".to_string());
-        }
+    if guest_flag {
+        evidence.push("CPUID hypervisor flag set".into());
+        hypervisor = Some("unknown".to_string());
     }
-    let vendor = read_file("/sys/class/dmi/id/sys_vendor")
-        .unwrap_or_default()
-        .to_lowercase();
-    let product = read_file("/sys/class/dmi/id/product_name")
-        .unwrap_or_default()
-        .to_lowercase();
     for (needle, name) in [
         ("kvm", "kvm"),
         ("qemu", "qemu"),
         ("vmware", "vmware"),
         ("virtualbox", "virtualbox"),
         ("innotek", "virtualbox"),
+        ("xenserver", "xen"),
         ("xen", "xen"),
-        ("microsoft corporation", "hyperv"),
+        ("hyper-v", "hyperv"),
         ("bochs", "qemu"),
-        ("openstack", "kvm"),
-        ("amazon ec2", "nitro"),
-        ("google", "gce"),
-        ("alibaba", "kvm"),
-        ("digitalocean", "kvm"),
-        ("scaleway", "kvm"),
-        ("hetzner", "kvm"),
-        ("oracle", "kvm"),
     ] {
-        if vendor.contains(needle) || product.contains(needle) {
+        let identifies = |text: &str| {
+            if needle == "xen" {
+                // A substring also matches unrelated names such as Xenon.
+                text.split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|word| word == needle)
+            } else {
+                text.contains(needle)
+            }
+        };
+        if identifies(&vendor) || identifies(&product) {
             evidence.push(format!("DMI identifies `{needle}`"));
             hypervisor = Some(name.to_string());
             break;
         }
     }
-    if read_file("/sys/hypervisor/type").is_some() {
+    if product == "virtual machine" {
+        evidence.push("DMI product identifies a virtual machine".into());
+        if vendor == "microsoft corporation" {
+            hypervisor = Some("hyperv".into());
+        } else {
+            hypervisor.get_or_insert_with(|| "unknown".into());
+        }
+    }
+    if let Some(kind) = kind {
         evidence.push("/sys/hypervisor/type present".into());
-        hypervisor.get_or_insert_with(|| "xen".to_string());
+        if kind.trim() == "xen" {
+            hypervisor = Some("xen".into());
+        } else {
+            hypervisor.get_or_insert_with(|| "unknown".into());
+        }
     }
 
-    let scope = if container_runtime.is_some() {
-        Scope::Container
-    } else if hypervisor.is_some() {
+    let scope = if hypervisor.is_some() {
         Scope::VirtualMachine
+    } else if cloud_hint_from_dmi(Some(&vendor), Some(&product)).is_some() {
+        // A provider can offer physical and virtual servers. Preserve
+        // the hint and leave physical qualification to the operator.
+        evidence.push("DMI provider hint without an identifiable hypervisor".into());
+        Scope::Unknown
     } else if let Some(named) = dmi_identity(&vendor, &product) {
         // The evidence for "physical" is negative - no hypervisor marker fired -
         // and it is only worth anything if the DMI we read actually describes a
@@ -351,14 +391,14 @@ fn detect_scope() -> (Scope, Option<String>, Option<String>, Vec<String>) {
         // cites its reason, and a scope that names itself without one is the
         // thing `scope_detection_is_evidence_backed` exists to catch.
         evidence.push(format!(
-            "DMI identifies `{named}` and no container or hypervisor marker was found"
+            "DMI identifies `{named}` and no hypervisor marker was found"
         ));
         Scope::BareMetal
     } else {
         Scope::Unknown
     };
 
-    (scope, hypervisor, container_runtime, evidence)
+    (scope, hypervisor)
 }
 
 /// The DMI identity, if the firmware actually programmed one.
@@ -445,6 +485,7 @@ fn cloud_hint_from_dmi(vendor: Option<&str>, product: Option<&str>) -> Option<St
     );
     for (needle, name) in [
         ("amazon ec2", "aws"),
+        ("alibaba", "alibaba"),
         ("google", "gcp"),
         ("microsoft corporation", "azure"),
         ("digitalocean", "digitalocean"),
@@ -524,13 +565,75 @@ mod tests {
 
     #[test]
     fn scope_detection_is_evidence_backed() {
-        let (scope, _, _, evidence) = detect_scope();
+        let vendor = read_file("/sys/class/dmi/id/sys_vendor");
+        let product = read_file("/sys/class/dmi/id/product_name");
+        let (scope, _, _, evidence) = detect_scope(vendor.as_deref(), product.as_deref());
         if scope != Scope::Unknown {
             assert!(
                 !evidence.is_empty(),
                 "a non-Unknown scope must cite evidence"
             );
         }
+    }
+
+    #[test]
+    fn a_provider_name_alone_cannot_establish_machine_scope() {
+        for vendor in [
+            "Oracle Corporation",
+            "Hetzner",
+            "Microsoft Corporation",
+            "Amazon EC2",
+            "Google",
+            "Alibaba",
+            "Scaleway",
+            "DigitalOcean",
+            "OpenStack",
+            "Vultr",
+            "Linode",
+        ] {
+            let mut evidence = vec![];
+            let scope = machine_scope(vendor, "Server", false, None, &mut evidence);
+            assert_eq!(scope, (Scope::Unknown, None), "{vendor}");
+            assert!(!evidence.is_empty());
+            let guest = machine_scope(vendor, "Server", true, None, &mut vec![]);
+            assert_eq!(
+                guest,
+                (Scope::VirtualMachine, Some("unknown".into())),
+                "{vendor}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_guest_evidence_precedes_an_ambiguous_vendor() {
+        for (vendor, product, kind, expected) in [
+            ("Oracle Corporation", "VirtualBox", None, "virtualbox"),
+            ("Microsoft Corporation", "Virtual Machine", None, "hyperv"),
+            ("Hetzner", "QEMU", None, "qemu"),
+            ("Oracle Corporation", "Server", Some("xen\n"), "xen"),
+            ("Xen", "HVM domU", None, "xen"),
+            ("Other", "Server", Some("unrecognised"), "unknown"),
+        ] {
+            let mut evidence = vec![];
+            let actual = machine_scope(vendor, product, false, kind, &mut evidence);
+            assert_eq!(actual, (Scope::VirtualMachine, Some(expected.into())));
+            assert!(!evidence.is_empty());
+        }
+        assert_eq!(
+            machine_scope("Supermicro", "X11", false, None, &mut vec![]).0,
+            Scope::BareMetal
+        );
+        assert_eq!(
+            machine_scope(
+                "Oracle Corporation",
+                "Xenon Server",
+                false,
+                None,
+                &mut vec![]
+            )
+            .0,
+            Scope::Unknown
+        );
     }
 
     #[test]

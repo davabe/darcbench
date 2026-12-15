@@ -7,7 +7,10 @@ A coordinator assigns one alias per chassis and keeps that mapping private.
 Different CPUs, memory topologies and architectures are useful here. Count a
 dual-boot machine once. Do not count a VM, WSL, container or native Windows.
 An `unknown` inventory requires independent physical confirmation by the
-operator and keeps its original label in the report.
+operator and keeps its original label in the report. A DMI provider
+name alone can produce this result. Confirm the physical allocation
+against the hardware or provisioning record before using `--collect`.
+An unknown classification alone cannot qualify a host.
 
 The question is whether extending noisy series improves **between-run**
 repeatability of individual CPU and RAM metrics on each host. These Custom
