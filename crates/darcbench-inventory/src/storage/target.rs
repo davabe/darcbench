@@ -9,7 +9,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::{BlockDevice, PUBLIC_OPTIONS_V1};
+use super::PUBLIC_OPTIONS_V1;
 
 /// Public subset of the mount that holds the open file. Keep the mount flags
 /// separate from superblock options, especially for bind mounts.
@@ -67,15 +67,26 @@ impl ScratchMount {
         self.device.is_some()
     }
 
+    /// The partition length when partitioned, the disk length otherwise.
+    pub fn extent_bytes(&self) -> Option<u64> {
+        self.device.as_ref().map(|d| d.size_bytes)
+    }
+
+    /// Retain the mount policy when the device claim cannot be supported.
+    pub fn without_device(mut self) -> Self {
+        self.device = None;
+        self
+    }
+
     /// Require a unique inventory entry and check the containing disk size.
-    pub fn matches_inventory(&self, devices: &[BlockDevice]) -> bool {
+    pub fn matches_inventory<'a>(&self, devices: impl IntoIterator<Item = (&'a str, u64)>) -> bool {
         let Some(target) = &self.device else {
             return false;
         };
-        let mut matches = devices.iter().filter(|d| d.name == target.name);
+        let mut matches = devices.into_iter().filter(|(name, _)| *name == target.name);
         matches
             .next()
-            .is_some_and(|d| d.size_bytes == target.disk_bytes)
+            .is_some_and(|(_, bytes)| bytes == target.disk_bytes)
             && matches.next().is_none()
     }
 }

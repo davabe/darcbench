@@ -627,6 +627,7 @@ mod tests {
             threads: 1,
             facts: Default::default(),
             scratch_dir: None,
+            scratch_disks: Default::default(),
         }
     }
 

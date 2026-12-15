@@ -659,6 +659,18 @@ impl RunPlan {
         if self
             .modules
             .iter()
+            .any(|id| id.as_str() == darcbench_modules::storage_mixed::MODULE_ID)
+        {
+            params.scratch_disks = inventory
+                .storage
+                .devices
+                .iter()
+                .map(|d| (d.name.clone(), d.size_bytes))
+                .collect();
+        }
+        if self
+            .modules
+            .iter()
             .any(|id| id.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID)
         {
             // When memory is the binding constraint, avoid planning right at
@@ -2771,6 +2783,31 @@ mod tests {
         }
         assert_eq!(scratch_payload(4096), 0);
         assert!(!Plan::for_free_space(None).fits_in(None));
+    }
+
+    #[test]
+    fn only_storage_plans_retain_the_initial_disk_inventory() {
+        let registry = Registry::builtin();
+        let mut inventory = Inventory::collect();
+        inventory.storage.devices = vec![darcbench_inventory::storage::BlockDevice {
+            name: "vda".into(),
+            size_bytes: 4 << 30,
+            model: None,
+            rotational: None,
+            transport: "virtio".into(),
+            scheduler: None,
+            queue_depth: None,
+            physical_block_size: None,
+        }];
+        let plan = RunPlan::resolve(&registry, Profile::Quick, None, None).unwrap();
+        let params = plan.parameters(&registry, None, &inventory);
+        inventory.storage.devices[0].size_bytes *= 2;
+        assert_eq!(&*params.scratch_disks, &[("vda".to_string(), 4 << 30)]);
+        let plan = RunPlan::resolve(&registry, Profile::Quick, one_module(), None).unwrap();
+        assert!(plan
+            .parameters(&registry, None, &inventory)
+            .scratch_disks
+            .is_empty());
     }
 
     #[test]

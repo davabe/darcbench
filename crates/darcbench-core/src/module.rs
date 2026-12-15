@@ -176,6 +176,10 @@ pub struct ModuleParams {
     /// `None` means no scratch space was provided, and a module that needs one
     /// must fail rather than pick a directory of its own.
     pub scratch_dir: Option<std::path::PathBuf>,
+    /// Disk names and byte sizes from the run inventory. Storage must
+    /// withhold a device binding if the matching disk is missing or
+    /// ambiguous. The same immutable inventory applies in every cycle.
+    pub scratch_disks: std::sync::Arc<[(String, u64)]>,
 }
 
 impl ModuleParams {
@@ -208,6 +212,7 @@ impl ModuleParams {
             threads: 0,
             facts: MachineFacts::default(),
             scratch_dir: None,
+            scratch_disks: Default::default(),
         }
     }
 
@@ -511,6 +516,7 @@ mod tests {
             threads: 0,
             facts: MachineFacts::default(),
             scratch_dir: None,
+            scratch_disks: Default::default(),
         };
         assert!(p.effective_threads() >= 1);
         let fixed = ModuleParams { threads: 3, ..p };

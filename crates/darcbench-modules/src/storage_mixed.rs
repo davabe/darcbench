@@ -423,10 +423,31 @@ impl Fixture {
         })
     }
 
-    fn stable_mount(&self) -> Option<&ScratchMount> {
+    fn stable_mount(&self) -> Option<ScratchMount> {
         let initial = self.mount.as_ref()?;
         let current = ScratchMount::observe(&self.file)?;
-        stable_mount(initial, &current, self.memory_filesystem)
+        stable_mount(initial, &current, self.memory_filesystem)?;
+        Some(bind_extent(current, self.bytes))
+    }
+}
+
+fn bind_to_inventory(mount: ScratchMount, params: &ModuleParams) -> ScratchMount {
+    let devices = params
+        .scratch_disks
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), *bytes));
+    if mount.matches_inventory(devices) {
+        mount
+    } else {
+        mount.without_device()
+    }
+}
+
+fn bind_extent(mount: ScratchMount, bytes: u64) -> ScratchMount {
+    if fits_space(bytes, mount.extent_bytes()) {
+        mount
+    } else {
+        mount.without_device()
     }
 }
 
@@ -1489,12 +1510,12 @@ impl BenchmarkModule for StorageMixed {
                 "measured_reps": params.measured_reps,
             }),
         );
-        let mount = fixture.stable_mount();
+        let mount = fixture.stable_mount().map(|m| bind_to_inventory(m, params));
         // Always trust fstatfs for the memory guard, including when procfs is
         // unavailable. Withhold a device claim after an observed mount change.
         let filesystem = fixture
             .memory_filesystem
-            .or_else(|| mount.map(|m| m.filesystem.as_str()))
+            .or_else(|| mount.as_ref().map(|m| m.filesystem.as_str()))
             .unwrap_or("unknown");
         if let Some(warning) = storage_warning(fixture.direct, filesystem) {
             reporter.warn(warning.clone());
@@ -1566,6 +1587,7 @@ mod tests {
                 ..Default::default()
             },
             scratch_dir: Some(scratch.0.clone()),
+            scratch_disks: Default::default(),
         }
     }
 
@@ -2000,6 +2022,50 @@ mod tests {
                     assert!(seeds.insert(stream_seed(5, phase, attempt, worker)));
                 }
             }
+        }
+    }
+
+    fn partition(capacity: u64) -> ScratchMount {
+        serde_json::from_value(serde_json::json!({
+            "filesystem":"ext4", "mount_options":["relatime","rw"], "super_options":["rw"],
+            "device":{"name":"vda","disk_bytes":8_u64 << 30,"partition":1,
+                      "start_bytes":1 << 20,"size_bytes":capacity}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn partition_capacity_is_an_upper_bound_on_available_space() {
+        for (fixture, required) in [(292_u64 << 20, 2340_u64 << 20), (512 << 20, 4096 << 20)] {
+            assert_eq!(
+                bind_extent(partition(required), fixture),
+                partition(required)
+            );
+            let small = partition(required - 512);
+            assert_eq!(bind_extent(small.clone(), fixture), small.without_device());
+        }
+    }
+
+    #[test]
+    fn a_hotplug_or_inventory_gap_cannot_create_an_inconsistent_bundle() {
+        let mount = partition(4 << 30);
+        let disk = ("vda".to_string(), 8_u64 << 30);
+        let valid = [disk.clone(), ("vdb".into(), disk.1)];
+        let bind = |disks: &[(String, u64)]| {
+            let mut params = ModuleParams::for_profile(Profile::Quick);
+            params.scratch_disks = disks.into();
+            bind_to_inventory(mount.clone(), &params)
+        };
+        assert_eq!(bind(&valid), mount);
+        for devices in [
+            vec![],
+            vec![("vdb".into(), disk.1)],
+            vec![("vda".into(), 0)],
+            vec![("vda".into(), disk.1 / 2)],
+            vec![disk.clone(), disk.clone()],
+            vec![disk.clone(), ("vda".into(), 1)],
+        ] {
+            assert_eq!(bind(&devices), mount.clone().without_device());
         }
     }
 

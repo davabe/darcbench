@@ -497,6 +497,19 @@ pub(in crate::evidence) fn scratch_mount(
             .ok_or(invalid);
     }
     let mount = ScratchMount::deserialize(raw).map_err(|_| invalid)?;
+    if let Some(capacity) = mount.extent_bytes() {
+        let fixture = module
+            .context
+            .get("plan")
+            .and_then(|plan| plan.get("fixture_bytes"))
+            .and_then(Value::as_u64)
+            .ok_or(BAD_PLAN)?;
+        // Available space cannot exceed the size of a bound extent. This
+        // is necessary, and does not establish actual free space at setup.
+        if fixture > capacity / 8 || fixture > capacity.saturating_sub(2048 * MIB) {
+            return Err(invalid);
+        }
+    }
     // Explicit nulls distinguish a probe without a device from a malformed
     // producer that failed to record the field at all.
     if mount.filesystem != fs

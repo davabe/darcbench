@@ -1564,6 +1564,7 @@ mod tests {
                 free_scratch_bytes: None,
             },
             scratch_dir: None,
+            scratch_disks: Default::default(),
         }
     }
 

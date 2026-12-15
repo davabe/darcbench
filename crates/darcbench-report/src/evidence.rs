@@ -331,7 +331,13 @@ pub(crate) fn comparison_coverage(
             };
             let target = io_validation::storage::scratch_mount(module).map_err(|_| invalid())?;
             if let Some(mount) = target.filter(|m| m.has_device()) {
-                if !mount.matches_inventory(&bundle.environment.storage.devices) {
+                let disks = bundle
+                    .environment
+                    .storage
+                    .devices
+                    .iter()
+                    .map(|d| (d.name.as_str(), d.size_bytes));
+                if !mount.matches_inventory(disks) {
                     return Err(invalid());
                 }
             } else {
@@ -3622,6 +3628,25 @@ pub(crate) mod io_tests {
             check_bundle(&bad, None).unwrap_err().field,
             "context.scratch_mount"
         );
+    }
+
+    #[test]
+    fn the_partition_itself_must_fit_the_fixture_and_required_free_space() {
+        let check = |bytes| {
+            let mut b = quick_bundle(bound_storage(100));
+            let m = &mut b.modules[0];
+            assert_eq!(m.context["plan"]["fixture_bytes"], 512 << 20);
+            let device = &mut m.context.get_mut("scratch_mount").unwrap()["device"];
+            device["partition"] = json!(1);
+            device["start_bytes"] = json!(1 << 20);
+            device["size_bytes"] = json!(bytes);
+            check_bundle(&b, None).map(|_| ())
+        };
+        let required = 4_u64 << 30;
+        check(required).unwrap();
+        for bytes in [512, 512 << 20, required - 512] {
+            assert_eq!(check(bytes).unwrap_err().field, "context.scratch_mount");
+        }
     }
 
     #[test]
