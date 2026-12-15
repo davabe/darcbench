@@ -13,7 +13,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import type { CategoryScore, PreflightCompleted, RiskClass } from './types';
 import { metricId, type LogLine, type MetricRow, type TelemetryPoint } from './useRunStream';
-import { formatMeasurement } from './format';
+import { formatMeasurements } from './format';
 
 /**
  * Whether this dashboard may spend anything on decoration right now.
@@ -434,6 +434,7 @@ export function MetricTable({ metrics }: { metrics: MetricRow[] }) {
             {metrics.map((metric) => {
               const { summary } = metric;
               const cv = summary?.cv ?? null;
+              const [value, low, high] = formatMeasurements(metric.value, ...(summary?.ci95 ?? []));
               return (
                 <tr key={metricId(metric)}>
                   <td><code>{metric.module}</code></td>
@@ -442,16 +443,14 @@ export function MetricTable({ metrics }: { metrics: MetricRow[] }) {
                     <code>{metric.key}</code>
                     {!summary && <span className="pill">live</span>}
                   </td>
-                  <td className="num">{formatMeasurement(metric.value)}</td>
+                  <td className="num">{value}</td>
                   <td>{metric.unit}</td>
                   <td className="num">{summary?.n ?? '—'}</td>
                   <td className="num">
                     {cv === null ? '—' : `${(cv * 100).toFixed(1)}%`}
                   </td>
                   <td className="num">
-                    {summary?.ci95
-                      ? `${formatMeasurement(summary.ci95[0])} – ${formatMeasurement(summary.ci95[1])}`
-                      : '—'}
+                    {summary?.ci95 ? `${low} – ${high}` : '—'}
                   </td>
                 </tr>
               );

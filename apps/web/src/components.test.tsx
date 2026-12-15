@@ -11,6 +11,16 @@ describe('MetricTable', () => {
     expect(screen.getByText('No measurements yet.')).toBeTruthy();
   });
 
+  it('preserves the ordering of a narrow median interval across a scale change', () => {
+    const m = metric('probe', 1.00001);
+    render(<MetricTable metrics={[{
+      ...m, module: 'clock', cycle: 0,
+      summary: { ...m.summary, min: 0.99999, max: 1.00002, ci95: [0.99999, 1.00002] },
+    }]} />);
+    expect(screen.getByText('1.00001')).toBeTruthy();
+    expect(screen.getByText('0.99999 – 1.00002')).toBeTruthy();
+  });
+
   it('shows module, cycle and precision without classifying stability from CV alone', () => {
     render(
       <MetricTable
@@ -26,7 +36,7 @@ describe('MetricTable', () => {
     expect(within(row('live.one')).getByText('live')).toBeTruthy();
     expect(screen.getAllByText('startup.cold')).toHaveLength(2);
     expect(within(row('runtime.php')).getByText('0')).toBeTruthy();
-    expect(within(row('runtime.php')).getByText('1.00e-5')).toBeTruthy();
+    expect(within(row('runtime.php')).getByText('1.000e-5')).toBeTruthy();
     expect(within(row('20.0%')).getByText('1')).toBeTruthy();
     expect(screen.getByText('20.0%').className).not.toContain('alert');
     expect(screen.getByText(/descriptive for adaptive sampling/)).toBeTruthy();

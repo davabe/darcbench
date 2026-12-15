@@ -625,16 +625,8 @@ fn format_elapsed(elapsed: Duration) -> String {
 /// second in the same table, so a fixed precision is wrong at one end or the
 /// other.
 fn format_value(value: f64) -> String {
-    let magnitude = value.abs();
-    if magnitude >= 100_000.0 {
-        format!("{value:.0}")
-    } else if magnitude >= 1000.0 {
-        format!("{value:.1}")
-    } else if magnitude >= 1.0 {
-        format!("{value:.2}")
-    } else {
-        format!("{value:.4}")
-    }
+    let [text] = darcbench_report::measurement::format_row([value]);
+    text
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -1598,7 +1590,8 @@ mod tests {
 
     #[test]
     fn values_are_formatted_at_a_readable_precision_across_the_whole_range() {
-        assert_eq!(format_value(0.00123), "0.0012");
+        assert_eq!(format_value(0.00123), "0.001230");
+        assert_eq!(format_value(0.00001), "1.000e-5");
         assert_eq!(format_value(12.5), "12.50");
         assert_eq!(format_value(1234.5), "1234.5");
         assert_eq!(format_value(1_234_567.0), "1234567");

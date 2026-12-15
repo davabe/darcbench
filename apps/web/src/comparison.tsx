@@ -41,7 +41,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from './api';
 import type { ComparedRun, MetricDelta, RunComparison, RunListEntry, RunState, WebOffer } from './types';
-import { formatMeasurement } from './format';
+import { formatMeasurements } from './format';
 
 /**
  * Run states that can appear in the picker.
@@ -176,7 +176,10 @@ function ChangeCell({ reading }: { reading: ChangeReading }) {
 }
 
 interface ComparisonTally {
-  readonly rows: readonly (MetricDelta & { readonly reading: ChangeReading | null })[];
+  readonly rows: readonly (MetricDelta & {
+    readonly reading: ChangeReading | null;
+    readonly values: readonly string[];
+  })[];
   readonly better: number;
   readonly worse: number;
   readonly unchanged: number;
@@ -190,6 +193,7 @@ function tally(metrics: MetricDelta[], comparable: boolean): ComparisonTally {
   const rows = metrics
     .map((metric) => ({
       ...metric,
+      values: formatMeasurements(metric.baseline, metric.candidate),
       reading: comparable && metric.change_available ? readChange(metric.ratio) : null,
     }))
     .sort((a, b) => {
@@ -397,8 +401,8 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
                     {row.module}/{row.metric_key}
                   </code>
                 </td>
-                <td className="num">{formatMeasurement(row.baseline)}</td>
-                <td className="num">{formatMeasurement(row.candidate)}</td>
+                <td className="num">{row.values[0]}</td>
+                <td className="num">{row.values[1]}</td>
                 <td className="num">
                   {row.reading ? <ChangeCell reading={row.reading} /> : '—'}
                 </td>

@@ -517,13 +517,20 @@ pub fn render(bundle: &Bundle) -> String {
             status = module.status,
         ));
         for metric in &module.metrics {
+            let (lo, hi) = metric.summary.ci95.unwrap_or((metric.value, metric.value));
+            let [value, min, max, low, high] = crate::measurement::format_row([
+                metric.value,
+                metric.summary.min,
+                metric.summary.max,
+                lo,
+                hi,
+            ]);
             html.push_str(&format!(
-                "<tr><td>{key}</td><td class=\"num\">{value:.2}</td><td>{unit}</td>\
+                "<tr><td>{key}</td><td class=\"num\">{value}</td><td>{unit}</td>\
                  <td class=\"num\">{n}</td><td class=\"num\">{cv}</td>\
-                 <td class=\"num\">{min:.2}</td><td class=\"num\">{max:.2}</td>\
+                 <td class=\"num\">{min}</td><td class=\"num\">{max}</td>\
                  <td class=\"num\">{ci}</td><td>{evidence}</td></tr>",
                 key = escape(&metric.key),
-                value = metric.value,
                 unit = escape(&metric.unit),
                 n = metric.summary.n,
                 cv = metric
@@ -531,12 +538,10 @@ pub fn render(bundle: &Bundle) -> String {
                     .cv
                     .map(|v| format!("{:.1}%", v * 100.0))
                     .unwrap_or_else(|| "-".into()),
-                min = metric.summary.min,
-                max = metric.summary.max,
                 ci = metric
                     .summary
                     .ci95
-                    .map(|(lo, hi)| format!("{lo:.3} - {hi:.3}"))
+                    .map(|_| format!("{low} - {high}"))
                     .unwrap_or_else(|| "-".into()),
                 evidence = if metric.samples.is_empty() {
                     "Summary only"
@@ -1346,6 +1351,28 @@ mod tests {
         assert!(html.contains("<td>web.static</td>"));
         assert!(html.contains("&lt;test&gt;"));
         assert!(!html.contains("<test>"));
+    }
+
+    #[test]
+    fn tiny_positive_medians_and_narrow_ranges_remain_visible() {
+        let mut b = historical();
+        let m = &mut b.modules[0].metrics[0];
+        m.key = "small.positive".into();
+        m.unit = "ms".into();
+        m.value = 0.004;
+        m.summary = darcbench_protocol::stats::summarize(&[0.004; 7]).unwrap();
+        let html = render(&b);
+        assert!(html.contains(r#"small.positive</td><td class="num">0.004000</td><td>ms"#));
+        assert!(html.contains("0.004000 - 0.004000"));
+        let m = &mut b.modules[0].metrics[0];
+        m.value = 1.00001;
+        m.summary = darcbench_protocol::stats::summarize(&[
+            1.0, 1.0, 1.0, 1.00001, 1.00002, 1.00002, 1.00002,
+        ])
+        .unwrap();
+        let html = render(&b);
+        assert!(html.contains("1.00000 - 1.00002"));
+        assert!(html.contains(r#"small.positive</td><td class="num">1.00001</td>"#));
     }
 
     #[test]

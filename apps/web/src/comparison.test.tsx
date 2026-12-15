@@ -241,8 +241,15 @@ describe('a comparison', () => {
 
     const table = screen.getByRole('table');
     expect(within(table).getAllByText('0.4100')).toHaveLength(2);
-    expect(within(table).getAllByText('12400')).toHaveLength(2);
-    expect(within(table).getAllByText('1.50e-5')).toHaveLength(2);
+    expect(within(table).getAllByText('12400.0')).toHaveLength(2);
+    expect(within(table).getAllByText('1.500e-5')).toHaveLength(2);
+  });
+
+  it('keeps the raw difference visible when ordinary rounding would hide it', async () => {
+    await compareWith(comparison({ metrics: [delta('tight', 1.003, 1, 1.003)] }));
+    const row = within(screen.getByRole('table')).getAllByRole('row')[1]!;
+    expect(row.textContent).toContain('+0.3%');
+    expect(within(row).getByText('1.003')).toBeTruthy();
   });
 
   it('states why two runs are not directly comparable, above the numbers', async () => {

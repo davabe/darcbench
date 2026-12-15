@@ -1175,10 +1175,12 @@ fn compare(
         .metrics
         .iter()
         .map(|delta| {
+            let [baseline, candidate] =
+                darcbench_report::measurement::format_row([delta.baseline, delta.candidate]);
             (
                 format!("{}/{}", delta.module, delta.metric_key),
-                format!("{:.3}", delta.baseline),
-                format!("{:.3}", delta.candidate),
+                baseline,
+                candidate,
             )
         })
         .collect();
