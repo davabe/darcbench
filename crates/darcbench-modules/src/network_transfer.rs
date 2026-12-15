@@ -2370,6 +2370,73 @@ mod tests {
     }
 
     #[test]
+    fn mixed_download_families_withhold_only_the_affected_series() {
+        let mut b = simulated_bundle(0);
+        let unstable = |b: &darcbench_report::Bundle| {
+            let diagnostics = darcbench_report::performance_diagnostics(b);
+            diagnostics
+                .metrics
+                .into_iter()
+                .filter(|m| !m.consistent_series)
+                .map(|m| {
+                    assert!(m.retention.is_none());
+                    m.key
+                })
+                .collect::<Vec<_>>()
+        };
+        let ctx = &mut b.modules[0].context;
+        ctx.get_mut("download_attempts").unwrap()["download.multi"][0]["streams"][0]["ipv6"] =
+            true.into();
+        assert!(accepts(&b));
+        assert!(unstable(&b).is_empty(), "warm-ups did not contribute");
+        b.modules[0].context.get_mut("download_attempts").unwrap()["download.multi"][3]
+            ["streams"][1]["ipv6"] = true.into();
+        assert!(accepts(&b));
+        assert_eq!(unstable(&b), ["network.transfer/download.multi"]);
+    }
+
+    #[test]
+    fn changing_probe_composition_cannot_masquerade_as_short_retention() {
+        let mut b = simulated_bundle(0);
+        // The mock gives all paths equal phase times within a repetition.
+        // Removing a responder changes the population without changing any
+        // summary or byte count. A failed probe may consume a response.
+        b.modules[0].context.get_mut("latency_attempts").unwrap()[2]["paths"][2] =
+            serde_json::Value::Null;
+        b.modules[0]
+            .context
+            .insert("probe_failures".into(), 1.into());
+        let paths = vec![
+            vec![1., 2., 3., 4., 5.],
+            vec![1., 2., 3., 4., 5.],
+            vec![1., 3., 4., 5.],
+            vec![1., 2., 3., 4., 5.],
+        ];
+        let jitter = b.modules[0]
+            .metrics
+            .iter_mut()
+            .find(|m| m.key == TCP_JITTER.key)
+            .unwrap();
+        jitter.summary = path_jitter(&paths).unwrap();
+        jitter.value = jitter.summary.median;
+        assert!(accepts(&b));
+        let diagnostics = darcbench_report::performance_diagnostics(&b);
+        let unresolved: Vec<_> = diagnostics
+            .metrics
+            .iter()
+            .filter(|m| !m.consistent_series)
+            .map(|m| m.key.as_str())
+            .collect();
+        assert_eq!(
+            unresolved,
+            [
+                "network.transfer/dns_resolve.mean",
+                "network.transfer/tcp_connect.mean"
+            ]
+        );
+    }
+
+    #[test]
     fn network_evidence_requires_the_declared_path_order_and_address_families() {
         let b = simulated_bundle(0);
         let mut reordered = b.clone();

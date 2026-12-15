@@ -2,6 +2,8 @@
 //! this reconstruction independent of the network client. A change to these
 //! bounds or to the meaning of a stream requires a new workload version.
 
+pub(crate) mod paths;
+
 use super::contracts::withheld;
 use darcbench_protocol::{
     stats::{metric_outlier_indices, summarize},
@@ -43,8 +45,7 @@ struct Path {
     connect_ms: f64,
     tls_ms: f64,
     ttfb_ms: f64,
-    #[serde(rename = "ipv6")]
-    _ipv6: bool,
+    ipv6: bool,
 }
 
 #[derive(Deserialize)]
@@ -61,8 +62,7 @@ struct Stream {
     start_ns: u64,
     end_ns: u64,
     truncated: bool,
-    #[serde(rename = "ipv6")]
-    _ipv6: bool,
+    ipv6: bool,
 }
 
 // Do not allow a relabelled endpoint to inherit another route's timings.

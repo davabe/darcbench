@@ -6,6 +6,7 @@ mod cache;
 mod deployment;
 mod memory;
 mod network_v3;
+pub use network_v3::paths::{measured_network_paths, NetworkPath};
 mod oltp;
 mod sandbox;
 pub(crate) mod stream;
@@ -36,6 +37,8 @@ pub struct EvidenceCounts {
     pub unresolved_storage_tails: usize,
     /// Distinct Valkey PING metric keys reported as zero.
     pub unresolved_cache_latencies: usize,
+    /// Network metrics with no stable measured endpoint and IP family set.
+    pub unresolved_network_paths: usize,
     /// Failed or cancelled attempts, irrespective of workload version.
     pub incomplete_modules: usize,
     /// Explicitly skipped modules and unstarted slots in an interrupted pass.
@@ -57,6 +60,7 @@ impl EvidenceCounts {
             && self.changed_comparability_modules == 0
             && self.unresolved_storage_tails == 0
             && self.unresolved_cache_latencies == 0
+            && self.unresolved_network_paths == 0
     }
 }
 
@@ -121,6 +125,7 @@ pub(crate) fn check_bundle(
     counts.changed_comparability_modules = coverage.changed.len();
     counts.unresolved_storage_tails = coverage.unresolved_tails.len();
     counts.unresolved_cache_latencies = coverage.unresolved_cache.len();
+    counts.unresolved_network_paths = coverage.unresolved_network.len();
     let width = bundle.run.modules.len();
     if width != 0 {
         // A cancellation can arrive before the first module or immediately
@@ -143,6 +148,7 @@ pub(crate) struct ComparisonCoverage<'a> {
     pub changed: BTreeSet<&'a str>,
     pub unresolved_tails: BTreeSet<&'static str>,
     pub unresolved_cache: BTreeSet<&'static str>,
+    pub unresolved_network: BTreeSet<&'static str>,
 }
 
 pub(crate) const STORAGE_TAIL_KEYS: [(&str, &str); 2] = [
@@ -206,6 +212,11 @@ pub(crate) fn comparison_coverage(
         coverage
             .unresolved_cache
             .extend(unresolved_cache_latencies(module));
+        coverage.unresolved_network.extend(
+            measured_network_paths(module)
+                .into_iter()
+                .filter_map(|(key, paths)| paths.is_none().then_some(key)),
+        );
         let binding = if comparability_keys(id, &module.module.version).is_some() {
             crate::bundle::bound_comparability_record(module, &bundle.meta, &environment)
         } else {

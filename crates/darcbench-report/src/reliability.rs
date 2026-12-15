@@ -438,6 +438,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             && c.incomplete.is_empty()
             && c.unresolved_tails.is_empty()
             && c.unresolved_cache.is_empty()
+            && c.unresolved_network.is_empty()
     });
     // One sum in the scorer's stable key order keeps this linear in the
     // number of metrics. Hold the observed module basket and windows fixed.
@@ -462,6 +463,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 && (!across_cycles || !c.incomplete.contains(id))
                 && !(id == "storage.mixed" && c.unresolved_tails.contains(metric.key.as_str()))
                 && !(id == "database.cache" && c.unresolved_cache.contains(metric.key.as_str()))
+                && !(id == "network.transfer" && c.unresolved_network.contains(metric.key.as_str()))
         }) && anchor.is_none_or(|a| a.direction == metric.direction)
             && entries.iter().all(|(m, k)| {
                 m.module.version == first.module.version
