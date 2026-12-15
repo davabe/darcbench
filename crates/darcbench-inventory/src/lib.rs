@@ -25,6 +25,7 @@ pub mod telemetry;
 
 use serde::{Deserialize, Serialize};
 
+pub use cgroup::sandbox::{ContainerCgroup, ContainerLimits};
 pub use redact::{RedactionPolicy, Sensitive};
 pub use telemetry::{TelemetrySampler, TelemetrySnapshot};
 

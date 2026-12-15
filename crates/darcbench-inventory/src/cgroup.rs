@@ -7,6 +7,8 @@
 use std::io::{self, BufRead};
 use std::path::{Component, Path, PathBuf};
 
+pub(crate) mod sandbox;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Version {
     V1,
@@ -84,7 +86,12 @@ fn invalid() -> io::Error {
 
 impl Layout {
     fn current() -> io::Result<Self> {
-        let membership = std::fs::read_to_string("/proc/self/cgroup")?;
+        Self::for_membership(std::fs::read_to_string("/proc/self/cgroup")?)
+    }
+
+    // Even for a service in a separate mount namespace, resolve the
+    // membership against our mounts. Never follow paths through its root.
+    fn for_membership(membership: String) -> io::Result<Self> {
         let file = std::fs::File::open("/proc/self/mountinfo")?;
         let mut reader = io::BufReader::new(file);
         let mut buf = Vec::new();
