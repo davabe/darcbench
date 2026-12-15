@@ -12,18 +12,12 @@
 //! The `endurance` profile answers that by repeating its whole module set in
 //! **cycles** until a duration target elapses. This module compares the cycles.
 //!
-//! # Retention is drift; the coefficient of variation is noise
+//! # Two time scales
 //!
-//! Those are different findings and the model keeps them apart deliberately.
-//!
-//! Variation *within* a cycle is measurement noise - scheduler jitter, a
-//! background daemon, the observer itself - and it feeds the stability
-//! multiplier. Variation *across* cycles that points in one direction is not
-//! noise: it is the machine getting slower, and averaging it into a CV would
-//! report a machine that halved at minute forty as merely "unstable". A reader
-//! told a machine is unstable will re-run it on a quieter host. A reader told a
-//! machine retains 55% of its opening throughput has learned what they are
-//! buying.
+//! The stability multiplier uses variation within cycles. Retention compares
+//! the performance observed in two groups of cycles. A change can occur on
+//! either scale. Neither statistic identifies its cause or establishes a
+//! long-term steady state.
 //!
 //! Pooling would also punish the same fact twice: once through the stability
 //! multiplier and once through this score.
@@ -46,7 +40,7 @@ use serde::{Deserialize, Serialize};
 /// Two, because retention is a comparison.
 pub const MIN_CYCLES_FOR_RETENTION: usize = 2;
 
-/// Retention at or below which a run is reported as having declined.
+/// Retention strictly below this value is reported as a decline.
 ///
 /// 0.95 rather than 1.0 because a few per cent between the start and end of an
 /// hour is ordinary: ambient temperature moves, a log rotates, the page cache
@@ -90,13 +84,11 @@ impl SustainedOutcome {
     }
 }
 
-/// Cycle indices that ran the full module set, in ascending order.
+/// Cycle indices containing the scoring model's observed module set, in order.
 ///
-/// A cycle interrupted by cancellation has fewer modules in it, and comparing a
-/// partial cycle with a complete one would report the missing modules as a
-/// collapse. Completeness is judged against the first cycle, which is the only
-/// one guaranteed to have been given the whole set.
-fn complete_cycles(modules: &[ModuleResult]) -> Vec<u32> {
+/// This can differ from coverage of the requested plan. A module which
+/// never completed or degraded is absent from the observed set.
+pub fn complete_cycles(modules: &[ModuleResult]) -> Vec<u32> {
     let mut by_cycle: BTreeMap<u32, BTreeSet<&str>> = BTreeMap::new();
     // What a complete cycle looks like: every module that produced a scoreable
     // result in *any* cycle.
@@ -135,6 +127,12 @@ fn complete_cycles(modules: &[ModuleResult]) -> Vec<u32> {
         .filter(|(_, present)| *present == expected)
         .map(|(cycle, _)| cycle)
         .collect()
+}
+
+/// Number of complete cycles in each endpoint window. Callers first check
+/// that there are at least [`MIN_CYCLES_FOR_RETENTION`] complete cycles.
+pub fn retention_window_width(complete_count: usize) -> usize {
+    (complete_count / 3).max(1)
 }
 
 /// The cycle whose measurements should be scored.
@@ -202,7 +200,7 @@ pub fn analyse(modules: &[ModuleResult]) -> Option<SustainedOutcome> {
     // hostage to whichever background task happened to wake up during cycle 0.
     // This is the same window `storage.mixed` already uses for its steady-state
     // ratio, kept identical on purpose.
-    let window = (cycles.len() / 3).max(1);
+    let window = retention_window_width(cycles.len());
     let opening: BTreeSet<u32> = cycles.iter().take(window).copied().collect();
     let closing: BTreeSet<u32> = cycles.iter().rev().take(window).copied().collect();
 
@@ -469,6 +467,46 @@ mod tests {
         );
         assert!((outcome.retention - 1.0).abs() < 1e-9);
         assert_eq!(scoring_cycle(&modules), 2);
+    }
+
+    #[test]
+    fn recording_cancelled_attempts_preserves_the_completed_cycle_score() {
+        let mut modules: Vec<_> = (0..3)
+            .map(|cycle| {
+                result(
+                    "cpu.mixed",
+                    cycle,
+                    &[("a", 100., Direction::HigherIsBetter)],
+                )
+            })
+            .collect();
+        let reference = analyse(&modules);
+        let mut aborted = result("cpu.mixed", 3, &[]);
+        aborted.status = ModuleStatus::Cancelled;
+        modules.push(aborted);
+        assert_eq!(analyse(&modules), reference);
+        assert_eq!(scoring_cycle(&modules), 2);
+        assert_eq!(complete_cycles(&modules), [0, 1, 2]);
+
+        // An additional, never-completed module has no result in the
+        // observed basket, even where its cancellation is recorded.
+        let mut unseen = result("memory.bandwidth", 2, &[]);
+        unseen.status = ModuleStatus::Cancelled;
+        modules.push(unseen);
+        assert_eq!(analyse(&modules), reference);
+        assert_eq!(complete_cycles(&modules), [0, 1, 2]);
+
+        // Once it produced data, omitting that module in cycle 2 matters.
+        for cycle in 0..2 {
+            modules.push(result(
+                "memory.bandwidth",
+                cycle,
+                &[("b", 200., Direction::HigherIsBetter)],
+            ));
+        }
+        assert_eq!(complete_cycles(&modules), [0, 1]);
+        assert_eq!(scoring_cycle(&modules), 1);
+        assert_eq!(analyse(&modules).unwrap().retention, 1.0);
     }
 
     /// A module that stumbles once must not discard every cycle that worked.

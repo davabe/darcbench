@@ -57,12 +57,44 @@ impl Profile {
         }
     }
 
-    /// Whether runs of this profile are eligible for the public leaderboard.
-    ///
-    /// `Custom` never is: a user-selected module subset is not comparable with
-    /// anything, and letting it onto a leaderboard is the single easiest way to
-    /// game a benchmark suite.
-    /// Whether a run of this profile may claim a comparable total score.
+    /// Ordered default plans for the first signed workload-profile contract.
+    /// A change to the membership or order needs a new contract so that an
+    /// independent reader can still replay this one.
+    pub const fn module_ids_v1(self) -> &'static [&'static str] {
+        match self {
+            Self::Custom => &[],
+            Self::WebOnly => &["web.static", "php.runtime", "node.runtime"],
+            Self::ReadOnly => &["cpu.mixed", "memory.bandwidth"],
+            // Repeating a transfer would multiply the per-run traffic budget.
+            Self::Quick | Self::Endurance => &["cpu.mixed", "memory.bandwidth", "storage.mixed"],
+            // Standard requires neither an installed interpreter nor a daemon.
+            Self::Standard => &[
+                "cpu.mixed",
+                "memory.bandwidth",
+                "storage.mixed",
+                "network.transfer",
+                "web.static",
+            ],
+            // Run installed interpreters after the self-contained workloads,
+            // then isolated services and finally the daemon-side image build.
+            Self::Deep => &[
+                "cpu.mixed",
+                "memory.bandwidth",
+                "storage.mixed",
+                "network.transfer",
+                "web.static",
+                "php.runtime",
+                "node.runtime",
+                "database.oltp",
+                "database.cache",
+                "wordpress.site",
+                "deployment.container",
+            ],
+        }
+    }
+
+    /// Whether the profile itself permits ranking. A comparable total also
+    /// requires full category coverage and the validation and calibration gates.
     ///
     /// `ReadOnly` is deliberately excluded alongside `Custom`. It exists so an
     /// operator can measure a machine they are unwilling to write to, which is
@@ -257,7 +289,8 @@ pub struct RunSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<crate::Timestamp>,
     pub modules: Vec<ModuleId>,
-    /// Fraction in `[0, 1]`. Derived from completed modules, not from time.
+    /// Fraction of planned modules completed in the current or last pass.
+    /// Degraded attempts count. An interrupted pass can finish below 1.
     pub progress: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_score: Option<f64>,

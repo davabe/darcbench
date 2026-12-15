@@ -47,8 +47,8 @@ pub struct ReferencePoint {
     /// Value DARC-REF-1 achieves, in the metric's own unit.
     pub value: f64,
     pub direction: Direction,
-    /// Relative weight inside its module. Weights need not sum to 1; they are
-    /// normalised at aggregation time.
+    /// Relative weight in its category and, when present, its facet.
+    /// Normalised over the contributing metrics at aggregation time.
     pub weight: f64,
     pub category: CategoryKey,
     /// Optional sub-aggregate this metric feeds, e.g. `single_core`.
@@ -123,42 +123,23 @@ fn latency_point(
     }
 }
 
-/// The provisional DARC-REF-1 anchors shipped with the current scoring model.
-///
-/// Only modules this build actually implements are populated: inventing anchors
-/// for a module that does not exist yet would be fabricated data, and a test
-/// below forbids it. Anchors are added in the same change that adds a module.
+/// Provisional anchors used by the current build.
 pub fn provisional_reference() -> ReferenceProfile {
+    reference_dbs_0_2_0_dev()
+}
+
+/// Frozen provisional inputs. A new calibration needs its own profile.
+pub(crate) fn reference_dbs_0_2_0_dev() -> ReferenceProfile {
     let mut points = BTreeMap::new();
 
     // --- cpu.mixed -------------------------------------------------------
-    // Single-thread anchors: one core of DARC-REF-1 at its sustained boost.
-    //
-    // These are provisional and, as of the first field corpus, demonstrably
-    // incoherent with each other. Three unrelated hosts measured every anchored
-    // metric; if the anchors agreed, each host's measured/anchor ratios would
-    // cluster around one number - the machine being that much faster or slower
-    // than the reference. They span 76x, 94x and 20x within a single host.
-    // `crypto_sha256.multi` reads 0.09x of what the rest of the same machine
-    // says, `integer_sort.single` 4.06x, and those factors repeat across all
-    // three hosts - which makes it a statement about the anchors, not about the
-    // machines. See `docs/FIELD-EVIDENCE.md`.
-    //
-    // Two consequences, kept apart because their fixes differ:
-    //
-    // `integer_sort.single` at 24 Melem/s and `float_matmul.single` at 4800
-    // MFLOP/s look simply too low, and calibration against real DARC-REF-1
-    // hardware is what corrects them. That is the ordinary uncalibrated gap.
-    //
-    // `crypto_sha256` is not that. Its anchor was set on a CPU with the SHA
-    // extensions, and a CPU without them hashes ~7x slower whatever else it is
-    // worth. Re-measuring the anchor on real DARC-REF-1 hardware will not
-    // change that, because DARC-REF-1's Ryzen 7 7700 has them too: the ~7x step
-    // survives calibration and lands on every pre-Ice-Lake Intel part. Whether
-    // one instruction should carry that much of Compute is a question about the
-    // metric's weight, not about the number below, and it is on the roadmap as
-    // one. `cpu.mixed` now records `isa_dispatch` in its context so a reader can
-    // see which path ran.
+    // These provisional anchors have no physical calibration. Ratios to
+    // different anchors spread widely even within one host. The signed
+    // corpus cannot identify how much of that spread is caused by the
+    // anchor, hardware acceleration, or other workload-specific behaviour.
+    // A sevenfold SHA change is a sensitivity scenario. The recorded
+    // instruction set describes eligibility, not a trace of the code path.
+    // See docs/experiments/2026-12-15-cpu-evidence.md.
     points.insert(
         "cpu.mixed/crypto_sha256.single".into(),
         point(1_900.0, 1.0, CategoryKey::Compute, Some(Facet::SingleCore)),
@@ -341,13 +322,9 @@ pub fn provisional_reference() -> ReferenceProfile {
     // latency anchors assume a major CDN edge a few milliseconds away, which is
     // what a European datacenter actually has.
     //
-    // Note what these anchors are *not*: they are not a measure of the
-    // internet. They describe how well a machine reaches a nearby major edge.
-    // `docs/PRODUCT-BIBLE.md` caps the whole Network category at 8% of the
-    // total for exactly this reason - "a 10 Gbit/s port must not buy a good
-    // score for a machine with a slow disk" - so the weights below only
-    // distribute that 8%.
-    //
+    // These anchors describe a particular path to the test provider. The
+    // nominal category weight is 0.08, renormalised over observed categories.
+    // The weakest category may also set the total's upper bound.
     // **Only throughput is scored.** The latency metrics are still measured and
     // still published; they are simply not anchored, so they land in
     // `ScoreCard::unreferenced_metrics` - reported, and not part of any score.
@@ -811,24 +788,10 @@ pub fn provisional_reference() -> ReferenceProfile {
     }
 }
 
-/// The anchors as `dbs/0.1.0-dev` shipped them.
-///
-/// Expressed as the difference from the current set rather than a second copy
-/// of it. A duplicated table of fifty-odd anchors would drift from this one
-/// within a release, and the thing worth reading here is precisely *what
-/// changed between the two models* - which a diff shows and a copy hides.
-///
-/// It exists because a verifier that cannot reproduce a model it once published
-/// cannot check any bundle produced by it. The corpus in `corpus/2026-08/` was
-/// signed under this model; without this function every one of those bundles
-/// would fail score recomputation the moment the model moved, and the evidence
-/// they exist to provide would evaporate.
-///
-/// What `dbs/0.2.0-dev` changed: the five `network.transfer` latency metrics
-/// are no longer anchored, so they are reported and not scored. See the
-/// reasoning beside the network anchors above.
+/// The old model adds five latency anchors to the fixed 0.2.0 table.
+/// Both complete profiles are pinned to exports of the pre-RC build.
 pub fn reference_dbs_0_1_0_dev() -> ReferenceProfile {
-    let mut profile = provisional_reference();
+    let mut profile = reference_dbs_0_2_0_dev();
     profile.points.insert(
         "network.transfer/ttfb.mean".into(),
         latency_point(25.0, 1.0, CategoryKey::Network, None),

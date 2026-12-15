@@ -1,0 +1,176 @@
+//! Inputs exported from e614bed1d67f33d979c2171b608f39e9b5e30b25, before the
+//! release candidate. Add a fixture for a new model. Preserve the old inputs.
+#![allow(clippy::unwrap_used)]
+
+use darcbench_protocol::{
+    metrics::ModuleStatus, stats::summarize, Direction, Metric, ModuleId, ModuleRef, ModuleResult,
+    Profile, Timestamp,
+};
+use darcbench_scoring::{model::CompositeKey, CategoryKey, ScoringModel, REFERENCE_ANCHOR};
+use serde_json::{json, Value};
+
+const FROZEN: [&str; 2] = [
+    include_str!("fixtures/dbs-0.1.0-dev.json"),
+    include_str!("fixtures/dbs-0.2.0-dev.json"),
+];
+
+fn frozen(input: &str) -> ScoringModel {
+    serde_json::from_value(serde_json::from_str::<Value>(input).unwrap()["model"].take()).unwrap()
+}
+
+#[test]
+fn published_parameters_and_anchors_are_immutable() {
+    for (input, count) in FROZEN.into_iter().zip([85, 80]) {
+        let expected: Value = serde_json::from_str(input).unwrap();
+        let model = frozen(input);
+        assert_eq!(model.reference.points.len(), count);
+        assert_eq!(
+            ScoringModel::for_version(&model.version).as_ref(),
+            Some(&model)
+        );
+        let categories: Vec<_> = CategoryKey::ALL
+            .into_iter()
+            .map(|c| json!([c.key(), c.label(), c.standard_weight()]))
+            .collect();
+        let composites: Vec<_> = CompositeKey::ALL
+            .into_iter()
+            .map(|c| json!([c.key(), c.label(), c.weights()]))
+            .collect();
+        assert_eq!(expected["categories"], json!(categories));
+        assert_eq!(expected["composites"], json!(composites));
+        assert_eq!(expected["anchor"], REFERENCE_ANCHOR);
+        assert_eq!(
+            expected["required"],
+            json!(CategoryKey::required_for_standard_total())
+        );
+    }
+}
+
+/// A synthetic arithmetic fixture. Two identical observations fix variance at zero.
+/// It has no evidentiary value as a benchmark run.
+fn at_reference(
+    model: &ScoringModel,
+    profile: Profile,
+    change: impl Fn(&str) -> f64,
+) -> Vec<ModuleResult> {
+    let now = Timestamp::now();
+    profile
+        .module_ids_v1()
+        .iter()
+        .map(|id| {
+            let mut metrics = vec![];
+            for (full, point) in &model.reference.points {
+                let (owner, key) = full.split_once('/').unwrap();
+                if owner != *id {
+                    continue;
+                }
+                let value = match point.direction {
+                    Direction::HigherIsBetter => point.value * change(full),
+                    Direction::LowerIsBetter => point.value / change(full),
+                };
+                metrics.push(Metric {
+                    key: key.to_owned(),
+                    label: key.to_owned(),
+                    unit: "synthetic".into(),
+                    direction: point.direction,
+                    value,
+                    summary: summarize(&[value, value]).unwrap(),
+                    samples: vec![],
+                    outliers: vec![],
+                    measures_dispersion: false,
+                    tail_quantile: false,
+                });
+            }
+            ModuleResult {
+                module: ModuleRef {
+                    id: ModuleId::new(id).unwrap(),
+                    version: "1.0.0".into(),
+                },
+                status: ModuleStatus::Completed,
+                cycle: 0,
+                started_at: now,
+                finished_at: now,
+                duration_ms: 0.,
+                metrics,
+                warnings: vec![],
+                error: None,
+                context: Default::default(),
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn every_anchor_has_its_expected_local_effect_in_both_models() {
+    for input in FROZEN {
+        let reference = frozen(input);
+        let model = ScoringModel::for_version(&reference.version).unwrap();
+        let p = Profile::Deep;
+        for (key, point) in &reference.reference.points {
+            let modules = at_reference(&reference, p, |name| if name == key { 1.1 } else { 1.0 });
+            let card = model.score_run(p, &modules);
+            assert_eq!(card.categories.len(), 7);
+            assert!(!card.weak_link_applied);
+            assert_eq!(card.stability_multiplier, 1.0);
+            let all: f64 = reference
+                .reference
+                .points
+                .values()
+                .filter(|other| other.category == point.category)
+                .map(|other| other.weight)
+                .sum();
+            let ratio = 1.1_f64.powf(point.weight / all);
+            let category = card.category(point.category).unwrap();
+            let total = card.total.unwrap();
+            assert!((category - 1000.0 * ratio).abs() < 1e-9, "{key}");
+            assert!(
+                (total - 1000.0 * ratio.powf(point.category.standard_weight())).abs() < 1e-9,
+                "{key}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sha_sensitivity_depends_on_category_coverage_and_efficiency_repeats_compute() {
+    let model = frozen(FROZEN[1]);
+    for (profile, weight) in [
+        (Profile::Quick, 0.58),
+        (Profile::Standard, 0.84),
+        (Profile::Deep, 1.0),
+    ] {
+        let modules = at_reference(&model, profile, |key| {
+            if key.starts_with("cpu.mixed/crypto_sha256.") {
+                7.0
+            } else {
+                1.0
+            }
+        });
+        let card = model.score_run(profile, &modules);
+        let compute = card.category(CategoryKey::Compute).unwrap();
+        assert!((card.efficiency_score.unwrap() - compute).abs() < 1e-9);
+        assert!((compute - 1000.0 * 7_f64.powf(0.2)).abs() < 1e-9);
+        assert!((card.total.unwrap() - 1000.0 * 7_f64.powf(0.2 * 0.26 / weight)).abs() < 1e-9);
+        assert!((card.categories.iter().map(|c| c.weight).sum::<f64>() - weight).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn network_can_set_the_entire_cap_despite_its_small_nominal_weight() {
+    let model = frozen(FROZEN[1]);
+    for (factor, capped) in [(2.0_f64, false), (0.1, true)] {
+        let modules = at_reference(&model, Profile::Standard, |key| {
+            if key.starts_with("network.transfer/") {
+                factor
+            } else {
+                1.0
+            }
+        });
+        let card = model.score_run(Profile::Standard, &modules);
+        assert!((card.uncapped_total.unwrap() - 1000.0 * factor.powf(0.08 / 0.84)).abs() < 1e-9);
+        assert_eq!(card.weak_link_applied, capped);
+        if capped {
+            assert!((card.total.unwrap() - 400.0).abs() < 1e-9);
+        }
+    }
+}
