@@ -115,6 +115,24 @@ pub(crate) struct IndexedRun {
     pub(crate) modules: Vec<String>,
 }
 
+impl IndexedRun {
+    /// Shared CLI and API projection of a freshly verified comparison side.
+    pub(crate) fn comparison_summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "run_id": self.run_id,
+            "profile": self.profile,
+            "workload_profile": self.workload_profile,
+            "cycle_target_minutes": self.cycle_target_minutes,
+            "uncalibrated": self.uncalibrated,
+            "finished_at": self.finished_at,
+            "total_score": self.total_score,
+            "total_is_standard": self.total_is_standard,
+            "scoring_model": self.scoring_model,
+            "result_state": self.result_state,
+        })
+    }
+}
+
 /// One metric compared across two runs.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MetricDelta {
@@ -143,8 +161,8 @@ pub(crate) struct Comparison {
     /// failed, or a version whose metric set changed - is the more interesting
     /// finding.
     pub(crate) unmatched: Vec<String>,
-    /// True when the two runs disagree about anything that makes their numbers
-    /// non-comparable. The comparison is still produced; it is labelled.
+    /// True only when both runs pass every comparison check. The raw
+    /// measurements remain available even when this is false.
     pub(crate) comparable: bool,
     pub(crate) comparability_status: ComparabilityStatus,
     pub(crate) incomparable_reasons: Vec<String>,
@@ -493,6 +511,18 @@ impl RunIndex {
     /// [`Self::record`], additionally stamping the row with the identity of the
     /// file it came from so [`Self::reconcile`] can detect it going stale.
     fn record_with_source(&self, bundle: &Bundle, source: Option<&Path>) -> Result<(), IndexError> {
+        self.record_as(bundle, source, bundle.verdict.state)
+    }
+
+    // The persistent history mirrors the file for reconciliation and
+    // retention. The temporary comparison index uses the independent
+    // verdict while keeping the original bytes, signature and digest.
+    fn record_as(
+        &self,
+        bundle: &Bundle,
+        source: Option<&Path>,
+        result_state: ResultState,
+    ) -> Result<(), IndexError> {
         let (bundle_size, bundle_mtime) = source.map_or((0, 0), file_identity);
         // A missing or poisoned index is not a failed run: the bundle is
         // already on disk, and `reconcile` picks it up on the next start.
@@ -530,7 +560,7 @@ impl RunIndex {
                 run_id,
                 bundle.run.profile.as_str(),
                 format!("{:?}", bundle.run.state),
-                result_state_key(bundle.verdict.state),
+                result_state_key(result_state),
                 bundle.run.started_at.to_rfc3339(),
                 bundle.run.finished_at.to_rfc3339(),
                 bundle.run.duration_ms,
@@ -749,7 +779,12 @@ impl RunIndex {
                     "The {side} includes degraded or incomplete modules."
                 ));
             }
-            pair.record_with_source(&bundle, None)?;
+            if bundle.verdict.state == ResultState::Invalid
+                && validation.verdict.state != ResultState::Invalid
+            {
+                problems.push(format!("The {side} was marked invalid at the source."));
+            }
+            pair.record_as(&bundle, None, validation.verdict.state)?;
         }
         let mut comparison = pair.compare(baseline.as_str(), candidate.as_str())?;
         if let Some(view) = &mut comparison {
@@ -1474,10 +1509,12 @@ fn comparability_gaps(baseline: &IndexedRun, candidate: &IndexedRun) -> Vec<Stri
     }) {
         gaps.push("At least one run was interrupted or invalid.".into());
     }
-    if [baseline, candidate]
-        .iter()
-        .any(|run| run.profile == "custom" || run.result_state == ResultState::Custom)
-    {
+    if [baseline, candidate].iter().any(|run| {
+        run.profile
+            .parse::<darcbench_protocol::Profile>()
+            .is_ok_and(|p| !p.is_standard())
+            || run.result_state == ResultState::Custom
+    }) {
         gaps.push("A custom profile has no standard comparison contract.".into());
     }
     if baseline.build_target != candidate.build_target {
@@ -1829,6 +1866,52 @@ mod tests {
             );
             assert_eq!(result.metrics.len(), 1);
         }
+    }
+
+    #[test]
+    fn a_signed_claim_cannot_promote_a_read_only_comparison() {
+        let mut b: Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        // Reuse the historical observations. Change the experiment, sign
+        // it ourselves and deliberately claim a more permissive verdict.
+        b.run.run_id = RunId::try_new().unwrap();
+        b.run.profile = Profile::ReadOnly;
+        b.modules.retain(|m| {
+            Profile::ReadOnly
+                .module_ids_v1()
+                .contains(&m.module.id.as_str())
+        });
+        b.run.modules = b.modules.iter().map(|m| m.module.clone()).collect();
+        b.run.environment_digest = b.environment.performance_digest();
+        b.scores = darcbench_scoring::ScoringModel::current().score_run(b.run.profile, &b.modules);
+        b.verdict.state = ResultState::SelfReported;
+        b.sign(&AgentKey::generate().unwrap()).unwrap();
+        let outcome = darcbench_report::verify_offline(&b);
+        assert_eq!(outcome.verdict.state, ResultState::Custom, "{outcome:?}");
+        assert_eq!(outcome.signature_valid, Some(true));
+        assert_eq!(outcome.recomputation_matched, Some(true));
+
+        let id = &b.run.run_id;
+        let root = std::env::temp_dir().join(id.as_str());
+        let runs = root.join("runs");
+        crate::config::prepare_state_dir(&root).unwrap();
+        crate::config::create_private_directory(&runs).unwrap();
+        let dir = runs.join(id.as_str());
+        crate::config::create_private_directory(&dir).unwrap();
+        crate::artifacts::write_new(&dir.join("bundle.json"), &serde_json::to_vec(&b).unwrap())
+            .unwrap();
+        let view = RunIndex::compare_saved(&runs, id, id).unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(view.baseline.result_state, ResultState::Custom);
+        assert_eq!(view.candidate.result_state, ResultState::Custom);
+        assert_eq!(view.baseline.bundle_digest, b.digest().unwrap());
+        assert!(view
+            .incomparable_reasons
+            .iter()
+            .any(|r| r.contains("custom profile")));
+        assert!(!view.comparable);
     }
 
     #[test]

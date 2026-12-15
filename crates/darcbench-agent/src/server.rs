@@ -625,24 +625,8 @@ async fn compare_runs(
     };
 
     Ok(Json(serde_json::json!({
-        "baseline": {
-            "run_id": comparison.baseline.run_id,
-            "profile": comparison.baseline.profile,
-            "workload_profile": comparison.baseline.workload_profile,
-            "cycle_target_minutes": comparison.baseline.cycle_target_minutes,
-            "uncalibrated": comparison.baseline.uncalibrated,
-            "finished_at": comparison.baseline.finished_at,
-            "total_score": comparison.baseline.total_score,
-        },
-        "candidate": {
-            "run_id": comparison.candidate.run_id,
-            "profile": comparison.candidate.profile,
-            "workload_profile": comparison.candidate.workload_profile,
-            "cycle_target_minutes": comparison.candidate.cycle_target_minutes,
-            "uncalibrated": comparison.candidate.uncalibrated,
-            "finished_at": comparison.candidate.finished_at,
-            "total_score": comparison.candidate.total_score,
-        },
+        "baseline": comparison.baseline.comparison_summary(),
+        "candidate": comparison.candidate.comparison_summary(),
         "comparable": comparison.comparable,
         "comparability_status": comparison.comparability_status.as_str(),
         "incomparable_reasons": comparison.incomparable_reasons,

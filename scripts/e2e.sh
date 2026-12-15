@@ -705,9 +705,14 @@ else:
 echo
 echo "Run index"
 "$BIN" status --json > "$STATE/status.json"
+"$BIN" status --no-color > "$STATE/status.txt"
 pycheck "the index lists runs written by processes that have exited" "
 import json
 runs=json.load(open('$STATE/status.json'))['runs']
+text=open('$STATE/status.txt').read()
+assert 'MODEL' in text and 'SAVED STATE' in text and '█' not in text
+assert all(r['scoring_model'] in text for r in runs)
+assert 'provisional' in text
 assert len(runs) >= 2, f'expected the quick and endurance runs, got {len(runs)}'
 ids=[r['run_id'] for r in runs]
 assert len(set(ids))==len(ids), 'a run must appear once'
@@ -735,6 +740,8 @@ try "the index is a file under the state directory" test -f "$DARCBENCH_HOME/ind
 # the phase below, and shadowing it silently pointed every later curl at a run id.
 INDEX_A="$(sed -n 1p "$STATE/ids.txt")"; INDEX_B="$(sed -n 2p "$STATE/ids.txt")"
 "$BIN" compare "$INDEX_A" "$INDEX_B" --json > "$STATE/compare.json"
+"$BIN" compare "$INDEX_A" "$INDEX_B" --no-color > "$STATE/compare.txt"
+curl -q -fsS -H "@$STATE/auth" "$B/api/v1/runs/$INDEX_A/compare/$INDEX_B" > "$STATE/compare-api.json"
 pycheck "comparison is direction-adjusted and names what it could not match" "
 import json
 c=json.load(open('$STATE/compare.json'))
@@ -749,6 +756,29 @@ for m in c['metrics']:
     assert m['unit'], m
 # The quick run measured memory and storage too; the endurance run did not.
 assert c['unmatched'], 'metrics only one run has must be named, not dropped'
+"
+pycheck "comparison shows verified context and withholds incompatible percentage changes" "
+import json
+cli=json.load(open('$STATE/compare.json'))
+api=json.load(open('$STATE/compare-api.json'))
+text=open('$STATE/compare.txt').read()
+assert api['comparability_status']==cli['comparability_status']=='incomparable'
+assert 'NOT COMPARABLE' in text and 'n/a' in text
+for key in ('incomparable_reasons','comparability_unknown_reasons'):
+    assert cli[key]==api[key]
+    assert all(reason in text for reason in cli[key])
+for side in ('baseline','candidate'):
+    info=api[side]
+    assert info==cli[side+'_info'] and info['run_id']==cli[side]
+    assert info['scoring_model'] in text and info['uncalibrated']
+    assert info['result_state'] in ('partial','self_reported','custom'), info
+assert api['candidate']['result_state']=='custom' and api['candidate']['cycle_target_minutes']==2
+for row in text.splitlines():
+    if 'cpu.mixed/' in row and 'n/a' in row:
+        assert '%' not in row
+        break
+else:
+    raise AssertionError('no raw CPU comparison')
 "
 if "$BIN" compare "$INDEX_A" run_00000000000000000000000000000000 --json > /dev/null 2>&1; then
   bad "comparing an unknown run must fail"

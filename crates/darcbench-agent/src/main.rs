@@ -936,49 +936,40 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
         );
         return Ok(0);
     }
-    // The bar is scaled against the best total on screen, not against an
-    // absolute ceiling. Scores are uncalibrated development output with no
-    // meaningful maximum, so a bar drawn against a made-up 1000 would imply a
-    // scale the model does not have. Relative to the listed runs it says only
-    // what it can: how these compare with each other.
-    let best = runs
-        .iter()
-        .filter_map(|run| run.total_score)
-        .filter(|score| score.is_finite() && *score > 0.0)
-        .fold(0.0f64, f64::max);
-
+    // Cached rows can span different models, categories and verdicts. A
+    // relative bar would silently normalize them to a common maximum.
     println!(
         "{}",
         style.dim(&format!(
-            "{:<38} {:<26} {:>8}  {:<12} {}",
-            "RUN", "FINISHED", "TOTAL", "STATE", ""
+            "{:<38} {:<26} {:>8}  {:<12} {:<12} MODEL",
+            "RUN", "FINISHED", "TOTAL", "SAVED STATE", "PROFILE"
         ))
     );
     for run in &runs {
         let state = format!("{:?}", run.result_state);
         let coloured_state = match run.result_state {
             darcbench_protocol::ResultState::Invalid => style.red(&state),
-            darcbench_protocol::ResultState::Local
-            | darcbench_protocol::ResultState::SelfReported => style.dim(&state),
-            _ => style.green(&state),
+            darcbench_protocol::ResultState::Partial | darcbench_protocol::ResultState::Custom => {
+                style.yellow(&state)
+            }
+            _ => style.dim(&state),
         };
         let padded_state = cli::pad(&coloured_state, &state, 12);
 
-        let bar = match run.total_score {
-            Some(score) if best > 0.0 && score.is_finite() && score > 0.0 => {
-                let filled = ((score / best) * 16.0).round().clamp(0.0, 16.0) as usize;
-                style.cyan(&"\u{2588}".repeat(filled))
-            }
-            _ => String::new(),
-        };
-
         println!(
-            "{:<38} {:<26} {:>8}  {padded_state} {bar}",
+            "{:<38} {:<26} {:>8}  {padded_state} {:<12} {}{}",
             run.run_id,
             run.finished_at.to_rfc3339(),
             run.total_score
                 .map(|v| format!("{v:.0}"))
                 .unwrap_or_else(|| "-".into()),
+            run.profile,
+            run.scoring_model,
+            if run.uncalibrated {
+                " (provisional)"
+            } else {
+                ""
+            },
         );
     }
     Ok(0)
@@ -1021,6 +1012,8 @@ fn compare(
             serde_json::to_string(&serde_json::json!({
                 "baseline": comparison.baseline.run_id,
                 "candidate": comparison.candidate.run_id,
+                "baseline_info": comparison.baseline.comparison_summary(),
+                "candidate_info": comparison.candidate.comparison_summary(),
                 "uncalibrated": comparison.baseline.uncalibrated || comparison.candidate.uncalibrated,
                 "comparable": comparison.comparable,
                 "comparability_status": comparison.comparability_status.as_str(),
@@ -1047,22 +1040,22 @@ fn compare(
     println!();
     println!("  {}  {}", brand(style), style.dim("compare"));
     println!();
-    println!(
-        "    {} {}",
-        style.dim("baseline "),
-        comparison.baseline.run_id
-    );
-    println!(
-        "    {} {}",
-        style.dim("candidate"),
-        comparison.candidate.run_id
-    );
+    for (side, run) in [
+        ("baseline ", &comparison.baseline),
+        ("candidate", &comparison.candidate),
+    ] {
+        println!(
+            "    {} {}  {}  {}  {:?}",
+            style.dim(side),
+            run.run_id,
+            run.profile,
+            run.scoring_model,
+            run.result_state
+        );
+    }
     println!();
 
-    // Comparability first, and as a badge, because it governs whether anything
-    // below may be quoted. Two runs from different machines still produce a
-    // full table of tidy percentages, and the only thing standing between that
-    // table and a false claim is this line being read.
+    // Show the evidence decision before displaying either measurement.
     match comparison.comparability_status {
         index::ComparabilityStatus::Comparable => println!(
             "  {} {}",
@@ -1085,10 +1078,10 @@ fn compare(
                 style.yellow(&style.invert(" COMPARABILITY UNKNOWN ")),
                 style.dim("the bundles do not contain enough signed evidence")
             );
-            for reason in &comparison.comparability_unknown_reasons {
-                println!("    {} {reason}", style.yellow("·"));
-            }
         }
+    }
+    for reason in &comparison.comparability_unknown_reasons {
+        println!("    {} {reason}", style.yellow("·"));
     }
 
     if comparison.baseline.uncalibrated || comparison.candidate.uncalibrated {
@@ -1097,8 +1090,6 @@ fn compare(
             style.yellow("Provisional scores. At least one result uses an uncalibrated model.")
         );
     }
-    // The totals, which the JSON output has always carried and this one did
-    // not. It is the first number anyone wants from a comparison.
     let total = |score: Option<f64>| {
         score
             .map(|value| format!("{value:.0}"))
@@ -1106,14 +1097,15 @@ fn compare(
     };
     println!();
     println!(
-        "  {} {} {} {}",
-        style.dim("total"),
+        "  {} {}    {} {}",
+        style.dim("baseline total"),
         total(comparison.baseline.total_score),
-        style.dim("->"),
-        style.bold(&total(comparison.candidate.total_score))
+        style.dim("candidate total"),
+        total(comparison.candidate.total_score)
     );
 
     println!();
+
     // Column widths are measured from the rows about to be printed, not fixed.
     // A `{:<34}` name column does not truncate - it just stops padding - so a
     // metric whose key runs past the width pushed its own value columns right
@@ -1150,20 +1142,17 @@ fn compare(
     );
 
     for (delta, (name, baseline, candidate)) in comparison.metrics.iter().zip(&rows) {
-        // Rendered as a percentage change rather than a bare ratio because
-        // "+12%" is read correctly by everyone and "1.12" is not.
-        //
-        // `ratio` is direction-adjusted upstream - above 1.0 always means
-        // better, including for a lower-is-better metric like latency - so
-        // green for positive is correct here and would not be if this did its
-        // own arithmetic on the raw values. See `index::MetricDelta::ratio`.
+        // Keep the raw values visible. Present a direction-adjusted change
+        // only for comparable measurements. Colour conveys sign alone.
         let change = (delta.ratio - 1.0) * 100.0;
-        let text = format!("{change:+.1}%");
-        // Sign only. This says which way the number moved, not that the move
-        // is larger than the run-to-run noise: a comparison of two runs has no
-        // confidence interval to make that claim from, and colouring one in
-        // would be inventing a significance test.
-        let painted = if change > 0.05 {
+        let text = if comparison.comparable && change.is_finite() {
+            format!("{change:+.1}%")
+        } else {
+            "n/a".to_owned()
+        };
+        let painted = if !comparison.comparable || !change.is_finite() {
+            style.dim(&text)
+        } else if change > 0.05 {
             style.green(&text)
         } else if change < -0.05 {
             style.red(&text)
