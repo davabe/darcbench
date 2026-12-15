@@ -168,11 +168,10 @@ const IMAGE_KEY: &str = "postgres";
 
 /// Database and superuser the sandbox is created with.
 ///
-/// The password belongs only to this test database. Its container has a
+/// The runtime generates a private password for this database. Its container has a
 /// private loopback interface and publishes no host ports.
 const DB_USER: &str = "darcbench";
 const DB_NAME: &str = "darcbench";
-const DB_PASSWORD: &str = "darcbench";
 
 /// Scale factor for the generated dataset.
 ///
@@ -827,14 +826,10 @@ impl BenchmarkModule for DatabaseOltp {
         let runtime = Runtime::discover(reporter).map_err(not_measured)?;
         runtime.ensure_image_present(image).map_err(not_measured)?;
 
+        // Leave durability at the pinned image defaults.
         let env = vec![
             format!("POSTGRES_USER={DB_USER}"),
-            format!("POSTGRES_PASSWORD={DB_PASSWORD}"),
             format!("POSTGRES_DB={DB_NAME}"),
-            // Durability is left at the image defaults. See the module docs:
-            // a benchmark that turned fsync off would publish a number no
-            // production system can reproduce.
-            format!("PGPASSWORD={DB_PASSWORD}"),
         ];
         let sandbox = Sandbox::launch(&runtime, image, runtime.id(), &env).map_err(not_measured)?;
 

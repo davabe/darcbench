@@ -66,7 +66,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::runtime_exec::{self, ExecError, Interpreter};
+use crate::runtime_exec::{self, ContainerClient, ExecError, Interpreter};
+
+mod credentials;
+use credentials::Credentials;
 
 /// Container runtimes this agent will execute, in preference order.
 ///
@@ -504,6 +507,7 @@ impl Image {
 /// existing directory, even if the random identifier were to collide.
 struct Session {
     id: String,
+    credentials: Credentials,
     home: PathBuf,
     // Shared by all sandboxes. A later successful removal cannot discharge
     // an earlier failure or reopen admission for this invocation.
@@ -514,8 +518,12 @@ struct Session {
 impl Session {
     fn create() -> std::io::Result<Self> {
         let mut bytes = [0u8; 16];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        let mut entropy = std::fs::File::open("/dev/urandom")?;
+        entropy.read_exact(&mut bytes)?;
         let id = hex::encode(bytes);
+        let (mut application, mut root) = ([0; 16], [0; 16]);
+        entropy.read_exact(&mut application)?;
+        entropy.read_exact(&mut root)?;
         let parent = Path::new("/tmp");
         let metadata = std::fs::symlink_metadata(parent)?;
         if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o1000 == 0 {
@@ -528,6 +536,7 @@ impl Session {
         std::fs::DirBuilder::new().mode(0o700).create(&home)?;
         Ok(Self {
             id,
+            credentials: Credentials::new(&application, &root),
             home,
             cleanup_failure: OnceLock::new(),
             image_pending: AtomicBool::new(false),
@@ -584,6 +593,8 @@ pub enum ContainerError {
     Cleanup(String),
     #[error("publishing a service on loopback requires a verified Docker Engine version of at least 28.0.0. Older engines can expose the service to other hosts on the local network")]
     UnsafeLoopback,
+    #[error("database passwords must come from the private service environment")]
+    PrivateEnvironment,
     #[error("the container started but published no loopback port for {port}/tcp")]
     NoPort { port: u16 },
     #[error(
@@ -722,7 +733,7 @@ impl<'a> Runtime<'a> {
         args: &[&str],
         timeout: Duration,
     ) -> Result<runtime_exec::Output, ContainerError> {
-        self.invoke(args, None, timeout, Some(self.reporter))
+        self.invoke(args, None, timeout, Some(self.reporter), None)
     }
 
     fn invoke(
@@ -731,6 +742,7 @@ impl<'a> Runtime<'a> {
         input: Option<&[u8]>,
         timeout: Duration,
         reporter: Option<&dyn ModuleReporter>,
+        image: Option<&Image>,
     ) -> Result<runtime_exec::Output, ContainerError> {
         // The only calls without a reporter are the bounded inspections and
         // removals needed to release resources, even during cancellation.
@@ -751,18 +763,28 @@ impl<'a> Runtime<'a> {
         };
         let mut command = vec![local];
         command.extend_from_slice(args);
-        runtime_exec::run_container(
+        let credentials = image
+            .map(|image| self.session.credentials.environment(image))
+            .unwrap_or_default();
+        let mut output = runtime_exec::run_container(
             &self.exec,
             &command,
             input,
             timeout,
             reporter,
-            &self.session.home,
+            ContainerClient {
+                home: &self.session.home,
+                credentials: &credentials,
+            },
         )
         .map_err(|source| ContainerError::Exec {
             runtime: self.name(),
             source,
-        })
+        })?;
+        // A service can repeat a password during startup or in later logs.
+        self.session.credentials.redact(&mut output.stdout);
+        self.session.credentials.redact(&mut output.stderr);
+        Ok(output)
     }
 
     pub(crate) fn id(&self) -> &str {
@@ -835,7 +857,7 @@ impl<'a> Runtime<'a> {
 
     // Cleanup remains bounded but is never skipped because of cancellation.
     fn cleanup(&self, args: &[&str]) -> Option<runtime_exec::Output> {
-        self.invoke(args, None, CONTROL_TIMEOUT, None).ok()
+        self.invoke(args, None, CONTROL_TIMEOUT, None, None).ok()
     }
 
     fn remove(&self, args: &[&str], failure: &'static str) -> bool {
@@ -1056,12 +1078,19 @@ impl<'a> Runtime<'a> {
         timeout: Duration,
     ) -> Result<runtime_exec::Output, ContainerError> {
         let reference = image.reference()?;
+        Credentials::check_public(options.env)?;
         let name = container_name(run_id, image.key);
         let args = ephemeral_run_args(image, self.id(), reference, &name, argv, options);
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
 
         self.admit_work()?;
-        let result = self.invoke(&borrowed, options.stdin, timeout, Some(self.reporter));
+        let result = self.invoke(
+            &borrowed,
+            options.stdin,
+            timeout,
+            Some(self.reporter),
+            Some(image),
+        );
         if !result.as_ref().is_ok_and(|output| output.succeeded()) {
             self.remove_container(&name, None);
             if self.session.cleanup_failure.get().is_some() {
@@ -1069,7 +1098,11 @@ impl<'a> Runtime<'a> {
                     Err(error) => error,
                     Ok(output) => ContainerError::Start {
                         runtime: self.name(),
-                        detail: first_line(&output.stderr),
+                        detail: if options.stdin.is_some() {
+                            "command with private input failed".into()
+                        } else {
+                            first_line(&output.stderr)
+                        },
                     },
                 }));
             }
@@ -1339,6 +1372,7 @@ fn run_args(
         args.push("--env".into());
         args.push(pair.clone());
     }
+    Credentials::append_names(&mut args, image);
     // The image reference is last. It came from `Image::reference`, which
     // only yields a `&'static str` for a digest-pinned entry - so an unpinned
     // image cannot reach this line at all. Nothing a caller typed can appear
@@ -1468,6 +1502,7 @@ fn ephemeral_run_args(
         args.push("--env".into());
         args.push(pair.clone());
     }
+    Credentials::append_names(&mut args, image);
 
     args.push(reference.into());
     for argument in argv {
@@ -1559,6 +1594,7 @@ impl<'a> Sandbox<'a> {
     ) -> Result<Self, ContainerError> {
         // Before anything else, so an unpinned image never reaches a daemon.
         let reference = image.reference()?;
+        Credentials::check_public(options.env)?;
         if image.service_port != 0 {
             runtime.require_loopback()?;
         }
@@ -1567,7 +1603,13 @@ impl<'a> Sandbox<'a> {
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
 
         runtime.admit_work()?;
-        let started = runtime.control(&borrowed);
+        let started = runtime.invoke(
+            &borrowed,
+            None,
+            CONTROL_TIMEOUT,
+            Some(runtime.reporter),
+            Some(image),
+        );
         if !started
             .as_ref()
             .is_ok_and(|out| out.succeeded() && valid_id(out.stdout.trim()))
@@ -2408,6 +2450,14 @@ test "$HOME" = "$DOCKER_CONFIG"
 test "$HOME" = "$XDG_CONFIG_HOME"
 printf '%s\n' "$*" >> "$HOME/commands"
 shift
+if test -e "$HOME/echo-env"; then
+    if test "$1" = run; then
+        printf '%s/%s/%s/%s/%s\n' "${PGPASSWORD-}" "${POSTGRES_PASSWORD-}" "${MARIADB_PASSWORD-}" "${MARIADB_ROOT_PASSWORD-}" "${WORDPRESS_DB_PASSWORD-}"
+        printf '%s%s%s\n' "${PGPASSWORD-}" "${MARIADB_ROOT_PASSWORD-}" "${WORDPRESS_DB_PASSWORD-}" >&2
+        exit 0
+    fi
+    test -z "${PGPASSWORD-}${POSTGRES_PASSWORD-}${MARIADB_PASSWORD-}${MARIADB_ROOT_PASSWORD-}${WORDPRESS_DB_PASSWORD-}"
+fi
 id=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 owner=${HOME##*-}
 if test -e "$HOME/foreign"; then owner=other; fi
@@ -2502,6 +2552,88 @@ esac
             assert!(!log.contains(" pull "));
             assert!(!log.contains(" run "));
         }
+    }
+
+    #[test]
+    fn only_the_intended_service_receives_the_fixture_credentials() {
+        let reporter = StopReporter::default();
+        for engine in ["docker", "podman"] {
+            let (_dir, runtime) = simulated(engine, &reporter);
+            flag(&runtime, "echo-env");
+            let redacted = "[redacted]";
+            for (image, expected, variables) in [
+                (
+                    "mariadb",
+                    "//[redacted]/[redacted]/",
+                    &["MARIADB_PASSWORD", "MARIADB_ROOT_PASSWORD"][..],
+                ),
+                ("wordpress", "////[redacted]", &["WORDPRESS_DB_PASSWORD"]),
+                (
+                    "wordpress-cli",
+                    "////[redacted]",
+                    &["WORDPRESS_DB_PASSWORD"],
+                ),
+                (
+                    "postgres",
+                    "[redacted]/[redacted]///",
+                    &["POSTGRES_PASSWORD", "PGPASSWORD"],
+                ),
+                ("valkey", "////", &[]),
+                ("busybox", "////", &[]),
+            ] {
+                let image = Image::from_allow_list(image).unwrap();
+                let output = runtime
+                    .run_ephemeral_with(
+                        image,
+                        runtime.id(),
+                        &["true"],
+                        &Ephemeral::default(),
+                        CONTROL_TIMEOUT,
+                    )
+                    .unwrap();
+                assert!(output.succeeded());
+                assert!(output.stdout.trim() == expected);
+                assert!(output.stderr.trim() == if variables.is_empty() { "" } else { redacted });
+                let log = commands(&runtime);
+                let line = log.lines().last().unwrap();
+                assert_eq!(line.matches("--env ").count(), variables.len());
+                for key in variables {
+                    assert!(line.contains(&format!("--env {key} ")));
+                    assert!(!line.contains(&format!("{key}=")));
+                }
+                assert!(runtime
+                    .control(&["info", "--format", runtime.version_template()])
+                    .unwrap()
+                    .succeeded());
+            }
+        }
+    }
+
+    #[test]
+    fn launch_rejects_passwords_in_public_options_before_running_the_client() {
+        let reporter = StopReporter::default();
+        let (_dir, runtime) = simulated("docker", &reporter);
+        let database = Image::from_allow_list("mariadb").unwrap();
+        let env = ["MARIADB_ROOT_PASSWORD=sentinel".to_string()];
+        let before = commands(&runtime);
+        assert!(matches!(
+            Sandbox::launch(&runtime, database, runtime.id(), &env),
+            Err(ContainerError::PrivateEnvironment)
+        ));
+        assert!(matches!(
+            runtime.run_ephemeral_with(
+                database,
+                runtime.id(),
+                &["true"],
+                &Ephemeral {
+                    env: &env,
+                    ..Ephemeral::default()
+                },
+                CONTROL_TIMEOUT
+            ),
+            Err(ContainerError::PrivateEnvironment)
+        ));
+        assert_eq!(before, commands(&runtime));
     }
 
     #[test]

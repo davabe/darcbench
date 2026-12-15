@@ -116,12 +116,10 @@ const DB_IMAGE_KEY: &str = "mariadb";
 const WP_IMAGE_KEY: &str = "wordpress";
 const CLI_IMAGE_KEY: &str = "wordpress-cli";
 
-/// Fixture credentials only. MariaDB has no published host port. The WordPress
-/// administrator has a separate, random password because host loopback is shared.
+/// The runtime generates separate MariaDB root and application passwords.
+/// The WordPress administrator has its own password for the shared loopback.
 const DB_NAME: &str = "wordpress";
 const DB_USER: &str = "wordpress";
-const DB_PASSWORD: &str = "darcbench";
-const DB_ROOT_PASSWORD: &str = "darcbench";
 const ADMIN_USER: &str = "darcbench";
 
 /// Keep the password separate from the public run label and process arguments.
@@ -651,10 +649,9 @@ impl WordpressSite {
         reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
         let db_env = vec![
-            format!("MARIADB_ROOT_PASSWORD={DB_ROOT_PASSWORD}"),
+            "MARIADB_ROOT_HOST=localhost".into(),
             format!("MARIADB_DATABASE={DB_NAME}"),
             format!("MARIADB_USER={DB_USER}"),
-            format!("MARIADB_PASSWORD={DB_PASSWORD}"),
         ];
         let _database = Sandbox::launch_with(
             runtime,
@@ -673,7 +670,6 @@ impl WordpressSite {
         let wp_env = vec![
             format!("WORDPRESS_DB_HOST={}", images.database.key()),
             format!("WORDPRESS_DB_USER={DB_USER}"),
-            format!("WORDPRESS_DB_PASSWORD={DB_PASSWORD}"),
             format!("WORDPRESS_DB_NAME={DB_NAME}"),
             // WordPress's own refusal to make outbound HTTP requests. Without
             // it a core or plugin update check can land inside a measured

@@ -885,15 +885,21 @@ fn run_cancellable(
     )
 }
 
-/// Give the container CLI a private, empty configuration root even for
-/// cleanup calls, which must continue after benchmark cancellation.
+/// A container client inherits no operator settings. Only the credentials
+/// required by the specific service start belong in its environment.
+pub(crate) struct ContainerClient<'a> {
+    pub(crate) home: &'a Path,
+    pub(crate) credentials: &'a [(&'a str, &'a str)],
+}
+
+/// Cleanup keeps the same private configuration after cancellation.
 pub(crate) fn run_container(
     interpreter: &Interpreter,
     args: &[&str],
     input: Option<&[u8]>,
     timeout: Duration,
     reporter: Option<&dyn ModuleReporter>,
-    home: &Path,
+    client: ContainerClient<'_>,
 ) -> Result<Output, ExecError> {
     execute(
         interpreter,
@@ -901,7 +907,7 @@ pub(crate) fn run_container(
         input,
         timeout,
         reporter,
-        Some(home),
+        Some(client),
         None,
     )
 }
@@ -912,7 +918,7 @@ fn execute(
     input: Option<&[u8]>,
     timeout: Duration,
     reporter: Option<&dyn ModuleReporter>,
-    home: Option<&Path>,
+    client: Option<ContainerClient<'_>>,
     startup_waits: Option<&AtomicU8>,
 ) -> Result<Output, ExecError> {
     if reporter.is_some_and(ModuleReporter::is_cancelled) {
@@ -922,13 +928,15 @@ fn execute(
     let started = Instant::now();
 
     let mut command = Command::new(&interpreter.path);
-    let isolated = reporter.is_some() || home.is_some();
+    let isolated = reporter.is_some() || client.is_some();
     if isolated {
         command.process_group(0);
     }
     command.env_clear();
-    if let Some(home) = home {
+    if let Some(client) = client {
+        let home = client.home;
         command
+            .envs(client.credentials.iter().copied())
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home)
             .env("DOCKER_CONFIG", home)
@@ -1510,7 +1518,11 @@ mod tests {
             path: "/usr/bin/env".into(),
         };
         let home = Path::new("/private/container");
-        let output = run_container(&env, &[], None, Duration::from_secs(2), None, home).unwrap();
+        let client = ContainerClient {
+            home,
+            credentials: &[],
+        };
+        let output = run_container(&env, &[], None, Duration::from_secs(2), None, client).unwrap();
         let mut variables: Vec<_> = output.stdout.lines().collect();
         variables.sort_unstable();
         assert_eq!(
