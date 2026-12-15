@@ -12,7 +12,12 @@
 //! Frequency and temperature are point readings. CPU fractions and
 //! device rates require two consistent reads of cumulative counters.
 
+mod interpreter;
 mod io;
+
+#[cfg(test)]
+use interpreter::read_self_cpu_jiffies;
+pub use interpreter::InterpreterCpu;
 
 use std::path::{Path, PathBuf};
 
@@ -25,29 +30,13 @@ use crate::read_into;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
     pub cpu_busy_pct: f64,
-    /// Busy CPU time this process did not consume, as a percentage of the
-    /// machine's whole CPU capacity.
+    /// Residual busy share of whole-machine capacity. Machine and process
+    /// deltas both use USER_HZ ticks. The agent includes reaped children and
+    /// can track a single live PHP or Node interpreter through its supervisor.
     ///
-    /// This is the signal a benchmark needs and `cpu_busy_pct` cannot give: a
-    /// benchmark drives the machine to 100% busy by design, so total busy time
-    /// says nothing about whether anything *else* is competing for the CPU.
-    /// Subtracting this process's own consumption leaves exactly the
-    /// competition.
-    ///
-    /// Both terms come from the same clock-tick unit - `/proc/stat` counts the
-    /// machine in USER_HZ jiffies and `/proc/self/stat` counts this process's
-    /// threads in the same jiffies - so no conversion, and no assumption about
-    /// the value of USER_HZ, enters the calculation.
-    ///
-    /// Two limits are worth knowing. Kernel work done *on behalf of* this
-    /// process outside its own time accounting (softirq for the network module,
-    /// for instance) is charged here as external. Child processes the agent
-    /// spawns and reaps - `php.runtime` executes an interpreter, and its whole
-    /// workload runs in them - are *not*: they are counted as ours. And inside a container whose
-    /// `/proc` is not namespaced, `/proc/stat` describes the host, so this
-    /// figure includes other tenants - exactly as `cpu_busy_pct` already does.
-    /// Callers that act on the value rather than merely reporting it must take
-    /// the execution scope into account.
+    /// Software interrupts, untracked children, skew between reads and a host
+    /// procfs visible inside a container can all affect this estimate. It
+    /// cannot establish which workload or tenant caused the residual.
     #[serde(default)]
     pub cpu_external_busy_pct: f64,
     pub cpu_steal_pct: f64,
@@ -398,8 +387,14 @@ impl TelemetrySampler {
     /// The first call after construction cannot produce rates (there is no
     /// previous reading to subtract). CPU percentages are marked unavailable.
     pub fn sample(&mut self) -> TelemetrySnapshot {
+        self.sample_with_interpreter(&InterpreterCpu::default())
+    }
+
+    /// Include a supervised interpreter in the process CPU counter. Use
+    /// the same tracker throughout a run, including between invocations.
+    pub fn sample_with_interpreter(&mut self, interpreter: &InterpreterCpu) -> TelemetrySnapshot {
         // Keep the process and machine counter reads as close as possible.
-        let current_self_cpu = read_self_cpu_jiffies(&mut self.buffer);
+        let current_self_cpu = interpreter.read(&mut self.buffer);
         let totals = read_cpu_totals(&mut self.buffer);
         let mut snapshot = self.cpu.sample(totals, current_self_cpu);
         snapshot.cgroup_cpu = self.sample_cgroup();
@@ -634,52 +629,6 @@ fn read_cpu_totals(buffer: &mut String) -> Option<CpuTotals> {
     })
 }
 
-/// This process's cumulative user+system time, in the same USER_HZ jiffies
-/// `/proc/stat` uses.
-///
-/// `utime` and `stime` are summed over every thread in the process, which is
-/// what makes the machine-minus-self subtraction hold for a benchmark that runs
-/// its workloads on a thread pool.
-///
-/// **Reaped children are included**, via `cutime`/`cstime`. They were excluded
-/// on the grounds that no module forks - true when this was written, and false
-/// the moment `php.runtime` shipped. A module that measures an interpreter by
-/// executing it does all of its work in child processes, so excluding them made
-/// the runtime load ceiling see the benchmark's own workload as somebody else's
-/// and degrade every single run.
-///
-/// The kernel only folds a child's time into these fields when it is *reaped*,
-/// so the attribution arrives in one lump at `wait()` rather than as the child
-/// runs. That makes a single sample understate external load and the next one
-/// overstate it. Both are absorbed by the guard's twenty-consecutive-sample
-/// requirement, and the direction of the residual error is toward *under*
-/// reporting contention - the safe one for a guard that stops runs.
-fn read_self_cpu_jiffies(buffer: &mut String) -> Option<u64> {
-    if !read_into("/proc/self/stat", buffer) {
-        return None;
-    }
-    // The `comm` field is the executable name in parentheses and may itself
-    // contain spaces and parentheses, so field 3 onwards is found from the
-    // *last* `)`, never by splitting the whole line on whitespace.
-    let after_comm = &buffer[buffer.rfind(')')? + 1..];
-    let mut fields = after_comm.split_whitespace();
-    // state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt
-    // are fields 3..=13; then utime 14, stime 15, cutime 16, cstime 17.
-    let utime: u64 = fields.nth(11)?.parse().ok()?;
-    let stime: u64 = fields.next()?.parse().ok()?;
-    // Children's fields are signed in the kernel's own format and can be
-    // negative in exotic cases, which parse as an error here and are treated as
-    // zero rather than as a wrapped enormous number.
-    let cutime: u64 = fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let cstime: u64 = fields.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    Some(
-        utime
-            .saturating_add(stime)
-            .saturating_add(cutime)
-            .saturating_add(cstime),
-    )
-}
-
 /// Reads the `some ... avg10=` value from a PSI file.
 fn read_psi(path: &str, buffer: &mut String) -> Option<f64> {
     if !read_into(path, buffer) {
@@ -697,6 +646,71 @@ fn read_psi(path: &str, buffer: &mut String) -> Option<f64> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interpreter_time_is_charged_in_the_interval_where_it_was_spent() {
+        // Every interval has 100 ticks, 80 busy, 60 for the benchmark.
+        // In the third interval wait(2) transfers 180 ticks to the agent.
+        let mut cpu = CpuAccounting::default();
+        let mut residuals = Vec::new();
+        let tracker = InterpreterCpu::default();
+        for (i, (parent, live)) in [(10, None), (10, Some(60)), (10, Some(120)), (190, None)]
+            .into_iter()
+            .enumerate()
+        {
+            if i == 1 {
+                tracker.started(42);
+            } else if i == 3 {
+                tracker.reaping();
+                tracker.finished();
+            }
+            let current = tracker.total(|pid| match pid {
+                None => Some(parent),
+                Some(42) => live,
+                _ => panic!("an unrelated PID was read"),
+            });
+            let snapshot = cpu.sample(
+                Some(CpuTotals {
+                    total: (i as u64 + 1) * 100,
+                    idle: i as u64 * 20,
+                    ..Default::default()
+                }),
+                current,
+            );
+            if i > 0 {
+                assert!(!snapshot.cpu_external_unavailable, "{live:?}");
+                residuals.push(snapshot.cpu_external_busy_pct);
+            }
+        }
+        assert_eq!(residuals, [20.0, 20.0, 20.0]);
+    }
+
+    #[test]
+    fn a_missing_interpreter_tick_cannot_reset_the_residual_to_zero_on_recovery() {
+        let tracker = InterpreterCpu::default();
+        tracker.started(42);
+        let mut cpu = CpuAccounting::default();
+        let mut read = |i: u64, ticks: Option<u64>| {
+            let machine = CpuTotals {
+                total: (i + 1) * 100,
+                idle: i * 20,
+                ..Default::default()
+            };
+            let process = tracker.total(|pid| if pid.is_some() { ticks } else { Some(10) });
+            cpu.sample(Some(machine), process)
+        };
+        assert!(read(0, Some(0)).cpu_external_unavailable);
+        assert_eq!(read(1, Some(60)).cpu_external_busy_pct, 20.0);
+        for tick in [read(2, None), read(3, Some(180))] {
+            assert_eq!(tick.cpu_busy_pct, 80.0);
+            assert!(tick.cpu_external_unavailable);
+            assert!(!tick.cpu_unavailable);
+        }
+        let clean = read(4, Some(240));
+        assert!(!clean.cpu_external_unavailable);
+        assert_eq!(clean.cpu_external_busy_pct, 20.0);
+        assert!(tracker.incomplete());
+    }
 
     #[test]
     fn cpu_gaps_keep_watchdog_counters_aligned_and_disclose_the_span() {
@@ -1116,7 +1130,7 @@ mod tests {
     }
 
     #[test]
-    fn self_cpu_jiffies_are_monotonic_and_survive_a_comm_with_spaces() {
+    fn self_cpu_jiffies_are_monotonic() {
         let mut buffer = String::new();
         let first = read_self_cpu_jiffies(&mut buffer).expect("/proc/self/stat is real");
         let mut acc = 0u64;
@@ -1126,22 +1140,6 @@ mod tests {
         assert!(acc > 0);
         let second = read_self_cpu_jiffies(&mut buffer).expect("/proc/self/stat is real");
         assert!(second >= first, "cumulative CPU time cannot go backwards");
-
-        // A process named `(evil) 1 2 3 4 5 6 7 8 9 10 11 12` would break any
-        // parser that split the whole line on whitespace: the fake fields sit
-        // where the real ones are expected. Parsing from the last `)` is what
-        // makes the offsets hold.
-        let mut hostile =
-            String::from("7 ((evil) 1 2 3 4 5 6 7 8 9 10 11 12) S 1 7 7 0 -1 0 0 0 0 0 ");
-        // Fields 14..=17 of the real record: utime, stime, cutime, cstime.
-        hostile.push_str("111 222 33 44 20 0 1 0 0");
-        let after_comm = &hostile[hostile.rfind(')').unwrap() + 1..];
-        let mut fields = after_comm.split_whitespace();
-        let utime: u64 = fields.nth(11).unwrap().parse().unwrap();
-        let stime: u64 = fields.next().unwrap().parse().unwrap();
-        let cutime: u64 = fields.next().unwrap().parse().unwrap();
-        let cstime: u64 = fields.next().unwrap().parse().unwrap();
-        assert_eq!((utime, stime, cutime, cstime), (111, 222, 33, 44));
     }
 
     #[test]
