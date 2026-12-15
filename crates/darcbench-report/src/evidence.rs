@@ -13,6 +13,7 @@ pub use network::paths::{measured_network_paths, NetworkPath};
 mod oltp;
 mod sandbox;
 pub(crate) mod stream;
+mod summary;
 mod wordpress;
 mod workers;
 
@@ -708,6 +709,9 @@ fn check(
             if metric.samples.is_empty() {
                 if !allows_summary_only(module, metric) {
                     return Err(mismatch("samples"));
+                }
+                if summary.n > 1 && !summary::plausible(metric) {
+                    return Err(mismatch("summary"));
                 }
                 counts.summary_only_metrics += 1;
                 continue;
@@ -5912,6 +5916,112 @@ mod tests {
         inspect(&m).unwrap();
         m.status = ModuleStatus::Degraded;
         assert!(inspect(&m).is_err());
+    }
+
+    #[test]
+    fn summary_only_records_cannot_claim_impossible_dispersion_or_bounds() {
+        let mut accepted = 0;
+        let mut tried = 0;
+        let mut originals = 0;
+        for json in CORPUS {
+            let bundle: crate::Bundle = serde_json::from_str(json).unwrap();
+            bundle.verify_signature().unwrap();
+            for module in bundle.modules {
+                for metric in module.metrics.iter().filter(|k| k.samples.is_empty()) {
+                    originals += 1;
+                    let mut result = module.clone();
+                    result.metrics = vec![metric.clone()];
+                    let valid = |m: &ModuleResult| check(std::slice::from_ref(m), None).is_ok();
+                    assert!(valid(&result));
+                    for mutation in 0..10 {
+                        let mut changed = metric.clone();
+                        let s = &mut changed.summary;
+                        match mutation {
+                            0 => s.mean = s.max * 2.0,
+                            1 => s.mean = s.min,
+                            2 => s.ci95 = Some((s.max, s.min)),
+                            3 => s.ci95 = Some((s.min, 2.0 * s.max)),
+                            4 => s.cv = Some(0.0),
+                            5 => s.mad = Some(-1.0),
+                            6 => s.mad = Some(2.0 * s.max),
+                            7 => {
+                                s.stddev = 0.0;
+                                s.cv = Some(0.0);
+                            }
+                            8 => {
+                                s.stddev = s.max - s.min;
+                                s.cv = Some(s.stddev / s.mean);
+                            }
+                            _ => changed.outliers = vec![s.n],
+                        }
+                        result.metrics[0] = changed;
+                        accepted += usize::from(valid(&result));
+                        tried += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!((originals, tried), (27, 270));
+        assert_eq!(
+            accepted, 0,
+            "accepted {accepted} out of {tried} impossible summaries"
+        );
+    }
+
+    #[test]
+    fn ordered_samples_with_ties_and_extreme_scales_pass_summary_checks() {
+        use darcbench_protocol::stats::outlier_indices;
+        let mut metric = module("storage.mixed", "latency_read_4k.p99")
+            .metrics
+            .remove(0);
+        let mut checked = 0;
+        for scale in [1.0e-300, 1.0e-162, 1.0e-10, 1.0, 1.0e150] {
+            for n in 2..=22 {
+                for a in 0..=n {
+                    for b in a..=n {
+                        for c in b..=n {
+                            let mut samples = vec![scale; n];
+                            samples[..a].fill(0.0);
+                            samples[a..b].fill(0.1 * scale);
+                            samples[b..c].fill(0.7 * scale);
+                            metric.summary = summarize(&samples).unwrap();
+                            metric.value = metric.summary.median;
+                            metric.outliers = outlier_indices(&samples, 3.5);
+                            assert!(summary::plausible(&metric), "{:?}", metric.summary);
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 74_725);
+    }
+
+    #[test]
+    fn a_new_signature_and_a_matching_card_cannot_validate_an_impossible_legacy_mean() {
+        let mut b: crate::Bundle = serde_json::from_str(CORPUS[4]).unwrap();
+        let metric = b
+            .modules
+            .iter_mut()
+            .find(|m| m.module.id.as_str() == "storage.mixed")
+            .unwrap()
+            .metrics
+            .iter_mut()
+            .find(|v| v.key == "latency_read_4k.p99")
+            .unwrap();
+        assert!(metric.samples.is_empty());
+        metric.summary.mean = metric.summary.max * 2.0;
+        metric.summary.cv = Some(metric.summary.stddev / metric.summary.mean);
+        let model = ScoringModel::for_version(&b.scores.scoring_model).unwrap();
+        b.scores = model.score_run(b.run.profile, &b.modules);
+        b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+        let checked = crate::verify_offline(&b);
+        assert_eq!(checked.signature_valid, Some(true));
+        assert_eq!(
+            checked.verdict.state,
+            darcbench_protocol::ResultState::Invalid
+        );
+        assert_eq!(checked.evidence.unwrap_err().field, "summary");
     }
 
     #[test]
