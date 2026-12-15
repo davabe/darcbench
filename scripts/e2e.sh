@@ -653,10 +653,35 @@ assert s['score'] <= 1000.0, 'the score is capped even when a machine speeds up'
 assert s['by_metric'], 'per-metric retention is what localises a decline'
 
 d=b['sustained_diagnosis']
-assert d['cause'] in ('sustained','thermal_throttling','burst_credit_exhaustion',
-                      'noisy_neighbour','undiagnosed'), d['cause']
+assert d['cause']==('undiagnosed' if s['retention']<0.95 else 'sustained'), d['cause']
 assert d['explanation']
 assert d['evidence']['samples'] > 0, 'a diagnosis must rest on telemetry actually taken'
+"
+"$BIN" report "$CYCLING_ID" --diagnostics > "$STATE/within.json"
+pycheck "Endurance distinguishes within-cycle drift from changes in the cycle medians" "
+import json,math,statistics
+b=json.load(open('$STATE/endurance.json'))
+d=json.load(open('$STATE/within.json'))['diagnostics']
+expected={}
+for module in b['modules']:
+    for metric in module['metrics']:
+        values=[s['value'] for s in metric['samples'] if not s['warmup']]
+        assert len(values)==5 and min(values)>0
+        opening=statistics.median(values[:2])
+        closing=statistics.median(values[-2:])
+        ratio=opening/closing if metric['direction']=='lower_is_better' else closing/opening
+        expected.setdefault('cpu.mixed/'+metric['key'],[]).append(ratio)
+assert len(d['metrics'])==len(expected)==10
+for metric in d['metrics']:
+    ratios=expected[metric['key']]
+    summary=metric['within_cycle_retention']
+    assert summary['compared_cycles']==len(ratios)
+    assert summary['below_floor']==sum(v<0.95 for v in ratios)
+    for key,func in [('minimum',min),('median',statistics.median),('maximum',max)]:
+        assert math.isclose(summary[key],func(ratios),rel_tol=1e-12)
+    assert metric['before_first_complete'] is None
+    assert metric['retention']==b['scores']['sustained']['by_metric'][metric['key']]
+assert 'Within-cycle retention median' in open('$DARCBENCH_HOME/runs/$CYCLING_ID/report.html').read()
 "
 pycheck "a non-cycling run claims no retention it did not measure" "
 import json

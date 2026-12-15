@@ -974,6 +974,12 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
             uses only two complete cycles. A transient change can affect it without moving either window median.
             Cycle numbers start at zero.</p>", report.observed_cycles
         ));
+        html.push_str(&format!("<p>Within-cycle retention compares the opening and closing repetitions
+            of each available cycle, including measured work in partial cycles. Each comparison needs at
+            least five usable observations and fully observed windows of one third of the attempts,
+            rounded down with a minimum of two. Each cycle has equal weight. Counts below {:.0}%
+            describe the observations. They cannot establish a cause or a lasting loss.</p>",
+            darcbench_scoring::sustained::RETENTION_FLOOR * 100.0));
     } else {
         html.push_str("<p>Short-run retention compares medians over the first and last thirds of measured attempts, with at least two attempts per window. It requires five usable observations overall and every attempt in both windows to succeed. It cannot establish sustained capacity.</p>");
     }
@@ -1108,6 +1114,14 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
                     "Within-cycle signals / checked {}",
                     fraction(metric.within_cycle_signals, metric.within_cycles_checked)
                 ));
+                if let Some(r) = &metric.within_cycle_retention {
+                    notes.push(format!(
+                        "Within-cycle retention median {:.1}%, range {:.1}% to {:.1}%, below {:.0}% in {} cycles",
+                        r.median * 100.0, r.minimum * 100.0, r.maximum * 100.0,
+                        darcbench_scoring::sustained::RETENTION_FLOOR * 100.0,
+                        fraction(r.below_floor, r.compared_cycles)
+                    ));
+                }
             }
             if metric.degraded_cycles > 0 {
                 notes.push(format!(
@@ -1139,6 +1153,14 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
                 notes.push(format!(
                     "{} failure positions unknown",
                     metric.unlocated_failures
+                ));
+            }
+            if let Some(pair) = &metric.before_first_complete {
+                notes.push(format!(
+                    "Earlier partial to first complete cycle ({} to {}) {:.1}%",
+                    pair.opening_cycle,
+                    pair.closing_cycle,
+                    pair.ratio * 100.0
                 ));
             }
             if let Some(pair) = &metric.complete_endpoints {

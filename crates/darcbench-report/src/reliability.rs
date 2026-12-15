@@ -152,6 +152,8 @@ pub struct MetricDiagnostics {
     pub retention: Option<f64>,
     /// A separate comparison of two complete cycles, outside the score.
     pub complete_endpoints: Option<EndpointComparison>,
+    /// Earliest measured partial cycle to the first complete cycle.
+    pub before_first_complete: Option<EndpointComparison>,
     /// Leave one metric out of the same complete-cycle retention calculation.
     /// The original measurements, retention windows and score are unchanged.
     pub aggregate_without_metric: Option<f64>,
@@ -162,6 +164,33 @@ pub struct MetricDiagnostics {
     /// Individual repetitions stay grouped by cycle.
     pub within_cycles_checked: usize,
     pub within_cycle_signals: usize,
+    pub within_cycle_retention: Option<WithinCycleRetention>,
+}
+
+/// Each cycle contributes at most one short-run ratio. This describes
+/// the direction of change within the workload, independently of spread.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct WithinCycleRetention {
+    pub compared_cycles: usize,
+    pub below_floor: usize,
+    pub median: f64,
+    pub minimum: f64,
+    pub maximum: f64,
+}
+
+impl WithinCycleRetention {
+    fn summarize(ratios: Vec<f64>) -> Option<Self> {
+        Some(Self {
+            compared_cycles: ratios.len(),
+            below_floor: ratios
+                .iter()
+                .filter(|&&r| r < sustained::RETENTION_FLOOR)
+                .count(),
+            minimum: ratios.iter().copied().reduce(f64::min)?,
+            maximum: ratios.iter().copied().reduce(f64::max)?,
+            median: median(ratios)?,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -579,8 +608,10 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         let mut summary_only_series = 0;
         let mut within_cycles_checked = 0;
         let mut within_cycle_signals = 0;
+        let mut within_retention = Vec::new();
         let mut degraded_cycles = 0;
         for (module, current) in entries {
+            let prior_failures = failed_samples;
             degraded_cycles += usize::from(module.status == ModuleStatus::Degraded);
             summary_only_series += usize::from(current.samples.is_empty());
             let (missing, positions) = crate::evidence::service_attempts(module, current);
@@ -640,6 +671,13 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                     within_cycle_signals += usize::from(
                         located_spread(&values, unknown).is_some_and(|s| s.needs_review()),
                     );
+                    if consistent_series && !unknown {
+                        if let Some(ratio) = short_windows(&values, failed_samples - prior_failures)
+                            .and_then(|w| short_retention(&values, &w, current.direction))
+                        {
+                            within_retention.push(ratio);
+                        }
+                    }
                 }
             } else {
                 points = values;
@@ -664,6 +702,13 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                     .as_ref()
                     .and_then(|w| short_retention(&points, w, metric.direction))
             };
+        let before_first_complete = complete.first().and_then(|&first_cycle| {
+            let &(earliest, _) = points.first()?;
+            if !across_cycles || !consistent_series || earliest >= first_cycle as usize {
+                return None;
+            }
+            compare_endpoints(&[earliest as u32, first_cycle], &points, metric.direction)
+        });
         let after_scored_cycle = complete.last().and_then(|&scored| {
             let &(last, value) = points.last()?;
             if !across_cycles || !consistent_series || last <= scored as usize {
@@ -698,6 +743,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 None
             },
             aggregate_without_metric: None,
+            before_first_complete,
             after_scored_cycle,
             spread: if consistent_series {
                 located_spread(&points, unknown_positions)
@@ -706,6 +752,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             },
             within_cycles_checked,
             within_cycle_signals,
+            within_cycle_retention: WithinCycleRetention::summarize(within_retention),
         });
     }
 
@@ -1305,6 +1352,35 @@ mod tests {
     }
 
     #[test]
+    fn identical_cycle_medians_can_hide_opposite_changes_within_every_cycle() {
+        for (reverse, expected) in [(false, 70.0 / 120.0), (true, 120.0 / 70.0)] {
+            let mut b = cycle_fixture(1);
+            let mut shape = b.modules[0].clone();
+            shape.metrics.truncate(1);
+            let mut values = [140., 100., 100., 100., 40.];
+            if reverse {
+                values.reverse();
+            }
+            series(&mut shape.metrics[0], &values);
+            b.modules = (0..6)
+                .map(|cycle| ModuleResult {
+                    cycle,
+                    ..shape.clone()
+                })
+                .collect();
+            let d = performance_diagnostics(&b);
+            let m = &d.metrics[0];
+            assert_eq!(m.retention, Some(1.));
+            assert_eq!((m.within_cycle_signals, m.within_cycles_checked), (0, 6));
+            let json = serde_json::to_value(m).unwrap();
+            let trend = &json["within_cycle_retention"];
+            assert_eq!(trend["median"], expected);
+            assert_eq!(trend["compared_cycles"], 6);
+            assert_eq!(trend["below_floor"], if reverse { 0 } else { 6 });
+        }
+    }
+
+    #[test]
     fn partial_cycles_stay_visible_without_steering_the_retention_windows() {
         let mut b = cycle_fixture(2);
         let prototypes = b.modules[..2].to_vec();
@@ -1328,6 +1404,17 @@ mod tests {
         assert_eq!(d.metrics[1].observations, 3);
         assert_eq!(d.metrics[0].spread.as_ref().unwrap().full_ratio, 5.0);
         assert_eq!(d.metrics[0].retention, Some(1.0));
+        let json = serde_json::to_value(&d.metrics[0]).unwrap();
+        assert_eq!(json["before_first_complete"]["opening_cycle"], 0);
+        assert_eq!(json["before_first_complete"]["closing_cycle"], 1);
+        assert_eq!(json["before_first_complete"]["ratio"], 0.2);
+        series(&mut b.modules[0].metrics[0], &[20.; 5]);
+        let d = performance_diagnostics(&b);
+        assert_eq!(
+            serde_json::to_value(&d.metrics[0]).unwrap()["before_first_complete"]["ratio"],
+            5.
+        );
+        assert_eq!(d.metrics[0].retention, Some(1.));
     }
 
     #[test]
