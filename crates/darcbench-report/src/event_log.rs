@@ -167,7 +167,7 @@ fn check_stream(
         summary
             .cycle_windows
             .clone_from(&bundle.telemetry.cycle_windows);
-        if summary != bundle.telemetry || !valid_cpu_intervals(&samples) {
+        if summary != bundle.telemetry || !valid_counter_intervals(&samples) {
             return Err(LogError::Telemetry);
         }
         let diagnosis = crate::diagnosis::diagnose_cycles(
@@ -190,9 +190,16 @@ fn check_stream(
 /// can bridge missing reads but cannot extend across a successful reading.
 /// Older events omit the span. A counter reset can also start a fresh
 /// baseline on a tick that did not itself supply a percentage.
-fn valid_cpu_intervals(samples: &[TelemetrySnapshot]) -> bool {
+fn valid_counter_intervals(samples: &[TelemetrySnapshot]) -> bool {
     let mut missed = 0u32;
     for sample in samples {
+        if (sample.disk_unavailable
+            && (sample.disk_read_bytes_per_s != 0 || sample.disk_write_bytes_per_s != 0))
+            || (sample.net_unavailable
+                && (sample.net_rx_bytes_per_s != 0 || sample.net_tx_bytes_per_s != 0))
+        {
+            return false;
+        }
         if let Some(span) = sample.cpu_interval_ticks {
             if span == 0 || sample.cpu_unavailable || span > missed.saturating_add(1) {
                 return false;
@@ -626,6 +633,22 @@ mod tests {
     use darcbench_scoring::ScoringModel;
 
     #[test]
+    fn unavailable_io_fields_cannot_claim_traffic() {
+        let mut tick = TelemetrySnapshot {
+            disk_unavailable: true,
+            net_unavailable: true,
+            ..Default::default()
+        };
+        for (disk, network, valid) in [(0, 0, true), (1, 0, false), (0, 1, false)] {
+            tick.disk_write_bytes_per_s = disk;
+            tick.net_rx_bytes_per_s = network;
+            assert_eq!(valid_counter_intervals(std::slice::from_ref(&tick)), valid);
+        }
+        tick.net_unavailable = false;
+        assert!(valid_counter_intervals(&[tick]));
+    }
+
+    #[test]
     fn cpu_ticks_must_fit_between_recorded_counter_reads() {
         let tick = |span, unavailable| TelemetrySnapshot {
             cpu_interval_ticks: span,
@@ -633,16 +656,20 @@ mod tests {
             ..Default::default()
         };
         let gap = || tick(None, true);
-        assert!(valid_cpu_intervals(&[
+        assert!(valid_counter_intervals(&[
             tick(None, false),
             gap(),
             tick(Some(2), false)
         ]));
-        assert!(valid_cpu_intervals(&[gap(), gap(), tick(Some(1), false)]));
-        assert!(!valid_cpu_intervals(&[tick(Some(0), false)]));
-        assert!(!valid_cpu_intervals(&[tick(Some(1), true)]));
-        assert!(!valid_cpu_intervals(&[gap(), tick(Some(3), false)]));
-        assert!(!valid_cpu_intervals(&[
+        assert!(valid_counter_intervals(&[
+            gap(),
+            gap(),
+            tick(Some(1), false)
+        ]));
+        assert!(!valid_counter_intervals(&[tick(Some(0), false)]));
+        assert!(!valid_counter_intervals(&[tick(Some(1), true)]));
+        assert!(!valid_counter_intervals(&[gap(), tick(Some(3), false)]));
+        assert!(!valid_counter_intervals(&[
             gap(),
             tick(Some(2), false),
             tick(Some(2), false)

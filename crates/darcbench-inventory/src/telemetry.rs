@@ -6,12 +6,13 @@
 //! measurement. The sampler is therefore built to be cheap and boring: a fixed
 //! set of small `/proc` reads, no allocation-heavy parsing, no per-core
 //! expansion, and a caller-controlled interval that defaults to 1 Hz. At that
-//! rate the sampler costs well under a millisecond of CPU per second on the
-//! hosts DARCBench targets.
+//! rate even changes in sampler cost can shift observed throughput.
+//! Test the observer separately on each development host.
 //!
-//! Everything here is a *delta* between two reads, which is why the sampler is
-//! stateful: `/proc/stat` and the per-device counters are monotonic totals, and
-//! reporting them raw would be meaningless.
+//! Frequency and temperature are point readings. CPU fractions and
+//! device rates require two consistent reads of cumulative counters.
+
+mod io;
 
 use std::path::{Path, PathBuf};
 
@@ -96,6 +97,12 @@ pub struct TelemetrySnapshot {
     /// Delta for this cgroup subtree, including other members of the group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_cpu: Option<CgroupCpuInterval>,
+    /// False preserves legacy v1 events. On unavailable ticks both rates for
+    /// this source are placeholders and must be excluded from analysis.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disk_unavailable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub net_unavailable: bool,
     pub disk_read_bytes_per_s: u64,
     pub disk_write_bytes_per_s: u64,
     pub net_rx_bytes_per_s: u64,
@@ -217,14 +224,6 @@ impl CgroupTotals {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct IoTotals {
-    disk_read_bytes: u64,
-    disk_write_bytes: u64,
-    net_rx_bytes: u64,
-    net_tx_bytes: u64,
-}
-
 /// Where this host's CPU frequency can be read from, resolved once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FrequencySource {
@@ -278,10 +277,7 @@ pub struct TelemetrySampler {
     cpu: CpuAccounting,
     previous_cgroup: Option<(PathBuf, CgroupTotals, std::time::Instant)>,
     sampled_quota: crate::cpu::CpuQuota,
-    previous_io: Option<(IoTotals, std::time::Instant)>,
-    /// Sector size assumed for `/proc/diskstats`, which always counts in
-    /// 512-byte units regardless of the device's physical block size.
-    sector_bytes: u64,
+    io: io::IoSampler,
     frequency: FrequencySource,
     /// Channel identities and paths are discovered once. Values are live.
     thermal_zones: Vec<ThermalSource>,
@@ -307,8 +303,7 @@ impl TelemetrySampler {
             cpu: CpuAccounting::default(),
             previous_cgroup: None,
             sampled_quota: crate::cpu::CpuQuota::Unresolved,
-            previous_io: None,
-            sector_bytes: 512,
+            io: io::IoSampler::default(),
             frequency: resolve_frequency_source(),
             thermal_zones: resolve_thermal_zones(),
             // Comfortably covers /proc/stat and /proc/meminfo without growing.
@@ -434,24 +429,7 @@ impl TelemetrySampler {
         snapshot.psi_io_some_avg10 = read_psi("/proc/pressure/io", &mut self.buffer);
         snapshot.psi_mem_some_avg10 = read_psi("/proc/pressure/memory", &mut self.buffer);
 
-        // --- I/O rates -------------------------------------------------------
-        let now = std::time::Instant::now();
-        let current_io = read_io_totals(self.sector_bytes, &mut self.buffer);
-        if let Some((previous, at)) = self.previous_io {
-            let elapsed = now.duration_since(at).as_secs_f64();
-            if elapsed > 0.0 {
-                let rate = |current: u64, previous: u64| {
-                    (current.saturating_sub(previous) as f64 / elapsed) as u64
-                };
-                snapshot.disk_read_bytes_per_s =
-                    rate(current_io.disk_read_bytes, previous.disk_read_bytes);
-                snapshot.disk_write_bytes_per_s =
-                    rate(current_io.disk_write_bytes, previous.disk_write_bytes);
-                snapshot.net_rx_bytes_per_s = rate(current_io.net_rx_bytes, previous.net_rx_bytes);
-                snapshot.net_tx_bytes_per_s = rate(current_io.net_tx_bytes, previous.net_tx_bytes);
-            }
-        }
-        self.previous_io = Some((current_io, now));
+        self.io.sample(&mut self.buffer, &mut snapshot);
 
         snapshot
     }
@@ -705,67 +683,6 @@ fn read_psi(path: &str, buffer: &mut String) -> Option<f64> {
         .find_map(|token| token.strip_prefix("avg10=")?.parse().ok())
 }
 
-fn read_io_totals(sector_bytes: u64, buffer: &mut String) -> IoTotals {
-    let mut totals = IoTotals::default();
-
-    if read_into("/proc/diskstats", buffer) {
-        for line in buffer.lines() {
-            // Fields are taken positionally off the iterator rather than
-            // collected: a busy host has dozens of block devices and this runs
-            // once a second for the whole run.
-            let mut fields = line.split_whitespace();
-            let Some(name) = fields.nth(2) else { continue };
-            if !is_whole_storage_device(name) {
-                continue;
-            }
-            // From `name`: reads_completed, reads_merged, sectors_read.
-            let sectors_read: u64 = fields.nth(2).and_then(|v| v.parse().ok()).unwrap_or(0);
-            // Then: ms_reading, writes_completed, writes_merged, sectors_written.
-            let sectors_written: u64 = fields.nth(3).and_then(|v| v.parse().ok()).unwrap_or(0);
-            totals.disk_read_bytes = totals
-                .disk_read_bytes
-                .saturating_add(sectors_read.saturating_mul(sector_bytes));
-            totals.disk_write_bytes = totals
-                .disk_write_bytes
-                .saturating_add(sectors_written.saturating_mul(sector_bytes));
-        }
-    }
-
-    if read_into("/proc/net/dev", buffer) {
-        for line in buffer.lines().skip(2) {
-            let Some((iface, counters)) = line.split_once(':') else {
-                continue;
-            };
-            if iface.trim() == "lo" {
-                continue;
-            }
-            let mut values = counters.split_whitespace();
-            let rx: u64 = values.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-            // rx: bytes packets errs drop fifo frame compressed multicast,
-            // then tx bytes.
-            let tx: u64 = values.nth(7).and_then(|v| v.parse().ok()).unwrap_or(0);
-            totals.net_rx_bytes = totals.net_rx_bytes.saturating_add(rx);
-            totals.net_tx_bytes = totals.net_tx_bytes.saturating_add(tx);
-        }
-    }
-
-    totals
-}
-
-/// Whole block devices only: partitions double-count their parent, and
-/// loop/ram devices are not the machine's storage.
-fn is_whole_storage_device(name: &str) -> bool {
-    if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") {
-        return false;
-    }
-    let is_partition = name.chars().last().is_some_and(|c| c.is_ascii_digit())
-        && !name.starts_with("nvme")
-        && !name.starts_with("md")
-        && !name.starts_with("dm-");
-    let is_nvme_partition = name.starts_with("nvme") && name.contains('p');
-    !is_partition && !is_nvme_partition
-}
-
 #[cfg(test)]
 // In tests, `unwrap`/`expect` panicking *is* the failure signal.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
@@ -905,8 +822,7 @@ mod tests {
             cpu: CpuAccounting::default(),
             previous_cgroup: None,
             sampled_quota: crate::cpu::CpuQuota::Unresolved,
-            previous_io: None,
-            sector_bytes: 512,
+            io: io::IoSampler::default(),
             frequency: FrequencySource::Unavailable,
             thermal_zones: package_sensors(&root),
             buffer: String::new(),
@@ -1001,6 +917,7 @@ mod tests {
         let mut sampler = TelemetrySampler::new();
         let first = sampler.sample();
         assert!(first.cpu_unavailable && first.cpu_external_unavailable);
+        assert!(first.disk_unavailable && first.net_unavailable);
         assert!(first.cgroup_cpu.is_none());
         assert_eq!(
             first.disk_read_bytes_per_s, 0,
@@ -1093,22 +1010,6 @@ mod tests {
         }
         assert_eq!(fields.iter().sum::<u64>(), 360);
         assert_eq!((fields[3], fields[4], fields[7]), (40, 50, 80));
-    }
-
-    #[test]
-    fn only_whole_block_devices_are_counted() {
-        for whole in ["sda", "nvme0n1", "vda", "md0", "dm-0"] {
-            assert!(
-                is_whole_storage_device(whole),
-                "`{whole}` is a whole device"
-            );
-        }
-        for skip in ["sda1", "nvme0n1p2", "vda3", "loop0", "ram0", "zram0"] {
-            assert!(
-                !is_whole_storage_device(skip),
-                "`{skip}` must not be double-counted"
-            );
-        }
     }
 
     /// The whole point of the external figure: this process's own load must

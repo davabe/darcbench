@@ -266,6 +266,12 @@ pub struct TelemetryEvent {
     pub psi_io_some_avg10: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psi_mem_some_avg10: Option<f64>,
+    /// False preserves legacy v1 events. On unavailable ticks both rates for
+    /// this source are placeholders and must be excluded from analysis.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disk_unavailable: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub net_unavailable: bool,
     pub disk_read_bytes_per_s: u64,
     pub disk_write_bytes_per_s: u64,
     pub net_rx_bytes_per_s: u64,

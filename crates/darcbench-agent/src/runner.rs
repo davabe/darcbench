@@ -2034,6 +2034,8 @@ impl RunManager {
                     psi_cpu_some_avg10: snapshot.psi_cpu_some_avg10,
                     psi_io_some_avg10: snapshot.psi_io_some_avg10,
                     psi_mem_some_avg10: snapshot.psi_mem_some_avg10,
+                    disk_unavailable: snapshot.disk_unavailable,
+                    net_unavailable: snapshot.net_unavailable,
                     disk_read_bytes_per_s: snapshot.disk_read_bytes_per_s,
                     disk_write_bytes_per_s: snapshot.disk_write_bytes_per_s,
                     net_rx_bytes_per_s: snapshot.net_rx_bytes_per_s,

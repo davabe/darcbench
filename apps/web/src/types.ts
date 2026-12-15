@@ -178,6 +178,8 @@ export type DarcEvent =
       cpu_critical_margin_c?: number;
       cpu_critical_margin_partial?: boolean;
       psi_cpu_some_avg10: number | null;
+      disk_unavailable?: boolean;
+      net_unavailable?: boolean;
       disk_read_bytes_per_s: number;
       disk_write_bytes_per_s: number;
       net_rx_bytes_per_s: number;
