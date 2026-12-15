@@ -246,6 +246,37 @@ pub fn comparability_value(
     meta: &BundleMeta,
     environment: &serde_json::Value,
 ) -> Option<serde_json::Value> {
+    recorded_value(key, module, meta, environment)
+        .filter(|value| observed_fact(module.module.id.as_str(), key, value))
+}
+
+/// Two probes failing in the same way cannot establish equal settings.
+/// Preserve empty Valkey save schedules, which explicitly turn snapshots off.
+fn observed_fact(id: &str, key: &str, value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        serde_json::Value::String(text) => match text.trim() {
+            "" => id == "database.cache" && key == "save" && text.is_empty(),
+            "unknown" | "no output" => false,
+            "opcache.enable=unknown for the web SAPI"
+            | "opcache.enable=no output for the web SAPI"
+                if id == "wordpress.site" && key == "opcache" =>
+            {
+                false
+            }
+            "mixed" | "unobserved" if key == "startup_wait_method" => false,
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+fn recorded_value(
+    key: &str,
+    module: &darcbench_protocol::ModuleResult,
+    meta: &BundleMeta,
+    environment: &serde_json::Value,
+) -> Option<serde_json::Value> {
     if let Some(rest) = key.strip_prefix("module.") {
         return match rest {
             "version" => module_major(&module.module.version)
@@ -418,14 +449,18 @@ pub fn bound_comparability_record(
     if !record.facts.contains_key("module.version") {
         return Ok(None);
     }
+    let mut observed = true;
     for (key, value) in &record.facts {
         if key.starts_with("darcbench.")
-            || comparability_value(key, module, meta, environment).as_ref() != Some(value)
+            || recorded_value(key, module, meta, environment).as_ref() != Some(value)
         {
             return Err(ComparabilityRecordError::FingerprintMismatch);
         }
+        // Finish checking every binding even if an older record contains a
+        // placeholder. An unresolved fact cannot conceal a different mismatch.
+        observed &= observed_fact(module.module.id.as_str(), key, value);
     }
-    Ok(Some(record))
+    Ok(observed.then_some(record))
 }
 
 /// Whether a declared comparability key resolves to a fact this bundle carries.
@@ -969,6 +1004,72 @@ mod comparability_tests {
             tail_quantile: false,
         });
         result
+    }
+
+    #[test]
+    fn failed_probes_do_not_establish_equal_settings() {
+        use serde_json::json;
+        for (id, key, value) in [
+            ("database.cache", "save", json!("unknown")),
+            ("deployment.container", "storage_driver", json!("no output")),
+            (
+                "wordpress.site",
+                "opcache",
+                json!("opcache.enable=unknown for the web SAPI"),
+            ),
+            ("php.runtime", "startup_wait_method", json!("mixed")),
+            ("node.runtime", "startup_wait_method", json!("unobserved")),
+            ("storage.mixed", "filesystem", json!("  ")),
+            ("database.oltp", "postgres_version", json!(null)),
+        ] {
+            assert!(!observed_fact(id, key, &value));
+        }
+        assert!(observed_fact("database.cache", "save", &json!("")));
+        assert!(observed_fact("web.static", "tls_resumption", &json!(false)));
+        assert!(!observed_fact("database.cache", "save", &json!(" ")));
+    }
+
+    #[test]
+    fn legacy_placeholder_records_still_check_all_other_bindings() {
+        use serde_json::json;
+        let mut m = measured_module(json!({"threads": 8}), "1.1.1");
+        let meta = BundleMeta::new("0.1.0");
+        let environment = json!({ "platform": { "architecture": "unknown" } });
+        let keys = ["threads", "agent.build_target", "platform.architecture"].map(String::from);
+        let missing = attach_comparability_records(
+            std::slice::from_mut(&mut m),
+            &meta,
+            &environment,
+            &|_| keys.to_vec(),
+        );
+        assert_eq!(missing, ["cpu.mixed/platform.architecture"]);
+        assert!(!m.context.contains_key(COMPARABILITY_CONTEXT_KEY));
+
+        let facts = BTreeMap::from([
+            ("module.version".into(), json!(1)),
+            ("platform.architecture".into(), json!("unknown")),
+            ("threads".into(), json!(8)),
+            ("agent.build_target".into(), json!(meta.build_target)),
+        ]);
+        let fingerprint =
+            crate::canonical::canonical_digest(&comparability_payload(&m, 1, &facts)).unwrap();
+        let record = ComparabilityRecord {
+            schema: COMPARABILITY_SCHEMA.to_owned(),
+            module_major: 1,
+            facts,
+            fingerprint,
+        };
+        m.context
+            .insert(COMPARABILITY_CONTEXT_KEY.into(), json!(record));
+        assert!(verified_comparability_record(&m).unwrap().is_some());
+        assert!(bound_comparability_record(&m, &meta, &environment)
+            .unwrap()
+            .is_none());
+        m.context.insert("threads".into(), json!(2));
+        assert!(matches!(
+            bound_comparability_record(&m, &meta, &environment),
+            Err(ComparabilityRecordError::FingerprintMismatch)
+        ));
     }
 
     #[test]
