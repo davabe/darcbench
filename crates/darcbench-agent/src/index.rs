@@ -786,6 +786,15 @@ impl RunIndex {
             {
                 problems.push(format!("The {side} was marked invalid at the source."));
             }
+            // A completed module can exceed the independent variance limit.
+            // Use the verifier's reasons even if the signed verdict omitted them.
+            if validation.verdict.state != ResultState::Invalid {
+                problems.extend(comparison_validation_gaps(
+                    side,
+                    bundle.run.profile,
+                    &validation.verdict.reasons,
+                ));
+            }
             if validation.evidence.is_ok() {
                 for module in bundle.modules.iter().filter(|m| m.cycle == 0) {
                     for (key, routes) in darcbench_report::measured_network_paths(module) {
@@ -1467,6 +1476,50 @@ fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedRun> {
     })
 }
 
+/// Missing categories outside a plan are expected for local comparisons.
+/// Other independent validation findings can rule out a comparison even
+/// when fingerprints, module statuses and raw values line up perfectly.
+fn comparison_validation_gaps(
+    side: &str,
+    profile: darcbench_protocol::Profile,
+    reasons: &[darcbench_protocol::VerdictReason],
+) -> Vec<String> {
+    use darcbench_protocol::VerdictReason as Reason;
+    reasons
+        .iter()
+        .filter_map(|reason| match reason {
+            Reason::ExcessiveVariance { module } => Some(format!(
+                "The {side} exceeds the independent variance limit for {module}."
+            )),
+            Reason::MissingMetadata { field } => {
+                Some(format!("The {side} lacks required metadata in {field}."))
+            }
+            Reason::RequiredModuleMissing { module } => profile
+                .module_ids_v1()
+                .contains(&module.as_str())
+                .then(|| format!("The {side} lacks a required contribution from {module}.")),
+            Reason::ModuleDegraded { module, .. } => Some(format!(
+                "Independent validation found degraded measurements in {module} on the {side}."
+            )),
+            Reason::ErrorRateExceeded => Some(format!("The {side} exceeds the error rate limit.")),
+            Reason::LoadGeneratorSaturated { module } => Some(format!(
+                "The load generator saturated in {module} on the {side}."
+            )),
+            // Covered by the verified state, lifecycle, build and profile checks.
+            Reason::CustomProfile
+            | Reason::ModuleFailed { .. }
+            | Reason::IncompatibleBenchmarkVersion { .. }
+            | Reason::SignatureInvalid
+            | Reason::ScoreRecomputationMismatch
+            | Reason::InsufficientDiskSpace
+            | Reason::Interrupted
+            | Reason::ClockAnomaly
+            | Reason::ReplayDetected
+            | Reason::EnvironmentChangedMidRun => None,
+        })
+        .collect()
+}
+
 /// Everything that makes two runs' numbers not directly comparable.
 ///
 /// Reported rather than enforced. An operator comparing a run from before a
@@ -1971,6 +2024,89 @@ mod tests {
             .any(mentions_family));
         assert!(changed.incomparable_reasons.iter().any(mentions_family));
         assert_eq!(changed.metrics, warmup.metrics);
+    }
+
+    #[test]
+    fn a_structural_omission_is_profile_specific_and_does_not_mask_other_reasons() {
+        use darcbench_protocol::VerdictReason as Reason;
+        let mut reasons = vec![Reason::RequiredModuleMissing {
+            module: ModuleId::new("network.transfer").unwrap(),
+        }];
+        assert!(comparison_validation_gaps("baseline", Profile::Quick, &reasons).is_empty());
+        assert_eq!(
+            comparison_validation_gaps("baseline", Profile::Standard, &reasons).len(),
+            1
+        );
+        reasons.push(Reason::ExcessiveVariance {
+            module: ModuleId::new("cpu.mixed").unwrap(),
+        });
+        reasons.push(Reason::MissingMetadata {
+            field: "run.events_digest".into(),
+        });
+        let gaps = comparison_validation_gaps("candidate", Profile::Quick, &reasons);
+        assert_eq!(gaps.len(), 2);
+        assert!(gaps[0].contains("cpu.mixed"));
+        assert!(gaps[1].contains("run.events_digest"));
+    }
+
+    #[test]
+    fn saved_quick_pairs_keep_structural_omissions_separate_from_validation_failures() {
+        // Preserve the original signed bytes. Serializing a historical
+        // inventory for display redacts its legacy mount details.
+        let stable =
+            include_bytes!("../../../corpus/2026-08/run_50437d01997f7a2810a44842f0376235.json");
+        let unstable =
+            include_bytes!("../../../corpus/2026-08/run_80a1e5d06694a48bf4f64fa406993fd6.json");
+        let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        let runs = root.join("runs");
+        crate::config::prepare_state_dir(&root).unwrap();
+        crate::config::create_private_directory(&runs).unwrap();
+        let compare = |raw: &[u8]| {
+            let bundle: Bundle = serde_json::from_slice(raw).unwrap();
+            let checked = darcbench_report::verify_offline(&bundle);
+            assert_eq!(checked.verdict.state, ResultState::Partial);
+            assert_eq!(checked.signature_valid, Some(true));
+            assert_eq!(checked.recomputation_matched, Some(true));
+            assert!(bundle
+                .modules
+                .iter()
+                .all(|m| m.status == ModuleStatus::Completed));
+            let id = &bundle.run.run_id;
+            let dir = runs.join(id.as_str());
+            crate::config::create_private_directory(&dir).unwrap();
+            crate::artifacts::write_new(&dir.join("bundle.json"), raw).unwrap();
+            RunIndex::compare_saved(&runs, id, id).unwrap().unwrap()
+        };
+        let clean = compare(stable);
+        let variance = compare(unstable);
+        let mut missing: Bundle = serde_json::from_slice(stable).unwrap();
+        missing.run.run_id = RunId::try_new().unwrap();
+        missing.run.events_digest.clear();
+        missing.verdict.reasons.clear();
+        missing.verdict.state = ResultState::SelfReported;
+        missing.sign(&AgentKey::generate().unwrap()).unwrap();
+        let metadata = compare(&serde_json::to_vec(&missing).unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+
+        // Historical workloads have no checked fingerprint. Required
+        // categories outside Quick alone must not add a conflict.
+        assert_eq!(clean.comparability_status, ComparabilityStatus::Unknown);
+        assert!(
+            clean.incomparable_reasons.is_empty(),
+            "{:?}",
+            clean.incomparable_reasons
+        );
+        for (view, reason) in [(&variance, "variance"), (&metadata, "run.events_digest")] {
+            assert!(!view.comparable);
+            assert_eq!(view.comparability_status, ComparabilityStatus::Incomparable);
+            for side in ["baseline", "candidate"] {
+                assert!(view
+                    .incomparable_reasons
+                    .iter()
+                    .any(|s| s.contains(side) && s.contains(reason)));
+            }
+            assert!(!view.metrics.is_empty());
+        }
     }
 
     #[test]
