@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "web.static",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "title": "Static object serving",
   "purpose": "Measure how many HTTP requests this machine serves per second, at three object sizes, with and without connection reuse, over plaintext and TLS - against an origin the agent starts on loopback and destroys when the run ends.",
   "category": "web",
@@ -38,6 +38,7 @@
     "capacity": "closed-loop: connections loop flat out and the module reports what the origin served. The right tool for a capacity question, and it produces no latency distribution for coordinated omission to distort.",
     "latency": "The first open-model probe targets 25% of small-object capacity. Up to five probes halve the rate on saturation. Each latency starts at its scheduled arrival. Every phase discloses the offered rate and whether the generator kept up.",
     "saturation": "Late pickups, mean dispatch delay or a shortfall in successful requests trigger GeneratorSaturated. Process CPU includes the loopback origin. It provides context and does not determine saturation.",
+    "process_cpu": "CLOCK_PROCESS_CPUTIME_ID over each open-loop latency window. Both the CPU duration and percentage are null when the delta is unavailable. The elapsed window includes backlog drain.",
     "connections": "Capacity uses the effective thread count clamped to [2, 64]. Latency uses twice that count. New TLS connections disable session resumption.",
     "phase_request_limit": 1048576
   },

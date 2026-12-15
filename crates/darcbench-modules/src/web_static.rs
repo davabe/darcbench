@@ -67,7 +67,7 @@ use crate::module::{
 use crate::web_origin::{Origin, OriginConfig};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "2.0.1";
+pub const VERSION: &str = "2.1.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -822,6 +822,7 @@ impl BenchmarkModule for WebStatic {
         let mut p99_samples = Vec::new();
         let mut saturated = None;
         let mut errors = 0;
+        let mut cpu_unavailable = false;
         let mut min_observations = u64::MAX;
         let outcome = try_time_reps(
             params,
@@ -842,6 +843,7 @@ impl BenchmarkModule for WebStatic {
                 };
                 let p99 = percentile(&load.response_ms, 99.0).unwrap_or(0.0);
                 let response_sum_ms = load.response_ms.iter().sum::<f64>();
+                cpu_unavailable |= load.process_cpu.is_none();
                 p99_samples.push(MetricSample {
                     rep: index,
                     value: p99,
@@ -862,7 +864,9 @@ impl BenchmarkModule for WebStatic {
                     "slip_mean_ms": loadgen::mean(&load.slip_ms),
                     "saturated": load.saturation.is_saturated(),
                     "achieved_rate_per_s": load.achieved_rate_per_s,
-                    "process_cpu_pct": load.generator_cpu_pct,
+                    "window_ns": load.elapsed.as_nanos(),
+                    "process_cpu_ns": load.process_cpu.map(|time| time.as_nanos()),
+                    "process_cpu_pct": load.process_cpu_pct(),
                     "slip_p99_ms": percentile(&load.slip_ms, 99.0),
                     "response_p99_ms": p99,
                 }));
@@ -882,6 +886,16 @@ impl BenchmarkModule for WebStatic {
             },
         )?;
         warnings.extend(outcome.warnings);
+        if cpu_unavailable {
+            let warning = Warning {
+                code: WarningCode::Informational,
+                message: "Process CPU time was unavailable during one or more Web latency windows."
+                    .into(),
+                metric_key: Some(LATENCY_MEAN.key.into()),
+            };
+            reporter.warn(warning.clone());
+            warnings.push(warning);
+        }
         if errors > 0 {
             let warning = request_failures(LATENCY_MEAN.key, errors);
             reporter.warn(warning.clone());
@@ -1006,6 +1020,10 @@ fn finish(
     let mut context = serde_json::Map::new();
     context.insert("capacity_attempts".into(), evidence.capacity.into());
     context.insert("latency_attempts".into(), evidence.latency.into());
+    context.insert(
+        "process_cpu_clock".into(),
+        "CLOCK_PROCESS_CPUTIME_ID".into(),
+    );
     context.insert("latency_probes".into(), evidence.probes.into());
     context.insert("scope".into(), "in_process_loopback".into());
     context.insert("workload_version".into(), VERSION.into());

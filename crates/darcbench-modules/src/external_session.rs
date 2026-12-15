@@ -255,6 +255,8 @@ pub enum SessionError {
     Transport(String),
     #[error("the session expired before the run finished")]
     Expired,
+    #[error("the generator could not measure process CPU time required by the session report")]
+    ProcessClock,
 }
 
 // ---------------------------------------------------------------------------
@@ -781,6 +783,9 @@ impl Driver {
     /// if the caller kept the driver idle for a long time after opening it.
     pub fn measure(&mut self, shape: DriveShape) -> Result<ShapeReport, SessionError> {
         let bytes = self.planned_body_bytes(&[shape])?;
+        // The external protocol requires a numeric CPU percentage. Avoid
+        // sending requests if the local process clock cannot supply it.
+        loadgen::process_cpu_time().ok_or(SessionError::ProcessClock)?;
         let plan = self.plan();
         let deadline = self.deadline.min(session_consent::confirm(&self.ticket)?);
         if deadline.saturating_duration_since(Instant::now()) < plan.duration {
@@ -804,7 +809,7 @@ impl Driver {
         if Instant::now() >= deadline {
             return Err(SessionError::Expired);
         }
-        Ok(shape_report(shape, &plan, &outcome))
+        shape_report(shape, &plan, &outcome)
     }
 
     /// Posts a finished report and returns once the target has accepted it.
@@ -833,8 +838,12 @@ fn identity() -> GeneratorIdentity {
     }
 }
 
-fn shape_report(shape: DriveShape, plan: &LoadPlan, outcome: &LoadOutcome) -> ShapeReport {
-    ShapeReport {
+fn shape_report(
+    shape: DriveShape,
+    plan: &LoadPlan,
+    outcome: &LoadOutcome,
+) -> Result<ShapeReport, SessionError> {
+    Ok(ShapeReport {
         shape: shape.key.to_string(),
         object_bytes: shape.bytes as u64,
         requests_scheduled: outcome.scheduled,
@@ -859,8 +868,10 @@ fn shape_report(shape: DriveShape, plan: &LoadPlan, outcome: &LoadOutcome) -> Sh
             .warning(None)
             .map(|warning| warning.message)
             .filter(|_| outcome.saturation.is_saturated()),
-        generator_cpu_pct: outcome.generator_cpu_pct,
-    }
+        generator_cpu_pct: outcome
+            .process_cpu_pct()
+            .ok_or(SessionError::ProcessClock)?,
+    })
 }
 
 /// Independent consistency check on the receiving host. This catches a

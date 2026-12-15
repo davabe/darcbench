@@ -210,7 +210,7 @@ pub(crate) fn idle_web_windows(module: &ModuleResult) -> impl Iterator<Item = &s
         .get("capacity_attempts")
         .filter(|_| {
             module.module.id.as_str() == "web.static"
-                && matches!(module.module.version.as_str(), "2.0.0" | "2.0.1")
+                && matches!(module.module.version.as_str(), "2.0.0" | "2.0.1" | "2.1.0")
         })
         .and_then(|a| a.as_object())
         .into_iter()
@@ -447,7 +447,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "php.zts",
             "startup_wait_method",
         ],
-        ("web.static", "2.0.0" | "2.0.1") => &[
+        ("web.static", "2.0.0" | "2.0.1" | "2.1.0") => &[
             "module.version",
             "agent.build_target",
             "connections",
@@ -803,7 +803,8 @@ fn check(
                 memory::check(module, module_index, inventory, workload)?;
                 Ok(())
             }
-            ("web.static", "2.0.0" | "2.0.1") | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => {
+            ("web.static", "2.0.0" | "2.0.1" | "2.1.0")
+            | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => {
                 io_validation::check(module, profile, workload_profile)
             }
             _ => {
@@ -1988,7 +1989,7 @@ mod io_validation {
             warmup: bool,
             duration_ms: f64,
             achieved_rate_per_s: f64,
-            process_cpu_pct: f64,
+            process_cpu_pct: Value,
             slip_p99_ms: f64,
             response_sum_ms: f64,
             response_p99_ms: f64,
@@ -1996,6 +1997,46 @@ mod io_validation {
             p99_equal: u64,
             #[serde(flatten)]
             schedule: Schedule,
+        }
+
+        impl Latency {
+            /// The clock window excludes connection warm-up but includes
+            /// the drain. Its duration is independent of the reported rate.
+            fn window_ms(&self, module: &ModuleResult, row: &Value) -> Option<f64> {
+                let n = self.schedule.completed;
+                if module.module.version != "2.1.0" {
+                    self.process_cpu_pct
+                        .as_f64()
+                        .filter(|p| p.is_finite() && *p >= 0.0)?;
+                    return Some(if n == 0 {
+                        self.duration_ms
+                    } else {
+                        n as f64 / self.achieved_rate_per_s * 1000.0
+                    });
+                }
+                let ns = row.get("window_ns")?.as_u64()?;
+                let window = Duration::from_nanos(ns).as_secs_f64();
+                if ns == 0 || self.achieved_rate_per_s != n as f64 / window {
+                    return None;
+                }
+                let cpu = row.get("process_cpu_ns")?;
+                if cpu.is_null() {
+                    if !self.process_cpu_pct.is_null()
+                        || !module.warnings.iter().any(|w| {
+                            w.code == WarningCode::Informational
+                                && w.metric_key.as_deref() == Some(MEAN)
+                        })
+                    {
+                        return None;
+                    }
+                } else {
+                    let used = Duration::from_nanos(cpu.as_u64()?).as_secs_f64();
+                    if self.process_cpu_pct.as_f64()? != used / window * 100.0 {
+                        return None;
+                    }
+                }
+                Some(window * 1000.0)
+            }
         }
 
         impl Schedule {
@@ -2030,6 +2071,12 @@ mod io_validation {
             let ctx = &m.context;
             if ctx.get("tls_resumption").and_then(Value::as_bool) != Some(false) {
                 return Err(("", "context.tls_resumption"));
+            }
+            if m.module.version == "2.1.0"
+                && ctx.get("process_cpu_clock").and_then(Value::as_str)
+                    != Some("CLOCK_PROCESS_CPUTIME_ID")
+            {
+                return Err(("", "context.process_cpu_clock"));
             }
             let connections = ctx
                 .get("connections")
@@ -2070,7 +2117,7 @@ mod io_validation {
                         || !fits(phase_ms as f64, entry.seconds * 1000.0)
                         || !fits(entry.seconds * 1000.0, entry.duration_ms)
                         || entry.completed.checked_add(entry.errors).is_none()
-                        || (m.module.version == "2.0.1"
+                        || (m.module.version != "2.0.0"
                             && !entry.warmup
                             && entry.completed == 0
                             && entry.errors == 0
@@ -2110,9 +2157,9 @@ mod io_validation {
                 .get("latency_probes")
                 .and_then(|v| Vec::<Probe>::deserialize(v).ok())
                 .ok_or(PROBES)?;
-            let attempts = ctx
+            let rows = ctx
                 .get("latency_attempts")
-                .and_then(|v| Vec::<Latency>::deserialize(v).ok())
+                .and_then(Value::as_array)
                 .ok_or(LATENCY)?;
             let share = ctx
                 .get("latency_load_share")
@@ -2127,7 +2174,7 @@ mod io_validation {
                 .map(|s| s.median)
             else {
                 if !probes.is_empty()
-                    || !attempts.is_empty()
+                    || !rows.is_empty()
                     || share != 0.0
                     || offered != 0.0
                     || m.metric(MEAN).is_some()
@@ -2138,7 +2185,7 @@ mod io_validation {
                 }
                 return Ok(elapsed);
             };
-            if !(1..=5).contains(&probes.len()) || attempts.len() != plan.reps() {
+            if !(1..=5).contains(&probes.len()) || rows.len() != plan.reps() {
                 return Err(PROBES);
             }
             let mut expected = capacity * 0.25;
@@ -2161,7 +2208,8 @@ mod io_validation {
             }
             let mut means = Vec::new();
             let mut tails = Vec::new();
-            for (i, attempt) in attempts.iter().enumerate() {
+            for (i, row) in rows.iter().enumerate() {
+                let attempt = Latency::deserialize(row).map_err(|_| LATENCY)?;
                 let (rep, warmup) = plan.phase(i);
                 let s = &attempt.schedule;
                 let n = s.completed;
@@ -2169,8 +2217,6 @@ mod io_validation {
                 if (attempt.rep, attempt.warmup) != (rep, warmup)
                     || !s.valid(expected, phase_ms)
                     || !fits(phase_ms as f64, duration_ms)
-                    || !attempt.process_cpu_pct.is_finite()
-                    || attempt.process_cpu_pct < 0.0
                     || !attempt.achieved_rate_per_s.is_finite()
                     || attempt.achieved_rate_per_s < 0.0
                     || (n == 0) != (attempt.achieved_rate_per_s == 0.0)
@@ -2178,12 +2224,7 @@ mod io_validation {
                     return Err(LATENCY);
                 }
                 elapsed += duration_ms;
-                // Loadgen's measured window excludes the connection warm-up.
-                let window = if n == 0 {
-                    duration_ms
-                } else {
-                    n as f64 / attempt.achieved_rate_per_s * 1000.0
-                };
+                let window = attempt.window_ms(m, row).ok_or(LATENCY)?;
                 // Slip is recorded for every request, including errors.
                 // Each successful response includes at least its own slip.
                 let rank = (99 * s.scheduled).div_ceil(100);
@@ -2795,7 +2836,7 @@ mod io_validation {
 pub(crate) mod contract_tests {
     use super::{
         contracts::{rules, Observation::*},
-        io_tests::{constant, inspect, quantile_fixture, result, warn, web_fixture},
+        io_tests::{clock_web_fixture, constant, inspect, quantile_fixture, result, warn},
         tests::frozen_fixture,
         *,
     };
@@ -2860,12 +2901,7 @@ pub(crate) mod contract_tests {
     pub(crate) fn fixture(id: &str) -> ModuleResult {
         match id {
             "cpu.mixed" | "memory.bandwidth" => return confirmed_fixture(id),
-            "web.static" => {
-                let mut m = web_fixture();
-                m.module.version = "2.0.1".into();
-                m.context.insert("workload_version".into(), json!("2.0.1"));
-                return m;
-            }
+            "web.static" => return clock_web_fixture(),
             "storage.mixed" => return quantile_fixture(100),
             _ => {}
         }
@@ -4484,6 +4520,61 @@ pub(crate) mod io_tests {
                 metric.key
             );
         }
+    }
+
+    pub(super) fn clock_web_fixture() -> ModuleResult {
+        let mut m = web_fixture();
+        m.module.version = "2.1.0".into();
+        m.context.insert("workload_version".into(), json!("2.1.0"));
+        m.context.insert(
+            "process_cpu_clock".into(),
+            json!("CLOCK_PROCESS_CPUTIME_ID"),
+        );
+        for row in m
+            .context
+            .get_mut("latency_attempts")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+        {
+            row["window_ns"] = json!(300_000_000_u64);
+            row["process_cpu_ns"] = json!(405_000_000_u64);
+        }
+        m
+    }
+
+    #[test]
+    fn web_cpu_requires_replayable_windows_and_explicitly_missing_observations() {
+        let mut m = clock_web_fixture();
+        inspect(&m).unwrap();
+        for (key, value) in [
+            ("window_ns", json!(299_999_999_u64)),
+            ("window_ns", json!(0)),
+            ("process_cpu_pct", json!(13.5)),
+            ("process_cpu_ns", json!(0)),
+            ("process_cpu_ns", Value::Null),
+            ("process_cpu_pct", Value::Null),
+            ("achieved_rate_per_s", json!(499.99)),
+        ] {
+            let mut changed = m.clone();
+            changed.context.get_mut("latency_attempts").unwrap()[2][key] = value;
+            assert!(inspect(&changed).is_err(), "unchecked {key}");
+        }
+        let attempts = m.context.get_mut("latency_attempts").unwrap();
+        attempts[1]["process_cpu_ns"] = Value::Null;
+        attempts[1]["process_cpu_pct"] = Value::Null;
+        assert!(inspect(&m).is_err());
+        m.warnings.push(Warning {
+            code: WarningCode::Informational,
+            message: String::new(),
+            metric_key: Some("latency.small_mean".into()),
+        });
+        inspect(&m).unwrap();
+        m.context.remove("process_cpu_clock");
+        assert!(inspect(&m).is_err());
+        let mut legacy = web_fixture();
+        legacy.context.get_mut("latency_attempts").unwrap()[0]["process_cpu_pct"] = Value::Null;
+        assert!(inspect(&legacy).is_err());
     }
 
     #[test]

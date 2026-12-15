@@ -247,15 +247,21 @@ pub struct LoadOutcome {
     pub slip_ms: Vec<f64>,
     /// Requests actually completed per second over the measured window.
     pub achieved_rate_per_s: f64,
-    /// CPU of the entire agent process as a percentage of one core.
-    /// This includes the origin for an in-process experiment.
-    pub generator_cpu_pct: f64,
+    /// CPU time of the whole process, including the in-process origin.
+    /// Missing when either clock read failed or the counter went backwards.
+    pub process_cpu: Option<Duration>,
     /// Pickups later than both the inter-arrival period and the noise floor.
     pub worker_starvation: u64,
     pub saturation: Saturation,
 }
 
 impl LoadOutcome {
+    /// One core for the entire window represents 100%.
+    pub fn process_cpu_pct(&self) -> Option<f64> {
+        let cpu = self.process_cpu?;
+        (!self.elapsed.is_zero()).then(|| cpu.as_secs_f64() / self.elapsed.as_secs_f64() * 100.0)
+    }
+
     /// Report the measured condition. Target rejections can produce the
     /// same completion shortfall as a client-side limit.
     pub fn warning(&self, metric_key: Option<String>) -> Option<Warning> {
@@ -271,12 +277,16 @@ impl LoadOutcome {
                 self.worker_starvation,
             ),
         };
+        let cpu = self.process_cpu_pct().map_or_else(
+            || "unavailable".to_string(),
+            |value| format!("{value:.1}% of one core"),
+        );
         Some(Warning {
             code: WarningCode::GeneratorSaturated,
             message: format!(
                 "{detail} Of {} scheduled requests, {} succeeded and {} failed. Process CPU was \
-                 {:.1}% of one core. The phase is degraded. These observations cannot locate the bottleneck.",
-                self.scheduled, self.completed, self.errors, self.generator_cpu_pct,
+                 {cpu}. The phase is degraded. These observations cannot locate the bottleneck.",
+                self.scheduled, self.completed, self.errors,
             ),
             metric_key,
         })
@@ -480,7 +490,7 @@ pub(crate) fn run_until(
     let starvation_threshold =
         period.max(Duration::from_secs_f64(SCHEDULER_NOISE_FLOOR_MS / 1000.0));
 
-    let cpu_before = process_cpu_seconds();
+    let cpu_before = process_cpu_time();
     let started = Instant::now();
 
     let end = started
@@ -556,7 +566,7 @@ pub(crate) fn run_until(
         return Err(timeout());
     }
     let elapsed = started.elapsed();
-    let cpu_used = process_cpu_seconds() - cpu_before;
+    let process_cpu = elapsed_cpu(cpu_before, process_cpu_time());
     if elapsed.is_zero() {
         return Err(ModuleError::Workload("load clock did not advance".into()));
     }
@@ -574,7 +584,7 @@ pub(crate) fn run_until(
         error_examples: samples.error_examples,
         bytes: samples.bytes,
         achieved_rate_per_s: samples.response_ms.len() as f64 / seconds,
-        generator_cpu_pct: (cpu_used / seconds) * 100.0,
+        process_cpu,
         worker_starvation: starvation.load(Ordering::Relaxed),
         service_ms: samples.service_ms,
         response_ms: samples.response_ms,
@@ -654,40 +664,16 @@ pub(crate) fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len() as f64
 }
 
-/// This process's cumulative CPU time in seconds, generator included.
-///
-/// The agent's whole process rather than the generator's threads alone: Rust's
-/// standard library does not expose thread ids, so per-thread accounting would
-/// mean walking `/proc/self/task` and matching threads by name. During a load
-/// phase the generator dominates this figure, and the number is reported as
-/// context rather than used as the saturation criterion, so the extra precision
-/// would buy nothing.
-///
-/// Returns 0.0 where `/proc` is not readable, which makes the CPU figure absent
-/// rather than fabricated.
-fn process_cpu_seconds() -> f64 {
-    let Ok(raw) = std::fs::read_to_string("/proc/self/stat") else {
-        return 0.0;
-    };
-    // `comm` may contain spaces and parentheses, so fields are counted from the
-    // last `)`, never by splitting the whole line.
-    let Some(position) = raw.rfind(')') else {
-        return 0.0;
-    };
-    let mut fields = raw[position + 1..].split_whitespace();
-    // state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt
-    // are fields 3..=13; utime is 14 and stime is 15.
-    let Some(utime) = fields.nth(11).and_then(|v| v.parse::<f64>().ok()) else {
-        return 0.0;
-    };
-    let Some(stime) = fields.next().and_then(|v| v.parse::<f64>().ok()) else {
-        return 0.0;
-    };
-    // USER_HZ is 100 on every Linux target this agent builds for. Getting it
-    // from `sysconf` would need libc, which this workspace does without; the
-    // consequence of being wrong is a mis-scaled context figure, not a wrong
-    // verdict, because nothing decides on this value.
-    (utime + stime) / 100.0
+/// Read CPU consumed by all threads. The fallible form keeps an
+/// unavailable clock distinct from an actual zero CPU delta.
+pub(crate) fn process_cpu_time() -> Option<Duration> {
+    use rustix::time::{clock_gettime_dynamic, ClockId, DynamicClockId};
+    let time = clock_gettime_dynamic(DynamicClockId::Known(ClockId::ProcessCPUTime)).ok()?;
+    Duration::try_from(time).ok()
+}
+
+fn elapsed_cpu(start: Option<Duration>, end: Option<Duration>) -> Option<Duration> {
+    end?.checked_sub(start?)
 }
 
 #[cfg(test)]
@@ -988,7 +974,10 @@ mod tests {
             let outcome = run(&target, &bad).unwrap();
             assert!(outcome.scheduled >= 1, "{bad:?}");
             assert!(outcome.achieved_rate_per_s.is_finite(), "{outcome:?}");
-            assert!(outcome.generator_cpu_pct.is_finite(), "{outcome:?}");
+            assert!(
+                outcome.process_cpu_pct().is_some_and(f64::is_finite),
+                "{outcome:?}"
+            );
         }
     }
 
@@ -1073,19 +1062,23 @@ mod tests {
     fn generator_cpu_is_recorded_and_plausible() {
         let target = FixedLatency::new(Duration::from_millis(1));
         let outcome = run(&target, &plan(50.0, 600, 8)).unwrap();
-        assert!(
-            outcome.generator_cpu_pct >= 0.0 && outcome.generator_cpu_pct.is_finite(),
-            "{}",
-            outcome.generator_cpu_pct
-        );
-        // Sleeping workers are not busy workers: a generator driving a target
-        // that does nothing but sleep cannot have saturated a core.
-        // A generous ceiling: process CPU is counted in 10 ms jiffies over a
-        // sub-second window, so the quantisation error is worth a whole core.
-        assert!(
-            outcome.generator_cpu_pct < 100.0 * (num_cpus_upper_bound() + 1.0),
-            "{} exceeds what this machine has",
-            outcome.generator_cpu_pct
+        let pct = outcome.process_cpu_pct().unwrap();
+        assert!(pct > 0.0 && pct.is_finite(), "{pct}");
+        // The process includes concurrent tests and the two clock reads
+        // bracket the wall window. Allow one core of sampling headroom.
+        assert!(pct < 100.0 * (num_cpus_upper_bound() + 1.0), "{pct}");
+    }
+
+    #[test]
+    fn missing_or_decreasing_cpu_counters_do_not_create_measurements() {
+        let t = Some(Duration::from_secs(123));
+        assert_eq!(elapsed_cpu(t, t), Some(Duration::ZERO));
+        assert_eq!(elapsed_cpu(None, t), None);
+        assert_eq!(elapsed_cpu(t, None), None);
+        assert_eq!(elapsed_cpu(t, Some(Duration::ZERO)), None);
+        assert_eq!(
+            elapsed_cpu(t, Some(Duration::new(123, 2_300_000))),
+            Some(Duration::from_micros(2300))
         );
     }
 
