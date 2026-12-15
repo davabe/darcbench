@@ -841,12 +841,19 @@ fi
 # Wait for a real module start so a fast failure at preflight cannot pass.
 # Only the child we created receives a signal. Each case has its own state.
 if python3 -I - "$BIN" "$STATE" <<'PY'
-import json, os, pathlib, select, signal, subprocess, sys, time
+import hashlib, json, os, pathlib, select, shutil, signal, subprocess, sys, time
 binary, root = sys.argv[1:]
+expected_hash = 'sha256:' + hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest()
 for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM), ('pipe', None)):
     home = pathlib.Path(root) / case
+    executable = pathlib.Path(binary)
+    if case == 'terminate':
+        # Simulate an atomic upgrade using a private executable copy only.
+        executable = pathlib.Path(root) / 'agent-copy'
+        shutil.copyfile(binary, executable)
+        executable.chmod(0o700)
     child = subprocess.Popen(
-        [binary, 'run', '--profile', 'quick', '--modules', 'cpu.mixed', '--no-tui'],
+        [executable, 'run', '--profile', 'quick', '--modules', 'cpu.mixed', '--no-tui'],
         env=dict(os.environ, DARCBENCH_HOME=str(home), NO_COLOR='1'),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
@@ -859,6 +866,12 @@ for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM), (
             chunk = os.read(child.stdout.fileno(), 4096)
             assert chunk and len(header) < 65536, (case, 'missing start')
             header += chunk
+        if case == 'terminate':
+            replacement = pathlib.Path(root) / 'replacement'
+            replacement.write_bytes(b'new file')
+            replacement.replace(executable)
+            # A literal filename must never be confused with a kernel suffix.
+            (pathlib.Path(root) / 'agent-copy (deleted)').write_bytes(b'unrelated file')
         if sig is None:
             child.stdout.close()
         else:
@@ -872,6 +885,7 @@ for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM), (
             child.wait(timeout=90)
     bundle, = (home/'runs').glob('run_*/bundle.json')
     run = json.loads(bundle.read_bytes())
+    assert run['meta']['agent_build_hash'] == expected_hash, case
     assert run['run']['state'] == 'cancelled' and run['verdict']['state'] == 'invalid'
     assert [m['status'] for m in run['modules']] == ['cancelled']
     assert not list((home/'scratch').iterdir())

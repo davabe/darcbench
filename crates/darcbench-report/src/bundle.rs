@@ -36,23 +36,14 @@ pub struct BundleMeta {
     pub generated_at: darcbench_protocol::Timestamp,
     /// SHA-256 of the agent executable that produced this bundle.
     ///
-    /// `Verified` requires this to match a published release
-    /// ([ADR-0008](../../../docs/adr/0008-result-verification.md)), which is
-    /// what raises the cost of faking a result from "edit a JSON file" to
-    /// "reproduce a build and patch it". The server half does not exist yet;
-    /// recording it now costs an optional field, and adding it later would mean
-    /// a schema change during a launch.
+    /// A reader can compare this claim with a release manifest as described
+    /// in [ADR-0008](../../../docs/adr/0008-result-verification.md). Anyone
+    /// who controls a signing key can supply a digest of their choosing.
+    /// A match provides no proof of which program ran or of its runtime
+    /// integrity. See `T-SCORE-FRAUD`.
     ///
-    /// **What it proves and does not.** It proves the bundle was produced by a
-    /// binary byte-identical to one we published. It does not prove that binary
-    /// was running unmodified in memory, and nothing short of hardware
-    /// attestation would - which DARCBench will not require. See
-    /// `T-SCORE-FRAUD`.
-    ///
-    /// `None` when the executable cannot be located or read, which is the
-    /// honest answer on a host where `/proc` is restricted or the binary was
-    /// replaced under a running process. A fabricated hash would be worse than
-    /// an absent one: it is the field whose whole purpose is to be checked.
+    /// `None` when the executable cannot be read, for example when access
+    /// to `/proc/self/exe` is restricted.
     ///
     /// **Not a comparability key, deliberately.** Comparability still turns on
     /// `agent_version` and `build_target`. A hash changes on every rebuild, so
@@ -74,6 +65,13 @@ fn agent_build_hash() -> Option<String> {
     use sha2::{Digest, Sha256};
     static HASH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     HASH.get_or_init(|| {
+        // On Linux follow the kernel's reference to the executing inode.
+        // Reading the link as text and reopening that name can hash an
+        // unrelated file after an atomic upgrade, including a literal file
+        // whose name happens to end in " (deleted)".
+        #[cfg(target_os = "linux")]
+        let path = "/proc/self/exe";
+        #[cfg(not(target_os = "linux"))]
         let path = std::env::current_exe().ok()?;
         let mut file = std::fs::File::open(path).ok()?;
         let mut hasher = Sha256::new();
