@@ -7,12 +7,14 @@ use darcbench_protocol::{metrics::WarningCode, Direction, ModuleResult, Profile}
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{close_positive, InconsistentMetric};
+use super::{
+    close_positive,
+    kernel_stream::{BANDWIDTH, GRANULE, MAX_BATCH, MAX_BYTES, STEPS},
+    InconsistentMetric,
+};
 
 mod domains;
 
-const GRANULE: u64 = 4096;
-const MAX_BYTES: u64 = 512 << 20;
 const DEFAULT_LLC: u64 = 32 << 20;
 const DEFAULT_L2: u64 = 256 << 10;
 const PLAN: &str = "context.plan";
@@ -178,7 +180,6 @@ pub(super) fn check(
     inventory: Option<&Inventory>,
     workload: Profile,
 ) -> Result<(), InconsistentMetric> {
-    const STEPS: u64 = 1 << 16;
     const SEED: u64 = 0x0DA2_C8E0_C4A1_5EED;
     let mismatch = |field| InconsistentMetric {
         module_index,
@@ -252,15 +253,17 @@ pub(super) fn check(
             "multi" if !latency => (threads, multi),
             _ => return Err(mismatch("key")),
         };
-        let streams = match access {
-            "sequential_read" | "sequential_write" | "random_read" | "latency_random" => 1,
-            "sequential_copy" => 2,
-            "triad" => 3,
-            "cache_read" => {
-                bytes = cache;
-                1
-            }
-            _ => return Err(mismatch("key")),
+        if access == "cache_read" {
+            bytes = cache;
+        }
+        let streams = if latency {
+            1
+        } else {
+            BANDWIDTH
+                .into_iter()
+                .find(|&(name, _)| name == access)
+                .ok_or_else(|| mismatch("key"))?
+                .1
         };
         let (unit, direction) = if latency {
             ("ns", Direction::LowerIsBetter)
@@ -276,7 +279,7 @@ pub(super) fn check(
         let passes = calibration
             .get(&format!("{}.passes", metric.key))
             .and_then(Value::as_u64)
-            .filter(|n| (1..=1 << 24).contains(n))
+            .filter(|n| (1..=MAX_BATCH).contains(n))
             .ok_or_else(|| mismatch("context.calibration"))?;
         let mib = bytes as f64 / 1_048_576.0 * workers as f64 * streams as f64 * passes as f64;
         for sample in &metric.samples {

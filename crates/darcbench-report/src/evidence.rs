@@ -9,6 +9,7 @@ use calibration::{confirmed_batch, confirmed_kernel};
 pub(crate) use io_validation::web::unresolved_web_latencies;
 pub use io_validation::web::{latency_diagnostics, WebLatency, WebTail, WebWindow};
 mod deployment;
+mod kernel_stream;
 mod memory;
 mod network;
 pub use network::paths::{measured_network_paths, NetworkPath};
@@ -1572,8 +1573,8 @@ fn check_sampling(
     {
         return Err(mismatch("context.calibration_probes"));
     }
-    const BOUND: f64 = 0.15;
-    let adaptive = matches!(workload, Profile::Standard | Profile::Deep);
+    use kernel_stream::STABILITY_BOUND as BOUND;
+    let adaptive = kernel_stream::adaptive(workload);
     let max = if adaptive { 2 * base } else { base };
     let policy = module
         .context
@@ -1753,14 +1754,10 @@ fn check_cpu_work(module: &ModuleResult, module_index: usize) -> Result<(), Inco
             field,
         };
         let (workload, shape) = metric.key.split_once('.').ok_or_else(|| mismatch("key"))?;
-        let (unit, per_iteration) = match workload {
-            "crypto_sha256" => ("MiB/s", 1.0),
-            "compress_deflate" => ("MiB/s", 0.5),
-            "json_roundtrip" => ("ops/s", 1.0),
-            "integer_sort" => ("Melem/s", 262_144.0 / 1e6),
-            "float_matmul" => ("MFLOP/s", 4_194_304.0 / 1e6),
-            _ => return Err(mismatch("key")),
-        };
+        let (_, unit, per_iteration) = kernel_stream::CPU
+            .into_iter()
+            .find(|&(name, _, _)| name == workload)
+            .ok_or_else(|| mismatch("key"))?;
         if metric.unit != unit {
             return Err(mismatch("unit"));
         }
@@ -1784,7 +1781,7 @@ fn check_cpu_work(module: &ModuleResult, module_index: usize) -> Result<(), Inco
         let iterations = calibration
             .get(&format!("{}.iterations", metric.key))
             .and_then(|v| v.as_u64())
-            .filter(|n| (1..=1 << 24).contains(n))
+            .filter(|n| (1..=kernel_stream::MAX_BATCH).contains(n))
             .ok_or_else(|| mismatch("context.calibration"))?;
         let work = per_iteration * workers as f64 * iterations as f64;
         for sample in &metric.samples {

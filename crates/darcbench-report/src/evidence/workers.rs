@@ -5,6 +5,14 @@ use super::InconsistentMetric;
 use darcbench_protocol::{metrics::ModuleStatus, ModuleResult};
 use serde_json::Value;
 
+pub(super) fn fixed(m: &ModuleResult) -> bool {
+    matches!(
+        (m.module.id.as_str(), m.module.version.as_str()),
+        ("cpu.mixed", "1.1.2" | "1.2.0" | "1.2.1")
+            | ("memory.bandwidth", "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2")
+    )
+}
+
 pub(super) fn check(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
     let cpu = &bundle.environment.cpu;
     let platform = &bundle.environment.platform;
@@ -28,11 +36,7 @@ pub(super) fn check(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
             continue;
         }
         let workload = (m.module.id.as_str(), m.module.version.as_str());
-        let fixed = matches!(
-            workload,
-            ("cpu.mixed", "1.1.2" | "1.2.0" | "1.2.1")
-                | ("memory.bandwidth", "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2")
-        );
+        let fixed = fixed(m);
         // A blocked preflight may record missing readings. A successful cycle
         // with the fixed allocation guard could not have started without them.
         let guarded = bundle.run.cycle_target_minutes.is_some()

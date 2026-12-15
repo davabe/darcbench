@@ -502,6 +502,7 @@ impl Attempts {
                     || !stream::matches_attempt(
                         result,
                         bundle.run.workload_profile.unwrap_or(bundle.run.profile),
+                        bundle.environment.cpu.logical_cpus,
                         &self.samples,
                     )
                 {

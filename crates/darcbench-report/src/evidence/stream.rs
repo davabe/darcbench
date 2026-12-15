@@ -11,12 +11,13 @@ use serde_json::Value;
 use super::{
     contracts,
     io_validation::{storage, web::SHAPES},
-    schedule,
+    kernel_stream::Kernel,
+    schedule, workers,
 };
 
 #[derive(Clone, Copy)]
 enum Source {
-    Direct,
+    Kernel(Kernel),
     Storage,
     Web,
     Network,
@@ -25,8 +26,10 @@ enum Source {
 
 fn source(m: &ModuleResult) -> Option<Source> {
     Some(match (m.module.id.as_str(), m.module.version.as_str()) {
-        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1")
-        | ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2") => Source::Direct,
+        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1") => Source::Kernel(Kernel::Cpu),
+        ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2") => {
+            Source::Kernel(Kernel::Memory)
+        }
         ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => Source::Storage,
         ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1") => Source::Web,
         ("network.transfer", "3.0.0" | "4.0.0") => Source::Network,
@@ -48,8 +51,8 @@ pub(crate) fn limit(m: &ModuleResult, profile: Profile) -> Option<usize> {
     let count = warm + measured;
     Some(match source(m)? {
         Source::Storage => storage::KEYS.len() * count,
+        Source::Kernel(kernel) => kernel.limit(profile),
         _ if interrupted(m) => return None,
-        Source::Direct => m.metrics.iter().map(|metric| metric.samples.len()).sum(),
         Source::Web => (SHAPES.len() + 1) * count,
         Source::Network => 3 * count,
         Source::Services(rules) => {
@@ -69,6 +72,7 @@ pub(crate) fn interrupted(m: &ModuleResult) -> bool {
 pub(crate) fn matches_attempt(
     result: &ModuleResult,
     profile: Profile,
+    logical_cpus: usize,
     samples: &[ModuleSampleEvent],
 ) -> bool {
     let Some(source) = source(result) else {
@@ -77,6 +81,12 @@ pub(crate) fn matches_attempt(
     };
     if matches!(source, Source::Storage) && !storage::matches_prefix(samples, profile) {
         return false;
+    }
+    if let Source::Kernel(kernel) = source {
+        let threads = workers::fixed(result).then_some(logical_cpus);
+        if !kernel.matches_prefix(profile, threads, samples) {
+            return false;
+        }
     }
     if interrupted(result) {
         // An interrupted invocation need not publish a metric or its plan.
@@ -93,7 +103,7 @@ impl Observations<'_> {
         let (warmups, measured, _) = schedule(profile);
         let count = warmups + measured;
         match source {
-            Source::Direct | Source::Storage => {
+            Source::Kernel(_) | Source::Storage => {
                 // This includes the complete adaptive batch. The QD1 read
                 // and write invocations also yield derived p99 metrics.
                 for metric in &m.metrics {
@@ -255,13 +265,13 @@ mod tests {
         let mut m = crate::evidence::io_tests::storage_fixture(100);
         let events = direct_events(&m);
         assert_eq!(events.len(), 48);
-        assert!(matches_attempt(&m, Profile::Quick, &events));
+        assert!(matches_attempt(&m, Profile::Quick, 1, &events));
         m.metrics.swap(0, 1);
-        assert!(!matches_attempt(&m, Profile::Quick, &direct_events(&m)));
+        assert!(!matches_attempt(&m, Profile::Quick, 1, &direct_events(&m)));
         m.status = ModuleStatus::Failed;
         m.context.clear();
         m.metrics.clear();
-        let accepts = |s: &[ModuleSampleEvent]| matches_attempt(&m, Profile::Quick, s);
+        let accepts = |s: &[ModuleSampleEvent]| matches_attempt(&m, Profile::Quick, 1, s);
         assert_eq!(limit(&m, Profile::Quick), Some(48));
         for end in 0..=events.len() {
             assert!(accepts(&events[..end]), "prefix {end}");
@@ -279,6 +289,101 @@ mod tests {
         let mut extra = events.clone();
         extra.push(events[0].clone());
         assert!(!accepts(&extra));
+    }
+
+    #[test]
+    fn interrupted_kernels_retain_only_a_possible_prefix_and_constant_work() {
+        for id in ["cpu.mixed", "memory.bandwidth"] {
+            let mut m = crate::evidence::tests::quick_fixture(id);
+            let events = direct_events(&m);
+            assert!(matches_attempt(&m, Profile::Quick, 1, &events));
+            m.metrics.swap(0, 1);
+            assert!(!matches_attempt(&m, Profile::Quick, 1, &direct_events(&m)));
+            m.metrics.clear();
+            m.context.clear();
+            m.status = ModuleStatus::Cancelled;
+            let accepts = |s: &[ModuleSampleEvent]| matches_attempt(&m, Profile::Quick, 1, s);
+            for end in 0..=events.len() {
+                assert!(accepts(&events[..end]), "{id} prefix {end}");
+            }
+            for i in [0, 6, events.len() - 1] {
+                let mut changed = events.clone();
+                changed[i].value *= 2.0;
+                assert!(!accepts(&changed), "{id} changed work {i}");
+                changed[i].duration_ms *= 0.5;
+                // The last memory series is latency, so halving time and
+                // doubling its value quarters its dependent load count.
+                assert_eq!(accepts(&changed), changed[i].unit != "ns");
+            }
+            let mut fractional = events[0].clone();
+            fractional.value = 1000.0 / fractional.duration_ms / 1024.0;
+            assert!(!accepts(&[fractional]));
+            assert!(!accepts(&events[1..]));
+            assert!(!accepts(&events[6..]));
+        }
+    }
+
+    #[test]
+    fn only_a_fixed_worker_plan_proves_the_per_worker_batch_after_cancellation() {
+        for id in ["cpu.mixed", "memory.bandwidth"] {
+            let mut m = crate::evidence::tests::quick_fixture(id);
+            let mut events = direct_events(&m);
+            m.metrics.clear();
+            m.context.clear();
+            m.status = ModuleStatus::Cancelled;
+            // Three aggregate iterations (or pages) across the workers.
+            events[6].value = 3000.0 / events[6].duration_ms;
+            if id == "memory.bandwidth" {
+                events[6].value /= 256.0;
+            }
+            let accepts = |m: &ModuleResult, workers| {
+                matches_attempt(m, Profile::Quick, workers, &events[..7])
+            };
+            assert!(accepts(&m, 2));
+            m.module.version = if id == "cpu.mixed" { "1.2.1" } else { "3.1.2" }.into();
+            assert!(!accepts(&m, 2));
+            assert!(accepts(&m, 3));
+        }
+    }
+
+    #[test]
+    fn interrupted_series_can_extend_once_only_after_an_unstable_base() {
+        let mut m = result("cpu.mixed", "1.2.1");
+        m.status = ModuleStatus::Failed;
+        let make = |rep: u32, elapsed: f64, multi: bool| ModuleSampleEvent {
+            module: m.module.id.clone(),
+            metric_key: if multi {
+                "crypto_sha256.multi"
+            } else {
+                "crypto_sha256.single"
+            }
+            .into(),
+            unit: "MiB/s".into(),
+            rep,
+            warmup: rep < 2,
+            duration_ms: elapsed,
+            value: 1000.0 / elapsed,
+            module_progress: 0.05,
+        };
+        let accepts = |s: &[ModuleSampleEvent]| matches_attempt(&m, Profile::Standard, 1, s);
+        let mut events: Vec<_> = (0..9).map(|rep| make(rep, 200.0, false)).collect();
+        events.push(make(9, 200.0, false));
+        assert!(!accepts(&events));
+        events[9] = make(0, 200.0, true);
+        assert!(accepts(&events));
+        for (rep, event) in events.iter_mut().enumerate().take(9).skip(2) {
+            *event = make(rep as u32, 100.0 * (rep - 1) as f64, false);
+        }
+        assert!(!accepts(&events));
+        events.pop();
+        for rep in 9..16 {
+            events.push(make(rep, 200.0, false));
+            assert!(accepts(&events));
+        }
+        events.push(make(16, 200.0, false));
+        assert!(!accepts(&events));
+        events[16] = make(0, 200.0, true);
+        assert!(accepts(&events));
     }
 
     #[test]
@@ -320,7 +425,7 @@ mod tests {
         }
         m.context.insert("download_attempts".into(), downloads);
         let replay = |m: &ModuleResult, events: &[ModuleSampleEvent]| {
-            matches_attempt(m, Profile::Quick, events)
+            matches_attempt(m, Profile::Quick, 1, events)
         };
         assert!(replay(&m, &events));
         assert!(!replay(&m, &events[..12]));
