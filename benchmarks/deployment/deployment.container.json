@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "deployment.container",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "title": "Container deployment",
   "purpose": "Measure local image builds with and without cache reuse enabled, archive export and reimport, fresh container starts and time to the expected HTTP response.",
   "category": "deployment",
@@ -109,7 +109,7 @@
     "note": "Fixed and not profile-dependent. The builds are measured once each - a build takes seconds, so one observation is dominated by the work rather than by noise, and a second uncached build would cost another minute to learn very little. The two startup metrics take 7 and 5 repetitions and are the only ones here with a distribution behind them, because a container start takes a few hundred milliseconds and a single sample is mostly whatever the daemon happened to be doing."
   },
   "validation": [
-    "A build that did not succeed produces no metric rather than a duration; a failed build finishes quickly and would read as a fast machine.",
+    "Record attempts in order with elapsed nanoseconds, command outcomes, archive length and readiness poll results. Only successful operations with positive durations contribute to metrics.",
     "Retain every successful build time. Report the first time divided by the repeat time for every successful pair, including ratios below one.",
     "A startup metric needs a majority of its repetitions to have succeeded. Below that the machine is failing to start containers, which is a finding rather than a set of slow samples to average.",
     "Any metric whose coefficient of variation exceeds the stability bound raises a warning and degrades the result."
@@ -118,7 +118,7 @@
     "operator cancellation",
     "no container runtime, or a runtime whose daemon does not answer",
     "no scratch directory was provided",
-    "the pinned BusyBox image is missing locally for startup and health"
+    "local capacity cannot be verified or falls below the reserve before another operation"
   ],
   "cleanup": "The module removes its containers, generated image tag, build context and archive, including on failure. After a crash or daemon outage, check the per-run label com.getdarc.darcbench.run and confirm the run has stopped before removing leftovers.",
   "stability_cv_bound": 0.2,
@@ -131,6 +131,7 @@
     "sandbox"
   ],
   "limitations": [
+    "Missing BusyBox, unverified limits or an unsafe loopback publication withhold the affected startup metrics. The build and archive measurements remain available.",
     "An untimed limits probe starts the same local BusyBox image before startup and health. Every timed container is new. Image pages may already be cached.",
     "Startup and health are measured against BusyBox rather than an application image, so they describe what the runtime costs and not what any particular application costs to boot. A real service adds its own start-up on top, and that part is a property of the service.",
     "health.to_serving includes the runtime's port publication, which a container started without a published port does not pay. It is timed from the moment the container is asked for, because that is when an operator starts waiting.",

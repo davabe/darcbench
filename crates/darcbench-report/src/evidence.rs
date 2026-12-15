@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+mod deployment;
 mod memory;
 mod oltp;
 mod sandbox;
@@ -246,7 +247,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             }
         }
         ("database.oltp", _) => oltp::comparability(version)?,
-        ("deployment.container", "1.0.1" | "1.0.2" | "2.0.0" | "2.0.1" | "3.0.0") => {
+        ("deployment.container", "1.0.1" | "1.0.2" | "2.0.0" | "2.0.1" | "3.0.0" | "3.1.0") => {
             const KEYS: &[&str] = &[
                 "runtime",
                 "runtime_version",
@@ -255,7 +256,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 "layers",
                 "sandbox",
             ];
-            if matches!(version, "2.0.0" | "2.0.1" | "3.0.0") {
+            if matches!(version, "2.0.0" | "2.0.1" | "3.0.0" | "3.1.0") {
                 KEYS
             } else {
                 &KEYS[..5]
@@ -625,6 +626,13 @@ fn check(
             }
             counts.sampled_metrics += 1;
         }
+        if (id, version) == ("deployment.container", "3.1.0") && !deployment::consistent(module) {
+            return Err(InconsistentMetric {
+                module_index,
+                metric_index: 0,
+                field: "context.deployment_trace",
+            });
+        }
         match module.status {
             ModuleStatus::Failed | ModuleStatus::Cancelled => {
                 counts.incomplete_modules += 1;
@@ -801,15 +809,17 @@ mod contracts {
                 ("roundtrip.unloaded_max", "ms", Lower, Single),
             ],
             ("database.oltp", _) => super::oltp::rules(version)?,
-            ("deployment.container", "1.0.1" | "1.0.2" | "2.0.0" | "2.0.1" | "3.0.0") => &[
-                ("build.uncached", "s", Lower, Single),
-                ("build.cached", "s", Lower, Single),
-                ("cache.speedup", "x", Higher, Single),
-                ("image.save", "MiB/s", Higher, Single),
-                ("image.load", "MiB/s", Higher, Single),
-                ("startup.cold", "ms", Lower, Duration(7)),
-                ("health.to_serving", "ms", Lower, Duration(5)),
-            ],
+            ("deployment.container", "1.0.1" | "1.0.2" | "2.0.0" | "2.0.1" | "3.0.0" | "3.1.0") => {
+                &[
+                    ("build.uncached", "s", Lower, Single),
+                    ("build.cached", "s", Lower, Single),
+                    ("cache.speedup", "x", Higher, Single),
+                    ("image.save", "MiB/s", Higher, Single),
+                    ("image.load", "MiB/s", Higher, Single),
+                    ("startup.cold", "ms", Lower, Duration(7)),
+                    ("health.to_serving", "ms", Lower, Duration(5)),
+                ]
+            }
             ("network.transfer", "3.0.0") => &[
                 ("dns_resolve.mean", "ms", Lower, Network),
                 ("tcp_connect.mean", "ms", Lower, Network),
@@ -865,10 +875,10 @@ mod contracts {
             (_, Network | Jitter | Observed(_)) => true,
             ("origin.cold", _) => false,
             ("roundtrip.unloaded_max", _) => absent("roundtrip.unloaded_mean"),
-            ("build.cached", _) if module.module.version == "3.0.0" => {
+            ("build.cached", _) if matches!(module.module.version.as_str(), "3.0.0" | "3.1.0") => {
                 absent("build.uncached") || withheld(module, key)
             }
-            ("cache.speedup", _) if module.module.version == "3.0.0" => {
+            ("cache.speedup", _) if matches!(module.module.version.as_str(), "3.0.0" | "3.1.0") => {
                 absent("build.uncached") || absent("build.cached")
             }
             ("build.cached", _) => absent("build.uncached"),
@@ -1163,7 +1173,7 @@ mod contracts {
                 _ => false,
             },
             "deployment.container" => {
-                if module.module.version == "3.0.0"
+                if matches!(module.module.version.as_str(), "3.0.0" | "3.1.0")
                     && value("image.save").is_some()
                     && value("build.uncached").is_none()
                 {
@@ -1178,12 +1188,15 @@ mod contracts {
                     value("cache.speedup"),
                 ) {
                     (Some(cold), Some(warm), Some(ratio)) => {
-                        (module.module.version == "3.0.0" || warm <= cold)
+                        (matches!(module.module.version.as_str(), "3.0.0" | "3.1.0")
+                            || warm <= cold)
                             && close_positive(ratio, cold / warm)
                     }
-                    (Some(_), None, None) => module.module.version == "3.0.0",
+                    (Some(_), None, None) => {
+                        matches!(module.module.version.as_str(), "3.0.0" | "3.1.0")
+                    }
                     (Some(cold), Some(warm), None) => {
-                        module.module.version != "3.0.0" && warm > cold
+                        !matches!(module.module.version.as_str(), "3.0.0" | "3.1.0") && warm > cold
                     }
                     (None, None, None) => true,
                     _ => false,
