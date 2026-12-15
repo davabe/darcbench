@@ -22,6 +22,33 @@ use crate::module::BenchmarkModule;
 use crate::network_transfer::NetworkTransfer;
 use crate::storage_mixed::StorageMixed;
 
+/// Stable identity and physical meaning shared by a producer and its
+/// catalogue check. Constructing these constants does no measured work.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MetricSpec {
+    pub key: &'static str,
+    pub unit: &'static str,
+    pub direction: darcbench_protocol::Direction,
+}
+
+impl MetricSpec {
+    pub(crate) const fn higher(key: &'static str, unit: &'static str) -> Self {
+        Self {
+            key,
+            unit,
+            direction: darcbench_protocol::Direction::HigherIsBetter,
+        }
+    }
+
+    pub(crate) const fn lower(key: &'static str, unit: &'static str) -> Self {
+        Self {
+            key,
+            unit,
+            direction: darcbench_protocol::Direction::LowerIsBetter,
+        }
+    }
+}
+
 /// Immutable set of modules this agent build can run.
 #[derive(Clone)]
 pub struct Registry {
@@ -103,16 +130,8 @@ impl Registry {
 
     /// Modules a profile runs, in execution order.
     ///
-    /// Only implemented modules appear: a profile resolves to what this build
-    /// can actually run, never to a wish list. The web-only profile is still
-    /// empty rather than pretending to run workloads that do not exist, and
-    /// `docs/ROADMAP.md` tracks when each profile becomes complete.
-    ///
-    /// `web.static` runs last in every profile that includes it. It is the only
-    /// module that starts a listener, and putting it after the others means a
-    /// machine where binding loopback fails - a locked-down container, an
-    /// exotic sandbox - has still produced every other result by the time that
-    /// shows up.
+    /// Custom runs require an explicit list. In particular, an omitted list
+    /// cannot silently select a profile with external traffic.
     ///
     /// Order matters, cheapest and least invasive first: `cpu.mixed` allocates
     /// almost nothing, `memory.bandwidth` allocates but writes nothing, and
@@ -132,117 +151,13 @@ impl Registry {
     /// A profile that claims a comparable total needs the Network category and
     /// therefore accepts the egress, disclosed by preflight before it starts.
     pub fn modules_for_profile(&self, profile: Profile) -> Vec<ModuleId> {
-        let has = |name: &str| -> Option<ModuleId> {
-            ModuleId::new(name)
-                .ok()
-                .filter(|id| self.modules.contains_key(id))
-        };
-        match profile {
-            // The web profile is now what its name says: the web module and
-            // nothing else. It stays `is_standard`, so a run of it is
-            // rankable - but with only one category measured it can never
-            // produce a *standard total*, and `missing_required_categories`
-            // says which four are absent.
-            Profile::WebOnly => [has("web.static"), has("php.runtime"), has("node.runtime")]
-                .into_iter()
-                .flatten()
-                .collect(),
-            Profile::ReadOnly => [has("cpu.mixed"), has("memory.bandwidth")]
-                .into_iter()
-                .flatten()
-                .collect(),
-            Profile::Quick => [
-                has("cpu.mixed"),
-                has("memory.bandwidth"),
-                has("storage.mixed"),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-            // Endurance repeats its module set for an hour, which is exactly why
-            // `network.transfer` is not in it.
-            //
-            // That module's transfer ceiling is a bound on what DARCBench will
-            // pull from a third party *per run*, and it is the mechanism that
-            // keeps the suite from being a traffic amplifier. Cycling the module
-            // fifteen times would either breach that bound fifteen-fold or
-            // divide each cycle's transfer until the measurement said nothing -
-            // and the honest version of the second option is not to run it.
-            // Sustained load on somebody else's CDN is not ours to generate.
-            //
-            // A real gap comes with that: bandwidth quotas and traffic shaping
-            // are exactly the kind of thing an hour-long run should catch. It
-            // needs an endpoint whose operator has agreed to an hour of
-            // traffic, which is a conversation rather than a code change, and
-            // it is on the backlog as one.
-            Profile::Endurance => [
-                has("cpu.mixed"),
-                has("memory.bandwidth"),
-                has("storage.mixed"),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-            // `php.runtime` is in `deep` and `web` but deliberately **not** in
-            // `standard`. It executes an interpreter the operator installed, and
-            // most machines have no PHP at all - a standard run that came back
-            // `Partial` on every machine that is not a PHP host would be
-            // reporting the profile's own assumptions as a fault of the
-            // machine. `deep` and `web` are chosen by an operator who wants
-            // them. See docs/adr/0013-executing-a-discovered-runtime.md.
-            Profile::Standard | Profile::Custom => [
-                has("cpu.mixed"),
-                has("memory.bandwidth"),
-                has("storage.mixed"),
-                has("network.transfer"),
-                has("web.static"),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-            Profile::Deep => [
-                has("cpu.mixed"),
-                has("memory.bandwidth"),
-                has("storage.mixed"),
-                has("network.transfer"),
-                has("web.static"),
-                has("php.runtime"),
-                has("node.runtime"),
-                // The database modules are in `deep` alone, and the argument is
-                // `php.runtime`'s exactly: they need a container runtime with a
-                // reachable daemon, most machines in this market have neither,
-                // and a standard run returning `Partial` on every one of them
-                // would be reporting the profile's assumptions as a fault of
-                // the machine.
-                //
-                // They also run last. Between them they start two containers,
-                // pull nothing but hold a gigabyte each while running, and are
-                // the only modules whose failure depends on a daemon rather
-                // than on this process - so a machine that cannot do it has
-                // still produced every other result by the time that shows up.
-                // Same ordering rule as `web.static`, one tier further out.
-                has("database.oltp"),
-                has("database.cache"),
-                // After the database modules and before the deploy one. It is
-                // the heaviest thing in the suite - two containers, three
-                // images, a WordPress install and three hundred posts inserted
-                // one at a time - so a machine that cannot finish it has still
-                // produced everything cheaper.
-                has("wordpress.site"),
-                // Last of all, and the only module that writes to a host
-                // filesystem it cannot put on a tmpfs: a build goes into the
-                // daemon's storage, because the storage driver is configured
-                // daemon-wide and changing it would be T-CONFIG. Running it
-                // after everything else means a machine that turns out not to
-                // have the disk for it has still produced every other result.
-                has("deployment.container"),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-        }
+        profile
+            .module_ids_v1()
+            .iter()
+            .filter_map(|name| ModuleId::new(name).ok())
+            .filter(|id| self.modules.contains_key(id))
+            .collect()
     }
-
     /// Validates a caller-supplied module list against the allow-list.
     ///
     /// Returns the unknown ids so the API can report precisely what was
@@ -346,14 +261,19 @@ mod tests {
             Profile::WebOnly,
             Profile::Custom,
         ] {
-            for id in registry.modules_for_profile(profile) {
+            let ids = registry.modules_for_profile(profile);
+            assert!(ids
+                .iter()
+                .map(ModuleId::as_str)
+                .eq(profile.module_ids_v1().iter().copied()));
+            for id in ids {
                 assert!(
                     registry.get(&id).is_some(),
                     "{profile} resolved to unimplemented module {id}"
                 );
             }
         }
-        // The web profile runs the web module and nothing else.
+        // Web includes the two discovered interpreters as well as loopback.
         assert_eq!(
             registry.modules_for_profile(Profile::WebOnly),
             vec![
@@ -442,11 +362,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn documented_repetition_policies_match_the_engine() {
-        use crate::module::RepetitionPolicy;
-
-        let registry = Registry::builtin();
+    fn catalogue_paths() -> Vec<std::path::PathBuf> {
         let catalogue = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks");
         let mut paths = Vec::new();
         for category in std::fs::read_dir(catalogue).expect("benchmark catalogue") {
@@ -462,8 +378,14 @@ mod tests {
             }
         }
         paths.sort();
+        paths
+    }
 
-        for path in paths {
+    #[test]
+    fn documented_repetition_policies_match_the_engine() {
+        use crate::module::RepetitionPolicy;
+        let registry = Registry::builtin();
+        for path in catalogue_paths() {
             let document: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(&path)
                     .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display())),

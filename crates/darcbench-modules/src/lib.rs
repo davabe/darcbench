@@ -76,6 +76,10 @@ pub use darcbench_core::module::{
 };
 pub use registry::Registry;
 
+/// Common hard ceiling for a module's estimated share of available RAM.
+/// Individual modules can impose tighter budgets.
+pub const MEMORY_BLOCK_SHARE: f64 = 0.60;
+
 /// ADR-0011 and ADR-0012 select ring for both sides of the TLS workload.
 /// Rustls 0.23.48 deprecated this provider because it lacks post-quantum
 /// algorithms. Changing the provider changes the handshake being measured

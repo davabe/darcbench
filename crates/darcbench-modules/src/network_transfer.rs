@@ -35,9 +35,10 @@
 //! module ever formats into a request is a byte count it computed and clamped
 //! itself.
 //!
-//! Volume is bounded by [`TRANSFER_CEILING_BYTES`] against a running total that
-//! spans calibration, warm-ups and every repetition. When the ceiling is
-//! reached the module stops and says so, rather than finishing the run.
+//! The application charges all decrypted HTTP response reads, including
+//! reachability, warm-ups and failed attempts, to [`TRANSFER_CEILING_BYTES`].
+//! This is not a wire-byte counter. DNS, TLS, request bytes, transport overhead
+//! and unread buffered bytes can also contribute to metered bandwidth.
 //!
 //! # What this module deliberately does not do
 //!
@@ -50,17 +51,17 @@
 //! profile and a different conversation with whoever runs the endpoint. Left
 //! out until there is an endpoint whose published purpose covers it.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
-use darcbench_protocol::stats::{metric_outlier_indices, outlier_indices, summarize};
+use darcbench_protocol::metrics::{Metric, MetricSample, Warning, WarningCode};
+use darcbench_protocol::stats::{metric_outlier_indices, summarize};
 use darcbench_protocol::{ModuleId, Profile};
 
-use crate::harness::time_reps;
+use crate::harness::try_time_reps;
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
     RepetitionPlan, RepetitionPolicy, SafetyClass,
@@ -70,17 +71,50 @@ use crate::network_endpoints::{
 };
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "3.0.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
 pub const MODULE_ID: &str = "network.transfer";
 
-/// Timeout for every network operation.
-///
-/// Generous enough for a satellite link, short enough that an unreachable host
-/// cannot stall a run. A benchmark that hangs is worse than one that fails.
+use crate::registry::MetricSpec;
+const DNS_MEAN: MetricSpec = MetricSpec::lower("dns_resolve.mean", "ms");
+const TCP_MEAN: MetricSpec = MetricSpec::lower("tcp_connect.mean", "ms");
+const TCP_JITTER: MetricSpec = MetricSpec::lower("tcp_connect.jitter", "ms");
+const TLS_MEAN: MetricSpec = MetricSpec::lower("tls_handshake.mean", "ms");
+const TTFB_MEAN: MetricSpec = MetricSpec::lower("ttfb.mean", "ms");
+const DOWNLOADS: [(MetricSpec, &str, usize); 2] = [
+    (
+        MetricSpec::higher("download.single", "Mbit/s"),
+        "Download (1 stream)",
+        1,
+    ),
+    (
+        MetricSpec::higher("download.multi", "Mbit/s"),
+        "Download (4 streams)",
+        PARALLEL_STREAMS,
+    ),
+];
+
+#[cfg(test)]
+pub(crate) fn metric_specs() -> Vec<MetricSpec> {
+    [DNS_MEAN, TCP_MEAN, TCP_JITTER, TLS_MEAN, TTFB_MEAN]
+        .into_iter()
+        .chain(DOWNLOADS.map(|shape| shape.0))
+        .collect()
+}
+
+/// Maximum TCP connect time or wait for one socket read or write.
 const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// From the start of system DNS through the final response byte. Allow a
+/// slower sustained transfer than the 20 Mbit/s estimate, but never renew
+/// this deadline when the peer makes progress.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Poll cancellation while waiting on an established socket. Short polls
+/// retry the same I/O without reconnecting or repeating the HTTP request.
+const CANCEL_POLL: Duration = Duration::from_millis(250);
 
 /// Streams opened by the multi-stream download.
 ///
@@ -230,11 +264,8 @@ impl Budget {
 
     /// Returns an unused part of a reservation.
     ///
-    /// Reads are reserved before they happen so the ceiling can never be
-    /// exceeded even transiently, but a TLS record is ~16 KiB where the read
-    /// buffer is 64 KiB. Without the refund the budget charges four times what
-    /// crossed the wire, hits its ceiling at a quarter of the intended volume,
-    /// and truncates the very downloads it is meant to bound.
+    /// Return any unused part of the buffer reservation. Only bytes delivered
+    /// to the application count against this budget.
     fn refund(&self, bytes: u64) {
         if bytes > 0 {
             self.spent.fetch_sub(bytes, Ordering::Relaxed);
@@ -254,6 +285,116 @@ impl Budget {
 // One timed connection
 // ---------------------------------------------------------------------------
 
+/// A single monotonic deadline for all phases of a connection. Tests supply
+/// a simulated clock so even a minute of slow progress needs no real sleep.
+#[derive(Clone, Copy)]
+struct RequestDeadline<'a> {
+    reporter: &'a dyn ModuleReporter,
+    now: &'a dyn Fn() -> Instant,
+    end: Instant,
+}
+
+impl<'a> RequestDeadline<'a> {
+    fn new(reporter: &'a dyn ModuleReporter, now: &'a dyn Fn() -> Instant) -> Self {
+        Self {
+            reporter,
+            now,
+            end: now() + REQUEST_TIMEOUT,
+        }
+    }
+
+    fn remaining(self) -> io::Result<Duration> {
+        if self.reporter.is_cancelled() {
+            // Interrupted is retryable inside write_all and rustls.
+            return Err(io::Error::other("network request cancelled"));
+        }
+        let left = self.end.saturating_duration_since((self.now)());
+        if left.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "network deadline"));
+        }
+        Ok(left)
+    }
+
+    /// DNS and TCP connect are single blocking calls. The system resolver
+    /// has no cancellation handle. Check both sides of each call and never
+    /// pass a stale result to the next phase.
+    fn blocking_phase<T>(
+        self,
+        operation: impl FnOnce(Duration) -> io::Result<T>,
+    ) -> io::Result<(T, f64)> {
+        let left = self.remaining()?;
+        let started = (self.now)();
+        let result = operation(left);
+        let elapsed_ms = (self.now)().duration_since(started).as_secs_f64() * 1000.0;
+        self.remaining()?;
+        Ok((result?, elapsed_ms))
+    }
+
+    fn socket_io(
+        self,
+        mut operation: impl FnMut(Duration) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let wait = Self {
+            end: self.end.min((self.now)() + TIMEOUT),
+            ..self
+        };
+        loop {
+            let result = operation(wait.remaining()?.min(CANCEL_POLL));
+            // A socket can wake late with data. Never count a late success.
+            wait.remaining()?;
+            if !result.as_ref().is_err_and(|error| {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                )
+            }) {
+                return result;
+            }
+        }
+    }
+}
+
+/// Bound every TCP operation below rustls. One plaintext read can consume
+/// many TLS records, including records that yield no application data.
+struct RequestSocket<'a> {
+    tcp: TcpStream,
+    deadline: RequestDeadline<'a>,
+    read_timeout: Option<Duration>,
+}
+
+impl Read for RequestSocket<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.deadline.socket_io(|timeout| {
+            // Avoid a setsockopt call per record in the throughput window.
+            if self.read_timeout != Some(timeout) {
+                self.tcp.set_read_timeout(Some(timeout))?;
+                self.read_timeout = Some(timeout);
+            }
+            self.tcp.read(buf)
+        })
+    }
+}
+
+impl Write for RequestSocket<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write_vectored(&[io::IoSlice::new(buf)])
+    }
+
+    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.deadline.socket_io(|timeout| {
+            self.tcp.set_write_timeout(Some(timeout))?;
+            self.tcp.write_vectored(bufs)
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.deadline.remaining()?;
+        self.tcp.flush()
+    }
+}
+
 /// Timings for one connection, in milliseconds. Every phase is separate.
 #[derive(Clone, Copy, Debug, Default)]
 struct Phases {
@@ -265,32 +406,39 @@ struct Phases {
     /// opening header read are deliberately excluded because they arrived
     /// before this window began.
     body_bytes: u64,
-    /// Seconds spent reading the body after the opening response read.
-    body_seconds: f64,
+    /// Include any response body bytes in the opening read for completeness.
+    received_bytes: u64,
+    /// Timed body interval on the process-wide monotonic clock. Four streams
+    /// can start and finish at different times even within one repetition.
+    body_window: Option<(Instant, Instant)>,
+    /// An address record is not proof of IPv6 connectivity.
+    resolved_ipv6: bool,
     /// Which address family the connection actually used.
     ipv6: bool,
     /// True when the requested response body was incomplete for any reason.
     truncated: bool,
 }
 
-impl Phases {
-    /// Transfer rate, or `None` when this connection cannot support one.
-    ///
-    /// A download the budget cut short is **not** a throughput measurement: the
-    /// bytes that did arrive divided by the fraction of a second they took is a
-    /// number with no physical meaning, and left unguarded it produces figures
-    /// like 652 Gbit/s. `MIN_RATE_BYTES` and `MIN_RATE_SECONDS` reject the same
-    /// shape arriving any other way - a body that was too small or finished too
-    /// fast to time.
-    fn mbit_s(&self) -> Option<f64> {
-        if self.truncated
-            || self.body_bytes < MIN_RATE_BYTES
-            || self.body_seconds < MIN_RATE_SECONDS
+/// All requested streams must complete. Rate is timed payload divided by the
+/// union's wall-clock span, including any gaps between transfers. Adding rates
+/// would count non-overlapping work as simultaneous throughput.
+fn download_rate(streams: &[Option<Phases>]) -> Option<f64> {
+    let mut bytes = 0_u64;
+    let (mut start, mut finish) = streams.first()?.as_ref()?.body_window?;
+    for stream in streams {
+        let phases = stream.as_ref()?;
+        let (first, last) = phases.body_window?;
+        if phases.truncated
+            || phases.body_bytes < MIN_RATE_BYTES
+            || last.duration_since(first).as_secs_f64() < MIN_RATE_SECONDS
         {
             return None;
         }
-        Some((self.body_bytes as f64 * 8.0) / self.body_seconds / 1_000_000.0)
+        start = start.min(first);
+        finish = finish.max(last);
+        bytes = bytes.checked_add(phases.body_bytes)?;
     }
+    Some(bytes as f64 * 8.0 / finish.duration_since(start).as_secs_f64() / 1_000_000.0)
 }
 
 /// A TLS client configuration built once and shared by every connection.
@@ -337,29 +485,37 @@ fn measure(
     download_bytes: Option<u64>,
     budget: &Budget,
     prefer_ipv6: bool,
+    deadline: RequestDeadline<'_>,
 ) -> std::io::Result<Phases> {
     let mut phases = Phases::default();
 
     // --- DNS -------------------------------------------------------------
-    let started = Instant::now();
-    let addresses: Vec<SocketAddr> = (endpoint.host, endpoint.port).to_socket_addrs()?.collect();
-    phases.dns_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let (addresses, dns_ms) = deadline.blocking_phase(|_| {
+        (endpoint.host, endpoint.port)
+            .to_socket_addrs()
+            .map(|addresses| addresses.collect::<Vec<_>>())
+    })?;
+    phases.dns_ms = dns_ms;
     let address = pick_address(&addresses, prefer_ipv6).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("{} resolved to no usable address", endpoint.host),
         )
     })?;
+    phases.resolved_ipv6 = addresses.iter().any(SocketAddr::is_ipv6);
     phases.ipv6 = address.is_ipv6();
 
     // --- TCP -------------------------------------------------------------
-    let started = Instant::now();
-    let stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
-    phases.connect_ms = started.elapsed().as_secs_f64() * 1000.0;
-    stream.set_read_timeout(Some(TIMEOUT))?;
-    stream.set_write_timeout(Some(TIMEOUT))?;
+    let (tcp, connect_ms) =
+        deadline.blocking_phase(|left| TcpStream::connect_timeout(&address, TIMEOUT.min(left)))?;
+    phases.connect_ms = connect_ms;
     // Nagle would batch the request write and distort TTFB.
-    stream.set_nodelay(true)?;
+    tcp.set_nodelay(true)?;
+    let mut stream = RequestSocket {
+        tcp,
+        deadline,
+        read_timeout: None,
+    };
 
     // --- TLS -------------------------------------------------------------
     let server_name = rustls_pki_types::ServerName::try_from(endpoint.host)
@@ -367,13 +523,15 @@ fn measure(
         .to_owned();
     let mut connection = rustls::ClientConnection::new(config.clone(), server_name)
         .map_err(std::io::Error::other)?;
-    let mut stream = stream;
     let started = Instant::now();
     // Drive the handshake to completion before timing anything else, so the
     // TLS number is the handshake and not the handshake plus the request.
     while connection.is_handshaking() {
+        deadline.remaining()?;
         if connection.wants_write() {
-            connection.write_tls(&mut stream)?;
+            if connection.write_tls(&mut stream)? == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
         } else if connection.wants_read() {
             if connection.read_tls(&mut stream)? == 0 {
                 return Err(std::io::Error::new(
@@ -385,12 +543,13 @@ fn measure(
                 .process_new_packets()
                 .map_err(std::io::Error::other)?;
         } else {
-            break;
+            return Err(io::Error::other("TLS handshake made no progress"));
         }
     }
     phases.tls_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     // --- request ---------------------------------------------------------
+    deadline.remaining()?;
     let path = match download_bytes {
         Some(bytes) => endpoint.download_path(bytes),
         None => endpoint.probe_path(),
@@ -406,6 +565,7 @@ fn measure(
     let mut tls = rustls::Stream::new(&mut connection, &mut stream);
     let started = Instant::now();
     tls.write_all(request.as_bytes())?;
+    deadline.remaining()?;
     tls.flush()?;
 
     // --- response --------------------------------------------------------
@@ -415,6 +575,7 @@ fn measure(
     // run than download connections, so leaving it uncharged meant real traffic
     // exceeded the ceiling by every probe's response - a ceiling described as
     // enforced rather than documented cannot be approximately right.
+    deadline.remaining()?;
     let mut buffer = vec![0u8; READ_CHUNK];
     let granted = budget.reserve(READ_CHUNK as u64);
     if granted == 0 {
@@ -436,6 +597,7 @@ fn measure(
         }
     };
     phases.ttfb_ms = started.elapsed().as_secs_f64() * 1000.0;
+    deadline.remaining()?;
     if read == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
@@ -443,40 +605,41 @@ fn measure(
         ));
     }
 
-    // Every response must at least *be* an HTTP response. That much is checked
-    // for probes too, because it is what separates "the far end answered" from
-    // "something on this port sent bytes".
-    let head = &buffer[..read];
-    let status = http_status(head).ok_or_else(|| {
-        std::io::Error::other("response did not begin with an HTTP/1.x status line")
-    })?;
-
-    // The status itself only decides a *download*. A probe is timing the
-    // network - DNS, the handshake, the round trip - and any well-formed answer
-    // measures that equally well. A download is different: the bytes that
-    // follow are about to be timed and published as throughput, so an error
-    // page or a redirect body must not become the sample. That is the whole
-    // reason this check exists.
-    if download_bytes.is_some() && status != 200 {
-        return Err(std::io::Error::other(format!(
-            "endpoint answered HTTP {status}; a body that is not the requested payload is not a \
-             throughput sample"
-        )));
-    }
-
     let Some(wanted) = download_bytes else {
-        // Latency probe: the headers have arrived, which is all that was
-        // wanted. Dropping here keeps the probe to a few kilobytes.
         debug_assert!(read >= PROBE_READ_BYTES);
+        http_status(&buffer[..read]).ok_or_else(|| {
+            std::io::Error::other("response did not begin with an HTTP/1.x status line")
+        })?;
         return Ok(phases);
     };
+    finish_download(
+        &mut tls,
+        budget,
+        &mut buffer,
+        read,
+        wanted,
+        phases,
+        deadline,
+    )
+}
 
-    // Where the headers stop and the payload starts. Everything before this
-    // boundary is protocol overhead: counting it as body would inflate the byte
-    // total, and - because the body clock starts here - would credit the
-    // transfer with bytes that moved before the timer did.
-    let body_offset = header_end(head)
-        .ok_or_else(|| std::io::Error::other("response headers did not fit in the first read"))?;
+/// Keep the framing and body reader independent of TLS so tests can exercise
+/// opening reads, premature EOF and the budget with in-memory responses.
+fn finish_download(
+    tls: &mut impl Read,
+    budget: &Budget,
+    buffer: &mut [u8],
+    read: usize,
+    wanted: u64,
+    mut phases: Phases,
+    deadline: RequestDeadline<'_>,
+) -> std::io::Result<Phases> {
+    let body_offset = download_body_offset(&buffer[..read], wanted).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "expected HTTP 200 with one matching Content-Length and an unencoded body",
+        )
+    })?;
 
     // Body timing starts after the opening response read, so it measures the
     // sustained transfer rather than transfer plus the far end's think time -
@@ -488,21 +651,17 @@ fn measure(
     // Keep them for completeness accounting, but not for the rate numerator.
     let body_started = Instant::now();
     let mut timed = 0_u64;
-    loop {
-        if received >= wanted {
-            break;
-        }
-        // Reserve *before* reading, so the ceiling holds even with four streams
-        // draining concurrently, and bound the read by what was granted so the
-        // charge equals the bytes that actually cross the wire.
-        let granted = budget.reserve(READ_CHUNK as u64);
+    while received < wanted {
+        // rustls can supply buffered bytes without touching the socket.
+        deadline.remaining()?;
+        // Do not temporarily claim bytes needed by another stream when
+        // this body needs less than one final read buffer.
+        let remaining = wanted - received;
+        let granted = budget.reserve(remaining.min(READ_CHUNK as u64));
         if granted == 0 {
-            phases.truncated = true;
             break;
         }
-        let remaining = wanted.saturating_sub(received);
-        let read_limit = granted.min(remaining) as usize;
-        match tls.read(&mut buffer[..read_limit]) {
+        match tls.read(&mut buffer[..granted as usize]) {
             Ok(0) => {
                 budget.refund(granted);
                 break;
@@ -522,8 +681,11 @@ fn measure(
             }
         }
     }
-    phases.body_seconds = body_started.elapsed().as_secs_f64();
+    phases.body_window = Some((body_started, Instant::now()));
+    // Charge every byte delivered, including a final read that arrived late.
+    deadline.remaining()?;
     phases.body_bytes = timed;
+    phases.received_bytes = received;
     phases.truncated = body_is_incomplete(received, wanted);
     Ok(phases)
 }
@@ -532,23 +694,61 @@ fn body_is_incomplete(received: u64, wanted: u64) -> bool {
     received < wanted
 }
 
-/// Status code from an HTTP/1.x status line, if the response starts with one.
-///
-/// Deliberately not a parser: it reads the three digits after the version token
-/// and stops. The only thing this module needs to know about the response is
-/// whether it is the payload it asked for.
-fn http_status(response: &[u8]) -> Option<u16> {
-    let line_end = response
-        .iter()
-        .position(|b| *b == b'\r' || *b == b'\n')
-        .unwrap_or(response.len());
-    let line = std::str::from_utf8(&response[..line_end]).ok()?;
-    let mut parts = line.split(' ');
-    let version = parts.next()?;
-    if !version.starts_with("HTTP/1.") {
+/// Only fixed-length identity responses are in scope. Counting chunk headers
+/// or compression bytes as payload can turn a short body into a valid rate.
+fn download_body_offset(head: &[u8], wanted: u64) -> Option<usize> {
+    if http_status(head)? != 200 {
         return None;
     }
-    parts.next()?.parse().ok()
+    let offset = header_end(head)?;
+    let headers = std::str::from_utf8(&head[..offset])
+        .ok()?
+        .strip_suffix("\r\n\r\n")?;
+    let mut fields = headers.split("\r\n");
+    if fields.next()?.contains(['\r', '\n']) {
+        return None;
+    }
+    let mut length = None;
+    for header in fields {
+        let (key, value) = header.split_once(':')?;
+        if key.is_empty()
+            || key.bytes().any(|b| !b.is_ascii_graphic())
+            || value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+        {
+            return None;
+        }
+        let value = value.trim_matches([' ', '\t']);
+        if key.eq_ignore_ascii_case("content-length") {
+            if length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            length = Some(value.parse::<u64>().ok()?);
+        } else if key.eq_ignore_ascii_case("transfer-encoding")
+            || (key.eq_ignore_ascii_case("content-encoding")
+                && !value.eq_ignore_ascii_case("identity"))
+        {
+            return None;
+        }
+    }
+    (length == Some(wanted) && (head.len() - offset) as u64 <= wanted).then_some(offset)
+}
+
+/// A complete status line is required even for a timing-only probe.
+fn http_status(response: &[u8]) -> Option<u16> {
+    let line_end = response.iter().position(|b| *b == b'\n')?;
+    let line = std::str::from_utf8(&response[..line_end])
+        .ok()?
+        .trim_end_matches('\r');
+    let mut parts = line.split(' ');
+    if !matches!(parts.next()?, "HTTP/1.0" | "HTTP/1.1") {
+        return None;
+    }
+    let code = parts.next()?;
+    if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let status = code.parse().ok()?;
+    (100..600).contains(&status).then_some(status)
 }
 
 /// Offset of the first body byte: just past the blank line ending the headers.
@@ -581,16 +781,9 @@ fn pick_address(addresses: &[SocketAddr], prefer_ipv6: bool) -> Option<SocketAdd
         .copied()
 }
 
-/// Whether this host has a usable IPv6 path at all.
-///
-/// Reported rather than assumed: a great many VPS plans are IPv4-only, and a
-/// missing AAAA is a fact about the machine worth recording, not a failure.
-fn ipv6_available(endpoint: &Endpoint) -> bool {
-    (endpoint.host, endpoint.port)
-        .to_socket_addrs()
-        .map(|addresses| addresses.into_iter().any(|a| a.is_ipv6()))
-        .unwrap_or(false)
-}
+/// Private injection point for deterministic offline tests. The production
+/// caller always uses the compiled endpoints, trust policy and shared budget.
+type Request<'a> = dyn Fn(&Endpoint, Option<u64>, &Budget) -> std::io::Result<Phases> + Sync + 'a;
 
 // ---------------------------------------------------------------------------
 // The module
@@ -632,69 +825,84 @@ impl NetworkTransfer {
                           and nothing is written to disk or left at any remote endpoint."
                     .to_string(),
                 validation: vec![
-                    "Every metric must have at least 3 successful samples; below that it is \
-                     withheld rather than reported from noise."
+                    "Each timed metric requires at least three successful measured \
+                     repetitions. Zero marks an unusable attempt and warm-ups are excluded. \
+                     Jitter uses one sample standard deviation per path with at least three \
+                     measured connect times."
                         .to_string(),
-                    "Reaching the transfer ceiling stops the module and downgrades the result."
+                    "The application reserves its HTTP response allowance before each read. \
+                     A measurement curtailed by the ceiling degrades the result."
                         .to_string(),
-                    "A host that cannot resolve or reach any endpoint fails the module rather \
-                     than reporting zero."
+                    "A failed reachability probe to the throughput endpoint stops the \
+                     module."
                         .to_string(),
-                    "A transfer smaller than 512 KiB or shorter than 5 ms is not turned into a \
-                     rate: below that the clock is measuring itself rather than the link."
+                    "Each request has a 60 s deadline from the start of system DNS through \
+                     the last response read. TCP connect and each socket operation can wait \
+                     up to 10 s. Progress never extends the request deadline."
                         .to_string(),
-                    "A response that is not a well-formed HTTP/1.x answer fails the measurement \
-                     rather than being timed."
+                    "Each stream needs at least 512 KiB of timed response data and at least \
+                     5 ms of body time."
                         .to_string(),
-                    "A download whose status is not 200 is rejected: an error page or a redirect \
-                     body drained and timed would be published as this machine's throughput. \
-                     Timing-only probes accept any well-formed status, because they measure the \
-                     network rather than the payload."
+                    "A download requires HTTP 200, one matching Content-Length and complete \
+                     headers in the opening read. Chunked, encoded and ambiguous responses \
+                     are rejected."
                         .to_string(),
-                    "Headers never count as payload. Body bytes coalesced into the opening \
-                     response read are retained only for completeness checking and excluded \
-                     from the throughput numerator because they arrived before the body timer \
-                     began."
+                    "Throughput excludes headers and any body bytes in the opening read. \
+                     Those body bytes count towards completeness and the transfer \
+                     ceiling."
                         .to_string(),
-                    "A download incomplete for any reason, including the transfer ceiling or an \
-                     early endpoint EOF, yields no rate at all because a partial body can \
-                     produce a misleading number."
+                    "Every requested stream must finish. Any unusable measured download \
+                     attempt degrades the result, even when enough other attempts \
+                     succeed."
                         .to_string(),
-                    "Coefficient of variation above 0.30 raises a high-variance warning and \
-                     downgrades the result to Degraded, for every metric whose samples are one \
-                     per repetition."
-                        .to_string(),
-                    "tcp_connect.jitter is exempt from the variance bound: its samples are one \
-                     per path, so their spread measures how far apart the endpoints are rather \
-                     than how unstable the measurement was."
+                    "Throughput spread above the 0.30 stability bound raises a high-variance \
+                     warning when the robust spread also indicates instability. The five \
+                     path latencies are diagnostic."
                         .to_string(),
                 ],
                 limitations: vec![
-                    "Throughput is measured against one provider's anycast network. It describes \
-                     how well this machine reaches a nearby major edge, which is a reasonable \
-                     proxy for serving the internet and is NOT universal network capacity. A \
-                     different provider, a different continent or a congested peer would give a \
-                     different number."
+                    "Throughput is measured against one provider's anycast network. It \
+                     describes how well this machine reaches a nearby major edge, which is a \
+                     reasonable proxy for serving the internet and is NOT universal network \
+                     capacity. A different provider, a different continent or a congested \
+                     peer would give a different number."
                         .to_string(),
-                    "Packet loss is not measured. Doing it properly needs ICMP or raw sockets, \
-                     which need privileges this module does not take; inferring it from TCP \
-                     behaviour would be a guess wearing a precise name."
+                    "Packet loss is not measured. Doing it properly needs ICMP or raw \
+                     sockets, which need privileges this module does not take; inferring it \
+                     from TCP behaviour would be a guess wearing a precise name."
                         .to_string(),
-                    "Upload is not measured. Sending bulk data to a third party is a different \
-                     traffic profile and needs an endpoint whose published purpose covers it."
+                    "Upload is not measured. Sending bulk data to a third party is a \
+                     different traffic profile and needs an endpoint whose published purpose \
+                     covers it."
                         .to_string(),
-                    "Application-layer HTTPS throughput is not the same measurement as raw link \
-                     capacity, loopback throughput or provider routing quality, and the four are \
-                     never conflated here."
+                    "Application-layer HTTPS throughput is not the same measurement as raw \
+                     link capacity, loopback throughput or provider routing quality, and the \
+                     four are never conflated here."
                         .to_string(),
-                    "A host that reaches the internet only through an HTTP proxy will report the \
-                     endpoints as unreachable: the module connects directly, because a proxy in \
-                     the path would be measuring the proxy."
+                    "A host that reaches the internet only through an HTTP proxy will \
+                     report the endpoints as unreachable: the module connects directly, \
+                     because a proxy in the path would be measuring the proxy."
                         .to_string(),
-                    "Download size is fixed rather than calibrated to the repetition target, so \
-                     on a very fast link a repetition finishes well under it. That is deliberate: \
-                     calibrating would mean a faster machine pulling more data from a third \
-                     party."
+                    "Download size is fixed rather than calibrated to the repetition \
+                     target, so on a very fast link a repetition finishes well under it. \
+                     That is deliberate: calibrating would mean a faster machine pulling \
+                     more data from a third party."
+                        .to_string(),
+                    "The ceiling counts decrypted HTTP response bytes read by the \
+                     application. DNS, requests, TLS, transport overhead and unread buffered \
+                     data can add to metered traffic."
+                        .to_string(),
+                    "Download rates describe successful attempts only. A slow or \
+                     interrupted link can lose observations to timeouts. Inspect download_attempts \
+                     before interpreting the surviving rates."
+                        .to_string(),
+                    "A blocking system DNS lookup can outlast the deadline and delay \
+                     cancellation. The module discards late answers. Cancellation during \
+                     TCP connect can take up to 10 s. Established sockets check for \
+                     cancellation at intervals of up to 250 ms while waiting for I/O."
+                        .to_string(),
+                    "The IPv6 availability field records whether the throughput hostname \
+                     resolved to an IPv6 address. It does not establish IPv6 connectivity."
                         .to_string(),
                 ],
                 comparability: vec![
@@ -738,7 +946,27 @@ impl BenchmarkModule for NetworkTransfer {
         params: &ModuleParams,
         reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
+        if reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
         let config = tls_config()?;
+        self.run_with(params, reporter, &|endpoint, bytes, budget| {
+            let deadline = RequestDeadline::new(reporter, &Instant::now);
+            measure(endpoint, &config, bytes, budget, false, deadline)
+        })
+    }
+}
+
+impl NetworkTransfer {
+    fn run_with(
+        &self,
+        params: &ModuleParams,
+        reporter: &dyn ModuleReporter,
+        request: &Request<'_>,
+    ) -> Result<ModuleOutput, ModuleError> {
+        if reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
+        }
         let budget = Budget::new(TRANSFER_CEILING_BYTES);
 
         let mut metrics = Vec::new();
@@ -747,15 +975,16 @@ impl BenchmarkModule for NetworkTransfer {
         // Reachability is established once, before anything is measured, so an
         // offline host fails immediately with a clear reason instead of
         // producing a run full of zeroes.
-        let reachable = measure(&THROUGHPUT_ENDPOINT, &config, None, &budget, false);
-        if let Err(error) = reachable {
-            return Err(ModuleError::Precondition(format!(
-                "no allow-listed endpoint is reachable ({}: {error}); a network measurement \
-                 needs the network",
-                THROUGHPUT_ENDPOINT.host
-            )));
+        let reachable = request(&THROUGHPUT_ENDPOINT, None, &budget);
+        if reporter.is_cancelled() {
+            return Err(ModuleError::Cancelled);
         }
-        let ipv6 = ipv6_available(&THROUGHPUT_ENDPOINT);
+        let reachable = reachable.map_err(|error| {
+            ModuleError::Precondition(format!(
+                "the throughput endpoint {} was not reachable: {error}",
+                THROUGHPUT_ENDPOINT.host
+            ))
+        })?;
 
         // --- latency shapes ------------------------------------------------
         //
@@ -771,138 +1000,131 @@ impl BenchmarkModule for NetworkTransfer {
         // - not because resolution is unstable, but because four different names
         // legitimately cost different amounts - and the validator would flag
         // every network run as excessively variable.
-        let endpoint_count = 1 + LATENCY_ENDPOINTS.len();
-        let dns = std::cell::RefCell::new(Vec::<f64>::new());
-        let tls = std::cell::RefCell::new(Vec::<f64>::new());
-        let ttfb = std::cell::RefCell::new(Vec::<f64>::new());
-        // Connect times kept per endpoint, so jitter can be the variation of
-        // each path rather than the spread between paths.
-        let per_endpoint: std::cell::RefCell<Vec<Vec<f64>>> =
-            std::cell::RefCell::new(vec![Vec::new(); endpoint_count]);
-        let failures = std::cell::RefCell::new(0usize);
-
-        let latency = time_reps(
+        let preparation_bytes = budget.spent();
+        let endpoints = crate::network_endpoints::all();
+        let mut probes = Vec::new();
+        let latency = try_time_reps(
             params,
             reporter,
-            "tcp_connect.mean",
-            "ms",
+            TCP_MEAN.key,
+            TCP_MEAN.unit,
             completed_units,
             total_units,
-            |rep| {
-                // Warm-ups are streamed to the operator like any other
-                // repetition, but must not reach a published statistic. The
-                // first repetition of this module is the coldest measurement it
-                // will ever take - an empty resolver cache, a routing entry that
-                // is not there yet, a TLS stack that has never run - and folding
-                // it into the summary is how a steady path comes out looking
-                // unstable. `time_reps` already withholds its own return value
-                // for warm-ups; these side aggregations have to do the same.
-                let measured = rep >= params.warmup_reps;
+            |_| {
+                let before = budget.spent();
                 let started = Instant::now();
-                let mut rep_dns = Vec::new();
-                let mut rep_connect = Vec::new();
-                for (index, endpoint) in std::iter::once(&THROUGHPUT_ENDPOINT)
-                    .chain(LATENCY_ENDPOINTS)
-                    .enumerate()
-                {
-                    match measure(endpoint, &config, None, &budget, false) {
-                        Ok(phases) => {
-                            // DNS and connect are sampled across every operator:
-                            // they describe this machine's path to the internet,
-                            // and one provider having a bad day should show up as
-                            // spread rather than as the machine's own latency.
-                            rep_dns.push(phases.dns_ms);
-                            rep_connect.push(phases.connect_ms);
-                            if measured {
-                                per_endpoint.borrow_mut()[index].push(phases.connect_ms);
-                            }
-                            // Handshake and first-byte cost come from one service
-                            // only. Averaging TTFB across four different services
-                            // would blend four different amounts of far-end work
-                            // into a number that describes none of them.
-                            if index == 0 && measured {
-                                tls.borrow_mut().push(phases.tls_ms);
-                                ttfb.borrow_mut().push(phases.ttfb_ms);
-                            }
+                let answers: Vec<_> = endpoints
+                    .iter()
+                    .map(|endpoint| {
+                        if budget.exhausted() || reporter.is_cancelled() {
+                            None
+                        } else {
+                            request(endpoint, None, &budget).ok()
                         }
-                        Err(_) => *failures.borrow_mut() += 1,
-                    }
+                    })
+                    .collect();
+                if reporter.is_cancelled() {
+                    return Err(ModuleError::Cancelled);
                 }
-                if let Some(value) = median(&mut rep_dns) {
-                    if measured {
-                        dns.borrow_mut().push(value);
-                    }
-                }
-                let value = median(&mut rep_connect).unwrap_or(0.0);
-                (value, started.elapsed().as_secs_f64() * 1000.0)
+                let value = phase_median(&answers, |p| p.connect_ms);
+                probes.push((answers, budget.spent() - before));
+                Ok((value, started.elapsed().as_secs_f64() * 1000.0))
             },
         )?;
         warnings.extend(latency.warnings);
         completed_units += 1.0;
 
-        let dns = dns.into_inner();
-        let tls = tls.into_inner();
-        let ttfb = ttfb.into_inner();
-        let per_endpoint = per_endpoint.into_inner();
-        let failures = failures.into_inner();
-        // Only the measured repetitions; warm-ups are evidence, never statistics.
-        let connect: Vec<f64> = latency
-            .measured
-            .iter()
-            .copied()
-            .filter(|v| *v > 0.0)
-            .collect();
-
-        if connect.len() < MIN_SAMPLES {
-            return Err(ModuleError::NoSamples("tcp_connect.mean".into()));
+        // Copy the harness's phase-local index, warm-up flag and duration.
+        // Missing phases stay in place as zeroes. An absent primary endpoint
+        // must not shift TLS or TTFB forward by one repetition.
+        let mut dns = Vec::new();
+        let mut tls = Vec::new();
+        let mut ttfb = Vec::new();
+        let mut per_endpoint = vec![Vec::new(); endpoints.len()];
+        let mut latency_attempts = Vec::new();
+        let mut failures = 0;
+        for (sample, (answers, response_bytes)) in latency.samples.iter().zip(&probes) {
+            let phase = |value| MetricSample {
+                value,
+                ..sample.clone()
+            };
+            dns.push(phase(phase_median(answers, |p| p.dns_ms)));
+            tls.push(phase(answers[0].map_or(0.0, |p| p.tls_ms)));
+            ttfb.push(phase(answers[0].map_or(0.0, |p| p.ttfb_ms)));
+            for (path, answer) in per_endpoint.iter_mut().zip(answers) {
+                if let Some(p) = answer {
+                    if !sample.warmup && p.connect_ms > 0.0 {
+                        path.push(p.connect_ms);
+                    }
+                } else {
+                    failures += 1;
+                }
+            }
+            // The endpoint order matches context.endpoints. Keep the path
+            // observations needed to reconstruct jitter, including failures.
+            latency_attempts.push(serde_json::json!({
+                "sample": sample,
+                "response_bytes": response_bytes,
+                "paths": answers.iter().map(|answer| answer.map(|p| serde_json::json!({
+                    "dns_ms": p.dns_ms,
+                    "connect_ms": p.connect_ms,
+                    "tls_ms": p.tls_ms,
+                    "ttfb_ms": p.ttfb_ms,
+                    "ipv6": p.ipv6
+                }))).collect::<Vec<_>>()
+            }));
         }
 
-        let connect_summary =
-            summarize(&connect).ok_or_else(|| ModuleError::NoSamples("tcp_connect.mean".into()))?;
-
-        push_latency_metric(&mut metrics, "dns_resolve.mean", "DNS resolution", &dns);
-        metrics.push(Metric {
-            key: "tcp_connect.mean".to_string(),
-            label: "TCP connect".to_string(),
-            unit: "ms".to_string(),
-            direction: Direction::LowerIsBetter,
-            value: connect_summary.median,
-            outliers: metric_outlier_indices(&latency.samples, 3.5),
-            summary: connect_summary,
-            samples: latency.samples,
-            measures_dispersion: false,
-            tail_quantile: false,
-        });
-        if let Some(jitter) = path_jitter(&per_endpoint) {
-            // Jitter is what a real-time workload feels: a steady 40 ms path is
-            // usable, a 40 ms path that sometimes takes 300 ms is not.
+        for (spec, label, samples) in [
+            (DNS_MEAN, "DNS resolution", dns),
+            (TCP_MEAN, "TCP connect", latency.samples),
+            (TLS_MEAN, "TLS handshake", tls),
+            (TTFB_MEAN, "Time to first byte", ttfb),
+        ] {
+            let key = spec.key;
+            let Some(summary) = measured_summary(&samples) else {
+                if key == TCP_MEAN.key {
+                    return Err(ModuleError::NoSamples(key.into()));
+                }
+                warnings.push(Warning {
+                    code: WarningCode::Informational,
+                    message: format!("Fewer than {MIN_SAMPLES} successful measurements of `{key}`. See latency_attempts."),
+                    metric_key: Some(key.into()),
+                });
+                continue;
+            };
             metrics.push(Metric {
-                key: "tcp_connect.jitter".to_string(),
-                label: "TCP connect jitter".to_string(),
-                unit: "ms".to_string(),
-                direction: Direction::LowerIsBetter,
+                key: key.into(),
+                label: label.into(),
+                unit: spec.unit.into(),
+                direction: spec.direction,
+                value: summary.median,
+                outliers: metric_outlier_indices(&samples, 3.5),
+                summary,
+                samples,
+                measures_dispersion: false,
+                tail_quantile: false,
+            });
+        }
+        if let Some(jitter) = path_jitter(&per_endpoint) {
+            metrics.push(Metric {
+                key: TCP_JITTER.key.into(),
+                label: "TCP connect jitter (derived per path)".into(),
+                unit: TCP_JITTER.unit.into(),
+                direction: TCP_JITTER.direction,
                 value: jitter.median,
                 outliers: Vec::new(),
-                // This module already exempts jitter from its own stability
-                // warning; the flag is what carries that exemption into the
-                // bundle so the validator honours it too. Without it the
-                // validator's blanket CV bound downgraded the run to `Partial`
-                // on the one metric whose variance is the measurement.
                 measures_dispersion: true,
                 tail_quantile: false,
                 summary: jitter,
                 samples: Vec::new(),
             });
         }
-        push_latency_metric(&mut metrics, "tls_handshake.mean", "TLS handshake", &tls);
-        push_latency_metric(&mut metrics, "ttfb.mean", "Time to first byte", &ttfb);
-
         if failures > 0 {
             warnings.push(Warning {
                 code: WarningCode::Informational,
                 message: format!(
-                    "{failures} endpoint probe(s) failed during the run. Latency figures are \
-                     the median of the endpoints that answered."
+                    "{failures} probes failed, including warm-ups. DNS and TCP use responding endpoints. TLS and TTFB use only the throughput endpoint."
                 ),
                 metric_key: None,
             });
@@ -912,11 +1134,10 @@ impl BenchmarkModule for NetworkTransfer {
         // Whether the ceiling actually stopped work, as distinct from the
         // ceiling being reached. See where this is read, below.
         let mut curtailed = false;
+        let mut download_attempts = serde_json::Map::new();
         let per_stream = download_bytes(params);
-        for (key, label, streams) in [
-            ("download.single", "Download (1 stream)", 1usize),
-            ("download.multi", "Download (4 streams)", PARALLEL_STREAMS),
-        ] {
+        for (spec, label, streams) in DOWNLOADS {
+            let key = spec.key;
             if reporter.is_cancelled() {
                 return Err(ModuleError::Cancelled);
             }
@@ -935,56 +1156,82 @@ impl BenchmarkModule for NetworkTransfer {
                 continue;
             }
 
-            let failed = std::cell::RefCell::new(0usize);
-            let outcome = time_reps(
+            let mut attempts = Vec::new();
+            let invalid_responses = AtomicU64::new(0);
+            let outcome = try_time_reps(
                 params,
                 reporter,
                 key,
-                "Mbit/s",
+                spec.unit,
                 completed_units,
                 total_units,
                 |_| {
+                    let before = budget.spent();
                     let started = Instant::now();
-                    let rates = download(&config, &budget, streams, per_stream);
+                    let group = download(request, &budget, streams, per_stream, &invalid_responses);
                     let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-                    if rates.is_empty() {
-                        *failed.borrow_mut() += 1;
-                        return (0.0, elapsed);
+                    if reporter.is_cancelled() {
+                        return Err(ModuleError::Cancelled);
                     }
-                    // Concurrent streams share a link, so the machine's
-                    // throughput is their sum, not their average.
-                    (rates.iter().sum::<f64>(), elapsed)
+                    let rate = download_rate(&group).unwrap_or(0.0);
+                    attempts.push((group, budget.spent() - before));
+                    Ok((rate, elapsed))
                 },
             )?;
             warnings.extend(outcome.warnings);
             completed_units += 1.0;
-
-            let usable: Vec<f64> = outcome
-                .measured
+            let invalid = invalid_responses.into_inner();
+            if invalid > 0 {
+                warnings.push(Warning {
+                    code: WarningCode::Informational,
+                    message: format!(
+                        "{invalid} HTTP responses for `{key}` were invalid or unsupported, including warm-ups. Expected 200 with one matching Content-Length. Encoded, chunked or ambiguous bodies are excluded."
+                    ),
+                    metric_key: Some(key.into()),
+                });
+            }
+            // Withholding an under-sampled metric must not erase its failures.
+            let records: Vec<_> = outcome
+                .samples
                 .iter()
-                .copied()
-                .filter(|v| *v > 0.0)
+                .zip(&attempts)
+                .map(|(sample, (group, bytes))| download_record(sample, group, *bytes))
                 .collect();
-            if usable.len() < MIN_SAMPLES {
+            download_attempts.insert(key.into(), serde_json::Value::Array(records));
+            let failed = outcome
+                .samples
+                .iter()
+                .filter(|s| !s.warmup && s.value == 0.0)
+                .count();
+            if failed > 0 {
+                // Surviving rates can overstate a slow or intermittent link.
+                // Degrade even when enough other repetitions yielded a rate.
+                let warning = Warning {
+                    code: WarningCode::ValidationFailed,
+                    message: format!(
+                        "`{key}` had {failed} unusable measured attempts. Each requires {streams} complete, timed streams. Rates reflect successful attempts only."
+                    ),
+                    metric_key: Some(key.into()),
+                };
+                reporter.warn(warning.clone());
+                warnings.push(warning);
+            }
+            let Some(summary) = measured_summary(&outcome.samples) else {
                 warnings.push(Warning {
                     code: WarningCode::ValidationFailed,
                     message: format!(
-                        "`{key}` produced only {} usable sample(s); withheld rather than \
-                         reported from noise.",
-                        usable.len()
+                        "`{key}` produced only {} usable sample(s); withheld rather than reported from noise.",
+                        outcome.measured.len() - failed
                     ),
                     metric_key: Some(key.to_string()),
                 });
-                continue;
-            }
-            let Some(summary) = summarize(&usable) else {
                 continue;
             };
             metrics.push(Metric {
                 key: key.to_string(),
                 label: label.to_string(),
-                unit: "Mbit/s".to_string(),
-                direction: Direction::HigherIsBetter,
+                unit: spec.unit.to_string(),
+                direction: spec.direction,
                 value: summary.median,
                 outliers: metric_outlier_indices(&outcome.samples, 3.5),
                 summary,
@@ -994,28 +1241,8 @@ impl BenchmarkModule for NetworkTransfer {
             });
         }
 
-        // --- variance ---------------------------------------------------------
-        //
-        // Swept over every metric at once rather than checked where each is
-        // built. The manifest promises that any coefficient of variation above
-        // the bound raises a warning and downgrades the result; checking that
-        // inside one of the two construction paths made the promise true for the
-        // two download metrics and false for the five latency ones. A live run
-        // published `ttfb.mean` at 118% variation, silently, while flagging
-        // `download.single` at 44%.
-        //
-        // The sweep reads the metric list, so a metric added later is covered
-        // without anyone remembering to cover it.
-        //
-        // `tcp_connect.jitter` is the one exemption, and it is a real one rather
-        // than a convenience. Every other metric summarises one value per
-        // repetition, so its coefficient of variation says how reproducible the
-        // measurement was. Jitter summarises one value per *path*, and those
-        // paths are legitimately different lengths - the whole reason jitter is
-        // computed within an endpoint and not across them. A CV over four
-        // per-path spreads measures how diverse the endpoints are, and warning
-        // on it would tell an operator their network was congested when what
-        // varied was geography.
+        // Both download metrics contribute to the current model. Path
+        // latencies are diagnostic and cannot degrade the module for spread.
         for metric in &metrics {
             if PATH_LATENCY_METRICS.contains(&metric.key.as_str()) {
                 continue;
@@ -1041,36 +1268,14 @@ impl BenchmarkModule for NetworkTransfer {
             }
         }
 
-        // Reaching the ceiling is the designed outcome, not a fault.
-        //
-        // `download_bytes` sizes every transfer so that the whole run fits
-        // *exactly* inside the ceiling - that is what the sizing comment above
-        // it promises, and what stops a fast link pulling more from a third
-        // party than a slow one. A run that finishes having spent its budget to
-        // the byte has therefore done precisely what it was built to do.
-        //
-        // This warned on `budget.exhausted()`, which is `spent() >= ceiling`,
-        // and said "some measurements were cut short". `ValidationFailed`
-        // degrades a module, a degraded module makes the run `Partial`, and
-        // `Partial` is not rankable - so the module disqualified every run it
-        // completed successfully. Measured on three hosts: `bytes_spent` equal
-        // to `ceiling_bytes` to the byte, all seven metrics present, nothing
-        // skipped, and all three unrankable.
-        //
-        // The real signal is reported where it happens and kept: a shape the
-        // ceiling actually stopped raises its own `ValidationFailed` naming the
-        // metric, and that is what `curtailed` records. The volume that crossed
-        // the wire is disclosed unconditionally in `context.transfer`, which is
-        // what the methodology asks for - a warning was never the right place
-        // for it.
+        // Exhaustion only indicates a measurement problem when it prevented
+        // a planned attempt from completing. A skipped shape is reported here
+        // and an incomplete stream is reported alongside that repetition.
         if curtailed {
             let warning = Warning {
                 code: WarningCode::ValidationFailed,
                 message: format!(
-                    "The run reached its {} MiB transfer ceiling before every shape had been \
-                     measured, so the ones named above were skipped. The ceiling is a hard bound \
-                     on what this suite will pull from a third party, and it wins over \
-                     completeness.",
+                    "The {} MiB HTTP response allowance was exhausted before every shape had been measured.",
                     TRANSFER_CEILING_BYTES >> 20
                 ),
                 metric_key: None,
@@ -1089,11 +1294,23 @@ impl BenchmarkModule for NetworkTransfer {
                 std::env::consts::OS
             )),
         );
-        context.insert("ipv6_available".into(), serde_json::Value::from(ipv6));
+        // Keep the historical comparability field's DNS meaning explicit.
+        context.insert("ipv6_available".into(), reachable.resolved_ipv6.into());
+        context.insert("reachability_used_ipv6".into(), reachable.ipv6.into());
+        context.insert("latency_attempts".into(), latency_attempts.into());
+        context.insert("download_attempts".into(), download_attempts.into());
+        context.insert("jitter_derivation".into(), serde_json::json!({
+            "source": "latency_attempts.paths[].connect_ms",
+            "minimum_samples_per_path": MIN_SAMPLES,
+            "operation": "median of per-path sample standard deviations of positive measured times"
+        }));
         context.insert(
             "transfer".into(),
             serde_json::json!({
                 "bytes_spent": budget.spent(),
+                "preparation_bytes": preparation_bytes,
+                "accounting": "HTTP response bytes read by the application, excluding transport and TLS overhead",
+                "rate_window": "timed payload bytes over first body timer start to last completion",
                 "ceiling_bytes": TRANSFER_CEILING_BYTES,
                 "response_overhead_reserve_bytes": response_overhead_reserve(params),
                 "download_bytes_per_stream": download_bytes(params),
@@ -1123,12 +1340,10 @@ impl BenchmarkModule for NetworkTransfer {
             serde_json::Value::from(failures as u64),
         );
 
-        if !ipv6 {
+        if !reachable.resolved_ipv6 {
             warnings.push(Warning {
                 code: WarningCode::Informational,
-                message: "This host has no IPv6 path to the measurement endpoints, so every \
-                          figure describes IPv4. Common on VPS plans, and a fact about the \
-                          machine rather than a measurement fault."
+                message: "The throughput endpoint returned no IPv6 address during preparation. DNS alone cannot establish IPv6 connectivity."
                     .to_string(),
                 metric_key: None,
             });
@@ -1142,50 +1357,90 @@ impl BenchmarkModule for NetworkTransfer {
     }
 }
 
-/// Downloads on `streams` concurrent connections, returning each one's rate.
+/// Keep one slot per requested stream, including failures. Losing a stream
+/// must not turn the remaining rates into an apparent four-stream result.
 fn download(
-    config: &Arc<rustls::ClientConfig>,
+    request: &Request<'_>,
     budget: &Budget,
     streams: usize,
     bytes: u64,
-) -> Vec<f64> {
+    invalid_responses: &AtomicU64,
+) -> Vec<Option<Phases>> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..streams)
             .map(|_| {
                 scope.spawn(|| {
-                    measure(&THROUGHPUT_ENDPOINT, config, Some(bytes), budget, false)
-                        .ok()
-                        .and_then(|phases| phases.mbit_s())
+                    if budget.exhausted() {
+                        return None;
+                    }
+                    let response = request(&THROUGHPUT_ENDPOINT, Some(bytes), budget);
+                    if response
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
+                    {
+                        invalid_responses.fetch_add(1, Ordering::Relaxed);
+                    }
+                    response.ok()
                 })
             })
             .collect();
         handles
             .into_iter()
-            .filter_map(|handle| handle.join().ok().flatten())
+            .map(|handle| handle.join().ok().flatten())
             .collect()
     })
 }
 
-/// Adds a latency metric, or nothing when there were too few samples.
-fn push_latency_metric(metrics: &mut Vec<Metric>, key: &str, label: &str, samples: &[f64]) {
-    if samples.len() < MIN_SAMPLES {
-        return;
-    }
-    let Some(summary) = summarize(samples) else {
-        return;
-    };
-    metrics.push(Metric {
-        key: key.to_string(),
-        label: label.to_string(),
-        unit: "ms".to_string(),
-        direction: Direction::LowerIsBetter,
-        value: summary.median,
-        outliers: outlier_indices(samples, 3.5),
-        summary,
-        samples: Vec::new(),
-        measures_dispersion: false,
-        tail_quantile: false,
-    });
+/// Relative monotonic times disclose the overlap without exposing a host clock.
+fn download_record(
+    sample: &MetricSample,
+    group: &[Option<Phases>],
+    response_bytes: u64,
+) -> serde_json::Value {
+    let origin = group
+        .iter()
+        .flatten()
+        .filter_map(|p| p.body_window.map(|w| w.0))
+        .min();
+    let streams: Vec<_> = group
+        .iter()
+        .map(|stream| {
+            let phases = stream.as_ref()?;
+            let (start, end) = phases.body_window?;
+            let origin = origin?;
+            Some(serde_json::json!({
+                "timed_bytes": phases.body_bytes,
+                "received_bytes": phases.received_bytes,
+                "start_ns": start.duration_since(origin).as_nanos(),
+                "end_ns": end.duration_since(origin).as_nanos(),
+                "truncated": phases.truncated,
+                "ipv6": phases.ipv6
+            }))
+        })
+        .collect();
+    serde_json::json!({ "sample": sample, "streams": streams, "response_bytes": response_bytes })
+}
+
+fn phase_median(answers: &[Option<Phases>], phase: fn(&Phases) -> f64) -> f64 {
+    let mut values: Vec<_> = answers
+        .iter()
+        .flatten()
+        .map(phase)
+        .filter(|v| *v > 0.0)
+        .collect();
+    median(&mut values).unwrap_or(0.0)
+}
+
+/// The same rule is used for all timed metrics and by offline verification.
+/// Zero marks an attempt without a usable measurement. Genuine zero jitter
+/// is meaningful and is handled separately.
+fn measured_summary(samples: &[MetricSample]) -> Option<darcbench_protocol::stats::Summary> {
+    let values: Vec<_> = samples
+        .iter()
+        .filter(|s| !s.warmup && s.value > 0.0)
+        .map(|s| s.value)
+        .collect();
+    summarize(&values).filter(|s| s.n >= MIN_SAMPLES)
 }
 
 /// Variation of each path's round trip, summarised across paths.
@@ -1234,6 +1489,7 @@ mod tests {
     use super::*;
     use crate::module::NullReporter;
     use darcbench_protocol::Profile;
+    use std::cell::Cell;
 
     /// The endpoint table has an even number of entries, so the even case is
     /// the normal one rather than the corner one.
@@ -1300,6 +1556,26 @@ mod tests {
         );
         assert!(m.dependencies.is_empty());
         assert!(!m.validation.is_empty());
+        let catalog: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../benchmarks/network/network.transfer.json"
+        ))
+        .expect("network manifest");
+        assert_eq!(catalog["version"], VERSION);
+        assert_eq!(catalog["transport"]["timeout_s"], TIMEOUT.as_secs());
+        assert_eq!(
+            catalog["transport"]["request_deadline_s"],
+            REQUEST_TIMEOUT.as_secs()
+        );
+        assert_eq!(
+            catalog["transport"]["socket_poll_ms"],
+            CANCEL_POLL.as_millis() as u64
+        );
+        assert_eq!(catalog["validation"], serde_json::json!(m.validation));
+        assert_eq!(catalog["limitations"], serde_json::json!(m.limitations));
+        assert_eq!(
+            catalog["derived_metrics"],
+            serde_json::json!(["tcp_connect.jitter"])
+        );
         assert!(!m.limitations.is_empty());
         assert!(
             m.limitations.iter().any(|l| l.contains("anycast")),
@@ -1316,15 +1592,7 @@ mod tests {
 
     #[test]
     fn metric_keys_are_unique_and_in_the_reference_alphabet() {
-        let keys = [
-            "dns_resolve.mean",
-            "tcp_connect.mean",
-            "tcp_connect.jitter",
-            "tls_handshake.mean",
-            "ttfb.mean",
-            "download.single",
-            "download.multi",
-        ];
+        let keys: Vec<_> = metric_specs().iter().map(|s| s.key).collect();
         let unique: std::collections::BTreeSet<&&str> = keys.iter().collect();
         assert_eq!(keys.len(), unique.len());
         for key in keys {
@@ -1521,32 +1789,32 @@ mod tests {
     /// about 0.7.
     #[test]
     fn a_truncated_or_immeasurable_transfer_has_no_rate() {
+        let start = Instant::now();
         let good = Phases {
             body_bytes: 8 << 20,
-            body_seconds: 0.1,
+            body_window: Some((start, start + Duration::from_millis(100))),
             ..Default::default()
         };
-        assert!(good.mbit_s().is_some());
-
-        let truncated = Phases {
-            truncated: true,
-            ..good
-        };
-        assert!(
-            truncated.mbit_s().is_none(),
-            "an incomplete download must not become a number"
-        );
-        assert!(
+        assert!(download_rate(&[Some(good)]).is_some());
+        for bad in [
+            Phases {
+                truncated: true,
+                ..good
+            },
             Phases {
                 body_bytes: 32 * 1024,
-                body_seconds: 0.000_000_4,
-                ..Default::default()
-            }
-            .mbit_s()
-            .is_none(),
-            "a body too small and too fast to time must not become a number"
-        );
-        assert!(Phases::default().mbit_s().is_none());
+                ..good
+            },
+            Phases {
+                body_window: Some((start, start + Duration::from_millis(1))),
+                ..good
+            },
+            Phases::default(),
+        ] {
+            assert!(download_rate(&[Some(bad)]).is_none());
+            assert!(download_rate(&[Some(good), Some(good), Some(good), Some(bad)]).is_none());
+        }
+        assert!(download_rate(&[Some(good), Some(good), Some(good), None]).is_none());
         assert!(body_is_incomplete(7_999_999, 8_000_000));
         assert!(!body_is_incomplete(8_000_000, 8_000_000));
     }
@@ -1591,6 +1859,199 @@ mod tests {
         assert_eq!(http_status(b""), None);
     }
 
+    #[test]
+    fn downloads_need_an_unambiguous_byte_count() {
+        let accepted = b"HTTP/1.1 200 OK\r\ncOnTeNt-LeNgTh: 4\r\n\r\nbody";
+        assert_eq!(download_body_offset(accepted, 4), Some(accepted.len() - 4));
+        for head in [
+            "HTTP/1.1 200 OK\r\n\r\nbody",
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcde",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: +4\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "HTTP/1.1 200 OK\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Encoding: gzip\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n",
+            "HTTP/1.1 0200 OK\r\nContent-Length: 4\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nContent-Length: 4\r\n\r\n",
+        ] {
+            assert_eq!(download_body_offset(head.as_bytes(), 4), None, "{head:?}");
+        }
+    }
+
+    #[test]
+    fn late_or_cancelled_dns_answers_cannot_start_a_connection() {
+        for cancel in [false, true] {
+            let reporter = NullReporter::default();
+            let clock = Cell::new(Instant::now());
+            let now = || clock.get();
+            let deadline = RequestDeadline::new(&reporter, &now);
+            let lookup = deadline.blocking_phase(|_| {
+                if cancel {
+                    reporter.cancel();
+                } else {
+                    clock.set(deadline.end + Duration::from_secs(1));
+                }
+                Ok("resolved")
+            });
+            let error = lookup.unwrap_err();
+            if !cancel {
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            }
+            assert!(deadline
+                .blocking_phase::<()>(|_| panic!("connected after DNS"))
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn socket_polls_share_the_idle_limit_and_shorten_at_the_request_deadline() {
+        let reporter = NullReporter::default();
+        let start = Instant::now();
+        let clock = Cell::new(start);
+        let now = || clock.get();
+        let deadline = RequestDeadline::new(&reporter, &now);
+        for (from, until) in [
+            (start, start + TIMEOUT),
+            (
+                deadline.end - CANCEL_POLL * 2 - Duration::from_millis(1),
+                deadline.end,
+            ),
+        ] {
+            clock.set(from);
+            let mut calls = 0;
+            let result = deadline.socket_io(|wait| {
+                assert_eq!(wait, CANCEL_POLL.min(until.duration_since(now())));
+                assert!(!wait.is_zero());
+                clock.set(now() + wait);
+                let retry = [
+                    io::ErrorKind::WouldBlock,
+                    io::ErrorKind::TimedOut,
+                    io::ErrorKind::Interrupted,
+                ];
+                calls += 1;
+                Err(retry[calls % retry.len()].into())
+            });
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(now(), until);
+            assert!(calls >= 3);
+        }
+    }
+
+    #[test]
+    fn progress_on_every_tls_record_cannot_renew_the_request_deadline() {
+        let reporter = NullReporter::default();
+        let clock = Cell::new(Instant::now());
+        let now = || clock.get();
+        let deadline = RequestDeadline::new(&reporter, &now);
+        let one_byte = |wait| {
+            clock.set(now() + wait);
+            Ok(1)
+        };
+        while now() + CANCEL_POLL < deadline.end {
+            assert_eq!(deadline.socket_io(one_byte).unwrap(), 1);
+        }
+        assert_eq!(
+            deadline.socket_io(one_byte).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(now(), deadline.end);
+        assert!(deadline
+            .socket_io(|_| panic!("I/O after deadline"))
+            .is_err());
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_socket_wait_without_retrying_the_operation() {
+        let reporter = NullReporter::default();
+        let deadline = RequestDeadline::new(&reporter, &Instant::now);
+        let mut calls = 0;
+        let error = deadline
+            .socket_io(|_| {
+                calls += 1;
+                reporter.cancel();
+                Err(io::ErrorKind::WouldBlock.into())
+            })
+            .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_ne!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(deadline
+            .socket_io(|_| panic!("I/O after cancellation"))
+            .is_err());
+    }
+
+    #[test]
+    fn buffered_response_bytes_are_charged_even_on_cancellation_or_a_late_final_read() {
+        // Simulate a plaintext reader that never touches the underlying TCP
+        // stream. The absolute deadline must also hold above rustls.
+        struct Reader<F>(F);
+        impl<F: FnMut()> Read for Reader<F> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                (self.0)();
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+        let opening = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nab";
+        for (remaining_s, cancel, charged) in [(1, false, 1), (2, false, 2), (3, true, 1)] {
+            let reporter = NullReporter::default();
+            let clock = Cell::new(Instant::now());
+            let now = || clock.get();
+            let deadline = RequestDeadline::new(&reporter, &now);
+            clock.set(deadline.end - Duration::from_secs(remaining_s));
+            let mut reader = Reader(|| {
+                clock.set(now() + Duration::from_secs(1));
+                if cancel {
+                    reporter.cancel();
+                }
+            });
+            let budget = Budget::new(READ_CHUNK as u64);
+            budget.reserve(opening.len() as u64);
+            let error = finish_download(
+                &mut reader,
+                &budget,
+                &mut opening.to_vec(),
+                opening.len(),
+                4,
+                Phases::default(),
+                deadline,
+            )
+            .unwrap_err();
+            assert_eq!(budget.spent(), opening.len() as u64 + charged);
+            if !cancel {
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            }
+        }
+    }
+
+    #[test]
+    fn a_matching_header_does_not_rescue_a_short_or_budget_limited_body() {
+        let opening = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n12";
+        for (tail, allowance, received) in
+            [("3456", 4, 6), ("34", 4, 4), ("3456", 3, 5), ("", 4, 2)]
+        {
+            let budget = Budget::new(opening.len() as u64 + allowance);
+            budget.reserve(opening.len() as u64);
+            let mut buffer = opening.to_vec();
+            let result = finish_download(
+                &mut tail.as_bytes(),
+                &budget,
+                &mut buffer,
+                opening.len(),
+                6,
+                Phases::default(),
+                RequestDeadline::new(&NullReporter::default(), &Instant::now),
+            )
+            .expect("reader");
+            assert_eq!(result.received_bytes, received);
+            assert_eq!(result.body_bytes, received - 2);
+            assert_eq!(result.truncated, received < 6);
+            assert_eq!(budget.spent(), opening.len() as u64 + received - 2);
+        }
+    }
+
     /// Header bytes are protocol overhead, not payload.
     ///
     /// Counting the whole first read as body did two things at once: it added
@@ -1618,7 +2079,7 @@ mod tests {
         assert!(header_end(b"HTTP/1.1 200 OK\r\nContent-Len").is_none());
     }
 
-    /// The ceiling is a bound on what crosses the wire, so every read counts.
+    /// Every HTTP response read counts towards the application allowance.
     ///
     /// The first read of each connection used to be uncharged, and a latency
     /// probe performs exactly one read - so the uncharged share grew with the
@@ -1641,138 +2102,268 @@ mod tests {
 
     #[test]
     fn throughput_is_computed_from_body_bytes_and_body_time_only() {
-        let phases = Phases {
-            body_bytes: 1_000_000,
-            body_seconds: 0.5,
-            // Deliberately large: the handshake must not enter the rate.
-            dns_ms: 500.0,
-            connect_ms: 500.0,
-            tls_ms: 500.0,
-            ttfb_ms: 500.0,
-            ipv6: false,
-            truncated: false,
+        let start = Instant::now();
+        let stream = |delay_ms| {
+            let first = start + Duration::from_millis(delay_ms);
+            Some(Phases {
+                body_bytes: 1_000_000,
+                body_window: Some((first, first + Duration::from_millis(500))),
+                dns_ms: 500.0,
+                connect_ms: 500.0,
+                tls_ms: 500.0,
+                ttfb_ms: 500.0,
+                ..Default::default()
+            })
         };
-        let rate = phases.mbit_s().expect("rate");
-        assert!((rate - 16.0).abs() < 1e-9, "got {rate} Mbit/s");
-
-        // A connection that transferred nothing has no rate, rather than zero.
-        assert!(Phases::default().mbit_s().is_none());
+        assert_eq!(download_rate(&[stream(0)]), Some(16.0));
+        assert_eq!(download_rate(&[stream(0); 4]), Some(64.0));
+        // Four half-second streams spanning one second transferred four MB.
+        // Neither summing rates (64) nor averaging them (16) is correct.
+        assert_eq!(
+            download_rate(&[stream(200), stream(500), stream(0), stream(400)]),
+            Some(32.0)
+        );
+        assert_eq!(
+            download_rate(&[stream(0), stream(500), stream(1000), stream(1500)]),
+            Some(16.0)
+        );
     }
 
-    // --- offline behaviour --------------------------------------------------
+    #[test]
+    fn a_timed_out_stream_keeps_its_slot_and_charge_and_invalidates_the_rate() {
+        let budget = Budget::new(TRANSFER_CEILING_BYTES);
+        let calls = AtomicU64::new(0);
+        let invalid = AtomicU64::new(0);
+        let start = Instant::now();
+        let group = download(
+            &|_, _, budget| {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    budget.reserve(128);
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                budget.reserve(MIN_DOWNLOAD_BYTES + 128);
+                Ok(Phases {
+                    received_bytes: MIN_DOWNLOAD_BYTES,
+                    body_bytes: MIN_DOWNLOAD_BYTES,
+                    body_window: Some((start, start + Duration::from_secs(1))),
+                    ..Default::default()
+                })
+            },
+            &budget,
+            PARALLEL_STREAMS,
+            MIN_DOWNLOAD_BYTES,
+            &invalid,
+        );
+        assert_eq!(invalid.into_inner(), 0);
+        assert!(download_rate(&group).is_none());
+        let sample = MetricSample {
+            rep: 0,
+            warmup: false,
+            value: 0.0,
+            duration_ms: REQUEST_TIMEOUT.as_secs_f64() * 1000.0,
+        };
+        let record = download_record(&sample, &group, budget.spent());
+        let streams = record["streams"].as_array().unwrap();
+        assert_eq!(streams.len(), PARALLEL_STREAMS);
+        assert_eq!(streams.iter().filter(|s| s.is_null()).count(), 1);
+        assert_eq!(record["response_bytes"], 4 * 128 + 3 * MIN_DOWNLOAD_BYTES);
+    }
 
-    /// The suite must be runnable without internet, and this module must say so
-    /// rather than reporting zeroes.
-    ///
-    /// It cannot assert *which* way the run goes - CI may or may not have
-    /// egress - so it asserts the two acceptable outcomes and rejects the third:
-    /// silently succeeding with no data.
     #[test]
     fn an_unreachable_network_fails_the_module_rather_than_scoring_zero() {
-        let module = NetworkTransfer::new();
-        match module.run(&fast_params(), &NullReporter::default()) {
-            Err(ModuleError::Precondition(message)) => {
-                assert!(
-                    message.contains("reachable") || message.contains("trust anchors"),
-                    "an offline failure must explain itself: {message}"
-                );
-            }
-            Err(ModuleError::Cancelled) => {}
-            Err(other) => panic!("unexpected error: {other}"),
-            Ok(output) => {
-                // Online: every metric present must be real.
-                assert!(
-                    !output.metrics.is_empty(),
-                    "a successful run must produce metrics, not an empty result"
-                );
-                for metric in &output.metrics {
-                    assert!(
-                        metric.value >= 0.0 && metric.value.is_finite(),
-                        "{} produced {}",
-                        metric.key,
-                        metric.value
-                    );
-                    let expected = if metric.key.starts_with("download.") {
-                        Direction::HigherIsBetter
-                    } else {
-                        Direction::LowerIsBetter
-                    };
-                    assert_eq!(metric.direction, expected, "{}", metric.key);
+        let calls = AtomicU64::new(0);
+        let error = NetworkTransfer::new()
+            .run_with(
+                &fast_params(),
+                &NullReporter::default(),
+                &|_, bytes, budget| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    assert!(bytes.is_none());
+                    assert_eq!(budget.spent(), 0);
+                    Err(std::io::Error::other("offline"))
+                },
+            )
+            .expect_err("reachability must fail");
+        assert!(matches!(error, ModuleError::Precondition(s) if s.contains("reachable")));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
 
-                    // Warm-ups are streamed but must never reach a statistic.
-                    // The three phase metrics were aggregated in side vectors
-                    // that the harness does not filter, so a cold first
-                    // repetition - empty resolver cache, TLS stack that has
-                    // never run - was being averaged into the published figure.
-                    // `tcp_connect.jitter` is per-path, not per-repetition, so
-                    // it is bounded by the endpoint count instead.
-                    let params = fast_params();
-                    let bound = if metric.key == "tcp_connect.jitter" {
-                        1 + LATENCY_ENDPOINTS.len()
-                    } else {
-                        params.measured_reps as usize
-                    };
-                    assert!(
-                        metric.summary.n <= bound,
-                        "{} summarised {} samples where at most {bound} are measured; a warm-up \
-                         reached the statistics",
-                        metric.key,
-                        metric.summary.n
-                    );
+    #[test]
+    fn cancellation_before_preparation_makes_no_request() {
+        let reporter = NullReporter::default();
+        reporter.cancel();
+        let result = NetworkTransfer::new().run_with(&fast_params(), &reporter, &|_, _, _| {
+            panic!("cancelled before reachability")
+        });
+        assert!(matches!(result, Err(ModuleError::Cancelled)));
+    }
 
-                    // Every metric the module actually judges is checked
-                    // against the variance bound, not just the ones built in the
-                    // loop that happened to contain the check. A live run
-                    // published ttfb.mean at 118% CV silently while flagging
-                    // download.single at 44%.
-                    //
-                    // This assertion has now been wrong in both of its halves,
-                    // the same way twice: by restating the module's rule instead
-                    // of reading it.
-                    //
-                    // First the bound. `is_unstable` and not `cv > bound`,
-                    // because those are not the same question: a metric whose
-                    // coefficient of variation is wide but whose robust spread
-                    // is narrow is one slow repetition around a steady median,
-                    // and the module deliberately does not warn about it.
-                    //
-                    // Then the exemption. This read `key != "tcp_connect.jitter"`
-                    // - true when jitter was the only exemption, stale from the
-                    // moment `PATH_LATENCY_METRICS` grew to five. Those four
-                    // extra metrics measure distance to the endpoint rather than
-                    // this machine's networking, so the module excludes them from
-                    // the stability judgement on purpose; asserting they must
-                    // warn made this test fail whenever somebody else's CDN was
-                    // slow, which is exactly the fact the exclusion exists to
-                    // stop reporting. Read the list and the manifest bound rather
-                    // than copying either, so widening one cannot desynchronise
-                    // this again.
-                    if !PATH_LATENCY_METRICS.contains(&metric.key.as_str())
-                        && metric
-                            .summary
-                            .is_unstable(module.manifest().stability_cv_bound)
-                    {
-                        assert!(
-                            output.warnings.iter().any(|w| {
-                                w.code == WarningCode::HighVariance
-                                    && w.metric_key.as_deref() == Some(metric.key.as_str())
-                            }),
-                            "{} exceeded the variance bound without a warning",
-                            metric.key
-                        );
-                    }
+    #[test]
+    fn cancellation_during_reachability_probes_or_downloads_stops_the_module() {
+        let params = fast_params();
+        let reps = u64::from(params.warmup_reps + params.measured_reps);
+        let first_download = 1 + reps * (1 + LATENCY_ENDPOINTS.len() as u64);
+        let last_download = first_download + reps * (1 + PARALLEL_STREAMS as u64) - 1;
+        for stop in [0, 1, first_download, last_download] {
+            let reporter = NullReporter::default();
+            let calls = AtomicU64::new(0);
+            let result = NetworkTransfer::new().run_with(&params, &reporter, &|_, _, _| {
+                if calls.fetch_add(1, Ordering::Relaxed) == stop {
+                    reporter.cancel();
+                    return Err(io::Error::other("cancelled during a request"));
                 }
-                let spent = output.context["transfer"]["bytes_spent"]
-                    .as_u64()
-                    .expect("bytes_spent");
-                assert!(
-                    spent <= TRANSFER_CEILING_BYTES,
-                    "a run transferred {spent} bytes against a {TRANSFER_CEILING_BYTES} ceiling"
-                );
-                assert!(output.context.contains_key("endpoints"));
-                assert!(output.context.contains_key("ipv6_available"));
+                Ok(Phases {
+                    dns_ms: 1.0,
+                    connect_ms: 1.0,
+                    tls_ms: 1.0,
+                    ttfb_ms: 1.0,
+                    ..Default::default()
+                })
+            });
+            assert!(matches!(result, Err(ModuleError::Cancelled)));
+            assert_eq!(calls.load(Ordering::Relaxed), stop + 1);
+        }
+    }
+
+    /// Exercise the production repetition loop without DNS, TCP, TLS, sleeps
+    /// or response bodies. The mock charges the real shared application budget.
+    fn simulated_run(failed_multi_reps: u64) -> ModuleOutput {
+        let params = fast_params();
+        let probes = AtomicU64::new(0);
+        let downloads = AtomicU64::new(0);
+        let epoch = Instant::now();
+        let single_count = u64::from(params.warmup_reps + params.measured_reps);
+        let path_count = (1 + LATENCY_ENDPOINTS.len()) as u64;
+        let partial = failed_multi_reps > 0;
+        let output = NetworkTransfer::new()
+            .run_with(&params, &NullReporter::default(), &|_, bytes, budget| {
+                if let Some(bytes) = bytes {
+                    let i = downloads.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!(budget.reserve(bytes + 128), bytes + 128);
+                    let mut seconds = 1;
+                    let mut truncated = false;
+                    if i < single_count {
+                        seconds = [1, 1, 9, 2, 8, 3][i as usize];
+                    } else {
+                        let index = i - single_count;
+                        let rep = index / PARALLEL_STREAMS as u64;
+                        truncated = (1..=failed_multi_reps).contains(&rep)
+                            && index.is_multiple_of(PARALLEL_STREAMS as u64);
+                    }
+                    return Ok(Phases {
+                        body_bytes: bytes - 64 - u64::from(truncated),
+                        received_bytes: bytes - u64::from(truncated),
+                        body_window: Some((epoch, epoch + Duration::from_secs(seconds))),
+                        truncated,
+                        ..Default::default()
+                    });
+                }
+                let i = probes.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(budget.reserve(128), 128);
+                // The first call is reachability. Fail the primary endpoint
+                // on the first measured repetition only.
+                if partial && i == 1 + path_count {
+                    return Err(std::io::Error::other("primary unavailable"));
+                }
+                let rep = i.saturating_sub(1) / path_count;
+                let ms = if rep == 0 { 999.0 } else { rep as f64 };
+                Ok(Phases {
+                    dns_ms: ms,
+                    connect_ms: ms,
+                    tls_ms: ms,
+                    ttfb_ms: ms,
+                    resolved_ipv6: true,
+                    ..Default::default()
+                })
+            })
+            .expect("scripted output");
+        let streams = single_count * (1 + PARALLEL_STREAMS as u64);
+        let spent =
+            (1 + path_count * single_count) * 128 + streams * (download_bytes(&params) + 128);
+        assert_eq!(output.context["transfer"]["bytes_spent"], spent);
+        assert!(spent <= TRANSFER_CEILING_BYTES);
+        output
+    }
+
+    #[test]
+    fn all_timed_metrics_keep_warmups_and_reproduce_their_summary() {
+        let output = simulated_run(0);
+        assert_eq!(output.metrics.len(), 7);
+        for metric in &output.metrics {
+            if metric.key == "tcp_connect.jitter" {
+                assert_eq!(metric.summary.n, 1 + LATENCY_ENDPOINTS.len());
+                assert!(metric.measures_dispersion && metric.samples.is_empty());
+                assert!((metric.value - 2.5_f64.sqrt()).abs() < 1e-12);
+                continue;
+            }
+            assert_eq!(metric.samples.len(), 6);
+            assert_eq!(metric.summary.n, 5);
+            assert!(metric.samples[0].warmup);
+            assert_eq!(metric.samples[1].rep, 0);
+            assert_eq!(
+                metric.outliers,
+                metric_outlier_indices(&metric.samples, 3.5)
+            );
+            let values: Vec<_> = metric.samples[1..].iter().map(|s| s.value).collect();
+            assert_eq!(summarize(&values).as_ref(), Some(&metric.summary));
+            if PATH_LATENCY_METRICS.contains(&metric.key.as_str()) {
+                assert_eq!(metric.value, 3.0);
+                assert_eq!(metric.samples[0].value, 999.0);
             }
         }
+        let high_variance: Vec<_> = output
+            .warnings
+            .iter()
+            .filter(|w| w.code == WarningCode::HighVariance)
+            .map(|w| w.metric_key.as_deref())
+            .collect();
+        assert_eq!(high_variance, [Some("download.single")]);
+    }
+
+    #[test]
+    fn partial_attempts_stay_aligned_and_degrade_the_download() {
+        let output = simulated_run(1);
+        let tcp = output.metric("tcp_connect.mean").expect("tcp");
+        for key in ["dns_resolve.mean", "tls_handshake.mean", "ttfb.mean"] {
+            let metric = output.metric(key).expect("phase");
+            for (phase, clock) in metric.samples.iter().zip(&tcp.samples) {
+                assert_eq!(phase.rep, clock.rep);
+                assert_eq!(phase.warmup, clock.warmup);
+                assert_eq!(phase.duration_ms, clock.duration_ms);
+            }
+            if key != "dns_resolve.mean" {
+                assert_eq!(metric.samples[1].value, 0.0);
+                assert_eq!(metric.samples[2].value, 2.0);
+                assert_eq!(metric.summary.n, 4);
+            }
+        }
+        assert_eq!(output.context["probe_failures"], 1);
+        assert!(output.context["latency_attempts"][1]["paths"][0].is_null());
+        let multi = output.metric("download.multi").expect("multi");
+        assert_eq!(multi.samples[1].value, 0.0);
+        assert_eq!(multi.summary.n, 4);
+        assert!(output.warnings.iter().any(|w| {
+            w.code == WarningCode::ValidationFailed
+                && w.metric_key.as_deref() == Some("download.multi")
+                && w.message.contains("unusable measured attempts")
+        }));
+    }
+
+    #[test]
+    fn an_unmeasurable_link_cannot_publish_a_survivors_rate() {
+        let output = simulated_run(3);
+        assert!(output.metric("download.multi").is_none());
+        let attempts = output.context["download_attempts"]["download.multi"]
+            .as_array()
+            .expect("attempts");
+        assert_eq!(attempts.len(), 6);
+        assert_eq!(attempts[1]["sample"]["value"], 0.0);
+        assert_eq!(attempts[1]["streams"].as_array().expect("streams").len(), 4);
+        assert!(attempts[1]["streams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stream| stream["truncated"] == true));
     }
 
     #[test]
