@@ -4258,6 +4258,61 @@ mod tests {
         )
     }
 
+    #[test]
+    fn telemetry_allowance_covers_a_sensor_rich_tick_and_its_cpu_counters() {
+        use darcbench_protocol::events::{CgroupCpuInterval, CpuTimeInterval};
+        let handle = watchdog_handle();
+        let tick = TelemetrySnapshot {
+            cpu_busy_pct: 56.56565656565656,
+            cpu_external_busy_pct: 2.566736544056987,
+            cpu_iowait_pct: 1.5151515151515151,
+            cpu_steal_pct: 0.5050505050505051,
+            cpu_interval_ticks: Some(1),
+            cpu_time: Some(CpuTimeInterval {
+                busy_ticks: 112,
+                iowait_ticks: 3,
+                steal_ticks: 1,
+                total_ticks: 198,
+                elapsed_ns: 1_000_020_000,
+                process_ticks: 108,
+                online_cpus: 2,
+                ticks_per_second: 100,
+            }),
+            cgroup_cpu: Some(CgroupCpuInterval {
+                elapsed_usec: 1_000_030,
+                usage_usec: 1_087_932,
+                periods: Some(10),
+                throttled_periods: Some(5),
+                throttled_usec: Some(225_468),
+            }),
+            load1: 2.25,
+            mem_used_bytes: 18 << 30,
+            mem_total_bytes: 32 << 30,
+            swap_used_bytes: 123 << 20,
+            cpu_temp_c: Some(74.5),
+            cpu_freq_mhz: Some(2552.354),
+            cpu_critical_margin_c: Some(11.5),
+            cpu_critical_margin_partial: true,
+            psi_cpu_some_avg10: Some(32.55),
+            psi_io_some_avg10: Some(4.36),
+            psi_mem_some_avg10: Some(0.79),
+            disk_read_bytes_per_s: 789_421_736,
+            disk_write_bytes_per_s: 354_889_341,
+            net_rx_bytes_per_s: 1_105_232_567,
+            net_tx_bytes_per_s: 15_286_976,
+            ..Default::default()
+        };
+        handle.record_telemetry(Some(ModuleId::new("storage.mixed").unwrap()), tick);
+        let bytes = handle.record.lock().unwrap().ndjson.len() as u64;
+        let plan = crate::evidence_cost::EvidencePlan::default();
+        let allowance = plan.cost(1, 1).output - plan.cost(1, 0).output;
+        assert!(
+            bytes <= allowance,
+            "{bytes} bytes exceed {allowance} reserved"
+        );
+        assert!(2 * std::mem::size_of::<TelemetrySnapshot>() <= 1024);
+    }
+
     fn external(pct: f64) -> TelemetrySnapshot {
         TelemetrySnapshot {
             cpu_busy_pct: 100.0,

@@ -147,11 +147,13 @@ impl EvidencePlan {
     /// projected. Account for the telemetry wall clock independently of work.
     pub(crate) fn cost(self, passes: u64, seconds: u64) -> EvidenceCost {
         let ticks = seconds.saturating_add(1);
+        // With process clocks, cgroup deltas and thermal coverage a
+        // telemetry envelope can exceed 1 KiB. Include room for heartbeats.
         let stream = self
             .stream_kib
             .saturating_mul(passes)
-            .saturating_add(ticks)
-            .saturating_mul(KIB);
+            .saturating_mul(KIB)
+            .saturating_add(ticks.saturating_mul(1536));
         let results = self.compact_kib.saturating_mul(passes).saturating_mul(KIB);
         let slots = self
             .events
