@@ -115,6 +115,7 @@ pub(crate) fn matches_attempt(
                     let mut iterations = None;
                     series.iter().all(|s| {
                         contracts::runtime_sample(
+                            result,
                             &s.metric_key,
                             s.value,
                             s.duration_ms,
@@ -203,12 +204,22 @@ impl Observations<'_> {
                         // withhold a runtime metric after the complete stream
                         // was emitted. No second copy of these values exists.
                         contracts::withheld(m, key).then_some(())?;
+                        let series = self.0.as_slice().get(..count)?;
+                        if !contracts::can_disagree(m, key) && enough_successes(series) {
+                            return None;
+                        }
                         let mut iterations =
                             super::calibration::runtime_batch(m, key, profile)?.iterations;
                         for i in 0..count {
                             let s = self.header(key, unit, i, i < warmups)?;
-                            contracts::runtime_sample(key, s.value, s.duration_ms, &mut iterations)
-                                .then_some(())?;
+                            contracts::runtime_sample(
+                                m,
+                                key,
+                                s.value,
+                                s.duration_ms,
+                                &mut iterations,
+                            )
+                            .then_some(())?;
                         }
                     }
                 }
@@ -492,6 +503,66 @@ mod tests {
                 1,
                 &events[..1]
             ));
+        }
+    }
+
+    #[test]
+    fn interrupted_async_reads_obey_the_per_invocation_operation_cap() {
+        let mut m = crate::evidence::contract_tests::fixture("node.runtime");
+        let mut events = direct_events(&m);
+        events.truncate(25);
+        assert_eq!(events[24].metric_key, "async.fileio");
+        m.status = ModuleStatus::Cancelled;
+        m.metrics.clear();
+        m.context.clear();
+        for version in ["2.0.0", "3.0.0"] {
+            m.module.version = version.into();
+            events[24].duration_ms = 200.0;
+            events[24].value = 40_960.0;
+            assert!(matches_attempt(&m, Profile::Quick, 1, &events));
+            events[24].value += 5.0;
+            assert!(!matches_attempt(&m, Profile::Quick, 1, &events));
+        }
+        m.module.version = "1.0.1".into();
+        assert!(matches_attempt(&m, Profile::Quick, 1, &events));
+    }
+
+    #[test]
+    fn successful_checked_invocations_cannot_be_withheld_for_a_checksum_mismatch() {
+        use darcbench_protocol::metrics::{Warning, WarningCode};
+        for (id, keys) in [
+            ("php.runtime", &["hash.password", "startup.cold"][..]),
+            (
+                "node.runtime",
+                &["async.fileio", "module.load", "startup.cold"][..],
+            ),
+        ] {
+            for &key in keys {
+                let mut m = crate::evidence::contract_tests::fixture(id);
+                let mut events = direct_events(&m);
+                m.metrics.retain(|metric| metric.key != key);
+                m.status = ModuleStatus::Degraded;
+                m.warnings.push(Warning {
+                    code: WarningCode::ValidationFailed,
+                    message: "withheld".into(),
+                    metric_key: Some(key.into()),
+                });
+                for failed in [2, 3] {
+                    for s in events
+                        .iter_mut()
+                        .filter(|s| s.metric_key == key && !s.warmup)
+                        .take(failed)
+                    {
+                        s.value = 0.0;
+                        s.duration_ms = 0.0;
+                    }
+                    assert_eq!(
+                        matches_attempt(&m, Profile::Quick, 1, &events),
+                        failed == 3,
+                        "{id} {key}"
+                    );
+                }
+            }
         }
     }
 

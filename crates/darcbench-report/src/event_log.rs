@@ -1491,6 +1491,43 @@ mod tests {
     }
 
     #[test]
+    fn a_validation_warning_cannot_hide_five_measured_cold_starts() {
+        use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
+        use darcbench_protocol::metrics::{Warning, WarningCode};
+        for id in ["php.runtime", "node.runtime"] {
+            let mut b = quick_bundle(fixture(id));
+            let log = signed_replay(b.clone(), &[preflight()]).unwrap();
+            let cold: Vec<_> = log
+                .events
+                .into_iter()
+                .filter_map(|e| match e.event {
+                    Event::ModuleSample(s) if s.metric_key == "startup.cold" => {
+                        Some((e.mono_ms, Event::ModuleSample(s)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(cold.len(), 6);
+            let m = &mut b.modules[0];
+            m.metrics.retain(|metric| metric.key != "startup.cold");
+            m.status = ModuleStatus::Degraded;
+            m.warnings.push(Warning {
+                code: WarningCode::ValidationFailed,
+                message: "too few usable measurements".into(),
+                metric_key: Some("startup.cold".into()),
+            });
+            let replay = signed_replay_with(b, &[preflight()], |events| {
+                let at = events
+                    .iter()
+                    .position(|(_, e)| matches!(e, Event::ModuleCompleted(_)))
+                    .unwrap();
+                events.splice(at..at, cold);
+            });
+            assert_eq!(replay.map(|_| ()), Err(LogError::Attempts));
+        }
+    }
+
+    #[test]
     fn interrupted_attempts_preserve_the_last_streamed_prefix() {
         let mut b = endurance_bundle(1);
         b.run.state = RunState::Cancelled;

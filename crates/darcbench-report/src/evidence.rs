@@ -1113,9 +1113,23 @@ mod contracts {
             && metric.outliers == outlier_indices(&values, 3.5)
     }
 
+    const FILE_OPS: u64 = 8192;
+
+    /// Cold start has no script checksum. For these checked workloads a
+    /// wrong checksum already made that invocation fail and stream zero.
+    pub(super) fn can_disagree(module: &ModuleResult, key: &str) -> bool {
+        !matches!(
+            (key, module.module.version.as_str()),
+            ("startup.cold", _)
+                | ("async.fileio" | "module.load", "2.0.0" | "3.0.0")
+                | ("hash.password", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0")
+        )
+    }
+
     /// A failed script streams zero. Other invocations keep the calibrated
     /// count across repetitions and time cold starts in batches of eight.
     pub(super) fn runtime_sample(
+        module: &ModuleResult,
         key: &str,
         value: f64,
         duration_ms: f64,
@@ -1129,7 +1143,12 @@ mod contracts {
         }
         let count = value * (duration_ms / 1000.0);
         let expected = *iterations.get_or_insert_with(|| count.round());
-        (1.0..=16_777_216.0).contains(&expected) && close_positive(count, expected)
+        let limit = if key == "async.fileio" && !can_disagree(module, key) {
+            FILE_OPS
+        } else {
+            1 << 24
+        };
+        (1.0..=limit as f64).contains(&expected) && close_positive(count, expected)
     }
 
     fn runtime(module: &ModuleResult, metric: &Metric, workload: Profile) -> bool {
@@ -1149,7 +1168,7 @@ mod contracts {
             {
                 return false;
             }
-            if !runtime_sample(&metric.key, s.value, s.duration_ms, &mut iterations) {
+            if !runtime_sample(module, &metric.key, s.value, s.duration_ms, &mut iterations) {
                 return false;
             }
         }
@@ -1236,14 +1255,13 @@ mod contracts {
     /// scheduled attempts, including failed ones. This is a logical payload
     /// reservation. It cannot establish the physical bytes written by a device.
     pub(super) fn node_batch(module: &ModuleResult, workload: Profile) -> Option<(u64, f64)> {
-        const CAP: u64 = 8192;
         const PAYLOAD: u64 = 4096;
         let (warm, measured, target) = schedule(workload);
         let plan = module.context.get("async_fileio")?;
         let probes = plan["calibration"]
             .as_array()
             .filter(|p| (1..=14).contains(&p.len()))?;
-        if plan["payload_bytes"] != PAYLOAD || plan["max_ops_per_invocation"] != CAP {
+        if plan["payload_bytes"] != PAYLOAD || plan["max_ops_per_invocation"] != FILE_OPS {
             return None;
         }
         let mut n = 1_u64;
@@ -1259,8 +1277,8 @@ mod contracts {
             }
             probed += n;
             elapsed_ms += ms;
-            if ms >= target / 4.0 || n == CAP {
-                let selected = ((n as f64 * (target / ms)).round() as u64).clamp(1, CAP);
+            if ms >= target / 4.0 || n == FILE_OPS {
+                let selected = ((n as f64 * (target / ms)).round() as u64).clamp(1, FILE_OPS);
                 let expected = PAYLOAD * (probed + selected * (warm + measured) as u64);
                 return (index + 1 == probes.len()
                     && plan["iterations_per_rep"] == selected
@@ -1268,7 +1286,7 @@ mod contracts {
                     .then_some((selected, elapsed_ms));
             }
             let growth = (target / 4.0 / ms).clamp(2.0, 16.0);
-            n = ((n as f64 * growth) as u64).min(CAP);
+            n = ((n as f64 * growth) as u64).min(FILE_OPS);
         }
         None
     }
