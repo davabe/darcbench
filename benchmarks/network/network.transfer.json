@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "network.transfer",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "title": "Network transfer and latency",
   "purpose": "Measure DNS resolution, TCP connect, connect jitter, TLS handshake, time to first byte and single- and multi-stream download throughput against a compile-time allow-list of public measurement endpoints.",
   "category": "network",
@@ -78,10 +78,10 @@
   "budget": {
     "scope": "per run, across calibration, warm-ups and every repetition",
     "charged": "every read on every connection, including the first",
-    "note": "The opening read of each connection was once uncharged, and a timing-only probe performs exactly one read - so the uncharged share grew with the probe count, which is the majority of connections in a run. Real traffic therefore exceeded the advertised bound. A ceiling described as enforced rather than documented cannot be approximately right."
+    "note": "The opening read of each connection was once uncharged, and a timing-only probe performs exactly one read - so the uncharged share grew with the probe count, which is the majority of connections in a run. Real traffic therefore exceeded the advertised bound. Payload sizing now reserves one worst-case opening read for every planned connection before dividing the remaining budget."
   },
   "preparation": "One reachability probe against the throughput endpoint before anything is measured, so an offline or proxied host fails immediately with a stated reason instead of producing a run full of zeroes. IPv6 availability is resolved once and recorded.",
-  "calibration": "None. Repetition size is fixed rather than calibrated to a duration target, because calibrating would mean a faster machine pulling more data from a third party. The per-stream download size is derived from the transfer ceiling divided by the number of transfers the profile will make, clamped to between 1 MiB and 8 MiB, so a deep or endurance profile shrinks each transfer instead of exceeding the ceiling.",
+  "calibration": "None. Repetition size is fixed rather than calibrated to a duration target, because calibrating would mean a faster machine pulling more data from a third party. The per-stream download size is derived from the transfer ceiling after reserving one maximum opening read per planned connection, divided by the number of bulk transfers and clamped to between 1 MiB and 8 MiB, so a deep or endurance profile shrinks each transfer instead of exceeding the ceiling.",
   "warmup": "warmup_reps repetitions per metric, streamed and retained but excluded from statistics. This matters more here than elsewhere: the first repetition is the coldest measurement the module ever takes - an empty resolver cache, a routing entry that is not there yet, a TLS stack that has never run - so folding it in is how a steady path comes out looking unstable. Warm-up traffic is charged against the transfer ceiling like any other.",
   "workloads": [
     {
@@ -182,9 +182,9 @@
       "target_rep_ms": 500
     },
     "endurance": {
-      "warmup": 2,
-      "measured": 31,
-      "target_rep_ms": 500
+      "warmup": 1,
+      "measured": 5,
+      "target_rep_ms": 200
     },
     "note": "target_rep_ms does not apply: this module does not calibrate. The quick profile does not resolve to this module at all, so its row is what would be used if a custom profile asked for quick-shaped repetitions."
   },
@@ -195,8 +195,8 @@
     "A transfer smaller than 512 KiB or shorter than 5 ms is not turned into a rate: below that the clock is measuring itself rather than the link.",
     "A response that is not a well-formed HTTP/1.x answer fails the measurement rather than being timed.",
     "A download whose status is not 200 is rejected: an error page or a redirect body drained and timed would be published as this machine's throughput. Timing-only probes accept any well-formed status, because they measure the network rather than the payload.",
-    "Only bytes after the header terminator count towards the transfer, and the body clock starts at the same boundary. Counting the headers would both inflate the total and credit the transfer with bytes that moved before the timer did.",
-    "A download truncated by the transfer ceiling yields no rate at all, because a partial body over a near-zero interval produces an arbitrarily large number.",
+    "Headers never count as payload. Body bytes coalesced into the opening response read are retained only for completeness checking and excluded from the throughput numerator because they arrived before the body timer began.",
+    "A download incomplete for any reason, including the transfer ceiling or an early endpoint EOF, yields no rate at all because a partial body can produce a misleading number.",
     "Coefficient of variation above 0.30 raises a high-variance warning and downgrades the result to Degraded, for every metric whose samples are one per repetition.",
     "tcp_connect.jitter is exempt from the variance bound: its samples are one per path, so their spread measures how far apart the endpoints are rather than how unstable the measurement was."
   ],

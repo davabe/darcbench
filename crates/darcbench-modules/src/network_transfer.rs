@@ -70,7 +70,7 @@ use crate::network_endpoints::{
 };
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "1.0.0";
+pub const VERSION: &str = "2.0.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -142,7 +142,25 @@ fn download_bytes(params: &ModuleParams) -> u64 {
     let reps = (params.warmup_reps + params.measured_reps).max(1) as u64;
     // Both download shapes run every repetition: one stream, then four.
     let transfers = reps.saturating_mul(1 + PARALLEL_STREAMS as u64);
-    (TRANSFER_CEILING_BYTES / transfers.max(1)).clamp(MIN_DOWNLOAD_BYTES, MAX_DOWNLOAD_BYTES)
+    let payload_budget = TRANSFER_CEILING_BYTES.saturating_sub(response_overhead_reserve(params));
+    (payload_budget / transfers.max(1)).clamp(MIN_DOWNLOAD_BYTES, MAX_DOWNLOAD_BYTES)
+}
+
+/// Worst-case response bytes outside the requested download payloads.
+///
+/// Every connection's opening read can contain up to one full read buffer of
+/// HTTP headers or probe response. Reserving it up front prevents payload
+/// sizing from consuming the entire ceiling and starving later probes or the
+/// final multi-stream repetition.
+fn response_overhead_reserve(params: &ModuleParams) -> u64 {
+    let reps = (params.warmup_reps + params.measured_reps).max(1) as u64;
+    let latency_connections = reps.saturating_mul(1 + LATENCY_ENDPOINTS.len() as u64);
+    let download_connections = reps.saturating_mul(1 + PARALLEL_STREAMS as u64);
+    let reachability_connection = 1_u64;
+    reachability_connection
+        .saturating_add(latency_connections)
+        .saturating_add(download_connections)
+        .saturating_mul(READ_CHUNK as u64)
 }
 
 /// Bytes read from a latency probe before the connection is dropped.
@@ -243,13 +261,15 @@ struct Phases {
     connect_ms: f64,
     tls_ms: f64,
     ttfb_ms: f64,
-    /// Bytes of response body actually read.
+    /// Body bytes read inside the timed window. Bytes coalesced into the
+    /// opening header read are deliberately excluded because they arrived
+    /// before this window began.
     body_bytes: u64,
-    /// Seconds spent reading the body, from first byte to last.
+    /// Seconds spent reading the body after the opening response read.
     body_seconds: f64,
     /// Which address family the connection actually used.
     ipv6: bool,
-    /// True when the transfer ceiling cut the download short.
+    /// True when the requested response body was incomplete for any reason.
     truncated: bool,
 }
 
@@ -458,13 +478,18 @@ fn measure(
     let body_offset = header_end(head)
         .ok_or_else(|| std::io::Error::other("response headers did not fit in the first read"))?;
 
-    // Body timing starts at the first *body* byte, so it measures transfer
-    // rather than transfer plus the far end's think time - that is what `ttfb`
-    // is for.
+    // Body timing starts after the opening response read, so it measures the
+    // sustained transfer rather than transfer plus the far end's think time -
+    // that is what `ttfb` is for. Body bytes coalesced into that opening read
+    // are excluded from the rate below because their arrival was not timed.
+    let mut received = (read - body_offset) as u64;
+    // The opening read completed before this instant. Crediting its body bytes
+    // to a timer that did not observe them inflated short and fast transfers.
+    // Keep them for completeness accounting, but not for the rate numerator.
     let body_started = Instant::now();
-    let mut total = (read - body_offset) as u64;
+    let mut timed = 0_u64;
     loop {
-        if total >= wanted {
+        if received >= wanted {
             break;
         }
         // Reserve *before* reading, so the ceiling holds even with four streams
@@ -475,14 +500,17 @@ fn measure(
             phases.truncated = true;
             break;
         }
-        match tls.read(&mut buffer[..granted as usize]) {
+        let remaining = wanted.saturating_sub(received);
+        let read_limit = granted.min(remaining) as usize;
+        match tls.read(&mut buffer[..read_limit]) {
             Ok(0) => {
                 budget.refund(granted);
                 break;
             }
             Ok(n) => {
                 budget.refund(granted - n as u64);
-                total += n as u64;
+                received += n as u64;
+                timed += n as u64;
             }
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
                 budget.refund(granted);
@@ -495,8 +523,13 @@ fn measure(
         }
     }
     phases.body_seconds = body_started.elapsed().as_secs_f64();
-    phases.body_bytes = total;
+    phases.body_bytes = timed;
+    phases.truncated = body_is_incomplete(received, wanted);
     Ok(phases)
+}
+
+fn body_is_incomplete(received: u64, wanted: u64) -> bool {
+    received < wanted
 }
 
 /// Status code from an HTTP/1.x status line, if the response starts with one.
@@ -1031,6 +1064,7 @@ impl BenchmarkModule for NetworkTransfer {
             serde_json::json!({
                 "bytes_spent": budget.spent(),
                 "ceiling_bytes": TRANSFER_CEILING_BYTES,
+                "response_overhead_reserve_bytes": response_overhead_reserve(params),
                 "download_bytes_per_stream": download_bytes(params),
                 "parallel_streams": PARALLEL_STREAMS,
             }),
@@ -1431,10 +1465,11 @@ mod tests {
             let params = ModuleParams::for_profile(profile);
             let reps = (params.warmup_reps + params.measured_reps) as u64;
             let per_stream = download_bytes(&params);
-            let worst = per_stream * reps * (1 + PARALLEL_STREAMS as u64);
+            let payload = per_stream * reps * (1 + PARALLEL_STREAMS as u64);
+            let worst = payload + response_overhead_reserve(&params);
             assert!(
                 worst <= TRANSFER_CEILING_BYTES,
-                "{profile} would want {worst} bytes against a {TRANSFER_CEILING_BYTES} ceiling"
+                "{profile} would reserve {worst} bytes against a {TRANSFER_CEILING_BYTES} ceiling"
             );
             assert!(
                 per_stream >= MIN_DOWNLOAD_BYTES,
@@ -1444,7 +1479,8 @@ mod tests {
         }
     }
 
-    /// A transfer the ceiling cut short is not a throughput measurement.
+    /// A transfer cut short by the ceiling or the endpoint is not a throughput
+    /// measurement.
     ///
     /// Regression: the budget charged the full 64 KiB read buffer while TLS
     /// records deliver ~16 KiB, so it over-charged fourfold, exhausted the
@@ -1467,7 +1503,7 @@ mod tests {
         };
         assert!(
             truncated.mbit_s().is_none(),
-            "a download the budget cut short must not become a number"
+            "an incomplete download must not become a number"
         );
         assert!(
             Phases {
@@ -1480,6 +1516,8 @@ mod tests {
             "a body too small and too fast to time must not become a number"
         );
         assert!(Phases::default().mbit_s().is_none());
+        assert!(body_is_incomplete(7_999_999, 8_000_000));
+        assert!(!body_is_incomplete(8_000_000, 8_000_000));
     }
 
     // --- address selection --------------------------------------------------
@@ -1527,7 +1565,8 @@ mod tests {
     /// Counting the whole first read as body did two things at once: it added
     /// a few hundred header bytes to the total, and - because the body clock
     /// starts after that read - it credited the transfer with bytes that moved
-    /// before the timer did. Both inflate the reported rate.
+    /// before the timer did. Both inflate the reported rate. The live path now
+    /// retains those opening body bytes only for completeness accounting.
     #[test]
     fn the_body_starts_after_the_headers_not_at_the_first_byte() {
         let response = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody";
