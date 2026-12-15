@@ -478,6 +478,16 @@ fn placeholder_module_for(category: CategoryKey) -> &'static str {
     }
 }
 
+/// The same numerical comparison applies to live and final calculations.
+pub(crate) fn score_value_matches(x: Option<f64>, y: Option<f64>) -> bool {
+    const TOLERANCE: f64 = 1e-6;
+    match (x, y) {
+        (None, None) => true,
+        (Some(x), Some(y)) => (x - y).abs() <= TOLERANCE * x.abs().max(1.0),
+        _ => false,
+    }
+}
+
 /// Compares a recomputed score card against the one in the bundle.
 ///
 /// Returns the name of the first field that disagrees, so a mismatch is
@@ -499,12 +509,7 @@ fn scores_match(
     recomputed: &darcbench_scoring::ScoreCard,
     claimed: &darcbench_scoring::ScoreCard,
 ) -> Result<(), &'static str> {
-    const TOLERANCE: f64 = 1e-6;
-    let close = |x: Option<f64>, y: Option<f64>| match (x, y) {
-        (None, None) => true,
-        (Some(x), Some(y)) => (x - y).abs() <= TOLERANCE * x.abs().max(1.0),
-        _ => false,
-    };
+    let close = score_value_matches;
     let check = |ok: bool, field: &'static str| if ok { Ok(()) } else { Err(field) };
 
     // --- identity ------------------------------------------------------

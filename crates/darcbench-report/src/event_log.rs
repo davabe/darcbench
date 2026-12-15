@@ -6,7 +6,7 @@
 
 use darcbench_inventory::TelemetrySnapshot;
 use darcbench_protocol::events::{
-    Envelope, Event, ModuleSampleEvent, PreflightCompleted, RunCompleted,
+    Envelope, Event, ModuleSampleEvent, PreflightCompleted, RunCompleted, ScoreEvent,
 };
 use darcbench_protocol::metrics::ModuleStatus;
 use darcbench_protocol::{Profile, RunState};
@@ -29,6 +29,8 @@ pub enum LogError {
     Digest,
     #[error("the prefix does not finish with the signed score")]
     Score,
+    #[error("the provisional score sequence disagrees with completed attempts")]
+    Provisional,
     #[error("inconsistent report or terminal notification")]
     Terminal,
     #[error("attempts differ from the signed module results")]
@@ -411,11 +413,33 @@ impl SampleClock {
     }
 }
 
+fn projection_matches(expected: &ScoreEvent, actual: &ScoreEvent) -> bool {
+    use crate::validate::score_value_matches as close;
+    actual.provisional
+        && expected.scoring_model == actual.scoring_model
+        && expected.uncalibrated == actual.uncalibrated
+        && close(expected.total, actual.total)
+        && expected.categories.len() == actual.categories.len()
+        && expected
+            .categories
+            .iter()
+            .zip(&actual.categories)
+            .all(|(a, b)| {
+                a.key == b.key
+                    && a.label == b.label
+                    && close(Some(a.weight), Some(b.weight))
+                    && close(Some(a.score), Some(b.score))
+            })
+}
+
 /// A single sampler can interleave the sequential module lifecycle.
 #[derive(Default)]
 struct Attempts {
     stage: Stage,
     completed: usize,
+    provisional: darcbench_scoring::ProvisionalScores,
+    projections: usize,
+    model: Option<darcbench_scoring::ScoringModel>,
     first_queue_ms: Option<u64>,
     ticks: usize,
     cpu_elapsed_ns: u64,
@@ -440,6 +464,8 @@ impl Attempts {
             return Err(LogError::Preflight);
         }
         let width = bundle.run.modules.len();
+        let planned =
+            |id: &darcbench_protocol::ModuleId| bundle.run.modules.iter().any(|m| &m.id == id);
         let completed = self.completed;
         let current = bundle.modules.get(completed);
         let positioned = |info: &darcbench_protocol::events::ModuleLifecycle| {
@@ -623,6 +649,9 @@ impl Attempts {
                 valid
             }
             ModuleTelemetry(tick) => {
+                if tick.module.as_ref().is_some_and(|id| !planned(id)) {
+                    return Err(LogError::Telemetry);
+                }
                 if let Some(interval) = tick.cpu_time {
                     let (setup, _) = self.preflight.as_ref().ok_or(LogError::Preflight)?;
                     self.cpu_elapsed_ns = self
@@ -654,6 +683,30 @@ impl Attempts {
                 self.ticks += 1;
                 true
             }
+            ModuleWarning(info) => planned(&info.module),
+            Heartbeat(info) => info.last_seq < event.seq,
+            ScoreProvisional(actual) => {
+                if !matches!(self.stage, Stage::Idle) {
+                    return Err(LogError::Provisional);
+                }
+                if self.model.is_none() {
+                    self.model =
+                        darcbench_scoring::ScoringModel::for_version(&bundle.scores.scoring_model);
+                }
+                let expected = self
+                    .provisional
+                    .event(
+                        self.model.as_ref().ok_or(LogError::Provisional)?,
+                        bundle.run.profile,
+                        bundle.modules.get(..completed).ok_or(LogError::Attempts)?,
+                    )
+                    .ok_or(LogError::Provisional)?;
+                if !projection_matches(&expected, actual) {
+                    return Err(LogError::Provisional);
+                }
+                self.projections += 1;
+                true
+            }
             ScoreFinal(_) => {
                 let (setup, _) = self.preflight.as_ref().ok_or(LogError::Preflight)?;
                 if let (RunState::Completed, Some(minutes)) =
@@ -674,7 +727,6 @@ impl Attempts {
                     && event.mono_ms <= bundle.run.duration_ms
             }
             RunCompleted(_) | ReportGenerated(_) | RunInvalidated(_) => false,
-            _ => true,
         };
         matches.then_some(()).ok_or(LogError::Attempts)
     }
@@ -684,6 +736,20 @@ impl Attempts {
             return Err(LogError::Attempts);
         }
         let (_, preflight) = self.preflight.ok_or(LogError::Preflight)?;
+        // V1 allows streams without live projections. A partial sequence
+        // cannot count as a faithful record of the live calculation.
+        if self.projections != 0
+            && self.projections
+                != bundle
+                    .modules
+                    .iter()
+                    .filter(|m| {
+                        matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
+                    })
+                    .count()
+        {
+            return Err(LogError::Provisional);
+        }
         check_disclosed_resources(bundle, &preflight)?;
         check_storage_budget(bundle, &preflight)
     }
@@ -1979,6 +2045,107 @@ mod tests {
         };
         fractional(334).unwrap();
         assert!(fractional(333).is_err());
+    }
+
+    #[test]
+    fn provisional_scores_are_checked_at_their_exact_prefix() {
+        let replay = |change: &str| {
+            let b = endurance_bundle(2);
+            let model = ScoringModel::current();
+            let scores: Vec<_> = (1..=b.modules.len())
+                .map(|n| {
+                    model
+                        .score_run(b.run.profile, &b.modules[..n])
+                        .to_event(true)
+                })
+                .collect();
+            signed_replay_with(b, &[preflight()], |events| {
+                let mut next = 0;
+                for (ms, event) in std::mem::take(events) {
+                    let complete = matches!(event, Event::ModuleCompleted(_));
+                    events.push((ms, event));
+                    if !complete {
+                        continue;
+                    }
+                    let mut score = scores[next].clone();
+                    next += 1;
+                    if next == 1 {
+                        match change {
+                            "later result" => score = scores[1].clone(),
+                            "final" => score.provisional = false,
+                            "calibration" => score.uncalibrated = false,
+                            "model" => score.scoring_model = "dbs/0.1.0-dev".into(),
+                            "total" => score.total = Some(1.0),
+                            "rounding" => score.categories[0].score *= 1.0 + 1e-12,
+                            "score" => score.categories[0].score *= 1.1,
+                            "weight" => score.categories[0].weight = 0.0,
+                            "label" => score.categories[0].label.clear(),
+                            "duplicate" => {
+                                events.push((ms, Event::ScoreProvisional(score.clone())))
+                            }
+                            "early" => {
+                                let done = events.pop().unwrap();
+                                events.push((ms, Event::ScoreProvisional(score)));
+                                events.push(done);
+                                continue;
+                            }
+                            "omitted" => continue,
+                            _ => {}
+                        }
+                    }
+                    events.push((ms, Event::ScoreProvisional(score)));
+                }
+            })
+            .map(|_| ())
+        };
+        replay("unchanged").unwrap();
+        replay("rounding").unwrap();
+        for change in [
+            "early",
+            "duplicate",
+            "omitted",
+            "final",
+            "later result",
+            "calibration",
+            "model",
+            "total",
+            "score",
+            "weight",
+            "label",
+        ] {
+            assert_eq!(replay(change), Err(LogError::Provisional), "{change}");
+        }
+    }
+
+    #[test]
+    fn auxiliary_events_cannot_name_undeclared_modules_or_future_sequences() {
+        use darcbench_protocol::events::{Heartbeat, ModuleWarningEvent};
+        let replay = |event| {
+            signed_replay_with(endurance_bundle(2), &[preflight()], |events| {
+                events.insert(7, (0, event));
+            })
+            .map(|_| ())
+        };
+        let pulse = |last_seq| {
+            Event::Heartbeat(Heartbeat {
+                last_seq,
+                state: RunState::Running,
+            })
+        };
+        replay(pulse(5)).unwrap();
+        assert_eq!(replay(pulse(7)), Err(LogError::Attempts));
+        let warning = |module| {
+            Event::ModuleWarning(ModuleWarningEvent {
+                module: darcbench_protocol::ModuleId::new(module).unwrap(),
+                warning: darcbench_protocol::metrics::Warning {
+                    code: darcbench_protocol::metrics::WarningCode::ExternalLoad,
+                    metric_key: None,
+                    message: "load".into(),
+                },
+            })
+        };
+        replay(warning("storage.mixed")).unwrap();
+        assert_eq!(replay(warning("network.transfer")), Err(LogError::Attempts));
     }
 
     #[test]
