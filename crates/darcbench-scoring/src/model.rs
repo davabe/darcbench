@@ -909,6 +909,40 @@ mod tests {
     }
 
     #[test]
+    fn keeping_slow_deployment_ratios_preserves_the_order_of_warm_times() {
+        let model = ScoringModel::current();
+        let score = |warm: f64, retain_ratio: bool| {
+            let mut module = module_result_at("deployment.container", 1.0);
+            let cold = module
+                .metric("build.uncached")
+                .expect("reference time")
+                .value;
+            module
+                .metrics
+                .retain(|m| m.key != "cache.speedup" || retain_ratio);
+            for m in &mut module.metrics {
+                let value = match m.key.as_str() {
+                    "build.cached" => warm,
+                    "cache.speedup" => cold / warm,
+                    _ => continue,
+                };
+                *m = metric(&m.key, value, &[value]);
+            }
+            model
+                .score_run(Profile::Custom, &[module])
+                .category(CategoryKey::Deployment)
+                .expect("deployment")
+        };
+        // Preserve the historic model on incomplete observations. A producer
+        // discarding the slower ratio would reward that regression.
+        assert!((score(1.51, false) - 630.1194167623485).abs() < 1e-9);
+        assert!((score(1.50, true) - 550.478980785497).abs() < 1e-9);
+        assert!((score(1.51, true) - 549.5315094114388).abs() < 1e-9);
+        let series = [0.15, 1.49, 1.50, 1.51, 3.0].map(|t| score(t, true));
+        assert!(series.windows(2).all(|pair| pair[1] < pair[0]));
+    }
+
+    #[test]
     fn reference_performance_scores_the_anchor() {
         let model = ScoringModel::current();
         let card = model.score_run(Profile::Quick, &[cpu_result_at(1.0, 0.0)]);
