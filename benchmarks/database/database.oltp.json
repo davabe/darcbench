@@ -98,6 +98,7 @@
   ],
   "derived_metrics": ["read.latency_estimated_p95", "write.latency_estimated_p95"],
   "repetitions": {
+    "kind": "fixed",
     "note": "Phase durations are fixed at 20 s regardless of profile, so this module has no per-profile repetition table. A profile-dependent phase length would make two runs of the same machine incomparable, which is the opposite of what a profile is for."
   },
   "validation": [

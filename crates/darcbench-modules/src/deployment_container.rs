@@ -67,7 +67,7 @@ use darcbench_protocol::ModuleId;
 use crate::container::{ContainerError, Image, Runtime, Sandbox};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
-    SafetyClass,
+    RepetitionPolicy, SafetyClass,
 };
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
@@ -259,6 +259,7 @@ impl DeploymentContainer {
                           cold and a warm layer cache, writing it out and reading it back, and \
                           starting a container until it answers."
                     .into(),
+                repetition_policy: RepetitionPolicy::Fixed,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
                     "A container runtime (Docker or Podman) whose daemon is reachable".into(),

@@ -72,7 +72,7 @@ pub use darcbench_core::{cpu_mixed, harness, memory_bandwidth, module, workloads
 
 pub use darcbench_core::module::{
     BenchmarkModule, MachineFacts, ModuleError, ModuleManifest, ModuleOutput, ModuleParams,
-    ModuleReporter, SafetyClass,
+    ModuleReporter, RepetitionPlan, RepetitionPolicy, SafetyClass,
 };
 pub use registry::Registry;
 

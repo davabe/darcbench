@@ -89,7 +89,7 @@ use darcbench_protocol::ModuleId;
 use crate::container::{ContainerError, Ephemeral, Image, Launch, Runtime, Sandbox};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
-    SafetyClass,
+    RepetitionPolicy, SafetyClass,
 };
 use crate::wordpress_fixture::{Fixture, FixtureSize, FIXTURE_VERSION};
 
@@ -386,6 +386,7 @@ impl WordpressSite {
                           archive and the admin dashboard - against a WordPress and MariaDB this \
                           agent creates in containers and destroys when the module ends."
                     .into(),
+                repetition_policy: RepetitionPolicy::Fixed,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
                     "A container runtime (Docker or Podman) whose daemon is reachable".into(),

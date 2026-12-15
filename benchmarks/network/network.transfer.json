@@ -166,27 +166,24 @@
   ],
   "derived_metrics": [],
   "repetitions": {
+    "kind": "profiled",
     "quick": {
       "warmup": 1,
-      "measured": 5,
-      "target_rep_ms": 200
+      "measured": 5
     },
     "standard": {
       "warmup": 2,
-      "measured": 7,
-      "target_rep_ms": 300
+      "measured": 7
     },
     "deep": {
       "warmup": 3,
-      "measured": 11,
-      "target_rep_ms": 500
+      "measured": 11
     },
     "endurance": {
       "warmup": 1,
-      "measured": 5,
-      "target_rep_ms": 200
+      "measured": 5
     },
-    "note": "target_rep_ms does not apply: this module does not calibrate. The quick profile does not resolve to this module at all, so its row is what would be used if a custom profile asked for quick-shaped repetitions."
+    "note": "target_rep_ms is intentionally absent: this module does not calibrate transfer size from a duration target. The quick profile does not resolve to this module at all, so its row is what would be used if a custom profile asked for quick-shaped repetitions."
   },
   "validation": [
     "Every metric must have at least 3 successful samples; below that it is withheld rather than reported from noise.",

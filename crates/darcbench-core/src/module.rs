@@ -23,6 +23,54 @@ pub enum SafetyClass {
     ProvisionsServices,
 }
 
+/// How a module turns profile parameters into measured observations.
+///
+/// This is part of the executable catalogue contract. It prevents a module's
+/// documentation from claiming a repetition table that the implementation
+/// ignores, or from hiding that it can extend an unstable first batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepetitionPolicy {
+    /// Uses the profile's warm-up, measured and target-duration parameters.
+    Profiled,
+    /// Uses the profile parameters and may append one equal measured batch.
+    AdaptiveCpuMemory,
+    /// Owns a module-specific fixed schedule independent of the profile.
+    Fixed,
+}
+
+/// Effective repetition schedule a profiled module executes.
+///
+/// `target_rep_ms` is absent when duration is not an input to the workload,
+/// as in the bounded network transfer module. Keeping the effective schedule
+/// here also exposes module-specific floors instead of merely repeating the
+/// raw profile parameters in documentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepetitionPlan {
+    pub warmup: u32,
+    pub measured: u32,
+    pub max_measured: Option<u32>,
+    pub target_rep_ms: Option<u64>,
+}
+
+impl RepetitionPlan {
+    pub fn for_profile(profile: Profile, policy: RepetitionPolicy) -> Option<Self> {
+        if policy == RepetitionPolicy::Fixed {
+            return None;
+        }
+        let params = ModuleParams::for_profile(profile);
+        let max_measured = (policy == RepetitionPolicy::AdaptiveCpuMemory
+            && params.adaptive_cpu_memory)
+            .then_some(params.measured_reps.saturating_mul(2));
+        Some(Self {
+            warmup: params.warmup_reps,
+            measured: params.measured_reps,
+            max_measured,
+            target_rep_ms: Some(params.target_rep_ms),
+        })
+    }
+}
+
 /// Everything a module declares about itself.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModuleManifest {
@@ -32,6 +80,7 @@ pub struct ModuleManifest {
     pub version: String,
     pub title: String,
     pub purpose: String,
+    pub repetition_policy: RepetitionPolicy,
     pub safety_class: SafetyClass,
     /// External binaries or services required. Empty means self-contained.
     pub dependencies: Vec<String>,
@@ -272,6 +321,11 @@ pub enum ModuleError {
 /// A benchmark module.
 pub trait BenchmarkModule: Send + Sync {
     fn manifest(&self) -> &ModuleManifest;
+
+    /// Effective schedule for a profile, or `None` for a fixed module.
+    fn repetition_plan(&self, profile: Profile) -> Option<RepetitionPlan> {
+        RepetitionPlan::for_profile(profile, self.manifest().repetition_policy)
+    }
 
     /// Estimated wall-clock duration for the given parameters, in seconds.
     /// Used by preflight; does not have to be exact, but must not be optimistic.

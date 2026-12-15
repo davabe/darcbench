@@ -37,7 +37,7 @@ live_modules = json.load(open(live_path))["modules"]
 live = {}
 
 fields = (
-    "version", "title", "purpose", "safety_class", "dependencies",
+    "version", "title", "purpose", "repetition_policy", "safety_class", "dependencies",
     "max_bytes_written", "max_network_bytes", "cleanup", "validation",
     "limitations", "comparability", "stability_cv_bound",
 )
@@ -74,7 +74,8 @@ for path in sorted((root / "benchmarks").rglob("*.json")):
         status = 1
         continue
     for field in fields:
-        documented_value = doc.get(field)
+        documented_value = (doc.get("repetitions") or {}).get("kind") \
+            if field == "repetition_policy" else doc.get(field)
         compiled_value = live[mid].get(field)
         if field in unordered_fields:
             documented_value = sorted(documented_value or [])

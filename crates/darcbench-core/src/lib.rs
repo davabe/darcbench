@@ -51,5 +51,5 @@ pub mod workloads;
 
 pub use module::{
     BenchmarkModule, MachineFacts, ModuleError, ModuleManifest, ModuleOutput, ModuleParams,
-    ModuleReporter, SafetyClass,
+    ModuleReporter, RepetitionPlan, RepetitionPolicy, SafetyClass,
 };

@@ -98,6 +98,7 @@
   ],
   "derived_metrics": [],
   "repetitions": {
+    "kind": "fixed",
     "note": "Fixed at 100,000 requests per command regardless of profile, for the same reason database.oltp fixes its phase duration: a profile-dependent request count would make two runs of the same machine incomparable."
   },
   "validation": [

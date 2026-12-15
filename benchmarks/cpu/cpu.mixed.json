@@ -92,6 +92,7 @@
   ],
   "adaptive_sampling": "In standard and deep, append one equal batch when both CV and relative MAD exceed the stability bound. Retain both batches.",
   "repetitions": {
+    "kind": "adaptive_cpu_memory",
     "quick": {
       "warmup": 1,
       "measured": 5,

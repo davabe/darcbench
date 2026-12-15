@@ -441,4 +441,105 @@ mod tests {
             assert!(manifest.stability_cv_bound > 0.0, "{}", manifest.id);
         }
     }
+
+    #[test]
+    fn documented_repetition_policies_match_the_engine() {
+        use crate::module::RepetitionPolicy;
+
+        let registry = Registry::builtin();
+        let catalogue = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks");
+        let mut paths = Vec::new();
+        for category in std::fs::read_dir(catalogue).expect("benchmark catalogue") {
+            let category = category.expect("catalogue category").path();
+            if !category.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(category).expect("catalogue category entries") {
+                let path = entry.expect("catalogue entry").path();
+                if path.extension().and_then(|value| value.to_str()) == Some("json") {
+                    paths.push(path);
+                }
+            }
+        }
+        paths.sort();
+
+        for path in paths {
+            let document: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(&path)
+                    .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display())),
+            )
+            .unwrap_or_else(|error| panic!("cannot parse {}: {error}", path.display()));
+            let id_text = document["id"].as_str().expect("catalogue id");
+            let id = ModuleId::new(id_text).expect("valid catalogue id");
+            let module = registry
+                .get(&id)
+                .unwrap_or_else(|| panic!("{id_text} is not registered"));
+            let repetitions = document["repetitions"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{id_text} has no repetitions object"));
+            let policy = module.manifest().repetition_policy;
+            let expected_kind = match policy {
+                RepetitionPolicy::Profiled => "profiled",
+                RepetitionPolicy::AdaptiveCpuMemory => "adaptive_cpu_memory",
+                RepetitionPolicy::Fixed => "fixed",
+            };
+            assert_eq!(
+                repetitions.get("kind").and_then(serde_json::Value::as_str),
+                Some(expected_kind),
+                "{id_text} documents a different repetition policy"
+            );
+
+            if policy == RepetitionPolicy::Fixed {
+                for profile in ["quick", "standard", "deep", "endurance"] {
+                    assert!(
+                        !repetitions.contains_key(profile),
+                        "{id_text} is fixed but documents a `{profile}` repetition table"
+                    );
+                }
+                assert!(
+                    repetitions
+                        .get("note")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|note| !note.trim().is_empty()),
+                    "{id_text} must explain its fixed schedule"
+                );
+                continue;
+            }
+
+            for (name, profile) in [
+                ("quick", Profile::Quick),
+                ("standard", Profile::Standard),
+                ("deep", Profile::Deep),
+                ("endurance", Profile::Endurance),
+            ] {
+                let plan = module
+                    .repetition_plan(profile)
+                    .unwrap_or_else(|| panic!("{id_text} has no `{name}` repetition plan"));
+                let row = repetitions
+                    .get(name)
+                    .and_then(serde_json::Value::as_object)
+                    .unwrap_or_else(|| panic!("{id_text} has no `{name}` repetition row"));
+                assert_eq!(
+                    row.get("warmup").and_then(serde_json::Value::as_u64),
+                    Some(u64::from(plan.warmup)),
+                    "{id_text} `{name}` warm-ups drifted from the executable plan"
+                );
+                assert_eq!(
+                    row.get("measured").and_then(serde_json::Value::as_u64),
+                    Some(u64::from(plan.measured)),
+                    "{id_text} `{name}` measured repetitions drifted from the executable plan"
+                );
+                assert_eq!(
+                    row.get("target_rep_ms").and_then(serde_json::Value::as_u64),
+                    plan.target_rep_ms,
+                    "{id_text} `{name}` duration target drifted from the executable plan"
+                );
+                assert_eq!(
+                    row.get("max_measured").and_then(serde_json::Value::as_u64),
+                    plan.max_measured.map(u64::from),
+                    "{id_text} `{name}` adaptive ceiling is incorrect"
+                );
+            }
+        }
+    }
 }

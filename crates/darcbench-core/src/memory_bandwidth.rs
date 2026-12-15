@@ -63,7 +63,7 @@ use darcbench_protocol::ModuleId;
 use crate::harness::{calibrate_with, Repetitions};
 use crate::module::{
     BenchmarkModule, MachineFacts, ModuleError, ModuleManifest, ModuleOutput, ModuleParams,
-    ModuleReporter, SafetyClass,
+    ModuleReporter, RepetitionPolicy, SafetyClass,
 };
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
@@ -736,6 +736,7 @@ impl MemoryBandwidth {
                           random-access latency, at working sets sized from the host's own \
                           cache topology so the result describes DRAM rather than cache."
                     .to_string(),
+                repetition_policy: RepetitionPolicy::AdaptiveCpuMemory,
                 safety_class: SafetyClass::ComputeIntensive,
                 dependencies: vec![],
                 max_bytes_written: 0,

@@ -76,7 +76,7 @@ use darcbench_protocol::ModuleId;
 use crate::container::{ContainerError, Image, Runtime, Sandbox};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
-    SafetyClass,
+    RepetitionPolicy, SafetyClass,
 };
 
 /// Workload-definition version. Major bump = results are not comparable.
@@ -374,6 +374,7 @@ impl DatabaseCache {
                           creates in a container and destroys when the module ends - never \
                           against a cache already on this machine."
                     .into(),
+                repetition_policy: RepetitionPolicy::Fixed,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![
                     "A container runtime (Docker or Podman) whose daemon is reachable".into(),

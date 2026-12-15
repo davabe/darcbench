@@ -95,6 +95,7 @@
   "metrics": ["origin.cold", "origin.warm", "database.archive", "admin.dashboard", "origin.capacity"],
   "derived_metrics": [],
   "repetitions": {
+    "kind": "fixed",
     "note": "Nine timed requests per steady-state metric, median taken. origin.cold is one observation by definition: a site is only cold once, and repeating it would need the whole stack rebuilt. It is published with no distribution rather than with a fabricated one."
   },
   "validation": [

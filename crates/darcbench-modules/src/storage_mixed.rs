@@ -68,7 +68,7 @@ use darcbench_protocol::ModuleId;
 use crate::harness::{calibrate_with, time_reps};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
-    SafetyClass,
+    RepetitionPolicy, SafetyClass,
 };
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
@@ -834,6 +834,7 @@ impl StorageMixed {
                           regular file opened with direct I/O so the result describes the device \
                           rather than the page cache."
                     .to_string(),
+                repetition_policy: RepetitionPolicy::Profiled,
                 safety_class: SafetyClass::WritesTemporaryFiles,
                 dependencies: vec![],
                 max_bytes_written: PREFERRED_FIXTURE_BYTES,

@@ -112,6 +112,7 @@
   ],
   "derived_metrics": [],
   "repetitions": {
+    "kind": "profiled",
     "quick": { "warmup": 1, "measured": 5, "target_rep_ms": 200 },
     "standard": { "warmup": 2, "measured": 7, "target_rep_ms": 300 },
     "deep": { "warmup": 3, "measured": 11, "target_rep_ms": 500 },

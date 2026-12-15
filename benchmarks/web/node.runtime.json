@@ -127,6 +127,7 @@
   ],
   "derived_metrics": [],
   "repetitions": {
+    "kind": "profiled",
     "quick": {
       "warmup": 1,
       "measured": 5,

@@ -62,7 +62,7 @@ use darcbench_protocol::ModuleId;
 use crate::harness::{calibrate_with, time_reps};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
-    SafetyClass,
+    RepetitionPolicy, SafetyClass,
 };
 use crate::runtime_exec::{self, ScriptFile};
 
@@ -219,6 +219,7 @@ impl PhpRuntime {
                 // It runs a program it did not build. Nothing weaker describes
                 // that honestly, and the class is what drives preflight's risk
                 // classification and the operator's consent.
+                repetition_policy: RepetitionPolicy::Profiled,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec!["a PHP CLI binary at an allow-listed, root-owned path".into()],
                 // One small script, rewritten each run.

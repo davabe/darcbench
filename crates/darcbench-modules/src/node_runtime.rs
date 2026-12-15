@@ -67,7 +67,7 @@ use darcbench_protocol::ModuleId;
 use crate::harness::{calibrate_with, time_reps};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
-    SafetyClass,
+    RepetitionPolicy, SafetyClass,
 };
 use crate::runtime_exec::{self, Interpreter, ScriptFile};
 
@@ -198,6 +198,7 @@ impl NodeRuntime {
                           start-up, against the runtime the operator installed, with its Node \
                           and V8 versions disclosed."
                     .into(),
+                repetition_policy: RepetitionPolicy::Profiled,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec!["a Node.js binary at an allow-listed, root-owned path".into()],
                 // The script, plus a 64-module tree and the small files the

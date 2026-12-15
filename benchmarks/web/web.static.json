@@ -109,11 +109,12 @@
   ],
   "derived_metrics": [],
   "repetitions": {
-    "quick": { "warmup": 1, "measured": 5, "target_rep_ms": 200 },
+    "kind": "profiled",
+    "quick": { "warmup": 1, "measured": 5, "target_rep_ms": 300 },
     "standard": { "warmup": 2, "measured": 7, "target_rep_ms": 300 },
     "deep": { "warmup": 3, "measured": 11, "target_rep_ms": 500 },
-    "endurance": { "warmup": 1, "measured": 5, "target_rep_ms": 200 },
-    "note": "target_rep_ms is the duration of one load phase, not the size of a unit of work: an HTTP measurement is a rate over a window rather than a fixed quantity of work timed."
+    "endurance": { "warmup": 1, "measured": 5, "target_rep_ms": 300 },
+    "note": "target_rep_ms is the effective duration of one load phase, with the module's 300 ms floor already applied. It is not the size of a unit of work: an HTTP measurement is a rate over a window rather than a fixed quantity of work timed."
   },
   "validation": [
     "A phase whose load generator could not hold its schedule is reported GeneratorSaturated and degrades the result: a latency distribution recorded while the injector was behind describes the injector.",

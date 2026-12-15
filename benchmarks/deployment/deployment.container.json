@@ -103,6 +103,7 @@
   ],
   "derived_metrics": ["cache.speedup"],
   "repetitions": {
+    "kind": "fixed",
     "note": "Fixed and not profile-dependent. The builds are measured once each - a build takes seconds, so one observation is dominated by the work rather than by noise, and a second uncached build would cost another minute to learn very little. The two startup metrics take 7 and 5 repetitions and are the only ones here with a distribution behind them, because a container start takes a few hundred milliseconds and a single sample is mostly whatever the daemon happened to be doing."
   },
   "validation": [

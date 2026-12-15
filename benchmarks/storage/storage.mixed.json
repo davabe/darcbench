@@ -144,6 +144,7 @@
     }
   ],
   "repetitions": {
+    "kind": "profiled",
     "quick": {
       "warmup": 1,
       "measured": 5,
@@ -160,9 +161,9 @@
       "target_rep_ms": 500
     },
     "endurance": {
-      "warmup": 2,
-      "measured": 31,
-      "target_rep_ms": 500
+      "warmup": 1,
+      "measured": 5,
+      "target_rep_ms": 200
     }
   },
   "validation": [

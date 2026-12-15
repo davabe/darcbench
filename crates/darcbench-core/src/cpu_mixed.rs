@@ -40,7 +40,7 @@ use darcbench_protocol::ModuleId;
 use crate::harness::{calibrate_with, Repetitions};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
-    SafetyClass,
+    RepetitionPolicy, SafetyClass,
 };
 use crate::workloads::{cpu_workloads, Workload};
 
@@ -87,6 +87,7 @@ impl CpuMixed {
                           compression, serialisation, integer and floating-point work \
                           representative of web server duty."
                     .to_string(),
+                repetition_policy: RepetitionPolicy::AdaptiveCpuMemory,
                 safety_class: SafetyClass::ComputeIntensive,
                 dependencies: vec![],
                 max_bytes_written: 0,

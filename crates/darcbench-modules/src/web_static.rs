@@ -56,13 +56,13 @@ use std::time::{Duration, Instant};
 
 use darcbench_protocol::metrics::{Direction, Metric, Warning, WarningCode};
 use darcbench_protocol::stats::{metric_outlier_indices, summarize};
-use darcbench_protocol::ModuleId;
+use darcbench_protocol::{ModuleId, Profile};
 
 use crate::harness::time_reps;
 use crate::loadgen::{self, LoadPlan, LoadTarget};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
-    SafetyClass,
+    RepetitionPlan, RepetitionPolicy, SafetyClass,
 };
 use crate::web_origin::{Origin, OriginConfig};
 
@@ -520,6 +520,7 @@ impl WebStatic {
                     .into(),
                 // The module starts a service of its own, which is exactly what
                 // this class describes. It is the first module to use it.
+                repetition_policy: RepetitionPolicy::Profiled,
                 safety_class: SafetyClass::ProvisionsServices,
                 dependencies: vec![],
                 max_bytes_written: 0,
@@ -591,6 +592,12 @@ impl WebStatic {
 impl BenchmarkModule for WebStatic {
     fn manifest(&self) -> &ModuleManifest {
         &self.manifest
+    }
+
+    fn repetition_plan(&self, profile: Profile) -> Option<RepetitionPlan> {
+        let mut plan = RepetitionPlan::for_profile(profile, self.manifest.repetition_policy)?;
+        plan.target_rep_ms = plan.target_rep_ms.map(|value| value.max(DEFAULT_PHASE_MS));
+        Some(plan)
     }
 
     fn estimated_duration_s(&self, params: &ModuleParams) -> u64 {
