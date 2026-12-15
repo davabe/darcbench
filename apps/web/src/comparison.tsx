@@ -40,18 +40,14 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from './api';
-import type { ComparedRun, MetricDelta, RunComparison, RunListEntry, RunState } from './types';
+import type { ComparedRun, MetricDelta, RunComparison, RunListEntry, RunState, WebOffer } from './types';
 import { formatMeasurement } from './format';
 
 /**
  * Run states that can appear in the picker.
  *
- * A comparison is answered from the run index, and a run enters the index when
- * its result bundle is written - so only a run that has finished can be one
- * side of one. `failed` and `cancelled` are offered alongside `completed`
- * deliberately: both still produce a bundle, both are indexed, and a partial
- * run is often exactly what an operator wants to look at. Their result state is
- * shown in the option itself so nobody picks one without seeing what it is.
+ * The agent rereads both signed bundles. A failed or cancelled run can
+ * still have a bundle with useful raw observations.
  */
 const COMPARABLE_STATES: readonly RunState[] = ['completed', 'failed', 'cancelled'];
 
@@ -180,30 +176,31 @@ function ChangeCell({ reading }: { reading: ChangeReading }) {
 }
 
 interface ComparisonTally {
-  readonly rows: readonly (MetricDelta & { readonly reading: ChangeReading })[];
+  readonly rows: readonly (MetricDelta & { readonly reading: ChangeReading | null })[];
   readonly better: number;
   readonly worse: number;
   readonly unchanged: number;
 }
 
 /**
- * Reads every ratio once, and orders the table worst change first.
- *
- * The agent returns the metrics in key order, which is the right order for
- * looking one of them up and the wrong order for the question a comparison is
- * opened to answer. "What got worse" is why anyone runs this, so the largest
- * regression is the first row; the caption says so, because an order that
- * changes meaning silently is worse than an arbitrary one.
+ * Show the largest eligible regression first. Keep the remaining raw
+ * measurements in their original key order, outside the directional tally.
  */
-function tally(metrics: MetricDelta[]): ComparisonTally {
+function tally(metrics: MetricDelta[], comparable: boolean): ComparisonTally {
   const rows = metrics
-    .map((metric) => ({ ...metric, reading: readChange(metric.ratio) }))
-    .sort((a, b) => a.reading.percent - b.reading.percent);
+    .map((metric) => ({
+      ...metric,
+      reading: comparable && metric.change_available ? readChange(metric.ratio) : null,
+    }))
+    .sort((a, b) => {
+      if (!a.reading) return b.reading ? 1 : 0;
+      return b.reading ? a.reading.percent - b.reading.percent : -1;
+    });
   return {
     rows,
-    better: rows.filter((row) => row.reading.word === 'better').length,
-    worse: rows.filter((row) => row.reading.word === 'worse').length,
-    unchanged: rows.filter((row) => row.reading.word === 'no change').length,
+    better: rows.filter((row) => row.reading?.word === 'better').length,
+    worse: rows.filter((row) => row.reading?.word === 'worse').length,
+    unchanged: rows.filter((row) => row.reading?.word === 'no change').length,
   };
 }
 
@@ -273,12 +270,49 @@ function RunTile({ role, run }: { role: string; run: ComparedRun }) {
   );
 }
 
-function ComparisonResult({ comparison }: { comparison: RunComparison }) {
-  const { rows, better, worse, unchanged } = useMemo(
-    () => tally(comparison.metrics),
-    [comparison.metrics],
+function Offer({ label, load, precise }: { label: string; load: WebOffer | null; precise: boolean }) {
+  if (!load) return <div>{label} offer unavailable</div>;
+  const rate = precise ? String(load.offered_rate_per_s) : load.offered_rate_per_s.toFixed(2);
+  const successes = load.successes_min === load.successes_max
+    ? load.successes_min
+    : `${load.successes_min}–${load.successes_max}`;
+  return (
+    <div>
+      {label} · {rate} requests/s ({(load.load_share * 100).toFixed(2)}% of capacity)
+      {' · '}{successes} successes per measured window
+    </div>
   );
-  const comparable = comparison.comparable && comparison.comparability_status === 'comparable' && rows.length > 0;
+}
+
+function WebLatencyOffers({ comparison }: { comparison: RunComparison }) {
+  const { baseline, candidate } = comparison.web_latency ?? { baseline: null, candidate: null };
+  if (!baseline && !candidate && !comparison.metrics.some((row) =>
+    row.module === 'web.static' && row.metric_key.startsWith('latency.')
+  )) return null;
+  const matched = baseline && candidate && baseline.offered_rate_per_s === candidate.offered_rate_per_s
+    && baseline.load_share === candidate.load_share;
+  const roundedTie = !!baseline && !!candidate && baseline.offered_rate_per_s !== candidate.offered_rate_per_s
+    && baseline.offered_rate_per_s.toFixed(2) === candidate.offered_rate_per_s.toFixed(2);
+  return (
+    <div className="banner" role="note" aria-label="Web latency">
+      <strong>Web latency under load</strong>
+      <Offer label="Baseline" load={baseline} precise={roundedTie} />
+      <Offer label="Candidate" load={candidate} precise={roundedTie} />
+      {!matched && (
+        <p>Latency changes require matching offered rates and capacity shares.
+          The Web score can include latency at each run’s own load.</p>
+      )}
+    </div>
+  );
+}
+
+function ComparisonResult({ comparison }: { comparison: RunComparison }) {
+  const comparable = comparison.comparable && comparison.comparability_status === 'comparable' && comparison.metrics.length > 0;
+  const { rows, better, worse, unchanged } = useMemo(
+    () => tally(comparison.metrics, comparable),
+    [comparison.metrics, comparable],
+  );
+  const eligible = better + worse + unchanged;
 
   return (
     <>
@@ -316,14 +350,17 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
         <TotalChangeTile comparison={comparison} />
       </div>
 
+      <WebLatencyOffers comparison={comparison} />
+
       <p className="muted">
         {comparable ? (
           <>
             Changes are <strong>direction-adjusted</strong>. Positive values indicate higher throughput
             or lower latency. These percentages describe the observed values without testing statistical
             significance.{' '}
-            {rows.length} {rows.length === 1 ? 'metric' : 'metrics'} lined up — {better} better,{' '}
+            {eligible} {eligible === 1 ? 'metric' : 'metrics'} lined up — {better} better,{' '}
             {worse} worse, {unchanged} unchanged at the displayed precision.
+            {eligible < rows.length && ' Other rows show raw measurements only.'}
           </>
         ) : 'Raw measurements are shown for inspection. Changes require comparable runs.'}
       </p>
@@ -363,7 +400,7 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
                 <td className="num">{formatMeasurement(row.baseline)}</td>
                 <td className="num">{formatMeasurement(row.candidate)}</td>
                 <td className="num">
-                  {comparable ? <ChangeCell reading={row.reading} /> : '—'}
+                  {row.reading ? <ChangeCell reading={row.reading} /> : '—'}
                 </td>
                 <td>{row.unit}</td>
               </tr>

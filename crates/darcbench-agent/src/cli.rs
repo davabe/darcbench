@@ -270,8 +270,8 @@ pub(crate) enum Command {
 
     /// Compare two runs metric by metric.
     ///
-    /// Ratios are direction-adjusted, so above 1.0 always means the second run
-    /// did better - whether the metric counts throughput or latency.
+    /// Ratios account for metric direction. Interpret a change only when
+    /// change_available is true. Web latency also requires matching offers.
     Compare {
         /// The run to measure against.
         baseline: String,

@@ -653,14 +653,8 @@ async fn compare_runs(
         "comparability_status": comparison.comparability_status.as_str(),
         "incomparable_reasons": comparison.incomparable_reasons,
         "comparability_unknown_reasons": comparison.comparability_unknown_reasons,
-        "metrics": comparison.metrics.iter().map(|delta| serde_json::json!({
-            "module": delta.module,
-            "metric_key": delta.metric_key,
-            "unit": delta.unit,
-            "baseline": delta.baseline,
-            "candidate": delta.candidate,
-            "ratio": delta.ratio,
-        })).collect::<Vec<_>>(),
+        "web_latency": comparison.web_latency,
+        "metrics": comparison.metric_summaries(),
         "unmatched": comparison.unmatched,
     })))
 }

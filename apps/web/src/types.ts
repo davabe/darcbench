@@ -296,16 +296,17 @@ export interface MetricDelta {
   unit: string;
   baseline: number;
   candidate: number;
-  /**
-   * Candidate relative to baseline, **already direction-adjusted by the agent**:
-   * above 1.0 always means the candidate did better, whether the metric counts
-   * throughput or latency. Mirrors `MetricDelta::ratio` in
-   * `crates/darcbench-agent/src/index.rs`, which inverts the quotient itself for
-   * lower-is-better metrics. Re-inverting it here would report a doubled fsync
-   * latency as a 2x improvement, which is the single reading a comparison must
-   * never allow.
-   */
+  /** Direction-adjusted quotient. A doubled fsync latency gives 0.5. */
   ratio: number;
+  /** The pair and the conditions of this measurement permit a change. */
+  change_available: boolean;
+}
+
+export interface WebOffer {
+  offered_rate_per_s: number;
+  load_share: number;
+  successes_min: number;
+  successes_max: number;
 }
 
 /** The body of `GET /api/v1/runs/{baseline}/compare/{candidate}`. */
@@ -318,6 +319,7 @@ export interface RunComparison {
   comparability_status: 'comparable' | 'incomparable' | 'unknown';
   incomparable_reasons: string[];
   comparability_unknown_reasons: string[];
+  web_latency: { baseline: WebOffer | null; candidate: WebOffer | null };
   metrics: MetricDelta[];
   /** Metrics present in one run only, or not a positive measurement in both. */
   unmatched: string[];

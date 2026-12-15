@@ -1023,14 +1023,8 @@ fn compare(
                     "baseline": comparison.baseline.total_score,
                     "candidate": comparison.candidate.total_score,
                 },
-                "metrics": comparison.metrics.iter().map(|d| serde_json::json!({
-                    "module": d.module,
-                    "metric_key": d.metric_key,
-                    "unit": d.unit,
-                    "baseline": d.baseline,
-                    "candidate": d.candidate,
-                    "ratio": d.ratio,
-                })).collect::<Vec<_>>(),
+                "web_latency": comparison.web_latency,
+                "metrics": comparison.metric_summaries(),
                 "unmatched": comparison.unmatched,
             }))?
         );
@@ -1090,6 +1084,51 @@ fn compare(
             style.yellow("Provisional scores. At least one result uses an uncalibrated model.")
         );
     }
+    let loads = &comparison.web_latency;
+    if loads.baseline.is_some()
+        || loads.candidate.is_some()
+        || comparison
+            .metrics
+            .iter()
+            .any(index::MetricDelta::is_web_latency)
+    {
+        println!();
+        println!("  Web latency · offered requests/s and successes per measured window");
+        let rounded_tie = matches!((&loads.baseline, &loads.candidate),
+            (Some(a), Some(b)) if a.offered_rate_per_s != b.offered_rate_per_s
+                && format!("{:.2}", a.offered_rate_per_s) == format!("{:.2}", b.offered_rate_per_s));
+        for (label, offer) in [
+            ("baseline", &loads.baseline),
+            ("candidate", &loads.candidate),
+        ] {
+            if let Some(load) = offer {
+                let rate = if rounded_tie {
+                    load.offered_rate_per_s.to_string()
+                } else {
+                    format!("{:.2}", load.offered_rate_per_s)
+                };
+                let successes = if load.successes_min == load.successes_max {
+                    load.successes_min.to_string()
+                } else {
+                    format!("{}–{}", load.successes_min, load.successes_max)
+                };
+                println!(
+                    "    {label:<9} {rate} requests/s ({:.2}% of capacity) · {successes} successes",
+                    100.0 * load.load_share,
+                );
+            } else {
+                println!("    {label:<9} unavailable");
+            }
+        }
+        if !loads.same_offer() {
+            println!(
+                "  {}",
+                style.yellow(
+                    "Web latency changes require matching offered rates and capacity shares."
+                )
+            );
+        }
+    }
     let total = |score: Option<f64>| {
         score
             .map(|value| format!("{value:.0}"))
@@ -1145,12 +1184,13 @@ fn compare(
         // Keep the raw values visible. Present a direction-adjusted change
         // only for comparable measurements. Colour conveys sign alone.
         let change = (delta.ratio - 1.0) * 100.0;
-        let text = if comparison.comparable && change.is_finite() {
+        let available = comparison.change_available(delta) && change.is_finite();
+        let text = if available {
             format!("{change:+.1}%")
         } else {
             "n/a".to_owned()
         };
-        let painted = if !comparison.comparable || !change.is_finite() {
+        let painted = if !available {
             style.dim(&text)
         } else if change > 0.05 {
             style.green(&text)

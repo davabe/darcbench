@@ -141,11 +141,51 @@ pub(crate) struct MetricDelta {
     pub(crate) unit: String,
     pub(crate) baseline: f64,
     pub(crate) candidate: f64,
-    /// Candidate relative to baseline, **direction-adjusted**: above 1.0 always
-    /// means the candidate is better, whether the metric counts throughput or
-    /// latency. A raw ratio would report a doubled fsync latency as a 2x
-    /// improvement, which is the one reading a comparison must never allow.
+    /// Direction-adjusted quotient. Interpret only when change_available
+    /// permits it. A doubled fsync latency has a quotient of 0.5.
     pub(crate) ratio: f64,
+}
+
+impl MetricDelta {
+    pub(crate) fn is_web_latency(&self) -> bool {
+        self.module == "web.static" && self.metric_key.starts_with("latency.")
+    }
+}
+
+/// An open-loop offer can differ even when the signed *fraction* of
+/// keep-alive capacity is identical. Keep the observed range per window.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(crate) struct WebOffer {
+    pub(crate) offered_rate_per_s: f64,
+    pub(crate) load_share: f64,
+    pub(crate) successes_min: u64,
+    pub(crate) successes_max: u64,
+}
+
+impl WebOffer {
+    fn from_module(module: &darcbench_protocol::metrics::ModuleResult) -> Option<Self> {
+        let load = darcbench_report::web_latency_diagnostics(module)?;
+        let counts = load.repetitions.iter().map(|window| window.completed);
+        Some(Self {
+            offered_rate_per_s: load.offered_rate_per_s,
+            load_share: load.load_share,
+            successes_min: counts.clone().min()?,
+            successes_max: counts.max()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub(crate) struct WebLatencyPair {
+    pub(crate) baseline: Option<WebOffer>,
+    pub(crate) candidate: Option<WebOffer>,
+}
+
+impl WebLatencyPair {
+    pub(crate) fn same_offer(&self) -> bool {
+        matches!((&self.baseline, &self.candidate), (Some(a), Some(b))
+            if a.offered_rate_per_s == b.offered_rate_per_s && a.load_share == b.load_share)
+    }
 }
 
 /// The result of comparing two runs.
@@ -154,6 +194,7 @@ pub(crate) struct Comparison {
     pub(crate) baseline: IndexedRun,
     pub(crate) candidate: IndexedRun,
     pub(crate) metrics: Vec<MetricDelta>,
+    pub(crate) web_latency: WebLatencyPair,
     /// Metrics present in one run and not the other, named rather than dropped.
     ///
     /// A comparison that silently ignores what it could not line up looks
@@ -167,6 +208,30 @@ pub(crate) struct Comparison {
     pub(crate) comparability_status: ComparabilityStatus,
     pub(crate) incomparable_reasons: Vec<String>,
     pub(crate) comparability_unknown_reasons: Vec<String>,
+}
+
+impl Comparison {
+    pub(crate) fn change_available(&self, metric: &MetricDelta) -> bool {
+        self.comparable && (!metric.is_web_latency() || self.web_latency.same_offer())
+    }
+
+    /// Shared by the terminal's JSON output and the read-only dashboard.
+    pub(crate) fn metric_summaries(&self) -> Vec<serde_json::Value> {
+        self.metrics
+            .iter()
+            .map(|d| {
+                serde_json::json!({
+                    "module": d.module,
+                    "metric_key": d.metric_key,
+                    "unit": d.unit,
+                    "baseline": d.baseline,
+                    "candidate": d.candidate,
+                    "ratio": d.ratio,
+                    "change_available": self.change_available(d),
+                })
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -726,6 +791,7 @@ impl RunIndex {
         let mut problems = Vec::new();
         let mut unknown = Vec::new();
         let mut baseline_paths = std::collections::BTreeMap::new();
+        let mut web_latency = WebLatencyPair::default();
         for (side, id) in [("baseline", baseline), ("candidate", candidate)] {
             if !runs.join(id.as_str()).try_exists()? {
                 return Ok(None);
@@ -797,6 +863,13 @@ impl RunIndex {
             }
             if validation.evidence.is_ok() {
                 for module in bundle.modules.iter().filter(|m| m.cycle == 0) {
+                    if let Some(load) = WebOffer::from_module(module) {
+                        if side == "baseline" {
+                            web_latency.baseline = Some(load);
+                        } else {
+                            web_latency.candidate = Some(load);
+                        }
+                    }
                     for (key, routes) in darcbench_report::measured_network_paths(module) {
                         let Some(routes) = routes else {
                             unknown.push(format!(
@@ -822,6 +895,7 @@ impl RunIndex {
         }
         let mut comparison = pair.compare(baseline.as_str(), candidate.as_str())?;
         if let Some(view) = &mut comparison {
+            view.web_latency = web_latency;
             if !unknown.is_empty() {
                 view.comparable = false;
                 if view.comparability_status == ComparabilityStatus::Comparable {
@@ -1025,6 +1099,7 @@ impl RunIndex {
 
         Ok(Some(Comparison {
             comparable: comparability_status == ComparabilityStatus::Comparable,
+            web_latency: WebLatencyPair::default(),
             comparability_status,
             incomparable_reasons,
             comparability_unknown_reasons,
@@ -2433,7 +2508,41 @@ mod tests {
             .incomparable_reasons
             .iter()
             .any(|s| s.contains("latency_load_share")));
-        assert!(compare(&build(0.25, 2000.)).comparable);
+        let mut same_share = compare(&build(0.25, 2000.));
+        assert!(same_share.comparable);
+        // The index only knows the relative workload contract. A paired
+        // latency claim needs the offers from both original bundles.
+        let offer = WebOffer {
+            offered_rate_per_s: 1000.,
+            load_share: 0.25,
+            successes_min: 298,
+            successes_max: 300,
+        };
+        let available = |pair: &Comparison| {
+            let metrics = pair.metric_summaries();
+            assert_eq!(metrics[0]["ratio"], 1.0);
+            metrics[0]["change_available"].as_bool().unwrap()
+        };
+        assert!(!available(&same_share));
+        same_share.web_latency.baseline = Some(offer.clone());
+        assert!(!available(&same_share));
+        same_share.web_latency.candidate = Some(WebOffer {
+            offered_rate_per_s: 500.,
+            ..offer.clone()
+        });
+        assert!(!available(&same_share));
+        same_share.web_latency.candidate = Some(WebOffer {
+            load_share: 0.125,
+            ..offer.clone()
+        });
+        assert!(!available(&same_share));
+        same_share.web_latency.candidate = Some(WebOffer {
+            successes_min: 299,
+            ..offer
+        });
+        assert!(available(&same_share));
+        same_share.comparable = false;
+        assert!(!available(&same_share));
         let mut stale = lower.clone();
         stale.modules[0]
             .context
@@ -2444,6 +2553,27 @@ mod tests {
             compare(&stale).comparability_status,
             ComparabilityStatus::Unknown
         );
+    }
+
+    #[test]
+    fn unmatched_web_offers_leave_capacity_and_unrelated_latency_visible() {
+        let run = bundle(
+            Some(500.0),
+            ResultState::Local,
+            vec![metric("other", 1., Direction::HigherIsBetter)],
+        );
+        let mut pair = compare_pair(run.clone(), run);
+        assert!(pair.comparable);
+        for (module, key, visible) in [
+            ("web.static", "latency.small_mean", false),
+            ("web.static", "latency.small_p99", false),
+            ("web.static", "requests.small_keepalive", true),
+            ("storage.mixed", "latency.random_read_p99", true),
+        ] {
+            pair.metrics[0].module = module.into();
+            pair.metrics[0].metric_key = key.into();
+            assert_eq!(pair.metric_summaries()[0]["change_available"], visible);
+        }
     }
 
     #[test]

@@ -171,7 +171,7 @@ impl Latency {
 
 /// Keep every measured window, including failures and saturated schedules.
 /// The caller reports evidence verification separately.
-pub(crate) fn latency_diagnostics(module: &ModuleResult) -> Option<WebLatency> {
+pub fn latency_diagnostics(module: &ModuleResult) -> Option<WebLatency> {
     if module.module.id.as_str() != "web.static"
         || !matches!(module.module.version.as_str(), "2.0.0" | "2.0.1" | "2.1.0")
     {

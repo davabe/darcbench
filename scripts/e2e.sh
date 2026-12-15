@@ -783,6 +783,8 @@ cli=json.load(open('$STATE/compare.json'))
 api=json.load(open('$STATE/compare-api.json'))
 text=open('$STATE/compare.txt').read()
 assert api['comparability_status']==cli['comparability_status']=='incomparable'
+assert api['metrics']==cli['metrics'] and all(m['change_available'] is False for m in api['metrics'])
+assert api['web_latency']==cli['web_latency']==dict(baseline=None,candidate=None)
 assert 'NOT COMPARABLE' in text and 'n/a' in text
 for key in ('incomparable_reasons','comparability_unknown_reasons'):
     assert cli[key]==api[key]

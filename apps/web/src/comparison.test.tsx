@@ -29,7 +29,7 @@ function run(id: string, finishedAt: string, overrides: Partial<RunListEntry> = 
 }
 
 function delta(metric_key: string, ratio: number, baseline = 100, candidate = 100): MetricDelta {
-  return { module: 'cpu.mixed', metric_key, unit: 'MB/s', baseline, candidate, ratio };
+  return { module: 'cpu.mixed', metric_key, unit: 'MB/s', baseline, candidate, ratio, change_available: true };
 }
 
 function comparison(overrides: Partial<RunComparison> = {}): RunComparison {
@@ -49,6 +49,7 @@ function comparison(overrides: Partial<RunComparison> = {}): RunComparison {
     comparability_status: 'comparable',
     incomparable_reasons: [],
     comparability_unknown_reasons: [],
+    web_latency: { baseline: null, candidate: null },
     metrics: [],
     unmatched: [],
     ...overrides,
@@ -169,6 +170,58 @@ describe('a comparison', () => {
     expect(screen.getByText(/1 better/).textContent).toContain('4 metrics lined up — 1 better, 2 worse, 1 unchanged');
     expect(screen.queryByText(/same machine/i)).toBeNull();
     expect(screen.getByText(/without testing statistical significance/)).toBeTruthy();
+  });
+
+  it('keeps unequal Web offers out of the ranking and the tally', async () => {
+    const load = { offered_rate_per_s: 500, load_share: 0.25, successes_min: 148, successes_max: 150 };
+    await compareWith(comparison({
+      web_latency: {
+        baseline: load,
+        candidate: { ...load, offered_rate_per_s: 625, successes_min: 187, successes_max: 187 },
+      },
+      metrics: [
+        { ...delta('latency.small_p99', 0.25, 1, 4), module: 'web.static', unit: 'ms', change_available: false },
+        { ...delta('requests.small_keepalive', 1.25, 2000, 2500), module: 'web.static', unit: 'req/s' },
+      ],
+    }));
+    expect(screen.getByText(/500.00 requests\/s/).textContent).toContain('148–150 successes');
+    expect(screen.getByText(/625.00 requests\/s/).textContent).toContain('187 successes');
+    expect(screen.getByText(/matching offered rates/i)).toBeTruthy();
+    expect(screen.getByText(/1 better/).textContent).toContain('0 worse, 0 unchanged');
+    const rows = within(screen.getByRole('table')).getAllByRole('row').slice(1);
+    expect(rows[0]?.textContent).toContain('+25.0%');
+    expect(rows[1]?.textContent).toContain('latency.small_p99');
+    expect(rows[1]?.textContent).toContain('—');
+    expect(rows[1]?.textContent).not.toContain('-75.0%');
+  });
+
+  it('does not round distinct offers to the same displayed rate', async () => {
+    const load = { offered_rate_per_s: 500.001, load_share: 0.25, successes_min: 150, successes_max: 150 };
+    await compareWith(comparison({
+      web_latency: { baseline: load, candidate: { ...load, offered_rate_per_s: 500.002 } },
+      metrics: [{ ...delta('latency.small_mean', 0.7), module: 'web.static', change_available: false }],
+    }));
+    expect(screen.getByText(/500\.001 requests\/s/)).toBeTruthy();
+    expect(screen.getByText(/500\.002 requests\/s/)).toBeTruthy();
+  });
+
+  it('keeps an unverified Web offer unknown instead of inferring it from capacity', async () => {
+    await compareWith(comparison({
+      metrics: [{ ...delta('latency.small_mean', 1.5), module: 'web.static', change_available: false }],
+    }));
+    expect(screen.getByText(/Baseline offer unavailable/)).toBeTruthy();
+    expect(screen.getByText(/Candidate offer unavailable/)).toBeTruthy();
+    expect(screen.queryByText('+50.0%')).toBeNull();
+  });
+
+  it('shows an eligible latency change at the same verified offer', async () => {
+    const load = { offered_rate_per_s: 500, load_share: 0.25, successes_min: 149, successes_max: 150 };
+    await compareWith(comparison({
+      web_latency: { baseline: load, candidate: load },
+      metrics: [{ ...delta('latency.small_p99', 1.5, 3, 2), module: 'web.static', unit: 'ms' }],
+    }));
+    expect(screen.getAllByText(/500.00 requests\/s/)).toHaveLength(2);
+    expect(screen.getByText('+50.0%')).toBeTruthy();
   });
 
   // A change that displays as 0.0% must not be captioned as a finding.
