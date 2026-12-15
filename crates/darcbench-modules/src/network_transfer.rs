@@ -69,6 +69,7 @@ use crate::module::{
 use crate::network_endpoints::{
     Endpoint, LATENCY_ENDPOINTS, THROUGHPUT_ENDPOINT, TRANSFER_CEILING_BYTES,
 };
+use crate::request_io::{RequestDeadline, RequestSocket};
 
 /// Workload-definition version. Major bump = results are not comparable.
 pub const VERSION: &str = "3.0.0";
@@ -285,116 +286,12 @@ impl Budget {
 // One timed connection
 // ---------------------------------------------------------------------------
 
-/// A single monotonic deadline for all phases of a connection. Tests supply
-/// a simulated clock so even a minute of slow progress needs no real sleep.
-#[derive(Clone, Copy)]
-struct RequestDeadline<'a> {
+fn transfer_deadline<'a>(
     reporter: &'a dyn ModuleReporter,
     now: &'a dyn Fn() -> Instant,
-    end: Instant,
+) -> RequestDeadline<'a> {
+    RequestDeadline::new(reporter, now, now() + REQUEST_TIMEOUT, TIMEOUT, CANCEL_POLL)
 }
-
-impl<'a> RequestDeadline<'a> {
-    fn new(reporter: &'a dyn ModuleReporter, now: &'a dyn Fn() -> Instant) -> Self {
-        Self {
-            reporter,
-            now,
-            end: now() + REQUEST_TIMEOUT,
-        }
-    }
-
-    fn remaining(self) -> io::Result<Duration> {
-        if self.reporter.is_cancelled() {
-            // Interrupted is retryable inside write_all and rustls.
-            return Err(io::Error::other("network request cancelled"));
-        }
-        let left = self.end.saturating_duration_since((self.now)());
-        if left.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "network deadline"));
-        }
-        Ok(left)
-    }
-
-    /// DNS and TCP connect are single blocking calls. The system resolver
-    /// has no cancellation handle. Check both sides of each call and never
-    /// pass a stale result to the next phase.
-    fn blocking_phase<T>(
-        self,
-        operation: impl FnOnce(Duration) -> io::Result<T>,
-    ) -> io::Result<(T, f64)> {
-        let left = self.remaining()?;
-        let started = (self.now)();
-        let result = operation(left);
-        let elapsed_ms = (self.now)().duration_since(started).as_secs_f64() * 1000.0;
-        self.remaining()?;
-        Ok((result?, elapsed_ms))
-    }
-
-    fn socket_io(
-        self,
-        mut operation: impl FnMut(Duration) -> io::Result<usize>,
-    ) -> io::Result<usize> {
-        let wait = Self {
-            end: self.end.min((self.now)() + TIMEOUT),
-            ..self
-        };
-        loop {
-            let result = operation(wait.remaining()?.min(CANCEL_POLL));
-            // A socket can wake late with data. Never count a late success.
-            wait.remaining()?;
-            if !result.as_ref().is_err_and(|error| {
-                matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                )
-            }) {
-                return result;
-            }
-        }
-    }
-}
-
-/// Bound every TCP operation below rustls. One plaintext read can consume
-/// many TLS records, including records that yield no application data.
-struct RequestSocket<'a> {
-    tcp: TcpStream,
-    deadline: RequestDeadline<'a>,
-    read_timeout: Option<Duration>,
-}
-
-impl Read for RequestSocket<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.deadline.socket_io(|timeout| {
-            // Avoid a setsockopt call per record in the throughput window.
-            if self.read_timeout != Some(timeout) {
-                self.tcp.set_read_timeout(Some(timeout))?;
-                self.read_timeout = Some(timeout);
-            }
-            self.tcp.read(buf)
-        })
-    }
-}
-
-impl Write for RequestSocket<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.write_vectored(&[io::IoSlice::new(buf)])
-    }
-
-    fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        self.deadline.socket_io(|timeout| {
-            self.tcp.set_write_timeout(Some(timeout))?;
-            self.tcp.write_vectored(bufs)
-        })
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.deadline.remaining()?;
-        self.tcp.flush()
-    }
-}
-
 /// Timings for one connection, in milliseconds. Every phase is separate.
 #[derive(Clone, Copy, Debug, Default)]
 struct Phases {
@@ -511,12 +408,7 @@ fn measure(
     phases.connect_ms = connect_ms;
     // Nagle would batch the request write and distort TTFB.
     tcp.set_nodelay(true)?;
-    let mut stream = RequestSocket {
-        tcp,
-        deadline,
-        read_timeout: None,
-    };
-
+    let mut stream = RequestSocket::new(tcp, deadline);
     // --- TLS -------------------------------------------------------------
     let server_name = rustls_pki_types::ServerName::try_from(endpoint.host)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
@@ -951,7 +843,7 @@ impl BenchmarkModule for NetworkTransfer {
         }
         let config = tls_config()?;
         self.run_with(params, reporter, &|endpoint, bytes, budget| {
-            let deadline = RequestDeadline::new(reporter, &Instant::now);
+            let deadline = transfer_deadline(reporter, &Instant::now);
             measure(endpoint, &config, bytes, budget, false, deadline)
         })
     }
@@ -1887,7 +1779,7 @@ mod tests {
             let reporter = NullReporter::default();
             let clock = Cell::new(Instant::now());
             let now = || clock.get();
-            let deadline = RequestDeadline::new(&reporter, &now);
+            let deadline = transfer_deadline(&reporter, &now);
             let lookup = deadline.blocking_phase(|_| {
                 if cancel {
                     reporter.cancel();
@@ -1912,7 +1804,7 @@ mod tests {
         let start = Instant::now();
         let clock = Cell::new(start);
         let now = || clock.get();
-        let deadline = RequestDeadline::new(&reporter, &now);
+        let deadline = transfer_deadline(&reporter, &now);
         for (from, until) in [
             (start, start + TIMEOUT),
             (
@@ -1945,7 +1837,7 @@ mod tests {
         let reporter = NullReporter::default();
         let clock = Cell::new(Instant::now());
         let now = || clock.get();
-        let deadline = RequestDeadline::new(&reporter, &now);
+        let deadline = transfer_deadline(&reporter, &now);
         let one_byte = |wait| {
             clock.set(now() + wait);
             Ok(1)
@@ -1966,7 +1858,7 @@ mod tests {
     #[test]
     fn cancellation_interrupts_a_socket_wait_without_retrying_the_operation() {
         let reporter = NullReporter::default();
-        let deadline = RequestDeadline::new(&reporter, &Instant::now);
+        let deadline = transfer_deadline(&reporter, &Instant::now);
         let mut calls = 0;
         let error = deadline
             .socket_io(|_| {
@@ -1999,7 +1891,7 @@ mod tests {
             let reporter = NullReporter::default();
             let clock = Cell::new(Instant::now());
             let now = || clock.get();
-            let deadline = RequestDeadline::new(&reporter, &now);
+            let deadline = transfer_deadline(&reporter, &now);
             clock.set(deadline.end - Duration::from_secs(remaining_s));
             let mut reader = Reader(|| {
                 clock.set(now() + Duration::from_secs(1));
@@ -2042,7 +1934,7 @@ mod tests {
                 opening.len(),
                 6,
                 Phases::default(),
-                RequestDeadline::new(&NullReporter::default(), &Instant::now),
+                transfer_deadline(&NullReporter::default(), &Instant::now),
             )
             .expect("reader");
             assert_eq!(result.received_bytes, received);
