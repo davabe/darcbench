@@ -557,8 +557,60 @@ impl Attempts {
             return Err(LogError::Attempts);
         }
         let (_, preflight) = self.preflight.ok_or(LogError::Preflight)?;
+        check_disclosed_resources(bundle, &preflight)?;
         check_storage_budget(bundle, &preflight)
     }
+}
+
+/// The signed prefix is the only place to check the operator's resource
+/// preview. This is a lower bound for memory, since other workloads,
+/// evidence and the results filesystem can increase the run peak.
+fn check_disclosed_resources(
+    bundle: &Bundle,
+    preflight: &PreflightCompleted,
+) -> Result<(), LogError> {
+    for m in &bundle.modules {
+        if m.module.id.as_str() == "memory.bandwidth"
+            && matches!(
+                m.module.version.as_str(),
+                "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1"
+            )
+            && matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
+        {
+            let peak = m
+                .context
+                .get("plan")
+                .and_then(|p| p.get("peak_alloc_bytes"))
+                .and_then(|v| v.as_u64())
+                .ok_or(LogError::Preflight)?;
+            if peak == 0 || peak > preflight.estimated_peak_memory_bytes {
+                return Err(LogError::Preflight);
+            }
+        }
+    }
+    // Network v4 is the only external workload in this catalogue. Charge
+    // the full allowance in the preview even if no body was downloaded.
+    if preflight.passed
+        && bundle
+            .run
+            .modules
+            .iter()
+            .any(|m| m.id.as_str() == "network.transfer" && m.version == "4.0.0")
+    {
+        let mut notices = preflight
+            .findings
+            .iter()
+            .filter(|f| f.check == "network.egress");
+        if preflight.estimated_network_bytes != 512 << 20
+            || !notices
+                .next()
+                .is_some_and(|f| f.severity == darcbench_protocol::events::Severity::Warning)
+            || notices.next().is_some()
+        {
+            return Err(LogError::Preflight);
+        }
+    }
+    Ok(())
 }
 
 /// Storage v3 is the sole writer in the current Endurance catalogue. The
@@ -732,7 +784,7 @@ mod tests {
             estimated_duration_s: 128,
             estimated_bytes_written: 512 << 20,
             estimated_network_bytes: 0,
-            estimated_peak_memory_bytes: 0,
+            estimated_peak_memory_bytes: 1 << 30,
             estimated_write_volume_bytes: (2 * (512 + 4800)) << 20,
         }
     }
@@ -928,6 +980,83 @@ mod tests {
             }),
         );
         (b, raw)
+    }
+
+    #[test]
+    fn signed_preflight_covers_the_peak_of_every_completed_memory_shape() {
+        let b = endurance_bundle(2);
+        let peak = b
+            .modules
+            .iter()
+            .find(|m| m.module.id.as_str() == "memory.bandwidth")
+            .unwrap()
+            .context["plan"]["peak_alloc_bytes"]
+            .as_u64()
+            .unwrap();
+        assert!(peak > 0);
+        for announced in [peak, peak + 1, peak - 1, 0] {
+            let mut check = preflight();
+            check.estimated_peak_memory_bytes = announced;
+            let replay = signed_replay(b.clone(), &[check]).map(|_| ());
+            if announced < peak {
+                assert_eq!(replay, Err(LogError::Preflight));
+            } else {
+                replay.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn even_a_failed_network_request_needs_a_disclosed_allowance() {
+        use darcbench_protocol::events::{PreflightFinding, Severity};
+        let mut m = endurance_bundle(2).modules.remove(0);
+        m.module.id = darcbench_protocol::ModuleId::new("network.transfer").unwrap();
+        m.module.version = "4.0.0".into();
+        m.status = ModuleStatus::Failed;
+        m.error = Some("HTTP 429".into());
+        m.warnings.clear();
+        m.context.clear();
+        m.metrics.clear();
+        m.context.insert(
+            "transfer_partial".into(),
+            serde_json::json!({
+                "ceiling_bytes":536870912, "bytes_spent":43,"refused_status":429
+            }),
+        );
+        let b = crate::evidence::io_tests::quick_bundle(m);
+        let mut check = preflight();
+        check.estimated_network_bytes = 512 << 20;
+        check.findings.push(PreflightFinding {
+            check: "network.egress".into(),
+            severity: Severity::Warning,
+            blocking: false,
+            message: "HTTP response allowance".into(),
+        });
+        signed_replay(b.clone(), &[check.clone()]).unwrap();
+        for amount in [0, 43, (512 << 20) - 1, (512 << 20) + 1] {
+            let mut wrong = check.clone();
+            wrong.estimated_network_bytes = amount;
+            assert_eq!(
+                signed_replay(b.clone(), &[wrong]).map(|_| ()),
+                Err(LogError::Preflight)
+            );
+        }
+        let mut duplicate = check.clone();
+        duplicate.findings.push(check.findings[0].clone());
+        assert_eq!(
+            signed_replay(b.clone(), &[duplicate]).map(|_| ()),
+            Err(LogError::Preflight)
+        );
+        check.findings[0].severity = Severity::Info;
+        assert_eq!(
+            signed_replay(b.clone(), &[check.clone()]).map(|_| ()),
+            Err(LogError::Preflight)
+        );
+        check.findings.clear();
+        assert_eq!(
+            signed_replay(b, &[check]).map(|_| ()),
+            Err(LogError::Preflight)
+        );
     }
 
     #[test]
