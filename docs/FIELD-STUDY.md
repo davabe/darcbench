@@ -36,7 +36,10 @@ revision. The model remains `dbs/0.2.0-dev` and uncalibrated.
 
 ## Verify, preview and collect
 
-In a fresh private directory containing the candidate files, set `COMMIT`,
+Use a fresh private directory containing the candidate files. All parent
+directories must exist and the path must be free of symbolic links. The
+helper normalises the paths to the sibling directories below before it
+passes an absolute state path to the agent. Set `COMMIT`,
 `ARCHIVE_SHA256`, `AGENT_SHA256` (plain lowercase hex) and `LABEL` (such
 as H01). The commit is an operator-supplied provenance label. The instrument
 checks the executable digest before each attempt. The following Bash

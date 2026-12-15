@@ -77,6 +77,10 @@ cluster. Check CI on the exact revision for current counts and results.
 ### Lifecycle
 - A full Quick run produces a signed bundle with 33 metrics across CPU
   (10), memory (13) and storage (10).
+- Both native Linux jobs exercise the packaged field helper from a private
+  subdirectory with the documented sibling output path. Inspection and
+  preflight must succeed. A recognised VM must then be excluded from the
+  physical study. Preview must leave the agent state directory absent.
 - Required Quick and Endurance integration runs propagate a nonzero exit
   without a retry. Before temporary state is removed, the harness tries
   to report the run state, last module, its status and a stop category.

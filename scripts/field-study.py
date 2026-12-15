@@ -11,10 +11,11 @@ import platform
 import re
 import secrets
 import shutil
-import sys
 import signal
+import stat
 import statistics
 import subprocess
+import sys
 import time
 
 VERSION = "0.3.0-rc.1"
@@ -381,6 +382,21 @@ def study(args, report):
     report["status"] = "complete"
 
 
+def study_output(path):
+    """Normalise the documented sibling paths without resolving links."""
+    raw = path.absolute()
+    require(raw.name not in ("", ".."), "Choose a new output directory")
+    # Path.absolute() retains '..'. The agent rejects such state paths.
+    # Check every original component before collapsing it, even link/../.
+    for parent in reversed(raw.parents):
+        require(stat.S_ISDIR(parent.lstat().st_mode), "Use real output directories without links")
+    output = Path(os.path.abspath(raw))
+    info = output.parent.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0,
+            "The output parent must be yours and private (mode 0700)")
+    return output
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path(__file__).with_name("darcbench"))
@@ -401,12 +417,14 @@ def main():
         parser.error("Run without root on a dedicated physical Linux server")
     args.target = f"{platform.machine()}-unknown-linux-musl"
     args.binary = args.binary.absolute()
-    args.output = args.output.absolute()
     if args.binary.is_symlink() or not args.binary.is_file() or not os.access(args.binary, os.X_OK):
         parser.error("Use the regular executable from the authenticated package")
-    parent = args.output.parent.stat()
-    if parent.st_uid != os.geteuid() or parent.st_mode & 0o077:
-        parser.error("The output parent must be yours and private (mode 0700)")
+    try:
+        args.output = study_output(args.output)
+    except Stop as exc:
+        parser.error(str(exc))
+    except OSError:
+        parser.error("Cannot inspect the output parent directories")
     os.umask(0o077)
     for signum in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, signal.default_int_handler)

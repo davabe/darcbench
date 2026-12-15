@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Exercise the documented field preview on an isolated native CI runner."""
+
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def require(ok, reason):
+    if not ok:
+        raise SystemExit(reason)
+
+
+def check(agent, commit):
+    with tempfile.TemporaryDirectory(prefix="darcbench-field-") as tmp:
+        root = Path(tmp).resolve()
+        package = root / "package"
+        package.mkdir(mode=0o700)
+        digest = hashlib.sha256(agent.read_bytes()).hexdigest()
+        shutil.copy(agent, package / "darcbench")
+        shutil.copy(agent.with_name("field-study.py"), package)
+        result = subprocess.run(
+            [sys.executable, "-I", "field-study.py", "--commit", commit, "--sha256", digest,
+             "--label", "H01", "--output", "../preview"],
+            cwd=package, timeout=300, capture_output=True,
+        )
+        preview = root / "preview"
+        attempt = preview / "attempt-01"
+        report = json.loads((preview / "report.json").read_bytes())
+        require(report["mode"] == "preview" and not report["runs"]
+                and not (attempt / "run.json").exists() and not (preview / "state").exists(),
+                "The field preview must not start a measurement or create agent state")
+        require(report["commit"] == commit and report["agent_sha256"] == digest,
+                "The field preview lost its package identity")
+        for command in ("inspect", "doctor"):
+            status = json.loads((attempt / f"{command}.status.json").read_bytes())
+            require(status["exit"] == 0, f"Packaged field preview failed at {command}")
+        doctor = json.loads((attempt / "doctor.json").read_bytes())
+        plan = doctor["preflight"]
+        require(doctor["profile"] == "custom" and doctor["workload_profile"] == "standard"
+                and doctor["modules"] == ["cpu.mixed", "memory.bandwidth"]
+                and plan["passed"] is True and all(plan[key] == 0 for key in (
+                    "estimated_network_bytes", "estimated_bytes_written", "estimated_write_volume_bytes")),
+                "Unexpected field plan or failed admission")
+        inspection = json.loads((attempt / "inspect.json").read_bytes())
+        require(inspection["redacted"] is True, "Expected redacted inspection")
+        scope = inspection["inventory"]["platform"]["scope"]
+        if scope in ("virtual_machine", "container"):
+            require(result.returncode == 2 and report["status"] == "incomplete"
+                    and report.get("stop") == "This study excludes guests",
+                    "The field preview must explicitly exclude guests")
+        else:
+            # Some hosted runners cannot identify their hypervisor or read a CPU sensor.
+            ready = result.returncode == 0 and report["status"] == "preview"
+            missing = (result.returncode == 2 and report["status"] == "incomplete"
+                       and doctor["cpu_temp_c"] is None
+                       and report.get("stop") == "Missing or high starting CPU temperature")
+            require(ready or missing, "Unexpected field preview outcome")
+        print("Packaged field preview checked without collecting measurements")
+
+
+if __name__ == "__main__":
+    check(Path(sys.argv[1]).absolute(), sys.argv[2])

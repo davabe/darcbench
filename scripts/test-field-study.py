@@ -2,6 +2,7 @@
 """Contract tests for the field kit. No benchmark, network, or real sensors."""
 
 import argparse
+from contextlib import chdir
 import copy
 import json
 from pathlib import Path
@@ -54,6 +55,31 @@ def observation(n=14):
 
 
 class FieldStudy(unittest.TestCase):
+    def test_packaged_output_is_normalised_before_the_agent_sees_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            package = root / "release"
+            package.mkdir()
+            with chdir(package):
+                for part in ("preview", "measurements"):
+                    output = kit["study_output"](Path("..") / part)
+                    self.assertEqual(output, root / part)
+                    self.assertNotIn("..", (output / "state").parts)
+                    self.assertFalse(output.exists())
+
+    def test_output_must_not_normalise_through_a_link_or_missing_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "real").mkdir(mode=0o700)
+            (root / "link").symlink_to(root / "real", target_is_directory=True)
+            for component in ("link", "missing"):
+                for name in ("preview", "../preview"):
+                    with self.subTest(component=component, name=name):
+                        with self.assertRaises((OSError, Stop)):
+                            kit["study_output"](root / component / name)
+            self.assertFalse((root / "preview").exists())
+            self.assertFalse((root / "real/preview").exists())
+
     def test_admission(self):
         inspect, doctor = readiness()
         baseline = copy.deepcopy(doctor)
