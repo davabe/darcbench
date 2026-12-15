@@ -1451,6 +1451,12 @@ fn verify(
                     "  comparison       {} results lack verified facts, {} modules changed across cycles",
                     counts.missing_comparability_records, counts.changed_comparability_modules
                 );
+                if counts.empty_web_capacity_windows > 0 {
+                    println!(
+                        "  web              {} measured capacity windows with no requests dispatched",
+                        counts.empty_web_capacity_windows
+                    );
+                }
                 if counts.unresolved_network_paths > 0 {
                     println!(
                         "  network          {} series mix responding endpoints or IP families",

@@ -67,7 +67,7 @@ use crate::module::{
 use crate::web_origin::{Origin, OriginConfig};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "2.0.0";
+pub const VERSION: &str = "2.0.1";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -502,12 +502,10 @@ impl WebStatic {
                           disk and no configuration is read or altered."
                     .into(),
                 validation: vec![
-                    "A phase whose load generator could not hold its schedule is reported \
-                     GeneratorSaturated and degrades the result: a latency distribution recorded \
-                     while the injector was behind describes the injector."
+                    "GeneratorSaturated degrades the result if a measured capacity window has \
+                     no dispatches or the latency generator falls behind schedule."
                         .into(),
-                    "Every metric needs at least three successful repetitions; below that it is \
-                     withheld rather than reported from noise."
+                    "Every metric needs at least three successful repetitions."
                         .into(),
                     "A response shorter than the origin's declared Content-Length is an error, \
                      never a fast request."
@@ -664,7 +662,7 @@ impl BenchmarkModule for WebStatic {
             .with_reporter(reporter);
 
             let mut attempts = Vec::new();
-            let mut errors = 0;
+            let mut quality = CapacityQuality::default();
             let outcome = try_time_reps(
                 params,
                 reporter,
@@ -687,7 +685,7 @@ impl BenchmarkModule for WebStatic {
                         "duration_ms": elapsed_ms,
                     }));
                     if !warmup {
-                        errors += sample.errors;
+                        quality.observe(&sample);
                     }
                     let value = if shape.throughput {
                         // Requests per second times the object size, in MiB/s.
@@ -699,8 +697,7 @@ impl BenchmarkModule for WebStatic {
                 },
             )?;
             evidence.capacity.insert(shape.key.into(), attempts.into());
-            if errors > 0 {
-                let warning = request_failures(shape.key, errors);
+            for warning in quality.warnings(shape.key) {
                 reporter.warn(warning.clone());
                 warnings.push(warning);
             }
@@ -935,6 +932,32 @@ struct WebEvidence {
     probes: Vec<serde_json::Value>,
     offered_share: f64,
     offered_rate: f64,
+}
+
+#[derive(Default)]
+struct CapacityQuality {
+    idle_windows: u32,
+    errors: u64,
+}
+
+impl CapacityQuality {
+    fn observe(&mut self, sample: &loadgen::CapacitySample) {
+        self.idle_windows += u32::from(sample.idle());
+        self.errors += sample.errors;
+    }
+
+    fn warnings(self, key: &str) -> impl Iterator<Item = Warning> {
+        let idle = (self.idle_windows > 0).then(|| Warning {
+            code: WarningCode::GeneratorSaturated,
+            metric_key: Some(key.to_owned()),
+            message: format!(
+                "The generator dispatched no requests in {} measured capacity window(s) for `{key}`.",
+                self.idle_windows
+            ),
+        });
+        let failures = (self.errors > 0).then(|| request_failures(key, self.errors));
+        idle.into_iter().chain(failures)
+    }
 }
 
 fn request_failures(key: &str, errors: u64) -> Warning {
@@ -1186,6 +1209,28 @@ mod tests {
     fn module_id_constant_satisfies_the_grammar() {
         assert!(ModuleId::new(MODULE_ID).is_ok());
         assert_eq!(WebStatic::new().manifest().id.as_str(), MODULE_ID);
+    }
+
+    #[test]
+    fn idle_capacity_windows_and_origin_errors_are_independent() {
+        let key = "connections.tls";
+        let mut quality = CapacityQuality::default();
+        for (completed, errors) in [(8, 0), (0, 0), (0, 3), (5, 2), (0, 0)] {
+            quality.observe(&loadgen::CapacitySample {
+                completed,
+                errors,
+                seconds: 0.5,
+            });
+        }
+        assert_eq!((quality.idle_windows, quality.errors), (2, 5));
+        let warnings: Vec<_> = quality.warnings(key).collect();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings
+            .iter()
+            .all(|w| w.metric_key.as_deref() == Some(key)));
+        assert_eq!(warnings[0].code, WarningCode::GeneratorSaturated);
+        assert_eq!(warnings[1].code, WarningCode::ValidationFailed);
+        assert!(warnings.iter().all(|w| w.code.degrades_result()));
     }
 
     #[test]

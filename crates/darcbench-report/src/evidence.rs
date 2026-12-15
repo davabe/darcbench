@@ -44,6 +44,8 @@ pub struct EvidenceCounts {
     pub unresolved_cache_latencies: usize,
     /// Network metrics with no stable measured endpoint and IP family set.
     pub unresolved_network_paths: usize,
+    /// Measured Web capacity windows with neither a success nor an error.
+    pub empty_web_capacity_windows: usize,
     /// Failed or cancelled attempts, irrespective of workload version.
     pub incomplete_modules: usize,
     /// Explicitly skipped modules and unstarted slots in an interrupted pass.
@@ -66,6 +68,7 @@ impl EvidenceCounts {
             && self.unresolved_storage_tails == 0
             && self.unresolved_cache_latencies == 0
             && self.unresolved_network_paths == 0
+            && self.empty_web_capacity_windows == 0
     }
 }
 
@@ -131,6 +134,7 @@ pub(crate) fn check_bundle(
     counts.unresolved_storage_tails = coverage.unresolved_tails.len();
     counts.unresolved_cache_latencies = coverage.unresolved_cache.len();
     counts.unresolved_network_paths = coverage.unresolved_network.len();
+    counts.empty_web_capacity_windows = coverage.idle_web.values().sum();
     let width = bundle.run.modules.len();
     if width != 0 {
         // A cancellation can arrive before the first module or immediately
@@ -154,6 +158,7 @@ pub(crate) struct ComparisonCoverage<'a> {
     pub unresolved_tails: BTreeSet<&'static str>,
     pub unresolved_cache: BTreeSet<&'static str>,
     pub unresolved_network: BTreeSet<&'static str>,
+    pub idle_web: std::collections::BTreeMap<&'a str, usize>,
 }
 
 pub(crate) const STORAGE_TAIL_KEYS: [(&str, &str); 2] = [
@@ -192,6 +197,34 @@ pub(crate) fn unresolved_cache_latencies(
         .filter(|key| {
             module.module.id.as_str() == "database.cache"
                 && module.metric(key).is_some_and(|metric| metric.value == 0.0)
+        })
+}
+
+/// Version 2.0.0 could finish a measured window before dispatching any
+/// request. Its positive-only summary cannot distinguish this from steady
+/// service. Reconstruct each gap without editing the signed score.
+pub(crate) fn idle_web_windows(module: &ModuleResult) -> impl Iterator<Item = &str> {
+    module
+        .context
+        .get("capacity_attempts")
+        .filter(|_| {
+            module.module.id.as_str() == "web.static"
+                && matches!(module.module.version.as_str(), "2.0.0" | "2.0.1")
+        })
+        .and_then(|a| a.as_object())
+        .into_iter()
+        .flatten()
+        .flat_map(|(key, attempts)| {
+            attempts
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| {
+                    a["warmup"].as_bool() == Some(false)
+                        && a["completed"].as_u64() == Some(0)
+                        && a["errors"].as_u64() == Some(0)
+                })
+                .map(move |_| key.as_str())
         })
 }
 
@@ -244,6 +277,9 @@ pub(crate) fn comparison_coverage(
             continue;
         }
         let id = module.module.id.as_str();
+        for key in idle_web_windows(module) {
+            *coverage.idle_web.entry(key).or_default() += 1;
+        }
         coverage
             .unresolved_tails
             .extend(unresolved_storage_tails(module));
@@ -410,7 +446,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "php.zts",
             "startup_wait_method",
         ],
-        ("web.static", "2.0.0") => &[
+        ("web.static", "2.0.0" | "2.0.1") => &[
             "module.version",
             "agent.build_target",
             "connections",
@@ -763,7 +799,7 @@ fn check(
                 memory::check(module, module_index, inventory, workload)?;
                 Ok(())
             }
-            ("web.static", "2.0.0") | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => {
+            ("web.static", "2.0.0" | "2.0.1") | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => {
                 io_validation::check(module, profile, workload_profile)
             }
             _ => {
@@ -2030,6 +2066,11 @@ mod io_validation {
                         || !fits(phase_ms as f64, entry.seconds * 1000.0)
                         || !fits(entry.seconds * 1000.0, entry.duration_ms)
                         || entry.completed.checked_add(entry.errors).is_none()
+                        || (m.module.version == "2.0.1"
+                            && !entry.warmup
+                            && entry.completed == 0
+                            && entry.errors == 0
+                            && !warned(m, Some(key), WarningCode::GeneratorSaturated))
                         || (!entry.warmup
                             && entry.errors > 0
                             && !warned(m, Some(key), WarningCode::ValidationFailed))
@@ -2815,7 +2856,12 @@ pub(crate) mod contract_tests {
     pub(crate) fn fixture(id: &str) -> ModuleResult {
         match id {
             "cpu.mixed" | "memory.bandwidth" => return confirmed_fixture(id),
-            "web.static" => return web_fixture(),
+            "web.static" => {
+                let mut m = web_fixture();
+                m.module.version = "2.0.1".into();
+                m.context.insert("workload_version".into(), json!("2.0.1"));
+                return m;
+            }
             "storage.mixed" => return quantile_fixture(100),
             _ => {}
         }
@@ -4374,6 +4420,95 @@ pub(crate) mod io_tests {
         inspect(&short).unwrap();
         short.duration_ms -= 1.0;
         assert_eq!(inspect(&short).unwrap_err().field, "duration_ms");
+    }
+
+    #[test]
+    fn an_idle_capacity_window_is_not_evidence_of_an_error_free_web_run() {
+        let mut module = web_fixture();
+        let key = "connections.tls";
+        let attempts = &mut module.context.get_mut("capacity_attempts").unwrap()[key];
+        for i in [3, 4] {
+            attempts[i]["completed"] = json!(0);
+            module.metrics[2].samples[i].value = 0.0;
+        }
+        module.metrics[2].summary = summarize(&[4000.0; 3]).unwrap();
+        assert_eq!(module.metrics[2].summary.cv, Some(0.0));
+        let mut b = quick_bundle(module);
+        b.scores = ScoringModel::current().score_run(b.run.profile, &b.modules);
+        b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
+        let checked = crate::verify_offline(&b);
+        assert_eq!(checked.signature_valid, Some(true));
+        assert_eq!(checked.recomputation_matched, Some(true));
+        let counts = checked.evidence.unwrap();
+        assert_eq!(counts.sampled_metrics, 7);
+        assert_eq!(counts.empty_web_capacity_windows, 2);
+        assert!(!counts.comparison_facts_checked());
+        assert!(checked.verdict.reasons.iter().any(|reason| matches!(
+            reason,
+            darcbench_protocol::VerdictReason::LoadGeneratorSaturated { module }
+                if module.as_str() == "web.static"
+        )));
+        let report = crate::performance_diagnostics(&b);
+        for metric in &report.metrics {
+            if metric.key == "web.static/connections.tls" {
+                assert!(!metric.consistent_series);
+                assert_eq!(metric.failed_samples, 2);
+                assert!(metric.spread.is_none() && metric.retention.is_none());
+            } else {
+                assert!(metric.consistent_series, "{}", metric.key);
+            }
+        }
+        assert_eq!(report.metrics.len(), 7);
+    }
+
+    #[test]
+    fn empty_warmups_and_failed_requests_are_distinct_from_idle_measured_windows() {
+        let mut module = web_fixture();
+        let key = "requests.small_keepalive";
+        let attempts = &mut module.context.get_mut("capacity_attempts").unwrap()[key];
+        attempts[0]["completed"] = json!(0);
+        attempts[1]["completed"] = json!(0);
+        attempts[1]["errors"] = json!(1);
+        assert_eq!(super::idle_web_windows(&module).count(), 0);
+        module.context.get_mut("capacity_attempts").unwrap()[key][1]["errors"] = json!(0);
+        let report = crate::performance_diagnostics(&quick_bundle(module));
+        for metric in &report.metrics {
+            let depends_on_capacity = metric.key.ends_with(key) || metric.key.contains("/latency.");
+            assert_eq!(
+                metric.consistent_series, !depends_on_capacity,
+                "{}",
+                metric.key
+            );
+        }
+    }
+
+    #[test]
+    fn new_web_windows_require_a_metric_specific_dispatch_warning() {
+        let mut m = web_fixture();
+        m.module.version = "2.0.1".into();
+        m.context.insert("workload_version".into(), json!("2.0.1"));
+        let key = "connections.tls";
+        for i in [0, 1] {
+            m.context.get_mut("capacity_attempts").unwrap()[key][i]["completed"] = json!(0);
+            m.metrics[2].samples[i].value = 0.0;
+            if i == 0 {
+                inspect(&m).unwrap();
+            }
+        }
+        m.metrics[2].summary = summarize(&[4000.0; 4]).unwrap();
+        assert!(inspect(&m).is_err());
+        warn(&mut m, Some(key), WarningCode::ValidationFailed);
+        warn(
+            &mut m,
+            Some("connections.plaintext"),
+            WarningCode::GeneratorSaturated,
+        );
+        assert!(inspect(&m).is_err());
+        m.warnings.clear();
+        warn(&mut m, Some(key), WarningCode::GeneratorSaturated);
+        inspect(&m).unwrap();
+        m.status = ModuleStatus::Completed;
+        assert!(inspect(&m).is_err());
     }
 
     #[test]

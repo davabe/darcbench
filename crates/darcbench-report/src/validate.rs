@@ -112,6 +112,11 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
 
     // --- module outcomes --------------------------------------------------
     for module in &bundle.modules {
+        if evidence::idle_web_windows(module).next().is_some() {
+            reasons.push(VerdictReason::LoadGeneratorSaturated {
+                module: module.module.id.clone(),
+            });
+        }
         if module.status == ModuleStatus::Completed
             && evidence::unresolved_cache_latencies(module)
                 .next()

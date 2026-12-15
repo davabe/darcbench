@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "web.static",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "title": "Static object serving",
   "purpose": "Measure how many HTTP requests this machine serves per second, at three object sizes, with and without connection reuse, over plaintext and TLS - against an origin the agent starts on loopback and destroys when the run ends.",
   "category": "web",
@@ -118,8 +118,8 @@
     "note": "target_rep_ms is the effective duration of one load phase, with the module's 300 ms floor already applied. It is not the size of a unit of work: an HTTP measurement is a rate over a window rather than a fixed quantity of work timed."
   },
   "validation": [
-    "A phase whose load generator could not hold its schedule is reported GeneratorSaturated and degrades the result: a latency distribution recorded while the injector was behind describes the injector.",
-    "Every metric needs at least three successful repetitions; below that it is withheld rather than reported from noise.",
+    "GeneratorSaturated degrades the result if a measured capacity window has no dispatches or the latency generator falls behind schedule.",
+    "Every metric needs at least three successful repetitions.",
     "A response shorter than the origin's declared Content-Length is an error, never a fast request."
   ],
   "abort_conditions": [

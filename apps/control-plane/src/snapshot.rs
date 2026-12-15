@@ -33,6 +33,7 @@ pub fn snapshot(rows: &[Value]) -> String {
             "storageTails":result["unresolved_storage_tails"],
             "cacheLatencies":result["unresolved_cache_latencies"],
             "networkPaths":result["unresolved_network_paths"],
+            "idleWebWindows":result["empty_web_capacity_windows"],
             "incomplete":result["incomplete_modules"],"unattempted":result["unattempted_modules"]})
         })
         .collect();
@@ -65,6 +66,7 @@ mod tests {
         let html = snapshot(&[
             json!({"result":{"contract_checked_modules":4, "unknown_contract_modules":1,
                 "unresolved_storage_tails":0, "unresolved_cache_latencies":2, "unresolved_network_paths":7,
+                "empty_web_capacity_windows":5,
                 "changed_comparability_modules":1, "incomplete_modules":2, "unattempted_modules":3, "environment":"SECRET"}}),
             json!({"result":{"sampled_metrics":5}}),
         ]);
@@ -75,6 +77,7 @@ mod tests {
             ("storageTails", 0),
             ("cacheLatencies", 2),
             ("networkPaths", 7),
+            ("idleWebWindows", 5),
             ("incomplete", 2),
             ("unattempted", 3),
         ] {

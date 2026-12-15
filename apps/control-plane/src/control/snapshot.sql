@@ -27,7 +27,8 @@ SELECT jsonb_build_object(
             'unattempted_modules', (result->>'unattempted_modules')::bigint,
             'unresolved_storage_tails', (result->>'unresolved_storage_tails')::bigint,
             'unresolved_cache_latencies', (result->>'unresolved_cache_latencies')::bigint,
-            'unresolved_network_paths', (result->>'unresolved_network_paths')::bigint
+            'unresolved_network_paths', (result->>'unresolved_network_paths')::bigint,
+            'empty_web_capacity_windows', (result->>'empty_web_capacity_windows')::bigint
         ) || (
             SELECT jsonb_object_agg(kind, jsonb_build_object(
                 'scoring_model', left(card->>'scoring_model', 64),

@@ -20,7 +20,7 @@ fn source(m: &ModuleResult) -> Option<Source> {
         ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1")
         | ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1")
         | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1") => Source::Direct,
-        ("web.static", "2.0.0") => Source::Web,
+        ("web.static", "2.0.0" | "2.0.1") => Source::Web,
         ("network.transfer", "3.0.0" | "4.0.0") => Source::Network,
         (id, version) => Source::Services(contracts::rules(id, version)?),
     })

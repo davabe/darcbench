@@ -65,7 +65,8 @@ function evidence(row) {
     : ' Changes across cycles unchecked.';
   const unresolved = ' Unresolved metrics · Storage tails ' + count(row.storageTails) +
     ', cache latencies ' + count(row.cacheLatencies) + ', network paths ' + count(row.networkPaths) + '.';
-  return metrics + slots + facts + changed + unresolved;
+  const idle = ' Web capacity windows with no requests dispatched · ' + count(row.idleWebWindows) + '.';
+  return metrics + slots + facts + changed + unresolved + idle;
 }
 function paper(left, right) {
   const selected = compare ? [left, right] : [left];

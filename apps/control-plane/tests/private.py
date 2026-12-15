@@ -71,6 +71,7 @@ def check_snapshot(row, job):
         "storageTails": "unresolved_storage_tails",
         "cacheLatencies": "unresolved_cache_latencies",
         "networkPaths": "unresolved_network_paths",
+        "idleWebWindows": "empty_web_capacity_windows",
     }.items():
         assert type(job[stored]) is int and job[stored] >= 0, stored
         assert row.get(displayed) == job[stored], (displayed, row.get(displayed), job[stored])

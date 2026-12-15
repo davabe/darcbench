@@ -341,13 +341,20 @@ impl LoadOutcome {
 /// the same shape as `harness::calibrate_with`, which sizes a repetition before
 /// timing it, for the same reason.
 ///
-/// Returns successful requests per second.
+/// Returns successful requests per second. An empty window provides no
+/// evidence about the target's capacity, so the rate-only API fails closed.
 pub fn measure_capacity(
     target: &dyn LoadTarget,
     workers: usize,
     duration: Duration,
 ) -> Result<f64, ModuleError> {
-    Ok(capacity_sample(target, workers, duration)?.rate())
+    let sample = capacity_sample(target, workers, duration)?;
+    if sample.idle() {
+        return Err(ModuleError::Workload(
+            "no request was dispatched during the capacity window".into(),
+        ));
+    }
+    Ok(sample.rate())
 }
 
 /// Successful requests per second and failed requests are reported separately.
@@ -358,6 +365,10 @@ pub(crate) struct CapacitySample {
 }
 
 impl CapacitySample {
+    pub(crate) fn idle(&self) -> bool {
+        self.completed == 0 && self.errors == 0
+    }
+
     pub(crate) fn rate(&self) -> f64 {
         self.completed as f64 / self.seconds.max(f64::MIN_POSITIVE)
     }
@@ -1005,6 +1016,36 @@ mod tests {
             assert!(outcome.achieved_rate_per_s.is_finite(), "{outcome:?}");
             assert!(outcome.generator_cpu_pct.is_finite(), "{outcome:?}");
         }
+    }
+
+    #[test]
+    fn a_capacity_deadline_can_expire_before_any_request_is_dispatched() {
+        struct LateLaunch(AtomicU64);
+        impl LoadTarget for LateLaunch {
+            fn is_cancelled(&self) -> bool {
+                // Delay the coordinator between starting the phase clock and
+                // launching the first worker. Do not contact an origin.
+                if self.0.fetch_add(1, Ordering::Relaxed) == 1 {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                false
+            }
+
+            fn request(&self, _: usize) -> Result<u64, String> {
+                panic!("the full dispatch window has elapsed");
+            }
+        }
+        let target = LateLaunch(AtomicU64::new(0));
+        let sample = capacity_sample(&target, 1, Duration::from_millis(5)).unwrap();
+        assert_eq!((sample.completed, sample.errors), (0, 0));
+        assert!(sample.seconds >= 0.005);
+        assert_eq!(sample.rate(), 0.0);
+        assert!(sample.idle());
+        let target = LateLaunch(AtomicU64::new(0));
+        assert!(matches!(
+            measure_capacity(&target, 1, Duration::from_millis(5)),
+            Err(ModuleError::Workload(message)) if message.contains("no request was dispatched")
+        ));
     }
 
     /// Capacity must reflect what the target can actually do, and must scale

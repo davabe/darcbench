@@ -78,6 +78,10 @@ fn all_six_signatures_survive_and_the_two_models_stay_separate() {
             row["unresolved_network_paths"],
             evidence.unresolved_network_paths
         );
+        assert_eq!(
+            row["empty_web_capacity_windows"],
+            evidence.empty_web_capacity_windows
+        );
         assert!(row.get("environment").is_none());
     }
 }

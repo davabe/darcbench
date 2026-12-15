@@ -339,6 +339,14 @@ pub fn render(bundle: &Bundle) -> String {
             counts.incomplete_modules, counts.unattempted_modules,
             counts.missing_comparability_records, counts.changed_comparability_modules,
         ));
+        if counts.empty_web_capacity_windows != 0 {
+            html.push_str(&format!(
+                "<li>Web capacity windows with no requests dispatched &middot; {}.
+                The median uses positive rates only. It cannot establish steady capacity
+                for the affected series.</li>",
+                counts.empty_web_capacity_windows,
+            ));
+        }
         if counts.unresolved_network_paths != 0 {
             html.push_str(&format!(
                 "<li>Network metrics with changing endpoints or IP families &middot; {}.
