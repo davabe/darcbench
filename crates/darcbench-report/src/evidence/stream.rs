@@ -26,6 +26,13 @@ fn source(m: &ModuleResult) -> Option<Source> {
     })
 }
 
+/// All current sample streams are sequential harness invocations, even
+/// when the measured work internally runs on many workers. New concurrent
+/// emitters would need separate clocks for each independent stream.
+pub(crate) fn sequential(m: &ModuleResult) -> bool {
+    source(m).is_some()
+}
+
 /// Bound retained observations using the signed result or its frozen
 /// harness schedule. Never reserve memory from a declared event count.
 pub(crate) fn limit(m: &ModuleResult, profile: Profile) -> Option<usize> {

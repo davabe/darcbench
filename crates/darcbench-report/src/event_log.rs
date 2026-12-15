@@ -253,6 +253,38 @@ enum Stage {
     Measuring(u64),
 }
 
+/// A harness reports each sample after the timed invocation returns and
+/// before calling the next one. Each timestamp describes a half-open ms
+/// interval. Carry fractional work forward without granting a whole ms
+/// of extra time per sample. Derived metrics have no additional events.
+struct SampleClock {
+    earliest_ns: u128,
+    work_ns: u128,
+}
+
+impl SampleClock {
+    const NS_PER_MS: u128 = 1_000_000;
+
+    fn new(start_ms: u64) -> Self {
+        Self {
+            earliest_ns: u128::from(start_ms) * Self::NS_PER_MS,
+            work_ns: 0,
+        }
+    }
+
+    fn observe(&mut self, emitted_ms: u64, duration_ms: f64) -> Result<(), LogError> {
+        let reported = u128::from(emitted_ms) * Self::NS_PER_MS;
+        let duration = (duration_ms * Self::NS_PER_MS as f64).round() as u128;
+        let end = self.earliest_ns.saturating_add(duration);
+        if end >= reported + Self::NS_PER_MS {
+            return Err(LogError::Attempts);
+        }
+        self.earliest_ns = end.max(reported);
+        self.work_ns += duration;
+        Ok(())
+    }
+}
+
 /// A single sampler can interleave the sequential module lifecycle.
 #[derive(Default)]
 struct Attempts {
@@ -262,6 +294,7 @@ struct Attempts {
     preflight: Option<(u64, PreflightCompleted)>,
     samples: Vec<ModuleSampleEvent>,
     sample_limit: Option<usize>,
+    sample_clock: Option<SampleClock>,
 }
 
 impl Attempts {
@@ -332,6 +365,9 @@ impl Attempts {
                     (ModulePreparing(_), Stage::Queued) => Stage::Preparing,
                     (ModuleWarmup(_), Stage::Preparing) => Stage::Warmup,
                     (ModuleStarted(_), Stage::Warmup) => {
+                        self.sample_clock = current
+                            .filter(|r| crate::evidence::stream::sequential(r))
+                            .map(|_| SampleClock::new(event.mono_ms));
                         self.sample_limit = current
                             .filter(|r| {
                                 matches!(r.status, ModuleStatus::Completed | ModuleStatus::Degraded)
@@ -349,6 +385,12 @@ impl Attempts {
                 positioned(info)
             }
             ModuleSample(sample) => {
+                if !sample.duration_ms.is_finite() || sample.duration_ms < 0.0 {
+                    return Err(LogError::Attempts);
+                }
+                if let Some(clock) = &mut self.sample_clock {
+                    clock.observe(event.mono_ms, sample.duration_ms)?;
+                }
                 // A failed or cancelled attempt may still have streamed a
                 // partial series. Keep that evidence inside its own attempt.
                 if let Some(limit) = self.sample_limit {
@@ -361,8 +403,6 @@ impl Attempts {
                     && current.is_some_and(|r| r.module.id == sample.module)
                     && sample.value.is_finite()
                     && sample.value >= 0.0
-                    && sample.duration_ms.is_finite()
-                    && sample.duration_ms >= 0.0
                     && (0.0..=1.0).contains(&sample.module_progress)
             }
             ModuleCompleted(_) | ModuleFailed(_) | ModuleCancelled(_) => {
@@ -375,7 +415,12 @@ impl Attempts {
                 // The attempt starts after module.started and finishes before
                 // this envelope. Both envelope clocks truncate to whole ms.
                 let elapsed = event.mono_ms - start;
-                if !(0.0..=elapsed as f64 + 1.0).contains(&result.duration_ms) {
+                if !(0.0..=elapsed as f64 + 1.0).contains(&result.duration_ms)
+                    || self.sample_clock.take().is_some_and(|clock| {
+                        clock.work_ns
+                            > (result.duration_ms * SampleClock::NS_PER_MS as f64).round() as u128
+                    })
+                {
                     return Err(LogError::Attempts);
                 }
                 let valid = match &event.event {
@@ -659,6 +704,7 @@ mod tests {
                 (elapsed, Event::ModuleWarmup(lifecycle(Some("warmup")))),
                 (elapsed, Event::ModuleStarted(lifecycle(Some("measure")))),
             ]);
+            let mut work_ms = 0.0;
             for metric in &m.metrics {
                 if matches!(
                     metric.key.as_str(),
@@ -667,8 +713,9 @@ mod tests {
                     continue;
                 }
                 for (rep, point) in metric.samples.iter().enumerate() {
+                    work_ms += point.duration_ms;
                     events.push((
-                        elapsed,
+                        elapsed + work_ms as u64,
                         Event::ModuleSample(darcbench_protocol::events::ModuleSampleEvent {
                             module: m.module.id.clone(),
                             metric_key: metric.key.clone(),
@@ -831,7 +878,13 @@ mod tests {
             }),
             Err(LogError::Attempts)
         );
-        assert_eq!(replay(|events| events.swap(7, 8)), Err(LogError::Attempts));
+        assert_eq!(
+            replay(|events| {
+                let (left, right) = events.split_at_mut(8);
+                std::mem::swap(&mut left[7].1, &mut right[0].1);
+            }),
+            Err(LogError::Attempts)
+        );
         assert_eq!(
             replay(|events| {
                 let (_, sample) = events.remove(7);
@@ -916,6 +969,14 @@ mod tests {
             Err(LogError::Attempts)
         );
         signed_replay_with(b, &[preflight()], |events| {
+            let offset = original.last().unwrap().0;
+            for (ms, _) in events
+                .iter_mut()
+                .skip(7)
+                .take_while(|(_, e)| matches!(e, Event::ModuleSample(_)))
+            {
+                *ms += offset;
+            }
             events.splice(7..7, original);
         })
         .unwrap();
@@ -931,12 +992,12 @@ mod tests {
         attempt.metrics.clear();
         attempt.warnings.clear();
         attempt.context.clear();
-        let replay = |module: &str| {
+        let replay = |module: &str, clock| {
             signed_replay_with(b.clone(), &[preflight()], |events| {
                 events.insert(
                     7,
                     (
-                        0,
+                        clock,
                         Event::ModuleSample(darcbench_protocol::events::ModuleSampleEvent {
                             module: module.parse().unwrap(),
                             metric_key: "sequential_read.qd1".into(),
@@ -952,8 +1013,42 @@ mod tests {
             })
             .map(|_| ())
         };
-        replay("storage.mixed").unwrap();
-        assert_eq!(replay("cpu.mixed"), Err(LogError::Attempts));
+        replay("storage.mixed", 250).unwrap();
+        assert_eq!(replay("cpu.mixed", 250), Err(LogError::Attempts));
+        assert!(replay("storage.mixed", 0).is_err());
+    }
+
+    #[test]
+    fn every_serial_sample_must_fit_when_it_is_emitted() {
+        let replay = |first, second| {
+            signed_replay_with(endurance_bundle(2), &[preflight()], |events| {
+                events[7].0 = first;
+                events[8].0 = second;
+            })
+            .map(|_| ())
+        };
+        replay(100, 200).unwrap();
+        // Correct final duration, but two 100 ms samples cannot fit in 101 ms.
+        assert!(replay(100, 101).is_err());
+        // Earlier setup time cannot count toward a later observation.
+        assert!(replay(190, 200).is_err());
+        // Clock fractions must carry across successive observations.
+        let fractional = |second| {
+            let mut b = endurance_bundle(2);
+            let read = &mut b.modules[0].metrics[0];
+            read.value = 1000.0 / 100.75;
+            read.summary = darcbench_protocol::stats::summarize(&[read.value; 5]).unwrap();
+            for point in &mut read.samples {
+                point.value = read.value;
+                point.duration_ms = 100.75;
+            }
+            signed_replay_with(b, &[preflight()], |events| {
+                events[8].0 = second;
+            })
+            .map(|_| ())
+        };
+        fractional(201).unwrap();
+        assert!(fractional(200).is_err());
     }
 
     #[test]
