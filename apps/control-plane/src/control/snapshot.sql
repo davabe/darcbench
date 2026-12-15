@@ -26,6 +26,8 @@ SELECT jsonb_build_object(
             'cpu_allocation_gaps', (result->>'cpu_allocation_gaps')::bigint,
             'incomplete_modules', (result->>'incomplete_modules')::bigint,
             'unattempted_modules', (result->>'unattempted_modules')::bigint,
+            'unresolved_storage_targets', (result->>'unresolved_storage_targets')::bigint,
+            'undersampled_storage_tails', (result->>'undersampled_storage_tails')::bigint,
             'unresolved_storage_tails', (result->>'unresolved_storage_tails')::bigint,
             'unresolved_cache_latencies', (result->>'unresolved_cache_latencies')::bigint,
             'unresolved_network_paths', (result->>'unresolved_network_paths')::bigint,

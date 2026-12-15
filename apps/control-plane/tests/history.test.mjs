@@ -59,7 +59,7 @@ test('one usable record still prints and missing totals stay unranked', t => {
 test('module coverage distinguishes missing checks from zero and follows both records', t => {
   const a = { ...run('a'), checked: 0, unknown: 5, incomplete: 6, unattempted: 0, unverified: 5,
     changed: 2, cpuAllocationGaps: 1, storageTails: 0, cacheLatencies: 1, networkPaths: 4,
-    idleWebWindows: 5, webLatencies: 2 };
+    storageTargets: 3, shortStorageTails: 1, idleWebWindows: 5, webLatencies: 2 };
   const b = { ...run('b'), checked: null };
   const { get } = page(t, [a, b]);
   const evidence = () => get('evidence').textContent;
@@ -67,6 +67,9 @@ test('module coverage distinguishes missing checks from zero and follows both re
   assert.match(evidence(), /without verified comparison facts · 5/);
   assert.match(evidence(), /changed settings across cycles · 2/);
   assert.match(evidence(), /Reported CPU allocation gaps · 1/);
+  assert.match(evidence(), /Storage attempts without a verified device · 3/);
+  assert.match(evidence(), /QD1 p99 series below 100 operations per repetition · 1/);
+  assert.match(evidence(), /Module attempts without verified comparison facts · 5/);
   assert.match(evidence(), /Storage tails 0, cache latencies 1, network paths 4/);
   assert.match(evidence(), /Web capacity windows with no requests dispatched · 5/);
   assert.match(evidence(), /Web latencies 2/);
@@ -76,6 +79,8 @@ test('module coverage distinguishes missing checks from zero and follows both re
   assert.match(evidence(), /B · PARTIAL.*Storage tails —, cache latencies —, network paths —/);
   assert.match(evidence(), /B · PARTIAL.*Web latencies —/);
   assert.match(evidence(), /B · PARTIAL.*Reported CPU allocation gaps · —/);
+  assert.match(evidence(), /B · PARTIAL.*without a verified device · —/);
+  assert.match(evidence(), /B · PARTIAL.*below 100 operations per repetition · —/);
   assert.match(evidence(), /A dash means the check is unavailable/);
   assert.doesNotMatch(evidence(), /null|undefined/);
 });

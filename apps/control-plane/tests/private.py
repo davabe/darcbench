@@ -69,6 +69,8 @@ def check_snapshot(row, job):
         "cpuAllocationGaps": "cpu_allocation_gaps",
         "incomplete": "incomplete_modules",
         "unattempted": "unattempted_modules",
+        "storageTargets": "unresolved_storage_targets",
+        "shortStorageTails": "undersampled_storage_tails",
         "storageTails": "unresolved_storage_tails",
         "cacheLatencies": "unresolved_cache_latencies",
         "networkPaths": "unresolved_network_paths",

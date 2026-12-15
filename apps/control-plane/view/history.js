@@ -58,7 +58,7 @@ function evidence(row) {
       ' unknown contract, ' + count(row.incomplete) + ' incomplete, ' +
       count(row.unattempted) + ' unattempted.';
   const facts = known(row.unverified)
-    ? ' Modules without verified comparison facts · ' + row.unverified + '.'
+    ? ' Module attempts without verified comparison facts · ' + row.unverified + '.'
     : ' Comparison coverage unavailable.';
   const changed = known(row.changed)
     ? ' Modules with changed settings across cycles · ' + row.changed + '.'
@@ -68,7 +68,9 @@ function evidence(row) {
     ', Web latencies ' + count(row.webLatencies) + '.';
   const idle = ' Web capacity windows with no requests dispatched · ' + count(row.idleWebWindows) + '.';
   const cpu = ' Reported CPU allocation gaps · ' + count(row.cpuAllocationGaps) + '.';
-  return metrics + slots + facts + changed + cpu + unresolved + idle;
+  const storage = ' Storage attempts without a verified device · ' + count(row.storageTargets) +
+    '. QD1 p99 series below 100 operations per repetition · ' + count(row.shortStorageTails) + '.';
+  return metrics + slots + facts + changed + cpu + storage + unresolved + idle;
 }
 function paper(left, right) {
   const selected = compare ? [left, right] : [left];
