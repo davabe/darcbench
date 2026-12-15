@@ -21,7 +21,7 @@ pub use interpreter::InterpreterCpu;
 
 use std::path::{Path, PathBuf};
 
-use darcbench_protocol::events::{CgroupCpuInterval, CpuTimeInterval};
+use darcbench_protocol::events::{CgroupCpuInterval, CpuTimeInterval, ProcfsReadings};
 use serde::{Deserialize, Serialize};
 
 use crate::read_into;
@@ -41,6 +41,8 @@ pub struct TelemetrySnapshot {
     pub cpu_external_busy_pct: f64,
     pub cpu_steal_pct: f64,
     pub cpu_iowait_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procfs: Option<ProcfsReadings>,
     pub load1: f64,
     pub mem_used_bytes: u64,
     pub mem_total_bytes: u64,
@@ -478,24 +480,35 @@ impl TelemetrySampler {
         snapshot.cgroup_cpu = self.sample_cgroup();
 
         // --- load / memory ------------------------------------------------
-        snapshot.load1 = if read_into("/proc/loadavg", &mut self.buffer) {
+        let load1 = if read_into("/proc/loadavg", &mut self.buffer) {
             self.buffer
                 .split_whitespace()
                 .next()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0.0)
+                .and_then(crate::platform::parse_load)
         } else {
-            0.0
+            None
         };
+        snapshot.load1 = load1.unwrap_or(0.0);
 
         // Only the four fields a snapshot carries, parsed in place. The full
         // `MemoryInfo` collector reads two extra files and allocates two owned
         // strings per `/proc/meminfo` key, which is not a per-second cost worth
         // paying for four numbers.
-        if read_into("/proc/meminfo", &mut self.buffer) {
-            let memory = crate::memory::MemoryUsage::parse(&self.buffer);
+        let memory = if read_into("/proc/meminfo", &mut self.buffer) {
+            crate::memory::MemoryUsage::parse(&self.buffer)
+        } else {
+            crate::memory::MemoryUsage::default()
+        };
+        snapshot.procfs = Some(ProcfsReadings {
+            load1: load1.is_some(),
+            memory: memory.memory_observed,
+            swap: memory.swap_observed,
+        });
+        if memory.memory_observed {
             snapshot.mem_total_bytes = memory.total_bytes;
             snapshot.mem_used_bytes = memory.used_bytes();
+        }
+        if memory.swap_observed {
             snapshot.swap_used_bytes = memory.swap_used_bytes();
         }
 

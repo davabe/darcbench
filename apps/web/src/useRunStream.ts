@@ -55,9 +55,9 @@ export interface TelemetryPoint {
   cpuSteal: number | null;
   cgroupCpus?: number;
   throttledPeriods?: number;
-  load1: number;
-  memUsed: number;
-  memTotal: number;
+  load1: number | null;
+  memUsed: number | null;
+  memTotal: number | null;
   freqMhz: number | null;
   tempC: number | null;
   criticalMarginC?: number;
@@ -252,9 +252,9 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
               throttledPeriods: event.cgroup_cpu.throttled_periods,
             }
           : {}),
-        load1: event.load1,
-        memUsed: event.mem_used_bytes,
-        memTotal: event.mem_total_bytes,
+        load1: event.procfs?.load1 === false ? null : event.load1,
+        memUsed: event.procfs?.memory === false || !event.mem_total_bytes ? null : event.mem_used_bytes,
+        memTotal: event.procfs?.memory === false || !event.mem_total_bytes ? null : event.mem_total_bytes,
         freqMhz: event.cpu_freq_mhz ?? null,
         tempC: event.cpu_temp_c ?? null,
         criticalMarginC: event.cpu_critical_margin_c,

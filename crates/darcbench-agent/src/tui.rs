@@ -270,9 +270,9 @@ struct TelemetryPoint {
     cpu_busy: Option<f64>,
     cpu_external: Option<f64>,
     cpu_steal: Option<f64>,
-    mem_used: u64,
-    mem_total: u64,
-    load1: f64,
+    /// Used and total from the same visible /proc/meminfo.
+    memory: Option<(u64, u64)>,
+    load1: Option<f64>,
     freq_mhz: Option<f64>,
     temp_c: Option<f64>,
 }
@@ -446,9 +446,13 @@ impl View {
                         && !telemetry.cpu_external_unavailable)
                         .then_some(telemetry.cpu_external_busy_pct),
                     cpu_steal: (!telemetry.cpu_unavailable).then_some(telemetry.cpu_steal_pct),
-                    mem_used: telemetry.mem_used_bytes,
-                    mem_total: telemetry.mem_total_bytes,
-                    load1: telemetry.load1,
+                    memory: (telemetry.mem_total_bytes > 0
+                        && telemetry.procfs.is_none_or(|p| p.memory))
+                    .then_some((telemetry.mem_used_bytes, telemetry.mem_total_bytes)),
+                    load1: telemetry
+                        .procfs
+                        .is_none_or(|p| p.load1)
+                        .then_some(telemetry.load1),
                     freq_mhz: telemetry.cpu_freq_mhz,
                     temp_c: telemetry.cpu_temp_c,
                 });
@@ -1079,11 +1083,9 @@ fn render_telemetry(frame: &mut Frame<'_>, area: Rect, view: &View) {
         view.telemetry.iter().map(project).collect()
     };
 
-    let mem_pct = if latest.mem_total > 0 {
-        (latest.mem_used as f64 / latest.mem_total as f64) * 100.0
-    } else {
-        0.0
-    };
+    let mem_pct = latest
+        .memory
+        .map(|(used, total)| 100.0 * used as f64 / total as f64);
 
     // Raw residuals include intervals where container work prevents
     // attribution. The watchdog reports sustained eligible episodes.
@@ -1116,25 +1118,29 @@ fn render_telemetry(frame: &mut Frame<'_>, area: Rect, view: &View) {
         ),
         telemetry_line(
             "memory",
-            &sparkline(&series(|p| p.mem_used as f64), cells),
-            &format!("{:>5.1}%", mem_pct),
+            &sparkline(
+                &series(|p| p.memory.map_or(f64::NAN, |(used, _)| used as f64)),
+                cells,
+            ),
+            &percent(mem_pct),
             palette::BLUE,
         ),
         telemetry_line(
             "load1",
-            &sparkline(&series(|p| p.load1), cells),
-            &format!("{:>6.2}", latest.load1),
+            &sparkline(&series(|p| p.load1.unwrap_or(f64::NAN)), cells),
+            &latest
+                .load1
+                .map_or_else(|| "   n/a".into(), |v| format!("{v:>6.2}")),
             palette::VIOLET,
         ),
     ];
 
     let mut trailer = vec![
-        Span::styled("  mem ", Style::default().fg(palette::DIM)),
+        Span::styled("  visible RAM ", Style::default().fg(palette::DIM)),
         Span::styled(
-            format!(
-                "{} / {}",
-                format_bytes(latest.mem_used),
-                format_bytes(latest.mem_total)
+            latest.memory.map_or_else(
+                || "n/a".into(),
+                |(used, total)| format!("{} / {}", format_bytes(used), format_bytes(total)),
             ),
             Style::default().fg(palette::FG),
         ),
@@ -1694,9 +1700,8 @@ mod tests {
                 cpu_busy: Some(88.0 + f64::from(i % 7)),
                 cpu_external: Some(0.4),
                 cpu_steal: Some(0.0),
-                mem_used: 6_012_000_000,
-                mem_total: 16_000_000_000,
-                load1: 7.5,
+                memory: Some((6_012_000_000, 16_000_000_000)),
+                load1: Some(7.5),
                 freq_mhz: Some(3600.0),
                 temp_c: Some(64.0),
             });
@@ -1728,6 +1733,23 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn an_unavailable_tick_has_no_load_or_memory_percentage() {
+        let mut view = populated();
+        let latest = view.telemetry.back_mut().unwrap();
+        latest.memory = None;
+        latest.load1 = None;
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(112, 40)).unwrap();
+        terminal.draw(|frame| render(frame, &view)).unwrap();
+        let text = as_text(terminal.backend().buffer());
+        for label in ["memory ", "load1", "visible RAM"] {
+            assert!(
+                text.lines().any(|l| l.contains(label) && l.contains("n/a")),
+                "{label}\n{text}"
+            );
+        }
     }
 
     #[test]

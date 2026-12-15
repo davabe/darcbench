@@ -179,6 +179,7 @@ export type DarcEvent =
       };
       cpu_steal_pct: number;
       cpu_iowait_pct: number;
+      procfs?: { load1: boolean; memory: boolean; swap: boolean };
       load1: number;
       mem_used_bytes: number;
       mem_total_bytes: number;

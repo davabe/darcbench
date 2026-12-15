@@ -97,6 +97,16 @@ describe('the event fold', () => {
     expect(view.uncalibrated).toBe(true);
   });
 
+  it('keeps gaps in the visible memory and load series independent', () => {
+    const missing = { load1: false, memory: false, swap: true };
+    const view = fold([
+      { ...telemetry(0), procfs: { ...missing, load1: true }, load1: 0 },
+      { ...telemetry(1), procfs: { ...missing, memory: true }, mem_used_bytes: 0 },
+    ]);
+    expect(view.telemetry[0]).toMatchObject({ load1: 0, memTotal: null, memUsed: null });
+    expect(view.latest).toMatchObject({ load1: null, memUsed: 0 });
+  });
+
   it('separates missing host counters from cgroup usage', () => {
     const view = fold([{ ...telemetry(0), cpu_unavailable: true,
       cgroup_cpu: { usage_usec: 4200, elapsed_usec: 2000, throttled_periods: 3 } }]);

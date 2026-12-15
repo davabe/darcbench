@@ -567,6 +567,10 @@ pub struct TelemetrySummary {
     pub cpu_samples: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_external_samples: Option<usize>,
+    /// Independent tick counts for load, visible memory and swap. Historical
+    /// summaries without this object cannot establish field coverage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procfs_samples: Option<ProcfsSamples>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_cpu: Option<CgroupCpuSummary>,
     pub cpu_busy_pct_mean: f64,
@@ -596,6 +600,26 @@ pub struct TelemetrySummary {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cpu_critical_margin_partial: bool,
     pub psi_cpu_some_avg10_max: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcfsSamples {
+    pub load1: usize,
+    pub memory: usize,
+    pub swap: usize,
+}
+
+impl ProcfsSamples {
+    fn collect(samples: &[darcbench_inventory::TelemetrySnapshot]) -> Option<Self> {
+        let mut counts = Self::default();
+        for sample in samples {
+            let reading = sample.procfs?;
+            counts.load1 += usize::from(reading.load1);
+            counts.memory += usize::from(reading.memory);
+            counts.swap += usize::from(reading.swap);
+        }
+        Some(counts)
+    }
 }
 
 /// Observed cgroup v2 subtree deltas. An unreadable optional counter in any
@@ -646,6 +670,19 @@ impl CgroupCpuSummary {
 }
 
 impl TelemetrySummary {
+    fn plausible_procfs(&self) -> bool {
+        let Some(counts) = self.procfs_samples else {
+            return true;
+        };
+        self.samples > 0
+            && counts.load1.max(counts.memory).max(counts.swap) <= self.samples
+            && self.load1_max.is_finite()
+            && self.load1_max >= 0.0
+            && (counts.load1 > 0 || self.load1_max == 0.0)
+            && (counts.memory > 0 || self.mem_used_bytes_max == 0)
+            && (counts.swap > 0 || self.swap_used_bytes_max == 0)
+    }
+
     /// Busy, steal and I/O wait are disjoint shares over the same CPU
     /// intervals. Residual load uses a subset of those intervals and only
     /// has a maximum. It may exceed the mean busy share.
@@ -682,8 +719,7 @@ impl TelemetrySummary {
         // `/proc/stat`. A failed read leaves placeholder zeroes in the snapshot,
         // and averaging those in would report a machine as quieter than it was
         // observed to be - on the same figures that justify a degraded verdict.
-        // Everything else in a snapshot comes from its own file and is
-        // unaffected, so only these four are filtered.
+        // Load, memory and swap each have independent coverage.
         let cpu: Vec<&darcbench_inventory::TelemetrySnapshot> =
             samples.iter().filter(|s| !s.cpu_unavailable).collect();
         // Both fold to 0.0 rather than to the identity when no tick was
@@ -701,15 +737,12 @@ impl TelemetrySummary {
             cpu.iter().map(|s| f(s)).fold(0.0_f64, f64::max)
         };
 
-        let max = |f: fn(&darcbench_inventory::TelemetrySnapshot) -> f64| -> f64 {
-            samples.iter().map(f).fold(f64::NEG_INFINITY, f64::max)
-        };
-
         Self {
             samples: samples.len(),
             cycle_windows: Vec::new(),
             cpu_samples: Some(cpu.len()),
             cpu_external_samples: Some(cpu.iter().filter(|s| !s.cpu_external_unavailable).count()),
+            procfs_samples: ProcfsSamples::collect(samples),
             cgroup_cpu: CgroupCpuSummary::collect(samples),
             cpu_busy_pct_mean: cpu_mean(|s| s.cpu_busy_pct),
             cpu_external_busy_pct_max: cpu_max(|s| {
@@ -722,9 +755,24 @@ impl TelemetrySummary {
             cpu_steal_pct_max: cpu_max(|s| s.cpu_steal_pct),
             cpu_steal_pct_mean: cpu_mean(|s| s.cpu_steal_pct),
             cpu_iowait_pct_mean: cpu_mean(|s| s.cpu_iowait_pct),
-            load1_max: max(|s| s.load1),
-            mem_used_bytes_max: samples.iter().map(|s| s.mem_used_bytes).max().unwrap_or(0),
-            swap_used_bytes_max: samples.iter().map(|s| s.swap_used_bytes).max().unwrap_or(0),
+            load1_max: samples
+                .iter()
+                .filter(|s| s.procfs.is_none_or(|r| r.load1))
+                .map(|s| s.load1)
+                .reduce(f64::max)
+                .unwrap_or(0.0),
+            mem_used_bytes_max: samples
+                .iter()
+                .filter(|s| s.procfs.is_none_or(|r| r.memory))
+                .map(|s| s.mem_used_bytes)
+                .max()
+                .unwrap_or(0),
+            swap_used_bytes_max: samples
+                .iter()
+                .filter(|s| s.procfs.is_none_or(|r| r.swap))
+                .map(|s| s.swap_used_bytes)
+                .max()
+                .unwrap_or(0),
             cpu_freq_mhz_first: samples.first().and_then(|s| s.cpu_freq_mhz),
             cpu_freq_mhz_last: samples.last().and_then(|s| s.cpu_freq_mhz),
             cpu_temp_c_max: samples
@@ -852,7 +900,8 @@ impl Bundle {
     pub fn telemetry_consistent(&self) -> bool {
         let t = &self.telemetry;
         let current = self.run.workload_profile.is_some();
-        if (current && !t.plausible_cpu())
+        if !t.plausible_procfs()
+            || (current && !t.plausible_cpu())
             || (current
                 && self.run.state == RunState::Completed
                 && t.cpu_critical_margin_c_min
@@ -1409,6 +1458,59 @@ mod tests {
             });
             assert_eq!(b.telemetry_consistent(), valid, "{elapsed_usec}");
         }
+    }
+
+    #[test]
+    fn system_peaks_need_readings_for_their_own_field() {
+        use darcbench_inventory::TelemetrySnapshot;
+        use darcbench_protocol::events::ProcfsReadings;
+        let mut b = crate::evidence::io_tests::endurance_bundle(2);
+        let windows = std::mem::take(&mut b.telemetry.cycle_windows);
+        b.telemetry = TelemetrySummary::from_samples(&[
+            TelemetrySnapshot {
+                procfs: Some(ProcfsReadings {
+                    load1: true,
+                    memory: false,
+                    swap: false,
+                }),
+                load1: 1.25,
+                ..Default::default()
+            },
+            TelemetrySnapshot {
+                procfs: Some(ProcfsReadings {
+                    load1: false,
+                    memory: false,
+                    swap: true,
+                }),
+                swap_used_bytes: 2048,
+                ..Default::default()
+            },
+        ]);
+        b.telemetry.cycle_windows = windows;
+        let counts = b.telemetry.procfs_samples.unwrap();
+        assert_eq!(
+            counts,
+            ProcfsSamples {
+                load1: 1,
+                memory: 0,
+                swap: 1
+            }
+        );
+        assert!(b.telemetry_consistent());
+        for invalid in [
+            ProcfsSamples { load1: 0, ..counts },
+            ProcfsSamples { swap: 0, ..counts },
+            ProcfsSamples {
+                memory: 3,
+                ..counts
+            },
+        ] {
+            b.telemetry.procfs_samples = Some(invalid);
+            assert!(!b.telemetry_consistent());
+        }
+        b.telemetry.procfs_samples = Some(counts);
+        b.telemetry.mem_used_bytes_max = 1024;
+        assert!(!b.telemetry_consistent());
     }
 
     #[test]

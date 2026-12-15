@@ -152,12 +152,11 @@ impl Platform {
             .and_then(|s| {
                 let mut parts = s.split_whitespace();
                 Some((
-                    parts.next()?.parse().ok()?,
-                    parts.next()?.parse().ok()?,
-                    parts.next()?.parse().ok()?,
+                    parse_load(parts.next()?),
+                    parse_load(parts.next()?),
+                    parse_load(parts.next()?),
                 ))
             })
-            .map(|(a, b, c): (f64, f64, f64)| (Some(a), Some(b), Some(c)))
             .unwrap_or((None, None, None));
 
         let uptime_seconds = read_file("/proc/uptime")
@@ -226,6 +225,13 @@ impl Platform {
             self.cgroup_mem_available_bytes.value(),
         )
     }
+}
+
+pub(crate) fn parse_load(field: &str) -> Option<f64> {
+    field
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 /// Re-read host and cgroup headroom immediately before a large allocation.
@@ -477,6 +483,15 @@ mod tests {
         let p = Platform::collect(&mut gaps);
         let json = serde_json::to_value(&p).expect("ser");
         assert_eq!(json["hostname"], crate::redact::REDACTED);
+    }
+
+    #[test]
+    fn load_requires_a_finite_nonnegative_reading() {
+        assert_eq!(parse_load("0.00"), Some(0.0));
+        assert_eq!(parse_load("1.25"), Some(1.25));
+        for invalid in ["", "-1", "NaN", "inf", "1e999", "1KB"] {
+            assert_eq!(parse_load(invalid), None);
+        }
     }
 
     #[test]

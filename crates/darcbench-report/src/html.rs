@@ -60,6 +60,16 @@ fn state_class(state: ResultState) -> &'static str {
     }
 }
 
+fn size(bytes: u64) -> String {
+    if bytes > 0 && bytes.is_multiple_of(1 << 20) {
+        format!("{} MiB", bytes >> 20)
+    } else if bytes > 0 && bytes.is_multiple_of(1024) {
+        format!("{} KiB", bytes >> 10)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Renders a complete, printable HTML report.
 pub fn render(bundle: &Bundle) -> String {
     let mut html = String::with_capacity(16 * 1024);
@@ -603,9 +613,15 @@ pub fn render(bundle: &Bundle) -> String {
             return "unavailable".to_string();
         }
         match count {
-            Some(n) if n < t.samples => format!("{value} ({n} valid ticks)"),
+            Some(n) if n < t.samples => format!("{value} ({n}/{} ticks)", t.samples),
             _ => value,
         }
+    };
+    let procfs = |count: Option<usize>, value: String| {
+        if t.samples > 0 && count.is_none() {
+            return format!("{value} (coverage unknown)");
+        }
+        available(count, value)
     };
     let cgroup = t.cgroup_cpu.as_ref().filter(|group| group.elapsed_usec > 0).map(|group| {
         let periods = match (group.throttled_periods, group.periods) {
@@ -626,8 +642,9 @@ pub fn render(bundle: &Bundle) -> String {
         <tr><th>Mean / peak CPU steal</th><td>{steal}</td></tr>
         <tr><th>Mean I/O wait</th><td>{iowait}</td></tr>
         {cgroup}
-        <tr><th>Peak load1</th><td>{load:.2}</td></tr>
-        <tr><th>Peak swap used</th><td>{swap} MiB</td></tr>
+        <tr><th>Peak load1</th><td>{load}</td></tr>
+        <tr><th>Peak visible memory used</th><td>{memory}</td></tr>
+        <tr><th>Peak visible swap used</th><td>{swap}</td></tr>
         <tr><th>Reported CPU frequency drift</th><td>{drift}</td></tr>
         <tr><th>Peak CPU temperature</th><td>{temp}</td></tr>
         <tr><th>Minimum CPU thermal margin</th><td>{margin}</td></tr>
@@ -658,8 +675,9 @@ pub fn render(bundle: &Bundle) -> String {
             format!("{:.2}% / {:.2}%", t.cpu_steal_pct_mean, t.cpu_steal_pct_max)
         ),
         iowait = available(t.cpu_samples, format!("{:.2}%", t.cpu_iowait_pct_mean)),
-        load = t.load1_max,
-        swap = t.swap_used_bytes_max / (1024 * 1024),
+        load = procfs(t.procfs_samples.map(|c| c.load1), format!("{:.2}", t.load1_max)),
+        memory = procfs(t.procfs_samples.map(|c| c.memory), size(t.mem_used_bytes_max)),
+        swap = procfs(t.procfs_samples.map(|c| c.swap), size(t.swap_used_bytes_max)),
         drift = t
             .frequency_drop()
             .map(|d| format!("{:+.1}% from first to last observation", -d * 100.0))
@@ -817,15 +835,6 @@ fn render_memory_plan(html: &mut String, report: &crate::PerformanceDiagnostics)
         <th>Largest L2</th><th>L2 per worker</th><th>Probe</th><th>Cache check</th>
         </tr></thead><tbody>"#,
     );
-    let size = |bytes: u64| {
-        if bytes > 0 && bytes.is_multiple_of(1 << 20) {
-            format!("{} MiB", bytes >> 20)
-        } else if bytes > 0 && bytes.is_multiple_of(1024) {
-            format!("{} KiB", bytes >> 10)
-        } else {
-            format!("{bytes} B")
-        }
-    };
     for (cycle, plan) in plans {
         html.push_str(&format!(
             "<tr><th>{cycle}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td>",
@@ -1379,6 +1388,28 @@ mod tests {
             reason: "unreadable controller".into(),
         });
         assert!(render(&b).contains("cgroup CPU limit</th><td>unresolved"));
+    }
+
+    #[test]
+    fn system_peaks_separate_no_samples_legacy_partial_and_measured_zeroes() {
+        let mut b = bundle();
+        let html = render(&b);
+        for label in ["load1", "visible memory used", "visible swap used"] {
+            assert!(html.contains(&format!("Peak {label}</th><td>unavailable</td>")));
+        }
+        b.telemetry.samples = 2;
+        assert!(render(&b).contains("Peak load1</th><td>0.00 (coverage unknown)"));
+        b.telemetry.procfs_samples = Some(crate::bundle::ProcfsSamples {
+            load1: 2,
+            memory: 0,
+            swap: 1,
+        });
+        let html = render(&b);
+        assert!(html.contains("Peak load1</th><td>0.00</td>"));
+        assert!(html.contains("Peak visible memory used</th><td>unavailable"));
+        assert!(html.contains("Peak visible swap used</th><td>0 B (1/2 ticks)"));
+        b.telemetry.swap_used_bytes_max = 4096;
+        assert!(render(&b).contains("Peak visible swap used</th><td>4 KiB"));
     }
 
     #[test]

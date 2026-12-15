@@ -309,7 +309,7 @@ function Sparkline({ points, max }: { points: (number | null)[]; max: number }) 
   );
 }
 
-const gib = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
+const gib = (bytes: number) => bytes > 0 && bytes < 0.05 * 1024 ** 3 ? '<0.1' : (bytes / 1024 ** 3).toFixed(1);
 
 export function Telemetry({
   latest,
@@ -364,13 +364,13 @@ export function Telemetry({
         )}
         <div className="tile">
           <div className="tile-label">Load 1m</div>
-          <div className="tile-value">{latest ? latest.load1.toFixed(2) : '—'}</div>
-          <Sparkline points={history.map((p) => p.load1)} max={Math.max(4, ...history.map((p) => p.load1))} />
+          <div className="tile-value">{latest?.load1 != null ? latest.load1.toFixed(2) : '—'}</div>
+          <Sparkline points={history.map((p) => p.load1)} max={Math.max(4, ...history.map((p) => p.load1 ?? 0))} />
         </div>
         <div className="tile">
-          <div className="tile-label">Memory</div>
-          <div className="tile-value">{latest ? `${gib(latest.memUsed)} GiB` : '—'}</div>
-          {latest && <div className="muted">of {gib(latest.memTotal)} GiB</div>}
+          <div className="tile-label">Visible memory used</div>
+          <div className="tile-value">{latest?.memUsed != null ? `${gib(latest.memUsed)} GiB` : '—'}</div>
+          {latest?.memTotal != null && <div className="muted">of {gib(latest.memTotal)} GiB in /proc/meminfo</div>}
         </div>
         <div className="tile">
           <div className="tile-label">CPU clock</div>

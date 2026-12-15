@@ -216,6 +216,15 @@ pub struct ModuleSampleEvent {
     pub module_progress: f64,
 }
 
+/// Which Linux system readings are usable on one tick. Historical streams
+/// omit this object, so their coverage is unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcfsReadings {
+    pub load1: bool,
+    pub memory: bool,
+    pub swap: bool,
+}
+
 /// Low-rate system telemetry sampled *while* a module runs.
 ///
 /// Sampling rate is deliberately capped (default 1 Hz) because the observer is
@@ -250,6 +259,8 @@ pub struct TelemetryEvent {
     /// Percentage of CPU time stolen by the hypervisor, `[0, 100]`.
     pub cpu_steal_pct: f64,
     pub cpu_iowait_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub procfs: Option<ProcfsReadings>,
     pub load1: f64,
     pub mem_used_bytes: u64,
     pub mem_total_bytes: u64,

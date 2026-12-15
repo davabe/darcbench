@@ -66,7 +66,8 @@
   }
 
   function gib(bytes) {
-    if (!bytes) { return "—"; }
+    if (bytes == null || !isFinite(bytes) || bytes < 0) { return "—"; }
+    if (bytes > 0 && bytes < 0.05 * 1073741824) { return "<0.1 GiB"; }
     return (bytes / 1073741824).toFixed(1) + " GiB";
   }
 
@@ -322,8 +323,9 @@
         setText("t-external", event.cpu_unavailable || event.cpu_external_unavailable
           ? "—" : fmt(event.cpu_external_busy_pct, 1) + " %");
         setText("t-steal", event.cpu_unavailable ? "—" : fmt(event.cpu_steal_pct, 2) + " %");
-        setText("t-load", fmt(event.load1, 2));
-        setText("t-mem", gib(event.mem_used_bytes) + " / " + gib(event.mem_total_bytes));
+        setText("t-load", event.procfs && !event.procfs.load1 ? "—" : fmt(event.load1, 2));
+        setText("t-mem", !event.mem_total_bytes || (event.procfs && !event.procfs.memory)
+          ? "—" : gib(event.mem_used_bytes) + " / " + gib(event.mem_total_bytes));
         setText("t-freq", event.cpu_freq_mhz ? fmt(event.cpu_freq_mhz, 0) + " MHz" : "n/a");
         break;
 

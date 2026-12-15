@@ -186,7 +186,7 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
     return plans;
   }
 
-  it('preserves unavailable CPU readings separately from a valid zero residual', async () => {
+  it('keeps missing CPU, memory and load separate from real zeroes', async () => {
     await setup({ active: true });
     await waitFor(() => expect(streams.length).toBeGreaterThan(0));
     const show = (data: ReturnType<typeof telemetry>) => {
@@ -207,6 +207,16 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
     expect(value('Residual CPU')).toBe('—');
     show(telemetry(2, 45));
     await waitFor(() => expect(value('Residual CPU')).toBe('0.0%'));
+    show({ ...telemetry(3), load1: 0, mem_total_bytes: 0, mem_used_bytes: 0,
+      procfs: { load1: false, memory: false, swap: true } });
+    await waitFor(() => expect(value('Load 1m')).toBe('—'));
+    expect(value('Visible memory used')).toBe('—');
+    show({ ...telemetry(4), load1: 0, mem_total_bytes: 2 ** 30, mem_used_bytes: 0,
+      procfs: { load1: true, memory: true, swap: false } });
+    await waitFor(() => expect(value('Load 1m')).toBe('0.00'));
+    expect(value('Visible memory used')).toMatch(/^0\.0GiB/);
+    show({ ...telemetry(5), mem_total_bytes: 2 ** 30, mem_used_bytes: 4096 });
+    await waitFor(() => expect(value('Visible memory used')).toMatch(/^<0\.1GiB/));
   });
 
   const warning: PreflightCompleted = {

@@ -105,26 +105,42 @@ pub struct MemoryUsage {
     pub available_bytes: u64,
     pub swap_total_bytes: u64,
     pub swap_free_bytes: u64,
+    /// A complete, unambiguous pair with a positive total and usable units.
+    pub memory_observed: bool,
+    /// A machine with no swap can legitimately report two zeroes.
+    pub swap_observed: bool,
 }
 
 impl MemoryUsage {
     /// Parses the fields of interest out of `/proc/meminfo` contents.
     pub fn parse(meminfo: &str) -> Self {
-        let mut out = Self::default();
+        let mut fields = [None; 4];
+        let mut seen = [false; 4];
         for line in meminfo.lines() {
             let Some((key, value)) = line.split_once(':') else {
                 continue;
             };
-            let slot = match key {
-                "MemTotal" => &mut out.total_bytes,
-                "MemAvailable" => &mut out.available_bytes,
-                "SwapTotal" => &mut out.swap_total_bytes,
-                "SwapFree" => &mut out.swap_free_bytes,
+            let i = match key {
+                "MemTotal" => 0,
+                "MemAvailable" => 1,
+                "SwapTotal" => 2,
+                "SwapFree" => 3,
                 _ => continue,
             };
-            *slot = kib_bytes(value).unwrap_or(0);
+            // A duplicate cannot repair a malformed or inconsistent first
+            // reading. Also leave zero headroom for the allocation guard.
+            fields[i] = if seen[i] { None } else { kib_bytes(value) };
+            seen[i] = true;
         }
-        out
+        let [total, available, swap, free] = fields;
+        Self {
+            total_bytes: total.unwrap_or(0),
+            available_bytes: available.unwrap_or(0),
+            swap_total_bytes: swap.unwrap_or(0),
+            swap_free_bytes: free.unwrap_or(0),
+            memory_observed: matches!((total, available), (Some(t), Some(a)) if t > 0 && a <= t),
+            swap_observed: matches!((swap, free), (Some(t), Some(f)) if f <= t),
+        }
     }
 
     pub fn used_bytes(&self) -> u64 {
@@ -179,6 +195,31 @@ mod tests {
         assert_eq!(usage.available_bytes, 8_000_000 * 1024);
         assert_eq!(usage.used_bytes(), (16_266_152 - 8_000_000) * 1024);
         assert_eq!(usage.swap_used_bytes(), 0);
+    }
+
+    #[test]
+    fn memory_and_swap_have_independent_observation_pairs() {
+        let valid = "MemTotal: 128 kB\nMemAvailable: 0 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB";
+        let observed = MemoryUsage::parse(valid);
+        assert!(observed.memory_observed && observed.swap_observed);
+        assert_eq!(observed.used_bytes(), 128 * 1024);
+        assert_eq!(observed.swap_used_bytes(), 0);
+        for value in ["", "0 MB", "129 kB", "12 kB\nMemAvailable: 8 kB"] {
+            let parsed = MemoryUsage::parse(
+                &valid.replace("MemAvailable: 0 kB", &format!("MemAvailable: {value}")),
+            );
+            assert!(!parsed.memory_observed && parsed.swap_observed);
+            assert_eq!(
+                checked_headroom(parsed.total_bytes, parsed.available_bytes),
+                0
+            );
+        }
+        for value in ["", "0", "1 kB", "0 kB\nSwapFree: 0 kB"] {
+            let parsed =
+                MemoryUsage::parse(&valid.replace("SwapFree: 0 kB", &format!("SwapFree: {value}")));
+            assert!(parsed.memory_observed && !parsed.swap_observed);
+        }
+        assert!(!MemoryUsage::parse("MemTotal: 0 kB\nMemAvailable: 0 kB").memory_observed);
     }
 
     #[test]

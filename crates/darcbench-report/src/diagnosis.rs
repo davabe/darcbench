@@ -384,6 +384,7 @@ mod tests {
             cpu_external_busy_pct: 0.0,
             cpu_steal_pct: steal,
             cpu_iowait_pct: 0.0,
+            procfs: None,
             load1: 4.0,
             mem_used_bytes: 0,
             mem_total_bytes: 0,

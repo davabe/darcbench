@@ -231,12 +231,26 @@ fn valid_cpu_time(sample: &TelemetrySnapshot) -> bool {
 /// baseline on a tick that did not itself supply a percentage.
 fn valid_counter_intervals(samples: &[TelemetrySnapshot]) -> bool {
     let mut missed = 0u32;
+    let has_procfs = samples.first().is_some_and(|s| s.procfs.is_some());
     // Legacy streams omit every interval. Once a clock is supplied it
     // must account for every available residual in the same stream.
     let hz = samples
         .iter()
         .find_map(|s| s.cpu_time.map(|t| t.ticks_per_second));
     for sample in samples {
+        if sample.procfs.is_some() != has_procfs {
+            return false;
+        }
+        if let Some(observed) = sample.procfs {
+            if !sample.load1.is_finite()
+                || sample.load1 < 0.0
+                || (!observed.load1 && sample.load1 != 0.0)
+                || observed.memory != (sample.mem_total_bytes > 0)
+                || (!observed.swap && sample.swap_used_bytes != 0)
+            {
+                return false;
+            }
+        }
         if hz.is_some()
             && (!valid_cpu_time(sample)
                 || sample
@@ -989,6 +1003,72 @@ mod tests {
         PreflightFinding, ReportGenerated, RiskClass, RunCreated, Severity,
     };
     use darcbench_scoring::ScoringModel;
+
+    #[test]
+    fn signed_replay_distinguishes_missing_procfs_fields_from_observed_zeroes() {
+        use darcbench_protocol::events::ProcfsReadings;
+        let zero = TelemetrySnapshot {
+            procfs: Some(ProcfsReadings {
+                load1: true,
+                memory: true,
+                swap: true,
+            }),
+            mem_total_bytes: 1024,
+            ..Default::default()
+        };
+        let missing = TelemetrySnapshot {
+            procfs: Some(ProcfsReadings::default()),
+            ..Default::default()
+        };
+        let replay = |second: TelemetrySnapshot| {
+            let mut b = endurance_bundle(2);
+            b.telemetry.cycle_windows[0].end = 2;
+            b.telemetry.cycle_windows[1].start = 2;
+            b.telemetry.cycle_windows[1].end = 2;
+            signed_replay_with(b, &[preflight()], |events| {
+                events.splice(
+                    7..7,
+                    [zero.clone(), second].into_iter().map(|sample| {
+                        (
+                            0,
+                            Event::ModuleTelemetry(
+                                serde_json::from_value(serde_json::to_value(sample).unwrap())
+                                    .unwrap(),
+                            ),
+                        )
+                    }),
+                );
+            })
+            .map(|_| ())
+        };
+        replay(missing.clone()).unwrap();
+        replay(zero.clone()).unwrap();
+        for invalid in [
+            TelemetrySnapshot::default(),
+            TelemetrySnapshot {
+                load1: 0.1,
+                ..missing.clone()
+            },
+            TelemetrySnapshot {
+                load1: -0.1,
+                ..zero.clone()
+            },
+            TelemetrySnapshot {
+                mem_total_bytes: 1024,
+                ..missing.clone()
+            },
+            TelemetrySnapshot {
+                mem_total_bytes: 0,
+                ..zero.clone()
+            },
+            TelemetrySnapshot {
+                swap_used_bytes: 1,
+                ..missing.clone()
+            },
+        ] {
+            assert_eq!(replay(invalid), Err(LogError::Telemetry));
+        }
+    }
 
     #[test]
     fn a_consistent_mean_cannot_hide_an_impossible_cpu_reading() {

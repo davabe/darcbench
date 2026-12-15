@@ -280,6 +280,19 @@ for k in ['run.created','run.preflight.completed','module.started','module.sampl
 assert lines[-1]['type']=='run.completed', 'log must end with run.completed, ended with '+lines[-1]['type']
 "
 
+pycheck "load, memory and swap peaks reproduce from independently available ticks" "
+import json
+summary=json.load(open('$RUN_DIR/bundle.json'))['telemetry']
+ticks=[e for e in map(json.loads,open('$RUN_DIR/events.ndjson')) if e['type']=='module.telemetry']
+assert ticks and len(ticks)==summary['samples']
+for field,key in [('load1','load1'),('memory','mem_used_bytes'),('swap','swap_used_bytes')]:
+    valid=[e[key] for e in ticks if e['procfs'][field]]
+    assert summary['procfs_samples'][field]==len(valid)
+    assert summary[key+'_max']==max(valid,default=0)
+    assert all(e[key]==0 for e in ticks if not e['procfs'][field])
+assert all(e['procfs']['memory']==(e['mem_total_bytes']>0) for e in ticks)
+"
+
 pycheck "CPU counters independently reproduce machine and residual shares" "
 import json, math, os
 events=[json.loads(l) for l in open('$RUN_DIR/events.ndjson')]
