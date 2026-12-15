@@ -1,4 +1,4 @@
-//! Check the source JSON before making claims about a typed bundle.
+//! Check source JSON before making claims about a typed bundle or event.
 //!
 //! Deserializing alone can lose unknown members, duplicated map entries,
 //! defaulted fields and values normalized by a type's serializer. Parsing
@@ -10,7 +10,7 @@ use std::io::{self, Write};
 use darcbench_protocol::ModuleResult;
 use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use serde_json::{Number, Value};
+use serde_json::{Map, Number, Value};
 
 use crate::Bundle;
 
@@ -38,6 +38,78 @@ impl Bundle {
             input.end()
         })?;
         Ok(bundle)
+    }
+}
+
+/// Event digests cover the full JSON tree, including fields that an older
+/// or newer envelope type may omit. Preserve it while decoding each key once.
+pub(crate) fn event_value(bytes: &[u8]) -> serde_json::Result<Value> {
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let value = EventValue.deserialize(&mut decoder)?;
+    decoder.end()?;
+    Ok(value)
+}
+
+struct EventValue;
+
+impl<'de> DeserializeSeed<'de> for EventValue {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, input: D) -> Result<Value, D::Error> {
+        input.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for EventValue {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON event with unique object keys")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+        let mut fields = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let serde_json::map::Entry::Vacant(slot) = fields.entry(key) else {
+                return Err(M::Error::custom("duplicate event field"));
+            };
+            slot.insert(map.next_value_seed(EventValue)?);
+        }
+        Ok(Value::Object(fields))
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Value, S::Error> {
+        let mut values = Vec::new();
+        while let Some(item) = seq.next_element_seed(EventValue)? {
+            values.push(item);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_f64<E: Error>(self, v: f64) -> Result<Value, E> {
+        Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("non-finite event number"))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
     }
 }
 
@@ -166,6 +238,29 @@ mod tests {
         let changed = ORIGINAL.replacen(old, new, 1);
         assert_ne!(changed, ORIGINAL);
         changed
+    }
+
+    #[test]
+    fn event_json_preserves_wire_types_and_rejects_ambiguous_members() {
+        let raw = br#"{"a":[null,true,false,"x\u0061",-9223372036854775808,18446744073709551615,-0.0,2.13e+11],"extra":{"n":2}}"#;
+        let value = event_value(raw).expect("valid JSON");
+        let expected: Value = serde_json::from_slice(raw).expect("ordinary JSON");
+        assert_eq!(
+            serde_json::to_vec(&value).ok(),
+            serde_json::to_vec(&expected).ok()
+        );
+        assert_eq!(
+            value["a"][6].as_f64().map(f64::to_bits),
+            Some((-0.0f64).to_bits())
+        );
+        for invalid in [
+            r#"{"future":[{"a":0,"\u0061":1}]}"#,
+            r#"{"a":{},"a":{}}"#,
+            r#"{"a":1}{}"#,
+            r#"{"a":1e999}"#,
+        ] {
+            assert!(event_value(invalid.as_bytes()).is_err());
+        }
     }
 
     #[test]

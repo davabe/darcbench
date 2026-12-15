@@ -11,9 +11,14 @@ use darcbench_protocol::events::{
 use darcbench_protocol::metrics::ModuleStatus;
 use darcbench_protocol::{Profile, RunState};
 use sha2::{Digest, Sha256};
+use std::io::{BufRead, Read};
 
 use crate::evidence::stream;
 use crate::{bundle::COMPARABILITY_CONTEXT_KEY, Bundle, TelemetrySummary};
+
+// A corrupt stream without a newline must not consume the entire log in
+// one allocation. This applies per envelope, independently of run duration.
+const MAX_EVENT_BYTES: usize = 16 << 20;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum LogError {
@@ -23,6 +28,8 @@ pub enum LogError {
     Read(usize),
     #[error("invalid event at line {0}")]
     Event(usize),
+    #[error("event exceeds the 16 MiB verification limit at line {0}")]
+    TooLarge(usize),
     #[error("event count differs from the declared prefix and two notifications")]
     Count,
     #[error("event digest differs from the signed prefix")]
@@ -103,6 +110,8 @@ fn check_stream(
     loop {
         line.clear();
         if reader
+            .by_ref()
+            .take(MAX_EVENT_BYTES as u64 + 2)
             .read_until(b'\n', &mut line)
             .map_err(|_| LogError::Read(count + 1))?
             == 0
@@ -114,10 +123,15 @@ fn check_stream(
             return Err(LogError::Count);
         }
         count += 1;
+        let json = line.strip_suffix(b"\n").unwrap_or(&line);
+        let json = json.strip_suffix(b"\r").unwrap_or(json);
+        if json.len() > MAX_EVENT_BYTES {
+            return Err(LogError::TooLarge(count));
+        }
         let invalid = |_| LogError::Event(count);
         // Hash every field on the wire before projecting into today's typed
         // event. Unknown or historically omitted fields matter to the digest.
-        let value: serde_json::Value = serde_json::from_slice(&line).map_err(invalid)?;
+        let value = crate::input::event_value(&line).map_err(invalid)?;
         if i < prefix {
             encoded.clear();
             serde_json::to_writer(&mut encoded, &value).map_err(invalid)?;
@@ -1681,6 +1695,53 @@ mod tests {
             signed_replay(b, &[check]).map(|_| ()),
             Err(LogError::Preflight)
         );
+    }
+
+    #[test]
+    fn duplicate_keys_do_not_replay_as_the_original_event() {
+        let (bundle, raw) = signed_stream(endurance_bundle(2), &[preflight()], |_| {});
+        let original = verify_reader(&bundle, raw.as_bytes()).unwrap();
+        let spaced = raw
+            .lines()
+            .map(|row| format!(" {row} \n"))
+            .collect::<String>();
+        assert_eq!(verify_reader(&bundle, spaced.as_bytes()).unwrap(), original);
+        let rows: Vec<_> = raw.lines().collect();
+        let last = rows.len() - 1;
+        for (i, key, injected) in [
+            (0, r#""seq":"#, r#""seq":90,"seq":"#),
+            (0, r#""seq":"#, r#""s\u0065q":90,"seq":"#),
+            (0, r#""id":"#, r#""id":"other","id":"#),
+            (last - 1, r#""seq":"#, r#""seq":90,"seq":"#),
+            (last, r#""seq":"#, r#""seq":90,"seq":"#),
+        ] {
+            let old = rows[i];
+            let new = old.replacen(key, injected, 1);
+            assert_ne!(new, old);
+            let mut changed = rows.clone();
+            changed[i] = &new;
+            let changed = changed.join("\n");
+            assert_eq!(
+                verify_reader(&bundle, changed.as_bytes()),
+                Err(LogError::Event(i + 1))
+            );
+            assert_eq!(
+                verify(&bundle, &changed).unwrap_err(),
+                LogError::Event(i + 1)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unterminated_event_cannot_buffer_an_entire_stream() {
+        let (bundle, _) = signed_stream(endurance_bundle(2), &[preflight()], |_| {});
+        let mut reader =
+            std::io::BufReader::new(std::io::repeat(b' ').take(MAX_EVENT_BYTES as u64 * 2));
+        assert_eq!(
+            verify_reader(&bundle, &mut reader),
+            Err(LogError::TooLarge(1))
+        );
+        assert!(reader.get_ref().limit() > 0);
     }
 
     #[test]
