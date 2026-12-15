@@ -64,7 +64,7 @@ fn read_bundle(path: &Path) -> Result<Bundle, Rejection> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err(Rejection::TooLarge);
     }
-    serde_json::from_slice(&bytes).map_err(|_| Rejection::Malformed)
+    Bundle::from_json(&bytes).map_err(|_| Rejection::Malformed)
 }
 
 fn main() -> io::Result<ExitCode> {

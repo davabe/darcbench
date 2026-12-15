@@ -1243,7 +1243,7 @@ impl RunIndex {
             }
             match std::fs::read(&path)
                 .ok()
-                .and_then(|raw| serde_json::from_slice::<Bundle>(&raw).ok())
+                .and_then(|raw| Bundle::from_json(&raw).ok())
             {
                 Some(bundle) if bundle.run.run_id.as_str() == run_id => {
                     self.record_with_source(&bundle, Some(&path))?;

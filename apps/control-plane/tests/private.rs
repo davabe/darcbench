@@ -38,6 +38,7 @@ fn private_history() {
         .arg("-I")
         .arg("tests/private.py")
         .env("DARC_CONTROL", env!("CARGO_BIN_EXE_darcbench-control"))
+        .env("DARC_RESCORE", env!("CARGO_BIN_EXE_darcbench-rescore"))
         .status()
         .expect("python");
     assert!(status.success());

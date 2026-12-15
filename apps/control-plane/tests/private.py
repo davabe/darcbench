@@ -164,6 +164,19 @@ try:
     request(key, "storage", status=403)
     empty = {"limit_bytes": limit, "reserved_bytes": 0, "committed_bytes": 0,
              "available_bytes": limit}
+    # A field lost in typed deserialization must never reach an upload or a
+    # rescore. Keep the following original in the batch to check its ordinal.
+    extra = json.loads((root / "small").read_bytes())
+    extra["meta"]["annotation"] = "unsigned"
+    changed = root / "extra-field"
+    changed.write_text(json.dumps(extra))
+    execute(agent, "--home", root / "agent", "connect", "upload", "--socket", sock,
+            changed, token=key, ok=False)
+    batch = subprocess.run([os.environ["DARC_RESCORE"], changed, root / "small"],
+                           capture_output=True, timeout=20)
+    rejected, known = map(json.loads, batch.stdout.splitlines())
+    assert batch.returncode == 3 and rejected["error"]["code"] == "malformed"
+    assert known["input"] == 2 and known["status"] == "rescored"
     assert request(reader["token"], "storage") == empty
     second = execute(agent, "--home", root/"wrong", "connect", "identity")
     grant = request(owner, "invites", "POST", {"name": "second", "public_key": second["public_key"]})

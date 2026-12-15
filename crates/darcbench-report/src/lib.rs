@@ -20,6 +20,7 @@ pub mod diagnosis;
 pub mod event_log;
 mod evidence;
 pub mod html;
+mod input;
 pub mod measurement;
 pub mod reliability;
 pub mod score_notes;

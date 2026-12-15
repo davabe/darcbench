@@ -143,7 +143,7 @@ pub(crate) fn read_file(runs: &Path, id: &RunId, name: &str) -> io::Result<Vec<u
 
 pub(crate) fn read_bundle(runs: &Path, id: &RunId) -> io::Result<Bundle> {
     let raw = read_file(runs, id, "bundle.json")?;
-    let bundle: Bundle = serde_json::from_slice(&raw)?;
+    let bundle = Bundle::from_json(&raw)?;
     if &bundle.run.run_id != id {
         return Err(invalid(format!("run id does not match directory {id}")));
     }

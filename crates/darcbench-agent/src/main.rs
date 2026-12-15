@@ -1496,9 +1496,8 @@ fn verify(
     path: &std::path::Path,
     events: Option<&std::path::Path>,
 ) -> Result<i32> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("could not read {}", path.display()))?;
-    let bundle: darcbench_report::Bundle = serde_json::from_str(&raw)
+    let raw = std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+    let bundle = darcbench_report::Bundle::from_json(&raw)
         .with_context(|| format!("{} is not a valid bundle", path.display()))?;
 
     drop(raw);

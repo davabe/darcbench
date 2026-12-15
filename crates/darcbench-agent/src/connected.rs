@@ -131,7 +131,8 @@ pub(crate) async fn run(action: Action, home: &Path) -> Result<Value> {
                 data.len() <= MAX_LOCAL_JSON,
                 "bundle exceeds the local input limit"
             );
-            let bundle: Bundle = serde_json::from_slice(&data)?;
+            let bundle = Bundle::from_json(&data)?;
+            drop(data);
             bundle.verify_signature()?;
             ensure!(
                 bundle
@@ -140,8 +141,8 @@ pub(crate) async fn run(action: Action, home: &Path) -> Result<Value> {
                     .is_some_and(|s| s.public_key == key.public_key_b64()),
                 "bundle belongs to a different installation"
             );
-            // Never transmit arbitrary input bytes. Re-serialisation drops
-            // unknown fields and reapplies the inventory's redaction policy.
+            // Never transmit arbitrary input bytes. Re-serialize the checked
+            // document with the inventory's redaction policy.
             if cancel {
                 // Only the digest travels on cancellation. Old transfer ids
                 // require the exact legacy representation.

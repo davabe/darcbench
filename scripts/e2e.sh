@@ -416,8 +416,13 @@ b=json.load(open('$RUN_DIR/bundle.json')); b['scores']['total']=99999.0
 json.dump(b,open('$STATE/tampered-score.json','w'))
 b=json.load(open('$RUN_DIR/bundle.json')); b['modules'][0]['metrics'][0]['value']*=10
 json.dump(b,open('$STATE/tampered-metric.json','w'))
+b=json.load(open('$RUN_DIR/bundle.json'))
+json.dump(b,open('$STATE/reordered.json','w'),sort_keys=True)
+b['modules'][0]['metrics'][0]['test_annotation']=True
+json.dump(b,open('$STATE/unrecorded-field.json','w'))
 "
-for t in tampered-score tampered-metric; do
+try "a reordered JSON bundle verifies" "$BIN" verify "$STATE/reordered.json"
+for t in tampered-score tampered-metric unrecorded-field; do
   if "$BIN" verify "$STATE/$t.json" >/dev/null 2>&1; then
     bad "$t was accepted"
   else

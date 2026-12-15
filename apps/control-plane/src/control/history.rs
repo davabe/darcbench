@@ -127,7 +127,7 @@ pub(super) async fn process_round(client: &mut Client, root: &Path) -> anyhow::R
             .ok()
             .and_then(|size| evidence::read_object(&path, size).ok())
             .filter(|bytes| transfer_id(bytes) == transfer)
-            .and_then(|bytes| serde_json::from_slice::<Bundle>(&bytes).ok())
+            .and_then(|bytes| Bundle::from_json(&bytes).ok())
             .filter(|b| b.run.run_id.as_str() == run && b.digest().is_ok_and(|d| d == digest));
         let Some(bundle) = bundle else {
             tx.execute(

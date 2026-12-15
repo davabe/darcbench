@@ -995,7 +995,8 @@ impl Bundle {
         Ok(())
     }
 
-    /// Verifies the bundle's own signature.
+    /// Verify the typed bundle's signature. Use [`Bundle::from_json`] for
+    /// external documents so no unsigned input is lost during parsing.
     pub fn verify_signature(&self) -> Result<(), SigningError> {
         let Some(signature) = &self.signature else {
             return Err(SigningError::BadSignature);
@@ -1948,7 +1949,7 @@ mod tests {
             }
             let bytes = std::fs::read(path).expect("read");
             let original: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
-            let bundle: Bundle = serde_json::from_slice(&bytes).expect("bundle");
+            let bundle = Bundle::from_json(&bytes).expect("bundle");
             assert!(bundle.environment.has_private_mount_data());
             bundle.verify_signature().expect("signature");
             let rebuilt = with_legacy_mounts(|| serde_json::to_value(&bundle)).expect("historical");
