@@ -168,6 +168,25 @@ fn check(input: &PreflightInput<'_>, results: ResultsSpace) -> PreflightComplete
     let inventory = input.inventory;
 
     let thermals = input.thermals;
+    if let Some(coverage) = thermals.cpu_core_coverage {
+        let blocking = inventory.cpu.physical_cores != Some(coverage.channels)
+            || coverage.must_stop(
+                thermals.cpu_temp_c,
+                thermals.cpu_critical_margin_c,
+                thermals.cpu_critical_margin_partial,
+                true,
+            );
+        findings.push(PreflightFinding {
+            check: "cpu.core_channels".into(),
+            severity: if blocking { Severity::Error } else { Severity::Info },
+            message: if blocking {
+                "Core-only temperature coverage is incomplete, an alarm is active or the starting limits were reached.".into()
+            } else {
+                format!("Monitoring {} Intel core channels without package telemetry.", coverage.channels)
+            },
+            blocking,
+        });
+    }
     let critical = thermals
         .cpu_critical_margin_c
         .is_some_and(|margin| margin <= 0.0)
@@ -915,6 +934,81 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Read-only check on an authorized core-only host with a Nextcloud snap and a web listener"]
+    fn core_only_local_service_refusal() {
+        let registry = Registry::builtin();
+        let plan = crate::runner::RunPlan::resolve(
+            &registry,
+            Profile::Standard,
+            Some(vec![
+                ModuleId::new("cpu.mixed").unwrap(),
+                ModuleId::new("memory.bandwidth").unwrap(),
+            ]),
+            None,
+        )
+        .unwrap();
+        let inv = Inventory::collect();
+        let thermal = darcbench_inventory::TelemetrySampler::new().cpu_thermals();
+        let coverage = thermal.cpu_core_coverage.unwrap();
+        assert_eq!(inv.cpu.physical_cores, Some(coverage.channels));
+        for name in ["MySQL", "Redis"] {
+            assert!(inv.software.databases.iter().any(|item| item.name == name));
+        }
+        let result = plan.preview(&registry, &std::env::temp_dir(), &inv, thermal);
+        assert!(result
+            .findings
+            .iter()
+            .any(|f| f.check == "cpu.core_channels" && !f.blocking));
+        assert!(result
+            .findings
+            .iter()
+            .any(|f| f.check == "system.production"));
+        assert!(!result.passed);
+        assert_eq!(result.estimated_network_bytes, 0);
+        assert_eq!(result.estimated_write_volume_bytes, 0);
+        println!(
+            "Core coverage confirmed. Packaged databases detected. Production refusal preserved."
+        );
+    }
+
+    #[test]
+    fn core_only_preflight_requires_all_channels_and_starting_headroom() {
+        use darcbench_protocol::events::CoreCoverage;
+        let registry = Registry::builtin();
+        let dir = std::env::temp_dir();
+        let modules = registry.modules_for_profile(Profile::Quick);
+        let mut inventory = quiet_inventory();
+        inventory.cpu.physical_cores = Some(12);
+        let params = quick_params(&dir);
+        for (channels, temp, margin, partial, blocked) in [
+            (12, 40.0, 56.0, false, false),
+            (11, 40.0, 56.0, false, true),
+            (12, 80.0, 16.0, false, true),
+            (12, 75.0, 10.0, false, true),
+            (12, 40.0, 56.0, true, true),
+        ] {
+            let mut request = input(&inventory, &registry, &modules, &dir, &params);
+            request.thermals = CpuThermals {
+                cpu_temp_c: Some(temp),
+                cpu_critical_margin_c: Some(margin),
+                cpu_critical_margin_partial: partial,
+                cpu_core_coverage: Some(CoreCoverage {
+                    channels,
+                    ..Default::default()
+                }),
+            };
+            let result = run(&request);
+            assert!(result
+                .findings
+                .iter()
+                .any(|f| f.check == "cpu.core_channels" && f.blocking == blocked));
+            if blocked {
+                assert!(!result.passed);
+            }
+        }
+    }
+
+    #[test]
     fn preflight_distinguishes_a_critical_package_from_missing_thresholds() {
         let registry = Registry::builtin();
         let dir = std::env::temp_dir();
@@ -933,6 +1027,7 @@ mod tests {
                 cpu_temp_c: temp,
                 cpu_critical_margin_c: margin,
                 cpu_critical_margin_partial: true,
+                cpu_core_coverage: None,
             };
             request.force = true;
             let result = run(&request);

@@ -649,10 +649,17 @@ pub fn render(bundle: &Bundle) -> String {
         <tr><th>Peak visible memory used</th><td>{memory}</td></tr>
         <tr><th>Peak visible swap used</th><td>{swap}</td></tr>
         <tr><th>Reported CPU frequency drift</th><td>{drift}</td></tr>
-        <tr><th>Peak CPU temperature</th><td>{temp}</td></tr>
+        {core_source}<tr><th>Peak CPU temperature</th><td>{temp}</td></tr>
         <tr><th>Minimum CPU thermal margin</th><td>{margin}</td></tr>
         </tbody></table></section>"#,
         samples = t.samples,
+        core_source = t.cpu_core_coverage.map(|coverage| format!(
+            "<tr><th>Temperature source</th><td>{} core channels. No package reading.{}{}{}</td></tr>",
+            coverage.channels,
+            if coverage.alarm { " Critical alarm reported." } else { "" },
+            if coverage.at_max { " Core cooling limit reached." } else { "" },
+            if t.cpu_critical_margin_partial { " Incomplete sensor coverage." } else { "" }
+        )).unwrap_or_default(),
         margin = match (t.cpu_critical_margin_c_min, t.cpu_critical_margin_samples) {
             (Some(margin), Some(count)) if count > 0 => format!(
                 "{margin:.1} &deg;C to the paired critical limit. {count}/{} samples.{}",
@@ -1478,6 +1485,26 @@ mod tests {
         assert!(html.contains("Peak visible swap used</th><td>0 B (1/2 ticks)"));
         b.telemetry.swap_used_bytes_max = 4096;
         assert!(render(&b).contains("Peak visible swap used</th><td>4 KiB"));
+    }
+
+    #[test]
+    fn core_only_source_and_alarm_survive_a_missing_margin() {
+        let mut b = bundle();
+        assert!(!render(&b).contains("No package reading"));
+        b.telemetry = TelemetrySummary::from_samples(&[darcbench_inventory::TelemetrySnapshot {
+            cpu_critical_margin_partial: true,
+            cpu_core_coverage: Some(darcbench_protocol::events::CoreCoverage {
+                channels: 12,
+                alarm: true,
+                at_max: false,
+            }),
+            ..Default::default()
+        }]);
+        let html = render(&b);
+        assert!(html.contains("12 core channels. No package reading."));
+        assert!(html.contains("Critical alarm reported."));
+        assert!(html.contains("Incomplete sensor coverage."));
+        assert!(!html.contains("Core cooling limit reached."));
     }
 
     #[test]

@@ -70,6 +70,12 @@ def check_preflight(preflight):
                     "Review preflight warnings")
 
 
+def core_declared(preflight):
+    matches = [f for f in preflight["findings"] if f["check"] == "cpu.core_channels"]
+    require(len(matches) <= 1, "Duplicate core sensor declaration")
+    return bool(matches)
+
+
 def check_machine(inventory):
     system = inventory["platform"]
     require(not system["running_as_root"], "Use a non-root account")
@@ -99,14 +105,24 @@ def admit(inspect, doctor, baseline):
     require(temperature is not None and 0 < temperature < MAX_C - 5,
             "Missing or high starting CPU temperature")
     margin = doctor["cpu_critical_margin_c"]
-    require(margin is None or margin > 10, "Insufficient starting thermal margin")
+    require(margin is None or (math.isfinite(margin) and margin > 10),
+            "Insufficient starting thermal margin")
+    coverage = doctor.get("cpu_core_coverage")
+    require(core_declared(doctor["preflight"]) == (coverage is not None),
+            "Inconsistent doctor thermal source")
+    if coverage is not None:
+        require(type(coverage["channels"]) is int
+                and coverage["channels"] == inspect["inventory"]["cpu"]["physical_cores"]
+                and coverage["channels"] > 0 and coverage["alarm"] is False
+                and coverage["at_max"] is False and margin is not None
+                and doctor["cpu_critical_margin_partial"] is False, "Unsafe core coverage")
     # A missing domain prevents signing the memory comparability record.
-    # Discover that before putting a load on the first host.
     domains = doctor["memory_plan"].get("cache_domains")
     require(isinstance(domains, dict) and all(domains.get(k) for k in ("l2", "last_level")),
             "Cache domain coverage is incomplete")
     if baseline is not None:
         require(temperature <= baseline["cpu_temp_c"] + 5, "Host has not cooled down")
+        require(coverage == baseline.get("cpu_core_coverage"), "Thermal source changed")
         require(workers == baseline["effective_cpus"], "Worker count changed")
         require(domains == baseline["memory_plan"]["cache_domains"], "Cache domains changed")
         # The free-memory budget changes naturally. Compare actual allocation.
@@ -120,6 +136,8 @@ class Sensor(NamedTuple):
     path: Path
     identity: tuple[tuple[Path, str], ...]
     critical_mc: int | None
+    maximum_mc: int | None = None
+    core_layout: tuple | None = None
 
 
 def optional_read(path):
@@ -135,6 +153,74 @@ def critical_limit(path):
         return None
     require(raw.isdecimal() and 40_000 <= int(raw) <= 150_000, "Invalid CPU critical limit")
     return int(raw)
+
+
+def cpu_list(path):
+    ids = []
+    for token in path.read_text().strip().split(","):
+        require(re.fullmatch(r"[0-9]+(?:-[0-9]+)?", token), "Invalid CPU list")
+        bounds = [int(n) for n in token.split("-")]
+        require(bounds[0] <= bounds[-1] < 65536 and (not ids or ids[-1] < bounds[0]),
+                "Invalid CPU range")
+        ids.extend(range(bounds[0], bounds[-1] + 1))
+    return tuple(ids)
+
+
+def core_topology(root):
+    cpus = root.parent / "devices/system/cpu"
+    online = cpu_list(cpus / "online")
+    require(online == cpu_list(cpus / "present"), "Offline CPUs in core-only mode")
+    layout, groups, packages, dies = [], {}, {}, {}
+    for cpu in online:
+        base = cpus / f"cpu{cpu}/topology"
+        package, core = (int((base / key).read_text()) for key in ("physical_package_id", "core_id"))
+        die = int((base / "die_id").read_text())
+        require(min(package, die, core) >= 0 and dies.setdefault(package, die) == die,
+                "Invalid or multi-die CPU topology")
+        siblings = cpu_list(base / "thread_siblings_list")
+        groups.setdefault((package, core), []).append(cpu)
+        layout.append((cpu, package, die, core, siblings))
+    for _, package, _, core, siblings in layout:
+        require(siblings == tuple(groups[package, core]), "Inconsistent SMT topology")
+    for package, core in groups:
+        packages.setdefault(package, []).append(core)
+    return tuple(layout), sorted(sorted(ids) for ids in packages.values())
+
+
+def core_monitors(root):
+    """Require a complete set of single-die Intel core channels or refuse."""
+    folders = sorted(d for d in (root / "hwmon").glob("hwmon*")
+                     if optional_read(d / "name") == "coretemp")
+    if not folders:
+        return []
+    layout, expected = core_topology(root)
+    devices, observed, sensors = set(), [], []
+    for folder in folders:
+        device = (folder / "device").resolve(strict=True)
+        require(re.fullmatch(r"coretemp\.[0-9]+", device.name) and device not in devices,
+                "Ambiguous coretemp device")
+        devices.add(device)
+        ids = []
+        labels = sorted(folder.glob("temp*_label"))
+        require({p.stem.removesuffix("_label") for p in labels} ==
+                {p.stem.removesuffix("_input") for p in folder.glob("temp*_input")},
+                "Unpaired core sensor")
+        for label in labels:
+            text = label.read_text().strip()
+            match = re.fullmatch(r"Core ([0-9]+)", text)
+            require(match, "Unexpected coretemp label")
+            core = int(match[1])
+            require(core not in ids and label.name == f"temp{core+2}_label", "Invalid core index")
+            ids.append(core)
+            path = folder / f"temp{core+2}_input"
+            critical = critical_limit(path)
+            maximum = int((folder / f"temp{core+2}_max").read_text())
+            require(critical is not None and 0 < maximum <= critical, "Invalid core sensor limits")
+            identity = ((folder / "name", "coretemp"), (label, text))
+            sensors.append(Sensor(path, identity, critical, maximum, (root, device, layout)))
+        observed.append(sorted(ids))
+    require(sorted(observed) == expected, "Incomplete physical core coverage")
+    return sensors
 
 
 def monitors(root=Path("/sys/class")):
@@ -158,13 +244,19 @@ def monitors(root=Path("/sys/class")):
         value = kind.read_text().strip()
         if re.search("cpu|pkg|x86|soc", value, re.I):
             sensors.append(Sensor(zone / "temp", ((kind, value),), None))
+    if not sensors:
+        sensors = core_monitors(root)
     require(sensors, "Independent CPU temperature observation unavailable")
     return sensors
 
 
 def observe(sensors):
     peak, margins = 0, []
-    for path, identity, critical in sensors:
+    core_mode = sensors and sensors[0].core_layout is not None
+    if core_mode:
+        require(monitors(sensors[0].core_layout[0]) == sensors, "Core sensor coverage changed")
+    alarm = at_max = False
+    for path, identity, critical, maximum, _ in sensors:
         # Linux can reuse hwmon and thermal zone numbers after device removal.
         for source, expected in identity:
             require(source.read_text().strip() == expected, "CPU sensor identity changed")
@@ -176,15 +268,28 @@ def observe(sensors):
                 flag = optional_read(path.with_name(prefix + suffix))
                 require(flag is None or flag == expected, "CPU sensor disabled or faulty")
             require(critical_limit(path) == critical, "CPU critical limit changed")
+            if maximum is not None:
+                status = path.with_name(prefix + "crit_alarm").read_text().strip()
+                require(status in {"0", "1"}, "Invalid core critical alarm")
+                alarm |= status == "1"
+                at_max |= value >= maximum
             if critical is not None:
                 margins.append(critical - value)
         peak = max(peak, value)
     require(peak, "Independent CPU temperature observation unavailable")
-    return {"max_c": peak / 1000, "min_critical_margin_c": min(margins) / 1000 if margins else None,
-            "sensors": len(sensors), "critical_limits": len(margins)}
+    result = {"max_c": peak / 1000, "min_critical_margin_c": min(margins) / 1000 if margins else None,
+              "sensors": len(sensors), "critical_limits": len(margins)}
+    if core_mode:
+        result["cpu_core_coverage"] = {"channels": len(sensors), "alarm": alarm, "at_max": at_max}
+    return result
 
 
 def check_temperature(reading, *, baseline_c=None):
+    coverage = reading.get("cpu_core_coverage")
+    if coverage is not None:
+        require(not coverage["alarm"] and not coverage["at_max"], "Core thermal alarm or maximum")
+        require(reading["critical_limits"] == coverage["channels"] == reading["sensors"]
+                and reading["min_critical_margin_c"] is not None, "Incomplete core margins")
     starting = baseline_c is not None
     limit, margin = (MAX_C - 5, 10) if starting else (MAX_C, 5)
     require(reading["max_c"] < limit, "Study temperature limit reached")
@@ -204,6 +309,41 @@ def interrupt(process):
     except (KeyboardInterrupt, subprocess.TimeoutExpired):
         process.kill()
         process.wait()
+
+
+def refusal_summary(path, root=Path("/sys/class/hwmon")):
+    """Annotate an existing doctor refusal. Never echo arbitrary agent output."""
+    try:
+        data = json.loads(path.read_bytes())
+        preflight = data["preflight"]
+        notes = []
+        if preflight.get("risk") == "production_risk":
+            notes.append("production risk")
+        if "cpu_temp_c" in data and data["cpu_temp_c"] is None:
+            notes.append("CPU temperature unavailable")
+            if core_only_visible(root):
+                notes.append("Intel core channels visible without a package channel")
+        return " (" + ", ".join(notes) + ")" if notes else ""
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return ""
+
+
+def core_only_visible(root):
+    """Diagnostic labels only. Never substitute core readings for package data."""
+    found = False
+    try:
+        for device in root.glob("hwmon*"):
+            if optional_read(device / "name") != "coretemp":
+                continue
+            for label in device.glob("temp*_label"):
+                value = label.read_text().strip()
+                if re.fullmatch(r"Package id [0-9]+", value):
+                    return False
+                if re.fullmatch(r"Core [0-9]+", value):
+                    found = True
+    except (OSError, ValueError):
+        return False
+    return found
 
 
 def invoke(binary, folder, action, arguments=(), sensors=None):
@@ -228,10 +368,16 @@ def invoke(binary, folder, action, arguments=(), sensors=None):
                             reading = observe(sensors)
                             print(json.dumps({"seconds": elapsed, **reading}), file=output, flush=True)
                             check_temperature(reading)
+                            # Account for acquisition and evidence writes before waiting.
+                            remaining = MAX_RUN_SECONDS - (time.monotonic() - started)
+                            require(remaining > 0, "Study wall time limit reached")
                             try:
-                                process.wait(timeout=2)
+                                process.wait(timeout=min(2, remaining))
                             except subprocess.TimeoutExpired:
                                 continue
+                        # A successful exit between checks cannot waive the deadline.
+                        require(time.monotonic() - started < MAX_RUN_SECONDS,
+                                "Study wall time limit reached")
                 else:
                     process.wait(timeout=120)
             finally:
@@ -240,7 +386,9 @@ def invoke(binary, folder, action, arguments=(), sensors=None):
     finally:
         status["seconds"] = time.monotonic() - started
         document(folder / f"{action}.status.json", status)
-    require(status["exit"] == 0, f"{action} exited with {status['exit']}")
+    if status["exit"] != 0:
+        detail = refusal_summary(dest) if action == "doctor" else ""
+        raise Stop(f"{action} exited with {status['exit']}{detail}")
     return json.loads(dest.read_bytes())
 
 
@@ -361,6 +509,22 @@ def summarise(runs):
     return result
 
 
+def check_signed_thermals(doctor, signed, bundle):
+    """A completed field series must retain the same independently observed source."""
+    expected = doctor.get("cpu_core_coverage")
+    summary = bundle.get("telemetry", {})
+    require(core_declared(signed) == (expected is not None)
+            and summary.get("cpu_core_coverage") == expected, "Signed thermal source changed")
+    if expected is not None:
+        require(summary["samples"] > 0
+                and summary["cpu_critical_margin_samples"] == summary["samples"]
+                and summary.get("cpu_critical_margin_partial", False) is False,
+                "Incomplete signed core readings")
+        peak, margin = summary.get("cpu_temp_c_max"), summary.get("cpu_critical_margin_c_min")
+        require(peak is not None and 0 < peak < MAX_C and margin is not None
+                and math.isfinite(margin) and margin > 5, "Unsafe signed core readings")
+
+
 def collect(args, folder, doctor, sensors, scope):
     directory = folder.parent / "state/runs"
     before = set(directory.glob("run_*"))
@@ -385,7 +549,9 @@ def collect(args, folder, doctor, sensors, scope):
     verified(result)
     data = json.loads(bundle.read_bytes())
     require(data == output and data["run"]["run_id"] == run.name, "Saved bundle differs")
-    check_preflight(preflight_event(events))
+    signed = preflight_event(events)
+    check_preflight(signed)
+    check_signed_thermals(doctor, signed, data)
     require(check_machine(data["environment"]) == scope, "Scope changed")
     return analyse(data, doctor, args.sha256, args.target)
 
@@ -419,6 +585,8 @@ def study(args, report):
         reading = observe(sensors)
         document(folder / "starting-temperatures.json", reading)
         check_temperature(reading, baseline_c=baseline["cpu_temp_c"])
+        require(reading.get("cpu_core_coverage") == doctor.get("cpu_core_coverage"),
+                "Agent and observer disagree on core coverage")
         if not args.collect:
             report["status"] = "preview"
             return

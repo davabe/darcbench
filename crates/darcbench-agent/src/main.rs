@@ -339,6 +339,7 @@ fn doctor(
                 "cpu_temp_c": temperature,
                 "cpu_critical_margin_c": thermals.cpu_critical_margin_c,
                 "cpu_critical_margin_partial": thermals.cpu_critical_margin_partial,
+                "cpu_core_coverage": thermals.cpu_core_coverage,
                 "effective_cpus": inventory.cpu.logical_cpus,
                 "worker_limit": inventory.cpu.logical_cpus,
                 "affinity_cpus": inventory.cpu.affinity_cpu_count,

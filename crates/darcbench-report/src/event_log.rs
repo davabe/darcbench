@@ -179,6 +179,21 @@ fn check_stream(
         return Err(LogError::Telemetry);
     }
     if current {
+        let mut declarations = attempts
+            .preflight
+            .iter()
+            .flat_map(|(_, preflight)| &preflight.findings)
+            .filter(|finding| finding.check == "cpu.core_channels");
+        let cores = declarations.next().is_some_and(|finding| !finding.blocking);
+        if declarations.next().is_some() {
+            return Err(LogError::Telemetry);
+        }
+        if samples.iter().any(|s| match s.cpu_core_coverage {
+            Some(c) => !cores || bundle.environment.cpu.physical_cores != Some(c.channels),
+            None => cores,
+        }) {
+            return Err(LogError::Telemetry);
+        }
         attempts.finish(bundle)?;
         let mut summary = TelemetrySummary::from_samples(&samples);
         summary
@@ -319,7 +334,16 @@ fn thermal_stop_consistent(samples: &[TelemetrySnapshot], state: RunState) -> bo
         } else {
             hot = 0;
         }
-        if hot == 30
+        let core_stop = sample.cpu_core_coverage.is_some_and(|coverage| {
+            coverage.must_stop(
+                sample.cpu_temp_c,
+                sample.cpu_critical_margin_c,
+                sample.cpu_critical_margin_partial,
+                false,
+            )
+        });
+        if core_stop
+            || hot == 30
             || sample
                 .cpu_critical_margin_c
                 .is_some_and(|margin| margin <= 0.0)
@@ -1120,6 +1144,83 @@ mod tests {
     }
 
     #[test]
+    fn core_only_signed_replay_binds_source_count_and_alarms() {
+        let replay = |declarations, channels, alarm| {
+            let mut bundle = endurance_bundle(2);
+            bundle.environment.cpu.physical_cores = Some(12);
+            bundle.run.environment_digest = bundle.environment.performance_digest();
+            bundle.telemetry.cycle_windows[0].end = 1;
+            bundle.telemetry.cycle_windows[1].start = 1;
+            bundle.telemetry.cycle_windows[1].end = 1;
+            let mut check = preflight();
+            for _ in 0..declarations {
+                check.findings.push(PreflightFinding {
+                    check: "cpu.core_channels".into(),
+                    severity: Severity::Info,
+                    blocking: false,
+                    message: "Core-only coverage".into(),
+                });
+            }
+            let (bundle, raw) = make_signed_stream(bundle, &[check], |events| {
+                let sample = TelemetrySnapshot {
+                    cpu_temp_c: Some(50.0),
+                    cpu_critical_margin_c: Some(46.0),
+                    cpu_core_coverage: Some(darcbench_protocol::events::CoreCoverage {
+                        channels,
+                        alarm,
+                        at_max: false,
+                    }),
+                    ..Default::default()
+                };
+                let tick = serde_json::from_value(serde_json::to_value(sample).unwrap()).unwrap();
+                events.insert(7, (0, Event::ModuleTelemetry(tick)));
+            });
+            let outcome = crate::verify_offline(&bundle);
+            assert_eq!(outcome.signature_valid, Some(true));
+            if alarm || channels != 12 {
+                // These inconsistencies are now visible even without the event stream.
+                assert_eq!(outcome.recomputation_matched, Some(false));
+                assert_eq!(outcome.mismatch_field.as_deref(), Some("telemetry"));
+            } else {
+                // A missing or duplicate declaration is an event-only error.
+                assert_eq!(outcome.recomputation_matched, Some(true));
+            }
+            let replay = verify(&bundle, &raw).map(|_| ());
+            let reader = std::io::BufReader::with_capacity(113, raw.as_bytes());
+            assert_eq!(verify_reader(&bundle, reader).map(|_| ()), replay);
+            replay
+        };
+        replay(1, 12, false).unwrap();
+        assert_eq!(replay(2, 12, false), Err(LogError::Telemetry));
+        assert_eq!(replay(0, 12, false), Err(LogError::Telemetry));
+        assert_eq!(replay(1, 11, false), Err(LogError::Telemetry));
+        assert_eq!(replay(1, 12, true), Err(LogError::Telemetry));
+    }
+
+    #[test]
+    fn core_only_alarm_cannot_be_replayed_as_a_completed_run() {
+        let mut sample = TelemetrySnapshot {
+            cpu_temp_c: Some(48.0),
+            cpu_critical_margin_c: Some(48.0),
+            cpu_core_coverage: Some(darcbench_protocol::events::CoreCoverage {
+                channels: 12,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let samples = std::slice::from_ref(&sample);
+        assert!(thermal_stop_consistent(samples, RunState::Completed));
+        sample.cpu_core_coverage.as_mut().unwrap().alarm = true;
+        let samples = std::slice::from_ref(&sample);
+        assert!(thermal_stop_consistent(samples, RunState::Cancelled));
+        assert!(!thermal_stop_consistent(samples, RunState::Completed));
+        assert!(!thermal_stop_consistent(
+            &[sample.clone(), sample],
+            RunState::Cancelled
+        ));
+    }
+
+    #[test]
     fn the_thermal_stop_is_the_last_watchdog_observation() {
         let replay = |state, margins: &[Option<f64>], temps: &[f64]| {
             let mut b = endurance_bundle(2);
@@ -1440,6 +1541,19 @@ mod tests {
     }
 
     fn signed_stream(
+        b: Bundle,
+        checks: &[PreflightCompleted],
+        mutate: impl FnOnce(&mut Vec<(u64, Event)>),
+    ) -> (Bundle, String) {
+        let (b, raw) = make_signed_stream(b, checks, mutate);
+        let outcome = crate::verify_offline(&b);
+        assert_eq!(outcome.signature_valid, Some(true));
+        assert_eq!(outcome.recomputation_matched, Some(true), "{outcome:?}");
+        (b, raw)
+    }
+
+    // Also used to sign deliberately invalid summaries for negative tests.
+    fn make_signed_stream(
         mut b: Bundle,
         checks: &[PreflightCompleted],
         mutate: impl FnOnce(&mut Vec<(u64, Event)>),
@@ -1604,9 +1718,6 @@ mod tests {
         b.run.events_digest = format!("sha256:{}", hex::encode(Sha256::digest(raw.as_bytes())));
         b.verdict = crate::validate_bundle(&b, false).verdict;
         b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
-        let outcome = crate::verify_offline(&b);
-        assert_eq!(outcome.signature_valid, Some(true));
-        assert_eq!(outcome.recomputation_matched, Some(true), "{outcome:?}");
         raw += &line(
             &b,
             b.run.event_count,

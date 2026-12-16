@@ -135,6 +135,131 @@ class FieldStudy(unittest.TestCase):
         (folder / "temp1_input").write_text("40000")
         return folder
 
+    def test_refusal_summary_preserves_both_gates_without_echoing_messages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "doctor.json"
+            hw = root / "hwmon0"
+            hw.mkdir()
+            (hw / "name").write_text("coretemp")
+            for core in (0, 1, 2, 8, 9, 10):
+                (hw / f"temp{core+2}_label").write_text(f"Core {core}")
+            path.write_text(json.dumps({"cpu_temp_c": None, "preflight": {
+                "risk": "production_risk", "findings": [{"message": "private"}]}}))
+            self.assertEqual(kit["refusal_summary"](path, root),
+                             " (production risk, CPU temperature unavailable, "
+                             "Intel core channels visible without a package channel)")
+            (hw / "temp1_label").write_text("Package id 0")
+            self.assertEqual(kit["refusal_summary"](path, root),
+                             " (production risk, CPU temperature unavailable)")
+            for invalid in (b"", b"null", b"[]", b"{}", b'{"preflight":null}', b"\xff"):
+                path.write_bytes(invalid)
+                self.assertEqual(kit["refusal_summary"](path, root), "")
+
+    def test_doctor_exit_remains_fatal_with_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(subprocess, "Popen") as spawn:
+                spawn.return_value.returncode = 2
+                spawn.return_value.poll.return_value = 2
+                def output(*args, **kwargs):
+                    kwargs["stdout"].write(b'{"preflight":{"risk":"production_risk"}}')
+                    return spawn.return_value
+                spawn.side_effect = output
+                with self.assertRaisesRegex(Stop, "doctor exited with 2 .*production risk"):
+                    kit["invoke"](Path("agent"), root, "doctor", kit["PLAN"])
+                self.assertEqual(spawn.call_count, 1)
+                self.assertEqual(json.loads((root / "doctor.status.json").read_bytes())["exit"], 2)
+
+    def core_fixture(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        cpus = root / "devices/system/cpu"
+        cpus.mkdir(parents=True)
+        for field in ("online", "present"):
+            (cpus / field).write_text("0-23")
+        for socket in range(2):
+            device = root / f"devices/platform/coretemp.{socket}"
+            device.mkdir(parents=True)
+            hw = root / f"class/hwmon/hwmon{socket}"
+            hw.mkdir(parents=True)
+            (hw / "name").write_text("coretemp")
+            (hw / "device").symlink_to(device)
+            for offset, core in enumerate((0, 1, 2, 8, 9, 10)):
+                first = offset * 2 + (1 - socket)
+                for cpu in (first, first + 12):
+                    path = cpus / f"cpu{cpu}/topology"
+                    path.mkdir(parents=True)
+                    (path / "physical_package_id").write_text(str(socket))
+                    (path / "core_id").write_text(str(core))
+                    (path / "die_id").write_text("0")
+                    (path / "thread_siblings_list").write_text(f"{first},{first+12}")
+                for name, value in dict(label=f"Core {core}", input="35000", crit="96000",
+                                        max="80000", crit_alarm="0").items():
+                    (hw / f"temp{core+2}_{name}").write_text(value)
+        return root / "class", hw
+
+    def test_core_only_sparse_ids_and_independent_margins(self):
+        root, hw = self.core_fixture()
+        (hw / "temp2_crit").write_text("55000")
+        (hw / "temp2_max").write_text("52000")
+        (hw / "temp12_input").write_text("62000")
+        result = kit["observe"](kit["monitors"](root))
+        self.assertEqual(result["cpu_core_coverage"], dict(channels=12, alarm=False, at_max=False))
+        self.assertEqual((result["max_c"], result["min_critical_margin_c"]), (62, 20))
+        kit["check_temperature"](result, baseline_c=60)
+
+    def test_core_only_topology_and_limits_cannot_change(self):
+        root, hw = self.core_fixture()
+        sensors = kit["monitors"](root)
+        cpus = root.parent / "devices/system/cpu"
+        for path, value in [(hw / "temp12_label", "Core 0"), (hw / "temp12_max", "79000"),
+                            (hw / "temp12_crit", "95000"), (hw / "name", "other"),
+                            (hw / "temp2_input", "0"), (hw / "temp2_crit_alarm", "2"),
+                            (cpus / "online", "0-22"), (cpus / "cpu0/topology/die_id", "1"),
+                            (cpus / "cpu0/topology/thread_siblings_list", "0")]:
+            original = path.read_text()
+            path.write_text(value)
+            with self.subTest(path=path), self.assertRaises(Stop):
+                kit["observe"](sensors)
+            path.write_text(original)
+        for path in hw.glob("temp12_*"):
+            path.unlink()
+        self.assertRaises(Stop, kit["monitors"], root)
+
+    def test_core_only_preserves_valid_terminal_readings(self):
+        root, hw = self.core_fixture()
+        sensors = kit["monitors"](root)
+        for key, value, flag in (("crit_alarm", "1", "alarm"), ("input", "80000", "at_max")):
+            path = hw / f"temp2_{key}"
+            original = path.read_text()
+            path.write_text(value)
+            reading = kit["observe"](sensors)
+            self.assertTrue(reading["cpu_core_coverage"][flag])
+            self.assertRaises(Stop, kit["check_temperature"], reading)
+            path.write_text(original)
+
+    def test_core_only_requires_agreement_with_inventory(self):
+        inspect, doctor = readiness()
+        inspect["inventory"]["cpu"] = {"physical_cores": 12}
+        doctor.update(cpu_core_coverage=dict(channels=12, alarm=False, at_max=False),
+                      cpu_critical_margin_partial=False)
+        self.assertRaisesRegex(Stop, "thermal source", kit["admit"], inspect, doctor, None)
+        declaration = dict(check="cpu.core_channels", severity="info", blocking=False)
+        doctor["preflight"]["findings"] = [declaration]
+        with patch.dict(doctor["preflight"], findings=[declaration, declaration]):
+            self.assertRaisesRegex(Stop, "Duplicate", kit["admit"], inspect, doctor, None)
+        self.assertRaisesRegex(Stop, "Thermal source changed", kit["admit"], inspect, doctor,
+                               readiness()[1])
+        self.assertEqual(kit["admit"](inspect, doctor, None), "bare_metal")
+        for field, value in [("channels", 11), ("alarm", True), ("at_max", True)]:
+            with patch.dict(doctor["cpu_core_coverage"], {field: value}), self.assertRaises(Stop):
+                kit["admit"](inspect, doctor, None)
+        for field, value in [("cpu_critical_margin_partial", True), ("cpu_critical_margin_c", None)]:
+            with patch.dict(doctor, {field: value}), self.assertRaises(Stop):
+                kit["admit"](inspect, doctor, None)
+
     def test_thermal_stop(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -206,6 +331,35 @@ class FieldStudy(unittest.TestCase):
                 path.write_text(old)
             crit.unlink()
             self.assertRaises(Stop, kit["observe"], sensors)
+
+    def test_wall_clock_limits_final_wait_and_rejects_late_success(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "Popen") as spawn:
+            directory = Path(tmp)
+            self.package(directory)
+            proc = spawn.return_value
+            proc.returncode = 0
+            proc.poll.side_effect = [None, 0, 0]
+            times = [0, 899, 899.75, 900, 900]
+            with patch.object(kit["time"], "monotonic", side_effect=times):
+                with self.assertRaisesRegex(Stop, "wall time"):
+                    kit["invoke"]("agent", directory, "run", kit["PLAN"], kit["monitors"](directory))
+            proc.wait.assert_called_once_with(timeout=0.25)
+            proc.send_signal.assert_not_called()
+            self.assertEqual(json.loads((directory / "run.status.json").read_bytes())["seconds"], 900)
+
+    def test_observer_overrun_interrupts_before_wait_and_keeps_the_reading(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "Popen") as spawn:
+            directory = Path(tmp)
+            self.package(directory)
+            proc = spawn.return_value
+            proc.returncode = 130
+            proc.poll.return_value = None
+            with patch.object(kit["time"], "monotonic", side_effect=[0, 899.9, 900.01, 902]):
+                with self.assertRaisesRegex(Stop, "wall time"):
+                    kit["invoke"]("agent", directory, "run", kit["PLAN"], kit["monitors"](directory))
+            proc.send_signal.assert_called_once_with(signal.SIGINT)
+            proc.wait.assert_called_once_with(timeout=90)
+            self.assertEqual(json.loads((directory / "temperatures.ndjson").read_bytes())["max_c"], 40)
 
     def test_guard_interrupts_and_waits_for_the_agent(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "Popen") as spawn:
@@ -294,6 +448,44 @@ class FieldStudy(unittest.TestCase):
                 kit["analyse"](bundle, doctor, HASH, TARGET)
         modules[1]["context"]["plan"]["single_bytes"] += 1
         self.assertRaises(Stop, kit["analyse"], bundle, doctor, HASH, TARGET)
+
+    def test_signed_core_summary_matches_doctor_and_retains_every_margin(self):
+        coverage = dict(channels=12, alarm=False, at_max=False)
+        doctor = dict(cpu_core_coverage=coverage)
+        signed = dict(findings=[dict(check="cpu.core_channels")])
+        summary = dict(cpu_core_coverage=coverage, samples=3, cpu_critical_margin_samples=3,
+                       cpu_temp_c_max=61, cpu_critical_margin_c_min=35)
+        check = kit["check_signed_thermals"]
+        bundle = dict(telemetry=summary)
+        check(doctor, signed, bundle)
+        self.assertRaises(Stop, check, doctor, dict(findings=[]), bundle)
+        for name, value in [("samples", 0), ("cpu_critical_margin_samples", 2),
+                            ("cpu_critical_margin_partial", True), ("cpu_temp_c_max", 85),
+                            ("cpu_critical_margin_c_min", 5), ("cpu_core_coverage", None),
+                            ("cpu_core_coverage", dict(coverage, alarm=True)),
+                            ("cpu_core_coverage", dict(coverage, channels=11))]:
+            with self.subTest(field=name), patch.dict(summary, {name: value}), self.assertRaises(Stop):
+                check(doctor, signed, bundle)
+
+    def test_core_observer_disagreement_stops_before_run_and_preserves_start(self):
+        inspect, doctor = readiness()
+        inspect["inventory"]["cpu"] = {"physical_cores": 12}
+        doctor["preflight"]["findings"] = [dict(check="cpu.core_channels", severity="info", blocking=False)]
+        doctor.update(cpu_core_coverage=dict(channels=12, alarm=False, at_max=False),
+                      cpu_critical_margin_partial=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = argparse.Namespace(output=root, binary=root / "agent", sha256=HASH, collect=True)
+            inputs = iter([inspect, doctor])
+            observed = dict(max_c=42, min_critical_margin_c=54, sensors=11, critical_limits=11,
+                            cpu_core_coverage=dict(channels=11, alarm=False, at_max=False))
+            with patch.dict(kit["study"].__globals__, {
+                "digest": lambda _: HASH, "invoke": lambda *_: next(inputs), "MIN_FREE": 0,
+                "monitors": lambda: ["fixture"], "observe": lambda _: observed,
+                "collect": lambda *_: self.fail("Unexpected workload"),
+            }), self.assertRaisesRegex(Stop, "disagree"):
+                kit["study"](args, {"runs": []})
+            self.assertEqual(json.loads((root / "attempt-01/starting-temperatures.json").read_bytes()), observed)
 
     def test_five_local_attempts_or_an_early_stop(self):
         inspect, doctor = readiness()

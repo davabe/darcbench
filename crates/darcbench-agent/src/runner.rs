@@ -351,10 +351,11 @@ impl Watchdog {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let active = scope.as_ref().and_then(|s| s.matching(&current));
         let epoch = scope.as_ref().map_or(0, |s| s.epoch);
-        let verdict = match self.check_sample(handle, &snapshot, epoch, active.is_some()) {
-            abort @ Some(WatchdogVerdict::Abort(_)) => abort,
-            other => allocation_changed.map(WatchdogVerdict::Abort).or(other),
-        };
+        let verdict =
+            match self.check_sample(handle, &snapshot, epoch, active.is_some(), scope.is_none()) {
+                abort @ Some(WatchdogVerdict::Abort(_)) => abort,
+                other => allocation_changed.map(WatchdogVerdict::Abort).or(other),
+            };
         if scope.is_some() || verdict.is_some() || self.consecutive_hot > 0 {
             handle.record_telemetry(active.cloned(), snapshot);
         }
@@ -378,7 +379,7 @@ impl Watchdog {
         handle: &RunHandle,
         snapshot: &TelemetrySnapshot,
     ) -> Option<WatchdogVerdict> {
-        self.check_sample(handle, snapshot, handle.load_epoch(), true)
+        self.check_sample(handle, snapshot, handle.load_epoch(), true, false)
     }
 
     /// Always check the hard runtime and thermal limits first, including
@@ -389,6 +390,7 @@ impl Watchdog {
         snapshot: &TelemetrySnapshot,
         epoch_before_read: u64,
         attributable: bool,
+        starting: bool,
     ) -> Option<WatchdogVerdict> {
         let elapsed = handle.started.elapsed();
         let ceiling = hard_runtime_ceiling(handle);
@@ -405,6 +407,21 @@ impl Watchdog {
             }));
         }
 
+        if snapshot.cpu_core_coverage.is_some_and(|coverage| {
+            coverage.must_stop(
+                snapshot.cpu_temp_c,
+                snapshot.cpu_critical_margin_c,
+                snapshot.cpu_critical_margin_partial,
+                starting,
+            )
+        }) {
+            return Some(WatchdogVerdict::Abort(Warning {
+                code: WarningCode::ThermalThrottle,
+                message: "Core-only thermal observation lost coverage or reached a safety limit."
+                    .into(),
+                metric_key: None,
+            }));
+        }
         if let Some(margin) = snapshot.cpu_critical_margin_c.filter(|value| *value <= 0.0) {
             return Some(WatchdogVerdict::Abort(Warning {
                 code: WarningCode::ThermalThrottle,
@@ -1035,6 +1052,7 @@ impl RunHandle {
             cpu_temp_c: snapshot.cpu_temp_c,
             cpu_critical_margin_c: snapshot.cpu_critical_margin_c,
             cpu_critical_margin_partial: snapshot.cpu_critical_margin_partial,
+            cpu_core_coverage: snapshot.cpu_core_coverage,
             psi_cpu_some_avg10: snapshot.psi_cpu_some_avg10,
             psi_io_some_avg10: snapshot.psi_io_some_avg10,
             psi_mem_some_avg10: snapshot.psi_mem_some_avg10,
@@ -1712,6 +1730,7 @@ impl RunManager {
                 "storage.wear".into(),
                 "cpu.thermal".into(),
                 "cpu.thermal_coverage".into(),
+                "cpu.core_channels".into(),
                 "memory.worker_budget".into(),
                 "environment.scope".into(),
                 "environment.load_ceiling".into(),
@@ -1721,13 +1740,14 @@ impl RunManager {
             ],
         }));
 
+        let sampler = TelemetrySampler::new();
         let preflight = plan.preflight(
             &self.registry,
             state_dir,
             &inventory,
             &params,
             force,
-            TelemetrySampler::new().cpu_thermals(),
+            sampler.cpu_thermals(),
         );
         let passed = preflight.passed;
         let mut write_budget = plan.cycle_target.and_then(|_| {
@@ -1802,6 +1822,7 @@ impl RunManager {
                 handle.clone(),
                 allocation.clone(),
                 LoadGuard::for_inventory(&inventory),
+                sampler,
             )
             .await;
 
@@ -2152,6 +2173,7 @@ impl RunManager {
         handle: Arc<RunHandle>,
         allocation: CpuAllocation,
         guard: LoadGuard,
+        mut sampler: TelemetrySampler,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let mut watchdog = Watchdog::new(guard);
         if let Ok(mut guards) = handle.guards_not_enforced.write() {
@@ -2160,7 +2182,6 @@ impl RunManager {
         // Finish the first observation before queuing any module. Temperatures
         // are meaningful even though CPU and I/O need two counter readings.
         let baseline = tokio::task::spawn_blocking(move || {
-            let mut sampler = TelemetrySampler::new();
             let first = sampler.sample();
             (sampler, first)
         })
@@ -3757,6 +3778,38 @@ mod tests {
             assert_eq!(handle.telemetry_count() as u32, tick + 1);
         }
         assert!(handle.is_cancelled());
+    }
+
+    #[test]
+    fn core_only_watchdog_stops_on_loss_or_a_single_alarm() {
+        use darcbench_protocol::events::CoreCoverage;
+        let reading = TelemetrySnapshot {
+            cpu_temp_c: Some(45.0),
+            cpu_critical_margin_c: Some(50.0),
+            cpu_core_coverage: Some(CoreCoverage {
+                channels: 12,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for fault in 0..6 {
+            let handle =
+                RunHandle::new(RunId::try_new().expect("id"), Profile::Quick, vec![], None);
+            let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+            let mut bad = reading.clone();
+            match fault {
+                0 => bad.cpu_critical_margin_partial = true,
+                1 => bad.cpu_temp_c = None,
+                2 => bad.cpu_critical_margin_c = Some(5.0),
+                3 => bad.cpu_core_coverage.as_mut().unwrap().alarm = true,
+                4 => bad.cpu_core_coverage.as_mut().unwrap().at_max = true,
+                _ => bad.cpu_temp_c = Some(85.0),
+            }
+            assert!(watchdog.observe(&handle, reading.clone(), None, None));
+            assert!(!watchdog.observe(&handle, bad, Some(handle.telemetry_scope()), None));
+            assert_eq!(handle.telemetry_count(), 1);
+            assert!(handle.is_cancelled());
+        }
     }
 
     #[test]

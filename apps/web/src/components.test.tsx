@@ -144,6 +144,27 @@ describe('Telemetry', () => {
     expect(screen.queryByText(/elevated CPU steal/)).toBeNull();
   });
 
+  it('shows the core-only source and keeps lost coverage visible without a margin', () => {
+    const coreCoverage = { channels: 12, alarm: false, at_max: false };
+    const { rerender } = render(
+      <Telemetry latest={point({ tempC: 36, criticalMarginC: 60, coreCoverage })} history={[]} />,
+    );
+    expect(screen.getByText('Hottest core')).toBeTruthy();
+    expect(screen.getByText('12 core sensors · no package reading')).toBeTruthy();
+    expect(screen.getByText('60.0 °C to critical')).toBeTruthy();
+    rerender(<Telemetry latest={point({ coreCoverage, partialThermals: true })} history={[]} />);
+    expect(screen.getByText('Incomplete sensor coverage')).toBeTruthy();
+    expect(screen.queryByText(/to critical/)).toBeNull();
+    rerender(
+      <Telemetry latest={point({ coreCoverage: { ...coreCoverage, alarm: true, at_max: true } })} history={[]} />,
+    );
+    expect(screen.getByText('Critical alarm reported')).toBeTruthy();
+    expect(screen.getByText('Core cooling limit reached')).toBeTruthy();
+    rerender(<Telemetry latest={point({ tempC: 41 })} history={[]} />);
+    expect(screen.getByText('Temperature')).toBeTruthy();
+    expect(screen.queryByText('Hottest core')).toBeNull();
+  });
+
   it('flags steal above 1%', () => {
     render(<Telemetry latest={point({ cpuSteal: 3 })} history={[point()]} />);
     expect(screen.getByText(/elevated CPU steal/)).toBeTruthy();

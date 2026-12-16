@@ -22,7 +22,7 @@ on the first channel when hardware control is available. A Tdie reading on
 the second channel will therefore usually have **no paired critical limit**.
 Borrowing the Tctl limit would manufacture a physical temperature margin.
 
-## Sampling contract
+## Original 0.3.0-rc.1 sampling contract
 
 [The telemetry sampler](../../crates/darcbench-inventory/src/telemetry.rs)
 discovers channels when constructed. Calling `cpu_thermals()` immediately
@@ -86,3 +86,61 @@ hidden by the system or detect newly added devices during a run. Separate
 sysfs reads are not an atomic hardware snapshot. Temperatures can change
 between ticks. These observations inform workload admission and cancellation.
 They cannot guarantee cooling capacity or replace hardware thermal protection.
+
+
+## Development extension for core-only Intel hosts
+
+The Rust sampler retains package, die and CPU thermal-zone discovery as the
+primary path. It never switches sources during a measurement. Only when
+there is no such channel does the development sampler construct a core
+monitor. An identified but invalid primary input cannot trigger this path.
+The independently implemented Python observer also compares source mode,
+channel count and limits before collection. Neither observer infers a package
+temperature from core readings.
+
+The fallback accepts only fully online, single-die-per-package topologies.
+Both implementations group logical CPUs by physical package and core,
+verify each SMT sibling set, and compare the multiset of sorted core IDs
+per package with the one exposed by distinct coretemp devices. IDs may be
+sparse. The channel stem must agree with the core label. Device order never
+identifies a socket. When two packages have the same core IDs this check
+cannot establish which device belongs to which physical socket. Extrema and
+limits are computed per channel and are invariant to that permutation.
+
+Discovery retains device paths, logical CPU membership and channel limits.
+The fallback rechecks topology and identity every tick, at an additional
+cost proportional to the number of CPUs. Reuse the sampler from run
+preflight through the baseline and watchdog. Reject partial coverage,
+offline or remapped CPUs, loss of readings, asserted alarms, disabled or
+faulted sensors, invalid critical values, changing limits or a reached
+channel maximum. Each valid channel requires a positive cooling maximum
+at or below its own critical limit. No maximum substitutes for a critical
+limit. Absolute and critical-margin thresholds apply independently.
+
+| Stage | Required peak | Required minimum critical margin |
+|---|---|---|
+| Admission and first baseline | below 80 °C | above 10 °C |
+| Running | below 85 °C | above 5 °C |
+
+The optional `cpu_core_coverage` field carries the frozen channel count,
+alarm and at_max flags. Failed coverage yields missing aggregate temperature
+and margin with the partial flag set. The signed preflight identifies the
+source through `cpu.core_channels`. Event verification checks this declaration,
+physical count and terminal stop consistency. Existing samples without
+core coverage keep their original serialization. Replaying signed aggregates
+cannot reconstruct raw channels or prove adequate cooling.
+
+The dashboard labels the hottest core separately from an ordinary temperature
+reading. The signed summary retains the frozen channel count and whether any
+tick reported an alarm or reached its cooling maximum. The HTML report shows
+these flags even when a margin is unavailable. A completed core-only run needs
+a valid margin on every signed observation. The offline verifier compares the
+sensor count with the physical-core inventory. Replaying events adds the
+preflight declaration and per-tick checks. The field helper also compares
+the completed summary with its own preview. Original documents without the
+optional field keep their original semantics.
+
+A deployment still needs independent review, complete package checks, observer
+overhead measurements and supervised validation against hardware protection
+on a dedicated host. Service detection stays active. A Nextcloud snap unit
+file is installation evidence only. Its presence does not prove client activity.

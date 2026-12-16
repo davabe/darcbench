@@ -109,6 +109,13 @@ export interface CategoryScore {
   weight: number;
 }
 
+/** Present only for the Intel core-only temperature source. */
+export interface CoreCoverage {
+  channels: number;
+  alarm: boolean;
+  at_max: boolean;
+}
+
 /** The envelope fields present on every event. */
 interface Base {
   protocol: string;
@@ -188,6 +195,7 @@ export type DarcEvent =
       cpu_temp_c: number | null;
       cpu_critical_margin_c?: number;
       cpu_critical_margin_partial?: boolean;
+      cpu_core_coverage?: CoreCoverage;
       psi_cpu_some_avg10: number | null;
       disk_unavailable?: boolean;
       net_unavailable?: boolean;
