@@ -312,7 +312,7 @@ fn affinity_from_status(status: Option<&str>) -> Option<Vec<usize>> {
 
 /// Parse the kernel's ascending ranges. Reject a partial or overlapping list
 /// instead of guessing which CPUs it meant.
-fn cpu_ids(list: &str) -> Option<Vec<usize>> {
+pub(crate) fn cpu_ids(list: &str) -> Option<Vec<usize>> {
     cpu_ids_bounded(list, 1 << 20)
 }
 

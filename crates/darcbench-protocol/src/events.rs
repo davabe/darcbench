@@ -225,6 +225,34 @@ pub struct ProcfsReadings {
     pub swap: bool,
 }
 
+/// Only present when the sole available source is the complete Intel core set.
+/// The channel count is frozen at discovery. A lost reading marks coverage partial.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreCoverage {
+    pub channels: usize,
+    pub alarm: bool,
+    pub at_max: bool,
+}
+
+impl CoreCoverage {
+    /// Apply the stricter core-only limits at the first observation and on every tick.
+    pub fn must_stop(
+        self,
+        peak: Option<f64>,
+        margin: Option<f64>,
+        partial: bool,
+        starting: bool,
+    ) -> bool {
+        let (limit, reserve) = if starting { (80.0, 10.0) } else { (85.0, 5.0) };
+        self.channels == 0
+            || self.alarm
+            || self.at_max
+            || partial
+            || !peak.is_some_and(|v| v > 0.0 && v < limit)
+            || !margin.is_some_and(|v| v.is_finite() && v > reserve)
+    }
+}
+
 /// Low-rate system telemetry sampled *while* a module runs.
 ///
 /// Sampling rate is deliberately capped (default 1 Hz) because the observer is
@@ -273,6 +301,8 @@ pub struct TelemetryEvent {
     pub cpu_critical_margin_c: Option<f64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cpu_critical_margin_partial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_core_coverage: Option<CoreCoverage>,
     /// PSI "some" CPU pressure over 10s, when the kernel exposes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psi_cpu_some_avg10: Option<f64>,

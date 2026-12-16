@@ -381,14 +381,17 @@ export function Telemetry({
           />
         </div>
         <div className="tile">
-          <div className="tile-label">Temperature</div>
+          <div className="tile-label">{latest?.coreCoverage ? 'Hottest core' : 'Temperature'}</div>
           <div className="tile-value">{latest?.tempC ? `${latest.tempC.toFixed(0)} °C` : 'n/a'}</div>
-          {latest?.criticalMarginC != null && (
-            <small>
-              {latest.criticalMarginC.toFixed(1)} °C to critical
-              {latest.partialThermals ? ' · partial coverage' : ''}
-            </small>
+          {latest?.coreCoverage && (
+            <div className="muted">
+              {latest.coreCoverage.channels} core sensors · no package reading
+            </div>
           )}
+          {latest?.criticalMarginC != null && <small>{latest.criticalMarginC.toFixed(1)} °C to critical</small>}
+          {latest?.partialThermals && <div className="alert">Incomplete sensor coverage</div>}
+          {latest?.coreCoverage?.alarm && <div className="alert">Critical alarm reported</div>}
+          {latest?.coreCoverage?.at_max && <div className="alert">Core cooling limit reached</div>}
         </div>
       </div>
     </section>

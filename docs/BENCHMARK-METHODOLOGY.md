@@ -985,6 +985,7 @@ A blocked I/O operation or cleanup can delay the actual stop.
 | Runtime | Stop above twice the requested target, capped at 25 hours. The one-shot ceiling is two hours. |
 | Paired CPU thermal limit | Block at preflight or request a stop on a single valid reading with minimum margin at or below zero. Preflight warns at positive headroom up to 5 °C. |
 | Absolute temperature | Block at preflight at 100 °C or above. Stop during a run after 30 consecutive readings at or above 100 °C. A cooler or missing reading resets this count. |
+| Development Intel core-only fallback | Require complete coverage. Block at 80 °C or within 10 °C of critical at start. Stop at 85 °C or within 5 °C of critical while running. Stop immediately at a channel cooling maximum, on a critical alarm or on lost coverage. |
 | Residual CPU estimate | At least 10% of the whole machine for 20 consecutive valid observations degrades the module active at the threshold and on subsequent qualifying samples. At least 40% for 300 consecutive valid observations requests a stop. A missing CPU observation holds the counters. |
 
 Pair each valid package or die reading with its own channel's critical

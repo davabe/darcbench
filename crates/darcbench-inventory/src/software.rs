@@ -86,7 +86,11 @@ const WEB_SERVERS: &[(&str, &[&str])] = &[
     ),
     (
         "Apache httpd",
-        &["/etc/apache2/apache2.conf", "/etc/httpd/conf/httpd.conf"],
+        &[
+            "/etc/apache2/apache2.conf",
+            "/etc/httpd/conf/httpd.conf",
+            "/etc/systemd/system/snap.nextcloud.apache.service",
+        ],
     ),
     ("Caddy", &["/etc/caddy/Caddyfile", "/usr/bin/caddy"]),
     ("LiteSpeed", &["/usr/local/lsws"]),
@@ -116,7 +120,14 @@ const CONTAINER_RUNTIMES: &[(&str, &[&str])] = &[
 ];
 
 const DATABASES: &[(&str, &[&str])] = &[
-    ("MySQL", &["/etc/mysql/my.cnf", "/var/lib/mysql"]),
+    (
+        "MySQL",
+        &[
+            "/etc/mysql/my.cnf",
+            "/var/lib/mysql",
+            "/etc/systemd/system/snap.nextcloud.mysql.service",
+        ],
+    ),
     (
         "MariaDB",
         &["/etc/my.cnf.d/mariadb-server.cnf", "/etc/mysql/mariadb.cnf"],
@@ -125,7 +136,14 @@ const DATABASES: &[(&str, &[&str])] = &[
         "PostgreSQL",
         &["/etc/postgresql", "/var/lib/pgsql", "/var/lib/postgresql"],
     ),
-    ("Redis", &["/etc/redis/redis.conf", "/etc/redis.conf"]),
+    (
+        "Redis",
+        &[
+            "/etc/redis/redis.conf",
+            "/etc/redis.conf",
+            "/etc/systemd/system/snap.nextcloud.redis-server.service",
+        ],
+    ),
     ("Valkey", &["/etc/valkey/valkey.conf"]),
     ("MongoDB", &["/etc/mongod.conf"]),
 ];
@@ -138,6 +156,7 @@ const RUNTIMES: &[(&str, &[&str])] = &[
             "/etc/php/8.3/fpm",
             "/etc/php/8.4/fpm",
             "/usr/sbin/php-fpm",
+            "/etc/systemd/system/snap.nextcloud.php-fpm.service",
         ],
     ),
     ("PHP CLI", &["/usr/bin/php", "/usr/local/bin/php"]),

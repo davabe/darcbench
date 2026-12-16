@@ -22,6 +22,7 @@ import { api } from './api';
 import { EVENT_KINDS, PROTOCOL_VERSION } from './types';
 import type {
   CategoryScore,
+  CoreCoverage,
   DarcEvent,
   Metric,
   ModuleResult,
@@ -62,6 +63,7 @@ export interface TelemetryPoint {
   tempC: number | null;
   criticalMarginC?: number;
   partialThermals?: boolean;
+  coreCoverage?: CoreCoverage;
 }
 
 export interface LogLine {
@@ -259,6 +261,7 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
         tempC: event.cpu_temp_c ?? null,
         criticalMarginC: event.cpu_critical_margin_c,
         partialThermals: event.cpu_critical_margin_partial,
+        coreCoverage: event.cpu_core_coverage,
       };
       const telemetry = [...state.telemetry, point];
       return {

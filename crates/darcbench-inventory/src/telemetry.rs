@@ -12,6 +12,7 @@
 //! Frequency and temperature are point readings. CPU fractions and
 //! device rates require two consistent reads of cumulative counters.
 
+mod cores;
 mod interpreter;
 mod io;
 
@@ -21,7 +22,9 @@ pub use interpreter::InterpreterCpu;
 
 use std::path::{Path, PathBuf};
 
-use darcbench_protocol::events::{CgroupCpuInterval, CpuTimeInterval, ProcfsReadings};
+use darcbench_protocol::events::{
+    CgroupCpuInterval, CoreCoverage, CpuTimeInterval, ProcfsReadings,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::read_into;
@@ -53,9 +56,11 @@ pub struct TelemetrySnapshot {
     /// The channel with least headroom can differ from the hottest channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_critical_margin_c: Option<f64>,
-    /// At least one discovered package or die channel lacks a usable pair.
+    /// At least one discovered CPU channel lacks a usable pair.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cpu_critical_margin_partial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_core_coverage: Option<CoreCoverage>,
     pub psi_cpu_some_avg10: Option<f64>,
     pub psi_io_some_avg10: Option<f64>,
     pub psi_mem_some_avg10: Option<f64>,
@@ -292,13 +297,14 @@ enum FrequencySource {
 /// Absolute temperatures and paired headroom require no baseline interval.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CpuThermals {
-    /// Hottest valid package, die or CPU-related thermal-zone input.
+    /// Hottest valid primary input or peak of a complete core-only set.
     pub cpu_temp_c: Option<f64>,
     /// Minimum signed margin in degrees Celsius among usable hwmon pairs.
     pub cpu_critical_margin_c: Option<f64>,
-    /// At least one discovered hwmon package or die lacks a usable pair.
+    /// At least one discovered hwmon channel lacks a usable pair.
     /// With no identified channels the margin is absent and this is false.
     pub cpu_critical_margin_partial: bool,
+    pub cpu_core_coverage: Option<CoreCoverage>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -335,6 +341,7 @@ pub struct TelemetrySampler {
     frequency: FrequencySource,
     /// Channel identities and paths are discovered once. Values are live.
     thermal_zones: Vec<ThermalSource>,
+    core_monitor: Option<cores::Monitor>,
     /// Reused across samples so a run does not allocate a fresh buffer per
     /// `/proc` file per second.
     buffer: String,
@@ -352,13 +359,20 @@ impl TelemetrySampler {
     /// Resolve sensors once before loading the host. Absolute readings are
     /// useful immediately. Rates need two observations.
     pub fn new() -> Self {
+        let thermal_zones = resolve_thermal_zones();
+        let core_monitor = if thermal_zones.is_empty() {
+            cores::Monitor::discover(Path::new("/sys"))
+        } else {
+            None
+        };
         Self {
             cpu: CpuAccounting::default(),
             previous_cgroup: None,
             sampled_budgets: None,
             io: io::IoSampler::default(),
             frequency: resolve_frequency_source(),
-            thermal_zones: resolve_thermal_zones(),
+            thermal_zones,
+            core_monitor,
             // Comfortably covers /proc/stat and /proc/meminfo without growing.
             buffer: String::with_capacity(8 * 1024),
         }
@@ -383,6 +397,9 @@ impl TelemetrySampler {
     /// Read current thermals before loading the host or during a sample,
     /// without advancing CPU, disk or network delta baselines.
     pub fn cpu_thermals(&self) -> CpuThermals {
+        if let Some(monitor) = &self.core_monitor {
+            return monitor.sample();
+        }
         let mut hottest: Option<i32> = None;
         let mut minimum: Option<i32> = None;
         let mut partial = false;
@@ -403,6 +420,7 @@ impl TelemetrySampler {
             cpu_temp_c: hottest.map(celsius),
             cpu_critical_margin_c: minimum.map(celsius),
             cpu_critical_margin_partial: partial,
+            cpu_core_coverage: None,
         }
     }
 
@@ -518,6 +536,7 @@ impl TelemetrySampler {
         snapshot.cpu_temp_c = thermals.cpu_temp_c;
         snapshot.cpu_critical_margin_c = thermals.cpu_critical_margin_c;
         snapshot.cpu_critical_margin_partial = thermals.cpu_critical_margin_partial;
+        snapshot.cpu_core_coverage = thermals.cpu_core_coverage;
 
         // --- pressure stall information -------------------------------------
         snapshot.psi_cpu_some_avg10 = read_psi("/proc/pressure/cpu", &mut self.buffer);
@@ -1096,6 +1115,7 @@ mod tests {
             io: io::IoSampler::default(),
             frequency: FrequencySource::Unavailable,
             thermal_zones: package_sensors(&root),
+            core_monitor: None,
             buffer: String::new(),
         };
         assert_eq!(sampler.thermal_zones.len(), 3);
@@ -1105,6 +1125,7 @@ mod tests {
                 cpu_temp_c: Some(85.0),
                 cpu_critical_margin_c: Some(4.0),
                 cpu_critical_margin_partial: false,
+                cpu_core_coverage: None,
             }
         );
         remove_file(amd.join("temp2_crit")).unwrap();
@@ -1135,7 +1156,11 @@ mod tests {
     #[test]
     fn hwmon_missing_fields_are_omitted_when_reserializing_older_snapshots() {
         let baseline = serde_json::to_value(TelemetrySnapshot::default()).unwrap();
-        for field in ["cpu_critical_margin_c", "cpu_critical_margin_partial"] {
+        for field in [
+            "cpu_critical_margin_c",
+            "cpu_critical_margin_partial",
+            "cpu_core_coverage",
+        ] {
             assert!(baseline.get(field).is_none());
         }
         let mut restored: TelemetrySnapshot = serde_json::from_value(baseline.clone()).unwrap();
@@ -1176,6 +1201,7 @@ mod tests {
             }
         }
         let mut sampler = TelemetrySampler::new();
+        sampler.core_monitor = None;
         sampler.thermal_zones = package_sensors(&root);
         assert_eq!(sampler.thermal_zones.len(), 4);
         assert_eq!(sampler.cpu_temperature(), Some(43.5));

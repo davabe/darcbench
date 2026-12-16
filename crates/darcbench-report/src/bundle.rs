@@ -599,6 +599,10 @@ pub struct TelemetrySummary {
     pub cpu_critical_margin_samples: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cpu_critical_margin_partial: bool,
+    /// Frozen core count and any alarm or cooling maximum seen in this series.
+    /// Omitted for legacy, package, die and thermal-zone observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_core_coverage: Option<darcbench_protocol::events::CoreCoverage>,
     pub psi_cpu_some_avg10_max: Option<f64>,
 }
 
@@ -792,6 +796,13 @@ impl TelemetrySummary {
                     .count(),
             ),
             cpu_critical_margin_partial: samples.iter().any(|s| s.cpu_critical_margin_partial),
+            cpu_core_coverage: samples.iter().filter_map(|s| s.cpu_core_coverage).reduce(
+                |mut total, reading| {
+                    total.alarm |= reading.alarm;
+                    total.at_max |= reading.at_max;
+                    total
+                },
+            ),
             psi_cpu_some_avg10_max: samples
                 .iter()
                 .filter_map(|s| s.psi_cpu_some_avg10)
@@ -900,6 +911,23 @@ impl Bundle {
     pub fn telemetry_consistent(&self) -> bool {
         let t = &self.telemetry;
         let current = self.run.workload_profile.is_some();
+        if let Some(coverage) = t.cpu_core_coverage {
+            if !current
+                || t.samples == 0
+                || coverage.channels == 0
+                || Some(coverage.channels) != self.environment.cpu.physical_cores
+                || (self.run.state == RunState::Completed
+                    && (t.cpu_critical_margin_samples != Some(t.samples)
+                        || coverage.must_stop(
+                            t.cpu_temp_c_max,
+                            t.cpu_critical_margin_c_min,
+                            t.cpu_critical_margin_partial,
+                            false,
+                        )))
+            {
+                return false;
+            }
+        }
         if !t.plausible_procfs()
             || (current && !t.plausible_cpu())
             || (current
@@ -2003,6 +2031,28 @@ mod tests {
         assert!(summary.cpu_busy_pct_mean.is_finite());
         assert!(summary.cpu_steal_pct_max.is_finite());
         assert!(summary.frequency_drop().is_none());
+    }
+
+    #[test]
+    fn core_only_summary_retains_alarms_and_preserves_legacy_bytes() {
+        let legacy = serde_json::to_value(TelemetrySummary::default()).unwrap();
+        assert!(legacy.get("cpu_core_coverage").is_none());
+        let restored: TelemetrySummary = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), legacy);
+        let reading = |alarm, at_max| TelemetrySnapshot {
+            cpu_temp_c: Some(51.0),
+            cpu_critical_margin_c: Some(45.0),
+            cpu_core_coverage: Some(darcbench_protocol::events::CoreCoverage {
+                channels: 12,
+                alarm,
+                at_max,
+            }),
+            ..Default::default()
+        };
+        let summary = TelemetrySummary::from_samples(&[reading(true, false), reading(false, true)]);
+        let evidence = summary.cpu_core_coverage.unwrap();
+        assert_eq!(evidence.channels, 12);
+        assert!(evidence.alarm && evidence.at_max);
     }
 
     #[test]

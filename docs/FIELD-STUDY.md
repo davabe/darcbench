@@ -19,6 +19,14 @@ total, calibrate the scoring model or qualify a public result. For official
 reference qualification see `docs/CALIBRATION-RUNBOOK.md` in the same source
 revision. The model remains `dbs/0.2.0-dev` and uncalibrated.
 
+## Development changes after the pinned RC
+
+The original 0.3.0-rc.1 handoff requires package, die or CPU thermal-zone
+telemetry. This source tree adds an experimental Intel core-only path.
+A field deployment requires a separately reviewed build, its matching helper
+and a new series. Never combine observations across these acquisition methods.
+An existing production refusal remains final for that attempt.
+
 ## Before starting
 
 - Use a maintenance window on an authorised, idle machine with no live
@@ -109,12 +117,27 @@ limits at discovery remain visible in the coverage counts. A present
 limit outside 40,000 to 150,000 millidegrees is invalid and blocks
 this supervised study. Do not repair the value or disable the channel.
 
+In the development version, if no primary source exists, both observers
+can use a complete Intel coretemp set. Check the new cpu_core_coverage
+record in doctor and the independent temperature logs. Every physical core
+must have a valid input, critical limit, cooling maximum and critical alarm
+status. The running guard stops immediately on an asserted alarm or an
+input reaching its own cooling maximum, even when it is below 85 °C.
+A missing core, changed topology, invalid limit or incomplete margin stops
+the study. A core peak cannot establish the temperature of the uncore.
+See [the sensor contract](experiments/2026-12-15-thermal-sensors.md).
+
 Loss of a reading, a change of identity or critical limit, a reading at
 85 °C or above, at most 5 °C to an observed hwmon critical limit or a
 wall-time overrun requests cancellation. The same sensors must be
 available at the next start. The helper saves valid observations in
 `starting-temperatures.json` and `temperatures.ndjson` before testing
 the thresholds, including a reading that causes a stop.
+The helper bounds each wait by the remaining run time and checks the
+deadline again after observation and on exit. A slow system call or
+scheduler delay can still defer cancellation. A late exit stays in the
+evidence and cannot qualify as an on-time completion.
+
 Sensors can miss short peaks. The observer adds some host activity.
 Allow up to 90 seconds for a cancelled agent to finalise its files. A hard
 termination can leave an incomplete record. Do not restart automatically.

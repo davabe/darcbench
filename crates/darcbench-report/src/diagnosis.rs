@@ -393,6 +393,7 @@ mod tests {
             cpu_temp_c: temp,
             cpu_critical_margin_c: None,
             cpu_critical_margin_partial: false,
+            cpu_core_coverage: None,
             psi_cpu_some_avg10: None,
             psi_io_some_avg10: None,
             psi_mem_some_avg10: None,

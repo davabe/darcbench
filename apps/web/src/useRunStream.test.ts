@@ -116,6 +116,16 @@ describe('the event fold', () => {
     expect(partial.latest).toMatchObject({ cpuBusy: 7, cpuExternal: null });
   });
 
+  it('retains source and alarm flags only on the tick reporting them', () => {
+    const coverage = { channels: 12, alarm: true, at_max: false };
+    const view = fold([
+      { ...telemetry(0), cpu_core_coverage: coverage, cpu_critical_margin_partial: true },
+      telemetry(1),
+    ]);
+    expect(view.telemetry[0]).toMatchObject({ coreCoverage: coverage, partialThermals: true });
+    expect(view.latest?.coreCoverage).toBeUndefined();
+  });
+
   it(`bounds telemetry to the last ${TELEMETRY_WINDOW} points`, () => {
     const events = Array.from({ length: TELEMETRY_WINDOW + 20 }, (_, seq) => telemetry(seq, seq));
     const view = fold(events);
