@@ -312,7 +312,8 @@ enum ThermalSource {
     Zone(PathBuf),
     Package {
         input: PathBuf,
-        critical: PathBuf,
+        /// Absent when the channel has no limit that applies to its input.
+        critical: Option<PathBuf>,
         label: PathBuf,
         expected_label: String,
         driver: PathBuf,
@@ -642,7 +643,9 @@ impl ThermalSource {
                 // Reject sentinel and whole-degree limits on this millidegree ABI.
                 (
                     valid_millicelsius(input, 1),
-                    valid_millicelsius(critical, 40_000),
+                    critical
+                        .as_deref()
+                        .and_then(|path| valid_millicelsius(path, 40_000)),
                 )
             }
         }
@@ -669,6 +672,8 @@ fn package_sensors(root: &Path) -> Vec<ThermalSource> {
         let Ok(files) = std::fs::read_dir(&dir) else {
             continue;
         };
+        let before = inputs.len();
+        let mut control = None;
         for entry in files.flatten() {
             let file = entry.file_name();
             let Some(stem) = file.to_str().and_then(|s| s.strip_suffix("_label")) else {
@@ -694,21 +699,35 @@ fn package_sensors(root: &Path) -> Vec<ThermalSource> {
                             n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok()
                         })
                 }
-                "k10temp" => index == "2" && label == "Tdie",
+                // k10temp exposed Tdie as temp1 before Linux 5.7 and as temp2
+                // since then. Only the label identifies the channel.
                 _ => label == "Tdie",
             };
-            if selected {
-                inputs.push(ThermalSource::Package {
-                    input: dir.join(format!("{stem}_input")),
-                    critical: dir.join(format!("{stem}_crit")),
-                    label: entry.path(),
-                    expected_label: label.to_string(),
-                    driver: driver.clone(),
-                    expected_driver: name.to_string(),
-                    fault: dir.join(format!("{stem}_fault")),
-                    enabled: dir.join(format!("{stem}_enable")),
-                });
+            let fallback = name == "k10temp" && index == "1" && label == "Tctl";
+            if !selected && !fallback {
+                continue;
             }
+            let source = ThermalSource::Package {
+                input: dir.join(format!("{stem}_input")),
+                critical: selected.then(|| dir.join(format!("{stem}_crit"))),
+                label: entry.path(),
+                expected_label: label.to_string(),
+                driver: driver.clone(),
+                expected_driver: name.to_string(),
+                fault: dir.join(format!("{stem}_fault")),
+                enabled: dir.join(format!("{stem}_enable")),
+            };
+            if selected {
+                inputs.push(source);
+            } else {
+                control = Some(source);
+            }
+        }
+        // Since Linux 5.15 k10temp omits Tdie on models without a Tctl offset,
+        // including all recent ones. Tctl then gives the absolute temperature.
+        // It remains a control value and never supplies a margin.
+        if inputs.len() == before {
+            inputs.extend(control);
         }
     }
     inputs
@@ -1182,7 +1201,6 @@ mod tests {
             ("coretemp", "Package id 1", "43500"),
             ("coretemp", "Core 12", "50000"),
             ("k10temp", "Tdie", "38500"),
-            ("k10temp", "Tctl", "80000"),
             ("nvme", "Package id 0", "89000"),
             ("coretemp", "Package id 2", "999000"),
         ]
@@ -1200,6 +1218,9 @@ mod tests {
                 std::fs::write(device.join(name), raw).unwrap();
             }
         }
+        // A device with a Tdie channel never contributes its Tctl channel.
+        std::fs::write(root.join("hwmon3/temp1_label"), "Tctl").unwrap();
+        std::fs::write(root.join("hwmon3/temp1_input"), "80000").unwrap();
         let mut sampler = TelemetrySampler::new();
         sampler.core_monitor = None;
         sampler.thermal_zones = package_sensors(&root);
@@ -1207,6 +1228,49 @@ mod tests {
         assert_eq!(sampler.cpu_temperature(), Some(43.5));
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(sampler.cpu_temperature(), None);
+    }
+
+    #[test]
+    fn hwmon_k10temp_follows_the_label_and_never_pairs_a_tctl_fallback() {
+        let root =
+            std::env::temp_dir().join(darcbench_protocol::RunId::try_new().unwrap().as_str());
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("hwmon0");
+        let mut sampler = TelemetrySampler::new();
+        sampler.core_monitor = None;
+        for (channels, temperature, margin) in [
+            // Linux 4.18 to 5.6.
+            (
+                &[("Tdie", "60000"), ("Tctl", "87000")][..],
+                60.0,
+                Some(35.0),
+            ),
+            // Linux 5.7 to 5.14, and later models with a Tctl offset.
+            (&[("Tctl", "87000"), ("Tdie", "60000")], 60.0, Some(35.0)),
+            // Linux 5.15 and later on every other model.
+            (&[("Tctl", "70000"), ("Tccd1", "91000")], 70.0, None),
+        ] {
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("name"), "k10temp").unwrap();
+            for (i, (label, input)) in channels.iter().enumerate() {
+                for (field, value) in [("label", *label), ("input", *input), ("crit", "95000")] {
+                    std::fs::write(dir.join(format!("temp{}_{field}", i + 1)), value).unwrap();
+                }
+            }
+            sampler.thermal_zones = package_sensors(&root);
+            assert_eq!(
+                sampler.cpu_thermals(),
+                CpuThermals {
+                    cpu_temp_c: Some(temperature),
+                    cpu_critical_margin_c: margin,
+                    cpu_critical_margin_partial: margin.is_none(),
+                    cpu_core_coverage: None,
+                },
+                "{channels:?}"
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

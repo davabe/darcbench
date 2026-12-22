@@ -109,7 +109,12 @@ impl Layout {
         Ok(Self { membership, mounts })
     }
 
-    fn resolve(&self, controller: &str) -> io::Result<Option<Hierarchy>> {
+    /// `check` confirms that a candidate is what its mount entry claims.
+    fn select(
+        &self,
+        controller: &str,
+        check: impl Fn(&Hierarchy) -> io::Result<()>,
+    ) -> io::Result<Option<Hierarchy>> {
         let mut unified = None;
         let mut legacy = None;
         for entry in self.membership.lines() {
@@ -132,7 +137,7 @@ impl Layout {
         if !valid_path(group) {
             return Err(invalid());
         }
-        let best = self
+        let candidates: Vec<_> = self
             .mounts
             .iter()
             .filter(|m| {
@@ -140,30 +145,40 @@ impl Layout {
                     && (version == Version::V2 || m.options.split(',').any(|c| c == controller))
             })
             .filter_map(|m| Some((m, group.strip_prefix(&m.root).ok()?)))
-            // Prefer the mount exposing the largest set of ancestors.
-            .max_by_key(|(_, tail)| tail.components().count());
-        let (m, tail) = best.ok_or_else(invalid)?;
-        Ok(Some(Hierarchy {
-            version,
-            root: m.target.clone(),
-            leaf: m.target.join(tail),
-        }))
+            .map(|(m, tail)| (m, tail, tail.components().count()))
+            .collect();
+        // Prefer the mount exposing the largest set of ancestors. Another
+        // mount can expose the same set when something covers one of them. A
+        // smaller set would silently drop the limits of the ancestors it hides.
+        let depth = candidates.iter().map(|(_, _, depth)| *depth).max();
+        let mut failure = invalid();
+        for (m, tail, _) in candidates.iter().rev().filter(|c| Some(c.2) == depth) {
+            let tree = Hierarchy {
+                version,
+                root: m.target.clone(),
+                leaf: m.target.join(tail),
+            };
+            match check(&tree) {
+                Ok(()) => return Ok(Some(tree)),
+                Err(error) => failure = error,
+            }
+        }
+        Err(failure)
     }
 
     fn visible(&self, controller: &str) -> io::Result<Option<Hierarchy>> {
-        let Some(tree) = self.resolve(controller)? else {
-            return Ok(None);
-        };
-        // An overmount or a process migration must not make a missing
-        // controller file look like a confirmed unlimited controller.
-        let magic = match tree.version {
-            Version::V1 => 0x27e0eb,
-            Version::V2 => 0x63677270,
-        };
-        if rustix::fs::statfs(&tree.leaf)?.f_type as u32 != magic {
-            return Err(invalid());
-        }
-        Ok(Some(tree))
+        self.select(controller, |tree| {
+            // An overmount or a process migration must not make a missing
+            // controller file look like a confirmed unlimited controller.
+            let magic = match tree.version {
+                Version::V1 => 0x27e0eb,
+                Version::V2 => 0x63677270,
+            };
+            if rustix::fs::statfs(&tree.leaf)?.f_type as u32 != magic {
+                return Err(invalid());
+            }
+            Ok(())
+        })
     }
 }
 
@@ -254,24 +269,34 @@ fn memory_bounds(
     tree: &Hierarchy,
     read: impl Fn(&Path) -> io::Result<Option<String>>,
 ) -> io::Result<Memory> {
-    let (max_name, usage_name) = match tree.version {
-        Version::V1 => ("memory.limit_in_bytes", "memory.usage_in_bytes"),
-        Version::V2 => ("memory.max", "memory.current"),
+    // The kernel reclaims from and throttles a v2 group above memory.high. A
+    // workload sized past it would measure that pressure, or be stopped by a
+    // userspace OOM daemon, long before it reached memory.max.
+    let (max_names, usage_name): (&[&str], _) = match tree.version {
+        Version::V1 => (&["memory.limit_in_bytes"], "memory.usage_in_bytes"),
+        Version::V2 => (&["memory.max", "memory.high"], "memory.current"),
     };
     let mut limit: Option<u64> = None;
     let mut available = Some(u64::MAX);
     for dir in tree.directories() {
-        let raw = read(&dir.join(max_name))?;
-        let maximum = match (tree.version, raw.as_deref().map(str::trim)) {
-            (Version::V2, None | Some("max")) => continue,
-            (Version::V1, None) => return Err(invalid()),
-            (_, Some(raw)) => number(raw)?,
-        };
-        // v1's unlimited value is LONG_MAX rounded down to a page on
-        // 64-bit Linux. A real zero limit must constrain the process.
-        if tree.version == Version::V1 && maximum >= (1u64 << 62) {
-            continue;
+        let mut tightest: Option<u64> = None;
+        for name in max_names {
+            let raw = read(&dir.join(name))?;
+            let bound = match (tree.version, raw.as_deref().map(str::trim)) {
+                (Version::V2, None | Some("max")) => continue,
+                (Version::V1, None) => return Err(invalid()),
+                (_, Some(raw)) => number(raw)?,
+            };
+            // v1's unlimited value is LONG_MAX rounded down to a page on
+            // 64-bit Linux. A real zero limit must constrain the process.
+            if tree.version == Version::V1 && bound >= (1u64 << 62) {
+                continue;
+            }
+            tightest = Some(tightest.map_or(bound, |old| old.min(bound)));
         }
+        let Some(maximum) = tightest else {
+            continue;
+        };
         let current = read(&dir.join(usage_name))
             .ok()
             .flatten()
@@ -332,6 +357,12 @@ pub(crate) fn cpu_observation() -> (Option<Vec<CpuBudget>>, Option<PathBuf>) {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    impl Layout {
+        fn resolve(&self, controller: &str) -> io::Result<Option<Hierarchy>> {
+            self.select(controller, |_| Ok(()))
+        }
+    }
 
     fn layout(membership: &str, mounts: &str) -> Layout {
         Layout {
@@ -478,6 +509,51 @@ mod tests {
             .resolve("cpu")
             .is_err());
         assert_eq!(mount_path("/a\\134040b").unwrap(), Path::new("/a\\040b"));
+    }
+
+    #[test]
+    fn a_covered_mount_yields_only_to_one_with_the_same_ancestors() {
+        let mounts = "1 2 0:4 / /first rw - cgroup2 none rw\n\
+                      2 3 0:4 / /second rw - cgroup2 none rw\n\
+                      3 4 0:4 /jobs /narrow rw - cgroup2 none rw";
+        let groups = layout("0::/jobs/bench\n", mounts);
+        let except = |covered: &'static [&str]| {
+            groups.select("cpu", move |tree| {
+                if covered.iter().any(|root| Path::new(root) == tree.root) {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            })
+        };
+        assert_eq!(except(&[]).unwrap().unwrap().root, Path::new("/second"));
+        let tree = except(&["/second"]).unwrap().unwrap();
+        assert_eq!(tree.leaf, Path::new("/first/jobs/bench"));
+        // The narrow mount hides the root group, so its limits would vanish.
+        assert!(except(&["/first", "/second"]).is_err());
+    }
+
+    #[test]
+    fn a_v2_reclaim_threshold_bounds_memory_like_a_hard_limit() {
+        let mut files = [
+            ("/cg/jobs/bench/memory.max", "max"),
+            ("/cg/jobs/bench/memory.high", "max"),
+            ("/cg/jobs/memory.max", "2147483648"),
+            ("/cg/jobs/memory.high", "1073741824"),
+            ("/cg/jobs/memory.current", "943718400"),
+        ];
+        let expected = Memory {
+            limit: Some(1 << 30),
+            remaining: Some(124 << 20),
+        };
+        assert_eq!(memory_bounds(&v2(), read_files(&files)).unwrap(), expected);
+        // The hard limit still applies when it is the lower of the two.
+        files[2].1 = "1073741824";
+        files[3].1 = "2147483648";
+        assert_eq!(memory_bounds(&v2(), read_files(&files)).unwrap(), expected);
+        for bad in ["denied", "NaN", ""] {
+            files[3].1 = bad;
+            assert!(memory_bounds(&v2(), read_files(&files)).is_err());
+        }
     }
 
     #[test]

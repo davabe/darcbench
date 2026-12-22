@@ -275,8 +275,8 @@ The score card keeps its original arithmetic. A separately counted
 `unresolved_storage_targets` is the number of measured module attempts
 without a verified binding to the storage device.
 
-For legacy signatures covering private mount data, the CLI and API withhold
-raw bundle export. Verify the original file locally or use a redacted view.
+For legacy signatures covering private mount data or an interface name that
+contains a hardware address, the CLI and API withhold raw bundle export. Verify the original file locally or use a redacted view.
 
 ```bash
 darcbench verify bundle.json

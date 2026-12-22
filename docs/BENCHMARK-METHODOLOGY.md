@@ -997,6 +997,8 @@ and the Linux [hwmon](https://docs.kernel.org/hwmon/sysfs-interface.html),
 [coretemp](https://docs.kernel.org/hwmon/coretemp.html) and
 [k10temp](https://docs.kernel.org/hwmon/k10temp.html) interfaces. AMD
 Tctl and Tdie are distinct. A Tctl threshold cannot be borrowed for Tdie.
+A device that exposes only Tctl supplies an absolute temperature without
+a margin.
 
 ### Residual CPU
 

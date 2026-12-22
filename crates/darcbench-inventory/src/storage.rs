@@ -5,6 +5,9 @@
 //! network-attached. Capturing that context is what makes a storage score
 //! comparable at all.
 
+use std::borrow::Cow;
+use std::path::Path;
+
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -46,7 +49,7 @@ pub struct Mount {
     pub fstype: String,
     pub options: Vec<String>,
     /// True for filesystems whose performance is not the local disk's:
-    /// nfs, cifs, ceph, glusterfs, and friends.
+    /// nfs, cifs, ceph, glusterfs, a hypervisor's virtiofs share and friends.
     pub network_backed: bool,
 }
 
@@ -197,8 +200,12 @@ const NETWORK_FILESYSTEMS: &[&str] = &[
     "glusterfs",
     "lustre",
     "9p",
+    "virtiofs",
     "sshfs",
+    // Clients that run in user space. The mount table prefixes their type.
     "fuse.sshfs",
+    "fuse.glusterfs",
+    "fuse.ceph-fuse",
 ];
 
 /// Pseudo-filesystems that carry no storage-performance meaning.
@@ -239,14 +246,14 @@ pub fn memory_filesystem(magic: u32) -> Option<&'static str> {
 
 impl StorageInfo {
     pub fn collect(gaps: &mut Vec<Gap>) -> Self {
-        let devices = collect_devices();
+        let devices = collect_devices(Path::new("/sys/block"));
         if devices.is_empty() {
             gaps.push(Gap {
                 field: "storage.devices".into(),
                 reason: "/sys/block empty or unreadable (common inside containers)".into(),
             });
         }
-        let mounts = collect_mounts();
+        let mounts = collect_mounts(Path::new(MOUNT_TABLE), gaps);
 
         let mut indicators = Vec::new();
         if read_file("/proc/mdstat").is_some_and(|s| s.lines().any(|l| l.starts_with("md"))) {
@@ -335,8 +342,14 @@ impl StorageInfo {
         if self.mounts.iter().any(|m| m.target == REDACTED) {
             // Resolve privately against the local mount table on demand. Do
             // not retain paths in the snapshot or guess after a topology change.
-            let raw = read_file("/proc/self/mounts")?;
-            return self.lookup_local_mount(&target, &raw);
+            let raw = std::fs::read(MOUNT_TABLE).ok()?;
+            let table = String::from_utf8_lossy(&raw);
+            if matches!(table, Cow::Owned(_)) {
+                // A replaced byte can hide the mount of a path with such a
+                // name. Report no mount for it, not one of its parents.
+                target.to_str()?;
+            }
+            return self.lookup_local_mount(&target, &table);
         }
         self.mounts
             .iter()
@@ -366,8 +379,14 @@ impl StorageInfo {
     }
 }
 
-fn collect_devices() -> Vec<BlockDevice> {
-    let Ok(entries) = std::fs::read_dir("/sys/block") else {
+/// NVMe multipath registers one hidden disk for each path to a namespace. Only
+/// the shared disk can be opened, so a path is not a device of its own.
+pub(crate) fn is_hidden(disk: &Path) -> bool {
+    std::fs::read_to_string(disk.join("hidden")).is_ok_and(|value| value.trim() == "1")
+}
+
+fn collect_devices(root: &Path) -> Vec<BlockDevice> {
+    let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
     };
     let mut devices: Vec<BlockDevice> = entries
@@ -378,7 +397,10 @@ fn collect_devices() -> Vec<BlockDevice> {
             if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") {
                 return None;
             }
-            let base = format!("/sys/block/{name}");
+            if is_hidden(&entry.path()) {
+                return None;
+            }
+            let base = entry.path().to_string_lossy().into_owned();
             // sysfs reports size in 512-byte sectors regardless of the device's
             // real block size.
             let sectors: u64 = read_parse(&format!("{base}/size")).unwrap_or(0);
@@ -432,11 +454,22 @@ fn active_scheduler(raw: &str) -> Option<String> {
         .or_else(|| raw.split_whitespace().next().map(str::to_string))
 }
 
-fn collect_mounts() -> Vec<Mount> {
-    let Some(raw) = read_file("/proc/self/mounts") else {
+const MOUNT_TABLE: &str = "/proc/self/mounts";
+
+/// A mount point can contain any byte except NUL. One name in an older
+/// encoding must not discard the whole table. Every value kept is ASCII.
+fn collect_mounts(table: &Path, gaps: &mut Vec<Gap>) -> Vec<Mount> {
+    let Ok(raw) = std::fs::read(table) else {
+        gaps.push(Gap {
+            field: "storage.mounts".into(),
+            reason: "mount table unreadable. Filesystem types and network storage are unknown."
+                .into(),
+        });
         return Vec::new();
     };
-    parse_mounts(&raw).map(|(_, mount)| mount).collect()
+    parse_mounts(&String::from_utf8_lossy(&raw))
+        .map(|(_, mount)| mount)
+        .collect()
 }
 
 fn parse_mounts(raw: &str) -> impl Iterator<Item = (&str, Mount)> {
@@ -486,7 +519,7 @@ mod tests {
 
     #[test]
     fn pseudo_filesystems_are_excluded() {
-        let mounts = collect_mounts();
+        let mounts = collect_mounts(Path::new(MOUNT_TABLE), &mut Vec::new());
         assert!(!mounts.iter().any(|m| m.fstype == "proc"));
         assert!(!mounts.iter().any(|m| m.fstype == "sysfs"));
         assert!(!mounts.iter().any(|m| m.fstype.starts_with("cgroup")));
@@ -502,6 +535,44 @@ mod tests {
             assert_eq!(mount.fstype, "nfs4");
             assert_eq!(mount.options, ["rw", "hard"]);
         }
+    }
+
+    #[test]
+    fn a_mount_name_that_is_not_utf8_does_not_discard_the_table() {
+        let root =
+            std::env::temp_dir().join(darcbench_protocol::RunId::try_new().unwrap().as_str());
+        std::fs::create_dir(&root).unwrap();
+        let table = root.join("mounts");
+        let mut raw = b"/dev/sda1 / xfs rw 0 0\n/dev/sdb1 /srv/m".to_vec();
+        raw.extend(b"\xfasica ext4 ro 0 0\nhost:/x /mnt nfs4 rw 0 0\n");
+        std::fs::write(&table, raw).unwrap();
+        let mut gaps = Vec::new();
+        let mounts = collect_mounts(&table, &mut gaps);
+        let types: Vec<_> = mounts.iter().map(|m| m.fstype.as_str()).collect();
+        assert_eq!(types, ["xfs", "ext4", "nfs4"]);
+        assert_eq!(mounts[0].target, "/");
+        assert!(mounts[2].network_backed && gaps.is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(collect_mounts(&table, &mut gaps).is_empty());
+        assert_eq!(gaps[0].field, "storage.mounts");
+    }
+
+    #[test]
+    fn a_hidden_multipath_member_is_not_a_device() {
+        let root =
+            std::env::temp_dir().join(darcbench_protocol::RunId::try_new().unwrap().as_str());
+        for (name, hidden) in [("nvme0n1", "0"), ("nvme0c0n1", "1"), ("nvme0c1n1", "1")] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("hidden"), hidden).unwrap();
+            std::fs::write(root.join(name).join("size"), "2048").unwrap();
+        }
+        // Kernels before 4.15 have no such file.
+        std::fs::create_dir(root.join("sda")).unwrap();
+        let devices = collect_devices(&root);
+        let names: Vec<_> = devices.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["nvme0n1", "sda"]);
+        assert_eq!(devices[0].size_bytes, 1 << 20);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
@@ -649,5 +720,23 @@ mod tests {
             network_backed: NETWORK_FILESYSTEMS.contains(&"nfs4"),
         };
         assert!(m.network_backed);
+        // Types as the mount table spells them. An unknown FUSE client stays
+        // private and unclassified.
+        let raw = "host:/vol /srv fuse.glusterfs rw 0 0\n\
+                   ceph-fuse /srv fuse.ceph-fuse rw 0 0\n\
+                   share /srv virtiofs rw 0 0\n\
+                   x /srv fuse.private-name rw 0 0\n";
+        let seen: Vec<_> = parse_mounts(raw)
+            .map(|(_, m)| (m.fstype, m.network_backed))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("fuse.glusterfs".into(), true),
+                ("fuse.ceph-fuse".into(), true),
+                ("virtiofs".into(), true),
+                (REDACTED.to_string(), false),
+            ]
+        );
     }
 }
