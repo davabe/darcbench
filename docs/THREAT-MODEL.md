@@ -2,7 +2,7 @@
 
 This analysis uses STRIDE and the trust boundaries in
 [the architecture](ARCHITECTURE.md). It describes the implementation prepared
-for the local `0.3.0-rc.1` candidate. References to code and tests explain
+for the local `0.3.0-rc.2` candidate. References to code and tests explain
 how to inspect a control. They imply no external audit, approval, deployment
 or execution of a release workflow.
 

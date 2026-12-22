@@ -1,7 +1,7 @@
 # Benchmark module specification
 
 This specification describes the eleven built-in Linux workloads in the local
-`0.3.0-rc.1` agent. The [Rust interface](../crates/darcbench-core/src/module.rs)
+`0.3.0-rc.2` agent. The [Rust interface](../crates/darcbench-core/src/module.rs)
 is compiled into the agent. The [registry](../crates/darcbench-modules/src/registry.rs)
 selects trusted implementations by ID. A JSON file describes a workload and
 cannot install or replace code.
@@ -10,7 +10,7 @@ cannot install or replace code.
 
 | Contract | RC identifier | What it governs |
 |---|---|---|
-| Agent | `0.3.0-rc.1` | Build, orchestration and local interfaces |
+| Agent | `0.3.0-rc.2` | Build, orchestration and local interfaces |
 | Catalogue | `darcbench.module/1` | Published workload manifests |
 | Workload | Three numeric components per module | The experiment behind each metric |
 | Event stream | `darcbench.events/1` | Live run events |

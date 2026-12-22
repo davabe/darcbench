@@ -1,6 +1,6 @@
 # DARCBench scoring system
 
-The local Linux agent `0.3.0-rc.1` uses **`dbs/0.2.0-dev` with uncalibrated
+The local Linux agent `0.3.0-rc.2` uses **`dbs/0.2.0-dev` with uncalibrated
 DARC-REF-1 targets**. Both supported models set `uncalibrated = true`.
 Use the scores to investigate a run. Start with its physical measurements,
 coverage and verdict. A category scores 1000 when the weighted geometric

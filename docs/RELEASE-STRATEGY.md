@@ -4,7 +4,7 @@
 
 | Artifact | Version for the local candidate | What changes it |
 |---|---|---|
-| Agent and workspace packages | `0.3.0-rc.1` | A software release |
+| Agent and workspace packages | `0.3.0-rc.2` | A software release |
 | Event protocol | `darcbench.events/1` | A breaking event contract change |
 | Bundle schema | `darcbench.bundle/1` | A breaking result format change |
 | Scoring model | `dbs/0.2.0-dev` | A change to score computation |
@@ -34,13 +34,13 @@ unranked on every channel.
 
 ## Pre-1.0 policy
 
-**Local candidate.** `0.3.0-rc.1` is the target for local preparation.
+**Local candidate.** `0.3.0-rc.2` is the target for local preparation.
 This work creates no Git tag, GitHub release, remote approval or artifact
 attestation. Record the actual commit, working tree changes, toolchain,
 targets and checks run when evaluating a candidate. An untested target or
 skipped integration remains an open check. Once the version and dated
 [change log](../CHANGELOG.md) entry are in place, validate them locally with
-`./scripts/release-notes.sh 0.3.0-rc.1 --check-workspace`.
+`./scripts/release-notes.sh 0.3.0-rc.2 --check-workspace`.
 Document each workload once in the selected dated section as
 `module.id@X.Y.Z` in backticks. The check binds those versions to the
 catalogue and compares the agent, workspace dependencies, lockfile and

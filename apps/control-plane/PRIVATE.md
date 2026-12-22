@@ -4,7 +4,7 @@ This preview is for trusted local operators with a dedicated PostgreSQL
 database and a private directory on one machine. HTTP runs over a Unix
 socket. The service has no TCP listener. Do not expose it via a public proxy.
 The [API contract](openapi.yaml) describes 15 paths. This preview keeps
-history and rescoring private. The local `0.3.0-rc.1` preparation adds no
+history and rescoring private. The local `0.3.0-rc.2` preparation adds no
 public upload route, leaderboard or verification tier.
 
 ## Try it without a production database

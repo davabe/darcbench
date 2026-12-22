@@ -1,5 +1,23 @@
 # Session continuity
 
+## 2026-12-22 | 0.3.0-rc.2
+
+A correction release. The [release notes](../CHANGELOG.md) list the audit
+results. The decisions and restrictions recorded for rc.1 below still apply,
+except where the notes say otherwise.
+
+- Field series started with rc.1 stay separate. The temperature sources and
+  the inventory digest can differ on the same host.
+- The state checks, the inventory and the private service were tested on one
+  x86-64 host. The AMD, Arm, multipath and container cases use recorded
+  fixtures. Confirm them on real hosts before relying on them.
+- Tests that apply load need an idle machine. Preflight refuses them on a
+  host that serves traffic, so use the CI results of the exact revision.
+  An orchestrator test can use `Registry::of` with recorded metrics instead.
+- Two files of the public corpus contain a hardware address inside an
+  interface name. They are signed originals and stay unmodified unless the
+  project owner decides otherwise.
+
 ## 2026-12-15 | 0.3.0-rc.1
 
 The candidate is a Linux field build for x86-64 and AArch64. The

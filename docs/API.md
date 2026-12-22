@@ -68,7 +68,7 @@ Clients branch on `code`, never on `message`.
 
 ### `GET /healthz` — unauthenticated
 ```json
-{ "status": "ok", "agent_version": "0.3.0-rc.1" }
+{ "status": "ok", "agent_version": "0.3.0-rc.2" }
 ```
 
 ### `GET /api/v1/meta` — unauthenticated
@@ -78,7 +78,7 @@ inventory. The dashboard shell and assets are also public.
 
 ```json
 {
-  "product": "DARCBench", "agent_version": "0.3.0-rc.1",
+  "product": "DARCBench", "agent_version": "0.3.0-rc.2",
   "protocol": "darcbench.events/1", "bundle_schema": "darcbench.bundle/1",
   "scoring_model": "dbs/0.2.0-dev", "scoring_calibrated": false,
   "authentication_required": true, "loopback_only": true

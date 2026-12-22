@@ -1,6 +1,6 @@
 # DARCBench benchmark methodology
 
-This document describes the **local Linux agent 0.3.0-rc.1**. Read it
+This document describes the **local Linux agent 0.3.0-rc.2**. Read it
 alongside the [module catalogue and version rules](BENCHMARK-MODULE-SPEC.md)
 and the [scoring system](SCORING-SYSTEM.md). Historical observations below
 retain the workload definitions used to collect them. This release candidate

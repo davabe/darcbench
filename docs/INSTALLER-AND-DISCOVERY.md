@@ -1,6 +1,6 @@
 # Installation and discovery
 
-This guide covers the local Linux candidate `0.3.0-rc.1`. It has no published
+This guide covers the local Linux candidate `0.3.0-rc.2`. It has no published
 release or tag. The examples use a source checkout. The distribution plan and
 publication checks are in [Release strategy](RELEASE-STRATEGY.md).
 

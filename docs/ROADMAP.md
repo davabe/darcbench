@@ -1,8 +1,8 @@
 # Roadmap
 
-## Candidate status on 15 December 2026
+## Candidate status on 22 December 2026
 
-**0.3.0-rc.1 is ready for controlled field evaluation when the checks
+**0.3.0-rc.2 is ready for controlled field evaluation when the checks
 on that exact revision pass.** No public ranking, physical reference,
 production deployment or stable release is implied. Use
 [session continuity](SESSION-CONTINUITY.md) for the next handoff.

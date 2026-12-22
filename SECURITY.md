@@ -16,7 +16,7 @@ bounty.
 ## Supported versions
 
 Before 1.0, only the latest release is supported. After 1.0, support covers
-the current major and the previous minor. Preparing `0.3.0-rc.1` locally
+the current major and the previous minor. Preparing `0.3.0-rc.2` locally
 leaves the supported release unchanged.
 
 ## Threat model

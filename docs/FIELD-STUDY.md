@@ -1,6 +1,6 @@
 # CPU and memory field study
 
-This is the offline field protocol for 0.3.0-rc.1 with `cpu.mixed@1.2.1`
+This is the offline field protocol for 0.3.0-rc.2 with `cpu.mixed@1.2.1`
 and `memory.bandwidth@4.0.0`. Use one copy of the
 tested Linux package on **at least five distinct dedicated physical hosts**.
 A coordinator assigns one alias per chassis and keeps that mapping private.
@@ -19,13 +19,13 @@ total, calibrate the scoring model or qualify a public result. For official
 reference qualification see `docs/CALIBRATION-RUNBOOK.md` in the same source
 revision. The model remains `dbs/0.2.0-dev` and uncalibrated.
 
-## Development changes after the pinned RC
+## Differences between the two candidates
 
-The original 0.3.0-rc.1 handoff requires package, die or CPU thermal-zone
-telemetry. This source tree adds an experimental Intel core-only path.
-A field deployment requires a separately reviewed build, its matching helper
-and a new series. Never combine observations across these acquisition methods.
-An existing production refusal remains final for that attempt.
+0.3.0-rc.1 requires package, die or CPU thermal-zone telemetry. 0.3.0-rc.2
+adds an experimental Intel core-only path and reads AMD processors that
+expose only a control temperature. Start a new series with the new build and
+its matching helper. Never combine observations across these acquisition
+methods. An existing production refusal remains final for that attempt.
 
 ## Before starting
 
@@ -65,7 +65,7 @@ case "$(uname -sm)" in
   'Linux x86_64'|'Linux aarch64') ;;
   *) exit 2 ;;
 esac
-name="darcbench-v0.3.0-rc.1-$(uname -m)-unknown-linux-musl"
+name="darcbench-v0.3.0-rc.2-$(uname -m)-unknown-linux-musl"
 printf '%s  %s\n' "$ARCHIVE_SHA256" "$name.tar.gz" | sha256sum --check --strict
 sha256sum --check --strict SHA256SUMS
 mkdir -m 700 study

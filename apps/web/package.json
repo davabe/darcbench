@@ -1,6 +1,6 @@
 {
   "name": "@darcbench/web",
-  "version": "0.3.0-rc.1",
+  "version": "0.3.0-rc.2",
   "private": true,
   "description": "DARCBench local dashboard. Built to apps/web/dist and embedded into the agent binary.",
   "license": "Apache-2.0",

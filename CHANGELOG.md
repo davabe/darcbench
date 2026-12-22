@@ -7,6 +7,96 @@ own [version boundaries](docs/RELEASE-STRATEGY.md).
 
 ## [Unreleased]
 
+## [0.3.0-rc.2] — 2026-12-22
+
+A correction release after an audit of every crate, the dashboard and the
+private service. It adds the Intel core-only temperature path merged after
+the first candidate. Event, bundle and scoring contracts are unchanged, and
+bundles signed by earlier builds still verify. The provisional
+`dbs/0.2.0-dev` scoring model has **no physical calibration**.
+
+### Workloads
+
+- `node.runtime@4.0.0` writes the 64-module tree before the clock starts.
+  Earlier versions counted those file writes in `module.load`, once per
+  repetition. Never compare that metric across the change.
+- `network.transfer@4.0.1` uses IPv6 when a name has both families and the
+  host has no route over IPv4. Every request used to fail on an IPv6-only
+  host. Nothing changes where IPv4 is routed.
+- Unchanged from the first candidate: `cpu.mixed@1.2.1`,
+  `memory.bandwidth@4.0.0`, `storage.mixed@3.1.3`, `web.static@2.1.1`,
+  `php.runtime@2.0.1`, `database.oltp@2.1.0`, `database.cache@2.2.0`,
+  `wordpress.site@2.0.1` and `deployment.container@3.1.0`.
+
+### Changed
+
+- An endurance run that reaches its logical write allowance after two or
+  more cycles completes, with the reason in `stopped_because`. It used to be
+  reported as failed. A run with a single cycle still fails.
+- `POST /api/v1/runs/{id}/cancel` answers 409 `run_finished` for any finished
+  run. The answer used to depend on which process had executed it.
+- The session cookie is named `darcbench_session_<id>`, with an identifier of
+  the serving process. Clients that match the exact old name must change.
+- `memory.high` bounds the memory budget as `memory.max` does and can refuse
+  a run. More containers are recognised without root, including LXC and WSL2,
+  where the load guard does not apply. `performance_digest` changes on hosts
+  where any of these corrections alters the inventory.
+- `proxy rollback` refuses when it cannot read the whole web server
+  configuration. `--force` still skips the search.
+
+### Added
+
+- CPU and memory studies accept Intel hosts that expose a temperature for
+  every core but none for the package.
+- `status` and the start of `serve` name runs that a crash or a kill cut
+  short, with the stage they reached and the paths left behind.
+- A dropped session cancels a run and signs its measurements, as an interrupt
+  does. `nohup` keeps it going.
+- [How to read a report](docs/READING-A-REPORT.md), for readers who do not
+  know the methodology.
+
+### Fixed
+
+- AMD processors that expose only a control temperature had no temperature
+  guard at all. Intel channels are identified by label, because some kernels
+  number them in a different order.
+- The dashboard renews a lost session before giving up on live progress. Two
+  agents reached through two tunnels no longer sign each other out. The
+  profile picker recovers after a custom run, and the comparison follows the
+  newest runs until the operator chooses.
+- An accepted external report is printed even when it cannot be saved.
+- `DARCBENCH_NO_TUI=1` and an empty `DARCBENCH_HOME` no longer break every
+  command. Commands piped into a reader that closes early stop quietly.
+- A state directory survives a crash while it is being created and concurrent
+  use of its index.
+- Clustered Arm cores, NVMe multipath members, mounts listed after a name
+  that is not UTF-8 and GlusterFS, Ceph and virtiofs mounts are inventoried
+  correctly.
+- A silent connection to the control port of an external test could keep a
+  finished run from delivering its report. The generator also repeats a
+  delivery that got no answer, and accepts fewer connections when the rate
+  would leave them idle until the target closes them.
+- Teardown of a web target no longer hangs when a firewall drops traffic to
+  its own address.
+- The private service completes a request that has arrived in full when the
+  client leaves. Its worker survives a database restart and leaves jobs for
+  an unknown scoring model queued.
+
+### Security
+
+- Interface names that contain a hardware address are redacted by default and
+  before signing. Bundles that already cover such a name verify locally but
+  are not exported or uploaded.
+- An enrolled agent could make the private service keep objects that no quota
+  counted by disconnecting during a commit.
+- Over TLS, a peer that moved one byte at a time could hold a connection of
+  the external web target for as long as it liked. The limits now cover the
+  handshake, each request head and each response.
+- Update parse5 in the dashboard toolchain after a high severity advisory.
+  It is not part of the shipped assets.
+- A test edits every kind of value in the published bundles and requires each
+  edit to be rejected.
+
 ## [0.3.0-rc.1] — 2026-12-15
 
 This pre-1.0 candidate targets Linux x86-64 and arm64. It retains the

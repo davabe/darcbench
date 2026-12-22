@@ -16,7 +16,7 @@ things, and refuses to publish a number it cannot defend.
 
 ## Status
 
-**0.3.0-rc.1 is a Linux release candidate for field testing.**
+**0.3.0-rc.2 is a Linux release candidate for field testing.**
 The measurement engine and offline reports are available for evaluation.
 Physical reference calibration and public ranking remain open.
 

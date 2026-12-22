@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*", "apps/control-plane"]
 
 [workspace.package]
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 edition = "2021"
 # The lowest rustc that can build this workspace, and a promise to anyone
 # building from source. It is NOT the pinned build toolchain - that lives in
@@ -77,12 +77,12 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
-darcbench-protocol = { path = "crates/darcbench-protocol", version = "0.3.0-rc.1" }
-darcbench-core = { path = "crates/darcbench-core", version = "0.3.0-rc.1" }
-darcbench-inventory = { path = "crates/darcbench-inventory", version = "0.3.0-rc.1" }
-darcbench-scoring = { path = "crates/darcbench-scoring", version = "0.3.0-rc.1" }
-darcbench-modules = { path = "crates/darcbench-modules", version = "0.3.0-rc.1" }
-darcbench-report = { path = "crates/darcbench-report", version = "0.3.0-rc.1" }
+darcbench-protocol = { path = "crates/darcbench-protocol", version = "0.3.0-rc.2" }
+darcbench-core = { path = "crates/darcbench-core", version = "0.3.0-rc.2" }
+darcbench-inventory = { path = "crates/darcbench-inventory", version = "0.3.0-rc.2" }
+darcbench-scoring = { path = "crates/darcbench-scoring", version = "0.3.0-rc.2" }
+darcbench-modules = { path = "crates/darcbench-modules", version = "0.3.0-rc.2" }
+darcbench-report = { path = "crates/darcbench-report", version = "0.3.0-rc.2" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

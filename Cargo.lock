@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "darcbench-agent"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -560,7 +560,7 @@ dependencies = [
 
 [[package]]
 name = "darcbench-characterise"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "darcbench-core",
  "darcbench-inventory",
@@ -570,7 +570,7 @@ dependencies = [
 
 [[package]]
 name = "darcbench-core"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "darcbench-protocol",
  "flate2",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "darcbench-inventory"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "darcbench-protocol",
  "hex",
@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "darcbench-modules"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "darcbench-core",
  "darcbench-inventory",
@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "darcbench-protocol"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "getrandom 0.2.17",
  "hex",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "darcbench-report"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "base64 0.22.1",
  "darcbench-inventory",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "darcbench-rescore"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "anyhow",
  "axum",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "darcbench-scoring"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 dependencies = [
  "darcbench-protocol",
  "serde",
