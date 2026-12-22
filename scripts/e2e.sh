@@ -753,14 +753,14 @@ assert kinds[-1] == 'run.completed', 'replay must end where the log ends, got ' 
 on_disk = sum(1 for _ in open('$RUN_DIR/events.ndjson'))
 assert len(seqs) == on_disk, f'replayed {len(seqs)} of {on_disk} recorded events'
 "
-check "a cancel against a finished run is still refused" \
-  "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H "@$STATE/auth" "$B/api/v1/runs/$RUN_ID/cancel")" "404"
+check "a cancel against a finished run is refused as finished" \
+  "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H "@$STATE/auth" "$B/api/v1/runs/$RUN_ID/cancel")" "409"
 check "an unknown run id is still 404"  "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" "$B/api/v1/runs/run_$(printf '0%.0s' $(seq 32))/bundle")" "404"
 
 check "healthz is unauthenticated"      "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/healthz")" "200"
 check "inventory requires a token"      "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/inventory")" "401"
 curl -q -fsS -o /dev/null -c "$STATE/cookies" -X POST -H "@$STATE/auth" "$B/api/v1/session"
-SESSION=$(awk '$6 == "darcbench_session" {print $7}' "$STATE/cookies")
+SESSION=$(awk '$6 ~ /^darcbench_session_[0-9a-f]+$/ {print $7}' "$STATE/cookies")
 if [[ -n "$SESSION" && "$SESSION" != "$TOKEN" ]]; then ok "session is a separate credential"; else bad "session separation"; fi
 printf 'Authorization: Bearer %s\n' "$SESSION" > "$STATE/session-as-bearer"
 check "cookie auth reads inventory" "$(curl -q -s -o /dev/null -w '%{http_code}' -b "$STATE/cookies" "$B/api/v1/inventory")" "200"
@@ -1307,7 +1307,8 @@ if python3 -I - "$BIN" "$STATE" <<'PY'
 import hashlib, json, os, pathlib, select, shutil, signal, subprocess, sys, time
 binary, root = sys.argv[1:]
 expected_hash = 'sha256:' + hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest()
-for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM), ('pipe', None)):
+for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM),
+                  ('hangup', signal.SIGHUP), ('pipe', None)):
     home = pathlib.Path(root) / case
     executable = pathlib.Path(binary)
     if case == 'terminate':

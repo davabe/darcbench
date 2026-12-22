@@ -36,8 +36,32 @@ use crate::runner::{
 };
 use crate::ui;
 
-/// Name of the session cookie the UI exchanges its bootstrap token for.
+/// Prefix of the session cookie the UI exchanges its bootstrap token for.
 const SESSION_COOKIE: &str = "darcbench_session";
+
+/// Browsers share cookies between ports of one host. Two agents reached over
+/// two SSH tunnels to 127.0.0.1 would otherwise replace each other's session.
+/// The suffix identifies this server process and reveals nothing: the secret
+/// it is derived from has 256 bits of entropy.
+fn session_cookie_name(session: &AccessToken) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(session.expose().as_bytes());
+    format!("{SESSION_COOKIE}_{}", hex::encode(&digest[..6]))
+}
+
+/// Reading, parsing and hashing a long run's evidence takes long enough to
+/// hold up the watchdog, live events and cancellation on a one-CPU host.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(work).await.map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "The request could not be completed.",
+        )
+    })?
+}
 
 #[derive(Clone)]
 pub(crate) struct AppState {
@@ -106,7 +130,7 @@ fn authenticate(
     if let Some(cookie) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
         for part in cookie.split(';') {
             if let Some((name, value)) = part.trim().split_once('=') {
-                if name == SESSION_COOKIE && session.matches(value) {
+                if name == session_cookie_name(session) && session.matches(value) {
                     return Some(Auth::Ambient);
                 }
             }
@@ -306,7 +330,8 @@ async fn create_session(
             })?,
     };
     let mut cookie = format!(
-        "{SESSION_COOKIE}={}; Path={prefix}; HttpOnly; SameSite=Strict; Max-Age=86400",
+        "{}={}; Path={prefix}; HttpOnly; SameSite=Strict; Max-Age=86400",
+        session_cookie_name(&state.session),
         state.session.expose()
     );
     // `Secure` must reflect how the *browser* reached us, not how the agent
@@ -343,10 +368,15 @@ async fn inventory(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let auth = require(&headers, &query.auth, &state, false)?;
 
+    let reveal = query.include_sensitive && state.loopback_only && auth == Auth::Header;
+    blocking(move || inventory_value(reveal)).await.map(Json)
+}
+
+fn inventory_value(reveal: bool) -> Result<serde_json::Value, ApiError> {
     let inventory = Inventory::collect();
     // A loopback listener can be behind a proxy or tunnel. A read-only
     // session or a URL alone never authorises disclosure.
-    let policy = if query.include_sensitive && state.loopback_only && auth == Auth::Header {
+    let policy = if reveal {
         RedactionPolicy::Reveal
     } else {
         RedactionPolicy::Redact
@@ -362,12 +392,12 @@ async fn inventory(
                 .with_detail(e.to_string())
             })?;
 
-    Ok(Json(serde_json::json!({
+    Ok(serde_json::json!({
         "inventory": value,
         "memory_capacity": inventory.memory_capacity(),
         "redacted": policy == RedactionPolicy::Redact,
         "performance_digest": inventory.performance_digest(),
-    })))
+    }))
 }
 
 async fn profiles(
@@ -715,9 +745,19 @@ async fn cancel_run(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require(&headers, &query, &state, true)?;
     let id = parse_run_id(&run_id)?;
-    let handle = state
-        .manager
-        .get(&id)
+    let handle = state.manager.get(&id);
+    // The answer must not depend on whether this process still remembers the
+    // run. A result on disk is just as finished.
+    if handle.as_ref().is_some_and(|run| run.state().is_terminal())
+        || (handle.is_none() && state.manager.bundle_metadata(&id).is_some())
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "run_finished",
+            "The run has already finished.",
+        ));
+    }
+    let handle = handle
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?;
     handle.cancel();
     Ok(Json(
@@ -733,7 +773,11 @@ async fn get_bundle(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require(&headers, &query, &state, false)?;
     let id = parse_run_id(&run_id)?;
-    let bundle = match state.manager.get(&id) {
+    blocking(move || bundle_value(&state, &id)).await.map(Json)
+}
+
+fn bundle_value(state: &AppState, id: &RunId) -> Result<serde_json::Value, ApiError> {
+    let bundle = match state.manager.get(id) {
         Some(handle) => handle.bundle().ok_or_else(|| {
             ApiError::new(
                 StatusCode::CONFLICT,
@@ -745,14 +789,14 @@ async fn get_bundle(
         // `RunManager::stored_bundle`.
         None => state
             .manager
-            .stored_bundle(&id)
+            .stored_bundle(id)
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?,
     };
     if bundle.environment.has_private_mount_data() {
         return Err(ApiError::new(StatusCode::CONFLICT, "legacy_private_inventory",
             "This historical signature covers private mount data. Verify the original bundle locally."));
     }
-    serde_json::to_value(&bundle).map(Json).map_err(|e| {
+    serde_json::to_value(&bundle).map_err(|e| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
@@ -770,7 +814,12 @@ async fn get_report(
 ) -> Result<Response, ApiError> {
     require(&headers, &query, &state, false)?;
     let id = parse_run_id(&run_id)?;
-    let bundle = match state.manager.get(&id) {
+    let html = blocking(move || report_html(&state, &id)).await?;
+    Ok(([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response())
+}
+
+fn report_html(state: &AppState, id: &RunId) -> Result<String, ApiError> {
+    let bundle = match state.manager.get(id) {
         Some(handle) => handle.bundle().ok_or_else(|| {
             ApiError::new(
                 StatusCode::CONFLICT,
@@ -780,14 +829,10 @@ async fn get_report(
         })?,
         None => state
             .manager
-            .stored_bundle(&id)
+            .stored_bundle(id)
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?,
     };
-    Ok((
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        darcbench_report::html::render(&bundle),
-    )
-        .into_response())
+    Ok(darcbench_report::html::render(&bundle))
 }
 
 /// Boxed so the live and the replayed-from-disk paths can share one return
@@ -840,20 +885,23 @@ async fn stream_events(
     // process that ran it has exited. Its recorded log is the whole answer, so
     // replay it and close - rather than 404 for a run the list just showed.
     let Some(handle) = state.manager.get(&id) else {
-        let replay = state.manager.stored_events(&id).ok_or_else(|| {
-            if state.manager.stored_bundle(&id).is_some() {
-                // The result survived and its log did not. Say which, rather
-                // than reporting the run as absent when it plainly is not.
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "event_log_unreadable",
-                    "The run exists and its bundle is readable, but `events.ndjson` is missing \
-                     or contains a record that could not be decoded.",
-                )
-            } else {
-                ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run.")
-            }
-        })?;
+        let replay = blocking(move || {
+            state.manager.stored_events(&id).ok_or_else(|| {
+                if state.manager.stored_bundle(&id).is_some() {
+                    // The result survived and its log did not. Say which, rather
+                    // than reporting the run as absent when it plainly is not.
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "event_log_unreadable",
+                        "The run exists and its bundle is readable, but `events.ndjson` is \
+                         missing or contains a record that could not be decoded.",
+                    )
+                } else {
+                    ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run.")
+                }
+            })
+        })
+        .await?;
         let stream = tokio_stream::iter(
             replay
                 .into_iter()
@@ -1031,7 +1079,7 @@ mod tests {
         let token = token();
         let headers = headers_with(
             header::COOKIE,
-            &format!("{SESSION_COOKIE}={}", session().expose()),
+            &format!("{}={}", session_cookie_name(&session()), session().expose()),
         );
         assert_eq!(
             authenticate(&headers, None, &token, &session()),
@@ -1044,9 +1092,33 @@ mod tests {
         assert_eq!(authenticate(&forged, None, &token, &session()), None);
         let wrong_cookie = headers_with(
             header::COOKIE,
-            &format!("{SESSION_COOKIE}={}", token.expose()),
+            &format!("{}={}", session_cookie_name(&session()), token.expose()),
         );
         assert_eq!(authenticate(&wrong_cookie, None, &token, &session()), None);
+    }
+
+    #[test]
+    fn two_agents_on_one_host_keep_separate_browser_sessions() {
+        let other = AccessToken::configured("d".repeat(64)).expect("valid test session");
+        let names = [&session(), &other].map(session_cookie_name);
+        assert_ne!(names[0], names[1]);
+        assert!(!names[0].contains(&session().expose()[..12]));
+        // A browser sends both, whichever port it is talking to.
+        let jar = headers_with(
+            header::COOKIE,
+            &format!(
+                "{}={}; {}={}",
+                names[0],
+                session().expose(),
+                names[1],
+                other.expose()
+            ),
+        );
+        for own in [&session(), &other] {
+            assert_eq!(authenticate(&jar, None, &token(), own), Some(Auth::Ambient));
+        }
+        let foreign = headers_with(header::COOKIE, &format!("{}={}", names[1], other.expose()));
+        assert_eq!(authenticate(&foreign, None, &token(), &session()), None);
     }
 
     #[tokio::test]
@@ -1077,6 +1149,9 @@ mod tests {
             keep_last: Some(1),
             older_than_days: None,
         };
+        // Nothing is left to cancel, and saying otherwise would be a lie.
+        let refused = cancel_run(request(), auth(), path(), query()).await.err();
+        assert_eq!(refused.map(|e| e.status), Some(StatusCode::CONFLICT));
         // An independent index models a separate CLI while serve keeps a
         // stale cached row as well as a terminal handle.
         let other = crate::index::RunIndex::in_memory().unwrap();
@@ -1092,12 +1167,13 @@ mod tests {
             stream_events(request(), auth(), path(), query())
                 .await
                 .err(),
+            cancel_run(request(), auth(), path(), query()).await.err(),
         ]
         .map(|e| e.map(|e| e.status));
         let list = list_runs(request(), auth(), query()).await.unwrap().0;
         assert!(manager.get(&newest).is_some());
         std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(statuses, [Some(StatusCode::NOT_FOUND); 4]);
+        assert_eq!(statuses, [Some(StatusCode::NOT_FOUND); 5]);
         assert_eq!(list["runs"].as_array().unwrap().len(), 1);
         assert_eq!(list["runs"][0]["run_id"], newest.as_str());
     }
@@ -1175,7 +1251,10 @@ mod tests {
         );
         assert_eq!(
             authenticate(
-                &headers_with(header::COOKIE, &format!("{SESSION_COOKIE}={wrong}")),
+                &headers_with(
+                    header::COOKIE,
+                    &format!("{}={wrong}", session_cookie_name(&session()))
+                ),
                 None,
                 &token,
                 &session()
@@ -1219,7 +1298,11 @@ mod tests {
         let token = token();
         let headers = headers_with(
             header::COOKIE,
-            &format!("other=1; {SESSION_COOKIE}={}; third=3", session().expose()),
+            &format!(
+                "other=1; {}={}; third=3",
+                session_cookie_name(&session()),
+                session().expose()
+            ),
         );
         assert_eq!(
             authenticate(&headers, None, &token, &session()),
@@ -1243,7 +1326,11 @@ mod tests {
         };
         let cookie_headers = headers_with(
             header::COOKIE,
-            &format!("{SESSION_COOKIE}={}", state.session.expose()),
+            &format!(
+                "{}={}",
+                session_cookie_name(&state.session),
+                state.session.expose()
+            ),
         );
         let query = TokenQuery::default();
 

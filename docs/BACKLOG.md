@@ -180,12 +180,11 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       is no live stream to join once the process that ran it has exited - and
       it parses strictly, so an undecodable record is reported as
       `event_log_unreadable` rather than silently shortening the replay.
-      `cancel` still returns 404: a finished run cannot be cancelled.
+      `cancel` answers `run_finished`, whichever process ran it.
 - [ ] `darcbench status` / `cancel` against a *running* agent over a Unix socket.
-- [ ] Stale-run detection on startup. Crash *recovery* is now partly covered:
-      `reconcile` reindexes bundles written by a process that died, and ignores
-      run directories with no bundle. What is missing is noticing that such a
-      directory belongs to a run that was interrupted, and saying so.
+- [x] Interrupted runs are named by `status` and at `serve` startup, with
+      the stage reached and the paths left behind. A run in progress in
+      another process is never mistaken for one.
 - [x] ~~Watchdog: max runtime, load ceiling, thermal guard, transfer ceiling.~~
 - [x] Preview the selected plan and resource estimates with `doctor`.
       Runtime checks still apply when the actual workload starts.
@@ -251,7 +250,9 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 - [ ] Root vs non-root test matrix.
 - [x] Add a native arm64 CI job for the Linux candidate archive.
 - [ ] Slow-SSE-client test with a deliberately throttled consumer.
-- [ ] Tampered-bundle corpus as a fixture set.
+- [x] Tampered bundles. Rather than stored fixtures, a test edits every
+      kind of value in the published corpus and requires each edit to be
+      rejected. `DARCBENCH_HOSTILE_STRIDE=1` tries all 146,517.
 - [ ] Coverage measurement (`cargo-llvm-cov`).
 - [ ] Collect [repeated CPU and memory measurements](FIELD-STUDY.md)
       from at least five distinct physical machines, separating the

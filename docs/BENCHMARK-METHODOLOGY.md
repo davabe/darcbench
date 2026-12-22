@@ -935,8 +935,10 @@ reserves the **entire** storage allowance before each cycle. It returns
 unused bytes only when a completed or degraded pass supplies the matching
 `logical_write_limit_bytes` and positive `logical_write_bytes` within
 that limit. A failed or inconsistent pass consumes the full reservation.
-If another reservation cannot fit, the run stops as failed and preserves
-the observations. Node.js has a separate write-volume estimate. Journaling,
+If another reservation cannot fit, the run stops and says so in
+`stopped_because`. It completes when at least two cycles were measured,
+since retention can then be computed, and otherwise fails. Both keep the
+observations. Node.js has a separate write-volume estimate. Journaling,
 compression, device write amplification and container storage can all
 change the physical cost.
 

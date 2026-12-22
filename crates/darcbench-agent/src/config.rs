@@ -221,7 +221,14 @@ pub(crate) fn mark_state_dir(state_dir: &Path) -> Result<(), StateDirError> {
             file.sync_all()?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            validate_marker(&marker)?;
+            if !marker_is_complete(&marker)? {
+                // A crash or a full disk stopped the write above. Finish it.
+                // Another command doing the same writes the same bytes.
+                let mut file = std::fs::OpenOptions::new().write(true).open(&marker)?;
+                file.write_all(STATE_MARKER_CONTENT)?;
+                file.sync_all()?;
+                validate_marker(&marker)?;
+            }
         }
         Err(error) => return Err(error.into()),
     }
@@ -372,11 +379,26 @@ fn validate_layout(state_dir: &Path) -> Result<(), StateDirError> {
         match entry.file_name().to_str() {
             Some("external") => validate_directory(&path, true)?,
             Some("runs" | "scratch") if has_key => validate_directory(&path, true)?,
-            Some(STATE_MARKER) if has_key => validate_marker(&path)?,
+            // `mark_state_dir` completes an interrupted marker. Rejecting it
+            // here would keep every command from ever getting that far.
+            Some(STATE_MARKER) if has_key => {
+                marker_is_complete(&path)?;
+            }
             Some("agent.key" | "proxy.json") => validate_regular_file(&path)?,
             Some("index.db") if has_key => validate_regular_file(&path)?,
-            Some("index.db-wal" | "index.db-shm" | "index.db-journal") if has_key && has_index => {
-                validate_regular_file(&path)?;
+            // SQLite creates and removes these while other commands run. The
+            // index can appear, and its side files vanish, during this scan.
+            Some("index.db-wal" | "index.db-shm" | "index.db-journal")
+                if has_key && (has_index || state_dir.join("index.db").try_exists()?) =>
+            {
+                match std::fs::symlink_metadata(&path) {
+                    // Looked up just before its last name was removed.
+                    #[cfg(unix)]
+                    Ok(metadata) if std::os::unix::fs::MetadataExt::nlink(&metadata) == 0 => {}
+                    Ok(metadata) => check_regular_file(&path, &metadata)?,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
             _ => return Err(StateDirError::Unexpected(path)),
         }
@@ -420,6 +442,11 @@ pub(crate) fn validate_regular_file(path: &Path) -> Result<(), StateDirError> {
 pub(crate) fn regular_file_metadata(path: &Path) -> Result<std::fs::Metadata, StateDirError> {
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|_| StateDirError::Unmanaged(path.to_path_buf()))?;
+    check_regular_file(path, &metadata)?;
+    Ok(metadata)
+}
+
+fn check_regular_file(path: &Path, metadata: &std::fs::Metadata) -> Result<(), StateDirError> {
     if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
         return Err(StateDirError::Unmanaged(path.to_path_buf()));
     }
@@ -433,17 +460,27 @@ pub(crate) fn regular_file_metadata(path: &Path) -> Result<std::fs::Metadata, St
             return Err(StateDirError::Untrusted(path.to_path_buf()));
         }
     }
-    Ok(metadata)
+    Ok(())
 }
 
 fn validate_marker(marker: &Path) -> Result<(), StateDirError> {
-    validate_regular_file(marker)?;
-    if std::fs::symlink_metadata(marker)?.len() != STATE_MARKER_CONTENT.len() as u64
-        || std::fs::read(marker)? != STATE_MARKER_CONTENT
-    {
-        return Err(StateDirError::Unmanaged(marker.to_path_buf()));
+    if marker_is_complete(marker)? {
+        return Ok(());
     }
-    Ok(())
+    Err(StateDirError::Unmanaged(marker.to_path_buf()))
+}
+
+/// False for a marker whose write was cut short. Any other content belongs to
+/// something else and is an error.
+fn marker_is_complete(marker: &Path) -> Result<bool, StateDirError> {
+    let length = regular_file_metadata(marker)?.len();
+    if length <= STATE_MARKER_CONTENT.len() as u64 {
+        let content = std::fs::read(marker)?;
+        if STATE_MARKER_CONTENT.starts_with(&content) {
+            return Ok(content.len() == STATE_MARKER_CONTENT.len());
+        }
+    }
+    Err(StateDirError::Unmanaged(marker.to_path_buf()))
 }
 
 /// A validated, absolute path inside the state directory.
@@ -636,6 +673,56 @@ mod tests {
             validate_uninstall_target(&state),
             Err(StateDirError::Unmanaged(_))
         ));
+        assert!(mark_state_dir(&state).is_err());
+        assert!(validate_state_dir_location(&state).is_err());
+        std::fs::remove_dir_all(&state).expect("remove isolated test state");
+    }
+
+    #[test]
+    fn a_marker_cut_short_by_a_crash_is_completed_by_the_next_command() {
+        let state = temporary_state_dir("cut-short");
+        darcbench_report::AgentKey::load_or_create(&state.join("agent.key")).expect("key");
+        let marker = state.join(STATE_MARKER);
+        for written in [0, 1, STATE_MARKER_CONTENT.len() - 1] {
+            let _ = std::fs::remove_file(&marker);
+            new_private_file(&marker)
+                .and_then(|mut file| file.write_all(&STATE_MARKER_CONTENT[..written]))
+                .expect("partial marker");
+            // Deleting still needs the whole marker, everything else may go on.
+            assert!(validate_uninstall_target(&state).is_err());
+            validate_state_dir_location(&state).expect("a partial marker blocked every command");
+            mark_state_dir(&state).expect("complete the marker");
+            validate_uninstall_target(&state).expect("the marker is whole again");
+        }
+        std::fs::remove_dir_all(&state).expect("remove isolated test state");
+    }
+
+    #[test]
+    fn a_state_scan_tolerates_sqlite_files_that_come_and_go() {
+        let state = temporary_state_dir("sqlite");
+        darcbench_report::AgentKey::load_or_create(&state.join("agent.key")).expect("key");
+        let journal = state.join("index.db-journal");
+        // Without an index the name belongs to something else.
+        new_private_file(&journal).expect("journal");
+        assert!(validate_state_dir_location(&state).is_err());
+        new_private_file(&state.join("index.db")).expect("index");
+
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::fs::remove_file(&journal);
+                    let _ = new_private_file(&journal);
+                }
+            });
+            let result = (0..5_000).try_for_each(|_| validate_state_dir_location(&state));
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            result.expect("a vanished journal was reported as an unsafe directory");
+        });
+
+        let _ = std::fs::remove_file(&journal);
+        std::os::unix::fs::symlink(state.join("nowhere"), &journal).expect("dangling link");
+        assert!(validate_state_dir_location(&state).is_err());
         std::fs::remove_dir_all(&state).expect("remove isolated test state");
     }
 

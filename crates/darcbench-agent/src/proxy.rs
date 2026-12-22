@@ -106,7 +106,7 @@ use rustix::fs::{OFlags, RenameFlags, CWD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::cli::{Cli, Style};
+use crate::cli::{outln, Cli, Style};
 use crate::config::{self, StatePath};
 
 /// The receipt, under the state directory, that makes rollback possible.
@@ -534,7 +534,7 @@ pub(crate) fn preview(
     let body = generate(layout, port, &location);
 
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({
                 "kind": "proxy-preview",
@@ -546,17 +546,17 @@ pub(crate) fn preview(
             })
         );
     } else {
-        println!(
+        outln!(
             "{}",
             style.bold(&format!("Would write {}", layout.target().display()))
         );
-        println!();
-        println!("{body}");
-        println!("{}", style.bold("Then add one line, yourself:"));
-        println!("    {}", layout.include_directive);
-        println!("  {}", style.dim(layout.include_context));
-        println!();
-        println!(
+        outln!();
+        outln!("{body}");
+        outln!("{}", style.bold("Then add one line, yourself:"));
+        outln!("    {}", layout.include_directive);
+        outln!("  {}", style.dim(layout.include_context));
+        outln!();
+        outln!(
             "{}",
             style.dim("Nothing has been written. `darcbench proxy apply --confirm` writes it.")
         );
@@ -608,7 +608,9 @@ pub(crate) fn apply(
     }
 
     let target = layout.target();
-    if let Some(reference) = find_reference(&target) {
+    // An incomplete search is no reason to refuse here. The file is new, so
+    // staging it cannot break an include that works today.
+    if let Reference::Found(reference) = find_reference(&target) {
         anyhow::bail!(
             "{reference} already names {}. Remove the include before staging a snippet",
             target.display()
@@ -695,16 +697,16 @@ pub(crate) fn verify(cli: &Cli, style: &Style, server: &str) -> Result<i32> {
     };
 
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({ "kind": "proxy-verify", "valid": ok, "detail": detail })
         );
     } else if ok {
-        println!("{}", style.green("The live configuration is valid."));
-        println!("  {detail}");
-        println!();
-        println!("  Reload to make it take effect:");
-        println!("    {}", layout.reload_command());
+        outln!("{}", style.green("The live configuration is valid."));
+        outln!("  {detail}");
+        outln!();
+        outln!("  Reload to make it take effect:");
+        outln!("    {}", layout.reload_command());
     } else {
         eprintln!("{}", style.red("The live configuration is not valid."));
         eprintln!("  {detail}");
@@ -745,16 +747,16 @@ pub(crate) fn rollback(
     let layout = receipt.layout()?;
 
     if !confirm {
-        println!("Would remove {}", receipt.file.display());
+        outln!("Would remove {}", receipt.file.display());
         if let Some(backup) = &receipt.backup {
-            println!(
+            outln!(
                 "Would restore {} to {}",
                 backup.display(),
                 receipt.file.display()
             );
         }
-        println!();
-        println!(
+        outln!();
+        outln!(
             "{}",
             style.dim("Nothing has been removed. Re-run with --confirm.")
         );
@@ -762,6 +764,24 @@ pub(crate) fn rollback(
     }
 
     let _state_guard = lock_directory(state_dir)?;
+    // The web server and its whole configuration can be uninstalled first.
+    // With no original to give back, only the receipt is left to clear.
+    if receipt.backup.is_none() && is_missing(layout.config_root())? {
+        std::fs::remove_file(&receipt_file)
+            .with_context(|| format!("could not remove {}", receipt_file.display()))?;
+        if cli.json {
+            outln!(
+                "{}",
+                serde_json::json!({ "kind": "proxy-rollback", "removed": serde_json::Value::Null })
+            );
+        } else {
+            outln!(
+                "{} no longer exists, so there was no file to remove. Cleared the receipt.",
+                layout.config_root().display()
+            );
+        }
+        return Ok(0);
+    }
     let _config_guard = lock_directory(layout.config_root())?;
     let target = layout.target();
     // Removing the snippet while something still includes it guarantees an
@@ -770,7 +790,22 @@ pub(crate) fn rollback(
     // the config tree is searched for references first, and a live one stops
     // this rather than producing a warning nobody reads.
     if !force {
-        if let Some(reference) = find_reference(&target) {
+        let search = find_reference(&target);
+        if let Reference::Unknown(place) = &search {
+            eprintln!(
+                "{}",
+                style.red(&format!(
+                    "Could not check all of {} for an include of {}. The first gap was {place}. \
+                     Removing a file your server still includes would stop it at the next \
+                     reload.\n\n\
+                     Check for yourself, then use `--force` to skip this search.",
+                    layout.config_root().display(),
+                    receipt.file.display()
+                ))
+            );
+            return Ok(2);
+        }
+        if let Reference::Found(reference) = search {
             eprintln!(
                 "{}",
                 style.red(&format!(
@@ -797,19 +832,19 @@ pub(crate) fn rollback(
     let reload = layout.reload_command();
 
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({ "kind": "proxy-rollback", "removed": receipt.file })
         );
     } else {
-        println!("{}", style.green("Rolled back."));
-        println!("  Removed {}", receipt.file.display());
+        outln!("{}", style.green("Rolled back."));
+        outln!("  Removed {}", receipt.file.display());
         if receipt.backup.is_some() {
-            println!("  Restored the file that was there before.");
+            outln!("  Restored the file that was there before.");
         }
-        println!();
-        println!("  Reload when convenient:");
-        println!("    {reload}");
+        outln!();
+        outln!("  Reload when convenient:");
+        outln!("    {reload}");
     }
     Ok(0)
 }
@@ -822,12 +857,12 @@ pub(crate) fn status(cli: &Cli, style: &Style, state_dir: &Path) -> Result<i32> 
     match receipt {
         None => {
             if cli.json {
-                println!(
+                outln!(
                     "{}",
                     serde_json::json!({ "kind": "proxy-status", "installed": false })
                 );
             } else {
-                println!("No DARCBench proxy configuration is installed.");
+                outln!("No DARCBench proxy configuration is installed.");
             }
             Ok(0)
         }
@@ -838,7 +873,7 @@ pub(crate) fn status(cli: &Cli, style: &Style, state_dir: &Path) -> Result<i32> 
             let layout = receipt.layout()?;
             let present = read_regular(&layout.target(), MAX_CONFIG_BYTES)?.is_some();
             if cli.json {
-                println!(
+                outln!(
                     "{}",
                     serde_json::json!({
                         "kind": "proxy-status",
@@ -848,14 +883,14 @@ pub(crate) fn status(cli: &Cli, style: &Style, state_dir: &Path) -> Result<i32> 
                     })
                 );
             } else {
-                println!("{}", style.bold("DARCBench proxy configuration"));
-                println!("  Server    {}", receipt.server);
-                println!("  File      {}", receipt.file.display());
-                println!("  Prefix    {}", receipt.location);
-                println!("  Agent     127.0.0.1:{}", receipt.port);
-                println!("  Written   {}", receipt.written_at);
+                outln!("{}", style.bold("DARCBench proxy configuration"));
+                outln!("  Server    {}", receipt.server);
+                outln!("  File      {}", receipt.file.display());
+                outln!("  Prefix    {}", receipt.location);
+                outln!("  Agent     127.0.0.1:{}", receipt.port);
+                outln!("  Written   {}", receipt.written_at);
                 if !present {
-                    println!(
+                    outln!(
                         "{}",
                         style.yellow(
                             "  The file is gone. Something removed it outside DARCBench; \
@@ -904,6 +939,15 @@ fn write_new(target: &Path, bytes: &[u8], mode: u32) -> Result<()> {
 }
 
 const MAX_CONFIG_BYTES: u64 = 4 << 20;
+
+/// Only a path that is certainly absent. A permission error is not absence.
+fn is_missing(path: &Path) -> std::io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
 
 /// Serialize apply and rollback across processes without creating lock files
 /// in a web server's configuration tree.
@@ -1010,63 +1054,101 @@ fn undo_files(receipt_file: &Path, receipt: &Receipt, target: &Path, body: &str)
         .with_context(|| format!("could not remove {}", receipt_file.display()))
 }
 
+/// What a search of the configuration tree established.
+#[derive(Debug, PartialEq, Eq)]
+enum Reference {
+    Found(String),
+    /// Everything was read and nothing names the snippet.
+    Absent,
+    /// Something could not be read. That is not evidence of absence.
+    Unknown(String),
+}
+
 /// Finds a configuration file that still names `snippet`, if one does.
 ///
 /// Read-only, and bounded three ways: depth, file count and file size. This
 /// walks a directory tree on somebody's production server, so a symlink loop
 /// or a stray multi-gigabyte file in `/etc/nginx` must be a bounded
 /// disappointment rather than a hang. Symlinks are not followed for the same
-/// reason.
+/// reason. Reaching a bound is reported, never mistaken for a clean result.
 ///
-/// A substring match, not a parser. It over-reports - a commented-out include
-/// counts - and that is the right direction: the cost of a false positive is
-/// an operator being told to check a line, and the cost of a false negative is
-/// their web server failing to start.
-fn find_reference(snippet: &Path) -> Option<String> {
-    const MAX_DEPTH: usize = 6;
-    const MAX_FILES: usize = 4096;
-    const MAX_BYTES: u64 = 4 << 20;
+/// A match on the file name, not a parser. Servers resolve relative includes
+/// against their own root, so the full path is often not what a vhost says. It
+/// over-reports - a commented-out include counts - and that is the right
+/// direction: the cost of a false positive is an operator being told to check
+/// a line, and the cost of a false negative is their web server failing to
+/// start.
+fn find_reference(snippet: &Path) -> Reference {
+    const MAX_DEPTH: usize = 16;
+    const MAX_FILES: usize = 20_000;
 
-    let root = snippet.parent()?;
-    let needle = snippet.to_string_lossy().to_string();
+    let (Some(root), Some(needle)) = (snippet.parent(), snippet.file_name()) else {
+        return Reference::Unknown(snippet.display().to_string());
+    };
+    let needle = needle.as_encoded_bytes();
     let mut queue = vec![(root.to_path_buf(), 0usize)];
     let mut seen = 0usize;
+    let mut skipped = None;
+    let mut skip = |path: &Path, why: &str| {
+        skipped.get_or_insert_with(|| format!("{} ({why})", path.display()));
+    };
 
-    while let Some((dir, depth)) = queue.pop() {
-        if depth > MAX_DEPTH || seen >= MAX_FILES {
-            break;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+    'tree: while let Some((dir, depth)) = queue.pop() {
+        if depth > MAX_DEPTH {
+            skip(&dir, "too deep");
             continue;
-        };
-        for entry in entries.flatten() {
-            if seen >= MAX_FILES {
-                break;
-            }
-            let path = entry.path();
-            // `symlink_metadata`, so a link is inspected rather than followed.
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                skip(&dir, &error.to_string());
                 continue;
+            }
+        };
+        for entry in entries {
+            // `symlink_metadata`, so a link is inspected rather than followed.
+            let (path, meta) = match entry.and_then(|entry| {
+                let path = entry.path();
+                std::fs::symlink_metadata(&path).map(|meta| (path, meta))
+            }) {
+                Ok(found) => found,
+                Err(error) => {
+                    skip(&dir, &error.to_string());
+                    continue;
+                }
             };
             if meta.is_dir() {
                 queue.push((path, depth + 1));
                 continue;
             }
-            if !meta.is_file() || meta.len() > MAX_BYTES || path == snippet {
+            if !meta.is_file() || path == snippet {
                 continue;
             }
             seen += 1;
-            let Ok(body) = std::fs::read_to_string(&path) else {
+            if seen > MAX_FILES {
+                skip(root, "too many files");
+                break 'tree;
+            }
+            if meta.len() > MAX_CONFIG_BYTES {
+                skip(&path, "too large");
                 continue;
+            }
+            // Bytes, not text. One Latin-1 comment must not hide a live include.
+            let body = match std::fs::read(&path) {
+                Ok(body) => body,
+                Err(error) => {
+                    skip(&path, &error.to_string());
+                    continue;
+                }
             };
-            for (index, line) in body.lines().enumerate() {
-                if line.contains(&needle) {
-                    return Some(format!("{}:{}", path.display(), index + 1));
+            for (index, line) in body.split(|byte| *byte == b'\n').enumerate() {
+                if line.windows(needle.len()).any(|part| part == needle) {
+                    return Reference::Found(format!("{}:{}", path.display(), index + 1));
                 }
             }
         }
     }
-    None
+    skipped.map_or(Reference::Absent, Reference::Unknown)
 }
 
 fn write_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
@@ -1269,7 +1351,7 @@ fn report_applied(
     };
 
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::json!({
                 "kind": "proxy-apply",
@@ -1282,18 +1364,18 @@ fn report_applied(
         );
         return;
     }
-    println!("{}", style.green("Written."));
-    println!("  File       {}", receipt.file.display());
+    outln!("{}", style.green("Written."));
+    outln!("  File       {}", receipt.file.display());
     if let Some(backup) = &receipt.backup {
-        println!("  Displaced  {} (kept)", backup.display());
+        outln!("  Displaced  {} (kept)", backup.display());
     }
     if validated {
-        println!("  Checked    {detail}");
+        outln!("  Checked    {detail}");
     } else {
         // Said plainly rather than implied. The file is inert, so an
         // unvalidated one is harmless - but an operator who thinks it was
         // checked and finds out at reload time has been misled.
-        println!(
+        outln!(
             "{}",
             style.yellow(&format!(
                 "  NOT checked: {detail}\n  The file is inert, so nothing is at risk - but run \
@@ -1301,21 +1383,21 @@ fn report_applied(
             ))
         );
     }
-    println!();
-    println!(
+    outln!();
+    outln!(
         "{}",
         style.bold("Nothing is live yet. This file is inert until you include it.")
     );
-    println!("  Add this one line, {}:", layout.include_context);
-    println!("    {}", layout.include_directive);
-    println!();
-    println!("  Then check and reload:");
-    println!("    darcbench proxy verify");
-    println!("    {}", layout.reload_command());
-    println!();
-    println!("  Undo at any time with:  darcbench proxy rollback --confirm");
-    println!();
-    println!(
+    outln!("  Add this one line, {}:", layout.include_context);
+    outln!("    {}", layout.include_directive);
+    outln!();
+    outln!("  Then check and reload:");
+    outln!("    darcbench proxy verify");
+    outln!("    {}", layout.reload_command());
+    outln!();
+    outln!("  Undo at any time with:  darcbench proxy rollback --confirm");
+    outln!();
+    outln!(
         "{}",
         style.yellow(&format!(
             "The dashboard will be reachable at {} on every hostname served by that block. \
@@ -1671,7 +1753,7 @@ mod tests {
         let dir = tempdir();
         let snippet = dir.join("darcbench-location.conf");
         std::fs::write(&snippet, "location / {}").unwrap();
-        assert_eq!(find_reference(&snippet), None);
+        assert_eq!(find_reference(&snippet), Reference::Absent);
 
         let sites = dir.join("sites-enabled");
         std::fs::create_dir_all(&sites).unwrap();
@@ -1685,7 +1767,9 @@ mod tests {
         )
         .unwrap();
 
-        let found = find_reference(&snippet).expect("the include was not found");
+        let Reference::Found(found) = find_reference(&snippet) else {
+            panic!("the include was not found");
+        };
         assert!(found.starts_with(&vhost.display().to_string()), "{found}");
         assert!(found.ends_with(":3"), "{found}");
     }
@@ -1697,7 +1781,45 @@ mod tests {
         let dir = tempdir();
         let snippet = dir.join("darcbench-location.conf");
         std::fs::write(&snippet, format!("# {}\n", snippet.display())).unwrap();
-        assert_eq!(find_reference(&snippet), None);
+        assert_eq!(find_reference(&snippet), Reference::Absent);
+    }
+
+    #[test]
+    fn a_search_that_could_not_read_everything_never_claims_absence() {
+        let found = |dir: &Path| find_reference(&dir.join("darcbench-location.conf"));
+
+        // One byte outside UTF-8 anywhere in the vhost, and a relative include.
+        let dir = tempdir();
+        std::fs::write(
+            dir.join("vhost"),
+            b"# caf\xe9\ninclude darcbench-location.conf;\n",
+        )
+        .unwrap();
+        assert_eq!(
+            found(&dir),
+            Reference::Found(format!("{}:2", dir.join("vhost").display()))
+        );
+
+        // A deep sibling must not end the search before the vhost is read.
+        let dir = tempdir();
+        let deep = (0..20).fold(dir.join("rules"), |path, n| path.join(n.to_string()));
+        std::fs::create_dir_all(&deep).unwrap();
+        assert!(matches!(found(&dir), Reference::Unknown(_)));
+        std::fs::create_dir(dir.join("sites")).unwrap();
+        std::fs::write(
+            dir.join("sites/default"),
+            "include snippets/darcbench-location.conf;",
+        )
+        .unwrap();
+        assert!(matches!(found(&dir), Reference::Found(_)));
+
+        let dir = tempdir();
+        let large = std::fs::File::create(dir.join("blocklist")).unwrap();
+        large.set_len(MAX_CONFIG_BYTES + 1).unwrap();
+        let Reference::Unknown(place) = found(&dir) else {
+            panic!("an unread file counted as checked");
+        };
+        assert!(place.contains("blocklist"), "{place}");
     }
 
     #[test]

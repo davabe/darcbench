@@ -201,6 +201,91 @@ impl RunFiles {
     }
 }
 
+/// Work left behind by a process that stopped before committing its result.
+///
+/// Nothing here is evidence. The signed bundle appears with one rename, so
+/// a directory in this list never reached that point.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub(crate) struct Interrupted {
+    pub(crate) run_id: String,
+    /// `measuring` or `committing`, whichever the leftovers prove.
+    pub(crate) stage: &'static str,
+    pub(crate) paths: Vec<PathBuf>,
+}
+
+fn partial_run_id(name: &str) -> Option<RunId> {
+    name.strip_prefix('.')?
+        .strip_suffix(".partial")?
+        .parse()
+        .ok()
+}
+
+fn leftovers(root: &Path) -> io::Result<Vec<Interrupted>> {
+    let runs = root.join("runs");
+    let mut found: std::collections::BTreeMap<String, Interrupted> = Default::default();
+    // Commits first. A partial commit is the later stage of the same run.
+    for (dir, stage) in [
+        (runs.clone(), "committing"),
+        (root.join("scratch"), "measuring"),
+    ] {
+        if !dir.try_exists()? {
+            continue;
+        }
+        config::validate_directory(&dir, true).map_err(io::Error::other)?;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let id = if stage == "committing" {
+                partial_run_id(&name)
+            } else {
+                name.parse::<RunId>().ok()
+            };
+            let Some(id) = id else { continue };
+            // A completed run can retain a scratch directory it failed to
+            // empty. Its result is safe and it was not interrupted.
+            if runs.join(id.as_str()).try_exists()? {
+                continue;
+            }
+            found
+                .entry(id.to_string())
+                .or_insert_with(|| Interrupted {
+                    run_id: id.to_string(),
+                    stage,
+                    paths: Vec::new(),
+                })
+                .paths
+                .push(entry.path());
+        }
+    }
+    Ok(found.into_values().collect())
+}
+
+/// Runs that stopped without a result. `None` when another process owns the
+/// operation lock, because its live run looks exactly like an abandoned one.
+///
+/// The lock is only probed when something was found, so a status poll on a
+/// clean state directory can never make a starting run see it as busy.
+pub(crate) fn interrupted(root: &Path) -> io::Result<Option<Vec<Interrupted>>> {
+    let before = leftovers(root)?;
+    if before.is_empty() {
+        return Ok(Some(before));
+    }
+    if operation_lock(root).is_err() {
+        return Ok(None);
+    }
+    // A run listed above could have finished before the probe. One that
+    // started after it is absent from the first listing.
+    let after = leftovers(root)?;
+    Ok(Some(
+        after
+            .into_iter()
+            .filter(|run| before.iter().any(|old| old.run_id == run.run_id))
+            .collect(),
+    ))
+}
+
 /// A dry run applies the same ownership and completeness checks as removal.
 /// No recursive deletion, including inside scratch or external session storage.
 pub(crate) fn uninstall(root: &Path, confirm: bool) -> io::Result<bool> {
@@ -226,11 +311,16 @@ pub(crate) fn uninstall(root: &Path, confirm: bool) -> io::Result<bool> {
     let runs = root.join("runs");
     if runs.try_exists()? {
         for entry in fs::read_dir(&runs)? {
-            let name = entry?.file_name();
-            let id = name
-                .to_string_lossy()
-                .parse::<RunId>()
-                .map_err(io::Error::other)?;
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if partial_run_id(&name).is_some() {
+                return Err(invalid(format!(
+                    "an interrupted run left an incomplete result. Inspect and move {} first",
+                    entry.path().display()
+                )));
+            }
+            let id = name.parse::<RunId>().map_err(io::Error::other)?;
             let (files, bundle) = RunFiles::inspect(&runs, &id)?;
             if bundle
                 .signature
@@ -375,6 +465,56 @@ mod tests {
         assert!(root.join("agent.key").exists());
         assert!(uninstall(&root, true).unwrap());
         assert!(!root.exists());
+        fs::remove_dir(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn interrupted_runs_are_named_once_and_never_confused_with_live_or_finished_ones() {
+        let root = state();
+        assert_eq!(interrupted(&root).unwrap(), Some(Vec::new()));
+        let ids: Vec<RunId> = (0..3).map(|_| RunId::try_new().unwrap()).collect();
+        let scratch = root.join("scratch");
+        let runs = root.join("runs");
+        for dir in [&scratch, &runs] {
+            config::create_private_directory(dir).unwrap();
+        }
+        // Killed while measuring, killed while committing, and finished with
+        // a scratch directory that could not be removed.
+        for id in &ids {
+            config::create_private_directory(&scratch.join(id.as_str())).unwrap();
+        }
+        let partial = runs.join(format!(".{}.partial", ids[1]));
+        config::create_private_directory(&partial).unwrap();
+        config::create_private_directory(&runs.join(ids[2].as_str())).unwrap();
+        config::create_private_directory(&scratch.join("not-a-run")).unwrap();
+
+        let found = interrupted(&root).unwrap().unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        let stage = |id: &RunId| {
+            found
+                .iter()
+                .find(|run| run.run_id == id.as_str())
+                .map(|run| (run.stage, run.paths.len()))
+        };
+        assert_eq!(stage(&ids[0]), Some(("measuring", 1)));
+        assert_eq!(stage(&ids[1]), Some(("committing", 2)));
+        assert_eq!(stage(&ids[2]), None);
+
+        // A live run in another process holds this lock and looks the same.
+        let live = operation_lock(&root).unwrap();
+        assert_eq!(interrupted(&root).unwrap(), None);
+        drop(live);
+
+        fs::remove_dir(runs.join(ids[2].as_str())).unwrap();
+        let refusal = uninstall(&root, true).unwrap_err().to_string();
+        assert!(refusal.contains("interrupted run"), "{refusal}");
+        assert!(partial.exists());
+        fs::remove_dir(partial).unwrap();
+        fs::remove_dir(scratch.join("not-a-run")).unwrap();
+        for id in &ids {
+            fs::remove_dir(scratch.join(id.as_str())).unwrap();
+        }
+        assert!(uninstall(&root, true).unwrap());
         fs::remove_dir(root.parent().unwrap()).unwrap();
     }
 

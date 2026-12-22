@@ -101,6 +101,19 @@ interpreting the results.
    the CLI or an authenticated `POST /api/v1/runs/{id}/cancel`. Retain
    interrupted results when investigating a failure.
 
+### Runs that end early
+
+An interrupt, a termination signal and a dropped SSH session all cancel the
+run and still sign what was measured, with an invalid verdict. Use `nohup` or
+a terminal multiplexer to keep a long run going after disconnecting. The agent
+leaves a hangup that `nohup` ignores alone.
+
+A crash, a kill or a power loss leaves no result. `darcbench status` and the
+start of `darcbench serve` name such runs, how far they got and the paths left
+behind. `status --json` lists them under `interrupted`, or gives null while
+another process is running a benchmark and nothing can be concluded. The agent
+never deletes the leftovers. Inspect and remove them yourself.
+
 ## Interpreting results
 
 | Observation | Checks to make |
@@ -147,6 +160,7 @@ a signing identity across machines.
 | `401 unauthenticated` | Token missing or wrong | Open the private dashboard URL with the correct `#token=` fragment |
 | `403 csrf_protection` | Mutation attempted with cookie/query auth | Send `Authorization: Bearer` |
 | `409 run_in_progress` | Another run active | Wait or cancel it; concurrent runs measure each other |
+| `409 run_finished` | Cancelling a run that has already ended | Nothing to do. Read its result |
 | `410 replay_unavailable` | SSE position evicted from the buffer | Refetch the run, then resubscribe |
 | Dashboard shows the built-in console | UI not compiled in | `(cd apps/web && pnpm build) && cargo build --release` |
 | Preflight blocks on free space | Missing capacity or an unreadable filesystem | Check state, results and scratch mounts separately. Preserve the 2 GiB reserve and the storage fixture's one-eighth limit. |

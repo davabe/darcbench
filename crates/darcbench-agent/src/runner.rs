@@ -1422,6 +1422,9 @@ pub(crate) struct RunManager {
     index: RunIndex,
     #[cfg(test)]
     fail_runs_sync: AtomicBool,
+    /// Replaces the storage allowance, so a test need not write gigabytes.
+    #[cfg(test)]
+    storage_budget: std::sync::Mutex<Option<StorageBudget>>,
 }
 
 impl std::fmt::Debug for RunManager {
@@ -1463,6 +1466,8 @@ impl RunManager {
             index,
             #[cfg(test)]
             fail_runs_sync: AtomicBool::new(false),
+            #[cfg(test)]
+            storage_budget: std::sync::Mutex::new(None),
         }
     }
 
@@ -1765,6 +1770,10 @@ impl RunManager {
             })
         });
         #[cfg(test)]
+        if let Some(budget) = self.storage_budget.lock().ok().and_then(|mut b| b.take()) {
+            write_budget = Some(budget);
+        }
+        #[cfg(test)]
         if !passed {
             // Keep test failures actionable without logging the inventory,
             // exact capacities, service names, paths or free-form messages.
@@ -1876,7 +1885,11 @@ impl RunManager {
                 .as_mut()
                 .is_some_and(|budget| !budget.reserve())
             {
-                failed = true;
+                // A disk faster than the pessimistic pass estimate spends the
+                // allowance before the clock. Reaching a limit the operator
+                // agreed to is a planned stop. The cycles already measured
+                // stand, unless there are too few to compare.
+                failed = cycle < MIN_ENDURANCE_CYCLES;
                 if let Ok(mut reason) = handle.stopped_because.write() {
                     *reason = Some("Endurance stopped before the next storage cycle to keep logical writes within the preflight budget.".into());
                 }
@@ -3504,6 +3517,86 @@ mod tests {
         assert!(!bundle.verdict.state.is_rankable());
 
         let _ = std::fs::remove_dir_all(&manager.state_dir);
+    }
+
+    /// Returns metrics measured earlier, in place of measuring anything.
+    struct Recorded {
+        manifest: darcbench_modules::ModuleManifest,
+        output: darcbench_modules::ModuleOutput,
+    }
+
+    impl darcbench_modules::BenchmarkModule for Recorded {
+        fn manifest(&self) -> &darcbench_modules::ModuleManifest {
+            &self.manifest
+        }
+        fn estimated_duration_s(&self, _: &ModuleParams) -> u64 {
+            1
+        }
+        fn run(
+            &self,
+            _: &ModuleParams,
+            _: &dyn darcbench_modules::ModuleReporter,
+        ) -> Result<darcbench_modules::ModuleOutput, darcbench_modules::ModuleError> {
+            Ok(self.output.clone())
+        }
+    }
+
+    /// A manager whose only module repeats a published CPU result. It applies
+    /// no load, so these runs are safe to force past the preflight.
+    fn recorded_manager(storage_budget: Option<StorageBudget>) -> Arc<RunManager> {
+        let bundle: Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        let id = ModuleId::new("cpu.mixed").unwrap();
+        let result = bundle.modules.into_iter().find(|m| m.module.id == id);
+        let module = Recorded {
+            manifest: Registry::builtin().get(&id).unwrap().manifest().clone(),
+            output: darcbench_modules::ModuleOutput {
+                metrics: result.unwrap().metrics,
+                warnings: vec![],
+                context: Default::default(),
+            },
+        };
+        let mut manager = Arc::into_inner(manager()).unwrap();
+        manager.registry =
+            Registry::of([Arc::new(module) as Arc<dyn darcbench_modules::BenchmarkModule>]);
+        manager.storage_budget = std::sync::Mutex::new(storage_budget);
+        Arc::new(manager)
+    }
+
+    /// A fast disk reaches the write allowance long before the clock. Two
+    /// complete cycles are still a result. One cycle cannot show retention.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_exhausted_write_budget_keeps_a_run_that_can_be_compared() {
+        for (passes, state) in [
+            (MIN_ENDURANCE_CYCLES, RunState::Completed),
+            (MIN_ENDURANCE_CYCLES - 1, RunState::Failed),
+        ] {
+            let manager = recorded_manager(Some(StorageBudget {
+                remaining: u64::from(passes),
+                per_pass: 1,
+            }));
+            let plan = RunPlan::resolve(
+                manager.registry(),
+                Profile::Endurance,
+                one_module(),
+                Some(ENDURANCE_MIN_MINUTES),
+            )
+            .unwrap();
+            let handle = manager.start(plan, true).expect("run should start");
+            handle.wait_for_terminal().await;
+            let bundle = handle.bundle().expect("bundle");
+            assert_eq!(handle.state(), state, "after {passes} pass(es)");
+            assert_eq!(bundle.modules.len(), passes as usize);
+            let reason = bundle.run.stopped_because.as_deref().unwrap_or_default();
+            assert!(reason.contains("preflight budget"), "{reason}");
+            assert_eq!(
+                bundle.scores.sustained.is_some(),
+                state == RunState::Completed
+            );
+            let _ = std::fs::remove_dir_all(&manager.state_dir);
+        }
     }
 
     /// The endurance profile is the only one that repeats, and repeating is the
