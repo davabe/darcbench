@@ -48,6 +48,9 @@ pub use sustained::SustainedOutcome;
 /// mistaken for one produced by a calibrated release.
 pub const SCORING_MODEL_VERSION: &str = "dbs/0.2.0-dev";
 
+/// Every version [`ScoringModel::for_version`] can recompute.
+pub const KNOWN_MODELS: &[&str] = &[SCORING_MODEL_VERSION, "dbs/0.1.0-dev"];
+
 #[cfg(test)]
 // In tests, `unwrap`/`expect` panicking *is* the failure signal.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]

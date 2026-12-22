@@ -239,6 +239,8 @@ impl ScoringModel {
     /// could be made rankable by naming a model nobody implements. Knowing a
     /// model and declining to check it are different things, and only the
     /// second is dangerous.
+    ///
+    /// [`crate::KNOWN_MODELS`] lists every accepted version.
     pub fn for_version(version: &str) -> Option<Self> {
         match version {
             SCORING_MODEL_VERSION => Some(Self::current()),
@@ -764,6 +766,9 @@ mod tests {
 
         // An unknown model stays unrecomputable, which callers treat as fatal.
         // Version selection must not become a way to wave anything through.
+        for known in crate::KNOWN_MODELS {
+            assert!(ScoringModel::for_version(known).is_some(), "{known}");
+        }
         assert!(ScoringModel::for_version("dbs/99.0.0-fictional").is_none());
         assert!(ScoringModel::for_version("").is_none());
     }

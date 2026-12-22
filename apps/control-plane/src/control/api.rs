@@ -3,7 +3,7 @@ use super::{access, connect, evidence, history, scope, Service};
 use axum::{
     body::{to_bytes, Bytes},
     extract::{Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{request::Parts, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -38,9 +38,11 @@ impl From<std::io::Error> for Error {
     }
 }
 
+pub(super) const REQUEST_LIMIT: Duration = Duration::from_secs(30);
+
 pub(super) async fn handle(State(app): State<Arc<Service>>, request: Request) -> Response {
     let html = request.uri().path() == "/v1/history.html";
-    let result = tokio::time::timeout(Duration::from_secs(30), dispatch(&app, request)).await;
+    let result = tokio::time::timeout(REQUEST_LIMIT, accept(app, request)).await;
     let mut response = match result {
         Ok(Ok(Value::Array(rows))) if html => {
             axum::response::Html(darcbench_rescore::snapshot(&rows)).into_response()
@@ -92,9 +94,33 @@ pub(super) fn single_header<'a>(
     Ok(Some(value.to_str().map_err(|_| BAD)?))
 }
 
-async fn dispatch(app: &Service, request: Request) -> Reply {
-    let _permit = app.permits.try_acquire().map_err(|_| BUSY)?;
+/// Receive the request, then finish it whether or not anybody is waiting.
+///
+/// Dropping a half-done request rolls back its rows but cannot recall a file
+/// write already under way. An agent hanging up at the right moment could
+/// otherwise fill the disk with objects no quota counts. The permit moves
+/// along, so abandoned work still counts towards the concurrency limit.
+async fn accept(app: Arc<Service>, request: Request) -> Reply {
+    let permit = app.permits.clone().try_acquire_owned().map_err(|_| BUSY)?;
     let (parts, body) = request.into_parts();
+    bearer(&parts.headers)?;
+    let limit = if parts.uri.path().starts_with("/v1/uploads/") {
+        CHUNK
+    } else {
+        4096
+    };
+    let bytes: Bytes = to_bytes(body, limit)
+        .await
+        .map_err(|_| Error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"))?;
+    tokio::spawn(async move {
+        let _permit = permit;
+        dispatch(&app, parts, bytes).await
+    })
+    .await
+    .map_err(|_| INTERNAL)?
+}
+
+async fn dispatch(app: &Service, parts: Parts, bytes: Bytes) -> Reply {
     let token = bearer(&parts.headers)?;
     if parts.uri.query().is_some() {
         return Err(BAD);
@@ -104,14 +130,6 @@ async fn dispatch(app: &Service, request: Request) -> Reply {
     let ["", "v1", route @ ..] = &path[..] else {
         return Err(MISSING);
     };
-    let limit = if matches!(route, ["uploads", _]) {
-        CHUNK
-    } else {
-        4096
-    };
-    let bytes: Bytes = to_bytes(body, limit)
-        .await
-        .map_err(|_| Error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"))?;
     let mut client = connect(&app.db, false).await.map_err(|_| INTERNAL)?;
     let hash = access::hash(token);
     // Charge even rejected requests. The transaction below checks the grant
