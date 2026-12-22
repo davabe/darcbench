@@ -138,6 +138,42 @@ describe('the run picker', () => {
   });
 });
 
+describe('defaults after another run finishes', () => {
+  const first = run('run_1', '2026-10-01T00:00:00Z');
+  const second = run('run_2', '2026-10-02T00:00:00Z');
+  const third = run('run_3', '2026-10-03T00:00:00Z');
+
+  async function finish(before: RunListEntry[], after: RunListEntry[], choose?: () => void) {
+    runs.mockResolvedValue(before);
+    const { rerender } = render(<RunComparisonPanel completedRunId={null} />);
+    await waitFor(() => expect(screen.queryByText(/Reading the run history/)).toBeNull());
+    await act(async () => {});
+    choose?.();
+    runs.mockResolvedValue(after);
+    rerender(<RunComparisonPanel completedRunId={after.at(-1)!.run_id} />);
+    await waitFor(() => expect(select('Candidate').options).toHaveLength(after.length));
+    await act(async () => {});
+  }
+
+  it('offers the first possible pair instead of one run twice', async () => {
+    await finish([first], [first, second]);
+    expect([select('Baseline').value, select('Candidate').value]).toEqual(['run_1', 'run_2']);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Compare' }).disabled).toBe(false);
+  });
+
+  it('moves an automatic pair on to the run that just finished', async () => {
+    await finish([first, second], [first, second, third]);
+    expect([select('Baseline').value, select('Candidate').value]).toEqual(['run_2', 'run_3']);
+  });
+
+  it('keeps the half the operator chose and never pairs it with itself', async () => {
+    await finish([first, second], [first, second, third], () => {
+      fireEvent.change(select('Baseline'), { target: { value: 'run_1' } });
+    });
+    expect([select('Baseline').value, select('Candidate').value]).toEqual(['run_1', 'run_3']);
+  });
+});
+
 describe('a comparison', () => {
   async function compareWith(result: RunComparison) {
     await renderWithHistory();

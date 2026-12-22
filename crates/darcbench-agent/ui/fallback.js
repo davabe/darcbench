@@ -266,7 +266,11 @@
       if (current.readyState !== EventSource.CLOSED) {
         log("stream", "Disconnected. The browser will retry.");
       } else if (retry) {
-        listen(id, false);
+        // An expired cookie and an evicted cursor look the same from here.
+        // Renew the session with the token still in memory, then try once.
+        (token ? api(apiRoot + "/session", { method: "POST" }) : Promise.resolve())
+          .catch(function () {})
+          .then(function () { if (source === current) { listen(id, false); } });
       } else {
         setState("disconnected", "bad");
         log("stream", "Reopen the agent URL to reconnect.");
