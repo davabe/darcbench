@@ -1441,13 +1441,15 @@ mod tests {
         for exempt in PATH_LATENCY_METRICS {
             assert!(
                 produced.contains(exempt),
-                "`{exempt}` is exempt from the stability judgement but is not a metric this                  module produces, so the exemption silently does nothing"
+                "`{exempt}` is exempt from the stability judgement but is not a metric this module \
+                 produces, so the exemption silently does nothing"
             );
         }
         for throughput in ["download.single", "download.multi"] {
             assert!(
                 !PATH_LATENCY_METRICS.contains(&throughput),
-                "`{throughput}` measures this machine's networking and must stay judged;                  exempting it would hide the instability the module exists to report"
+                "`{throughput}` measures this machine's networking and must stay judged; exempting \
+                 it would hide the instability the module exists to report"
             );
         }
     }
