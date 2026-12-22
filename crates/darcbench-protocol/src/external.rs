@@ -134,6 +134,14 @@ pub const SESSION_OVERHEAD_MS: u64 = 10_000;
 /// failure this whole crate is arranged against.
 pub const MIN_PHASE_MS: u64 = 1_000;
 
+/// Longest a connection may wait for its next request.
+///
+/// Requests are shared out over the connections in turn, so each one is idle
+/// for connections divided by rate. The origin closes a connection that has
+/// been quiet for a minute, and the generator would then report a failure the
+/// machine did not cause. Half of that minute leaves room for a late schedule.
+pub const MAX_CONNECTION_IDLE_MS: u64 = 30_000;
+
 // ---------------------------------------------------------------------------
 // The token
 // ---------------------------------------------------------------------------
@@ -456,6 +464,20 @@ impl SessionOffer {
                 self.expires_in_ms, granted.duration_ms
             ));
             granted.duration_ms = per_phase;
+        }
+
+        // After every other clamp, because it depends on the final rate and
+        // length. The rate is at least 1 req/s, so the result is never zero.
+        let usable = (granted.rate_per_s * (MAX_CONNECTION_IDLE_MS / 1000) as f64) as u32;
+        if granted.duration_ms > MAX_CONNECTION_IDLE_MS && granted.workers > usable {
+            clamps.push(format!(
+                "{} connections at {} req/s would each wait more than {} s between requests, so \
+                 {usable} are used",
+                granted.workers,
+                granted.rate_per_s,
+                MAX_CONNECTION_IDLE_MS / 1000
+            ));
+            granted.workers = usable;
         }
 
         Ok(AcceptedSession {
@@ -819,6 +841,42 @@ mod tests {
             "the budget still overruns"
         );
         assert!(accepted.clamps.iter().any(|note| note.contains("phase")));
+    }
+
+    #[test]
+    fn connections_the_rate_cannot_keep_busy_are_not_opened() {
+        // 256 connections at 1 req/s hear from the generator every four
+        // minutes, and the origin closes them after one.
+        let mut offer = offer();
+        offer.max_duration_ms = 300_000;
+        offer.max_workers = 256;
+        let slow = LoadRequest {
+            rate_per_s: 1.0,
+            duration_ms: 300_000,
+            workers: 256,
+            phases: 1,
+        };
+        let accepted = offer.accept(slow).unwrap();
+        assert_eq!(accepted.granted.workers, 30);
+        assert_eq!(accepted.clamps.len(), 1, "{:?}", accepted.clamps);
+        assert!(accepted.clamps[0].contains("256 connections"));
+
+        // A phase that ends first, or a rate that reaches every connection in
+        // time, is left alone.
+        for plan in [
+            LoadRequest {
+                duration_ms: MAX_CONNECTION_IDLE_MS,
+                ..slow
+            },
+            LoadRequest {
+                rate_per_s: 10.0,
+                ..slow
+            },
+        ] {
+            let accepted = offer.accept(plan).unwrap();
+            assert_eq!(accepted.granted, plan);
+            assert!(accepted.clamps.is_empty(), "{:?}", accepted.clamps);
+        }
     }
 
     #[test]

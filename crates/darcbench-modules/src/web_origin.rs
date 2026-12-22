@@ -100,31 +100,38 @@
 //! filesystem in this module at all: a request target either names a
 //! byte count that was configured before the listener existed, or it is a 404.
 //!
+//! Over TLS the same limits are enforced below rustls ([`ServerSocket`]),
+//! which otherwise loops inside one read or write for as long as the peer
+//! keeps moving single bytes.
+//!
 //! # Shutdown, and why it is done this way
 //!
-//! `std::net::TcpListener::accept` blocks with no portable timeout, which is
-//! the whole difficulty of [`Drop`]. Two remedies exist:
+//! `std::net::TcpListener::accept` blocks with no timeout, which is the whole
+//! difficulty of [`Drop`]. Three remedies exist:
 //!
 //! 1. Put the listener in non-blocking mode and poll. Simple, but it adds up to
 //!    the poll interval of latency to every accepted connection - and accept
 //!    latency is part of what an HTTP benchmark is measuring, so this would
 //!    corrupt the measurement to simplify the teardown.
 //! 2. Set a shutdown flag and open one connection to our own address to wake
-//!    the accept loop. Costs nothing while running.
+//!    the accept loop. Costs nothing while running, but on an external address
+//!    a firewall rule can drop that connection and the join then never returns.
+//! 3. Set the flag and shut the listening socket down, which makes a blocked
+//!    `accept` return an error. Costs nothing while running and depends on
+//!    nothing outside this process.
 //!
-//! This module uses (2). The accept thread checks the flag immediately after
-//! every `accept`, so the wake-up connection is never served; it is closed and
-//! the loop exits. Connection threads are owned by the accept thread, which
-//! joins them all before returning, so joining the single accept handle in
-//! `Drop` joins everything.
+//! This module uses (3). The accept thread checks the flag after every
+//! `accept`, so a connection that arrives during teardown is closed rather than
+//! served. Connection threads are owned by the accept thread, which joins them
+//! all before returning, so joining the single accept handle in `Drop` joins
+//! everything.
 //!
 //! Connection threads are woken by a read timeout of [`IDLE_POLL`] rather than
 //! by anything cleverer: they wake, see the flag, and close. That puts a
 //! `IDLE_POLL`-sized floor under teardown latency, which is the price of not
 //! keeping a registry of live sockets to shut down individually. A connection
 //! blocked *writing* to a client that has stopped reading can delay teardown by
-//! up to [`WRITE_TIMEOUT`]; that is the one unbounded-in-practice case, and it
-//! is bounded by the socket timeout rather than left to chance.
+//! up to [`WRITE_TIMEOUT`].
 //!
 //! # What this origin deliberately does not do
 //!
@@ -154,10 +161,11 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use darcbench_protocol::external::SessionToken;
+use darcbench_protocol::external::{SessionToken, MAX_CONNECTION_IDLE_MS};
 use rustls_pki_types::CertificateDer;
 
 use crate::session_consent::{Challenge, Consent};
+use crate::web_connection::{stop_listening, Budgets, ServerSocket};
 use crate::workloads::{SplitMix64, CORPUS_SEED};
 
 /// Prefix of every object path. `path_for(65536)` is `/o/65536`.
@@ -216,6 +224,10 @@ const HEAD_DEADLINE: Duration = Duration::from_secs(10);
 
 /// How long an idle keep-alive connection may hold a slot with no request.
 const IDLE_DEADLINE: Duration = Duration::from_secs(60);
+const _: () = assert!(
+    IDLE_DEADLINE.as_millis() >= 2 * MAX_CONNECTION_IDLE_MS as u128,
+    "a granted plan could leave a connection idle until it is closed"
+);
 
 /// Write timeout on a connection socket.
 ///
@@ -224,8 +236,15 @@ const IDLE_DEADLINE: Duration = Duration::from_secs(60);
 /// which is also the one way teardown could take longer than [`IDLE_POLL`].
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Timeout on the self-connection that wakes the accept loop during teardown.
-const WAKE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Limits below rustls, where neither of the clocks above can be read.
+const TLS_BUDGETS: Budgets = Budgets {
+    // A poll longer than the loop's own deadline, so a peer that does complete
+    // its records still gets the answer the loop has for a slow head.
+    head: HEAD_DEADLINE.saturating_add(IDLE_POLL),
+    // Only an authorised client is sent an object, so this errs toward
+    // patience: 1 MiB fits at 70 kbit/s.
+    response: Duration::from_secs(120),
+};
 
 /// Seed for the object corpus.
 ///
@@ -304,6 +323,8 @@ pub struct OriginConfig {
 pub struct Origin {
     address: SocketAddr,
     shared: Arc<Shared>,
+    /// Shares the accept thread's socket, so [`Drop`] can shut it down.
+    listener: TcpListener,
     /// `None` only after [`Drop`] has taken it.
     accept: Option<JoinHandle<()>>,
     certificate: Option<CertificateDer<'static>>,
@@ -375,6 +396,7 @@ impl Origin {
         let listener =
             TcpListener::bind(SocketAddr::new(listen_ip, 0)).map_err(OriginError::Bind)?;
         let address = listener.local_addr().map_err(OriginError::Bind)?;
+        let accepting = listener.try_clone().map_err(OriginError::Bind)?;
 
         let shared = Arc::new(Shared {
             shutdown: AtomicBool::new(false),
@@ -390,12 +412,13 @@ impl Origin {
         let accept_shared = Arc::clone(&shared);
         let accept = std::thread::Builder::new()
             .name("darcbench-origin".to_string())
-            .spawn(move || accept_loop(listener, accept_shared))
+            .spawn(move || accept_loop(accepting, accept_shared))
             .map_err(OriginError::Spawn)?;
 
         Ok(Self {
             address,
             shared,
+            listener,
             accept: Some(accept),
             certificate,
         })
@@ -517,22 +540,13 @@ impl Drop for Origin {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
 
-        // Wake the blocking `accept`. The flag is already visible, so this
-        // connection is closed rather than served. Retried a few times because
-        // the whole teardown hangs if the wake-up is lost, and cheap because a
-        // connection to a closed loopback port is refused immediately rather
-        // than timing out - so the retries cost nothing in the case where the
-        // accept loop has already exited on its own.
-        for _ in 0..3 {
-            match TcpStream::connect_timeout(&self.address, WAKE_TIMEOUT) {
-                Ok(stream) => {
-                    let _ = stream.shutdown(Shutdown::Both);
-                    break;
-                }
-                Err(_) => continue,
-            }
+        // The flag is already visible, so the accept loop ends on the error
+        // this causes. If the socket could not be shut down, nothing promises
+        // that the loop will wake, and a leaked thread is better than a run
+        // that never returns.
+        if !stop_listening(&self.listener) {
+            return;
         }
-
         if let Some(accept) = self.accept.take() {
             // The accept thread joins every connection thread before it
             // returns, so this one join is the whole shutdown.
@@ -726,8 +740,8 @@ fn accept_loop(listener: TcpListener, shared: Arc<Shared>) {
     loop {
         match listener.accept() {
             Ok((stream, _peer)) => {
-                // Checked before anything is spawned, so the teardown wake-up
-                // connection is never served.
+                // Checked before anything is spawned, so a connection that
+                // arrives during teardown is never served.
                 if shared.shutdown.load(Ordering::SeqCst) {
                     let _ = stream.shutdown(Shutdown::Both);
                     break;
@@ -805,13 +819,17 @@ fn connection(stream: TcpStream, shared: &Shared) {
             let Ok(session) = rustls::ServerConnection::new(Arc::clone(config)) else {
                 return;
             };
-            let mut tls = rustls::StreamOwned::new(session, stream);
-            let _ = serve(&mut tls, shared);
-            // A `close_notify` distinguishes an orderly end from a truncation
-            // attack, and a client that checks for one - as it should - would
-            // otherwise report every completed connection as an error.
-            tls.conn.send_close_notify();
-            let _ = tls.flush();
+            let socket = ServerSocket::new(stream, &shared.shutdown, TLS_BUDGETS);
+            let mut tls = rustls::StreamOwned::new(session, socket);
+            if serve(&mut tls, shared).is_ok() {
+                // A `close_notify` distinguishes an orderly end from a
+                // truncation attack, and a client that checks for one - as it
+                // should - would otherwise report every completed connection as
+                // an error. One write, so a peer that has stopped reading
+                // cannot hold the thread here.
+                tls.conn.send_close_notify();
+                let _ = tls.conn.write_tls(tls.sock.tcp());
+            }
         }
         None => {
             let mut stream = stream;
@@ -853,8 +871,33 @@ enum Head {
     Finished,
 }
 
+/// What the request loop tells the socket below it.
+///
+/// Told rather than inferred from alternating reads and writes, because a TLS
+/// peer can make the origin write in the middle of a head. A plaintext socket
+/// ignores both: each of its reads returns to the loop, which has the clock.
+trait Transport: Read + Write {
+    fn await_head(&mut self) {}
+    fn begin_response(&mut self) {}
+}
+
+impl Transport for TcpStream {}
+
+impl Transport for rustls::StreamOwned<rustls::ServerConnection, ServerSocket<'_>> {
+    fn await_head(&mut self) {
+        // The budget set at accept also covers the first head.
+        if !self.conn.is_handshaking() {
+            self.sock.await_head();
+        }
+    }
+
+    fn begin_response(&mut self) {
+        self.sock.begin_response();
+    }
+}
+
 /// The request loop. Runs until the connection ends for any reason.
-fn serve<S: Read + Write>(stream: &mut S, shared: &Shared) -> std::io::Result<()> {
+fn serve<S: Transport>(stream: &mut S, shared: &Shared) -> std::io::Result<()> {
     // Reused across requests: a keep-alive connection that served ten thousand
     // requests should not have allocated ten thousand buffers.
     let mut buffer: Vec<u8> = Vec::with_capacity(READ_CHUNK);
@@ -994,11 +1037,12 @@ fn authorised(request: &Request, shared: &Shared) -> bool {
 /// its second request silently discarded, because the resulting "the server
 /// answered fewer requests than I sent" is exactly the shape of a saturation
 /// signal and would be read as one.
-fn read_head<S: Read>(
+fn read_head<S: Transport>(
     stream: &mut S,
     buffer: &mut Vec<u8>,
     shared: &Shared,
 ) -> std::io::Result<Head> {
+    stream.await_head();
     let started = Instant::now();
     let mut scanned = 0usize;
     let mut chunk = [0u8; READ_CHUNK];
@@ -1184,12 +1228,13 @@ fn object_size(target: &str) -> Option<usize> {
 /// `Content-Length` on every response, including the empty ones, because a
 /// framing that depends on connection close is not keep-alive-correct and the
 /// generator would see a 404 as the end of the connection.
-fn write_response<S: Write>(
+fn write_response<S: Transport>(
     stream: &mut S,
     status: &str,
     body: &[u8],
     close: bool,
 ) -> std::io::Result<()> {
+    stream.begin_response();
     let head = response_head(status, body.len(), close);
     stream.write_all(head.as_bytes())?;
     if !body.is_empty() {
@@ -1509,6 +1554,7 @@ mod tests {
                 Ok(())
             }
         }
+        impl Transport for Trickle {}
 
         let origin = gated_origin(&[KIB], SessionToken::try_new().unwrap());
         let mut stream = Trickle { sent: 0 };
@@ -1938,6 +1984,172 @@ mod tests {
         // Same bytes as the plaintext origin: TLS must not be measuring a
         // different object.
         assert_eq!(body, generate_master(64 * KIB));
+    }
+
+    /// Sends one byte at a time for about four seconds, or until refused.
+    fn drip(mut socket: TcpStream) -> JoinHandle<()> {
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                if socket.write_all(&[0]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+    }
+
+    #[test]
+    fn a_dripped_tls_handshake_cannot_delay_teardown() {
+        // Each byte restarts the socket timeout and rustls returns nothing
+        // until the 16 KiB record is whole, so neither the shutdown flag nor
+        // a deadline above it was ever read.
+        let origin = Origin::start(OriginConfig {
+            object_sizes: vec![KIB],
+            tls: true,
+            ..OriginConfig::default()
+        })
+        .unwrap();
+        let mut stream = TcpStream::connect(origin.address()).unwrap();
+        stream.write_all(&[0x16, 3, 1, 0x40, 0]).unwrap();
+        let dripping = drip(stream);
+        std::thread::sleep(Duration::from_millis(50));
+
+        let started = Instant::now();
+        drop(origin);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        dripping.join().unwrap();
+    }
+
+    /// Serves one TLS connection under `budgets` and drives its client end.
+    /// Returns how the connection ended and how long the server took to end
+    /// it after `drive` returned.
+    fn serve_tls(
+        bytes: usize,
+        budgets: Budgets,
+        drive: impl FnOnce(&mut Client<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+    ) -> (std::io::Result<()>, Duration) {
+        let origin = Origin::start(OriginConfig {
+            object_sizes: vec![bytes],
+            tls: true,
+            ..OriginConfig::default()
+        })
+        .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(origin.certificate_der().unwrap()).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(crate::tls_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = rustls_pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        let session = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let accepted = listener.accept().unwrap().0;
+        accepted
+            .set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        accepted
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        // Small buffers, so a slow reader is felt after kilobytes.
+        rustix::net::sockopt::set_socket_send_buffer_size(&accepted, 16 * KIB).unwrap();
+        rustix::net::sockopt::set_socket_recv_buffer_size(&stream, 16 * KIB).unwrap();
+        let shared = Arc::clone(&origin.shared);
+        let server = std::thread::spawn(move || {
+            let session =
+                rustls::ServerConnection::new(Arc::clone(shared.tls.as_ref().unwrap())).unwrap();
+            let socket = ServerSocket::new(accepted, &shared.shutdown, budgets);
+            serve(&mut rustls::StreamOwned::new(session, socket), &shared)
+        });
+        let mut client = Client::new(rustls::StreamOwned::new(session, stream));
+        drive(&mut client);
+        let started = Instant::now();
+        let outcome = server.join().unwrap();
+        (outcome, started.elapsed())
+    }
+
+    #[test]
+    fn a_dripped_tls_record_is_cut_off_but_an_idle_connection_is_not() {
+        let budgets = Budgets {
+            head: Duration::from_millis(300),
+            response: Duration::from_secs(5),
+        };
+        let mut dripping = None;
+        let (outcome, elapsed) = serve_tls(KIB, budgets, |client| {
+            assert_eq!(client.get("/o/1024").unwrap().0, 200);
+            // Idle for longer than the budget of a head that has started.
+            std::thread::sleep(Duration::from_millis(400));
+            assert_eq!(client.get("/o/1024").unwrap().0, 200);
+            client
+                .stream
+                .sock
+                .write_all(&[0x17, 3, 3, 0x40, 0])
+                .unwrap();
+            dripping = Some(drip(client.stream.sock.try_clone().unwrap()));
+        });
+        assert_eq!(
+            outcome.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        dripping.unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn a_response_drained_a_little_at_a_time_ends_at_its_budget() {
+        let budgets = Budgets {
+            head: Duration::from_secs(5),
+            response: Duration::from_millis(200),
+        };
+        let mut reading = None;
+        // Four seconds of work at the pace the client reads it.
+        let bytes = 1 << 20;
+        let (outcome, elapsed) = serve_tls(bytes, budgets, |client| {
+            let request = format!("GET /o/{bytes} HTTP/1.1\r\nHost: x\r\n\r\n");
+            client.stream.write_all(request.as_bytes()).unwrap();
+            let mut socket = client.stream.sock.try_clone().unwrap();
+            reading = Some(std::thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                for _ in 0..200 {
+                    if !matches!(socket.read(&mut chunk), Ok(1..)) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }));
+        });
+        assert_eq!(
+            outcome.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionAborted
+        );
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        reading.unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn teardown_does_not_need_to_reach_its_own_address() {
+        // A firewall that drops packets to an external address used to lose
+        // the connection that woke the accept loop, and the join never ended.
+        let mut origin = plain_origin(&[KIB]);
+        let address = std::mem::replace(
+            &mut origin.address,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 1)),
+        );
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(origin);
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the origin never stopped");
+        assert!(TcpStream::connect(address).is_err());
     }
 
     #[test]
