@@ -280,6 +280,9 @@ scripts/ tests/         validation and end-to-end checks
 [Public results](docs/PUBLIC-RESULTS.md) ·
 [Calibration runbook](docs/CALIBRATION-RUNBOOK.md)
 
+**Reading results**
+[How to read a report](docs/READING-A-REPORT.md)
+
 **The methodology**
 [Benchmark methodology](docs/BENCHMARK-METHODOLOGY.md) ·
 [Scoring system](docs/SCORING-SYSTEM.md) ·

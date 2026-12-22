@@ -156,6 +156,24 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 - [ ] Optional fio adapter for `storage.mixed`, as a cross-check against the
       native implementation and as a route to io_uring queue depths. See the
       Phase 2 note in [ROADMAP.md](ROADMAP.md) for why native came first.
+- [ ] **Keep `database.oltp` results when its tmpfs fills.** PostgreSQL data
+      and WAL share a 512 MiB tmpfs. By estimate, not measurement, the scale 10
+      dataset takes about 324 MiB and default settings can retain about
+      528 MiB of WAL before a size-triggered checkpoint. A host sustaining
+      roughly 14,000 read-write transactions per second for the 20 s phase
+      could run out of space. `run_phase` then returns an error and the whole
+      module is lost, including the `read.tps` already measured.
+      Reproduce it on a fast host with a container runtime first. Then choose
+      between a larger tmpfs, which raises the declared memory budget, and a
+      lower `max_wal_size`, which changes the measured work and needs a major
+      version. Separately, stop at the first failed phase, keep the earlier
+      metrics and withhold the rest with a warning that carries the first
+      error line. Never measure later phases on a server that has just
+      recovered from a crash.
+- [ ] The last calibration probe of `storage.mixed` can be cut to a few
+      operations when it meets the write limit. The repetition length is then
+      extrapolated from a very short interval. Set a minimum probe size with
+      the next change that already needs a new workload version.
 - [ ] `storage.mixed` reaches queue depth with one thread per outstanding
       operation. `io_uring` would be cheaper and would let depths above ~32 be
       measured without the scheduler dominating, but needs either `unsafe` or a
@@ -279,7 +297,7 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 ## Documentation
 
 - [ ] OpenAPI document generated from the router rather than hand-written.
-- [ ] A worked "how to read a DARCBench report" guide for non-specialists.
+- [x] [How to read a report](READING-A-REPORT.md), for non-specialists.
 - [ ] Provider/plan taxonomy specification.
 - [ ] Public methodology page suitable for citation.
 
