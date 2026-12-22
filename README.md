@@ -111,7 +111,7 @@ git clone https://github.com/davabe/darcbench && cd darcbench
 # Optional: build the full dashboard (skip for a Rust-only build)
 (cd apps/web && pnpm install --frozen-lockfile && pnpm build)
 
-cargo build --release          # binary at target/release/darcbench
+cargo build --locked --release  # binary at target/release/darcbench
 ```
 
 > **Run pnpm from `apps/web`, not `pnpm --dir apps/web` from the root.** Both
@@ -128,20 +128,19 @@ cargo build --release          # binary at target/release/darcbench
 ```
 
 ```
-DARCBench doctor
-
-  agent            0.2.0
-  bundled web UI   yes
-  scope            VirtualMachine
-  cpu              Intel(R) Xeon(R) Processor @ 2.80GHz
-  logical cpus     4
-  memory           15.7 GiB
-  risk class       HeavyLoad
-  estimated run    ~1 min (quick profile)
-  disk writes      2 GiB fixture, ~11 GiB written in total
-
-  PASS ready to benchmark
+  PLANNED RUN  (this is an estimate, nothing has run)
+  profile          quick
+  modules          cpu.mixed, memory.bandwidth, storage.mixed
+  time             ~66 s
+  disk space       1.2 GiB
+  peak memory      1.2 GiB
+  HTTP limit       0 bytes
+  disk writes      5.9 GiB in total (flash endurance)
 ```
+
+This is an excerpt. The full output also describes the machine, gives the
+risk class, lists every finding and ends with a verdict. Exit code 0 means
+ready and 2 means that preflight would refuse the run.
 
 ### Benchmark from the terminal
 
@@ -176,8 +175,13 @@ controls require authentication. With a fixed bearer, add the private
 
 ```
   signature        valid
-  score recompute  matches raw metrics
+  score recompute  matches reported metrics
+  evidence         31 sampled metrics, 2 summary only
+  module attempts  0 contracts checked, 3 unknown, 0 incomplete, 0 unattempted
+  ...
   verdict          Partial
+    - RequiredModuleMissing { module: ModuleId("network.transfer") }
+    - RequiredModuleMissing { module: ModuleId("web.static") }
 ```
 
 Changing a score breaks both checks. A successful offline check can earn at
@@ -319,6 +323,7 @@ measurement or scoring is a test that would fail without it.
 ```bash
 cargo fmt --all && cargo clippy --all-targets -- -D warnings && cargo test --workspace --release
 (cd apps/web && pnpm test && pnpm build)
+cargo build --locked --release -p darcbench-agent   # e2e runs this binary, with the dashboard just built
 ./scripts/e2e.sh
 ```
 

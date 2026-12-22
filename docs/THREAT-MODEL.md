@@ -74,8 +74,9 @@ Preflight, starting and cancelling a run require the access token in
 grants read access. The agent emits no CORS permission headers.
 
 `POST /api/v1/session` accepts authenticated readers. It sets
-`darcbench_session` to a separate random secret generated for this server
-process. The server rejects that value as a mutation bearer. Browser
+`darcbench_session_<id>` to a separate random secret generated for this server
+process. The identifier is a truncated hash of that secret. It keeps agents
+on different ports of one host from replacing each other's cookie. The server rejects that value as a mutation bearer. Browser
 `EventSource` uses the cookie to read progress. The cookie has `HttpOnly`,
 `SameSite=Strict` and `Max-Age=86400`. Restarting the server invalidates
 the session secret. All readers of one process share it.
@@ -291,8 +292,9 @@ reservations expire after 24 hours. The logical quota excludes orphaned
 files, temporary copies, backups and database overhead. The API limits
 concurrent handlers, request time and per-credential request rates.
 
-Local publication uses a create-only staging file and hard link before
-committing the database row. Retry and worker reads require an owned,
+Local publication uses a create-only staging file and an exclusive rename
+before committing the database row. A client that disconnects after sending
+a request cannot interrupt it halfway. Retry and worker reads require an owned,
 private, singly linked regular file of the expected size. A missing or
 damaged object is quarantined for restoration and explicit retry. Back
 up the database and object root together. A different valid directory can

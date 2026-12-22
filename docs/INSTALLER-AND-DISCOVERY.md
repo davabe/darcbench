@@ -100,8 +100,8 @@ For a supervised service use [a private token file](OPERATIONS.md#as-a-systemd-s
 - The dashboard reads `#token=…` from the URL fragment and exchanges it via
   `POST /api/v1/session` using `Authorization: Bearer …`. The fragment stays
   out of the HTTP request target. Keep the URL private even after first use.
-- The distinct `darcbench_session` credential is shared by sessions of one
-  serving process. Its cookie uses `HttpOnly`, `SameSite=Strict`, a maximum
+- The distinct `darcbench_session_<id>` credential is shared by sessions of
+  one serving process. The identifier differs between processes. Its cookie uses `HttpOnly`, `SameSite=Strict`, a maximum
   age of 86400 seconds and a path scoped to the dashboard. It is marked
   `Secure` when the forwarded client scheme is HTTPS. Restarting the agent
   invalidates the read credential.
