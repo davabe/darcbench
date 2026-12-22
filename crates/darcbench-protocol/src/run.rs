@@ -234,7 +234,7 @@ pub struct Verdict {
 }
 
 /// A single, typed reason a run was downgraded or invalidated.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerdictReason {
     RequiredModuleMissing {
