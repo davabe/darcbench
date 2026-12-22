@@ -108,9 +108,9 @@ fn layout(root: &Path) -> Option<Layout> {
                 .strip_prefix("Core ")?
                 .parse::<usize>()
                 .ok()?;
-            if stem != format!("temp{}", core.checked_add(2)?) {
-                return None;
-            }
+            // Drivers number channels by core ID or by discovery order. Only
+            // the label names the core. The comparison with the topology below
+            // rejects a missing or repeated label.
             ids.push(core);
             let critical = valid_millicelsius(&field("crit"), 40_000)?;
             let maximum = valid_millicelsius(&field("max"), 1)?;
@@ -320,6 +320,31 @@ mod tests {
                 .channels,
             0
         );
+    }
+
+    #[test]
+    fn core_only_identifies_cores_by_label_and_not_by_channel_number() {
+        let root = Fixture::new();
+        for id in 0..2 {
+            let dir = root.0.join(format!("class/hwmon/hwmon{id}"));
+            for key in ["label", "input", "crit", "max", "crit_alarm"] {
+                fs::rename(
+                    dir.join(format!("temp10_{key}")),
+                    dir.join(format!("temp3_{key}")),
+                )
+                .unwrap();
+            }
+        }
+        fs::write(root.0.join("class/hwmon/hwmon1/temp3_input"), "63000").unwrap();
+        let sample = Monitor::discover(&root.0).unwrap().sample();
+        assert_eq!(sample.cpu_temp_c, Some(63.0));
+        assert_eq!(sample.cpu_critical_margin_c, Some(33.0));
+        assert_eq!(sample.cpu_core_coverage.unwrap().channels, 4);
+        // Two channels for one core leave another core without coverage.
+        fs::write(root.0.join("class/hwmon/hwmon1/temp3_label"), "Core 0").unwrap();
+        let sample = Monitor::discover(&root.0).unwrap().sample();
+        assert_eq!(sample.cpu_temp_c, None);
+        assert_eq!(sample.cpu_core_coverage.unwrap().channels, 0);
     }
 
     #[test]

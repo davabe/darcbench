@@ -210,6 +210,19 @@ class FieldStudy(unittest.TestCase):
         self.assertEqual((result["max_c"], result["min_critical_margin_c"]), (62, 20))
         kit["check_temperature"](result, baseline_c=60)
 
+    def test_core_only_accepts_channels_in_discovery_order(self):
+        root, _ = self.core_fixture()
+        for hw in (root / "hwmon").iterdir():
+            for path in sorted(hw.glob("temp1[0-2]_*")):
+                channel, _, suffix = path.name.partition("_")
+                path.rename(hw / f"temp{int(channel.removeprefix('temp')) - 5}_{suffix}")
+        (hw / "temp7_input").write_text("62000")
+        result = kit["observe"](kit["monitors"](root))
+        self.assertEqual(result["cpu_core_coverage"], dict(channels=12, alarm=False, at_max=False))
+        self.assertEqual((result["max_c"], result["min_critical_margin_c"]), (62, 34))
+        (hw / "temp7_label").write_text("Core 0")
+        self.assertRaisesRegex(Stop, "Duplicate core label", kit["monitors"], root)
+
     def test_core_only_topology_and_limits_cannot_change(self):
         root, hw = self.core_fixture()
         sensors = kit["monitors"](root)
@@ -331,6 +344,27 @@ class FieldStudy(unittest.TestCase):
                 path.write_text(old)
             crit.unlink()
             self.assertRaises(Stop, kit["observe"], sensors)
+
+    def test_k10temp_follows_the_label_and_never_pairs_a_tctl_fallback(self):
+        for channels, peak, margin in [
+            (dict(Tdie=60000, Tctl=87000), 60, 35),   # Linux 4.18 to 5.6.
+            (dict(Tctl=87000, Tdie=60000), 60, 35),   # Linux 5.7 to 5.14, or a Tctl offset.
+            (dict(Tctl=70000, Tccd1=91000), 70, None),  # Linux 5.15 and later.
+        ]:
+            with self.subTest(channels=channels), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp) / "hwmon/hwmon0"
+                folder.mkdir(parents=True)
+                (folder / "name").write_text("k10temp")
+                for i, (label, value) in enumerate(channels.items(), 1):
+                    for field, text in dict(label=label, input=value, crit=95000).items():
+                        (folder / f"temp{i}_{field}").write_text(str(text))
+                sensors = kit["monitors"](Path(tmp))
+                self.assertEqual(kit["observe"](sensors), dict(
+                    max_c=peak, min_critical_margin_c=margin, sensors=1,
+                    critical_limits=int(margin is not None)))
+                (folder / "temp1_label").write_text("other")
+                (folder / "temp2_label").write_text("other")
+                self.assertRaisesRegex(Stop, "identity changed", kit["observe"], sensors)
 
     def test_wall_clock_limits_final_wait_and_rejects_late_success(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "Popen") as spawn:

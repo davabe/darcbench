@@ -57,7 +57,8 @@ pub struct CpuInfo {
     /// CPUs contributing to aggregate /proc/stat counters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proc_stat_cpu_count: Option<usize>,
-    /// Distinct physical cores, derived from `core_id`/`physical_package_id`.
+    /// Distinct physical cores, derived from `core_id`/`physical_package_id`
+    /// and, on Arm, `cluster_id`.
     pub physical_cores: Option<usize>,
     pub sockets: Option<usize>,
     pub numa_nodes: Option<usize>,
@@ -134,10 +135,9 @@ impl CpuInfo {
         let ids = affinity_cpu_ids.as_deref().unwrap_or_default();
         let (physical_cores, sockets) = topology(ids, |cpu| {
             let base = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
-            Some((
-                read_parse(&format!("{base}/physical_package_id"))?,
-                read_parse(&format!("{base}/core_id"))?,
-            ))
+            core_key(cfg!(target_arch = "aarch64"), |file| {
+                read_parse(&format!("{base}/{file}"))
+            })
         });
         let numa_nodes = count_numa_nodes(ids);
         let policy = |name: &str| {
@@ -381,19 +381,35 @@ fn parse_cpuinfo_mhz(cpuinfo: &str, cpu: usize) -> Option<f64> {
         .filter(|mhz| mhz.is_finite() && *mhz > 0.0)
 }
 
+/// Package, cluster and core number of a CPU. Linux restarts `core_id` in each
+/// cluster on Arm systems described by a device tree. On x86 it is unique in
+/// the package and a cluster is only a group sharing L2, so leave it out.
+fn core_key(
+    clustered: bool,
+    read: impl Fn(&str) -> Option<i64>,
+) -> Option<(i64, Option<i64>, i64)> {
+    let id = |file| read(file).filter(|id| *id >= 0);
+    Some((
+        id("physical_package_id")?,
+        // Older kernels have no cluster file. The value -1 means unknown.
+        if clustered { id("cluster_id") } else { None },
+        id("core_id")?,
+    ))
+}
+
 /// A partial topology cannot establish the number of physical cores or SMT.
 fn topology(
     ids: &[usize],
-    mut read: impl FnMut(usize) -> Option<(u32, u32)>,
+    mut read: impl FnMut(usize) -> Option<(i64, Option<i64>, i64)>,
 ) -> (Option<usize>, Option<usize>) {
     let mut cores = BTreeSet::new();
     let mut packages = BTreeSet::new();
     for &cpu in ids {
-        let Some((package, core)) = read(cpu) else {
+        let Some(core) = read(cpu) else {
             return (None, None);
         };
-        cores.insert((package, core));
-        packages.insert(package);
+        cores.insert(core);
+        packages.insert(core.0);
     }
     if cores.is_empty() {
         return (None, None);
@@ -538,9 +554,9 @@ mod tests {
         let ids = affinity_from_status(Some("Cpus_allowed_list:\t8-9,24,40\n")).unwrap();
         assert_eq!(ids, [8, 9, 24, 40]);
         let observed = topology(&ids, |cpu| match cpu {
-            8 | 24 => Some((0, 4)),
-            9 => Some((0, 5)),
-            40 => Some((1, 4)),
+            8 | 24 => Some((0, None, 4)),
+            9 => Some((0, None, 5)),
+            40 => Some((1, None, 4)),
             _ => None,
         });
         assert_eq!(observed, (Some(3), Some(2)));
@@ -552,6 +568,39 @@ mod tests {
     }
 
     #[test]
+    fn core_numbers_that_restart_in_each_cluster_are_distinct_only_on_arm() {
+        // Eight single-threaded cores in clusters of four, two and two.
+        let ids: Vec<usize> = (0..8).collect();
+        let place = [
+            (0, 0),
+            (0, 1),
+            (0, 2),
+            (0, 3),
+            (1, 0),
+            (1, 1),
+            (2, 0),
+            (2, 1),
+        ];
+        let observe = |clustered, known: bool| {
+            topology(&ids, |cpu| {
+                core_key(clustered, |file| match file {
+                    "physical_package_id" => Some(0),
+                    "cluster_id" if known => Some(place[cpu].0),
+                    "cluster_id" => Some(-1),
+                    _ => Some(place[cpu].1),
+                })
+            })
+        };
+        assert_eq!(observe(true, true), (Some(8), Some(1)));
+        // Without cluster numbers the result stays what it was before.
+        assert_eq!(observe(true, false), (Some(4), Some(1)));
+        // An x86 cluster file must not change any count.
+        assert_eq!(observe(false, true), (Some(4), Some(1)));
+        // A negative package number is still an unresolved topology.
+        assert_eq!(core_key(true, |_| Some(-1)), None);
+    }
+
+    #[test]
     fn an_unreadable_or_partial_topology_does_not_claim_smt() {
         assert!(affinity_from_status(None).is_none());
         assert!(affinity_from_status(Some("Name:\ttest\n")).is_none());
@@ -559,7 +608,7 @@ mod tests {
             assert!(cpu_ids(invalid).is_none());
         }
         assert_eq!(
-            topology(&[8, 24], |cpu| (cpu == 8).then_some((0, 4))),
+            topology(&[8, 24], |cpu| (cpu == 8).then_some((0, None, 4))),
             (None, None)
         );
         assert_eq!(topology(&[], |_| None), (None, None));

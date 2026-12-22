@@ -65,8 +65,9 @@ pub fn current_policy() -> RedactionPolicy {
     SCOPE.get().policy
 }
 
-/// Reconstruct the exact mount fields of an older signed artifact for local
-/// signature checks, digest calculation or cancellation by transfer ID only.
+/// Reconstruct the exact mount fields and interface names of an older signed
+/// artifact for local signature checks, digest calculation or cancellation by
+/// transfer ID only.
 /// These bytes can contain private data. Never use for output or upload.
 /// Hostnames and MAC addresses remain redacted, as in the original signature.
 pub fn with_legacy_mounts<T>(f: impl FnOnce() -> T) -> T {

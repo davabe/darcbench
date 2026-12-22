@@ -14,7 +14,8 @@ anonymity.
 | Data | Handling by this agent |
 |---|---|
 | Hostname and interface MAC addresses | Collected as `Sensitive<String>`. Default serialization and debug formatting redact them. Signing replaces them with `[redacted]`. |
-| Device names and models, storage transport, network interface names and capabilities | Visible. Locally assigned names can themselves identify a host. |
+| Network interface names | Visible, except a name that contains a hardware address. That covers names such as `enx001a2b3c4d5e`, with a two-letter type, `x` and twelve hexadecimal digits, and any name that contains the interface's own address. Default output and signing replace them with a numbered name such as `enx-redacted-0`, and use the same replacement for the primary interface. Reveal shows the original. Other locally assigned names can themselves identify a host. |
+| Device names and models, storage transport and interface capabilities | Visible. Locally assigned names can themselves identify a host. |
 | Mounts | Linux mount tables are read locally. The collector drops mount sources and retains only selected filesystem types, fixed system targets and allow-listed flags. Other paths and arbitrary option values stay out of the new mount inventory, including under Reveal. |
 | Hardware, OS, kernel, virtualization, DMI vendor and product | Visible, including CPU capabilities, topology, memory and available resource limits. |
 | Service discovery | Detected software, runtimes and listening TCP port numbers are visible. The inventory does not report the process owning each port. |
@@ -32,11 +33,14 @@ workload data have no automatic privacy classification.
 All six [August 2026 originals](../corpus/2026-08/README.md) contain
 mount data outside the current public representation. This identifies a
 disclosure risk without implying that each contains credentials. Older
-mount tables can include account names, paths or option values. Local
+mount tables can include account names, paths or option values. Two of
+the files also contain the hardware address of a network adapter, as part
+of its interface name. Agents up to 0.3.0-rc.1 signed such names. Local
 verification and digest reconstruction use their historical representation.
 The agent withholds raw export through the report command and bundle API
-and refuses private upload of these files. Redacted presentations change
-the visible fields. Keep the original privately for verification.
+and refuses private upload of any file with either kind of data. Redacted
+presentations change the visible fields. Keep the original privately for
+verification.
 
 ## Cloud metadata
 
@@ -108,6 +112,8 @@ results require a published policy and operator controls before launch.
 - `redaction_is_the_default`
 - `reveal_is_opt_in_and_scoped`
 - `debug_output_is_also_redacted`
+- `names_that_repeat_a_hardware_address_are_redacted_consistently`
+- `a_new_signature_never_covers_an_interface_name_with_a_hardware_address`
 - `nested_policy_restores_the_outer_value`
 - `hostname_is_not_serialised_by_default`
 - `mac_addresses_are_redacted_by_default`
