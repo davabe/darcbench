@@ -1478,7 +1478,7 @@ fn report(
             serde_json::to_string_pretty(&diagnostic_report(&bundle)?)?
         );
     } else if bundle.environment.has_private_mount_data() {
-        anyhow::bail!("the signed legacy bundle includes private mount data. Use --html or --diagnostics for a redacted report. The original file is unchanged.");
+        anyhow::bail!("the signed legacy bundle includes private mount data or a hardware address. Use --html or --diagnostics for a redacted report. The original file is unchanged.");
     } else if cli.json {
         outln!("{}", serde_json::to_string(&bundle)?);
     } else {

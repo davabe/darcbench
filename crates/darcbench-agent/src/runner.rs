@@ -2748,7 +2748,30 @@ mod tests {
         Arc::new(RunManager::new(dir, key))
     }
 
+    impl RunHandle {
+        /// Emit events of about a kilobyte, as fast as this thread can.
+        pub(crate) fn emit_test_events(&self, count: usize) {
+            for _ in 0..count {
+                self.emit(Event::ModuleWarning(ModuleWarningEvent {
+                    module: ModuleId::new("cpu.mixed").unwrap(),
+                    warning: Warning {
+                        code: WarningCode::HighVariance,
+                        message: "x".repeat(1024),
+                        metric_key: None,
+                    },
+                }));
+            }
+        }
+    }
+
     impl RunManager {
+        /// A run in progress that nothing drives, for tests of its observers.
+        pub(crate) fn open_test_run(&self) -> Arc<RunHandle> {
+            let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Quick, vec![], None);
+            self.runs.write().unwrap().handles.push(handle.clone());
+            handle
+        }
+
         /// Publish an owned, signed record through the same rename and index
         /// path as a real run, without executing any benchmark in this test.
         pub(crate) fn publish_test_run(&self, age_seconds: u64) -> RunId {

@@ -56,7 +56,7 @@ Clients branch on `code`, never on `message`.
 | `run_incomplete` | 409 | Run has not finished |
 | `run_finished` | 409 | Cancellation of a run that has already finished |
 | `state_busy` | 409 | Another process is using the agent state |
-| `legacy_private_inventory` | 409 | A historical signature covers private mount data, so the bundle is not served |
+| `legacy_private_inventory` | 409 | A historical signature covers private mount data or a hardware address, so the bundle is not served |
 | `replay_unavailable` | 410 | Requested SSE position evicted |
 | `unreadable_comparison` | 422 | A bundle to compare is unreadable or not validly signed |
 | `internal` | 500 | Agent could not complete the request |

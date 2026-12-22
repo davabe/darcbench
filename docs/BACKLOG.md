@@ -71,9 +71,9 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       [live supervised interpreters](experiments/2026-12-15-interpreter-cpu.md).
       Compare process and cgroup accounting with known membership and
       preserve gaps during handover before changing the guard.
-- [ ] Detect namespaced `/proc` directly. The load guard already detects
-      container scope and limits narrower than the visible CPU count.
-      A container with no marker or quota may still read host totals.
+- [x] Detect namespaced `/proc` directly. A process outside the initial PID
+      namespace is in container scope, with or without a marker or a quota,
+      and the load guard does not read host totals as its own.
 - [ ] The load ceiling's thresholds are a share of the whole machine, so 10%
       means 6.4 cores on a 64-core host and 0.2 on a 2-vCPU VPS - a ~30x spread
       in operational meaning across the fleet this tool targets. A share is the
@@ -249,7 +249,7 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       `run.completed`, and that cancelling a finished run is still refused.
 - [ ] Root vs non-root test matrix.
 - [x] Add a native arm64 CI job for the Linux candidate archive.
-- [ ] Slow-SSE-client test with a deliberately throttled consumer.
+- [x] Slow-SSE-client test with a consumer that stops reading.
 - [x] Tampered bundles. Rather than stored fixtures, a test edits every
       kind of value in the published corpus and requires each edit to be
       rejected. `DARCBENCH_HOSTILE_STRIDE=1` tries all 146,517.

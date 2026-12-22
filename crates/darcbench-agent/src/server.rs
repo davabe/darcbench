@@ -794,7 +794,7 @@ fn bundle_value(state: &AppState, id: &RunId) -> Result<serde_json::Value, ApiEr
     };
     if bundle.environment.has_private_mount_data() {
         return Err(ApiError::new(StatusCode::CONFLICT, "legacy_private_inventory",
-            "This historical signature covers private mount data. Verify the original bundle locally."));
+            "This historical signature covers private mount data or a hardware address. Verify the original bundle locally."));
     }
     serde_json::to_value(&bundle).map_err(|e| {
         ApiError::new(
@@ -1119,6 +1119,75 @@ mod tests {
         }
         let foreign = headers_with(header::COOKIE, &format!("{}={}", names[1], other.expose()));
         assert_eq!(authenticate(&foreign, None, &token(), &session()), None);
+    }
+
+    /// A stalled browser must not hold up the run, exhaust memory or be shown
+    /// a stream with a hole in it. It is cut off and told to refetch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_consumer_that_stops_reading_is_cut_off_without_a_gap() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Well beyond the replay buffer plus what the kernel holds in transit.
+        const EVENTS: usize = 4 * crate::runner::REPLAY_BUFFER;
+
+        let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&dir).unwrap();
+        let key = darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap();
+        let manager = Arc::new(RunManager::new(dir.clone(), Arc::new(key)));
+        let run = manager.open_test_run();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = router(AppState {
+            manager,
+            token: token(),
+            session: session(),
+            loopback_only: true,
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let open = |after: Option<u64>| {
+            let resume = after.map_or(String::new(), |seq| format!("Last-Event-ID: {seq}\r\n"));
+            let request = format!(
+                "GET /api/v1/runs/{}/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                 Authorization: Bearer {}\r\n{resume}\r\n",
+                run.id,
+                token().expose()
+            );
+            async move {
+                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                stream.write_all(request.as_bytes()).await.unwrap();
+                stream
+            }
+        };
+
+        run.emit_test_events(1);
+        let mut slow = open(None).await;
+        let mut received = vec![0; 1024];
+        let first = slow.read(&mut received).await.unwrap();
+        received.truncate(first);
+        assert!(received.starts_with(b"HTTP/1.1 200"));
+        // Not one byte is read while these are published.
+        run.emit_test_events(EVENTS);
+        let rest = slow.read_to_end(&mut received);
+        let limit = std::time::Duration::from_secs(30);
+        tokio::time::timeout(limit, rest).await.unwrap().unwrap();
+
+        let text = String::from_utf8(received).unwrap();
+        let seen: Vec<u64> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("id: ")?.trim().parse().ok())
+            .collect();
+        let last = *seen.last().unwrap();
+        assert_eq!(seen, (0..=last).collect::<Vec<_>>());
+        assert!(last < EVENTS as u64, "the slow consumer was never cut off");
+
+        let mut answer = Vec::new();
+        let mut resumed = open(Some(last)).await;
+        resumed.read_to_end(&mut answer).await.unwrap();
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 410"), "{answer}");
+        assert!(answer.contains("replay_unavailable"));
+
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

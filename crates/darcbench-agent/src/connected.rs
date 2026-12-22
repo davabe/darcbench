@@ -155,7 +155,7 @@ pub(crate) async fn run(action: Action, home: &Path) -> Result<Value> {
             }
             ensure!(
                 !bundle.environment.has_private_mount_data(),
-                "this historical bundle signs private mount data and cannot be uploaded"
+                "this historical bundle signs private mount data or a hardware address and cannot be uploaded"
             );
             let data = serde_json::to_vec(&bundle)?;
             ensure!(
