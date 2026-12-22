@@ -31,7 +31,7 @@ fn source(m: &ModuleResult) -> Option<Source> {
             Source::Kernel(Kernel::Memory)
         }
         ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => Source::Storage,
-        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1") => Source::Web,
+        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2") => Source::Web,
         ("network.transfer", "3.0.0" | "4.0.0" | "4.0.1") => Source::Network,
         (id, version) => Source::Services(contracts::rules(id, version)?),
     })

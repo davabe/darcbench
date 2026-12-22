@@ -582,7 +582,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "php.zts",
             "startup_wait_method",
         ],
-        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1") => &[
+        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2") => &[
             "module.version",
             "agent.build_target",
             "connections",
@@ -973,7 +973,7 @@ fn check(
                 memory::check(module, module_index, inventory, workload)?;
                 Ok(())
             }
-            ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1")
+            ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2")
             | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
                 io_validation::check(module, profile, workload_profile)
             }
@@ -2361,8 +2361,8 @@ pub(crate) mod contract_tests {
             }
             "web.static" => {
                 let mut m = clock_web_fixture();
-                m.module.version = "2.1.1".into();
-                m.context.insert("workload_version".into(), json!("2.1.1"));
+                m.module.version = "2.1.2".into();
+                m.context.insert("workload_version".into(), json!("2.1.2"));
                 return m;
             }
             "storage.mixed" => return io_tests::bound_storage_at(100, "3.1.3"),
@@ -3278,18 +3278,23 @@ pub(crate) mod contract_tests {
     }
 
     #[test]
-    fn network_4_0_1_is_read_like_4_0_0() {
-        let id = "network.transfer";
-        let keys = |version| {
-            let rules = rules(id, version).unwrap();
-            (
-                comparability_keys(id, version).unwrap(),
-                rules.iter().map(|rule| rule.0).collect::<Vec<_>>(),
-            )
+    fn a_patch_version_is_read_like_the_one_before() {
+        for (id, before, after, next) in [
+            ("network.transfer", "4.0.0", "4.0.1", "4.0.2"),
+            ("web.static", "2.1.1", "2.1.2", "2.1.3"),
+        ] {
+            let keys = |version| comparability_keys(id, version);
+            assert!(keys(after).is_some());
+            assert_eq!(keys(after), keys(before));
+            // An unlisted version is reported as unknown, never verified by guess.
+            assert_eq!(keys(next), None);
+        }
+        let names = |version| {
+            let rules = rules("network.transfer", version).unwrap();
+            rules.iter().map(|rule| rule.0).collect::<Vec<_>>()
         };
-        assert_eq!(keys("4.0.1"), keys("4.0.0"));
-        // An unlisted version is reported as unknown, never verified by guess.
-        assert!(rules(id, "4.0.2").is_none());
+        assert_eq!(names("4.0.1"), names("4.0.0"));
+        assert!(rules("network.transfer", "4.0.2").is_none());
     }
 
     #[test]
@@ -4694,9 +4699,15 @@ pub(crate) mod io_tests {
 
     #[test]
     fn current_web_contract_withholds_only_the_unresolved_latency_series() {
+        for version in ["2.1.1", "2.1.2"] {
+            web_contract_withholds_only_the_unresolved_latency_series(version);
+        }
+    }
+
+    fn web_contract_withholds_only_the_unresolved_latency_series(version: &str) {
         let mut m = clock_web_fixture();
-        m.module.version = "2.1.1".into();
-        m.context.insert("workload_version".into(), json!("2.1.1"));
+        m.module.version = version.into();
+        m.context.insert("workload_version".into(), json!(version));
         inspect(&m).unwrap();
         for i in 0..2 {
             let row = &mut m.context.get_mut("latency_attempts").unwrap()[i];

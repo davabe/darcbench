@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "web.static",
-  "version": "2.1.1",
+  "version": "2.1.2",
   "title": "Static object serving",
   "purpose": "Measure how many HTTP requests this machine serves per second, at three object sizes, with and without connection reuse, over plaintext and TLS - against an origin the agent starts on loopback and destroys when the run ends.",
   "category": "web",

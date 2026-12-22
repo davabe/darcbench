@@ -231,7 +231,7 @@ from signed evidence. Diagnostics require a verified signature, consistent
 measurement evidence and a matching score card under a supported model.
 The independent `verdict` accompanies the diagnostics. A cancelled run
 can have consistent observations and still have an invalid verdict.
-For `web.static` 2.0.0 through 2.1.1, `cycles[].web_latency` describes
+For `web.static` 2.0.0 through 2.1.2, `cycles[].web_latency` describes
 the offered rate, small-object capacity fraction and each measured
 repetition. A missing phase gives null. A window without successes
 keeps its errors and has null `p99`. Otherwise `rank` is one-based and

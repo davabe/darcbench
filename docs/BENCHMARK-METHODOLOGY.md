@@ -671,7 +671,7 @@ investigation. Retain the observation and its timing evidence.
 
 ### Static web
 
-[`web.static` 2.1.1](../benchmarks/web/web.static.json) starts an HTTP/1.1
+[`web.static` 2.1.2](../benchmarks/web/web.static.json) starts an HTTP/1.1
 origin on `127.0.0.1`. The closed-loop capacity client uses the effective
 thread count clamped to 2–64 connections. It measures 1 KiB keep-alive
 requests, new plaintext and full TLS connections, and 64 KiB and 1 MiB

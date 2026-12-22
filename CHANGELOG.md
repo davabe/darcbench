@@ -23,10 +23,12 @@ bundles signed by earlier builds still verify. The provisional
 - `network.transfer@4.0.1` uses IPv6 when a name has both families and the
   host has no route over IPv4. Every request used to fail on an IPv6-only
   host. Nothing changes where IPv4 is routed.
+- `web.static@2.1.2` applies its deadlines and its shutdown inside each TLS
+  read and write. The work and the system calls per request are the same.
 - Unchanged from the first candidate: `cpu.mixed@1.2.1`,
-  `memory.bandwidth@4.0.0`, `storage.mixed@3.1.3`, `web.static@2.1.1`,
-  `php.runtime@2.0.1`, `database.oltp@2.1.0`, `database.cache@2.2.0`,
-  `wordpress.site@2.0.1` and `deployment.container@3.1.0`.
+  `memory.bandwidth@4.0.0`, `storage.mixed@3.1.3`, `php.runtime@2.0.1`,
+  `database.oltp@2.1.0`, `database.cache@2.2.0`, `wordpress.site@2.0.1` and
+  `deployment.container@3.1.0`.
 
 ### Changed
 
