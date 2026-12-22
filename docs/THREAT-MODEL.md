@@ -406,7 +406,7 @@ the official total.
 
 Ordinary HTTP workloads target fixtures created by the harness. The network
 module uses [compiled measurement APIs](BENCHMARK-METHODOLOGY.md#network).
-Network 4.0.0 accepts no URL or target parameter. It requests at most
+Network 4.0.1 accepts no URL or target parameter. It requests at most
 70 downloads per run, paces each group, follows no redirect and stops
 after a rejected HTTP status. In-flight requests can have reached the
 service before the rejection. The 512 MiB allowance covers HTTP response
@@ -429,9 +429,12 @@ through a trusted channel.
 An external target binds a specific interface and requires a session
 credential. It refuses wildcard addresses. The origin checks the token
 before serving objects, bounds concurrent connections and enforces request
-header deadlines. The target limits session lifetime to 30 seconds through
-four hours. The generator checks a fresh proof of the ticket at the object
-listener before each phase. Object requests and control reports use
+header deadlines. Over TLS a deadline also covers the handshake and each
+response, however slowly the peer moves bytes. The control listener serves
+one peer at a time and gives it three seconds to present the token. The
+target limits session lifetime to 30 seconds through four hours. The
+generator checks a fresh proof of the ticket at the object listener before
+each phase. Object requests and control reports use
 different credentials derived from the ticket. Plain HTTP exposes those
 credentials on their respective channels. Use TLS or a trusted private
 network and protect ticket output from logs and shell history.
