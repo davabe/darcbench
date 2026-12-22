@@ -70,7 +70,7 @@ pub(super) fn runtime_batch(
                 schedule(workload).2 as f64,
             )
         }
-        ("node.runtime", "2.0.0" | "3.0.0" | "3.0.1", "async.fileio") => {
+        ("node.runtime", "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0", "async.fileio") => {
             super::contracts::node_batch(m, workload)
         }
         _ => return Some(RuntimeCalibration::default()),

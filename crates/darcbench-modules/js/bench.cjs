@@ -146,7 +146,7 @@ function cleanUp() {
  *
  * Each returns a number that depends on the work, so V8 cannot delete the loop.
  */
-async function runWorkload(name, iterations) {
+async function runWorkload(name, iterations, files) {
   switch (name) {
     case 'json_stringify': {
       // Serialising a response body. Every API request ends here.
@@ -238,7 +238,6 @@ async function runWorkload(name, iterations) {
       // compile again. The files stay in the page cache, which is right - this
       // is a compile measurement, and a machine is not slow at starting Node
       // because its disk is cold on the first read of the day.
-      const files = prepareModules(64);
       let checksum = 0;
       for (let i = 0; i < iterations; i++) {
         for (const file of files) {
@@ -293,10 +292,14 @@ async function main() {
     return;
   }
 
+  // Written before the clock starts. `module.load` measures reading and
+  // compiling a tree, and a deploy does not write it again on every start.
+  const files = name === 'module_load' ? prepareModules(64) : [];
+
   // `hrtime.bigint` rather than `Date.now`: it is monotonic, so a clock
   // adjustment during the run cannot produce a negative or absurd interval.
   const started = process.hrtime.bigint();
-  const checksum = await runWorkload(name, iterations);
+  const checksum = await runWorkload(name, iterations, files);
   const elapsedNs = process.hrtime.bigint() - started;
 
   cleanUp();

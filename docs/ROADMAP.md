@@ -11,7 +11,7 @@ production deployment or stable release is implied. Use
 | --- | --- | --- |
 | CPU and memory | `cpu.mixed@1.2.1`, `memory.bandwidth@4.0.0`, calibrated work, bounded adaptive sampling, effective CPU allocation, working sets and cache-domain evidence | Compare repeated physical observations across architectures, NUMA placements and ISA eligibility |
 | Storage | `storage.mixed@3.1.3`, descriptor-bound scratch, write limits, supported MD RAID1, QD1 latency ranks and retention sensitivity | Repeat controlled comparisons with fio under matched media, cache, sync and concurrency conditions |
-| Network | `network.transfer@4.0.0`, bounded and paced responses, route evidence and explicit failure accounting | Separate route variability from capacity under controlled endpoints and multiple locations |
+| Network | `network.transfer@4.0.1`, bounded and paced responses, route evidence and explicit failure accounting | Separate route variability from capacity under controlled endpoints and multiple locations |
 | Web and applications | Loopback Web, independent load generation, interpreter CPU observations, service-level evidence, database tails and deployment phases | Compare loopback transfer sensitivity and externally driven service capacity on dedicated hardware |
 | Endurance | Retained cycle windows, incomplete attempts, thermal margins, pressure, CPU and memory allocation checks | Repeat extended tests on provisioned hosts. A declining series alone cannot diagnose credits, cooling or another tenant |
 | Verification | Versioned sample evidence, score reconstruction, event replay, private history and offline comparison | Treat calibration, operator identity and server attestation as distinct requirements |

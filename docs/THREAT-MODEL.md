@@ -404,7 +404,7 @@ the official total.
 
 Ordinary HTTP workloads target fixtures created by the harness. The network
 module uses [compiled measurement APIs](BENCHMARK-METHODOLOGY.md#network).
-Network 4.0.0 accepts no URL or target parameter. It requests at most
+Network 4.0.1 accepts no URL or target parameter. It requests at most
 70 downloads per run, paces each group, follows no redirect and stops
 after a rejected HTTP status. In-flight requests can have reached the
 service before the rejection. The 512 MiB allowance covers HTTP response

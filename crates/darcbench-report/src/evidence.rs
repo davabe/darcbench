@@ -529,7 +529,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 _ => KEYS,
             }
         }
-        ("network.transfer", "3.0.0" | "4.0.0") => &[
+        ("network.transfer", "3.0.0" | "4.0.0" | "4.0.1") => &[
             "module.version",
             "agent.build_target",
             "endpoints",
@@ -557,7 +557,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "node.v8",
             "node.jitless",
         ],
-        ("node.runtime", "3.0.0" | "3.0.1") => &[
+        ("node.runtime", "3.0.0" | "3.0.1" | "4.0.0") => &[
             "module.version",
             "agent.build_target",
             "node.version",
@@ -917,7 +917,9 @@ fn check(
             }
             counts.sampled_metrics += 1;
         }
-        if (id, version) == ("network.transfer", "4.0.0") && !network::partial_consistent(module) {
+        if matches!((id, version), ("network.transfer", "4.0.0" | "4.0.1"))
+            && !network::partial_consistent(module)
+        {
             return Err(InconsistentMetric {
                 module_index,
                 metric_index: 0,
@@ -985,7 +987,9 @@ fn check(
                 };
                 contracts::check(module, module_index, workload, rules)?;
                 match (id, version) {
-                    ("network.transfer", "3.0.0" | "4.0.0") => network::check(module, workload),
+                    ("network.transfer", "3.0.0" | "4.0.0" | "4.0.1") => {
+                        network::check(module, workload)
+                    }
                     ("database.oltp", "2.0.0" | "2.1.0") => oltp::check(module),
                     ("wordpress.site", "2.0.0" | "2.0.1") => wordpress::check(module),
                     _ => Ok(()),
@@ -1165,7 +1169,7 @@ mod contracts {
                     ("health.to_serving", "ms", Lower, Duration(5)),
                 ]
             }
-            ("network.transfer", "3.0.0" | "4.0.0") => &[
+            ("network.transfer", "3.0.0" | "4.0.0" | "4.0.1") => &[
                 ("dns_resolve.mean", "ms", Lower, Network),
                 ("tcp_connect.mean", "ms", Lower, Network),
                 ("tcp_connect.jitter", "ms", Lower, Jitter),
@@ -1174,7 +1178,7 @@ mod contracts {
                 ("download.single", "Mbit/s", Higher, Network),
                 ("download.multi", "Mbit/s", Higher, Network),
             ],
-            ("node.runtime", "1.0.1" | "2.0.0" | "3.0.0" | "3.0.1") => &[
+            ("node.runtime", "1.0.1" | "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0") => &[
                 ("json.stringify", "ops/s", Higher, Runtime),
                 ("json.parse", "ops/s", Higher, Runtime),
                 ("ssr.render", "ops/s", Higher, Runtime),
@@ -1257,7 +1261,10 @@ mod contracts {
         !matches!(
             (key, module.module.version.as_str()),
             ("startup.cold", _)
-                | ("async.fileio" | "module.load", "2.0.0" | "3.0.0" | "3.0.1")
+                | (
+                    "async.fileio" | "module.load",
+                    "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0"
+                )
                 | (
                     "hash.password",
                     "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1"
@@ -1327,7 +1334,7 @@ mod contracts {
                 ("hash.password", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1") => {
                     ("bcrypt_cost", 8, "bcrypt_check", 60 + 256 * 48 + 56)
                 }
-                ("module.load", "2.0.0" | "3.0.0" | "3.0.1") => {
+                ("module.load", "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0") => {
                     ("module_tree_size", 64, "module_load_check", 64 * 48)
                 }
                 _ => return true,
@@ -1612,7 +1619,7 @@ mod contracts {
         }
         if matches!(
             (id, version),
-            ("node.runtime", "3.0.0" | "3.0.1") | ("php.runtime", "2.0.0" | "2.0.1")
+            ("node.runtime", "3.0.0" | "3.0.1" | "4.0.0") | ("php.runtime", "2.0.0" | "2.0.1")
         ) {
             let valid = match module
                 .context
@@ -1628,8 +1635,10 @@ mod contracts {
                 return Err(issue(0, "context.startup_wait_method"));
             }
         }
-        if matches!((id, version), ("node.runtime", "2.0.0" | "3.0.0" | "3.0.1"))
-            && !node_file_budget(module, workload)
+        if matches!(
+            (id, version),
+            ("node.runtime", "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0")
+        ) && !node_file_budget(module, workload)
         {
             return Err(issue(0, "context.async_fileio"));
         }
@@ -2364,7 +2373,7 @@ pub(crate) mod contract_tests {
             match id {
                 "database.cache" => "2.0.0",
                 "php.runtime" => "2.0.1",
-                "node.runtime" => "3.0.1",
+                "node.runtime" => "4.0.0",
                 _ => "1.0.1",
             },
         );
@@ -3243,10 +3252,11 @@ pub(crate) mod contract_tests {
     }
 
     #[test]
-    fn live_cpu_accounting_preserves_all_runtime_measurement_contracts() {
+    fn runtime_versions_share_one_measurement_contract() {
         for (id, before, after) in [
             ("php.runtime", "2.0.0", "2.0.1"),
             ("node.runtime", "3.0.0", "3.0.1"),
+            ("node.runtime", "3.0.1", "4.0.0"),
         ] {
             assert!(comparability_keys(id, after).is_some());
             assert_eq!(
@@ -3265,6 +3275,21 @@ pub(crate) mod contract_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn network_4_0_1_is_read_like_4_0_0() {
+        let id = "network.transfer";
+        let keys = |version| {
+            let rules = rules(id, version).unwrap();
+            (
+                comparability_keys(id, version).unwrap(),
+                rules.iter().map(|rule| rule.0).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(keys("4.0.1"), keys("4.0.0"));
+        // An unlisted version is reported as unknown, never verified by guess.
+        assert!(rules(id, "4.0.2").is_none());
     }
 
     #[test]

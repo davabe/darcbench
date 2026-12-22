@@ -52,6 +52,46 @@ test('a full file-I/O invocation writes and reads exactly 32 MiB', async () => {
   assert.equal(output.checksum, payload);
 });
 
+test('the module tree is written before the clock starts', async () => {
+  // A clock that moves only when the filesystem or the loader is used, so the
+  // result says what was timed and not how fast this machine is.
+  let now = 0n;
+  let output;
+  const writes = [];
+  const loaded = { size: 48 };
+  const load = (name) => {
+    if (name === 'node:fs') {
+      return {
+        mkdirSync() { now += 1_000_000n; },
+        writeFileSync(file) { now += 1_000_000n; writes.push(file); },
+        rmSync() {},
+      };
+    }
+    if (name.startsWith('node:')) return require(name);
+    assert.ok(writes.includes(name));
+    now += 1_000n;
+    return loaded;
+  };
+  load.cache = {};
+  load.resolve = (file) => file;
+  await script.runInNewContext({
+    __dirname: '/unused',
+    Buffer,
+    process: {
+      argv: ['node', 'bench.cjs', 'module_load', '3'],
+      hrtime: { bigint: () => now },
+      memoryUsage: process.memoryUsage,
+      stdout: { write(s) { output = JSON.parse(s); } },
+      exit(code) { throw new Error('exit ' + code); },
+    },
+    require: load,
+  });
+  assert.equal(writes.length, 64);
+  assert.equal(output.checksum, 3 * 64 * 48);
+  // 3 rounds of 64 loads at 1 us each, and none of the 65 ms of preparation.
+  assert.equal(output.elapsed_ms, 0.192);
+});
+
 test('one operation over budget is refused before any file I/O', async () => {
   const { status, payload, reads, output } = await invoke(8193);
   assert.deepEqual({ status, payload, reads }, { status: 2, payload: 0, reads: 0 });

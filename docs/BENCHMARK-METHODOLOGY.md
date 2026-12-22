@@ -572,7 +572,7 @@ tests deterministic accounting. Neither study establishes hardware parity.
 
 ### Network
 
-[`network.transfer` 4.0.0](../benchmarks/network/network.transfer.json)
+[`network.transfer` 4.0.1](../benchmarks/network/network.transfer.json)
 measures two HTTPS speed-test services from a
 [compiled list](../crates/darcbench-modules/src/network_endpoints.rs).
 The [MySygnal API](https://mysygnal.net/api-docs) supplies
@@ -626,6 +626,9 @@ repetitions. Jitter is the median of per-endpoint sample standard
 deviations, each from at least three measured connect times. Resolver
 caching, address selection, anycast, route changes and remote load all
 matter. A resolved IPv6 address alone establishes no connectivity.
+Requests use IPv4 when a name has both families. Since 4.0.1 they use IPv6
+if the kernel has no route to the IPv4 address. The route is looked up
+between the DNS and connect timings and sends no packet.
 Endpoint slots and actual address families survive in the attempts.
 A stable slot and family still cannot identify an edge or a route.
 
@@ -767,12 +770,14 @@ cost 8 and process startup. Record PHP version, CLI SAPI, OPcache and
 thread-safety settings. These CLI measurements cannot predict a production
 FPM pool, a web server integration or an application's cache hit rate.
 
-[`node.runtime` 3.0.1](../benchmarks/web/node.runtime.json) measures JSON
+[`node.runtime` 4.0.0](../benchmarks/web/node.runtime.json) measures JSON
 stringify and parse, server-side rendering, hashing, asynchronous file I/O,
 loading a generated 64-module tree and process startup. The loader clears
-its require cache. No package installation is timed. Check Node, V8 and
-JIT settings. A fresh process for each repetition limits what these tests
-can establish about a long-lived warmed-up service.
+its require cache. Since 4.0.0 the tree is written before the clock starts.
+Previous versions timed those 64 file writes once per repetition. No package
+installation is timed. Check Node, V8 and JIT settings. A fresh process for
+each repetition limits what these tests can establish about a long-lived
+warmed-up service.
 
 Both modules use [vetted absolute interpreter paths](adr/0013-executing-a-discovered-runtime.md),
 fixed arguments, a cleared environment and private scripts. Workload
@@ -1023,9 +1028,9 @@ estimate occupancy and cannot measure work per second.
 
 Linux [process counters](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html)
 include child CPU in fields 16 and 17 after a consuming wait. This can
-move an entire invocation into a later interval. PHP 2.0.1 and Node 3.0.1
-also include the live interpreter. The sampler checks the PID and its
-parent and retries one concurrent transition. The supervisor signals
+move an entire invocation into a later interval. Since PHP 2.0.1 and Node
+3.0.1 the total also includes the live interpreter. The sampler checks the
+PID and its parent and retries one concurrent transition. The supervisor signals
 the handover before reaping. It never waits for telemetry. PIDs stay local.
 
 An unreadable interpreter or unresolved handover makes that endpoint

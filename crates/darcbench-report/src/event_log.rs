@@ -603,7 +603,8 @@ impl Attempts {
                 }
                 if let Some(clock) = &mut self.sample_clock {
                     let setup = if current.is_some_and(|m| {
-                        m.module.id.as_str() == "network.transfer" && m.module.version == "4.0.0"
+                        m.module.id.as_str() == "network.transfer"
+                            && matches!(m.module.version.as_str(), "4.0.0" | "4.0.1")
                     }) {
                         // V4 waits before the timed window of every download
                         // group. The pause belongs to the module clock.
@@ -866,11 +867,9 @@ fn check_disclosed_resources(
     // Network v4 is the only external workload in this catalogue. Charge
     // the full allowance in the preview even if no body was downloaded.
     if preflight.passed
-        && bundle
-            .run
-            .modules
-            .iter()
-            .any(|m| m.id.as_str() == "network.transfer" && m.version == "4.0.0")
+        && bundle.run.modules.iter().any(|m| {
+            m.id.as_str() == "network.transfer" && matches!(m.version.as_str(), "4.0.0" | "4.0.1")
+        })
         && (preflight.estimated_network_bytes != 512 << 20
             || !one_warning(preflight, "network.egress"))
     {
@@ -1823,9 +1822,15 @@ mod tests {
 
     #[test]
     fn even_a_failed_network_request_needs_a_disclosed_allowance() {
+        for version in ["4.0.0", "4.0.1"] {
+            failed_network_request_needs_an_allowance(version);
+        }
+    }
+
+    fn failed_network_request_needs_an_allowance(version: &str) {
         let mut m = endurance_bundle(2).modules.remove(0);
         m.module.id = darcbench_protocol::ModuleId::new("network.transfer").unwrap();
-        m.module.version = "4.0.0".into();
+        m.module.version = version.into();
         m.status = ModuleStatus::Failed;
         m.error = Some("HTTP 429".into());
         m.warnings.clear();
