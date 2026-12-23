@@ -633,6 +633,15 @@ pub(crate) fn could_finish_endurance(minutes: u32, cycles: usize, upper_ms: u64)
     n >= 2 && (u128::from(upper_ms) + 1) * (n + 1) > u128::from(minutes) * 60_000 * n
 }
 
+/// Whether the run says that it completed because the writes it announced
+/// were spent. This excuses the target above, so the event log has to agree:
+/// `check_storage_budget` replays the allowance and finds no room for a pass.
+pub(crate) fn completed_at_write_allowance(run: &crate::bundle::RunRecord) -> bool {
+    run.state == darcbench_protocol::RunState::Completed
+        && run.stopped_because.as_deref() == Some(crate::bundle::WRITE_ALLOWANCE_SPENT)
+        && run.modules.iter().any(|m| m.id.as_str() == "storage.mixed")
+}
+
 /// An interruption can race with dispatch between opening a telemetry
 /// window and starting the first attempt. That pass has no progress, so
 /// it must be the last one. Earlier agents omitted the workload profile.
@@ -798,6 +807,7 @@ fn check_plan(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
         return Err(mismatch(0, "telemetry"));
     }
     if complete
+        && !completed_at_write_allowance(run)
         && run
             .cycle_target_minutes
             .is_some_and(|minutes| !could_finish_endurance(minutes, cycles, run.duration_ms))
@@ -3511,6 +3521,23 @@ pub(crate) mod io_tests {
             check_plan(&b).unwrap();
         }
         b.run.state = RunState::Completed;
+        // Spending the announced writes ends a run before its target. Only
+        // that exact reason counts, and only for a plan that writes.
+        for (reason, storage, accepted) in [
+            (crate::bundle::WRITE_ALLOWANCE_SPENT, true, true),
+            (crate::bundle::WRITE_ALLOWANCE_SPENT, false, false),
+            ("The operator had seen enough.", true, false),
+        ] {
+            let mut early = b.clone();
+            early.run.stopped_because = Some(reason.into());
+            if !storage {
+                let writes = |id: &darcbench_protocol::ModuleId| id.as_str() == "storage.mixed";
+                early.run.modules.retain(|m| !writes(&m.id));
+                early.modules.retain(|m| !writes(&m.module.id));
+            }
+            let field = check_plan(&early).err().map(|error| error.field);
+            assert_eq!(field, (!accepted).then_some("run.duration_ms"), "{reason}");
+        }
         b.run.duration_ms = u64::MAX;
         check_plan(&b).unwrap();
         let mut three = endurance_bundle(3);

@@ -103,6 +103,11 @@ impl BundleMeta {
     }
 }
 
+/// The [`RunRecord::stopped_because`] of an endurance run that spent the
+/// logical writes its preflight announced. Verifiers compare the exact text.
+pub const WRITE_ALLOWANCE_SPENT: &str = "Endurance stopped before the next storage cycle to keep \
+                                         logical writes within the preflight budget.";
+
 /// The run's own facts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunRecord {
@@ -128,12 +133,13 @@ pub struct RunRecord {
     /// terminal notifications are outside this digest.
     pub events_digest: String,
     pub event_count: u64,
-    /// Why the watchdog stopped the run early, if it did.
+    /// Why the agent stopped the run early, if it did.
     ///
     /// A run that ends short is `Cancelled` and `Interrupted` either way, and
     /// without this a watchdog abort would be indistinguishable from an
     /// operator pressing stop. The two mean entirely different things to
-    /// whoever reads the result.
+    /// whoever reads the result. The one reason a `Completed` run can carry
+    /// is [`WRITE_ALLOWANCE_SPENT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_because: Option<String>,
     /// Safety guards that could not be enforced on this host, named.

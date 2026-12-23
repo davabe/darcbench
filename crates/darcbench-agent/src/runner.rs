@@ -1891,7 +1891,7 @@ impl RunManager {
                 // stand, unless there are too few to compare.
                 failed = cycle < MIN_ENDURANCE_CYCLES;
                 if let Ok(mut reason) = handle.stopped_because.write() {
-                    *reason = Some("Endurance stopped before the next storage cycle to keep logical writes within the preflight budget.".into());
+                    *reason = Some(darcbench_report::bundle::WRITE_ALLOWANCE_SPENT.into());
                 }
                 break;
             }
@@ -3564,14 +3564,14 @@ mod tests {
         }
     }
 
-    /// A manager whose only module repeats a published CPU result. It applies
-    /// no load, so these runs are safe to force past the preflight.
-    fn recorded_manager(storage_budget: Option<StorageBudget>) -> Arc<RunManager> {
+    /// A manager whose only module repeats a published result. It applies no
+    /// load, so these runs are safe to force past the preflight.
+    fn recorded_manager(id: &str, storage_budget: Option<StorageBudget>) -> Arc<RunManager> {
         let bundle: Bundle = serde_json::from_str(include_str!(
             "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
         ))
         .unwrap();
-        let id = ModuleId::new("cpu.mixed").unwrap();
+        let id = ModuleId::new(id).unwrap();
         let result = bundle.modules.into_iter().find(|m| m.module.id == id);
         let module = Recorded {
             manifest: Registry::builtin().get(&id).unwrap().manifest().clone(),
@@ -3596,14 +3596,18 @@ mod tests {
             (MIN_ENDURANCE_CYCLES, RunState::Completed),
             (MIN_ENDURANCE_CYCLES - 1, RunState::Failed),
         ] {
-            let manager = recorded_manager(Some(StorageBudget {
-                remaining: u64::from(passes),
-                per_pass: 1,
-            }));
+            let storage = "storage.mixed";
+            let manager = recorded_manager(
+                storage,
+                Some(StorageBudget {
+                    remaining: u64::from(passes),
+                    per_pass: 1,
+                }),
+            );
             let plan = RunPlan::resolve(
                 manager.registry(),
                 Profile::Endurance,
-                one_module(),
+                Some(vec![ModuleId::new(storage).unwrap()]),
                 Some(ENDURANCE_MIN_MINUTES),
             )
             .unwrap();
@@ -3612,8 +3616,14 @@ mod tests {
             let bundle = handle.bundle().expect("bundle");
             assert_eq!(handle.state(), state, "after {passes} pass(es)");
             assert_eq!(bundle.modules.len(), passes as usize);
-            let reason = bundle.run.stopped_because.as_deref().unwrap_or_default();
-            assert!(reason.contains("preflight budget"), "{reason}");
+            assert_eq!(
+                bundle.run.stopped_because.as_deref(),
+                Some(darcbench_report::bundle::WRITE_ALLOWANCE_SPENT)
+            );
+            // The verifier has to accept the early end. It still rejects the
+            // recorded metrics, which belong to an older workload version.
+            let checked = darcbench_report::verify_offline(&bundle);
+            assert_ne!(checked.evidence.unwrap_err().field, "run.duration_ms");
             assert_eq!(
                 bundle.scores.sustained.is_some(),
                 state == RunState::Completed
