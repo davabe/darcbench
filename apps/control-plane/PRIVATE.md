@@ -257,11 +257,13 @@ The API returns `rankable: false`.
 
 The service publishes mode `0400` files with an exclusive rename and syncs the
 directory before the database commit. A filesystem without exclusive rename
-gets a hard link instead, followed by removal of the staging name. A request
-that has arrived in full is finished even if its client disconnects. A failed
-commit can still leave an orphan. Reuse requires identical bytes. Both reuse and worker reads
-require an owned regular file with one link, mode `0400` or `0600`, the
-expected size and at most 8 MiB. Check those properties on restored backups.
+gets a hard link instead, followed by removal of the staging name. An upload
+that has arrived in full is finished even if its client disconnects. Other
+requests are undone, so a lost connection never retires a key whose
+replacement did not arrive. A failed commit can still leave an orphan. Reuse
+requires identical bytes. Both reuse and worker reads require an owned regular
+file with one link, mode `0400` or `0600`, the expected size and at most
+8 MiB. Check those properties on restored backups.
 The worker rechecks the transfer hash, run ID and canonical digest before
 validation and rescoring. Back up both the database and the object root.
 The preview has no object deletion, automatic retention policy for completed

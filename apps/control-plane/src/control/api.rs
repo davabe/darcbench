@@ -3,7 +3,7 @@ use super::{access, connect, evidence, history, scope, Service};
 use axum::{
     body::{to_bytes, Bytes},
     extract::{Request, State},
-    http::{request::Parts, HeaderMap, StatusCode},
+    http::{request::Parts, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -94,12 +94,15 @@ pub(super) fn single_header<'a>(
     Ok(Some(value.to_str().map_err(|_| BAD)?))
 }
 
-/// Receive the request, then finish it whether or not anybody is waiting.
+/// Receive the request, then finish an upload whether or not anybody is waiting.
 ///
 /// Dropping a half-done request rolls back its rows but cannot recall a file
 /// write already under way. An agent hanging up at the right moment could
 /// otherwise fill the disk with objects no quota counts. The permit moves
 /// along, so abandoned work still counts towards the concurrency limit.
+///
+/// The other requests change rows alone and are better undone. Finishing a
+/// rotation would retire a key whose replacement nobody received.
 async fn accept(app: Arc<Service>, request: Request) -> Reply {
     let permit = app.permits.clone().try_acquire_owned().map_err(|_| BUSY)?;
     let (parts, body) = request.into_parts();
@@ -112,12 +115,15 @@ async fn accept(app: Arc<Service>, request: Request) -> Reply {
     let bytes: Bytes = to_bytes(body, limit)
         .await
         .map_err(|_| Error(StatusCode::PAYLOAD_TOO_LARGE, "too_large"))?;
-    tokio::spawn(async move {
+    let upload = parts.method == Method::PUT;
+    let work = async move {
         let _permit = permit;
         dispatch(&app, parts, bytes).await
-    })
-    .await
-    .map_err(|_| INTERNAL)?
+    };
+    if !upload {
+        return work.await;
+    }
+    tokio::spawn(work).await.map_err(|_| INTERNAL)?
 }
 
 async fn dispatch(app: &Service, parts: Parts, bytes: Bytes) -> Reply {

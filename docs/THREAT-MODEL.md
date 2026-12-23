@@ -294,7 +294,7 @@ concurrent handlers, request time and per-credential request rates.
 
 Local publication uses a create-only staging file and an exclusive rename
 before committing the database row. A client that disconnects after sending
-a request cannot interrupt it halfway. Retry and worker reads require an owned,
+an upload cannot interrupt it halfway. Retry and worker reads require an owned,
 private, singly linked regular file of the expected size. A missing or
 damaged object is quarantined for restoration and explicit retry. Back
 up the database and object root together. A different valid directory can

@@ -263,6 +263,18 @@ try:
     small = json.loads(payload)["run"]["run_id"]
     wait(lambda: sql(f"SET darc.team='{team}'; SELECT count(*) FROM darc.runs WHERE run_id='{small}'").endswith("1"))
     assert upload("small", key) == small
+    # The replacement for this key never reaches anybody. The key must survive.
+    with (hold(f"BEGIN; SELECT 'held' FROM darc.principals WHERE secret_hash='{hashlib.sha256(key.encode()).hexdigest()}' FOR UPDATE;"),
+          socket.socket(socket.AF_UNIX) as conn):
+        conn.connect(sock)
+        conn.sendall((f"POST /v1/rotate HTTP/1.1\r\nHost: localhost\r\n"
+                      f"Authorization: Bearer {key}\r\nContent-Length: 0\r\n\r\n").encode())
+        wait(lambda: sql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock'") == "1")
+        conn.close()
+        time.sleep(0.1)
+    wait(lambda: sql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock'") == "0")
+    time.sleep(0.2)
+    request(key, "uploads/" + "0" * 64)
     invalid = upload("invalid", key)
     conflict = (root/"conflict").read_bytes()
     chunk(key, conflict, len(conflict), status=409)
