@@ -170,8 +170,9 @@ darcbench proxy verify --server nginx
 
 Reload only after the complete configuration passes. Rollback checks the
 recorded destination, expected snippet and backup before restoration.
-The search for remaining includes is bounded and skips links. Check the
-active configuration yourself. `--force` bypasses this search and a dangling
+The search for remaining includes covers the configuration directory and what
+it links to, and rollback refuses if any of it cannot be read. It cannot see
+an include in a file kept elsewhere. Check the active configuration yourself. `--force` bypasses this search and a dangling
 include can break the next reload. If recovery stops, inspect the files and
 receipt before making any further changes.
 

@@ -34,7 +34,9 @@ bundles signed by earlier builds still verify. The provisional
 
 - An endurance run that reaches its logical write allowance after two or
   more cycles completes, with the reason in `stopped_because`. It used to be
-  reported as failed. A run with a single cycle still fails.
+  reported as failed. A run with a single cycle still fails. The verifier
+  replays the signed allowance before it accepts the early end. Verifiers of
+  earlier versions report such a bundle as invalid.
 - `POST /api/v1/runs/{id}/cancel` answers 409 `run_finished` for any finished
   run. The answer used to depend on which process had executed it.
 - The session cookie is named `darcbench_session_<id>`, with an identifier of
@@ -43,8 +45,8 @@ bundles signed by earlier builds still verify. The provisional
   a run. More containers are recognised without root, including LXC and WSL2,
   where the load guard does not apply. `performance_digest` changes on hosts
   where any of these corrections alters the inventory.
-- `proxy rollback` refuses when it cannot read the whole web server
-  configuration. `--force` still skips the search.
+- `proxy rollback` follows links in the web server's configuration directory
+  and refuses when it cannot read all of it. `--force` still skips the search.
 
 ### Added
 
@@ -53,7 +55,7 @@ bundles signed by earlier builds still verify. The provisional
 - `status` and the start of `serve` name runs that a crash or a kill cut
   short, with the stage they reached and the paths left behind.
 - A dropped session cancels a run and signs its measurements, as an interrupt
-  does. `nohup` keeps it going.
+  does, also with the terminal dashboard open. `nohup` keeps it going.
 - [How to read a report](docs/READING-A-REPORT.md), for readers who do not
   know the methodology.
 
@@ -80,7 +82,7 @@ bundles signed by earlier builds still verify. The provisional
   would leave them idle until the target closes them.
 - Teardown of a web target no longer hangs when a firewall drops traffic to
   its own address.
-- The private service completes a request that has arrived in full when the
+- The private service completes an upload that has arrived in full when the
   client leaves. Its worker survives a database restart and leaves jobs for
   an unknown scoring model queued.
 

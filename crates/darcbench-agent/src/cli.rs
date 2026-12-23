@@ -24,6 +24,19 @@ macro_rules! outln {
 }
 pub(crate) use outln;
 
+/// Print a line beside a command's answer, on stderr.
+///
+/// `eprintln!` panics too when the terminal has gone. What these lines
+/// accompany is already done or still under way, so losing one changes
+/// nothing.
+macro_rules! noteln {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($line)*);
+    }};
+}
+pub(crate) use noteln;
+
 pub(crate) fn print_line(line: std::fmt::Arguments<'_>) {
     use std::io::Write;
     if let Err(error) = writeln!(std::io::stdout(), "{line}") {

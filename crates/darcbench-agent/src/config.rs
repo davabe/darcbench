@@ -269,7 +269,7 @@ pub(crate) fn planned_state_dir(state_dir: &Path) -> Result<&Path, StateDirError
     validate_layout(state_dir)?;
     check_directory_access(state_dir)?;
     let key = state_dir.join("agent.key");
-    if key.try_exists()? {
+    if key.try_exists()? && !key_is_unwritten(state_dir)? {
         darcbench_report::AgentKey::check_file(&key).map_err(|_| StateDirError::Untrusted(key))?;
     }
     for name in ["runs", "scratch"] {
@@ -306,7 +306,35 @@ pub(crate) fn prepare_state_dir(state_dir: &Path) -> std::io::Result<()> {
         }
         validate_directory(path, path == state_dir).map_err(invalid)?;
     }
-    validate_state_dir_location(state_dir).map_err(invalid)
+    validate_state_dir_location(state_dir).map_err(invalid)?;
+    // The shared lock is held while a key is written, so taking this one
+    // proves that an empty key was abandoned and is not about to be written.
+    if key_is_unwritten(state_dir)? {
+        if let Ok(_guard) = crate::artifacts::state_lock(state_dir, true) {
+            if key_is_unwritten(state_dir)? {
+                std::fs::remove_file(state_dir.join("agent.key"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a crash or a full disk stopped the creation of the signing key,
+/// leaving an empty file that would fail every later command.
+///
+/// The marker and the history come after a whole key. Beside either of them an
+/// empty key is damage to an identity in use, which nothing here may replace.
+fn key_is_unwritten(state_dir: &Path) -> std::io::Result<bool> {
+    for later in [STATE_MARKER, "index.db", "runs"] {
+        if state_dir.join(later).try_exists()? {
+            return Ok(false);
+        }
+    }
+    match std::fs::symlink_metadata(state_dir.join("agent.key")) {
+        Ok(key) => Ok(key.is_file() && key.len() == 0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn validate_shape(state_dir: &Path, for_removal: bool) -> Result<(), StateDirError> {
@@ -675,6 +703,32 @@ mod tests {
         ));
         assert!(mark_state_dir(&state).is_err());
         assert!(validate_state_dir_location(&state).is_err());
+        std::fs::remove_dir_all(&state).expect("remove isolated test state");
+    }
+
+    #[test]
+    fn an_empty_key_is_replaced_only_before_it_was_ever_used() {
+        let state = temporary_state_dir("empty-key");
+        let key = state.join("agent.key");
+        new_private_file(&key).unwrap();
+        planned_state_dir(&state).expect("an empty key blocked the preview");
+        assert!(key.exists(), "a preview changes nothing");
+        // Another command may be about to write the key.
+        let writer = crate::artifacts::state_lock(&state, false).unwrap();
+        prepare_state_dir(&state).unwrap();
+        assert!(key.exists(), "removed a key somebody was writing");
+        drop(writer);
+        prepare_state_dir(&state).unwrap();
+        darcbench_report::AgentKey::load_or_create(&key).expect("a new key");
+        let whole = std::fs::read(&key).unwrap();
+        prepare_state_dir(&state).unwrap();
+        assert_eq!(std::fs::read(&key).unwrap(), whole);
+
+        mark_state_dir(&state).unwrap();
+        std::fs::File::create(&key).unwrap();
+        prepare_state_dir(&state).unwrap();
+        assert!(key.exists(), "replaced the damaged key of an agent in use");
+        assert!(planned_state_dir(&state).is_err());
         std::fs::remove_dir_all(&state).expect("remove isolated test state");
     }
 

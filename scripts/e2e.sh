@@ -1304,9 +1304,63 @@ fi
 # Wait for a real module start so a fast failure at preflight cannot pass.
 # Only the child we created receives a signal. Each case has its own state.
 if python3 -I - "$BIN" "$STATE" <<'PY'
-import hashlib, json, os, pathlib, select, shutil, signal, subprocess, sys, time
+import hashlib, json, os, pathlib, pty, select, shutil, signal, subprocess, sys, termios, time
 binary, root = sys.argv[1:]
 expected_hash = 'sha256:' + hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest()
+command = ['run', '--profile', 'quick', '--modules', 'cpu.mixed']
+
+def cancelled(case, home):
+    bundle, = (home/'runs').glob('run_*/bundle.json')
+    run = json.loads(bundle.read_bytes())
+    assert run['meta']['agent_build_hash'] == expected_hash, case
+    assert run['run']['state'] == 'cancelled' and run['verdict']['state'] == 'invalid'
+    assert [m['status'] for m in run['modules']] == ['cancelled']
+    assert not list((home/'scratch').iterdir())
+    checked = subprocess.run([binary, 'verify', '--json', str(bundle), '--events',
+                              str(bundle.with_name('events.ndjson'))], stdout=subprocess.PIPE, timeout=90)
+    assert checked.returncode == 3
+    result = json.loads(checked.stdout)
+    assert result['signature_valid'] and result['scores_recomputed_match']
+    assert result['evidence']['consistent'] and result['event_log']['consistent']
+    assert result['event_log']['telemetry_recomputed']
+
+# A dropped connection takes the terminal away as well as sending SIGHUP. The
+# dashboard and stderr both live on it, and every write to them now fails.
+home = pathlib.Path(root) / 'terminal'
+child, screen = pty.fork()
+if child == 0:
+    environ = dict(os.environ, DARCBENCH_HOME=str(home), TERM='xterm-256color')
+    for name in ('CI', 'NO_COLOR', 'DARCBENCH_NO_TUI'):
+        environ.pop(name, None)
+    # A new terminal has no size, and the dashboard needs to know one.
+    termios.tcsetwinsize(1, (40, 140))
+    os.execve(binary, [binary, *command], environ)
+try:
+    deadline = time.monotonic() + 90
+    shown = b''
+    while b'\x1b[?1049h' not in shown or not list(home.glob('scratch/*')):
+        assert time.monotonic() < deadline, 'dashboard timeout'
+        if select.select([screen], [], [], 0.1)[0]:
+            chunk = os.read(screen, 65536)
+            if b'\x1b[6n' in chunk:
+                os.write(screen, b'\x1b[1;1R')
+            shown += chunk
+    # Let the module under way report that it has started.
+    settled = time.monotonic() + 2
+    while time.monotonic() < settled:
+        if select.select([screen], [], [], 0.1)[0]:
+            os.read(screen, 65536)
+finally:
+    os.close(screen)
+    deadline = time.monotonic() + 90
+    while (ended := os.waitpid(child, os.WNOHANG))[0] == 0:
+        if time.monotonic() > deadline:
+            os.kill(child, signal.SIGTERM)
+            deadline += 90
+        time.sleep(0.1)
+assert os.WIFEXITED(ended[1]), ('terminal', ended)
+cancelled('terminal', home)
+
 for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM),
                   ('hangup', signal.SIGHUP), ('pipe', None)):
     home = pathlib.Path(root) / case
@@ -1317,7 +1371,7 @@ for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM),
         shutil.copyfile(binary, executable)
         executable.chmod(0o700)
     child = subprocess.Popen(
-        [executable, 'run', '--profile', 'quick', '--modules', 'cpu.mixed', '--no-tui'],
+        [executable, *command, '--no-tui'],
         env=dict(os.environ, DARCBENCH_HOME=str(home), NO_COLOR='1'),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
@@ -1347,21 +1401,9 @@ for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM),
         if child.poll() is None:
             child.terminate()
             child.wait(timeout=90)
-    bundle, = (home/'runs').glob('run_*/bundle.json')
-    run = json.loads(bundle.read_bytes())
-    assert run['meta']['agent_build_hash'] == expected_hash, case
-    assert run['run']['state'] == 'cancelled' and run['verdict']['state'] == 'invalid'
-    assert [m['status'] for m in run['modules']] == ['cancelled']
-    assert not list((home/'scratch').iterdir())
-    checked = subprocess.run([binary, 'verify', '--json', str(bundle), '--events',
-                              str(bundle.with_name('events.ndjson'))], stdout=subprocess.PIPE, timeout=90)
-    assert checked.returncode == 3
-    result = json.loads(checked.stdout)
-    assert result['signature_valid'] and result['scores_recomputed_match']
-    assert result['evidence']['consistent'] and result['event_log']['consistent']
-    assert result['event_log']['telemetry_recomputed']
+    cancelled(case, home)
 PY
-then ok "CLI signals and a closed progress pipe preserve verifiable cancelled runs"
+then ok "Signals, a closed pipe and a lost terminal preserve verifiable cancelled runs"
 else bad "CLI cancellation, output failure or scratch cleanup"; fi
 
 echo

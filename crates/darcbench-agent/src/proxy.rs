@@ -106,7 +106,7 @@ use rustix::fs::{OFlags, RenameFlags, CWD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::cli::{outln, Cli, Style};
+use crate::cli::{noteln, outln, Cli, Style};
 use crate::config::{self, StatePath};
 
 /// The receipt, under the state directory, that makes rollback possible.
@@ -580,7 +580,7 @@ pub(crate) fn apply(
     let layout = preflight(server)?;
 
     if !confirm {
-        eprintln!(
+        noteln!(
             "{}",
             style.yellow(
                 "This writes a file into your web server's configuration directory. Re-run with \
@@ -595,7 +595,7 @@ pub(crate) fn apply(
     let _config_guard = lock_directory(layout.config_root())?;
     let receipt_file = receipt_path(state_dir)?;
     if receipt_file.try_exists()? {
-        eprintln!(
+        noteln!(
             "{}",
             style.red(&format!(
                 "DARCBench has already written a proxy configuration; its receipt is at {}. Roll \
@@ -664,7 +664,7 @@ pub(crate) fn apply(
         undo_files(&receipt_file, &receipt, &target, &body).with_context(|| {
             format!("{validator} rejected the snippet and rollback needs attention")
         })?;
-        eprintln!(
+        noteln!(
             "{}",
             style.red(&format!(
                 "{validator} rejected the generated configuration, so it has been removed and \
@@ -708,10 +708,10 @@ pub(crate) fn verify(cli: &Cli, style: &Style, server: &str) -> Result<i32> {
         outln!("  Reload to make it take effect:");
         outln!("    {}", layout.reload_command());
     } else {
-        eprintln!("{}", style.red("The live configuration is not valid."));
-        eprintln!("  {detail}");
-        eprintln!();
-        eprintln!(
+        noteln!("{}", style.red("The live configuration is not valid."));
+        noteln!("  {detail}");
+        noteln!();
+        noteln!(
             "{}",
             style.dim(
                 "DARCBench has not reloaded anything, so your server is still running its last \
@@ -733,7 +733,7 @@ pub(crate) fn rollback(
 ) -> Result<i32> {
     let receipt_file = receipt_path(state_dir)?;
     let Some(receipt) = read_receipt(&receipt_file)? else {
-        eprintln!(
+        noteln!(
             "{}",
             style.yellow(&format!(
                 "No proxy configuration to roll back: there is no receipt at {}. DARCBench \
@@ -792,7 +792,7 @@ pub(crate) fn rollback(
     if !force {
         let search = find_reference(&target);
         if let Reference::Unknown(place) = &search {
-            eprintln!(
+            noteln!(
                 "{}",
                 style.red(&format!(
                     "Could not check all of {} for an include of {}. The first gap was {place}. \
@@ -806,7 +806,7 @@ pub(crate) fn rollback(
             return Ok(2);
         }
         if let Reference::Found(reference) = search {
-            eprintln!(
+            noteln!(
                 "{}",
                 style.red(&format!(
                     "{reference} still includes {}. Removing the file now would leave your \
@@ -1069,8 +1069,13 @@ enum Reference {
 /// Read-only, and bounded three ways: depth, file count and file size. This
 /// walks a directory tree on somebody's production server, so a symlink loop
 /// or a stray multi-gigabyte file in `/etc/nginx` must be a bounded
-/// disappointment rather than a hang. Symlinks are not followed for the same
-/// reason. Reaching a bound is reported, never mistaken for a clean result.
+/// disappointment rather than a hang. Reaching a bound is reported, never
+/// mistaken for a clean result.
+///
+/// Links are followed, because the server follows them and a vhost is often a
+/// link to an application's own directory. Each directory is read once,
+/// whatever leads to it. A file elsewhere that an include names by its path is
+/// not found.
 ///
 /// A match on the file name, not a parser. Servers resolve relative includes
 /// against their own root, so the full path is often not what a vhost says. It
@@ -1081,11 +1086,18 @@ enum Reference {
 fn find_reference(snippet: &Path) -> Reference {
     const MAX_DEPTH: usize = 16;
     const MAX_FILES: usize = 20_000;
+    /// Distributions link these from the root to libraries, logs and sockets.
+    const NOT_CONFIGURATION: [&str; 3] = ["modules", "logs", "run"];
 
     let (Some(root), Some(needle)) = (snippet.parent(), snippet.file_name()) else {
         return Reference::Unknown(snippet.display().to_string());
     };
     let needle = needle.as_encoded_bytes();
+    let identity = |meta: &std::fs::Metadata| (meta.dev(), meta.ino());
+    let itself = std::fs::symlink_metadata(snippet)
+        .ok()
+        .map(|meta| identity(&meta));
+    let mut visited = std::collections::HashSet::new();
     let mut queue = vec![(root.to_path_buf(), 0usize)];
     let mut seen = 0usize;
     let mut skipped = None;
@@ -1098,15 +1110,18 @@ fn find_reference(snippet: &Path) -> Reference {
             skip(&dir, "too deep");
             continue;
         }
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(entries) => entries,
+        let entries = match std::fs::metadata(&dir).and_then(|meta| {
+            let first_visit = visited.insert(identity(&meta));
+            first_visit.then(|| std::fs::read_dir(&dir)).transpose()
+        }) {
+            Ok(Some(entries)) => entries,
+            Ok(None) => continue,
             Err(error) => {
                 skip(&dir, &error.to_string());
                 continue;
             }
         };
         for entry in entries {
-            // `symlink_metadata`, so a link is inspected rather than followed.
             let (path, meta) = match entry.and_then(|entry| {
                 let path = entry.path();
                 std::fs::symlink_metadata(&path).map(|meta| (path, meta))
@@ -1117,11 +1132,37 @@ fn find_reference(snippet: &Path) -> Reference {
                     continue;
                 }
             };
+            let link = meta.is_symlink();
+            let meta = if link {
+                match std::fs::metadata(&path) {
+                    Ok(meta) => meta,
+                    // Dangling already. Nothing the server can read there.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        skip(&path, &error.to_string());
+                        continue;
+                    }
+                }
+            } else {
+                meta
+            };
             if meta.is_dir() {
-                queue.push((path, depth + 1));
+                let other = link
+                    && dir == root
+                    && NOT_CONFIGURATION.iter().any(|name| path.ends_with(name));
+                if !other {
+                    queue.push((path, depth + 1));
+                }
                 continue;
             }
-            if !meta.is_file() || path == snippet {
+            if !meta.is_file() {
+                continue;
+            }
+            if itself == Some(identity(&meta)) {
+                if link {
+                    // `include sites-enabled/*` would stop at a dangling link.
+                    return Reference::Found(path.display().to_string());
+                }
                 continue;
             }
             seen += 1;
@@ -1820,6 +1861,46 @@ mod tests {
             panic!("an unread file counted as checked");
         };
         assert!(place.contains("blocklist"), "{place}");
+    }
+
+    #[test]
+    fn the_reference_scan_follows_the_links_a_server_would_follow() {
+        use std::os::unix::fs::symlink;
+        let found = |dir: &Path| find_reference(&dir.join("darcbench-location.conf"));
+        let include = "include darcbench-location.conf;\n";
+
+        // A vhost, and a directory of them, kept with the application.
+        for directory in [false, true] {
+            let (dir, application) = (tempdir(), tempdir());
+            std::fs::create_dir(dir.join("sites-enabled")).unwrap();
+            let link = dir.join("sites-enabled/app");
+            let vhost = application.join("nginx.conf");
+            std::fs::write(&vhost, include).unwrap();
+            let target: &Path = if directory { &application } else { &vhost };
+            symlink(target, &link).unwrap();
+            let Reference::Found(place) = found(&dir) else {
+                panic!("the linked include was not found");
+            };
+            assert!(place.starts_with(&link.display().to_string()), "{place}");
+        }
+
+        // The snippet itself, linked where the server includes everything.
+        let dir = tempdir();
+        let snippet = dir.join("darcbench-location.conf");
+        std::fs::write(&snippet, "location / {}").unwrap();
+        assert_eq!(found(&dir), Reference::Absent);
+        std::fs::create_dir(dir.join("conf.d")).unwrap();
+        symlink(&snippet, dir.join("conf.d/darcbench.conf")).unwrap();
+        assert!(matches!(found(&dir), Reference::Found(_)));
+
+        // What a distribution links, a cycle and a dangling link are not gaps.
+        let (dir, libraries) = (tempdir(), tempdir());
+        let library = std::fs::File::create(libraries.join("ngx_module.so")).unwrap();
+        library.set_len(MAX_CONFIG_BYTES + 1).unwrap();
+        symlink(&*libraries, dir.join("modules")).unwrap();
+        symlink(&*dir, dir.join("again")).unwrap();
+        symlink(dir.join("removed"), dir.join("old-site")).unwrap();
+        assert_eq!(found(&dir), Reference::Absent);
     }
 
     #[test]

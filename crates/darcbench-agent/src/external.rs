@@ -20,7 +20,7 @@ use darcbench_modules::external_session::{
 };
 use darcbench_protocol::external::{LoadRequest, ShapeReport, MAX_EXTERNAL_BODY_BYTES};
 
-use crate::cli::{Cli, Style};
+use crate::cli::{noteln, Cli, Style};
 use crate::config::StatePath;
 
 /// Object sizes an external session serves. The same three `web.static` uses,
@@ -36,8 +36,8 @@ const POLL: Duration = Duration::from_millis(250);
 
 /// Progress and results of a session that must not depend on being watched.
 ///
-/// The other machine is measuring. Losing the terminal, or a `| head` that has
-/// read enough, must neither abort this side nor discard what it measured.
+/// The other machine is measuring. A terminal lost under `nohup`, or a `| head`
+/// that has read enough, must neither abort this side nor discard the result.
 macro_rules! say {
     ($($line:tt)*) => {{
         let _ = writeln!(std::io::stdout(), $($line)*);
@@ -130,7 +130,7 @@ pub(crate) fn web_target(
     let result = match session.wait(POLL) {
         Ok(result) => result,
         Err(SessionError::Expired) => {
-            eprintln!(
+            noteln!(
                 "{}",
                 style.red(&format!(
                     "No report arrived within {minutes} minute(s). The origin has been shut down."
@@ -142,7 +142,7 @@ pub(crate) fn web_target(
             // Not a crash and not a benchmark result. The generator sent
             // something; this machine checked it against what it actually did
             // and will not record it.
-            eprintln!("{}", style.red(&format!("Report rejected: {rejection}")));
+            noteln!("{}", style.red(&format!("Report rejected: {rejection}")));
             return Ok(2);
         }
         Err(error) => return Err(anyhow::anyhow!("{error}")),
@@ -196,7 +196,7 @@ pub(crate) fn web_target(
         }
     }
     if let Err(error) = saved {
-        eprintln!(
+        noteln!(
             "{}",
             style.red(&format!(
                 "The result above was accepted but could not be saved: {error:#}"
@@ -261,7 +261,7 @@ pub(crate) fn web_drive(
     let mut driver = match Driver::open(ticket, wanted) {
         Ok(driver) => driver,
         Err(SessionError::Refused(refusal)) => {
-            eprintln!(
+            noteln!(
                 "{}",
                 style.red(&format!("Refusing to generate load: {refusal}"))
             );

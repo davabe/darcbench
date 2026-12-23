@@ -3,6 +3,10 @@
 //! See `docs/ARCHITECTURE.md` for how the pieces fit together and
 //! `docs/THREAT-MODEL.md` for why the server is shaped the way it is.
 
+// These macros panic when the terminal or the reader has gone, and a release
+// build aborts on a panic. `cli.rs` has the replacements.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 mod artifacts;
 mod cli;
 mod config;
@@ -31,7 +35,7 @@ use darcbench_protocol::RunState;
 use darcbench_report::{verify_offline, AgentKey};
 use tokio_util::sync::CancellationToken;
 
-use cli::{outln, Cli, Command, ProxyCommand, Style};
+use cli::{noteln, outln, Cli, Command, ProxyCommand, Style};
 use config::{AccessToken, AgentConfig};
 use runner::{RunManager, AGENT_VERSION};
 
@@ -60,7 +64,10 @@ fn init_logging(cli: &Cli) {
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
         // Logs go to stderr so `--json` output on stdout stays a clean document.
-        .with_writer(std::io::stderr);
+        .with_writer(std::io::stderr)
+        // Reporting a failed write there would use `eprintln!`, and abort a
+        // run that is signing its results after the terminal has gone.
+        .log_internal_errors(false);
     if cli.json {
         builder.json().init();
     } else {
@@ -955,7 +962,7 @@ fn open_reconciled_index(
             // for an operator to read and act on, and a silent fallback to an
             // in-memory index means they never learn the on-disk one is
             // stranded and no longer being maintained.
-            eprintln!("{}", style.yellow(&error.to_string()));
+            noteln!("{}", style.yellow(&error.to_string()));
             crate::index::RunIndex::in_memory()
                 .unwrap_or_else(|_| crate::index::RunIndex::unavailable())
         }
@@ -968,7 +975,7 @@ fn open_reconciled_index(
                 // above all - is acting on a set that does not include these,
                 // and "removed 99 runs" reads as complete when 400 were
                 // invisible to the policy.
-                eprintln!(
+                noteln!(
                     "{}",
                     style.yellow(&format!(
                         "{} run(s) could not be read during the index scan. Affected IDs include {}",
@@ -980,7 +987,7 @@ fn open_reconciled_index(
         }
         Err(error) => {
             reconciled = false;
-            eprintln!(
+            noteln!(
                 "{}",
                 style.yellow(&format!(
                     "the run index could not be updated ({error}). Listings may be stale"
@@ -994,10 +1001,10 @@ fn open_reconciled_index(
 /// On stderr, so a listing piped to another tool stays a listing.
 fn warn_interrupted(style: &Style, interrupted: Option<&[artifacts::Interrupted]>) {
     for run in interrupted.unwrap_or_default() {
-        eprintln!(
+        noteln!(
             "{}",
             style.yellow(&format!(
-                "{} stopped while {} and has no result. Leftovers: {}",
+                "{} has no result. It was last seen {}. Leftovers: {}",
                 run.run_id,
                 run.stage,
                 run.paths
@@ -1117,7 +1124,7 @@ fn compare(
     // error rather than an empty result that looks like "no such run".
     for id in [baseline, candidate] {
         if id.parse::<darcbench_protocol::RunId>().is_err() {
-            eprintln!("{}", style.red(&format!("`{id}` is not a run id")));
+            noteln!("{}", style.red(&format!("`{id}` is not a run id")));
             return Ok(2);
         }
     }
@@ -1129,7 +1136,7 @@ fn compare(
         &candidate.parse()?,
     )?
     else {
-        eprintln!(
+        noteln!(
             "{}",
             style.red("one or both runs are not in this state directory")
         );
@@ -1362,7 +1369,7 @@ fn prune(
     confirm: bool,
 ) -> Result<i32> {
     if policy.is_empty() {
-        eprintln!(
+        noteln!(
             "{}",
             style.red(
                 "no retention policy given. Pass --older-than-days and/or --keep-last; a prune \
@@ -1372,7 +1379,7 @@ fn prune(
         return Ok(2);
     }
     if policy.selects_everything() {
-        eprintln!(
+        noteln!(
             "{}",
             style.red(
                 "a policy of 0 selects every run. If that is really the intent, remove the runs \
@@ -1388,7 +1395,7 @@ fn prune(
     if confirm && !reconciled {
         // Refused rather than approximated. A `--keep-last` applied to a stale
         // index deletes by position in a list that does not describe the disk.
-        eprintln!(
+        noteln!(
             "{}",
             style.red(
                 "refusing to delete: the index could not be brought up to date, so the policy \
@@ -1446,7 +1453,7 @@ fn report_prune(
         }
     }
     if !outcome.failed.is_empty() {
-        eprintln!(
+        noteln!(
             "{}",
             style.yellow(&format!(
                 "Cleanup was incomplete for {} run(s).",
@@ -1454,7 +1461,7 @@ fn report_prune(
             ))
         );
         for (run_id, error) in &outcome.failed {
-            eprintln!("  {run_id}  {error}");
+            noteln!("  {run_id}  {error}");
         }
     }
     if !confirm && !outcome.removed.is_empty() {
@@ -1534,7 +1541,7 @@ fn load_bundle(
             continue;
         };
         let Ok(bundle) = artifacts::read_signed_bundle(&runs_dir, &id) else {
-            eprintln!("warning: skipping unreadable or unverified run {id}");
+            noteln!("warning: skipping unreadable or unverified run {id}");
             continue;
         };
         if bundle.run.state == RunState::Completed
