@@ -106,6 +106,17 @@ impl Registry {
         Self { modules }
     }
 
+    /// Exactly these modules. Lets the orchestrator be tested against known
+    /// results, on a machine that must not be put under load.
+    pub fn of(modules: impl IntoIterator<Item = Arc<dyn BenchmarkModule>>) -> Self {
+        Self {
+            modules: modules
+                .into_iter()
+                .map(|module| (module.manifest().id.clone(), module))
+                .collect(),
+        }
+    }
+
     pub fn get(&self, id: &ModuleId) -> Option<Arc<dyn BenchmarkModule>> {
         self.modules.get(id).cloned()
     }

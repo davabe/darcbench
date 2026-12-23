@@ -52,7 +52,7 @@
 //! stays a thing that serves bytes.
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -65,7 +65,7 @@ use darcbench_protocol::external::{
 
 use crate::loadgen::{self, LoadOutcome, LoadPlan};
 use crate::session_consent::{self, object_token, report_token, Consent};
-use crate::web_connection::{Connection, Socket};
+use crate::web_connection::{stop_listening, Connection, Socket};
 use crate::web_origin::{Bind, Origin, OriginConfig, OriginError};
 use crate::web_static::{self, Reuse};
 
@@ -81,7 +81,28 @@ const MAX_CONTROL_BYTES: usize = 64 * 1024;
 pub const MAX_TICKET_CHARS: usize = 16 * 1024;
 
 /// How long the control listener will wait for a peer to finish a request.
-const CONTROL_DEADLINE: Duration = Duration::from_secs(30);
+///
+/// Peers are served one at a time, so a connection that says nothing makes the
+/// generator wait behind it. Only a peer that has shown the token is given the
+/// time a report needs on a slow link.
+const CONTROL_TIMES: ControlTimes = ControlTimes {
+    head: Duration::from_secs(3),
+    report: Duration::from_secs(30),
+};
+
+#[derive(Clone, Copy)]
+struct ControlTimes {
+    /// The TLS handshake, the head, and the whole of an unauthorised request.
+    head: Duration,
+    /// An authorised request, counted from the same start.
+    report: Duration,
+}
+
+/// Pause after a failed `accept`, which may repeat until a file is closed.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(10);
+
+/// Pause between two attempts to deliver the same report.
+const RETRY_PAUSE: Duration = Duration::from_millis(500);
 
 /// How long the generator will wait for the target to accept its report.
 ///
@@ -294,6 +315,8 @@ pub struct TargetSession {
     deadline: Instant,
     inbox: Arc<OnceLock<SessionReport>>,
     stop: Arc<AtomicBool>,
+    /// Shares the control thread's socket, so [`Drop`] can shut it down.
+    listener: TcpListener,
     control: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -335,6 +358,7 @@ impl TargetSession {
         // nothing is listening on.
         let listener = TcpListener::bind(SocketAddr::new(ip, 0)).map_err(SessionError::Control)?;
         let control_address = listener.local_addr().map_err(SessionError::Control)?;
+        let accepting = listener.try_clone().map_err(SessionError::Control)?;
 
         let offer = SessionOffer {
             protocol: EXTERNAL_PROTOCOL_VERSION.to_string(),
@@ -375,7 +399,9 @@ impl TargetSession {
             let tls = origin.tls_config();
             std::thread::Builder::new()
                 .name("darcbench-session-control".to_string())
-                .spawn(move || control_loop(listener, token, inbox, stop, tls, deadline))
+                .spawn(move || {
+                    control_loop(accepting, token, inbox, stop, tls, deadline, CONTROL_TIMES)
+                })
                 .map_err(SessionError::Control)?
         };
 
@@ -386,6 +412,7 @@ impl TargetSession {
             deadline,
             inbox,
             stop,
+            listener,
             control: Some(control),
         })
     }
@@ -448,12 +475,9 @@ impl TargetSession {
 impl Drop for TargetSession {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // Wake the blocking accept, exactly as the origin does. The flag is
-        // already visible, so this connection is closed rather than read.
-        if let Ok(stream) =
-            TcpStream::connect_timeout(&self.control_address, Duration::from_secs(1))
-        {
-            let _ = stream.shutdown(Shutdown::Both);
+        // Wake the blocking accept, exactly as the origin does.
+        if !stop_listening(&self.listener) {
+            return;
         }
         if let Some(control) = self.control.take() {
             let _ = control.join();
@@ -488,29 +512,42 @@ fn control_loop(
     stop: Arc<AtomicBool>,
     tls: Option<Arc<rustls::ServerConfig>>,
     deadline: Instant,
+    times: ControlTimes,
 ) {
-    while let Ok((stream, _peer)) = listener.accept() {
+    loop {
+        let accepted = listener.accept();
         if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
-            let _ = stream.shutdown(Shutdown::Both);
             return;
         }
+        let Ok((stream, _peer)) = accepted else {
+            // A peer that reset while queued, or no free descriptor. The
+            // report of a finished run may still be on its way.
+            std::thread::sleep(ACCEPT_PAUSE);
+            continue;
+        };
         // Serially, on this thread. One report per session means concurrency
         // here would buy nothing and would add a way for a peer to occupy
         // several threads by opening several connections and going quiet.
-        let end = deadline.min(Instant::now() + CONTROL_DEADLINE);
-        let Ok(stream) = Socket::new(stream, CONTROL_DEADLINE, Some(end)) else {
+        let started = Instant::now();
+        let end = deadline.min(started + times.report);
+        let head_end = deadline.min(started + times.head);
+        let Ok(stream) = Socket::new(stream, times.report, Some(head_end)) else {
             continue;
         };
         match &tls {
             None => {
                 let mut stream = stream;
-                serve_control(&mut stream, &token, &inbox);
+                serve_control(&mut stream, &token, &inbox, |stream| {
+                    stream.set_deadline(end);
+                });
             }
             Some(config) => {
                 match rustls::ServerConnection::new(Arc::clone(config)) {
                     Ok(connection) => {
                         let mut stream = rustls::StreamOwned::new(connection, stream);
-                        serve_control(&mut stream, &token, &inbox);
+                        serve_control(&mut stream, &token, &inbox, |stream| {
+                            stream.sock.set_deadline(end);
+                        });
                     }
                     // A handshake this end could not even set up. Nothing to
                     // say to the peer that it could read.
@@ -529,8 +566,14 @@ fn serve_control<S: Read + Write>(
     stream: &mut S,
     token: &SessionToken,
     inbox: &OnceLock<SessionReport>,
+    extend: impl FnOnce(&mut S),
 ) {
-    let (status, body) = match read_control_request(stream) {
+    let request = read_control_request(stream, |stream, presented| {
+        if token.matches(presented) {
+            extend(stream);
+        }
+    });
+    let (status, body) = match request {
         Err(status) => (status, String::new()),
         Ok(request) => handle_control_request(&request, token, inbox),
     };
@@ -551,7 +594,14 @@ struct ControlRequest {
 }
 
 /// Reads a complete request, or the status to answer with instead.
-fn read_control_request<S: Read>(stream: &mut S) -> Result<ControlRequest, &'static str> {
+///
+/// `presented` runs between the head and the body, with the token if there is
+/// one. A body without a valid token is still read, because closing on unread
+/// bytes resets the connection and the peer would lose the answer.
+fn read_control_request<S: Read>(
+    stream: &mut S,
+    presented: impl FnOnce(&mut S, &SessionToken),
+) -> Result<ControlRequest, &'static str> {
     let mut buffer = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
 
@@ -618,6 +668,10 @@ fn read_control_request<S: Read>(stream: &mut S) -> Result<ControlRequest, &'sta
         return Err("413 Payload Too Large");
     }
 
+    if let Some(token) = &token {
+        presented(stream, token);
+    }
+
     let mut body: Vec<u8> = buffer.drain(head_end + 4..).collect();
     if body.len() > length {
         return Err("400 Bad Request");
@@ -661,7 +715,12 @@ fn handle_control_request(
         Err(_) => return ("400 Bad Request", json_error("invalid report")),
     };
 
-    if inbox.set(report).is_err() {
+    // The generator sends the same report again when it lost the answer to the
+    // first attempt. Only a different one is a conflict.
+    if inbox
+        .set(report)
+        .is_err_and(|again| inbox.get() != Some(&again))
+    {
         return (
             "409 Conflict",
             json_error("this session already has a report"),
@@ -1008,6 +1067,10 @@ fn summarise(samples: &[f64]) -> LatencySummary {
 }
 
 /// Sends the report over the same transport the origin uses.
+///
+/// The run is over by now and cannot be repeated inside the session, so a
+/// connection that breaks is tried again until the session ends. Every attempt
+/// sends the same bytes, and any answer from the target is final.
 fn post_report(ticket: &Ticket, body: &[u8], deadline: Instant) -> Result<(), SessionError> {
     let tls = ticket.tls_config()?;
     let request = format!(
@@ -1022,10 +1085,29 @@ fn post_report(ticket: &Ticket, body: &[u8], deadline: Instant) -> Result<(), Se
             "report exceeds the control limit".into(),
         ));
     }
-    let end = deadline.min(Instant::now() + REPORT_TIMEOUT);
-    let mut stream = Connection::connect(ticket.control, tls.as_ref(), REPORT_TIMEOUT, Some(end))
-        .map_err(|error| SessionError::Transport(format!("connect: {error}")))?;
-    let status = exchange(&mut stream, request.as_bytes(), body)?;
+    let status = loop {
+        let end = deadline.min(Instant::now() + REPORT_TIMEOUT);
+        let error =
+            match Connection::connect(ticket.control, tls.as_ref(), REPORT_TIMEOUT, Some(end)) {
+                Ok(mut stream) => match exchange(&mut stream, request.as_bytes(), body) {
+                    Ok(status) => break status,
+                    Err(error) => error,
+                },
+                Err(error) => {
+                    let closed = error.kind() == std::io::ErrorKind::ConnectionRefused;
+                    let error = SessionError::Transport(format!("connect: {error}"));
+                    // Nothing listens there any more, so the session is over.
+                    if closed {
+                        return Err(error);
+                    }
+                    error
+                }
+            };
+        if deadline.saturating_duration_since(Instant::now()) <= RETRY_PAUSE {
+            return Err(error);
+        }
+        std::thread::sleep(RETRY_PAUSE);
+    };
 
     match status {
         202 => Ok(()),
@@ -1136,7 +1218,7 @@ impl std::fmt::Debug for Driver {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, TcpStream};
 
     const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
     const KIB: usize = 1024;
@@ -1346,7 +1428,7 @@ mod tests {
         changed.shapes[0].response_ms.count += 1;
         assert!(validate_report(&changed, offer, bytes).is_err());
         assert!(matches!(
-            driver.submit(valid.shapes),
+            driver.submit(changed.shapes),
             Err(SessionError::Transport(_))
         ));
     }
@@ -1361,13 +1443,13 @@ mod tests {
         ] {
             let request = format!("POST /report HTTP/1.1\r\n{TOKEN_HEADER}: {token}\r\nContent-Length: 0\r\n{extra}\r\n\r\n");
             assert_eq!(
-                read_control_request(&mut request.as_bytes()).err(),
+                read_control_request(&mut request.as_bytes(), |_, _| ()).err(),
                 Some("400 Bad Request")
             );
         }
         let head = format!("POST /report HTTP/1.1\r\nContent-Length: {MAX_CONTROL_BYTES}\r\n\r\n");
         assert_eq!(
-            read_control_request(&mut head.as_bytes()).err(),
+            read_control_request(&mut head.as_bytes(), |_, _| ()).err(),
             Some("413 Payload Too Large")
         );
     }
@@ -1432,10 +1514,11 @@ mod tests {
     #[test]
     fn a_session_accepts_one_report_and_not_two() {
         // A second report would either overwrite a reconciled result or race
-        // the reconciliation.
+        // the reconciliation. The same one again is a generator that lost the
+        // first answer, and it is told that the report arrived.
         let target = target(false);
         let mut driver = Driver::open(target.ticket().clone(), modest()).unwrap();
-        let report = driver
+        let mut report = driver
             .measure(DriveShape {
                 key: "requests.small_keepalive",
                 bytes: KIB,
@@ -1443,11 +1526,163 @@ mod tests {
             })
             .unwrap();
         driver.submit(vec![report.clone()]).unwrap();
+        driver.submit(vec![report.clone()]).unwrap();
+        report.requests_completed += 1;
         let error = driver.submit(vec![report]).unwrap_err();
         assert!(
             matches!(&error, SessionError::Transport(message) if message.contains("already")),
             "{error}"
         );
+    }
+
+    fn empty_report(ticket: &Ticket) -> Vec<u8> {
+        serde_json::to_vec(&SessionReport {
+            protocol: EXTERNAL_PROTOCOL_VERSION.to_string(),
+            session_id: ticket.offer.session_id.clone(),
+            generator: identity(),
+            shapes: Vec::new(),
+            clamps: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    /// Runs `drive` against a control listener with short deadlines. Returns
+    /// whether a report arrived.
+    fn with_short_deadlines(tls: bool, drive: impl FnOnce(&Ticket)) -> bool {
+        let target = target(tls);
+        let mut ticket = target.ticket().clone();
+        let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+        ticket.control = listener.local_addr().unwrap();
+        let accepting = listener.try_clone().unwrap();
+        let token = report_token(&ticket.token).unwrap();
+        let inbox = Arc::new(OnceLock::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let control = {
+            let (inbox, stop) = (Arc::clone(&inbox), Arc::clone(&stop));
+            let (tls, deadline) = (target.origin.tls_config(), target.deadline);
+            std::thread::spawn(move || {
+                let times = ControlTimes {
+                    head: Duration::from_millis(100),
+                    report: Duration::from_secs(5),
+                };
+                control_loop(accepting, token, inbox, stop, tls, deadline, times);
+            })
+        };
+        drive(&ticket);
+        stop.store(true, Ordering::SeqCst);
+        assert!(stop_listening(&listener));
+        control.join().unwrap();
+        inbox.get().is_some()
+    }
+
+    #[test]
+    fn silent_connections_cannot_outlast_a_report() {
+        // One peer is served at a time. Each silent connection used to hold
+        // the listener for thirty seconds, so two of them were enough to
+        // outlast the generator and lose a finished run.
+        for tls in [false, true] {
+            assert!(with_short_deadlines(tls, |ticket| {
+                let _silent: Vec<_> = (0..4)
+                    .map(|_| TcpStream::connect(ticket.control).unwrap())
+                    .collect();
+                let deadline = Instant::now() + Duration::from_secs(3);
+                post_report(ticket, &empty_report(ticket), deadline).unwrap();
+            }));
+        }
+    }
+
+    #[test]
+    fn only_a_peer_with_the_token_is_given_time_for_its_body() {
+        for authorised in [true, false] {
+            let accepted = with_short_deadlines(false, |ticket| {
+                let token = if authorised {
+                    report_token(&ticket.token).unwrap()
+                } else {
+                    SessionToken::try_new().unwrap()
+                };
+                let body = empty_report(ticket);
+                let mut stream = TcpStream::connect(ticket.control).unwrap();
+                let head = format!(
+                    "POST {REPORT_PATH} HTTP/1.1\r\n{TOKEN_HEADER}: {}\r\nContent-Length: {}\r\n\r\n",
+                    token.to_hex(),
+                    body.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                // Past the budget for the head, well within the other.
+                std::thread::sleep(Duration::from_millis(250));
+                let _ = stream.write_all(&body);
+                let mut answer = String::new();
+                let _ = stream.read_to_string(&mut answer);
+                // The stranger is cut off at the first budget, unanswered.
+                let expected = if authorised { "HTTP/1.1 202" } else { "" };
+                assert_eq!(answer.get(..12).unwrap_or_default(), expected);
+            });
+            assert_eq!(accepted, authorised);
+        }
+    }
+
+    #[test]
+    fn a_failed_accept_does_not_end_the_control_listener() {
+        let target = target(false);
+        // Every accept without a queued connection now fails. The first one
+        // must return before the mode is noticed.
+        target.listener.set_nonblocking(true).unwrap();
+        let mut stranger = TcpStream::connect(target.control_address()).unwrap();
+        stranger
+            .write_all(b"POST /report HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut answer = String::new();
+        let _ = stranger.read_to_string(&mut answer);
+        assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+        std::thread::sleep(ACCEPT_PAUSE * 3);
+
+        let ticket = target.ticket();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        post_report(ticket, &empty_report(ticket), deadline).unwrap();
+        assert!(target.inbox.get().is_some());
+    }
+
+    #[test]
+    fn a_report_that_got_no_answer_is_sent_again_unchanged() {
+        let target = target(false);
+        let mut ticket = target.ticket().clone();
+        let listener = TcpListener::bind((LOOPBACK, 0)).unwrap();
+        ticket.control = listener.local_addr().unwrap();
+        let body = empty_report(&ticket);
+        let ending = body.clone();
+        let peer = std::thread::spawn(move || {
+            [None, Some("HTTP/1.1 202 Accepted\r\n\r\n")].map(|answer| {
+                let mut stream = listener.accept().unwrap().0;
+                let mut request = Vec::new();
+                let mut chunk = [0; 1024];
+                while !request.ends_with(&ending) {
+                    let read = stream.read(&mut chunk).unwrap();
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                if let Some(answer) = answer {
+                    stream.write_all(answer.as_bytes()).unwrap();
+                }
+                request
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        post_report(&ticket, &body, deadline).unwrap();
+        let [first, second] = peer.join().unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn teardown_does_not_need_to_reach_the_control_address() {
+        let mut target = target(false);
+        target.control_address = SocketAddr::new(LOOPBACK, 1);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(target);
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the control listener never stopped");
     }
 
     #[test]

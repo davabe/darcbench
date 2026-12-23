@@ -23,7 +23,7 @@ use response::{finish_download, framing, header_end, http_status};
 #[cfg(test)]
 use std::io::Read;
 use std::io::{self, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,7 +43,7 @@ use crate::network_endpoints::{
 use crate::request_io::{RequestDeadline, RequestSocket};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "4.0.0";
+pub const VERSION: &str = "4.0.1";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -415,7 +415,7 @@ fn measure(
             .map(|addresses| addresses.collect::<Vec<_>>())
     })?;
     phases.dns_ms = dns_ms;
-    let address = pick_address(&addresses, prefer_ipv6).ok_or_else(|| {
+    let address = pick_address(&addresses, prefer_ipv6, has_route).ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!("{} resolved to no usable address", endpoint.host),
@@ -489,12 +489,37 @@ fn body_is_incomplete(received: u64, wanted: u64) -> bool {
     received < wanted
 }
 /// Chooses an address, honouring the requested family when it is available.
-fn pick_address(addresses: &[SocketAddr], prefer_ipv6: bool) -> Option<SocketAddr> {
-    addresses
-        .iter()
-        .find(|a| a.is_ipv6() == prefer_ipv6)
-        .or_else(|| addresses.first())
-        .copied()
+///
+/// The resolver returns both families whatever this host can reach. Without
+/// the route check a host with only IPv6 would fail every request.
+fn pick_address(
+    addresses: &[SocketAddr],
+    prefer_ipv6: bool,
+    routed: impl Fn(SocketAddr) -> bool,
+) -> Option<SocketAddr> {
+    let first = |ipv6| addresses.iter().copied().find(|a| a.is_ipv6() == ipv6);
+    match (first(prefer_ipv6), first(!prefer_ipv6)) {
+        (Some(wanted), Some(other)) if !routed(wanted) && routed(other) => Some(other),
+        (wanted, other) => wanted.or(other),
+    }
+}
+
+/// Whether the kernel has a route to `address`. Connecting a UDP socket looks
+/// the route up and sends nothing. Any other failure leaves the question to
+/// the timed connect, which reports it properly.
+fn has_route(address: SocketAddr) -> bool {
+    let local: SocketAddr = if address.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let looked_up = UdpSocket::bind(local).and_then(|socket| socket.connect(address));
+    !looked_up.is_err_and(|error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable
+        )
+    })
 }
 
 /// Private injection point for deterministic offline tests. The production
@@ -1416,13 +1441,15 @@ mod tests {
         for exempt in PATH_LATENCY_METRICS {
             assert!(
                 produced.contains(exempt),
-                "`{exempt}` is exempt from the stability judgement but is not a metric this                  module produces, so the exemption silently does nothing"
+                "`{exempt}` is exempt from the stability judgement but is not a metric this module \
+                 produces, so the exemption silently does nothing"
             );
         }
         for throughput in ["download.single", "download.multi"] {
             assert!(
                 !PATH_LATENCY_METRICS.contains(&throughput),
-                "`{throughput}` measures this machine's networking and must stay judged;                  exempting it would hide the instability the module exists to report"
+                "`{throughput}` measures this machine's networking and must stay judged; exempting \
+                 it would hide the instability the module exists to report"
             );
         }
     }
@@ -1604,12 +1631,33 @@ mod tests {
         let v4: SocketAddr = "1.2.3.4:443".parse().expect("v4");
         let v6: SocketAddr = "[2001:db8::1]:443".parse().expect("v6");
 
-        assert_eq!(pick_address(&[v4, v6], true), Some(v6));
-        assert_eq!(pick_address(&[v4, v6], false), Some(v4));
+        let both = |_: SocketAddr| true;
+        assert_eq!(pick_address(&[v4, v6], true, both), Some(v6));
+        assert_eq!(pick_address(&[v4, v6], false, both), Some(v4));
         // Falls back rather than failing when the preferred family is absent.
-        assert_eq!(pick_address(&[v4], true), Some(v4));
-        assert_eq!(pick_address(&[v6], false), Some(v6));
-        assert_eq!(pick_address(&[], false), None);
+        assert_eq!(pick_address(&[v4], true, both), Some(v4));
+        assert_eq!(pick_address(&[v6], false, both), Some(v6));
+        assert_eq!(pick_address(&[], false, both), None);
+    }
+
+    /// A dual-stack name on a host without IPv4 used to fail every request
+    /// with a perfectly good IPv6 address left unused.
+    #[test]
+    fn ipv6_is_used_only_when_there_is_no_route_over_ipv4() {
+        let v4: SocketAddr = "192.0.2.1:443".parse().expect("v4");
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().expect("v6");
+        for addresses in [[v4, v6], [v6, v4]] {
+            let pick = |routed: &[SocketAddr]| {
+                pick_address(&addresses, false, |address| routed.contains(&address))
+            };
+            assert_eq!(pick(&[v4, v6]), Some(v4));
+            assert_eq!(pick(&[v4]), Some(v4));
+            assert_eq!(pick(&[v6]), Some(v6));
+            // Offline. The timed connect still reports the usual error.
+            assert_eq!(pick(&[]), Some(v4));
+        }
+        // A lookup for this host's own address, so nothing can be sent.
+        assert!(has_route((Ipv4Addr::LOCALHOST, 9).into()));
     }
 
     /// An error page is not a download.

@@ -9,9 +9,9 @@
 //!   well-known files. There is no string interpolation into a command line
 //!   anywhere in this crate, which removes an entire injection class.
 //! * **Redaction.** [`Sensitive`] protects hostname and interface MAC addresses
-//!   by default. Mount fields have their own allow-lists. Other facts, names
-//!   and diagnostics can identify a host. Review `docs/PRIVACY.md` before
-//!   sharing an inventory.
+//!   by default, including an address inside an interface name. Mount fields
+//!   have their own allow-lists. Other facts, names and diagnostics can
+//!   identify a host. Review `docs/PRIVACY.md` before sharing an inventory.
 
 mod cgroup;
 pub mod cpu;
@@ -71,19 +71,18 @@ impl Inventory {
     }
 
     /// Older signed inventories can contain mount paths, network identities
-    /// and options that cannot be removed without changing signed bytes.
+    /// and options that cannot be removed without changing signed bytes. They
+    /// can also name an interface after its hardware address.
     /// Refuse export of these artifacts instead of sending a broken signature.
     pub fn has_private_mount_data(&self) -> bool {
-        self.storage.mounts.iter().any(storage::Mount::is_private)
+        self.storage.mounts.iter().any(storage::Mount::is_private) || self.network.is_private()
     }
 
     /// Minimize a new artifact before signing, including one built by hand
     /// or explicitly re-signed from an older inventory.
     pub fn redact_for_signing(&mut self) {
         self.platform.hostname = Sensitive::new(redact::REDACTED.into());
-        for interface in &mut self.network.interfaces {
-            interface.mac = Sensitive::new(redact::REDACTED.into());
-        }
+        self.network.redact();
         for mount in &mut self.storage.mounts {
             mount.redact();
         }

@@ -394,18 +394,17 @@ pub const ALLOWED_IMAGES: &[Image] = &[
         // `mariadb-admin ping` speaks the protocol rather than opening a
         // socket, which matters here more than usual: MariaDB accepts
         // connections during its own bootstrap and refuses to answer them.
-        ready_probe: &[
-            "mariadb-admin",
-            "ping",
-            "-h",
-            "127.0.0.1",
-            "--silent",
-        ],
+        ready_probe: &["mariadb-admin", "ping", "-h", "127.0.0.1", "--silent"],
         download_bytes: 106_220_996,
         data_on_tmpfs: true,
         sysctls: &[],
         justification:
-            "The official MariaDB image, published by the MariaDB Foundation. It is here for              `wordpress.*` rather than for a database module of its own: `database.oltp` measures              PostgreSQL because no open-model load tool ships in MariaDB's image, but WordPress              runs on MySQL-family databases and measuring it on anything else would be measuring              a stack nobody deploys. MariaDB rather than MySQL because it is what the WordPress              hosting market overwhelmingly ships.",
+            "The official MariaDB image, published by the MariaDB Foundation. It is here for \
+             `wordpress.*` rather than for a database module of its own: `database.oltp` measures \
+             PostgreSQL because no open-model load tool ships in MariaDB's image, but WordPress \
+             runs on MySQL-family databases and measuring it on anything else would be measuring a \
+             stack nobody deploys. MariaDB rather than MySQL because it is what the WordPress \
+             hosting market overwhelmingly ships.",
     },
     Image {
         key: "wordpress",
@@ -430,11 +429,7 @@ pub const ALLOWED_IMAGES: &[Image] = &[
         // `wp-config.php` - and WP-CLI run against a half-written one fails
         // with `Strange wp-config.php file`, which is exactly how this probe
         // came to exist.
-        ready_probe: &[
-            "php",
-            "-r",
-            "exit(@fsockopen(\"127.0.0.1\", 80) ? 0 : 1);",
-        ],
+        ready_probe: &["php", "-r", "exit(@fsockopen(\"127.0.0.1\", 80) ? 0 : 1);"],
         download_bytes: 266_322_653,
         data_on_tmpfs: false,
         // **The alternative was `--cap-add NET_BIND_SERVICE`, and this is the
@@ -445,7 +440,10 @@ pub const ALLOWED_IMAGES: &[Image] = &[
         // anything outside its private network namespace.
         sysctls: &["net.ipv4.ip_unprivileged_port_start=0"],
         justification:
-            "The official WordPress image, Apache and PHP-FPM variant. The market research names              WordPress hosting as the segment this product is for, so this is the one workload              where measuring the real stack matters more than measuring a proxy for it. Pinned to              the Apache variant because it is what shared hosts run.",
+            "The official WordPress image, Apache and PHP-FPM variant. The market research names \
+             WordPress hosting as the segment this product is for, so this is the one workload \
+             where measuring the real stack matters more than measuring a proxy for it. Pinned to \
+             the Apache variant because it is what shared hosts run.",
     },
     Image {
         key: "wordpress-cli",
@@ -462,7 +460,13 @@ pub const ALLOWED_IMAGES: &[Image] = &[
         data_on_tmpfs: true,
         sysctls: &[],
         justification:
-            "The official WP-CLI image, from the same publisher as the WordPress image and              matching its PHP version. It is how content gets into the site: `wp eval-file` runs              a script against a fully loaded WordPress, so the fixture is inserted by WordPress's              own `wp_insert_post` rather than by SQL this workspace invented. The alternative was              `wp plugin install wordpress-importer`, which downloads an unpinned plugin from              wordpress.org at run time - a supply-chain dependency this table exists to refuse,              and one whose version would silently change what an import does.",
+            "The official WP-CLI image, from the same publisher as the WordPress image and \
+             matching its PHP version. It is how content gets into the site: `wp eval-file` runs a \
+             script against a fully loaded WordPress, so the fixture is inserted by WordPress's \
+             own `wp_insert_post` rather than by SQL this workspace invented. The alternative was \
+             `wp plugin install wordpress-importer`, which downloads an unpinned plugin from \
+             wordpress.org at run time - a supply-chain dependency this table exists to refuse, \
+             and one whose version would silently change what an import does.",
     },
 ];
 
@@ -2459,7 +2463,7 @@ mod tests {
                 );
             }
             assert!(
-                image.justification.len() > 40,
+                image.justification.len() > 40 && !image.justification.contains("  "),
                 "{} has no real justification",
                 image.key
             );

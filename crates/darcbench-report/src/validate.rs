@@ -300,13 +300,8 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
     // degraded by high variance, and a metric of that module also exceeding the
     // validator's own CV ceiling - and listing it twice adds no information.
     // Stable dedup, so the agent and the server produce byte-identical verdicts.
-    let mut seen: Vec<VerdictReason> = Vec::with_capacity(reasons.len());
-    for reason in reasons {
-        if !seen.contains(&reason) {
-            seen.push(reason);
-        }
-    }
-    let reasons = seen;
+    let mut seen = std::collections::HashSet::new();
+    reasons.retain(|reason| seen.insert(reason.clone()));
 
     let state = if fatal {
         ResultState::Invalid

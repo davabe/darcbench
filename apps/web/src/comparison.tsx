@@ -443,6 +443,9 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
   );
 }
 
+/** The selected pair, and which half of it the operator picked by hand. */
+const EMPTY_PAIR = { baselineId: '', candidateId: '', baselineChosen: false, candidateChosen: false };
+
 export interface RunComparisonPanelProps {
   /**
    * The id of a run that has just reached a terminal state, or `null`.
@@ -467,8 +470,7 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
   completedRunId,
 }: RunComparisonPanelProps) {
   const [runs, setRuns] = useState<Loadable<RunListEntry[]>>({ status: 'loading' });
-  const [baselineId, setBaselineId] = useState('');
-  const [candidateId, setCandidateId] = useState('');
+  const [{ baselineId, candidateId }, setPair] = useState(EMPTY_PAIR);
   const [comparison, setComparison] = useState<Loadable<RunComparison>>({ status: 'idle' });
   const [reloads, setReloads] = useState(0);
 
@@ -517,16 +519,30 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
   }, [runs]);
 
   // Default to the two most recent runs, candidate newest: "did the thing I
-  // just did make it worse" is the question this panel is opened with. A
-  // selection the operator has already made survives a refresh, as long as the
-  // run it names is still in the list.
+  // just did make it worse" is the question this panel is opened with. Only a
+  // selection the operator made survives a refresh. Keeping an automatic one
+  // would answer that question about the run before the one that just ended.
   useEffect(() => {
     if (selectable.length === 0) return;
-    const present = (id: string) => selectable.some((run) => run.run_id === id);
-    setCandidateId((current) => (present(current) ? current : (selectable[0]?.run_id ?? '')));
-    setBaselineId((current) =>
-      present(current) ? current : (selectable[1]?.run_id ?? selectable[0]?.run_id ?? ''),
-    );
+    setPair((current) => {
+      const kept = (id: string, chosen: boolean) =>
+        chosen && selectable.some((run) => run.run_id === id);
+      const candidateChosen = kept(current.candidateId, current.candidateChosen);
+      const baselineChosen = kept(current.baselineId, current.baselineChosen);
+      const baseline = baselineChosen ? current.baselineId : null;
+      const candidate = candidateChosen
+        ? current.candidateId
+        : (selectable.find((run) => run.run_id !== baseline) ?? selectable[0])?.run_id ?? '';
+      return {
+        candidateId: candidate,
+        candidateChosen,
+        baselineId:
+          baseline ??
+          (selectable.find((run) => run.run_id !== candidate) ?? selectable[0])?.run_id ??
+          '',
+        baselineChosen,
+      };
+    });
   }, [selectable]);
 
   // A refresh can replace the contents of either bundle without changing
@@ -606,7 +622,10 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
             <select
               id="comparison-baseline"
               value={baselineId}
-              onChange={(event) => setBaselineId(event.target.value)}
+              onChange={(event) => {
+                const baselineId = event.target.value;
+                setPair((current) => ({ ...current, baselineId, baselineChosen: true }));
+              }}
             >
               {selectable.map((run) => (
                 <option key={run.run_id} value={run.run_id}>
@@ -619,7 +638,10 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
             <select
               id="comparison-candidate"
               value={candidateId}
-              onChange={(event) => setCandidateId(event.target.value)}
+              onChange={(event) => {
+                const candidateId = event.target.value;
+                setPair((current) => ({ ...current, candidateId, candidateChosen: true }));
+              }}
             >
               {selectable.map((run) => (
                 <option key={run.run_id} value={run.run_id}>

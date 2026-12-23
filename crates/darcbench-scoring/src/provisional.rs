@@ -10,7 +10,8 @@ use crate::ScoringModel;
 
 /// Incremental form of [`crate::sustained::scoring_cycle`] for one run.
 /// Retain indices into the caller's results and two sets bounded by the
-/// number of module IDs. No samples or scores are cached.
+/// number of module IDs. No samples are cached. The one score kept is that of
+/// a finished first cycle, which later events may ask for any number of times.
 #[derive(Default)]
 pub struct ProvisionalScores {
     consumed: usize,
@@ -20,6 +21,7 @@ pub struct ProvisionalScores {
     expected: BTreeSet<ModuleId>,
     present: BTreeSet<ModuleId>,
     latest: Option<Range<usize>>,
+    fallback: Option<ScoreEvent>,
 }
 
 impl ProvisionalScores {
@@ -68,11 +70,19 @@ impl ProvisionalScores {
         self.consumed = results.len();
         // When no cycle covers the union, the model scores cycle zero.
         // The event omits retention, so its inputs fit in one cycle.
-        let window = self.latest.clone().unwrap_or(0..self.first_end);
-        Some(
-            model
-                .score_run(profile, results.get(window)?)
-                .to_event(true),
-        )
+        let score = |window| {
+            let modules = results.get(window)?;
+            Some(model.score_run(profile, modules).to_event(true))
+        };
+        if let Some(window) = self.latest.clone() {
+            return score(window);
+        }
+        if self.cycle == 0 {
+            return score(0..self.first_end);
+        }
+        if self.fallback.is_none() {
+            self.fallback = score(0..self.first_end);
+        }
+        self.fallback.clone()
     }
 }

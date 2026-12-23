@@ -102,6 +102,16 @@ export default function App() {
   }, [connect]);
 
   const running = ['created', 'preflight', 'running', 'finalizing'].includes(view.state);
+
+  // Joining a live run can select a plan the picker never offers, such as
+  // `custom`. Once it ends, a select showing one profile while the state holds
+  // another would leave the controls disabled with no change event to fix it.
+  useEffect(() => {
+    if (running || profiles.some((profile) => profile.key === selected)) return;
+    const fallback = profiles.find((profile) => profile.available);
+    if (fallback) setSelected(fallback.key);
+  }, [running, profiles, selected]);
+
   const finished = view.state === 'completed' || view.state === 'failed' || view.state === 'cancelled';
   const canCheck = canControl && !running && !busy && profiles.some((p) => p.key === selected && p.available);
   const blocked = preview?.findings.some((finding) => finding.blocking);

@@ -45,6 +45,7 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::io::Write;
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,6 +53,7 @@ use anyhow::Result;
 use darcbench_protocol::metrics::ModuleStatus;
 use darcbench_protocol::{Envelope, Event, ModuleId, Profile, RunState};
 use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     self, Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
@@ -685,7 +687,7 @@ impl Drop for TerminalGuard {
 /// error and leaving the rest undone.
 fn restore() {
     let mut stdout = std::io::stdout();
-    let _ = execute!(stdout, LeaveAlternateScreen);
+    let _ = execute!(stdout, Show, LeaveAlternateScreen);
     let _ = disable_raw_mode();
     let _ = stdout.flush();
 }
@@ -715,7 +717,11 @@ pub(crate) async fn drive(handle: Arc<RunHandle>) -> Result<Outcome> {
     }
 
     let guard = TerminalGuard::enter()?;
-    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+    // Never dropped. `Terminal` shows the cursor on the way out and calls
+    // `eprintln!` if it cannot, which aborts a release build. After a dropped
+    // session that would lose the run before its results are signed. The guard
+    // restores the cursor instead.
+    let mut terminal = ManuallyDrop::new(Terminal::new(CrosstermBackend::new(std::io::stdout()))?);
     terminal.clear()?;
 
     let mut keys = key_reader();
@@ -774,7 +780,6 @@ pub(crate) async fn drive(handle: Arc<RunHandle>) -> Result<Outcome> {
         }
     };
 
-    drop(terminal);
     drop(guard);
     Ok(outcome)
 }

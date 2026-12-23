@@ -67,7 +67,7 @@ use crate::module::{
 use crate::web_origin::{Origin, OriginConfig};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "2.1.1";
+pub const VERSION: &str = "2.1.2";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.

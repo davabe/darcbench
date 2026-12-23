@@ -278,9 +278,9 @@ describe('useRunStream', () => {
     expect(source.closed).toBe(false);
   });
 
-  it('replays a permanently closed cursor once and warns if a gap remains', () => {
+  it('replays a permanently closed cursor once and warns if a gap remains', async () => {
     const { hook, source } = connected();
-    act(() => {
+    await act(async () => {
       source.emit(runCreated(0));
       source.readyState = FakeEventSource.CLOSED;
       source.onerror?.();
@@ -293,15 +293,26 @@ describe('useRunStream', () => {
     expect(hook.result.current.view.incomplete).toBe(true);
   });
 
-  it('stops retrying a permanently unavailable stream', () => {
+  it('stops retrying a permanently unavailable stream', async () => {
     const { hook } = connected();
     for (let index = 0; index < 2; index++) {
       const current = FakeEventSource.instances.at(-1)!;
       current.readyState = FakeEventSource.CLOSED;
-      act(() => current.onerror?.());
+      await act(async () => current.onerror?.());
     }
     expect(FakeEventSource.instances).toHaveLength(2);
     expect(hook.result.current.view.streamClosed).toBe(true);
+  });
+
+  it('does not revive a stream replaced while the session was being renewed', async () => {
+    const { hook, source } = connected();
+    source.readyState = FakeEventSource.CLOSED;
+    await act(async () => {
+      source.onerror?.();
+      hook.result.current.connect('run_other');
+    });
+    expect(FakeEventSource.instances.map((item) => item.url.includes('run_other'))).toEqual([false, true]);
+    expect(FakeEventSource.instances.at(-1)?.closed).toBe(false);
   });
 
   it('replaces live values with final results, removing withheld measurements', () => {

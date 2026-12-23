@@ -603,7 +603,8 @@ impl Attempts {
                 }
                 if let Some(clock) = &mut self.sample_clock {
                     let setup = if current.is_some_and(|m| {
-                        m.module.id.as_str() == "network.transfer" && m.module.version == "4.0.0"
+                        m.module.id.as_str() == "network.transfer"
+                            && matches!(m.module.version.as_str(), "4.0.0" | "4.0.1")
                     }) {
                         // V4 waits before the timed window of every download
                         // group. The pause belongs to the module clock.
@@ -779,11 +780,13 @@ impl Attempts {
                     // This is an upper bound. Scratch setup, shutdown and
                     // scoring are also inside the two signed timestamps.
                     let cycles = completed.checked_div(width).ok_or(LogError::Attempts)?;
-                    if !crate::evidence::could_finish_endurance(
-                        minutes,
-                        cycles,
-                        event.mono_ms - setup,
-                    ) {
+                    if !crate::evidence::completed_at_write_allowance(&bundle.run)
+                        && !crate::evidence::could_finish_endurance(
+                            minutes,
+                            cycles,
+                            event.mono_ms - setup,
+                        )
+                    {
                         return Err(LogError::Attempts);
                     }
                 }
@@ -866,11 +869,9 @@ fn check_disclosed_resources(
     // Network v4 is the only external workload in this catalogue. Charge
     // the full allowance in the preview even if no body was downloaded.
     if preflight.passed
-        && bundle
-            .run
-            .modules
-            .iter()
-            .any(|m| m.id.as_str() == "network.transfer" && m.version == "4.0.0")
+        && bundle.run.modules.iter().any(|m| {
+            m.id.as_str() == "network.transfer" && matches!(m.version.as_str(), "4.0.0" | "4.0.1")
+        })
         && (preflight.estimated_network_bytes != 512 << 20
             || !one_warning(preflight, "network.egress"))
     {
@@ -989,6 +990,11 @@ fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Resu
         }
     }
     if attempts.next().is_some() {
+        return Err(LogError::StorageBudget);
+    }
+    // The runner stops only when it cannot reserve another pass. Anything
+    // else that ends early did not complete.
+    if crate::evidence::completed_at_write_allowance(run) && remaining >= reserve {
         return Err(LogError::StorageBudget);
     }
     Ok(())
@@ -1823,9 +1829,15 @@ mod tests {
 
     #[test]
     fn even_a_failed_network_request_needs_a_disclosed_allowance() {
+        for version in ["4.0.0", "4.0.1"] {
+            failed_network_request_needs_an_allowance(version);
+        }
+    }
+
+    fn failed_network_request_needs_an_allowance(version: &str) {
         let mut m = endurance_bundle(2).modules.remove(0);
         m.module.id = darcbench_protocol::ModuleId::new("network.transfer").unwrap();
-        m.module.version = "4.0.0".into();
+        m.module.version = version.into();
         m.status = ModuleStatus::Failed;
         m.error = Some("HTTP 429".into());
         m.warnings.clear();
@@ -2599,6 +2611,34 @@ mod tests {
         );
         b.telemetry.cycle_windows.pop();
         signed_replay(b, &[preflight()]).unwrap();
+    }
+
+    #[test]
+    fn a_run_completes_before_its_target_only_with_its_write_allowance_spent() {
+        let mut b = endurance_bundle(2);
+        // Three minutes leave time for another pass after these two.
+        b.run.cycle_target_minutes = Some(3);
+        b.run.stopped_because = Some(crate::bundle::WRITE_ALLOWANCE_SPENT.into());
+        // Both passes returned what they did not write, so a third one fits
+        // and the reason given for stopping is false.
+        assert_eq!(
+            signed_replay(b.clone(), &[preflight()]).unwrap_err(),
+            LogError::StorageBudget
+        );
+        // A failed attempt keeps its whole reservation. Now it is true.
+        let failed = &mut b.modules[3];
+        failed.status = ModuleStatus::Failed;
+        failed.metrics.clear();
+        failed.context.clear();
+        failed.error = Some("write error".into());
+        signed_replay(b.clone(), &[preflight()]).unwrap();
+
+        // Without the reason the same run stopped too soon.
+        b.run.stopped_because = None;
+        let (b, raw) = make_signed_stream(b, &[preflight()], |_| {});
+        let outcome = crate::verify_offline(&b);
+        assert_eq!(outcome.evidence.unwrap_err().field, "run.duration_ms");
+        assert!(verify(&b, &raw).is_err());
     }
 
     #[test]

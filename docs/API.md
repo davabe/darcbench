@@ -16,7 +16,7 @@ the same configured value reuses it.
 | Presented as | Capability | May mutate |
 |---|---|---|
 | `Authorization: Bearer <token>` | Header | ✅ |
-| `Cookie: darcbench_session=<session-secret>` | Ambient | ❌ |
+| `Cookie: darcbench_session_<id>=<session-secret>` | Ambient | ❌ |
 | Legacy `?token=<token>` query | Ambient | ❌ |
 
 Preflight, starting a workload and cancellation require the bearer
@@ -38,21 +38,37 @@ Clients branch on `code`, never on `message`.
 | `csrf_protection` | 403 | Mutation attempted with cookie/query auth |
 | `unknown_run` | 404 | No such run |
 | `invalid_run_id` | 400 | Malformed run id |
+| `invalid_prefix` | 400 | Malformed `X-Forwarded-Prefix` on session creation |
 | `invalid_run_request` | 400/413/415/422 | Malformed, oversized, unsupported or unrecognised JSON input |
 | `invalid_module_id` | 400 | Malformed module id |
 | `unknown_module` | 400 | Module not in the allow-list |
 | `unknown_profile` | 400 | Unrecognised profile |
 | `profile_unavailable` | 400 | Profile has no implemented modules |
+| `duplicate_module` | 400 | A module is listed twice |
+| `custom_modules_required` | 400 | The custom profile needs an explicit module list |
+| `fixed_preset` | 400 | `standard_local` accepts no module list |
+| `local_preset_unavailable` | 400 | This build lacks a module of `standard_local` |
+| `module_not_read_only` | 400 | A listed module writes, and the profile is read-only |
+| `module_not_cycle_safe` | 400 | A listed module cannot repeat in Endurance |
+| `duration_not_supported` | 400 | The profile does not repeat, so it takes no duration |
+| `invalid_duration` | 400 | Duration outside the accepted range |
 | `run_in_progress` | 409 | Another run is active |
 | `run_incomplete` | 409 | Run has not finished |
+| `run_finished` | 409 | Cancellation of a run that has already finished |
+| `state_busy` | 409 | Another process is using the agent state |
+| `legacy_private_inventory` | 409 | A historical signature covers private mount data or a hardware address, so the bundle is not served |
 | `replay_unavailable` | 410 | Requested SSE position evicted |
+| `unreadable_comparison` | 422 | A bundle to compare is unreadable or not validly signed |
 | `internal` | 500 | Agent could not complete the request |
+| `preflight_failed` | 500 | The machine could not be inspected |
+| `event_log_unreadable` | 500 | The bundle is readable, its event log is not |
+| `agent_stopping` | 503 | The agent is shutting down |
 
 ## Endpoints
 
 ### `GET /healthz` — unauthenticated
 ```json
-{ "status": "ok", "agent_version": "0.3.0-rc.1" }
+{ "status": "ok", "agent_version": "0.3.0-rc.2" }
 ```
 
 ### `GET /api/v1/meta` — unauthenticated
@@ -62,7 +78,7 @@ inventory. The dashboard shell and assets are also public.
 
 ```json
 {
-  "product": "DARCBench", "agent_version": "0.3.0-rc.1",
+  "product": "DARCBench", "agent_version": "0.3.0-rc.2",
   "protocol": "darcbench.events/1", "bundle_schema": "darcbench.bundle/1",
   "scoring_model": "dbs/0.2.0-dev", "scoring_calibrated": false,
   "authentication_required": true, "loopback_only": true
@@ -76,6 +92,9 @@ in an HttpOnly cookie with SameSite Strict and a 24-hour maximum age.
 The UI exchanges the bearer, retains it in memory for actions and
 removes the fragment from the address bar. The validated forwarded
 prefix controls cookie scope. A restart invalidates the session.
+Browsers share cookies between ports of one host, so the cookie name ends in
+an identifier of the serving process. Two agents behind two tunnels to
+`127.0.0.1` keep separate sessions.
 
 `Secure` is added only when the browser reached the agent over TLS, as reported
 by a terminating proxy's `X-Forwarded-Proto`. The agent itself always speaks
@@ -198,7 +217,8 @@ with the fleet views in Phase 7.
 ### `POST /api/v1/runs/{run_id}/cancel` — mutating
 
 Cooperative. The run reaches `cancelled` and still produces a bundle, marked
-`Invalid` with an `Interrupted` reason.
+`Invalid` with an `Interrupted` reason. A finished run answers `run_finished`,
+including one from an earlier process.
 
 ### `GET /api/v1/runs/{run_id}/events`
 

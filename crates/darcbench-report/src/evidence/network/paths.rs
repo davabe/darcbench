@@ -85,7 +85,7 @@ fn download(module: &ModuleResult, key: &str) -> Paths {
 pub fn measured_network_paths(module: &ModuleResult) -> BTreeMap<&'static str, Paths> {
     let mut paths = BTreeMap::new();
     if module.module.id.as_str() != "network.transfer"
-        || !matches!(module.module.version.as_str(), "3.0.0" | "4.0.0")
+        || !matches!(module.module.version.as_str(), "3.0.0" | "4.0.0" | "4.0.1")
     {
         return paths;
     }

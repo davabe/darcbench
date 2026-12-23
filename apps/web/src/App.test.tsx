@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import type { AgentMeta, PreflightCompleted, ProfileInfo } from './types';
-import { preflightCompleted, runCreated, telemetry } from './test/events';
+import { preflightCompleted, runCompleted, runCreated, telemetry } from './test/events';
 import fallbackHtml from '../../../crates/darcbench-agent/ui/fallback.html?raw';
 import fallbackJs from '../../../crates/darcbench-agent/ui/fallback.js?raw';
 
@@ -28,7 +28,7 @@ function json(body: unknown, status = 200) {
 }
 
 /** The agent, as far as the dashboard's startup can see it. */
-function agent({ sessionStatus = 200, active = false, inventory = null as object | null,
+function agent({ sessionStatus = 200, active = false, activeProfile = 'quick', inventory = null as object | null,
   capacity = undefined as object | undefined,
   preview = preflightCompleted(0) as PreflightCompleted,
   startStatus = 202, previewStatus = 200 } = {}) {
@@ -52,7 +52,7 @@ function agent({ sessionStatus = 200, active = false, inventory = null as object
           return startStatus === 202 ? json({ run_id: runCreated(0).run_id }, startStatus)
             : json({ message: 'Already running' }, startStatus);
         }
-        return json({ runs: active ? [{ run_id: runCreated(0).run_id, state: 'running', profile: 'quick' }] : [] });
+        return json({ runs: active ? [{ run_id: runCreated(0).run_id, state: 'running', profile: activeProfile }] : [] });
       default:
         return json({ code: 'not_found', message: path }, 404);
     }
@@ -181,6 +181,7 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
   async function setup(options: Parameters<typeof agent>[0], token = true) {
     streams = [];
     vi.stubGlobal('EventSource', class extends EventTarget {
+      static CLOSED = 2;
       constructor(url: string) {
         super();
         stream = this;
@@ -313,5 +314,46 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
     expect(start().disabled).toBe(true);
     expect(button('Cancel').disabled).toBe(!token);
     if (!token) expect(doc.body.textContent).toContain('Read-only session');
+  });
+
+  it('renews an expired session once before replaying a closed stream', async () => {
+    await setup({ active: true });
+    await waitFor(() => expect(streams).toHaveLength(1));
+    const sessions = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/session')).length;
+    expect(sessions()).toBe(1);
+    for (let refusal = 0; refusal < 2; refusal++) {
+      const source = stream as EventTarget & { readyState: number; onerror: () => void };
+      source.readyState = 2;
+      await act(async () => source.onerror());
+      await act(async () => {});
+    }
+    await waitFor(() => expect(streams).toHaveLength(2));
+    expect(sessions()).toBe(2);
+    await waitFor(() => expect(doc.body.textContent).toContain('disconnected'));
+  });
+});
+
+describe('joining a run the picker cannot offer', () => {
+  it('returns to an available profile when it ends', async () => {
+    let source!: EventTarget;
+    vi.stubGlobal('EventSource', class extends EventTarget {
+      constructor() {
+        super();
+        source = this;
+      }
+      close() {}
+    });
+    window.history.replaceState({}, '', '/#token=secret');
+    vi.stubGlobal('fetch', agent({ active: true, activeProfile: 'custom' }));
+    await renderApp();
+    const picker = await screen.findByLabelText<HTMLSelectElement>('Profile');
+    await waitFor(() => expect(picker.value).toBe('custom'));
+
+    act(() => {
+      const event = runCompleted(0);
+      source.dispatchEvent(new MessageEvent(event.type, { data: JSON.stringify(event) }));
+    });
+    await waitFor(() => expect(picker.value).toBe('standard'));
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Check preflight' }).disabled).toBe(false);
   });
 });

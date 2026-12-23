@@ -72,6 +72,22 @@ Serialization omits absent margins and false coverage flags. Older
 snapshots lacking both fields deserialize to those defaults and preserve
 their original field set when serialized again.
 
+### Correction for k10temp channels
+
+The rule above selected `Tdie` only at `temp2`. The channel number depends
+on the kernel. Linux 4.18 to 5.6 exposed Tdie as `temp1` and Tctl as
+`temp2`. Linux 5.7 swapped them. Since
+[Linux 5.15](https://github.com/torvalds/linux/blob/v5.15/drivers/hwmon/k10temp.c)
+the driver creates the Tdie channel only for the few Ryzen and Threadripper
+models with a fixed Tctl offset. On all other Zen processors the original
+rule therefore found no sensor.
+
+Both implementations now select `Tdie` by its label at any channel number.
+Without a Tdie channel they read `temp1` when its label is `Tctl`. On those
+models Tctl has no offset, so it serves as the absolute temperature. It
+remains a control value: a `temp1_crit` file is ignored, the margin stays
+absent and `cpu_critical_margin_partial` is true.
+
 ## Verification and limits
 
 The `telemetry::tests::hwmon` fixtures use temporary directories. They cover
@@ -102,7 +118,8 @@ The fallback accepts only fully online, single-die-per-package topologies.
 Both implementations group logical CPUs by physical package and core,
 verify each SMT sibling set, and compare the multiset of sorted core IDs
 per package with the one exposed by distinct coretemp devices. IDs may be
-sparse. The channel stem must agree with the core label. Device order never
+sparse. The label alone identifies the core, because some driver versions
+number channels in discovery order instead of by core ID. Device order never
 identifies a socket. When two packages have the same core IDs this check
 cannot establish which device belongs to which physical socket. Extrema and
 limits are computed per channel and are invariant to that permutation.

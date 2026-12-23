@@ -1,5 +1,7 @@
 //! OS, kernel, virtualization and execution-scope detection.
 
+use std::path::Path;
+
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{parse_kv, read_file, Gap, Sensitive};
@@ -94,6 +96,7 @@ pub struct Platform {
     /// list means no visible limit. Older or unresolved inventories omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_cpu_budgets: Option<Vec<crate::cpu::CpuBudget>>,
+    /// Tightest visible hard limit or v2 `memory.high` threshold.
     pub cgroup_mem_limit_bytes: Option<u64>,
     /// Controller discovery or a limit read failed. No workload may budget
     /// against host memory alone in this case. Older inventories omit it.
@@ -258,27 +261,38 @@ fn memory_within_limits(host: u64, limit: Option<u64>, remaining: Option<u64>) -
         _ => 0,
     }
 }
-/// Detects execution scope without shelling out.
-///
-/// Evidence is collected and returned rather than reduced to a bare verdict,
-/// because "this is a VM" is a claim a reader may reasonably want to check.
-fn detect_scope(
-    vendor: Option<&str>,
-    product: Option<&str>,
-) -> (Scope, Option<String>, Option<String>, Vec<String>) {
-    let mut evidence = Vec::new();
-    let mut container_runtime = None;
 
-    // --- container -------------------------------------------------------
-    if std::path::Path::new("/.dockerenv").exists() {
+/// Link target of the initial PID namespace. The kernel fixes this inode number
+/// at compile time as `PROC_PID_INIT_INO` (0xEFFFFFFC) in `linux/proc_ns.h`. It
+/// has not changed since Linux 3.8, and `linux/nsfs.h` now exports it to user
+/// space as `PID_NS_INIT_INO`.
+const INITIAL_PID_NAMESPACE: &str = "pid:[4026531836]";
+
+/// Values of `/run/systemd/container` that are safe to report. The container
+/// manager chooses the text, so any other value is reported as unknown.
+const CONTAINER_MANAGERS: &[&str] = &[
+    "docker",
+    "podman",
+    "lxc",
+    "lxc-libvirt",
+    "systemd-nspawn",
+    "oci",
+    "wsl",
+];
+
+/// Names the container runtime, or `unknown` when only isolation is visible.
+fn detect_container(root: &Path, evidence: &mut Vec<String>) -> Option<String> {
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).ok();
+    let mut container_runtime = None;
+    if root.join(".dockerenv").exists() {
         evidence.push("/.dockerenv present".into());
         container_runtime = Some("docker".to_string());
     }
-    if std::path::Path::new("/run/.containerenv").exists() {
+    if root.join("run/.containerenv").exists() {
         evidence.push("/run/.containerenv present".into());
         container_runtime.get_or_insert_with(|| "podman".to_string());
     }
-    if let Some(cgroup) = read_file("/proc/1/cgroup") {
+    if let Some(cgroup) = read("proc/1/cgroup") {
         for (marker, runtime) in [
             ("docker", "docker"),
             ("containerd", "containerd"),
@@ -291,12 +305,41 @@ fn detect_scope(
             }
         }
     }
-    if let Some(env) = read_file("/proc/1/environ") {
+    if let Some(env) = read("proc/1/environ") {
         if env.contains("container=lxc") {
             evidence.push("pid 1 environment declares container=lxc".into());
             container_runtime.get_or_insert_with(|| "lxc".to_string());
         }
     }
+    // Only root can read the environment of pid 1, and cgroup namespaces hide
+    // the names above. Every user can read the next two.
+    if let Some(manager) = read("run/systemd/container") {
+        evidence.push("/run/systemd/container present".into());
+        let manager = manager.trim();
+        let known = CONTAINER_MANAGERS.contains(&manager);
+        container_runtime
+            .get_or_insert_with(|| if known { manager } else { "unknown" }.to_string());
+    }
+    // An unreadable link proves nothing and leaves the verdict unchanged.
+    if std::fs::read_link(root.join("proc/self/ns/pid"))
+        .is_ok_and(|link| link != Path::new(INITIAL_PID_NAMESPACE))
+    {
+        evidence.push("not in the initial PID namespace".into());
+        container_runtime.get_or_insert_with(|| "unknown".to_string());
+    }
+    container_runtime
+}
+
+/// Detects execution scope without shelling out.
+///
+/// Evidence is collected and returned rather than reduced to a bare verdict,
+/// because "this is a VM" is a claim a reader may reasonably want to check.
+fn detect_scope(
+    vendor: Option<&str>,
+    product: Option<&str>,
+) -> (Scope, Option<String>, Option<String>, Vec<String>) {
+    let mut evidence = Vec::new();
+    let container_runtime = detect_container(Path::new("/"), &mut evidence);
 
     // --- hypervisor ------------------------------------------------------
     let guest_flag = read_file("/proc/cpuinfo").is_some_and(|raw| {
@@ -573,6 +616,36 @@ mod tests {
                 !evidence.is_empty(),
                 "a non-Unknown scope must cite evidence"
             );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_unprivileged_process_can_recognise_its_container() {
+        let root =
+            std::env::temp_dir().join(darcbench_protocol::RunId::try_new().unwrap().as_str());
+        for (namespace, manager, expected) in [
+            (Some(INITIAL_PID_NAMESPACE), None, None),
+            // An unreadable link is not evidence of isolation.
+            (None, None, None),
+            (Some("pid:[4026532281]"), None, Some("unknown")),
+            (Some("pid:[4026532281]"), Some("lxc\n"), Some("lxc")),
+            (None, Some("private-name"), Some("unknown")),
+        ] {
+            std::fs::create_dir_all(root.join("proc/self/ns")).unwrap();
+            std::fs::create_dir_all(root.join("run/systemd")).unwrap();
+            if let Some(target) = namespace {
+                std::os::unix::fs::symlink(target, root.join("proc/self/ns/pid")).unwrap();
+            }
+            if let Some(name) = manager {
+                std::fs::write(root.join("run/systemd/container"), name).unwrap();
+            }
+            let mut evidence = Vec::new();
+            let runtime = detect_container(&root, &mut evidence);
+            assert_eq!(runtime.as_deref(), expected, "{namespace:?} {manager:?}");
+            assert_eq!(evidence.is_empty(), expected.is_none());
+            assert!(!format!("{evidence:?}").contains("private-name"));
+            std::fs::remove_dir_all(&root).unwrap();
         }
     }
 

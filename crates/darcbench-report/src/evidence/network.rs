@@ -157,7 +157,7 @@ pub(super) fn matches_prefix(
 ) -> bool {
     let policy = match module.module.version.as_str() {
         "3.0.0" => Policy::V3,
-        "4.0.0" => Policy::V4,
+        "4.0.0" | "4.0.1" => Policy::V4,
         _ => return false,
     };
     let (warm, measured, _) = super::schedule(workload);
@@ -297,7 +297,7 @@ pub(super) fn check(module: &ModuleResult, workload: super::Profile) -> Result<(
     let ctx = &module.context;
     let policy = match module.module.version.as_str() {
         "3.0.0" => Policy::V3,
-        "4.0.0" => Policy::V4,
+        "4.0.0" | "4.0.1" => Policy::V4,
         _ => return Err((CONNECT, "module.version")),
     };
     check_paths(module, policy)?;

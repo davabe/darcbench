@@ -529,7 +529,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 _ => KEYS,
             }
         }
-        ("network.transfer", "3.0.0" | "4.0.0") => &[
+        ("network.transfer", "3.0.0" | "4.0.0" | "4.0.1") => &[
             "module.version",
             "agent.build_target",
             "endpoints",
@@ -557,7 +557,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "node.v8",
             "node.jitless",
         ],
-        ("node.runtime", "3.0.0" | "3.0.1") => &[
+        ("node.runtime", "3.0.0" | "3.0.1" | "4.0.0") => &[
             "module.version",
             "agent.build_target",
             "node.version",
@@ -582,7 +582,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "php.zts",
             "startup_wait_method",
         ],
-        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1") => &[
+        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2") => &[
             "module.version",
             "agent.build_target",
             "connections",
@@ -631,6 +631,15 @@ fn requires_workload_profile(id: &str, version: &str) -> bool {
 pub(crate) fn could_finish_endurance(minutes: u32, cycles: usize, upper_ms: u64) -> bool {
     let n = cycles as u128;
     n >= 2 && (u128::from(upper_ms) + 1) * (n + 1) > u128::from(minutes) * 60_000 * n
+}
+
+/// Whether the run says that it completed because the writes it announced
+/// were spent. This excuses the target above, so the event log has to agree:
+/// `check_storage_budget` replays the allowance and finds no room for a pass.
+pub(crate) fn completed_at_write_allowance(run: &crate::bundle::RunRecord) -> bool {
+    run.state == darcbench_protocol::RunState::Completed
+        && run.stopped_because.as_deref() == Some(crate::bundle::WRITE_ALLOWANCE_SPENT)
+        && run.modules.iter().any(|m| m.id.as_str() == "storage.mixed")
 }
 
 /// An interruption can race with dispatch between opening a telemetry
@@ -798,6 +807,7 @@ fn check_plan(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
         return Err(mismatch(0, "telemetry"));
     }
     if complete
+        && !completed_at_write_allowance(run)
         && run
             .cycle_target_minutes
             .is_some_and(|minutes| !could_finish_endurance(minutes, cycles, run.duration_ms))
@@ -917,7 +927,9 @@ fn check(
             }
             counts.sampled_metrics += 1;
         }
-        if (id, version) == ("network.transfer", "4.0.0") && !network::partial_consistent(module) {
+        if matches!((id, version), ("network.transfer", "4.0.0" | "4.0.1"))
+            && !network::partial_consistent(module)
+        {
             return Err(InconsistentMetric {
                 module_index,
                 metric_index: 0,
@@ -971,7 +983,7 @@ fn check(
                 memory::check(module, module_index, inventory, workload)?;
                 Ok(())
             }
-            ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1")
+            ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2")
             | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
                 io_validation::check(module, profile, workload_profile)
             }
@@ -985,7 +997,9 @@ fn check(
                 };
                 contracts::check(module, module_index, workload, rules)?;
                 match (id, version) {
-                    ("network.transfer", "3.0.0" | "4.0.0") => network::check(module, workload),
+                    ("network.transfer", "3.0.0" | "4.0.0" | "4.0.1") => {
+                        network::check(module, workload)
+                    }
                     ("database.oltp", "2.0.0" | "2.1.0") => oltp::check(module),
                     ("wordpress.site", "2.0.0" | "2.0.1") => wordpress::check(module),
                     _ => Ok(()),
@@ -1165,7 +1179,7 @@ mod contracts {
                     ("health.to_serving", "ms", Lower, Duration(5)),
                 ]
             }
-            ("network.transfer", "3.0.0" | "4.0.0") => &[
+            ("network.transfer", "3.0.0" | "4.0.0" | "4.0.1") => &[
                 ("dns_resolve.mean", "ms", Lower, Network),
                 ("tcp_connect.mean", "ms", Lower, Network),
                 ("tcp_connect.jitter", "ms", Lower, Jitter),
@@ -1174,7 +1188,7 @@ mod contracts {
                 ("download.single", "Mbit/s", Higher, Network),
                 ("download.multi", "Mbit/s", Higher, Network),
             ],
-            ("node.runtime", "1.0.1" | "2.0.0" | "3.0.0" | "3.0.1") => &[
+            ("node.runtime", "1.0.1" | "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0") => &[
                 ("json.stringify", "ops/s", Higher, Runtime),
                 ("json.parse", "ops/s", Higher, Runtime),
                 ("ssr.render", "ops/s", Higher, Runtime),
@@ -1257,7 +1271,10 @@ mod contracts {
         !matches!(
             (key, module.module.version.as_str()),
             ("startup.cold", _)
-                | ("async.fileio" | "module.load", "2.0.0" | "3.0.0" | "3.0.1")
+                | (
+                    "async.fileio" | "module.load",
+                    "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0"
+                )
                 | (
                     "hash.password",
                     "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1"
@@ -1327,7 +1344,7 @@ mod contracts {
                 ("hash.password", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1") => {
                     ("bcrypt_cost", 8, "bcrypt_check", 60 + 256 * 48 + 56)
                 }
-                ("module.load", "2.0.0" | "3.0.0" | "3.0.1") => {
+                ("module.load", "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0") => {
                     ("module_tree_size", 64, "module_load_check", 64 * 48)
                 }
                 _ => return true,
@@ -1612,7 +1629,7 @@ mod contracts {
         }
         if matches!(
             (id, version),
-            ("node.runtime", "3.0.0" | "3.0.1") | ("php.runtime", "2.0.0" | "2.0.1")
+            ("node.runtime", "3.0.0" | "3.0.1" | "4.0.0") | ("php.runtime", "2.0.0" | "2.0.1")
         ) {
             let valid = match module
                 .context
@@ -1628,8 +1645,10 @@ mod contracts {
                 return Err(issue(0, "context.startup_wait_method"));
             }
         }
-        if matches!((id, version), ("node.runtime", "2.0.0" | "3.0.0" | "3.0.1"))
-            && !node_file_budget(module, workload)
+        if matches!(
+            (id, version),
+            ("node.runtime", "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0")
+        ) && !node_file_budget(module, workload)
         {
             return Err(issue(0, "context.async_fileio"));
         }
@@ -2352,8 +2371,8 @@ pub(crate) mod contract_tests {
             }
             "web.static" => {
                 let mut m = clock_web_fixture();
-                m.module.version = "2.1.1".into();
-                m.context.insert("workload_version".into(), json!("2.1.1"));
+                m.module.version = "2.1.2".into();
+                m.context.insert("workload_version".into(), json!("2.1.2"));
                 return m;
             }
             "storage.mixed" => return io_tests::bound_storage_at(100, "3.1.3"),
@@ -2364,7 +2383,7 @@ pub(crate) mod contract_tests {
             match id {
                 "database.cache" => "2.0.0",
                 "php.runtime" => "2.0.1",
-                "node.runtime" => "3.0.1",
+                "node.runtime" => "4.0.0",
                 _ => "1.0.1",
             },
         );
@@ -3243,10 +3262,11 @@ pub(crate) mod contract_tests {
     }
 
     #[test]
-    fn live_cpu_accounting_preserves_all_runtime_measurement_contracts() {
+    fn runtime_versions_share_one_measurement_contract() {
         for (id, before, after) in [
             ("php.runtime", "2.0.0", "2.0.1"),
             ("node.runtime", "3.0.0", "3.0.1"),
+            ("node.runtime", "3.0.1", "4.0.0"),
         ] {
             assert!(comparability_keys(id, after).is_some());
             assert_eq!(
@@ -3265,6 +3285,26 @@ pub(crate) mod contract_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_patch_version_is_read_like_the_one_before() {
+        for (id, before, after, next) in [
+            ("network.transfer", "4.0.0", "4.0.1", "4.0.2"),
+            ("web.static", "2.1.1", "2.1.2", "2.1.3"),
+        ] {
+            let keys = |version| comparability_keys(id, version);
+            assert!(keys(after).is_some());
+            assert_eq!(keys(after), keys(before));
+            // An unlisted version is reported as unknown, never verified by guess.
+            assert_eq!(keys(next), None);
+        }
+        let names = |version| {
+            let rules = rules("network.transfer", version).unwrap();
+            rules.iter().map(|rule| rule.0).collect::<Vec<_>>()
+        };
+        assert_eq!(names("4.0.1"), names("4.0.0"));
+        assert!(rules("network.transfer", "4.0.2").is_none());
     }
 
     #[test]
@@ -3481,6 +3521,23 @@ pub(crate) mod io_tests {
             check_plan(&b).unwrap();
         }
         b.run.state = RunState::Completed;
+        // Spending the announced writes ends a run before its target. Only
+        // that exact reason counts, and only for a plan that writes.
+        for (reason, storage, accepted) in [
+            (crate::bundle::WRITE_ALLOWANCE_SPENT, true, true),
+            (crate::bundle::WRITE_ALLOWANCE_SPENT, false, false),
+            ("The operator had seen enough.", true, false),
+        ] {
+            let mut early = b.clone();
+            early.run.stopped_because = Some(reason.into());
+            if !storage {
+                let writes = |id: &darcbench_protocol::ModuleId| id.as_str() == "storage.mixed";
+                early.run.modules.retain(|m| !writes(&m.id));
+                early.modules.retain(|m| !writes(&m.module.id));
+            }
+            let field = check_plan(&early).err().map(|error| error.field);
+            assert_eq!(field, (!accepted).then_some("run.duration_ms"), "{reason}");
+        }
         b.run.duration_ms = u64::MAX;
         check_plan(&b).unwrap();
         let mut three = endurance_bundle(3);
@@ -4669,9 +4726,15 @@ pub(crate) mod io_tests {
 
     #[test]
     fn current_web_contract_withholds_only_the_unresolved_latency_series() {
+        for version in ["2.1.1", "2.1.2"] {
+            web_contract_withholds_only_the_unresolved_latency_series(version);
+        }
+    }
+
+    fn web_contract_withholds_only_the_unresolved_latency_series(version: &str) {
         let mut m = clock_web_fixture();
-        m.module.version = "2.1.1".into();
-        m.context.insert("workload_version".into(), json!("2.1.1"));
+        m.module.version = version.into();
+        m.context.insert("workload_version".into(), json!(version));
         inspect(&m).unwrap();
         for i in 0..2 {
             let row = &mut m.context.get_mut("latency_attempts").unwrap()[i];

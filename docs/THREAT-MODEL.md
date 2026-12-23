@@ -2,7 +2,7 @@
 
 This analysis uses STRIDE and the trust boundaries in
 [the architecture](ARCHITECTURE.md). It describes the implementation prepared
-for the local `0.3.0-rc.1` candidate. References to code and tests explain
+for the local `0.3.0-rc.2` candidate. References to code and tests explain
 how to inspect a control. They imply no external audit, approval, deployment
 or execution of a release workflow.
 
@@ -74,8 +74,9 @@ Preflight, starting and cancelling a run require the access token in
 grants read access. The agent emits no CORS permission headers.
 
 `POST /api/v1/session` accepts authenticated readers. It sets
-`darcbench_session` to a separate random secret generated for this server
-process. The server rejects that value as a mutation bearer. Browser
+`darcbench_session_<id>` to a separate random secret generated for this server
+process. The identifier is a truncated hash of that secret. It keeps agents
+on different ports of one host from replacing each other's cookie. The server rejects that value as a mutation bearer. Browser
 `EventSource` uses the cookie to read progress. The cookie has `HttpOnly`,
 `SameSite=Strict` and `Max-Age=86400`. Restarting the server invalidates
 the session secret. All readers of one process share it.
@@ -291,8 +292,9 @@ reservations expire after 24 hours. The logical quota excludes orphaned
 files, temporary copies, backups and database overhead. The API limits
 concurrent handlers, request time and per-credential request rates.
 
-Local publication uses a create-only staging file and hard link before
-committing the database row. Retry and worker reads require an owned,
+Local publication uses a create-only staging file and an exclusive rename
+before committing the database row. A client that disconnects after sending
+an upload cannot interrupt it halfway. Retry and worker reads require an owned,
 private, singly linked regular file of the expected size. A missing or
 damaged object is quarantined for restoration and explicit retry. Back
 up the database and object root together. A different valid directory can
@@ -404,7 +406,7 @@ the official total.
 
 Ordinary HTTP workloads target fixtures created by the harness. The network
 module uses [compiled measurement APIs](BENCHMARK-METHODOLOGY.md#network).
-Network 4.0.0 accepts no URL or target parameter. It requests at most
+Network 4.0.1 accepts no URL or target parameter. It requests at most
 70 downloads per run, paces each group, follows no redirect and stops
 after a rejected HTTP status. In-flight requests can have reached the
 service before the rejection. The 512 MiB allowance covers HTTP response
@@ -427,9 +429,12 @@ through a trusted channel.
 An external target binds a specific interface and requires a session
 credential. It refuses wildcard addresses. The origin checks the token
 before serving objects, bounds concurrent connections and enforces request
-header deadlines. The target limits session lifetime to 30 seconds through
-four hours. The generator checks a fresh proof of the ticket at the object
-listener before each phase. Object requests and control reports use
+header deadlines. Over TLS a deadline also covers the handshake and each
+response, however slowly the peer moves bytes. The control listener serves
+one peer at a time and gives it three seconds to present the token. The
+target limits session lifetime to 30 seconds through four hours. The
+generator checks a fresh proof of the ticket at the object listener before
+each phase. Object requests and control reports use
 different credentials derived from the ticket. Plain HTTP exposes those
 credentials on their respective channels. Use TLS or a trusted private
 network and protect ticket output from logs and shell history.

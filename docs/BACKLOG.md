@@ -71,9 +71,9 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       [live supervised interpreters](experiments/2026-12-15-interpreter-cpu.md).
       Compare process and cgroup accounting with known membership and
       preserve gaps during handover before changing the guard.
-- [ ] Detect namespaced `/proc` directly. The load guard already detects
-      container scope and limits narrower than the visible CPU count.
-      A container with no marker or quota may still read host totals.
+- [x] Detect namespaced `/proc` directly. A process outside the initial PID
+      namespace is in container scope, with or without a marker or a quota,
+      and the load guard does not read host totals as its own.
 - [ ] The load ceiling's thresholds are a share of the whole machine, so 10%
       means 6.4 cores on a 64-core host and 0.2 on a 2-vCPU VPS - a ~30x spread
       in operational meaning across the fleet this tool targets. A share is the
@@ -156,6 +156,24 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 - [ ] Optional fio adapter for `storage.mixed`, as a cross-check against the
       native implementation and as a route to io_uring queue depths. See the
       Phase 2 note in [ROADMAP.md](ROADMAP.md) for why native came first.
+- [ ] **Keep `database.oltp` results when its tmpfs fills.** PostgreSQL data
+      and WAL share a 512 MiB tmpfs. By estimate, not measurement, the scale 10
+      dataset takes about 324 MiB and default settings can retain about
+      528 MiB of WAL before a size-triggered checkpoint. A host sustaining
+      roughly 14,000 read-write transactions per second for the 20 s phase
+      could run out of space. `run_phase` then returns an error and the whole
+      module is lost, including the `read.tps` already measured.
+      Reproduce it on a fast host with a container runtime first. Then choose
+      between a larger tmpfs, which raises the declared memory budget, and a
+      lower `max_wal_size`, which changes the measured work and needs a major
+      version. Separately, stop at the first failed phase, keep the earlier
+      metrics and withhold the rest with a warning that carries the first
+      error line. Never measure later phases on a server that has just
+      recovered from a crash.
+- [ ] The last calibration probe of `storage.mixed` can be cut to a few
+      operations when it meets the write limit. The repetition length is then
+      extrapolated from a very short interval. Set a minimum probe size with
+      the next change that already needs a new workload version.
 - [ ] `storage.mixed` reaches queue depth with one thread per outstanding
       operation. `io_uring` would be cheaper and would let depths above ~32 be
       measured without the scheduler dominating, but needs either `unsafe` or a
@@ -180,12 +198,11 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       is no live stream to join once the process that ran it has exited - and
       it parses strictly, so an undecodable record is reported as
       `event_log_unreadable` rather than silently shortening the replay.
-      `cancel` still returns 404: a finished run cannot be cancelled.
+      `cancel` answers `run_finished`, whichever process ran it.
 - [ ] `darcbench status` / `cancel` against a *running* agent over a Unix socket.
-- [ ] Stale-run detection on startup. Crash *recovery* is now partly covered:
-      `reconcile` reindexes bundles written by a process that died, and ignores
-      run directories with no bundle. What is missing is noticing that such a
-      directory belongs to a run that was interrupted, and saying so.
+- [x] Interrupted runs are named by `status` and at `serve` startup, with
+      the stage reached and the paths left behind. A run in progress in
+      another process is never mistaken for one.
 - [x] ~~Watchdog: max runtime, load ceiling, thermal guard, transfer ceiling.~~
 - [x] Preview the selected plan and resource estimates with `doctor`.
       Runtime checks still apply when the actual workload starts.
@@ -250,8 +267,10 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       `run.completed`, and that cancelling a finished run is still refused.
 - [ ] Root vs non-root test matrix.
 - [x] Add a native arm64 CI job for the Linux candidate archive.
-- [ ] Slow-SSE-client test with a deliberately throttled consumer.
-- [ ] Tampered-bundle corpus as a fixture set.
+- [x] Slow-SSE-client test with a consumer that stops reading.
+- [x] Tampered bundles. Rather than stored fixtures, a test edits every
+      kind of value in the published corpus and requires each edit to be
+      rejected. `DARCBENCH_HOSTILE_STRIDE=1` tries all 146,517.
 - [ ] Coverage measurement (`cargo-llvm-cov`).
 - [ ] Collect [repeated CPU and memory measurements](FIELD-STUDY.md)
       from at least five distinct physical machines, separating the
@@ -278,7 +297,7 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 ## Documentation
 
 - [ ] OpenAPI document generated from the router rather than hand-written.
-- [ ] A worked "how to read a DARCBench report" guide for non-specialists.
+- [x] [How to read a report](READING-A-REPORT.md), for non-specialists.
 - [ ] Provider/plan taxonomy specification.
 - [ ] Public methodology page suitable for citation.
 

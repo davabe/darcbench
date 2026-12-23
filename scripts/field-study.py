@@ -19,7 +19,7 @@ import sys
 import time
 from typing import NamedTuple
 
-VERSION = "0.3.0-rc.1"
+VERSION = "0.3.0-rc.2"
 MODEL = "dbs/0.2.0-dev"
 WORKLOADS = {"cpu.mixed": ("1.2.1", 10), "memory.bandwidth": ("4.0.0", 13)}
 PLAN = ["--profile", "standard", "--modules", ",".join(WORKLOADS)]
@@ -155,6 +155,11 @@ def critical_limit(path):
     return int(raw)
 
 
+def paired_limit(path, label):
+    # Tctl is a cooling control value. No limit applies to it as a temperature.
+    return None if label == "Tctl" else critical_limit(path)
+
+
 def cpu_list(path):
     ids = []
     for token in path.read_text().strip().split(","):
@@ -210,11 +215,13 @@ def core_monitors(root):
             match = re.fullmatch(r"Core ([0-9]+)", text)
             require(match, "Unexpected coretemp label")
             core = int(match[1])
-            require(core not in ids and label.name == f"temp{core+2}_label", "Invalid core index")
+            # Drivers number channels by core ID or by discovery order.
+            require(core not in ids, "Duplicate core label")
             ids.append(core)
-            path = folder / f"temp{core+2}_input"
+            stem = label.name.removesuffix("label")
+            path = folder / f"{stem}input"
             critical = critical_limit(path)
-            maximum = int((folder / f"temp{core+2}_max").read_text())
+            maximum = int((folder / f"{stem}max").read_text())
             require(critical is not None and 0 < maximum <= critical, "Invalid core sensor limits")
             identity = ((folder / "name", "coretemp"), (label, text))
             sensors.append(Sensor(path, identity, critical, maximum, (root, device, layout)))
@@ -231,14 +238,19 @@ def monitors(root=Path("/sys/class")):
         driver = optional_read(name)
         if driver not in {"coretemp", "k10temp", "zenpower"}:
             continue
-        for label in sorted(folder.glob("temp*_label")):
-            sensor = label.read_text().strip()
-            if ((driver == "coretemp" and label.name == "temp1_label"
-                 and re.fullmatch(r"Package id [0-9]+", sensor))
-                    or (driver == "k10temp" and label.name == "temp2_label" and sensor == "Tdie")
-                    or (driver == "zenpower" and sensor == "Tdie")):
-                path = label.with_name(label.name.removesuffix("label") + "input")
-                sensors.append(Sensor(path, ((name, driver), (label, sensor)), critical_limit(path)))
+        labels = {p: p.read_text().strip() for p in sorted(folder.glob("temp*_label"))}
+        if driver == "coretemp":
+            chosen = [p for p, text in labels.items() if p.name == "temp1_label"
+                      and re.fullmatch(r"Package id [0-9]+", text)]
+        else:
+            chosen = [p for p, text in labels.items() if text == "Tdie"]
+        if driver == "k10temp" and not chosen:
+            # Recent kernels omit Tdie when Tctl has no offset.
+            chosen = [p for p, text in labels.items() if p.name == "temp1_label" and text == "Tctl"]
+        for label in chosen:
+            path = label.with_name(label.name.removesuffix("label") + "input")
+            sensors.append(Sensor(path, ((name, driver), (label, labels[label])),
+                                  paired_limit(path, labels[label])))
     for zone in sorted((root / "thermal").glob("thermal_zone*")):
         kind = zone / "type"
         value = kind.read_text().strip()
@@ -267,7 +279,7 @@ def observe(sensors):
             for suffix, expected in (("fault", "0"), ("enable", "1")):
                 flag = optional_read(path.with_name(prefix + suffix))
                 require(flag is None or flag == expected, "CPU sensor disabled or faulty")
-            require(critical_limit(path) == critical, "CPU critical limit changed")
+            require(paired_limit(path, identity[-1][1]) == critical, "CPU critical limit changed")
             if maximum is not None:
                 status = path.with_name(prefix + "crit_alarm").read_text().strip()
                 require(status in {"0", "1"}, "Invalid core critical alarm")

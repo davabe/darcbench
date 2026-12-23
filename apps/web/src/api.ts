@@ -72,6 +72,22 @@ export const api = {
     await request(`${API}/session`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
   },
 
+  /**
+   * Exchanges the bearer still held in memory for a fresh cookie.
+   *
+   * The cookie outlives neither a day nor an agent restart, and the stream has
+   * no other credential. False without a bearer: a read-only page cannot renew.
+   */
+  async renewSession(): Promise<boolean> {
+    if (!bearer) return false;
+    try {
+      await api.openSession(bearer);
+      return true;
+    } catch {
+      return false;
+    }
+  },
+
   meta(): Promise<AgentMeta> {
     return request<AgentMeta>(`${API}/meta`);
   },

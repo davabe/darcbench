@@ -103,6 +103,11 @@ impl BundleMeta {
     }
 }
 
+/// The [`RunRecord::stopped_because`] of an endurance run that spent the
+/// logical writes its preflight announced. Verifiers compare the exact text.
+pub const WRITE_ALLOWANCE_SPENT: &str = "Endurance stopped before the next storage cycle to keep \
+                                         logical writes within the preflight budget.";
+
 /// The run's own facts.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunRecord {
@@ -128,12 +133,13 @@ pub struct RunRecord {
     /// terminal notifications are outside this digest.
     pub events_digest: String,
     pub event_count: u64,
-    /// Why the watchdog stopped the run early, if it did.
+    /// Why the agent stopped the run early, if it did.
     ///
     /// A run that ends short is `Cancelled` and `Interrupted` either way, and
     /// without this a watchdog abort would be indistinguishable from an
     /// operator pressing stop. The two mean entirely different things to
-    /// whoever reads the result.
+    /// whoever reads the result. The one reason a `Completed` run can carry
+    /// is [`WRITE_ALLOWANCE_SPENT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_because: Option<String>,
     /// Safety guards that could not be enforced on this host, named.
@@ -1923,6 +1929,9 @@ mod tests {
         use darcbench_inventory::redact::{with_legacy_mounts, with_policy, RedactionPolicy};
         let key = AgentKey::generate().expect("keygen");
         let mut bundle = sample_bundle();
+        // The host running the test can have an adapter with a private name.
+        bundle.environment.network.interfaces.clear();
+        bundle.environment.network.primary_interface = None;
         assert!(!bundle.environment.has_private_mount_data());
         bundle
             .environment
@@ -1966,10 +1975,49 @@ mod tests {
     }
 
     #[test]
+    fn a_new_signature_never_covers_an_interface_name_with_a_hardware_address() {
+        use darcbench_inventory::{network::Interface, redact::with_legacy_mounts, Sensitive};
+        let key = AgentKey::generate().expect("keygen");
+        let mut bundle = sample_bundle();
+        let network = &mut bundle.environment.network;
+        network.interfaces = [("enp1s0", 100, "5d"), ("enx001a2b3c4d5e", 2500, "5e")]
+            .map(|(name, speed, last)| Interface {
+                name: name.into(),
+                speed_mbps: Some(speed),
+                mtu: Some(1500),
+                operstate: "up".into(),
+                virtual_device: false,
+                mac: Sensitive::new(format!("00:1a:2b:3c:4d:{last}")),
+            })
+            .into();
+        network.primary_interface = Some("enx001a2b3c4d5e".into());
+        let digest = bundle.environment.performance_digest();
+        // The event stream shows the inventory before it is signed.
+        let streamed = serde_json::to_value(&bundle.environment).expect("event");
+
+        with_legacy_mounts(|| bundle.sign(&key)).expect("sign");
+        assert!(!bundle.environment.has_private_mount_data());
+        let text = with_legacy_mounts(|| serde_json::to_string(&bundle)).expect("bytes");
+        assert!(!text.contains("1a2b3c4d5e") && !text.contains("1a:2b"));
+        let reloaded = Bundle::from_json(text.as_bytes()).expect("read");
+        reloaded.verify_signature().expect("signature");
+        assert_eq!(
+            serde_json::to_value(&reloaded.environment).expect("signed"),
+            streamed
+        );
+        // The digest still finds the speed of the primary link by name.
+        assert_eq!(reloaded.environment.performance_digest(), digest);
+        let mut other = reloaded;
+        other.environment.network.interfaces[1].speed_mbps = Some(100);
+        assert_ne!(other.environment.performance_digest(), digest);
+    }
+
+    #[test]
     fn historical_mounts_reconstruct_original_signed_bytes_only_for_local_verification() {
         use darcbench_inventory::redact::with_legacy_mounts;
         let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/2026-08");
         let mut count = 0;
+        let mut hardware_names = 0;
         for entry in std::fs::read_dir(corpus).expect("corpus") {
             let path = entry.expect("entry").path();
             if path.extension().is_none_or(|ext| ext != "json") {
@@ -1992,12 +2040,28 @@ mod tests {
                 serde_json::from_value(serde_json::to_value(&bundle).expect("redacted"))
                     .expect("public");
             assert!(!public.environment.has_private_mount_data());
+            // Two hosts signed a USB adapter named after its own address.
+            let text = serde_json::to_string(&public).expect("public");
+            for name in original["environment"]["network"]["interfaces"]
+                .as_array()
+                .expect("interfaces")
+                .iter()
+                .filter_map(|i| i["name"].as_str()?.strip_prefix("enx"))
+            {
+                assert!(!text.contains(name));
+                hardware_names += 1;
+            }
+            assert_eq!(
+                public.environment.performance_digest(),
+                bundle.environment.performance_digest()
+            );
             // A redacted copy is no longer the original evidence. Upload and
             // download paths must refuse it instead of advertising its signature.
             assert!(public.verify_signature().is_err());
             count += 1;
         }
         assert_eq!(count, 6);
+        assert_eq!(hardware_names, 2);
     }
 
     #[test]

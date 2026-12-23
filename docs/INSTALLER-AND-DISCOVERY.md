@@ -1,6 +1,6 @@
 # Installation and discovery
 
-This guide covers the local Linux candidate `0.3.0-rc.1`. It has no published
+This guide covers the local Linux candidate `0.3.0-rc.2`. It has no published
 release or tag. The examples use a source checkout. The distribution plan and
 publication checks are in [Release strategy](RELEASE-STRATEGY.md).
 
@@ -100,8 +100,8 @@ For a supervised service use [a private token file](OPERATIONS.md#as-a-systemd-s
 - The dashboard reads `#token=…` from the URL fragment and exchanges it via
   `POST /api/v1/session` using `Authorization: Bearer …`. The fragment stays
   out of the HTTP request target. Keep the URL private even after first use.
-- The distinct `darcbench_session` credential is shared by sessions of one
-  serving process. Its cookie uses `HttpOnly`, `SameSite=Strict`, a maximum
+- The distinct `darcbench_session_<id>` credential is shared by sessions of
+  one serving process. The identifier differs between processes. Its cookie uses `HttpOnly`, `SameSite=Strict`, a maximum
   age of 86400 seconds and a path scoped to the dashboard. It is marked
   `Secure` when the forwarded client scheme is HTTPS. Restarting the agent
   invalidates the read credential.
@@ -170,8 +170,9 @@ darcbench proxy verify --server nginx
 
 Reload only after the complete configuration passes. Rollback checks the
 recorded destination, expected snippet and backup before restoration.
-The search for remaining includes is bounded and skips links. Check the
-active configuration yourself. `--force` bypasses this search and a dangling
+The search for remaining includes covers the configuration directory and what
+it links to, and rollback refuses if any of it cannot be read. It cannot see
+an include in a file kept elsewhere. Check the active configuration yourself. `--force` bypasses this search and a dangling
 include can break the next reload. If recovery stops, inspect the files and
 receipt before making any further changes.
 

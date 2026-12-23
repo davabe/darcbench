@@ -70,7 +70,7 @@ pub(super) fn runtime_batch(
                 schedule(workload).2 as f64,
             )
         }
-        ("node.runtime", "2.0.0" | "3.0.0" | "3.0.1", "async.fileio") => {
+        ("node.runtime", "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0", "async.fileio") => {
             super::contracts::node_batch(m, workload)
         }
         _ => return Some(RuntimeCalibration::default()),
@@ -88,7 +88,9 @@ pub(crate) fn calibration_floor_ms(m: &ModuleResult, key: &str, workload: Profil
         ("php.runtime" | "node.runtime", _) => {
             return Some(runtime_batch(m, key, workload)?.elapsed_ms);
         }
-        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1") if key == "latency.small_mean" => {
+        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2")
+            if key == "latency.small_mean" =>
+        {
             let probes = m.context.get("latency_probes")?.as_array()?.len();
             let phase = schedule(workload).2.max(300);
             return (1..=5)

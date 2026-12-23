@@ -753,14 +753,14 @@ assert kinds[-1] == 'run.completed', 'replay must end where the log ends, got ' 
 on_disk = sum(1 for _ in open('$RUN_DIR/events.ndjson'))
 assert len(seqs) == on_disk, f'replayed {len(seqs)} of {on_disk} recorded events'
 "
-check "a cancel against a finished run is still refused" \
-  "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H "@$STATE/auth" "$B/api/v1/runs/$RUN_ID/cancel")" "404"
+check "a cancel against a finished run is refused as finished" \
+  "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H "@$STATE/auth" "$B/api/v1/runs/$RUN_ID/cancel")" "409"
 check "an unknown run id is still 404"  "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" "$B/api/v1/runs/run_$(printf '0%.0s' $(seq 32))/bundle")" "404"
 
 check "healthz is unauthenticated"      "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/healthz")" "200"
 check "inventory requires a token"      "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/inventory")" "401"
 curl -q -fsS -o /dev/null -c "$STATE/cookies" -X POST -H "@$STATE/auth" "$B/api/v1/session"
-SESSION=$(awk '$6 == "darcbench_session" {print $7}' "$STATE/cookies")
+SESSION=$(awk '$6 ~ /^darcbench_session_[0-9a-f]+$/ {print $7}' "$STATE/cookies")
 if [[ -n "$SESSION" && "$SESSION" != "$TOKEN" ]]; then ok "session is a separate credential"; else bad "session separation"; fi
 printf 'Authorization: Bearer %s\n' "$SESSION" > "$STATE/session-as-bearer"
 check "cookie auth reads inventory" "$(curl -q -s -o /dev/null -w '%{http_code}' -b "$STATE/cookies" "$B/api/v1/inventory")" "200"
@@ -1082,7 +1082,7 @@ else:
         assert keys == expected, f'expected {expected}, got {keys}'
         import math, os, subprocess
         context=node['context']
-        assert node['module']['version']=='3.0.1' and context['module_tree_size']==64
+        assert node['module']['version']=='4.0.0' and context['module_tree_size']==64
         assert context['startup_wait_method'] in ('pidfd_poll','waitid_250us','mixed')
         check=context['module_load_check']
         assert check['iterations']>0 and check['checksum']==check['iterations']*64*48
@@ -1304,10 +1304,65 @@ fi
 # Wait for a real module start so a fast failure at preflight cannot pass.
 # Only the child we created receives a signal. Each case has its own state.
 if python3 -I - "$BIN" "$STATE" <<'PY'
-import hashlib, json, os, pathlib, select, shutil, signal, subprocess, sys, time
+import hashlib, json, os, pathlib, pty, select, shutil, signal, subprocess, sys, termios, time
 binary, root = sys.argv[1:]
 expected_hash = 'sha256:' + hashlib.sha256(pathlib.Path(binary).read_bytes()).hexdigest()
-for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM), ('pipe', None)):
+command = ['run', '--profile', 'quick', '--modules', 'cpu.mixed']
+
+def cancelled(case, home):
+    bundle, = (home/'runs').glob('run_*/bundle.json')
+    run = json.loads(bundle.read_bytes())
+    assert run['meta']['agent_build_hash'] == expected_hash, case
+    assert run['run']['state'] == 'cancelled' and run['verdict']['state'] == 'invalid'
+    assert [m['status'] for m in run['modules']] == ['cancelled']
+    assert not list((home/'scratch').iterdir())
+    checked = subprocess.run([binary, 'verify', '--json', str(bundle), '--events',
+                              str(bundle.with_name('events.ndjson'))], stdout=subprocess.PIPE, timeout=90)
+    assert checked.returncode == 3
+    result = json.loads(checked.stdout)
+    assert result['signature_valid'] and result['scores_recomputed_match']
+    assert result['evidence']['consistent'] and result['event_log']['consistent']
+    assert result['event_log']['telemetry_recomputed']
+
+# A dropped connection takes the terminal away as well as sending SIGHUP. The
+# dashboard and stderr both live on it, and every write to them now fails.
+home = pathlib.Path(root) / 'terminal'
+child, screen = pty.fork()
+if child == 0:
+    environ = dict(os.environ, DARCBENCH_HOME=str(home), TERM='xterm-256color')
+    for name in ('CI', 'NO_COLOR', 'DARCBENCH_NO_TUI'):
+        environ.pop(name, None)
+    # A new terminal has no size, and the dashboard needs to know one.
+    termios.tcsetwinsize(1, (40, 140))
+    os.execve(binary, [binary, *command], environ)
+try:
+    deadline = time.monotonic() + 90
+    shown = b''
+    while b'\x1b[?1049h' not in shown or not list(home.glob('scratch/*')):
+        assert time.monotonic() < deadline, 'dashboard timeout'
+        if select.select([screen], [], [], 0.1)[0]:
+            chunk = os.read(screen, 65536)
+            if b'\x1b[6n' in chunk:
+                os.write(screen, b'\x1b[1;1R')
+            shown += chunk
+    # Let the module under way report that it has started.
+    settled = time.monotonic() + 2
+    while time.monotonic() < settled:
+        if select.select([screen], [], [], 0.1)[0]:
+            os.read(screen, 65536)
+finally:
+    os.close(screen)
+    deadline = time.monotonic() + 90
+    while (ended := os.waitpid(child, os.WNOHANG))[0] == 0:
+        if time.monotonic() > deadline:
+            os.kill(child, signal.SIGTERM)
+            deadline += 90
+        time.sleep(0.1)
+assert os.WIFEXITED(ended[1]), ('terminal', ended)
+cancelled('terminal', home)
+
+for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM),
+                  ('hangup', signal.SIGHUP), ('pipe', None)):
     home = pathlib.Path(root) / case
     executable = pathlib.Path(binary)
     if case == 'terminate':
@@ -1316,7 +1371,7 @@ for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM), (
         shutil.copyfile(binary, executable)
         executable.chmod(0o700)
     child = subprocess.Popen(
-        [executable, 'run', '--profile', 'quick', '--modules', 'cpu.mixed', '--no-tui'],
+        [executable, *command, '--no-tui'],
         env=dict(os.environ, DARCBENCH_HOME=str(home), NO_COLOR='1'),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
@@ -1346,21 +1401,9 @@ for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM), (
         if child.poll() is None:
             child.terminate()
             child.wait(timeout=90)
-    bundle, = (home/'runs').glob('run_*/bundle.json')
-    run = json.loads(bundle.read_bytes())
-    assert run['meta']['agent_build_hash'] == expected_hash, case
-    assert run['run']['state'] == 'cancelled' and run['verdict']['state'] == 'invalid'
-    assert [m['status'] for m in run['modules']] == ['cancelled']
-    assert not list((home/'scratch').iterdir())
-    checked = subprocess.run([binary, 'verify', '--json', str(bundle), '--events',
-                              str(bundle.with_name('events.ndjson'))], stdout=subprocess.PIPE, timeout=90)
-    assert checked.returncode == 3
-    result = json.loads(checked.stdout)
-    assert result['signature_valid'] and result['scores_recomputed_match']
-    assert result['evidence']['consistent'] and result['event_log']['consistent']
-    assert result['event_log']['telemetry_recomputed']
+    cancelled(case, home)
 PY
-then ok "CLI signals and a closed progress pipe preserve verifiable cancelled runs"
+then ok "Signals, a closed pipe and a lost terminal preserve verifiable cancelled runs"
 else bad "CLI cancellation, output failure or scratch cleanup"; fi
 
 echo

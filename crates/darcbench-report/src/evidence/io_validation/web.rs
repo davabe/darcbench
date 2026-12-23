@@ -173,7 +173,7 @@ pub(in crate::evidence) fn supported(module: &ModuleResult) -> bool {
     module.module.id.as_str() == "web.static"
         && matches!(
             module.module.version.as_str(),
-            "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1"
+            "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2"
         )
 }
 
@@ -258,7 +258,7 @@ pub(super) fn check(plan: &Plan<'_>) -> Result<f64> {
     if ctx.get("tls_resumption").and_then(Value::as_bool) != Some(false) {
         return Err(("", "context.tls_resumption"));
     }
-    if matches!(m.module.version.as_str(), "2.1.0" | "2.1.1")
+    if matches!(m.module.version.as_str(), "2.1.0" | "2.1.1" | "2.1.2")
         && ctx.get("process_cpu_clock").and_then(Value::as_str) != Some("CLOCK_PROCESS_CPUTIME_ID")
     {
         return Err(("", "context.process_cpu_clock"));
@@ -465,7 +465,7 @@ pub(super) fn check(plan: &Plan<'_>) -> Result<f64> {
     }
     for (key, series) in [(MEAN, means), (TAIL, tails)] {
         let usable = series.iter().filter(|s| !s.warmup && s.value > 0.0).count();
-        let unresolved = m.module.version == "2.1.1"
+        let unresolved = matches!(m.module.version.as_str(), "2.1.1" | "2.1.2")
             && unresolved_web_latencies(m).any(|affected| affected == key);
         plan.series(
             key,

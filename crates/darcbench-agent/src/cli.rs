@@ -9,6 +9,44 @@ use clap::{Parser, Subcommand};
 
 use crate::config::DEFAULT_PORT;
 
+/// Print a line of a command's answer.
+///
+/// `println!` panics once the reader has gone, and a release build turns that
+/// into an abort with a core dump, for something as ordinary as `| head`.
+/// There is nobody left to answer, so stop quietly with a failure status.
+macro_rules! outln {
+    () => {
+        $crate::cli::print_line(format_args!(""))
+    };
+    ($($line:tt)+) => {
+        $crate::cli::print_line(format_args!($($line)+))
+    };
+}
+pub(crate) use outln;
+
+/// Print a line beside a command's answer, on stderr.
+///
+/// `eprintln!` panics too when the terminal has gone. What these lines
+/// accompany is already done or still under way, so losing one changes
+/// nothing.
+macro_rules! noteln {
+    ($($line:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($line)*);
+    }};
+}
+pub(crate) use noteln;
+
+pub(crate) fn print_line(line: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    if let Err(error) = writeln!(std::io::stdout(), "{line}") {
+        if error.kind() != std::io::ErrorKind::BrokenPipe {
+            let _ = writeln!(std::io::stderr(), "darcbench: could not print: {error}");
+        }
+        std::process::exit(1);
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "darcbench",
@@ -36,11 +74,20 @@ pub(crate) struct Cli {
     /// instead. The dashboard is already off when output is redirected, under
     /// --json, and under --no-color; this is for a terminal that could show it
     /// but should not spend anything on it.
-    #[arg(long, global = true, env = "DARCBENCH_NO_TUI")]
+    // Same trap as NO_COLOR above: `=1` must not break every command.
+    #[arg(
+        long,
+        global = true,
+        env = "DARCBENCH_NO_TUI",
+        value_parser = clap::builder::FalseyValueParser::new()
+    )]
     pub(crate) no_tui: bool,
 
     /// Override the state directory (agent key, run artifacts).
-    #[arg(long, global = true, env = "DARCBENCH_HOME")]
+    /// DARCBENCH_HOME sets it too.
+    // Read in `config::default_state_dir`, where an empty value means unset.
+    // Clap would reject it before dispatching any command.
+    #[arg(long, global = true)]
     pub(crate) home: Option<std::path::PathBuf>,
 
     /// Log verbosity: error, warn, info, debug, trace.

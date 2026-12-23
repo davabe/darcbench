@@ -31,8 +31,8 @@ fn source(m: &ModuleResult) -> Option<Source> {
             Source::Kernel(Kernel::Memory)
         }
         ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => Source::Storage,
-        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1") => Source::Web,
-        ("network.transfer", "3.0.0" | "4.0.0") => Source::Network,
+        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2") => Source::Web,
+        ("network.transfer", "3.0.0" | "4.0.0" | "4.0.1") => Source::Network,
         (id, version) => Source::Services(contracts::rules(id, version)?),
     })
 }
@@ -537,7 +537,7 @@ mod tests {
         m.status = ModuleStatus::Cancelled;
         m.metrics.clear();
         m.context.clear();
-        for version in ["2.0.0", "3.0.0", "3.0.1"] {
+        for version in ["2.0.0", "3.0.0", "3.0.1", "4.0.0"] {
             m.module.version = version.into();
             events[24].duration_ms = 200.0;
             events[24].value = 40_960.0;
@@ -590,7 +590,7 @@ mod tests {
 
     #[test]
     fn a_stopped_transfer_must_have_room_for_every_completed_payload() {
-        let mut m = result("network.transfer", "4.0.0");
+        let mut m = result("network.transfer", "4.0.1");
         m.status = ModuleStatus::Cancelled;
         let mut samples = Vec::new();
         for (key, unit, value) in [

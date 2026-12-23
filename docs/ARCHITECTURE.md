@@ -1,6 +1,6 @@
 # DARCBench architecture
 
-This document describes the local `0.3.0-rc.1` Linux candidate. The
+This document describes the local `0.3.0-rc.2` Linux candidate. The
 [architecture decision records](adr/README.md) preserve the decisions and
 trade-offs behind earlier phases.
 

@@ -528,7 +528,11 @@ fn check(input: &PreflightInput<'_>, results: ResultsSpace) -> PreflightComplete
                 check: "cpu.governor".into(),
                 severity: Severity::Warning,
                 message: format!(
-                    "CPU frequency governor is `{governor}`, not `performance`. Every workload                      here runs in bursts, so a governor that ramps clocks on demand measures its                      own reaction time along with the hardware - and does so differently on each                      run. Set it with `cpupower frequency-set -g performance` before a result                      you intend to compare."
+                    "CPU frequency governor is `{governor}`, not `performance`. Every workload \
+                     here runs in bursts, so a governor that ramps clocks on demand measures its \
+                     own reaction time along with the hardware - and does so differently on each \
+                     run. Set it with `cpupower frequency-set -g performance` before a result \
+                     you intend to compare."
                 ),
                 blocking: false,
             });

@@ -6,7 +6,7 @@ use super::{
 };
 use axum::http::HeaderMap;
 use darcbench_report::{transfer::transfer_id, Bundle};
-use darcbench_scoring::{CategoryKey, ScoringModel, SCORING_MODEL_VERSION};
+use darcbench_scoring::{CategoryKey, ScoringModel, KNOWN_MODELS, SCORING_MODEL_VERSION};
 use serde_json::{json, Value};
 use std::path::Path;
 use tokio_postgres::{Client, Transaction};
@@ -101,18 +101,28 @@ pub(super) async fn process_round(client: &mut Client, root: &Path) -> anyhow::R
         .await?
     {
         let team: i64 = row.get(0);
+        // Commit before the slow part, and leave rows in use to whoever holds
+        // them. An agent resuming its transfer must not wait for a rescore.
         let tx = client.transaction().await?;
         scope(&tx, team).await?;
         tx.execute(
-            "DELETE FROM uploads WHERE team=$1 AND touched<=statement_timestamp()-interval '24 hours'",
+            "DELETE FROM uploads WHERE (team,agent,transfer) IN (
+                SELECT team,agent,transfer FROM uploads
+                WHERE team=$1 AND touched<=statement_timestamp()-interval '24 hours'
+                FOR UPDATE SKIP LOCKED)",
             &[&team],
         )
         .await?;
+        tx.commit().await?;
+        let tx = client.transaction().await?;
+        scope(&tx, team).await?;
+        // A job for a newer model waits for a worker that has it.
         // One per team per round. A crash rolls back, releasing the pending
         // row to a different worker. Never hold this lock on an HTTP request.
         let Some(next)=tx.query_opt("SELECT j.digest,j.model,r.transfer,r.run_id,r.size
             FROM jobs j JOIN runs r USING(team,digest) WHERE j.team=$1 AND result IS NULL AND failure IS NULL
-            ORDER BY queued LIMIT 1 FOR UPDATE OF j SKIP LOCKED",&[&team]).await? else {
+              AND j.model=ANY($2)
+            ORDER BY queued LIMIT 1 FOR UPDATE OF j SKIP LOCKED",&[&team,&KNOWN_MODELS]).await? else {
             tx.commit().await?;
             continue;
         };

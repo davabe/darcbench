@@ -4,6 +4,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::read_into;
+use crate::storage::is_hidden;
 
 #[derive(Debug, Default)]
 pub(super) struct IoSampler {
@@ -14,11 +15,9 @@ pub(super) struct IoSampler {
 impl IoSampler {
     pub(super) fn sample(&mut self, buffer: &mut String, snapshot: &mut super::TelemetrySnapshot) {
         let disks = read_into("/proc/diskstats", buffer).then_some(buffer.as_str());
-        let disk = self.disks.update(
-            Source::Disks(Path::new("/sys/dev/block")),
-            disks,
-            Instant::now(),
-        );
+        let disk = self
+            .disks
+            .update(Source::Disks(Path::new("/sys")), disks, Instant::now());
         snapshot.disk_unavailable = disk.is_none();
         if let Some([read, written]) = disk {
             snapshot.disk_read_bytes_per_s = read;
@@ -39,6 +38,7 @@ impl IoSampler {
 
 #[derive(Clone, Copy)]
 enum Source<'a> {
+    /// Holds the sysfs root.
     Disks(&'a Path),
     Network,
 }
@@ -152,16 +152,41 @@ impl Window {
 
 /// Exclude partitions and stacked devices, including LVM/RAID layers.
 /// Hidden topology leaves disk telemetry unavailable.
-fn is_leaf(root: &Path, (major, minor): (u32, u32), name: &str) -> Option<bool> {
+fn is_leaf(sys: &Path, (major, minor): (u32, u32), name: &str) -> Option<bool> {
     if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") {
         return Some(false);
     }
-    let node = root.join(format!("{major}:{minor}"));
+    // NVMe multipath stacks a shared disk on hidden paths without recording
+    // slaves. Count the paths. They see every transfer on all kernels, while
+    // the shared disk has no counters before Linux 6.2.
+    let disks = sys.join("block");
+    if is_hidden(&disks.join(name)) {
+        // A hidden disk has no /sys/dev/block entry to inspect.
+        return Some(true);
+    }
+    if name.starts_with("nvme") {
+        for entry in std::fs::read_dir(&disks).ok()? {
+            let entry = entry.ok()?;
+            if entry.file_name().to_str().and_then(shared_disk).as_deref() == Some(name)
+                && is_hidden(&entry.path())
+            {
+                return Some(false);
+            }
+        }
+    }
+    let node = sys.join(format!("dev/block/{major}:{minor}"));
     if node.join("partition").try_exists().ok()? {
         return Some(false);
     }
     let mut children = std::fs::read_dir(node.join("slaves")).ok()?;
     Some(children.next().transpose().ok()?.is_none())
+}
+
+/// `nvme0c1n2` is the path through controller 1 to the shared disk `nvme0n2`.
+fn shared_disk(path: &str) -> Option<String> {
+    let (subsystem, rest) = path.strip_prefix("nvme")?.split_once('c')?;
+    let (_, namespace) = rest.split_once('n')?;
+    Some(format!("nvme{subsystem}n{namespace}"))
 }
 
 #[cfg(test)]
@@ -229,7 +254,8 @@ mod tests {
     fn only_whole_leaf_devices_contribute_sector_deltas() {
         let root =
             std::env::temp_dir().join(darcbench_protocol::RunId::try_new().unwrap().as_str());
-        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir_all(root.join("dev/block")).unwrap();
+        std::fs::create_dir(root.join("block")).unwrap();
         let mut rows = String::new();
         let mut next = String::new();
         for (i, name) in [
@@ -251,7 +277,7 @@ mod tests {
         .iter()
         .enumerate()
         {
-            let path = root.join(format!("8:{i}"));
+            let path = root.join(format!("dev/block/8:{i}"));
             std::fs::create_dir(&path).unwrap();
             if (6..=10).contains(&i) {
                 std::fs::write(path.join("partition"), "1").unwrap();
@@ -274,6 +300,46 @@ mod tests {
         assert_eq!(update(4, &next), None);
         assert_eq!(update(5, &next), Some([0, 0]));
         assert_eq!(update(6, "8 99 sdz 20 30 55 40 3 1 13"), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn hidden_multipath_members_are_counted_instead_of_their_shared_disk() {
+        let root =
+            std::env::temp_dir().join(darcbench_protocol::RunId::try_new().unwrap().as_str());
+        // The kernel gives hidden disks no /sys/dev/block entry.
+        for (node, name) in [("259:0", "nvme0n1"), ("259:3", "nvme1n1")] {
+            std::fs::create_dir_all(root.join(format!("dev/block/{node}/slaves"))).unwrap();
+            std::fs::create_dir_all(root.join("block").join(name)).unwrap();
+            std::fs::write(root.join("block").join(name).join("hidden"), "0").unwrap();
+        }
+        for name in ["nvme0c0n1", "nvme0c1n1"] {
+            std::fs::create_dir_all(root.join("block").join(name)).unwrap();
+            std::fs::write(root.join("block").join(name).join("hidden"), "1").unwrap();
+        }
+        let rows = |shared: u64, paths: [u64; 2], plain: u64| {
+            format!(
+                "259 0 nvme0n1 1 0 {shared} 1 1 0 {shared} 0 0 0 0\n\
+                 259 1 nvme0c0n1 1 0 {} 1 1 0 0 0 0 0 0\n\
+                 259 2 nvme0c1n1 1 0 {} 1 1 0 0 0 0 0 0\n\
+                 259 3 nvme1n1 1 0 {plain} 1 1 0 0 0 0 0 0\n",
+                paths[0], paths[1]
+            )
+        };
+        let t = Instant::now();
+        // The shared disk either stays at zero or repeats the paths' total.
+        for shared in [0, 30] {
+            let mut w = Window::default();
+            let mut update = |s, raw: String| {
+                w.update(Source::Disks(&root), Some(&raw), t + Duration::from_secs(s))
+            };
+            assert_eq!(update(0, rows(0, [0, 0], 0)), None);
+            assert_eq!(
+                update(1, rows(shared, [10, 20], 4)),
+                Some([34 * 512, 0]),
+                "{shared}"
+            );
+        }
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

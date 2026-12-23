@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "network.transfer",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "title": "Network transfer and latency",
   "purpose": "Measure DNS resolution, TCP connect, connect jitter, TLS handshake, time to first byte and single- and multi-stream download throughput against a compile-time allow-list of public measurement endpoints.",
   "category": "network",

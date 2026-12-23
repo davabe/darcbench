@@ -79,7 +79,12 @@ export function useCountUp(target: number | null, allowed: boolean): number | nu
     }
 
     const from = shownRef.current;
-    if (from === target) return;
+    if (from === target) {
+      // The same score again after a gap. Nothing to animate, but the gap
+      // blanked the display.
+      setShown(target);
+      return;
+    }
 
     let frame = 0;
     const start = performance.now();

@@ -4,7 +4,7 @@ This preview is for trusted local operators with a dedicated PostgreSQL
 database and a private directory on one machine. HTTP runs over a Unix
 socket. The service has no TCP listener. Do not expose it via a public proxy.
 The [API contract](openapi.yaml) describes 15 paths. This preview keeps
-history and rescoring private. The local `0.3.0-rc.1` preparation adds no
+history and rescoring private. The local `0.3.0-rc.2` preparation adds no
 public upload route, leaderboard or verification tier.
 
 ## Try it without a production database
@@ -71,7 +71,9 @@ capture, shell tracing, existing files and automatic log collection.
 In a second shell with the same environment run the queue consumer. Omitting
 `--watch` drains available work and exits. Each transaction claims one job
 with `FOR UPDATE SKIP LOCKED`. Interrupting it before commit leaves the job
-pending. A unique key binds each result to a team, canonical digest and model.
+pending. With `--watch`, a database error is logged and the round is retried
+on a fresh connection. A job for a scoring model this build does not know
+stays queued for a worker that does. A unique key binds each result to a team, canonical digest and model.
 
 ```bash
 darcbench-control work --objects "$DARC_STATE/objects" --watch
@@ -253,11 +255,15 @@ Keep exports private. Comparisons show two processed runs under the current
 model. Matching agent or profile flags do not establish comparability.
 The API returns `rankable: false`.
 
-The service publishes mode `0400` files by hard link, removes the staging name
-and syncs the directory before the database commit. A failed commit can
-leave an orphan. Reuse requires identical bytes. Both reuse and worker reads
-require an owned regular file with one link, mode `0400` or `0600`, the
-expected size and at most 8 MiB. Check those properties on restored backups.
+The service publishes mode `0400` files with an exclusive rename and syncs the
+directory before the database commit. A filesystem without exclusive rename
+gets a hard link instead, followed by removal of the staging name. An upload
+that has arrived in full is finished even if its client disconnects. Other
+requests are undone, so a lost connection never retires a key whose
+replacement did not arrive. A failed commit can still leave an orphan. Reuse
+requires identical bytes. Both reuse and worker reads require an owned regular
+file with one link, mode `0400` or `0600`, the expected size and at most
+8 MiB. Check those properties on restored backups.
 The worker rechecks the transfer hash, run ID and canonical digest before
 validation and rescoring. Back up both the database and the object root.
 The preview has no object deletion, automatic retention policy for completed

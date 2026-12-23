@@ -11,7 +11,10 @@ use darcbench_report::{
     Bundle,
 };
 use darcbench_scoring::SCORING_MODEL_VERSION;
-use rustix::fs::{Mode, OFlags};
+use rustix::{
+    fs::{Mode, OFlags, RenameFlags, CWD},
+    io::Errno,
+};
 use serde_json::json;
 use std::{
     fs,
@@ -314,15 +317,27 @@ fn publish(path: &Path, data: &[u8]) -> io::Result<()> {
         file.set_permissions(fs::Permissions::from_mode(0o400))?;
         file.write_all(data)?;
         file.sync_all()?;
-        if let Err(e) = fs::hard_link(&tmp, path) {
-            if e.kind() != io::ErrorKind::AlreadyExists || read_object(path, data.len())? != data {
-                return Err(e);
-            }
+        // One step, so a crash cannot leave a second name that would make
+        // every later read of this object fail.
+        match rustix::fs::renameat_with(CWD, &tmp, CWD, path, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            // Some network and older filesystems cannot rename exclusively.
+            Err(Errno::INVAL | Errno::NOSYS) => fs::hard_link(&tmp, path),
+            Err(e) => Err(e.into()),
         }
-        Ok(())
+        .or_else(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists && read_object(path, data.len())? == data {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })?;
+        fs::remove_file(&tmp)
     })();
-    fs::remove_file(tmp)?;
-    result?;
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     fs::File::open(
         path.parent()
             .ok_or_else(|| io::Error::other("object directory"))?,
@@ -382,8 +397,10 @@ mod tests {
         let root = TestDir::new()?;
         let path = root.0.join("object");
         publish(&path, b"data")?;
+        let first = path.metadata()?.ino();
         publish(&path, b"data")?;
         assert!(publish(&path, b"edit").is_err());
+        assert_eq!(path.metadata()?.ino(), first);
         assert_eq!(read_object(&path, 4)?, b"data");
         assert_eq!(path.metadata()?.mode() & 0o777, 0o400);
         assert_eq!(fs::read_dir(&root.0)?.count(), 1);

@@ -3,6 +3,10 @@
 //! See `docs/ARCHITECTURE.md` for how the pieces fit together and
 //! `docs/THREAT-MODEL.md` for why the server is shaped the way it is.
 
+// These macros panic when the terminal or the reader has gone, and a release
+// build aborts on a panic. `cli.rs` has the replacements.
+#![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
+
 mod artifacts;
 mod cli;
 mod config;
@@ -31,7 +35,7 @@ use darcbench_protocol::RunState;
 use darcbench_report::{verify_offline, AgentKey};
 use tokio_util::sync::CancellationToken;
 
-use cli::{Cli, Command, ProxyCommand, Style};
+use cli::{noteln, outln, Cli, Command, ProxyCommand, Style};
 use config::{AccessToken, AgentConfig};
 use runner::{RunManager, AGENT_VERSION};
 
@@ -60,7 +64,10 @@ fn init_logging(cli: &Cli) {
     let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
         // Logs go to stderr so `--json` output on stdout stays a clean document.
-        .with_writer(std::io::stderr);
+        .with_writer(std::io::stderr)
+        // Reporting a failed write there would use `eprintln!`, and abort a
+        // run that is signing its results after the terminal has gone.
+        .log_internal_errors(false);
     if cli.json {
         builder.json().init();
     } else {
@@ -85,7 +92,7 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
         }
         Some(Command::Connect(action)) => {
             let output = connected::run(action, &state_dir).await?;
-            println!("{output}");
+            outln!("{output}");
             Ok(0)
         }
         Some(Command::Doctor(args)) => {
@@ -254,13 +261,13 @@ fn wrap_indented(text: &str, width: usize, indent: usize) -> Vec<String> {
 }
 
 fn print_welcome(style: &Style, state_dir: &std::path::Path) {
-    println!();
-    println!("  {}", brand(style));
-    println!(
+    outln!();
+    outln!("  {}", brand(style));
+    outln!(
         "  {}",
         style.dim("Deployment · Application · Runtime · Compute")
     );
-    println!();
+    outln!();
 
     // One label width for every key/value line on the screen, so the values
     // form a single column the eye can run down.
@@ -273,16 +280,16 @@ fn print_welcome(style: &Style, state_dir: &std::path::Path) {
             darcbench_scoring::SCORING_MODEL_VERSION.to_string(),
         ),
     ] {
-        println!("  {}{value}", cli::pad(&style.dim(label), label, LABEL));
+        outln!("  {}{value}", cli::pad(&style.dim(label), label, LABEL));
     }
-    println!(
+    outln!(
         "  {}{}",
         cli::pad(&style.dim(""), "", LABEL),
         style.yellow("uncalibrated - development output")
     );
-    println!();
+    outln!();
 
-    println!("  {}", heading(style, "COMMANDS"));
+    outln!("  {}", heading(style, "COMMANDS"));
     // The command column is padded to a fixed width so the descriptions line
     // up; `darcbench run --profile quick` is the longest and sets it.
     const COMMAND: usize = 32;
@@ -295,18 +302,18 @@ fn print_welcome(style: &Style, state_dir: &std::path::Path) {
             "benchmark from the terminal",
         ),
     ] {
-        println!(
+        outln!(
             "    {}{}",
             cli::pad(&style.cyan(command), command, COMMAND),
             style.dim(description)
         );
     }
-    println!();
-    println!(
+    outln!();
+    outln!(
         "  {}",
         style.dim("A bare `darcbench` never starts a benchmark. Pick a command above.")
     );
-    println!();
+    outln!();
 }
 
 fn doctor(
@@ -326,7 +333,7 @@ fn doctor(
         .any(|id| id.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID)
         .then(|| memory_scope::MemoryScope::observe(&inventory.cpu, &params));
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "agent_version": AGENT_VERSION,
@@ -360,14 +367,14 @@ fn doctor(
     // lands in the same column regardless of which group it belongs to.
     const LABEL: usize = 17;
     let row = |label: &str, value: &str| {
-        println!("  {}{value}", cli::pad(&style.dim(label), label, LABEL));
+        outln!("  {}{value}", cli::pad(&style.dim(label), label, LABEL));
     };
 
-    println!();
-    println!("  {}  {}", brand(style), style.dim("doctor"));
-    println!();
+    outln!();
+    outln!("  {}  {}", brand(style), style.dim("doctor"));
+    outln!();
 
-    println!("  {}", heading(style, "AGENT"));
+    outln!("  {}", heading(style, "AGENT"));
     row("version", AGENT_VERSION);
     row("state directory", &state_dir.display().to_string());
     row(
@@ -386,9 +393,9 @@ fn doctor(
             style.yellow("uncalibrated")
         ),
     );
-    println!();
+    outln!();
 
-    println!("  {}", heading(style, "MACHINE"));
+    outln!("  {}", heading(style, "MACHINE"));
     row("scope", &format!("{:?}", inventory.platform.scope));
     row("cpu", inventory.cpu.model.as_deref().unwrap_or("unknown"));
     row("worker limit", &inventory.cpu.logical_cpus.to_string());
@@ -411,9 +418,9 @@ fn doctor(
     for (label, value) in inventory.memory_capacity().labels() {
         row(label, &value);
     }
-    println!();
+    outln!();
 
-    println!(
+    outln!(
         "  {}  {}",
         heading(style, "PLANNED RUN"),
         style.dim("(this is an estimate, nothing has run)")
@@ -479,10 +486,7 @@ fn doctor(
         "peak memory",
         &human_bytes(result.estimated_peak_memory_bytes),
     );
-    row(
-        "HTTP response limit",
-        &human_bytes(result.estimated_network_bytes),
-    );
+    row("HTTP limit", &human_bytes(result.estimated_network_bytes));
     if result.estimated_write_volume_bytes > 0 {
         row(
             "disk writes",
@@ -495,8 +499,8 @@ fn doctor(
     }
 
     if !result.findings.is_empty() {
-        println!();
-        println!("  {}", heading(style, "FINDINGS"));
+        outln!();
+        outln!("  {}", heading(style, "FINDINGS"));
         for finding in &result.findings {
             let (label, colour): (&str, fn(&Style, &str) -> String) = match finding.severity {
                 darcbench_protocol::events::Severity::Error => ("ERROR", |s, t| s.red(t)),
@@ -519,22 +523,22 @@ fn doctor(
             };
             let mut lines = body.iter();
             let first = lines.next().map(String::as_str).unwrap_or_default();
-            println!(
+            outln!(
                 "    {} {} {first}{blocking}",
                 cli::pad(&colour(style, label), label, 5),
                 cli::pad(&style.dim(&finding.check), &finding.check, 22),
             );
             for line in lines {
-                println!("{}{line}", " ".repeat(MESSAGE_COLUMN));
+                outln!("{}{line}", " ".repeat(MESSAGE_COLUMN));
             }
         }
     }
 
     if !inventory.gaps.is_empty() {
-        println!();
-        println!("  {}", heading(style, "NOT EXPOSED BY THIS PLATFORM"));
+        outln!();
+        outln!("  {}", heading(style, "NOT EXPOSED BY THIS PLATFORM"));
         for gap in &inventory.gaps {
-            println!(
+            outln!(
                 "    {} {}",
                 cli::pad(&style.dim(&gap.field), &gap.field, 22),
                 style.dim(&gap.reason)
@@ -542,20 +546,20 @@ fn doctor(
         }
     }
 
-    println!();
+    outln!();
     if result.passed {
-        println!(
+        outln!(
             "  {} ready to benchmark",
             style.green(&style.invert(" PASS "))
         );
-        println!();
+        outln!();
         Ok(0)
     } else {
-        println!(
+        outln!(
             "  {} preflight would refuse to start; see the findings above",
             style.red(&style.invert(" BLOCKED "))
         );
-        println!();
+        outln!();
         Ok(2)
     }
 }
@@ -576,9 +580,9 @@ fn inspect(cli: &Cli, include_sensitive: bool) -> Result<i32> {
         "performance_digest": inventory.performance_digest(),
     });
     if cli.json {
-        println!("{}", serde_json::to_string(&payload)?);
+        outln!("{}", serde_json::to_string(&payload)?);
     } else {
-        println!("{}", serde_json::to_string_pretty(&payload)?);
+        outln!("{}", serde_json::to_string_pretty(&payload)?);
     }
     Ok(0)
 }
@@ -638,6 +642,10 @@ async fn serve(
     // lets a fresh `serve` show the runs a previous process executed, and what
     // drops rows for directories an operator has deleted by hand.
     manager.reconcile_index();
+    match artifacts::interrupted(&config.state_dir) {
+        Ok(found) => warn_interrupted(style, found.as_deref()),
+        Err(error) => tracing::warn!(%error, "could not check for interrupted runs"),
+    }
     let app = server::router(server::AppState {
         manager: manager.clone(),
         token: access_token,
@@ -734,16 +742,49 @@ async fn serve(
     Ok(0)
 }
 
-/// Register both handlers synchronously before any workload can start.
+/// `nohup` ignores the signal before starting us. Registering a handler would
+/// quietly undo that request.
+#[cfg(unix)]
+fn hangup_is_ignored() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .as_deref()
+        .and_then(ignored_signals)
+        .is_some_and(|mask| mask & 1 != 0)
+}
+
+/// Bit `n - 1` stands for signal `n`.
+#[cfg(unix)]
+fn ignored_signals(status: &str) -> Option<u64> {
+    let mask = status.lines().find_map(|l| l.strip_prefix("SigIgn:"))?;
+    u64::from_str_radix(mask.trim(), 16).ok()
+}
+
+/// Register the handlers synchronously before any workload can start.
+///
+/// A dropped SSH session sends a hangup. By default that kills the process on
+/// the spot, with an hour of measurements still unsigned in memory.
 #[cfg(unix)]
 fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = if hangup_is_ignored() {
+        None
+    } else {
+        Some(signal(SignalKind::hangup())?)
+    };
     Ok(async move {
+        let hung_up = async {
+            match &mut hangup {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = interrupt.recv() => {},
             _ = terminate.recv() => {},
+            _ = hung_up => {},
         }
     })
 }
@@ -921,7 +962,7 @@ fn open_reconciled_index(
             // for an operator to read and act on, and a silent fallback to an
             // in-memory index means they never learn the on-disk one is
             // stranded and no longer being maintained.
-            eprintln!("{}", style.yellow(&error.to_string()));
+            noteln!("{}", style.yellow(&error.to_string()));
             crate::index::RunIndex::in_memory()
                 .unwrap_or_else(|_| crate::index::RunIndex::unavailable())
         }
@@ -934,7 +975,7 @@ fn open_reconciled_index(
                 // above all - is acting on a set that does not include these,
                 // and "removed 99 runs" reads as complete when 400 were
                 // invisible to the policy.
-                eprintln!(
+                noteln!(
                     "{}",
                     style.yellow(&format!(
                         "{} run(s) could not be read during the index scan. Affected IDs include {}",
@@ -946,7 +987,7 @@ fn open_reconciled_index(
         }
         Err(error) => {
             reconciled = false;
-            eprintln!(
+            noteln!(
                 "{}",
                 style.yellow(&format!(
                     "the run index could not be updated ({error}). Listings may be stale"
@@ -957,14 +998,36 @@ fn open_reconciled_index(
     (index, reconciled)
 }
 
+/// On stderr, so a listing piped to another tool stays a listing.
+fn warn_interrupted(style: &Style, interrupted: Option<&[artifacts::Interrupted]>) {
+    for run in interrupted.unwrap_or_default() {
+        noteln!(
+            "{}",
+            style.yellow(&format!(
+                "{} has no result. It was last seen {}. Leftovers: {}",
+                run.run_id,
+                run.stage,
+                run.paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        );
+    }
+}
+
 fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -> Result<i32> {
     // Read from the index rather than by parsing every bundle on disk. The scan
     // it replaces opened a complete inventory, every metric and every
     // per-repetition sample to read four fields, once per run.
+    let mut interrupted = Some(Vec::new());
     let runs = if state_dir.try_exists()? {
         let _state = artifacts::state_lock(state_dir, false)?;
         if state_dir.join("agent.key").try_exists()? {
             let (index, _) = open_reconciled_index(style, state_dir);
+            interrupted = artifacts::interrupted(state_dir)
+                .context("could not check for interrupted runs")?;
             index.list(limit)?
         } else {
             Vec::new()
@@ -974,7 +1037,7 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
     };
 
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string(&serde_json::json!({
                 "runs": runs.iter().map(|run| serde_json::json!({
@@ -994,14 +1057,17 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
                     "environment_digest": run.environment_digest,
                     "bundle_digest": run.bundle_digest,
                     "modules": run.modules,
-                })).collect::<Vec<_>>()
+                })).collect::<Vec<_>>(),
+                // Null means undecidable while another process holds a run.
+                "interrupted": interrupted,
             }))?
         );
         return Ok(0);
     }
+    warn_interrupted(style, interrupted.as_deref());
 
     if runs.is_empty() {
-        println!(
+        outln!(
             "{}",
             style.dim("No completed runs in this state directory.")
         );
@@ -1009,7 +1075,7 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
     }
     // Cached rows can span different models, categories and verdicts. A
     // relative bar would silently normalize them to a common maximum.
-    println!(
+    outln!(
         "{}",
         style.dim(&format!(
             "{:<38} {:<26} {:>8}  {:<12} {:<12} MODEL",
@@ -1027,7 +1093,7 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
         };
         let padded_state = cli::pad(&coloured_state, &state, 12);
 
-        println!(
+        outln!(
             "{:<38} {:<26} {:>8}  {padded_state} {:<12} {}{}",
             run.run_id,
             run.finished_at.to_rfc3339(),
@@ -1058,7 +1124,7 @@ fn compare(
     // error rather than an empty result that looks like "no such run".
     for id in [baseline, candidate] {
         if id.parse::<darcbench_protocol::RunId>().is_err() {
-            eprintln!("{}", style.red(&format!("`{id}` is not a run id")));
+            noteln!("{}", style.red(&format!("`{id}` is not a run id")));
             return Ok(2);
         }
     }
@@ -1070,7 +1136,7 @@ fn compare(
         &candidate.parse()?,
     )?
     else {
-        eprintln!(
+        noteln!(
             "{}",
             style.red("one or both runs are not in this state directory")
         );
@@ -1078,7 +1144,7 @@ fn compare(
     };
 
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string(&serde_json::json!({
                 "baseline": comparison.baseline.run_id,
@@ -1102,14 +1168,14 @@ fn compare(
         return Ok(0);
     }
 
-    println!();
-    println!("  {}  {}", brand(style), style.dim("compare"));
-    println!();
+    outln!();
+    outln!("  {}  {}", brand(style), style.dim("compare"));
+    outln!();
     for (side, run) in [
         ("baseline ", &comparison.baseline),
         ("candidate", &comparison.candidate),
     ] {
-        println!(
+        outln!(
             "    {} {}  {}  {}  {:?}",
             style.dim(side),
             run.run_id,
@@ -1118,27 +1184,27 @@ fn compare(
             run.result_state
         );
     }
-    println!();
+    outln!();
 
     // Show the evidence decision before displaying either measurement.
     match comparison.comparability_status {
-        index::ComparabilityStatus::Comparable => println!(
+        index::ComparabilityStatus::Comparable => outln!(
             "  {} {}",
             style.green(&style.invert(" COMPARABLE ")),
             style.dim("matching inventory and signed workload conditions")
         ),
         index::ComparabilityStatus::Incomparable => {
-            println!(
+            outln!(
                 "  {} {}",
                 style.yellow(&style.invert(" NOT COMPARABLE ")),
                 style.dim("the differences below are not attributable to one cause")
             );
             for reason in &comparison.incomparable_reasons {
-                println!("    {} {reason}", style.yellow("·"));
+                outln!("    {} {reason}", style.yellow("·"));
             }
         }
         index::ComparabilityStatus::Unknown => {
-            println!(
+            outln!(
                 "  {} {}",
                 style.yellow(&style.invert(" COMPARABILITY UNKNOWN ")),
                 style.dim("the bundles do not contain enough signed evidence")
@@ -1146,11 +1212,11 @@ fn compare(
         }
     }
     for reason in &comparison.comparability_unknown_reasons {
-        println!("    {} {reason}", style.yellow("·"));
+        outln!("    {} {reason}", style.yellow("·"));
     }
 
     if comparison.baseline.uncalibrated || comparison.candidate.uncalibrated {
-        println!(
+        outln!(
             "  {}",
             style.yellow("Provisional scores. At least one result uses an uncalibrated model.")
         );
@@ -1163,8 +1229,8 @@ fn compare(
             .iter()
             .any(index::MetricDelta::is_web_latency)
     {
-        println!();
-        println!("  Web latency · offered requests/s and successes per measured window");
+        outln!();
+        outln!("  Web latency · offered requests/s and successes per measured window");
         let rounded_tie = matches!((&loads.baseline, &loads.candidate),
             (Some(a), Some(b)) if a.offered_rate_per_s != b.offered_rate_per_s
                 && format!("{:.2}", a.offered_rate_per_s) == format!("{:.2}", b.offered_rate_per_s));
@@ -1183,16 +1249,16 @@ fn compare(
                 } else {
                     format!("{}–{}", load.successes_min, load.successes_max)
                 };
-                println!(
+                outln!(
                     "    {label:<9} {rate} requests/s ({:.2}% of capacity) · {successes} successes",
                     100.0 * load.load_share,
                 );
             } else {
-                println!("    {label:<9} unavailable");
+                outln!("    {label:<9} unavailable");
             }
         }
         if !loads.same_offer() {
-            println!(
+            outln!(
                 "  {}",
                 style.yellow(
                     "Web latency changes require matching offered rates and capacity shares."
@@ -1205,8 +1271,8 @@ fn compare(
             .map(|value| format!("{value:.0}"))
             .unwrap_or_else(|| "n/a".into())
     };
-    println!();
-    println!(
+    outln!();
+    outln!(
         "  {} {}    {} {}",
         style.dim("baseline total"),
         total(comparison.baseline.total_score),
@@ -1214,7 +1280,7 @@ fn compare(
         total(comparison.candidate.total_score)
     );
 
-    println!();
+    outln!();
 
     // Column widths are measured from the rows about to be printed, not fixed.
     // A `{:<34}` name column does not truncate - it just stops padding - so a
@@ -1245,7 +1311,7 @@ fn compare(
     let base_width = width("BASELINE", |row| &row.1);
     let cand_width = width("CANDIDATE", |row| &row.2);
 
-    println!(
+    outln!(
         "  {}",
         style.dim(&format!(
             "{:<name_width$} {:>base_width$} {:>cand_width$} {:>10}  UNIT",
@@ -1276,7 +1342,7 @@ fn compare(
         // Right-aligned by hand: the painted string carries escape bytes that
         // `{:>10}` would count as visible width.
         let indent = " ".repeat(10usize.saturating_sub(text.chars().count()));
-        println!(
+        outln!(
             "  {name:<name_width$} {baseline:>base_width$} {candidate:>cand_width$} \
              {indent}{painted}  {}",
             style.dim(&delta.unit),
@@ -1284,13 +1350,13 @@ fn compare(
     }
 
     if !comparison.unmatched.is_empty() {
-        println!();
-        println!("  {}", heading(style, "NOT COMPARED"));
+        outln!();
+        outln!("  {}", heading(style, "NOT COMPARED"));
         for entry in &comparison.unmatched {
-            println!("    {} {}", style.dim("·"), style.dim(entry));
+            outln!("    {} {}", style.dim("·"), style.dim(entry));
         }
     }
-    println!();
+    outln!();
     Ok(0)
 }
 
@@ -1303,7 +1369,7 @@ fn prune(
     confirm: bool,
 ) -> Result<i32> {
     if policy.is_empty() {
-        eprintln!(
+        noteln!(
             "{}",
             style.red(
                 "no retention policy given. Pass --older-than-days and/or --keep-last; a prune \
@@ -1313,7 +1379,7 @@ fn prune(
         return Ok(2);
     }
     if policy.selects_everything() {
-        eprintln!(
+        noteln!(
             "{}",
             style.red(
                 "a policy of 0 selects every run. If that is really the intent, remove the runs \
@@ -1329,7 +1395,7 @@ fn prune(
     if confirm && !reconciled {
         // Refused rather than approximated. A `--keep-last` applied to a stale
         // index deletes by position in a list that does not describe the disk.
-        eprintln!(
+        noteln!(
             "{}",
             style.red(
                 "refusing to delete: the index could not be brought up to date, so the policy \
@@ -1387,7 +1453,7 @@ fn report_prune(
         }
     }
     if !outcome.failed.is_empty() {
-        eprintln!(
+        noteln!(
             "{}",
             style.yellow(&format!(
                 "Cleanup was incomplete for {} run(s).",
@@ -1395,7 +1461,7 @@ fn report_prune(
             ))
         );
         for (run_id, error) in &outcome.failed {
-            eprintln!("  {run_id}  {error}");
+            noteln!("  {run_id}  {error}");
         }
     }
     if !confirm && !outcome.removed.is_empty() {
@@ -1412,18 +1478,18 @@ fn report(
 ) -> Result<i32> {
     let bundle = load_bundle(state_dir, run_id)?;
     if html {
-        println!("{}", darcbench_report::html::render(&bundle));
+        outln!("{}", darcbench_report::html::render(&bundle));
     } else if diagnostics {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&diagnostic_report(&bundle)?)?
         );
     } else if bundle.environment.has_private_mount_data() {
-        anyhow::bail!("the signed legacy bundle includes private mount data. Use --html or --diagnostics for a redacted report. The original file is unchanged.");
+        anyhow::bail!("the signed legacy bundle includes private mount data or a hardware address. Use --html or --diagnostics for a redacted report. The original file is unchanged.");
     } else if cli.json {
-        println!("{}", serde_json::to_string(&bundle)?);
+        outln!("{}", serde_json::to_string(&bundle)?);
     } else {
-        println!("{}", serde_json::to_string_pretty(&bundle)?);
+        outln!("{}", serde_json::to_string_pretty(&bundle)?);
     }
     Ok(0)
 }
@@ -1475,7 +1541,7 @@ fn load_bundle(
             continue;
         };
         let Ok(bundle) = artifacts::read_signed_bundle(&runs_dir, &id) else {
-            eprintln!("warning: skipping unreadable or unverified run {id}");
+            noteln!("warning: skipping unreadable or unverified run {id}");
             continue;
         };
         if bundle.run.state == RunState::Completed
@@ -1524,7 +1590,7 @@ fn verify(
     };
 
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "path": path,
@@ -1548,8 +1614,8 @@ fn verify(
             }))?
         );
     } else {
-        println!("{}", style.bold(&format!("Verifying {}", path.display())));
-        println!(
+        outln!("{}", style.bold(&format!("Verifying {}", path.display())));
+        outln!(
             "  signature        {}",
             if signature_ok {
                 style.green("valid")
@@ -1557,7 +1623,7 @@ fn verify(
                 style.red("INVALID")
             }
         );
-        println!(
+        outln!(
             "  score recompute  {}",
             match outcome.score_card {
                 Some(Ok(())) => style.green("matches reported metrics"),
@@ -1567,78 +1633,79 @@ fn verify(
         );
         match outcome.evidence {
             Ok(counts) => {
-                println!(
+                outln!(
                     "  evidence         {} sampled metrics, {} summary only",
-                    counts.sampled_metrics, counts.summary_only_metrics
+                    counts.sampled_metrics,
+                    counts.summary_only_metrics
                 );
-                println!(
+                outln!(
                     "  module attempts  {} contracts checked, {} unknown, {} incomplete, {} unattempted",
                     counts.contract_checked_modules, counts.unknown_contract_modules,
                     counts.incomplete_modules, counts.unattempted_modules
                 );
-                println!(
+                outln!(
                     "  comparison       {} results lack verified facts, {} modules changed across cycles",
                     counts.missing_comparability_records, counts.changed_comparability_modules
                 );
                 if counts.cpu_allocation_gaps > 0 {
-                    println!(
+                    outln!(
                         "  CPU allocation   quota, affinity or worker count unavailable, comparisons uncertain"
                     );
                 }
                 if counts.system_inventory_gaps > 0 {
-                    println!(
+                    outln!(
                         "  inventory        {} other system fields unavailable for comparison",
                         counts.system_inventory_gaps
                     );
                 }
                 if counts.empty_web_capacity_windows > 0 {
-                    println!(
+                    outln!(
                         "  web              {} measured capacity windows with no requests dispatched",
                         counts.empty_web_capacity_windows
                     );
                 }
                 if counts.unresolved_web_latencies > 0 {
-                    println!(
+                    outln!(
                         "  web              {} latency series with zero timings despite successful responses",
                         counts.unresolved_web_latencies
                     );
                 }
                 if counts.unresolved_network_paths > 0 {
-                    println!(
+                    outln!(
                         "  network          {} series mix responding endpoints or IP families",
                         counts.unresolved_network_paths
                     );
                 }
                 if counts.unresolved_cache_latencies > 0 {
-                    println!(
+                    outln!(
                         "  cache            {} Valkey PING metrics reported as zero at the client timer resolution",
                         counts.unresolved_cache_latencies
                     );
                 }
                 if counts.unresolved_storage_targets > 0 {
-                    println!(
+                    outln!(
                         "  storage          {} results without a verified scratch device, comparisons uncertain",
                         counts.unresolved_storage_targets
                     );
                 }
                 if counts.undersampled_storage_tails > 0 {
-                    println!(
+                    outln!(
                         "  storage          {} QD1 p99 series withheld below 100 operations per repetition",
                         counts.undersampled_storage_tails
                     );
                 }
                 if counts.unresolved_storage_tails > 0 {
-                    println!(
+                    outln!(
                         "  storage          {} QD1 p99 series below timer resolution",
                         counts.unresolved_storage_tails
                     );
                 }
             }
-            Err(error) => println!("  evidence         {}", style.red(&error.to_string())),
+            Err(error) => outln!("  evidence         {}", style.red(&error.to_string())),
         }
         if let Some(log) = &log {
             match log {
-                Ok(verified) => println!(
+                Ok(verified) => outln!(
                     "  event log        {} signed events and 2 notifications checked, {}",
                     bundle.run.event_count,
                     if verified.telemetry_recomputed {
@@ -1647,12 +1714,12 @@ fn verify(
                         "legacy telemetry count checked"
                     }
                 ),
-                Err(error) => println!("  event log        {}", style.red(&error.to_string())),
+                Err(error) => outln!("  event log        {}", style.red(&error.to_string())),
             }
         }
-        println!("  verdict          {:?}", outcome.verdict.state);
+        outln!("  verdict          {:?}", outcome.verdict.state);
         for reason in &outcome.verdict.reasons {
-            println!("    - {reason:?}");
+            outln!("    - {reason:?}");
         }
     }
 
@@ -1673,7 +1740,7 @@ fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: boo
         .with_context(|| format!("could not safely uninstall {}", state_dir.display()))?;
     let note = "Uninstall removes verified local state only. Review proxy status and roll back any managed proxy first.";
     if cli.json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string(&serde_json::json!({
                 "would_remove": [state_dir],
@@ -1682,15 +1749,15 @@ fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: boo
             }))?
         );
     } else {
-        println!("{}", style.bold("DARCBench uninstall"));
-        println!("  {note}");
-        println!("  {}", state_dir.display());
+        outln!("{}", style.bold("DARCBench uninstall"));
+        outln!("  {note}");
+        outln!("  {}", state_dir.display());
         if removed {
-            println!("  {}", style.green("Removed."));
+            outln!("  {}", style.green("Removed."));
         } else if !state_dir.try_exists()? {
-            println!("  No local state found.");
+            outln!("  No local state found.");
         } else {
-            println!(
+            outln!(
                 "  {}",
                 style.yellow("Nothing removed. Re-run with --confirm to delete.")
             );
@@ -1704,6 +1771,17 @@ fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: boo
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ignored_signal_mask_is_read_from_the_right_line() {
+        let status = "Name:\tdarcbench\nSigBlk:\t0000000000000001\n\
+                      SigIgn:\t0000000000001000\nSigCgt:\t0000000000000001\n";
+        assert_eq!(ignored_signals(status), Some(0x1000));
+        let nohup = "SigIgn:\t0000000000001001\n";
+        assert_eq!(ignored_signals(nohup).map(|mask| mask & 1), Some(1));
+        assert_eq!(ignored_signals("Name:\tx\n"), None);
+        assert_eq!(ignored_signals("SigIgn:\tzz\n"), None);
+    }
 
     #[test]
     fn diagnostics_check_the_source_and_retain_an_interrupted_verdict() {

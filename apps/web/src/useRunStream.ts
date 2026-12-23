@@ -426,11 +426,18 @@ export function useRunStream() {
         if (sourceRef.current !== source) return;
         // Ordinary disconnects resume automatically with Last-Event-ID. A
         // 410 for an evicted cursor permanently closes the browser stream.
-        // Retry once without a cursor. The fold discards any replay overlap
-        // and flags gaps. Never loop if the session itself has expired.
+        // An expired or replaced cookie closes it the same way, and the
+        // browser does not say which. Renew the session, then retry once
+        // without a cursor. The fold discards any replay overlap and flags
+        // gaps. Never loop: a second refusal is final until the operator asks.
         const closed = source.readyState === EventSource.CLOSED;
-        if (closed && retry) subscribe(runId, false);
-        else dispatch({ type: 'connection', connected: false, closed });
+        dispatch({ type: 'connection', connected: false, closed: closed && !retry });
+        if (closed && retry) {
+          void api.renewSession().then(() => {
+            // Another run, or an unmount, can have replaced this stream.
+            if (sourceRef.current === source) subscribe(runId, false);
+          });
+        }
       };
     },
     [disconnect, flush],

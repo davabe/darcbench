@@ -20,7 +20,7 @@ use darcbench_modules::external_session::{
 };
 use darcbench_protocol::external::{LoadRequest, ShapeReport, MAX_EXTERNAL_BODY_BYTES};
 
-use crate::cli::{Cli, Style};
+use crate::cli::{noteln, Cli, Style};
 use crate::config::StatePath;
 
 /// Object sizes an external session serves. The same three `web.static` uses,
@@ -33,6 +33,16 @@ const OBJECT_SIZES: &[usize] = &[1024, 64 * 1024, 1024 * 1024];
 /// nothing else; a report that arrives is picked up on the next tick, and the
 /// tick costs a mutex acquisition against a session that lasts minutes.
 const POLL: Duration = Duration::from_millis(250);
+
+/// Progress and results of a session that must not depend on being watched.
+///
+/// The other machine is measuring. A terminal lost under `nohup`, or a `| head`
+/// that has read enough, must neither abort this side nor discard the result.
+macro_rules! say {
+    ($($line:tt)*) => {{
+        let _ = writeln!(std::io::stdout(), $($line)*);
+    }};
+}
 
 /// Hosts the origin and waits.
 pub(crate) fn web_target(
@@ -48,6 +58,8 @@ pub(crate) fn web_target(
         .with_context(|| format!("`{bind}` is not an IP address"))?;
 
     crate::config::prepare_state_dir(state_dir)?;
+    // Uninstalling mid-session would remove the directory the report needs.
+    let _state = crate::artifacts::state_lock(state_dir, false)?;
     let ttl = Duration::from_secs(minutes.saturating_mul(60));
     let session = TargetSession::start(ip, OBJECT_SIZES.to_vec(), tls, ttl).map_err(refusal)?;
     let ticket = session
@@ -58,7 +70,7 @@ pub(crate) fn web_target(
     if cli.json {
         // The first JSON line carries the secret ticket. The second, on
         // success, is the same ticket-free result stored in the state directory.
-        println!(
+        say!(
             "{}",
             serde_json::json!({
                 "kind": "web-target",
@@ -71,23 +83,23 @@ pub(crate) fn web_target(
             })
         );
     } else {
-        println!("{}", style.bold("DARCBench external load target"));
-        println!();
-        println!("  Origin    {}", session.origin_address());
-        println!("  Control   {}", session.control_address());
-        println!("  Transport {}", if tls { "TLS" } else { "plaintext" });
-        println!("  Expires   in {minutes} minute(s)");
-        println!();
-        println!("{}", style.bold("Run this on the generator machine:"));
-        println!();
-        println!("  darcbench web-drive --ticket -");
-        println!("  Provide this private ticket on stdin:");
-        println!();
-        println!("{ticket}");
-        println!();
-        println!("  Limit     512 MiB of response bodies, plus transport overhead");
-        println!();
-        println!(
+        say!("{}", style.bold("DARCBench external load target"));
+        say!();
+        say!("  Origin    {}", session.origin_address());
+        say!("  Control   {}", session.control_address());
+        say!("  Transport {}", if tls { "TLS" } else { "plaintext" });
+        say!("  Expires   in {minutes} minute(s)");
+        say!();
+        say!("{}", style.bold("Run this on the generator machine:"));
+        say!();
+        say!("  darcbench web-drive --ticket -");
+        say!("  Provide this private ticket on stdin:");
+        say!();
+        say!("{ticket}");
+        say!();
+        say!("  Limit     512 MiB of response bodies, plus transport overhead");
+        say!();
+        say!(
             "{}",
             style.yellow(
                 "The ticket above is a secret. It contains the token that lets a machine be \
@@ -96,7 +108,7 @@ pub(crate) fn web_target(
             )
         );
         if !tls {
-            println!(
+            say!(
                 "{}",
                 style.yellow(
                     "Plaintext exposes reusable object and report credentials. Only use it on \
@@ -104,18 +116,21 @@ pub(crate) fn web_target(
                 )
             );
         }
-        println!();
-        println!("Waiting for the generator. Ctrl-C to stop.");
+        say!();
+        say!("Waiting for the generator. Ctrl-C to stop.");
     }
     // Flushed explicitly: the wait below can hold this thread for minutes, and
     // a ticket sitting in a pipe's buffer while the operator stares at nothing
     // is a feature that appears to have hung.
-    let _ = std::io::stdout().flush();
+    // Without a ticket nobody can use this session, so a failure ends it here.
+    std::io::stdout()
+        .flush()
+        .context("could not print the session ticket")?;
 
     let result = match session.wait(POLL) {
         Ok(result) => result,
         Err(SessionError::Expired) => {
-            eprintln!(
+            noteln!(
                 "{}",
                 style.red(&format!(
                     "No report arrived within {minutes} minute(s). The origin has been shut down."
@@ -127,21 +142,12 @@ pub(crate) fn web_target(
             // Not a crash and not a benchmark result. The generator sent
             // something; this machine checked it against what it actually did
             // and will not record it.
-            eprintln!("{}", style.red(&format!("Report rejected: {rejection}")));
+            noteln!("{}", style.red(&format!("Report rejected: {rejection}")));
             return Ok(2);
         }
         Err(error) => return Err(anyhow::anyhow!("{error}")),
     };
 
-    let path =
-        StatePath::join(state_dir, &["external"]).map_err(|error| anyhow::anyhow!("{error}"))?;
-    crate::config::ensure_private_directory(path.as_path())
-        .with_context(|| format!("could not create {}", path.as_path().display()))?;
-    let file = StatePath::join(
-        state_dir,
-        &["external", &format!("{}.json", result.report.session_id)],
-    )
-    .map_err(|error| anyhow::anyhow!("{error}"))?;
     let document = serde_json::json!({
         "session_id": result.report.session_id,
         "tls": result.tls,
@@ -151,16 +157,16 @@ pub(crate) fn web_target(
         "refused": result.refused,
         "report": result.report,
     });
-    crate::config::new_private_file(file.as_path())?
-        .write_all(&serde_json::to_vec_pretty(&document)?)
-        .with_context(|| format!("could not write {}", file.as_path().display()))?;
+    // The session is over and cannot be repeated. Report a failed write after
+    // printing the only remaining copy.
+    let saved = save_report(state_dir, &result.report.session_id, &document);
 
     if cli.json {
-        println!("{document}");
+        say!("{document}");
     } else {
-        println!();
-        println!("{}", style.green("Report accepted and reconciled."));
-        println!(
+        say!();
+        say!("{}", style.green("Report accepted and reconciled."));
+        say!(
             "  {} requests answered by this machine, {} claimed by the generator.",
             result.served,
             result.report.claimed_requests()
@@ -168,7 +174,7 @@ pub(crate) fn web_target(
         if result.refused > 0 {
             // Never fatal, never hidden. It means the port was found by
             // something that was not the generator.
-            println!(
+            say!(
                 "{}",
                 style.yellow(&format!(
                     "  {} request(s) reached the origin without the session token. They were \
@@ -182,12 +188,37 @@ pub(crate) fn web_target(
             print_shape(style, shape);
         }
         for clamp in &result.report.clamps {
-            println!("  {}", style.dim(&format!("clamped: {clamp}")));
+            say!("  {}", style.dim(&format!("clamped: {clamp}")));
         }
-        println!();
-        println!("  Written to {}", file.as_path().display());
+        if let Ok(file) = &saved {
+            say!();
+            say!("  Written to {}", file.display());
+        }
+    }
+    if let Err(error) = saved {
+        noteln!(
+            "{}",
+            style.red(&format!(
+                "The result above was accepted but could not be saved: {error:#}"
+            ))
+        );
+        return Ok(1);
     }
     Ok(0)
+}
+
+fn save_report(
+    state_dir: &std::path::Path,
+    session_id: &str,
+    document: &serde_json::Value,
+) -> Result<std::path::PathBuf> {
+    let directory = StatePath::join(state_dir, &["external"])?;
+    crate::config::ensure_private_directory(directory.as_path())
+        .with_context(|| format!("could not create {}", directory.as_path().display()))?;
+    let file = StatePath::join(state_dir, &["external", &format!("{session_id}.json")])?;
+    crate::artifacts::write_new(file.as_path(), &serde_json::to_vec_pretty(document)?)
+        .with_context(|| format!("could not write {}", file.as_path().display()))?;
+    Ok(file.as_path().to_path_buf())
 }
 
 /// Drives a target named by a ticket.
@@ -230,7 +261,7 @@ pub(crate) fn web_drive(
     let mut driver = match Driver::open(ticket, wanted) {
         Ok(driver) => driver,
         Err(SessionError::Refused(refusal)) => {
-            eprintln!(
+            noteln!(
                 "{}",
                 style.red(&format!("Refusing to generate load: {refusal}"))
             );
@@ -242,8 +273,8 @@ pub(crate) fn web_drive(
     let planned = driver.planned_body_bytes(selected)?;
     let granted = driver.accepted().granted;
     if !cli.json {
-        println!("{}", style.bold("DARCBench external load generator"));
-        println!(
+        say!("{}", style.bold("DARCBench external load generator"));
+        say!(
             "  Transport {}",
             if driver.accepted().tls {
                 "TLS"
@@ -251,15 +282,17 @@ pub(crate) fn web_drive(
                 "plaintext"
             }
         );
-        println!("  Up to {planned} body bytes including warm-ups, plus transport overhead.");
-        println!(
+        say!("  Up to {planned} body bytes including warm-ups, plus transport overhead.");
+        say!(
             "  {:.0} req/s, {} ms per shape, {} connections",
-            granted.rate_per_s, granted.duration_ms, granted.workers
+            granted.rate_per_s,
+            granted.duration_ms,
+            granted.workers
         );
         for clamp in &driver.accepted().clamps {
-            println!("  {}", style.yellow(&format!("clamped: {clamp}")));
+            say!("  {}", style.yellow(&format!("clamped: {clamp}")));
         }
-        println!();
+        say!();
     }
 
     let mut shapes: Vec<ShapeReport> = Vec::with_capacity(selected.len());
@@ -277,7 +310,7 @@ pub(crate) fn web_drive(
         .map_err(|error| anyhow::anyhow!("{error}"))?;
 
     if cli.json {
-        println!(
+        say!(
             "{}",
             serde_json::json!({
                 "kind": "web-drive", "shapes": shapes,
@@ -287,8 +320,8 @@ pub(crate) fn web_drive(
             })
         );
     } else {
-        println!();
-        println!(
+        say!();
+        say!(
             "{}",
             style.green("Report submitted. The target reconciles it against what it served.")
         );
@@ -320,15 +353,18 @@ fn select_shapes(key: Option<&str>) -> Result<&'static [DriveShape]> {
 }
 
 fn print_shape(style: &Style, shape: &ShapeReport) {
-    println!(
+    say!(
         "  {:<28} {:>10.0} req/s   p50 {:>7.2} ms   p99 {:>7.2} ms",
-        shape.shape, shape.achieved_rate_per_s, shape.response_ms.p50_ms, shape.response_ms.p99_ms
+        shape.shape,
+        shape.achieved_rate_per_s,
+        shape.response_ms.p50_ms,
+        shape.response_ms.p99_ms
     );
     if let Some(saturation) = &shape.saturation {
-        println!("    {}", style.yellow(saturation));
+        say!("    {}", style.yellow(saturation));
     }
     if shape.requests_failed > 0 {
-        println!(
+        say!(
             "    {}",
             style.yellow(&format!(
                 "{} request(s) failed: {}",

@@ -1,6 +1,6 @@
 # Public results on darcbench.com
 
-**Design status.** The local `0.3.0-rc.1` candidate preparation includes
+**Design status.** The local `0.3.0-rc.2` candidate preparation includes
 offline validation and a [private history preview](../apps/control-plane/PRIVATE.md).
 Public submission, share links, nonce issuance, provider claims, disputes and
 leaderboards remain proposed work. This document describes the evidence those

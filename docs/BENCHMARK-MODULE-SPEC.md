@@ -1,7 +1,7 @@
 # Benchmark module specification
 
 This specification describes the eleven built-in Linux workloads in the local
-`0.3.0-rc.1` agent. The [Rust interface](../crates/darcbench-core/src/module.rs)
+`0.3.0-rc.2` agent. The [Rust interface](../crates/darcbench-core/src/module.rs)
 is compiled into the agent. The [registry](../crates/darcbench-modules/src/registry.rs)
 selects trusted implementations by ID. A JSON file describes a workload and
 cannot install or replace code.
@@ -10,7 +10,7 @@ cannot install or replace code.
 
 | Contract | RC identifier | What it governs |
 |---|---|---|
-| Agent | `0.3.0-rc.1` | Build, orchestration and local interfaces |
+| Agent | `0.3.0-rc.2` | Build, orchestration and local interfaces |
 | Catalogue | `darcbench.module/1` | Published workload manifests |
 | Workload | Three numeric components per module | The experiment behind each metric |
 | Event stream | `darcbench.events/1` | Live run events |
@@ -66,10 +66,10 @@ PostgreSQL also retains the underlying scheduled transactions in context.
 | [`cpu.mixed`](../benchmarks/cpu/cpu.mixed.json) | 1.2.1 | Adaptive | `compute_intensive` | 0 | 10 | 0.15 |
 | [`memory.bandwidth`](../benchmarks/memory/memory.bandwidth.json) | 4.0.0 | Adaptive | `compute_intensive` | 0 | 13 | 0.15 |
 | [`storage.mixed`](../benchmarks/storage/storage.mixed.json) | 3.1.3 | Profiled | `writes_temporary_files` | 2 GiB | 10 | 0.20 |
-| [`network.transfer`](../benchmarks/network/network.transfer.json) | 4.0.0 | Profiled | `uses_network` | 0 | 7 | 0.30 |
-| [`web.static`](../benchmarks/web/web.static.json) | 2.1.1 | Profiled | `provisions_services` | 0 | 7 | 0.20 |
+| [`network.transfer`](../benchmarks/network/network.transfer.json) | 4.0.1 | Profiled | `uses_network` | 0 | 7 | 0.30 |
+| [`web.static`](../benchmarks/web/web.static.json) | 2.1.2 | Profiled | `provisions_services` | 0 | 7 | 0.20 |
 | [`php.runtime`](../benchmarks/web/php.runtime.json) | 2.0.1 | Profiled | `provisions_services` | 64 KiB | 7 | 0.20 |
-| [`node.runtime`](../benchmarks/web/node.runtime.json) | 3.0.1 | Profiled | `provisions_services` | 1 MiB | 7 | 0.20 |
+| [`node.runtime`](../benchmarks/web/node.runtime.json) | 4.0.0 | Profiled | `provisions_services` | 1 MiB | 7 | 0.20 |
 | [`database.oltp`](../benchmarks/database/database.oltp.json) | 2.1.0 | Fixed | `provisions_services` | 0 | 12 | 0.15 |
 | [`database.cache`](../benchmarks/database/database.cache.json) | 2.2.0 | Fixed | `provisions_services` | 0 | 6 | 0.15 |
 | [`wordpress.site`](../benchmarks/wordpress/wordpress.site.json) | 2.0.1 | Fixed | `provisions_services` | 350 MiB | 5 | 0.20 |

@@ -1,5 +1,6 @@
 """Drive the real service and agent over a private socket, without third-party clients."""
 import concurrent.futures
+import contextlib
 import hashlib
 import http.client
 import json
@@ -109,9 +110,29 @@ def stop(server):
     assert server.wait(timeout=10) == 0
 
 
+PSQL = ["psql", "-XAt", "-h", root, "-p", "5432", "-U", "darc", "-d", "darc", "-v", "ON_ERROR_STOP=1"]
+
+
 def sql(query):
-    return subprocess.check_output(["psql", "-XAt", "-h", root, "-p", "5432", "-U", "darc",
-        "-d", "darc", "-v", "ON_ERROR_STOP=1", "-c", query], text=True).strip()
+    return subprocess.check_output([*PSQL, "-c", query], text=True).strip()
+
+
+@contextlib.contextmanager
+def hold(query):
+    """Keep a transaction open while the body runs, then roll it back."""
+    with subprocess.Popen([*PSQL, "-q"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as session:
+        session.stdin.write(query + "\n")
+        session.stdin.flush()
+        assert session.stdout.readline().strip() == "held"
+        yield
+        session.stdin.close()
+
+
+def wait(ready, interval=0.1):
+    deadline = time.monotonic() + 20
+    while not ready():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(interval)
 
 
 def upload(name, token):
@@ -206,6 +227,11 @@ try:
     team = request(owner, "me")["team"]
     sql(f"SET darc.team='{team}'; UPDATE darc.uploads SET touched=now()-interval '25 hours'")
     assert request(owner, "storage") == empty
+    # The sweep skips a row somebody holds instead of failing the worker.
+    with hold(f"SET darc.team='{team}'; BEGIN; SELECT 'held' FROM darc.uploads FOR UPDATE;"):
+        execute(control, "work", "--objects", objects)
+    execute(control, "work", "--objects", objects)
+    assert sql(f"SET darc.team='{team}'; SELECT count(*) FROM darc.uploads").endswith("0")
     assert chunk(key, data, 1234)["offset"] == 1234
     assert chunk(key, data, 1, 1234)["offset"] == 1235
     assert request(owner, "storage")["reserved_bytes"] == len(data)
@@ -222,7 +248,33 @@ try:
     assert not request(key, path, "DELETE")["cancelled"]
     chunk(keys[1], data, 1, status=507)
     assert upload("large", key) == large
-    small = upload("small", key)
+    # Hanging up halfway through a commit must not leave an object without a
+    # row. Hold the team so that the request is certainly under way.
+    payload = (root/"small").read_bytes()
+    with (hold(f"BEGIN; SELECT 'held' FROM darc.teams WHERE id={team} FOR UPDATE;"),
+          socket.socket(socket.AF_UNIX) as conn):
+        conn.connect(sock)
+        conn.sendall((f"PUT /v1/uploads/{hashlib.sha256(payload).hexdigest()} HTTP/1.1\r\n"
+                      f"Host: localhost\r\nAuthorization: Bearer {key}\r\nUpload-Offset: 0\r\n"
+                      f"Upload-Length: {len(payload)}\r\nContent-Length: {len(payload)}\r\n\r\n").encode() + payload)
+        wait(lambda: sql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock'") == "1")
+        conn.close()
+        time.sleep(0.1)
+    small = json.loads(payload)["run"]["run_id"]
+    wait(lambda: sql(f"SET darc.team='{team}'; SELECT count(*) FROM darc.runs WHERE run_id='{small}'").endswith("1"))
+    assert upload("small", key) == small
+    # The replacement for this key never reaches anybody. The key must survive.
+    with (hold(f"BEGIN; SELECT 'held' FROM darc.principals WHERE secret_hash='{hashlib.sha256(key.encode()).hexdigest()}' FOR UPDATE;"),
+          socket.socket(socket.AF_UNIX) as conn):
+        conn.connect(sock)
+        conn.sendall((f"POST /v1/rotate HTTP/1.1\r\nHost: localhost\r\n"
+                      f"Authorization: Bearer {key}\r\nContent-Length: 0\r\n\r\n").encode())
+        wait(lambda: sql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock'") == "1")
+        conn.close()
+        time.sleep(0.1)
+    wait(lambda: sql("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='Lock'") == "0")
+    time.sleep(0.2)
+    request(key, "uploads/" + "0" * 64)
     invalid = upload("invalid", key)
     conflict = (root/"conflict").read_bytes()
     chunk(key, conflict, len(conflict), status=409)
@@ -278,8 +330,15 @@ try:
     problem = request(owner, "runs/" + large)[0]
     assert problem["error"]["code"] == "object_unavailable"
     unavailable.rename(saved)
-    assert request(owner, recovery, "POST", model)["created"]
-    execute(control, "work", "--objects", objects)
+    # A restarted database interrupts a long-lived worker, it does not end it.
+    others = "FROM pg_stat_activity WHERE usename='darc' AND pid<>pg_backend_pid()"
+    with subprocess.Popen([control, "work", "--objects", objects, "--watch"], stderr=subprocess.DEVNULL) as worker:
+        wait(lambda: sql(f"SELECT count(*) {others}") == "1")
+        assert sql(f"SELECT pg_terminate_backend(pid) {others}") == "t"
+        assert request(owner, recovery, "POST", model)["created"]
+        wait(lambda: request(owner, "runs/" + large)[0]["result"], 0.5)
+        assert worker.poll() is None
+        worker.terminate()
     assert request(owner, "runs/" + large)[0]["result"]["run_id"] == large
     print("OK private HTML, missing object quarantine, restore and retry")
     cancelled = request(op["token"], "invites", "POST", invite)

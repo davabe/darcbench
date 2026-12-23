@@ -1,0 +1,102 @@
+# How to read a report
+
+A guide to `report.html` for somebody who has to decide something about a
+server and has not read the methodology. Work from top to bottom. Most
+mistakes come from starting with the largest number on the page.
+
+## 1. Can the report be trusted?
+
+Go to **Local verification** first. The state is one of these.
+
+| State | What it means for you |
+|---|---|
+| `SelfReported` | Complete, signed and consistent. The best result a local check can give. |
+| `Partial` | The run ended, but part of what the profile requires is missing or unsteady. The listed reasons say which part. The rest can still be read. |
+| `Custom` | Somebody chose the workloads or the duration. Fine for investigating, meaningless next to a standard total. |
+| `Invalid` | Interrupted, stopped by a guard, edited or damaged. Do not base a decision on it. |
+
+A valid signature proves that the file has not changed since a particular
+agent signed it. It does not prove who ran that agent, or that the machine
+was idle.
+
+If a colleague sent you the file, check it yourself.
+
+```bash
+darcbench verify bundle.json --events events.ndjson
+```
+
+## 2. Was the machine in a normal state?
+
+Read every banner before the numbers. Three matter most.
+
+- **This run was stopped early** gives the reason. A run stopped for its
+  temperature or its time limit describes a problem, not a capacity.
+- **Not every guard could run here** lists protections that were off. Inside
+  a container the agent cannot see what the rest of the host is doing.
+- **Workload settings changed between cycles** means that the figures mix
+  different configurations. They cannot show how performance held up.
+
+Then look at the CPU temperature, the steal time and the other load. Steal
+time is the share of time a virtual machine waited while its host served
+somebody else. If it is high, the result describes the neighbours as well.
+
+## 3. What did it measure?
+
+Prefer the metrics table over the scores. Each row has a physical unit, such
+as milliseconds or MB/s, and is the median of several repetitions.
+
+- **Direction.** Lower is better for times, higher for rates.
+- **CV** is the spread between repetitions relative to their mean. The lower,
+  the steadier. Above 25% the verifier reports a mean or a median as too
+  variable, and a second run may well give a different figure.
+- **p99** is the slowest one in a hundred. Users notice it more than the mean.
+  A database or a shop with a good mean and a poor p99 feels slow.
+- **fsync latency** is the time to make a write safe. It limits databases and
+  queues far more than the sequential speed on a provider's page.
+
+## 4. What is the score for?
+
+A score of 1000 in a category means that the weighted result equals the
+reference values. **Those values are provisional.** Every score is marked
+`uncalibrated` until the reference hardware has been measured, so use it to
+find the weak part of one machine and not to rank machines.
+
+- The categories say more than the total. A weak one limits the total to four
+  times its own value, and the report says when that happened.
+- The total does not include price. It is no estimate of how much faster your
+  application will run.
+
+## 5. Is server A better than server B?
+
+Let the tool answer whether the question is fair.
+
+```bash
+darcbench compare <run A> <run B>
+```
+
+`comparable` means that both runs did the same work under known conditions.
+`incomparable` and `unknown` come with reasons, and no difference should be
+drawn from them. Even for a comparable pair, run each machine at least twice,
+at different times of day. A difference between two servers means little if it
+is no larger than the difference between two runs of the same server.
+
+## 6. Will it last?
+
+Only an `endurance` run answers this. **Window retention** is the part of the
+opening performance left at the end. Values close to 100% are good. A lower
+value has several possible causes, including heat, exhausted burst credits and
+a busy neighbour. The report shows the evidence for each and says when it is
+not enough to tell them apart.
+
+## Common mistakes
+
+| Tempting conclusion | Why it does not follow |
+|---|---|
+| "The total is higher, so buy that one" | It is uncalibrated, and your application may depend on a single category. |
+| "The network is slow" | The route to the test endpoints was slow at that time. Repeat it, and test from where your users are. |
+| "The web server handles this many visitors" | `web.static` runs the client and the server on the same machine and leaves out your application. |
+| "One bad repetition is an error, ignore it" | Outliers are flagged and kept on purpose. A machine that is sometimes slow is sometimes slow for your users. |
+
+The complete definitions are in the [methodology](BENCHMARK-METHODOLOGY.md)
+and the [scoring system](SCORING-SYSTEM.md). Before sharing a report, read
+what it reveals about the machine in [privacy](PRIVACY.md).

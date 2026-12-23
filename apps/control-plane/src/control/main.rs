@@ -80,9 +80,12 @@ enum Action {
 struct Service {
     db: Config,
     objects: PathBuf,
-    permits: Semaphore,
+    permits: Arc<Semaphore>,
     quota_bytes: i64,
 }
+
+const CONCURRENT_REQUESTS: u32 = 8;
+const RETRY_DELAY: Duration = Duration::from_secs(5);
 
 async fn connect(config: &Config, initializing: bool) -> anyhow::Result<Client> {
     let (client, connection) = config.connect(NoTls).await?;
@@ -202,13 +205,13 @@ async fn main() -> anyhow::Result<()> {
             let service = Arc::new(Service {
                 db,
                 objects,
-                permits: Semaphore::new(8),
+                permits: Arc::new(Semaphore::new(CONCURRENT_REQUESTS as usize)),
                 quota_bytes: team_quota_mib * 1024 * 1024,
             });
             drop(client);
             let router = axum::Router::new()
                 .fallback(api::handle)
-                .with_state(service);
+                .with_state(service.clone());
             let result = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
                     tokio::select! {
@@ -218,12 +221,30 @@ async fn main() -> anyhow::Result<()> {
                 })
                 .await;
             local::remove_socket(&socket, identity)?;
+            // A client can leave while its request is being committed.
+            let _ = tokio::time::timeout(
+                api::REQUEST_LIMIT,
+                service.permits.acquire_many(CONCURRENT_REQUESTS),
+            )
+            .await;
             result?;
         }
         Action::Work { objects, watch } => {
             private_dir(&objects, Access::Search)?;
             loop {
-                let count = history::process_round(&mut client, &objects).await?;
+                let round = history::process_round(&mut client, &objects).await;
+                if let (true, Err(error)) = (watch, &round) {
+                    // A restarted database or a lock held for too long must
+                    // not end a long-lived worker. An unfinished job rolled
+                    // back and is still queued.
+                    eprintln!("worker round failed, will retry ({error:#})");
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    if let Ok(fresh) = connect(&db, false).await {
+                        client = fresh;
+                    }
+                    continue;
+                }
+                let count = round?;
                 if count == 0 {
                     if !watch {
                         break;

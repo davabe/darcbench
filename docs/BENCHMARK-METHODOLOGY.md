@@ -1,6 +1,6 @@
 # DARCBench benchmark methodology
 
-This document describes the **local Linux agent 0.3.0-rc.1**. Read it
+This document describes the **local Linux agent 0.3.0-rc.2**. Read it
 alongside the [module catalogue and version rules](BENCHMARK-MODULE-SPEC.md)
 and the [scoring system](SCORING-SYSTEM.md). Historical observations below
 retain the workload definitions used to collect them. This release candidate
@@ -572,7 +572,7 @@ tests deterministic accounting. Neither study establishes hardware parity.
 
 ### Network
 
-[`network.transfer` 4.0.0](../benchmarks/network/network.transfer.json)
+[`network.transfer` 4.0.1](../benchmarks/network/network.transfer.json)
 measures two HTTPS speed-test services from a
 [compiled list](../crates/darcbench-modules/src/network_endpoints.rs).
 The [MySygnal API](https://mysygnal.net/api-docs) supplies
@@ -626,6 +626,9 @@ repetitions. Jitter is the median of per-endpoint sample standard
 deviations, each from at least three measured connect times. Resolver
 caching, address selection, anycast, route changes and remote load all
 matter. A resolved IPv6 address alone establishes no connectivity.
+Requests use IPv4 when a name has both families. Since 4.0.1 they use IPv6
+if the kernel has no route to the IPv4 address. The route is looked up
+between the DNS and connect timings and sends no packet.
 Endpoint slots and actual address families survive in the attempts.
 A stable slot and family still cannot identify an edge or a route.
 
@@ -668,7 +671,7 @@ investigation. Retain the observation and its timing evidence.
 
 ### Static web
 
-[`web.static` 2.1.1](../benchmarks/web/web.static.json) starts an HTTP/1.1
+[`web.static` 2.1.2](../benchmarks/web/web.static.json) starts an HTTP/1.1
 origin on `127.0.0.1`. The closed-loop capacity client uses the effective
 thread count clamped to 2–64 connections. It measures 1 KiB keep-alive
 requests, new plaintext and full TLS connections, and 64 KiB and 1 MiB
@@ -767,12 +770,14 @@ cost 8 and process startup. Record PHP version, CLI SAPI, OPcache and
 thread-safety settings. These CLI measurements cannot predict a production
 FPM pool, a web server integration or an application's cache hit rate.
 
-[`node.runtime` 3.0.1](../benchmarks/web/node.runtime.json) measures JSON
+[`node.runtime` 4.0.0](../benchmarks/web/node.runtime.json) measures JSON
 stringify and parse, server-side rendering, hashing, asynchronous file I/O,
 loading a generated 64-module tree and process startup. The loader clears
-its require cache. No package installation is timed. Check Node, V8 and
-JIT settings. A fresh process for each repetition limits what these tests
-can establish about a long-lived warmed-up service.
+its require cache. Since 4.0.0 the tree is written before the clock starts.
+Previous versions timed those 64 file writes once per repetition. No package
+installation is timed. Check Node, V8 and JIT settings. A fresh process for
+each repetition limits what these tests can establish about a long-lived
+warmed-up service.
 
 Both modules use [vetted absolute interpreter paths](adr/0013-executing-a-discovered-runtime.md),
 fixed arguments, a cleared environment and private scripts. Workload
@@ -935,8 +940,10 @@ reserves the **entire** storage allowance before each cycle. It returns
 unused bytes only when a completed or degraded pass supplies the matching
 `logical_write_limit_bytes` and positive `logical_write_bytes` within
 that limit. A failed or inconsistent pass consumes the full reservation.
-If another reservation cannot fit, the run stops as failed and preserves
-the observations. Node.js has a separate write-volume estimate. Journaling,
+If another reservation cannot fit, the run stops and says so in
+`stopped_because`. It completes when at least two cycles were measured,
+since retention can then be computed, and otherwise fails. Both keep the
+observations. Node.js has a separate write-volume estimate. Journaling,
 compression, device write amplification and container storage can all
 change the physical cost.
 
@@ -997,6 +1004,8 @@ and the Linux [hwmon](https://docs.kernel.org/hwmon/sysfs-interface.html),
 [coretemp](https://docs.kernel.org/hwmon/coretemp.html) and
 [k10temp](https://docs.kernel.org/hwmon/k10temp.html) interfaces. AMD
 Tctl and Tdie are distinct. A Tctl threshold cannot be borrowed for Tdie.
+A device that exposes only Tctl supplies an absolute temperature without
+a margin.
 
 ### Residual CPU
 
@@ -1023,9 +1032,9 @@ estimate occupancy and cannot measure work per second.
 
 Linux [process counters](https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html)
 include child CPU in fields 16 and 17 after a consuming wait. This can
-move an entire invocation into a later interval. PHP 2.0.1 and Node 3.0.1
-also include the live interpreter. The sampler checks the PID and its
-parent and retries one concurrent transition. The supervisor signals
+move an entire invocation into a later interval. Since PHP 2.0.1 and Node
+3.0.1 the total also includes the live interpreter. The sampler checks the
+PID and its parent and retries one concurrent transition. The supervisor signals
 the handover before reaping. It never waits for telemetry. PIDs stay local.
 
 An unreadable interpreter or unresolved handover makes that endpoint

@@ -2,7 +2,7 @@
 
 This is the planned physical qualification procedure in
 [Scoring §3.1](SCORING-SYSTEM.md#31-calibration-procedure). Release
-0.3.0-rc.1 still uses **uncalibrated** `dbs/0.2.0-dev`. No operator command
+0.3.0-rc.2 still uses **uncalibrated** `dbs/0.2.0-dev`. No operator command
 in this release turns measurements into official scores.
 
 Use the [field protocol](FIELD-STUDY.md) for the separate experiment on
