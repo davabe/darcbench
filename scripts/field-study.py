@@ -30,6 +30,7 @@ MIN_FREE = 3 << 30
 # These are additional limits for this supervised field protocol.
 MAX_RUN_SECONDS = 900
 MAX_C = 85
+TARGET_MS = 300
 
 
 class Stop(Exception):
@@ -442,7 +443,8 @@ def measure(metric, module, context):
             require(math.isfinite(value) and value > 0, "Invalid measured sample")
     measured = samples[2:]
     values = [sample["value"] for sample in measured]
-    median = statistics.median(values)
+    within = spread(values)
+    median = within["median"]
     require(math.isclose(metric["value"], median, rel_tol=1e-12), "Wrong metric median")
     suffix = "iterations" if module == "cpu.mixed" else "passes"
     work = context["calibration"][f"{key}.{suffix}"]
@@ -451,6 +453,8 @@ def measure(metric, module, context):
         "unit": metric["unit"], "direction": metric["direction"], "n": n,
         "median": median, "first_seven": statistics.median(values[:7]),
         "work_per_rep": work, "outliers": len(metric["outliers"]),
+        "warmup_ms": [sample["duration_ms"] for sample in samples[:2]],
+        "within_cv": within["cv"], "within_scaled_relative_mad": within["scaled_relative_mad"],
         "duration_ms": statistics.median(sample["duration_ms"] for sample in measured),
     }
 
@@ -480,7 +484,7 @@ def analyse(bundle, doctor, expected_hash, target):
                 require(context["plan"][key] == doctor["memory_plan"][key], "Actual plan changed")
         sampling = context["sampling"]
         require((context["target_rep_ms"], sampling["base_reps"], sampling["max_reps"],
-                 sampling["stability_bound"]) == (300, 7, 14, 0.15), "Unexpected sampling plan")
+                 sampling["stability_bound"]) == (TARGET_MS, 7, 14, 0.15), "Unexpected sampling plan")
         comparability.append(context["darcbench.comparability"]["fingerprint"])
         require(len(module["metrics"]) == WORKLOADS[name][1], "Incomplete metrics")
         for metric in module["metrics"]:
@@ -509,14 +513,19 @@ def summarise(runs):
         observations = [run["metrics"][key] for run in runs]
         require(len({(item["unit"], item["direction"]) for item in observations}) == 1,
                 "Metric definition changed")
+        errors = [abs(item["duration_ms"] / TARGET_MS - 1) for item in observations]
+        work = [item["work_per_rep"] for item in observations]
         result[key] = {
             "unit": observations[0]["unit"], "direction": observations[0]["direction"],
             "selected": spread([item["median"] for item in observations]),
             "first_seven": spread([item["first_seven"] for item in observations]),
             "extensions": sum(item["n"] == 14 for item in observations),
             "measured": sum(item["n"] for item in observations),
-            "median_abs_timing_error_fraction": statistics.median(
-                abs(item["duration_ms"] / 300 - 1) for item in observations),
+            "median_abs_timing_error_fraction": statistics.median(errors),
+            "max_abs_timing_error_fraction": max(errors),
+            "median_within_cv": statistics.median(item["within_cv"] for item in observations),
+            "max_within_cv": max(item["within_cv"] for item in observations),
+            "work_per_rep_min": min(work), "work_per_rep_max": max(work),
         }
     return result
 
@@ -527,14 +536,20 @@ def check_signed_thermals(doctor, signed, bundle):
     summary = bundle.get("telemetry", {})
     require(core_declared(signed) == (expected is not None)
             and summary.get("cpu_core_coverage") == expected, "Signed thermal source changed")
+    # The agent can catch peaks between two independent readings, including
+    # on package sensors. A thermal zone need not expose a critical limit.
+    peak, margin = summary.get("cpu_temp_c_max"), summary.get("cpu_critical_margin_c_min")
+    samples = summary.get("samples", 0)
+    require(samples > 0 and peak is not None and 0 < peak < MAX_C,
+            "Missing or unsafe signed CPU temperature")
+    if expected is not None or doctor.get("cpu_critical_margin_c") is not None:
+        require(margin is not None and summary.get("cpu_critical_margin_samples") == samples,
+                "Incomplete signed CPU margins")
+    require(margin is None or (math.isfinite(margin) and margin > 5),
+            "Unsafe signed CPU margin")
     if expected is not None:
-        require(summary["samples"] > 0
-                and summary["cpu_critical_margin_samples"] == summary["samples"]
-                and summary.get("cpu_critical_margin_partial", False) is False,
+        require(summary.get("cpu_critical_margin_partial", False) is False,
                 "Incomplete signed core readings")
-        peak, margin = summary.get("cpu_temp_c_max"), summary.get("cpu_critical_margin_c_min")
-        require(peak is not None and 0 < peak < MAX_C and margin is not None
-                and math.isfinite(margin) and margin > 5, "Unsafe signed core readings")
 
 
 def collect(args, folder, doctor, sensors, scope):

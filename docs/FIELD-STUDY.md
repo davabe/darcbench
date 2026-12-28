@@ -139,6 +139,12 @@ scheduler delay can still defer cancellation. A late exit stays in the
 evidence and cannot qualify as an on-time completion.
 
 Sensors can miss short peaks. The observer adds some host activity.
+After verification the helper also checks the agent's signed CPU peak and
+minimum critical margin against the running limits, including for package,
+die and zone sensors. It requires a recorded peak and, when doctor found a
+margin, a margin in every telemetry sample. A later failure leaves the
+evidence in place and stops the series before the next attempt. These
+summary checks cannot prove continuous sensor availability.
 Allow up to 90 seconds for a cancelled agent to finalise its files. A hard
 termination can leave an incomplete record. Do not restart automatically.
 
@@ -171,3 +177,36 @@ before any sharing. No files are transmitted by the helper.
    counterbalanced fixed and adaptive runs on the same host. Five runs give
    limited precision. Keep hosts separate, report missing series and never
    pool repetitions across machines as independent observations.
+
+## Diagnose batch sizing
+
+Per-metric `within_cv` and `within_scaled_relative_mad` describe measured
+values in one attempt. They exclude the two warm-ups recorded in
+`warmup_ms`. Compare the median and maximum within-run CV with
+`selected.cv` across the five runs. All are fractions. A low within-run
+CV can coexist with a large shift between runs. Inspect the range of work
+counts and the worst absolute timing error alongside the median error.
+These fields are additive diagnostics in the unsigned field report.
+
+After checking all five local bundles and their event logs, use the
+matching **source checkout** to run this optional offline simulation.
+It needs a complete report that includes the warm-up durations.
+
+```bash
+python3 -I scripts/study-field-timing.py /private/path/measurements/report.json
+```
+
+For each metric in each run, keep the original batch when the warm-ups
+bracket or touch 300 ms. Otherwise scale the work by 300 ms divided by
+the closer warm-up time, limiting the factor to 0.8–1.25. Round to the
+nearest whole unit (ties up) and apply the harness bounds of 1 to 2²⁴.
+Project the median duration in proportion to the change in work. Report
+absolute errors as fractions of 300 ms, counting each metric/run once.
+The 10% tail count is descriptive. Keep regressions visible.
+
+The script checks internal consistency only. It cannot authenticate the
+report. The projection assumes constant cost per unit and ignores startup
+cost, frequency changes and the effect on subsequent measurements.
+Use a counterbalanced physical trial with a separate workload version
+before adopting any change. This analysis leaves measured rates, the
+calibration policy and scoring anchors untouched.

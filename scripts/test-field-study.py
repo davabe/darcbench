@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 kit = runpy.run_path(str(Path(__file__).with_name("field-study.py")))
+timing = runpy.run_path(str(Path(__file__).with_name("study-field-timing.py")))
 Stop = kit["Stop"]
 TARGET = "x86_64-unknown-linux-musl"
 HASH = "f" * 64
@@ -62,6 +63,38 @@ def observation(n=14):
 
 
 class FieldStudy(unittest.TestCase):
+    def test_warmup_projection_requires_agreement_and_bounds_work(self):
+        propose = timing["proposal"]
+        for warmups, count in [([200, 400], 100), ([301, 300], 100),
+                               ([250, 200], 120), ([400, 360], 83),
+                               ([10, 15], 125), ([500, 600], 80)]:
+            self.assertEqual(propose(100, warmups), count)
+        self.assertEqual(propose(2, [100, 120]), 3)
+        self.assertEqual(propose(1, [500, 600]), 1)
+        self.assertEqual(propose(1 << 24, [10, 15]), 1 << 24)
+        for warmups in ([1], [0, 300], [True, 10], [30, float("nan")]):
+            self.assertRaises(ValueError, propose, 2, warmups)
+
+    def test_projection_reports_harm_and_preserves_the_observations(self):
+        metrics = {f"{name}.m{i}": dict(observation(7), work_per_rep=100)
+                   for name, (_, n) in kit["WORKLOADS"].items() for i in range(n)}
+        runs = [{"metrics": copy.deepcopy(metrics)} for _ in range(5)]
+        for run in runs:
+            run["metrics"]["cpu.mixed.m0"].update(duration_ms=310)
+        report = dict(schema="darcbench.field/1", version=kit["VERSION"], mode="collect",
+                      status="complete", runs=runs, summary=kit["summarise"](runs))
+        original = copy.deepcopy(report)
+        result = timing["study"](report)
+        self.assertEqual(report, original)
+        self.assertEqual(result["all"]["improved"], 110)
+        self.assertEqual(result["all"]["worsened"], 5)
+        self.assertEqual(result["cpu.mixed"]["projected_abs_error_fraction"]["over_10_percent"], 5)
+        self.assertEqual(result["all"]["observed_abs_error_fraction"]["over_10_percent"], 0)
+        self.assertRaises(ValueError, timing["study"], dict(report, status="incomplete"))
+        self.assertRaises(ValueError, timing["study"], dict(report, summary={}))
+        runs[-1]["metrics"].pop("cpu.mixed.m0")
+        self.assertRaises(ValueError, timing["study"], report)
+
     def test_packaged_output_is_normalised_before_the_agent_sees_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -427,15 +460,30 @@ class FieldStudy(unittest.TestCase):
 
     def test_summary_weights_runs_equally_and_retains_extensions(self):
         runs = [{"metrics": {"metric": observation(n)}} for n in (7, 7, 7, 14, 14)]
+        runs[-1]["metrics"]["metric"].update(duration_ms=150, work_per_rep=1)
         result = kit["summarise"](runs)["metric"]
         self.assertEqual((result["measured"], result["extensions"]), (49, 2))
         self.assertEqual((result["selected"]["median"], result["selected"]["max"]), (10, 15))
         self.assertEqual(result["first_seven"]["cv"], 0)
         self.assertGreater(result["selected"]["cv"], 0)
         self.assertAlmostEqual(result["median_abs_timing_error_fraction"], 0.1)
+        self.assertEqual(result["max_abs_timing_error_fraction"], 0.5)
+        self.assertEqual((result["work_per_rep_min"], result["work_per_rep_max"]), (1, 3))
+        self.assertEqual(result["median_within_cv"], observation(7)["within_cv"])
+        self.assertEqual(result["max_within_cv"], observation(14)["within_cv"])
         self.assertRaises(Stop, kit["summarise"], runs[:-1])
         runs[0]["metrics"]["metric"]["unit"] = "GiB/s"
         self.assertRaises(Stop, kit["summarise"], runs)
+
+    def test_within_run_dispersion_retains_outliers_but_excludes_warmups(self):
+        metric = measured(7)
+        metric["samples"][0]["duration_ms"] = 410
+        context = {"sampling": {"extended": {}}, "calibration": {"metric.iterations": 2}}
+        result = kit["measure"](metric, "cpu.mixed", context)
+        self.assertEqual(result["warmup_ms"], [410, 270])
+        self.assertEqual(result["duration_ms"], 270)
+        self.assertAlmostEqual(result["within_cv"], (81 / 7) ** 0.5 / (61 / 7))
+        self.assertEqual(result["within_scaled_relative_mad"], 0)
 
     def test_no_reordering_or_missing_samples(self):
         for key, value in (("rep", 0), ("warmup", True), ("value", float("nan")), ("duration_ms", 0)):
@@ -482,6 +530,25 @@ class FieldStudy(unittest.TestCase):
                 kit["analyse"](bundle, doctor, HASH, TARGET)
         modules[1]["context"]["plan"]["single_bytes"] += 1
         self.assertRaises(Stop, kit["analyse"], bundle, doctor, HASH, TARGET)
+
+    def test_signed_package_peak_and_margins_between_observer_readings(self):
+        check = kit["check_signed_thermals"]
+        signed = dict(findings=[])
+        summary = dict(samples=4, cpu_temp_c_max=62)
+        bundle = dict(telemetry=summary)
+        check({}, signed, bundle)  # Thermal zone without a critical limit
+        doctor = dict(cpu_critical_margin_c=50)
+        self.assertRaises(Stop, check, doctor, signed, bundle)
+        summary.update(cpu_critical_margin_c_min=31, cpu_critical_margin_samples=4)
+        check(doctor, signed, bundle)
+        for key, bad in [("cpu_temp_c_max", 85), ("cpu_temp_c_max", None),
+                         ("cpu_temp_c_max", float("nan")), ("samples", 0),
+                         ("cpu_critical_margin_samples", 3), ("cpu_critical_margin_c_min", 5),
+                         ("cpu_critical_margin_c_min", float("inf"))]:
+            with self.subTest(key=key), patch.dict(summary, {key: bad}), self.assertRaises(Stop):
+                check(doctor, signed, bundle)
+        summary["cpu_critical_margin_c_min"] = 4
+        self.assertRaises(Stop, check, {}, signed, bundle)
 
     def test_signed_core_summary_matches_doctor_and_retains_every_margin(self):
         coverage = dict(channels=12, alarm=False, at_max=False)
@@ -551,7 +618,10 @@ class FieldStudy(unittest.TestCase):
                     name = f"run_{calls.count('run'):032x}"
                     directory = Path(tmp) / "state/runs" / name
                     directory.mkdir(parents=True)
-                    data = {"run": {"run_id": name}, "environment": inspect["inventory"]}
+                    data = {"run": {"run_id": name}, "environment": inspect["inventory"],
+                            "telemetry": dict(samples=2, cpu_temp_c_max=55,
+                                              cpu_critical_margin_samples=2,
+                                              cpu_critical_margin_c_min=40)}
                     (directory / "bundle.json").write_text(json.dumps(data))
                     (directory / "events.ndjson").write_text(json.dumps(
                         {"type": "run.preflight.completed", **doctor["preflight"]}))

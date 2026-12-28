@@ -31,6 +31,10 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
   `darcbench-control migrate`. See [private operations](apps/control-plane/PRIVATE.md).
 - CI restricts publication of raw results. Post-publication checks verify
   the release channel on GitHub.
+- The CPU and memory field kit checks signed package temperature peaks
+  and critical margins after each run. It records warm-up durations and
+  separates within-run variability from shifts across five runs.
+  See the [offline timing analysis](docs/FIELD-STUDY.md#diagnose-batch-sizing).
 
 ### Workloads
 
