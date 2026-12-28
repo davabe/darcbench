@@ -166,7 +166,19 @@ echo
 echo "CLI"
 try "required runs preserve exit status and disclose only fixed diagnostic labels" check_required_run
 try "--version" "$BIN" --version
-if "$BIN" doctor --json > "$STATE/doctor.json"; then ok "doctor --json exits 0"; else bad "doctor --json exits 0"; fi
+if "$BIN" doctor --json > "$STATE/doctor.json"; then
+  ok "doctor --json exits 0"
+else
+  status=$?
+  bad "doctor --json exits 0"
+  python3 -I - "$ROOT/scripts/field-study.py" "$STATE/doctor.json" >&2 <<'PY'
+from pathlib import Path
+import runpy, sys
+detail = runpy.run_path(sys.argv[1])["refusal_summary"](Path(sys.argv[2]))
+print("Preflight refused" + detail)
+PY
+  exit "$status"
+fi
 pycheck "doctor reports uncalibrated model, storage wear and zero egress" "
 import json
 d=json.load(open('$STATE/doctor.json'))

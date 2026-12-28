@@ -332,11 +332,24 @@ def refusal_summary(path, root=Path("/sys/class/hwmon")):
         notes = []
         if preflight.get("risk") == "production_risk":
             notes.append("production risk")
+        # Only fixed labels may reach public CI logs. Messages can contain
+        # private paths, listener details or other machine-specific data.
+        for finding in preflight.get("findings", []):
+            code = finding.get("check")
+            if code in ("system.production", "system.listener_coverage", "system.load"):
+                notes.append(code)
+            elif finding.get("blocking") is True:
+                if code in ("state.directory", "storage.free_space", "storage.results_space",
+                            "storage.scratch_space", "cpu.thermal", "memory.allocation",
+                            "memory.worker_budget", "run.retained_evidence", "modules.dependencies"):
+                    notes.append(code)
+                else:
+                    notes.append("other blocker")
         if "cpu_temp_c" in data and data["cpu_temp_c"] is None:
             notes.append("CPU temperature unavailable")
             if core_only_visible(root):
                 notes.append("Intel core channels visible without a package channel")
-        return " (" + ", ".join(notes) + ")" if notes else ""
+        return " (" + ", ".join(dict.fromkeys(notes)) + ")" if notes else ""
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return ""
 

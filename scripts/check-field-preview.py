@@ -4,6 +4,7 @@
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -38,7 +39,12 @@ def check(agent, commit):
                 "The field preview lost its package identity")
         for command in ("inspect", "doctor"):
             status = json.loads((attempt / f"{command}.status.json").read_bytes())
-            require(status["exit"] == 0, f"Packaged field preview failed at {command}")
+            if status["exit"] != 0:
+                detail = ""
+                if command == "doctor":
+                    kit = runpy.run_path(str(Path(__file__).with_name("field-study.py")))
+                    detail = kit["refusal_summary"](attempt / "doctor.json")
+                raise SystemExit(f"Packaged field preview failed at {command}{detail}")
         doctor = json.loads((attempt / "doctor.json").read_bytes())
         plan = doctor["preflight"]
         require(doctor["profile"] == "custom" and doctor["workload_profile"] == "standard"

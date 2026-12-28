@@ -185,6 +185,15 @@ class FieldStudy(unittest.TestCase):
             (hw / "temp1_label").write_text("Package id 0")
             self.assertEqual(kit["refusal_summary"](path, root),
                              " (production risk, CPU temperature unavailable)")
+            path.write_text(json.dumps({"preflight": {"risk": "production_risk", "findings": [
+                {"check": "system.production", "message": "PRIVATE"},
+                {"check": "system.listener_coverage"}, {"check": "system.load"},
+                {"check": "state.directory", "blocking": True, "message": "PRIVATE"},
+                {"check": "PRIVATE", "blocking": True}, {"check": "PRIVATE", "blocking": True},
+                {"check": "PRIVATE"}]}}))
+            self.assertEqual(kit["refusal_summary"](path, root),
+                             " (production risk, system.production, system.listener_coverage, "
+                             "system.load, state.directory, other blocker)")
             for invalid in (b"", b"null", b"[]", b"{}", b'{"preflight":null}', b"\xff"):
                 path.write_bytes(invalid)
                 self.assertEqual(kit["refusal_summary"](path, root), "")
