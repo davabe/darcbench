@@ -229,7 +229,7 @@
       "download.multi": 1.5
     },
     "reference_profile": "DARC-REF-1",
-    "note": "The provisional dbs/0.2.0-dev model weights both download rates equally. Path latency metrics are diagnostic. Older results retain their original model and weights."
+    "note": "In dbs/0.3.0-dev both rates contribute equally to the diagnostic Network category. Network has zero weight in Total and does not affect stability, balance or the cap. Older results retain their original model and weights."
   },
   "licence": "Apache-2.0"
 }

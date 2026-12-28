@@ -27,6 +27,14 @@ rescored with both values retained; **major** = weights or aggregation change,
 historical runs rescored and shown alongside their original score, never
 silently replaced.
 
+### Pre-1.0 clarification · 2026-12-28
+
+During the uncalibrated 0.x series a minor increment identifies an
+incompatible scoring change, including aggregation changes. Treat the full
+model ID as the comparison boundary. Keep old models executable, with frozen
+regression inputs. Reserve 1.0 for physical qualification. The version rules
+above apply from that release onward.
+
 ## Alternatives
 
 **One version for everything.** Rejected: an agent bug fix should not invalidate

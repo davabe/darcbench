@@ -68,9 +68,8 @@ impl CategoryKey {
         }
     }
 
-    /// Nominal weight. The geometric mean normalises over categories present.
-    /// Network's 0.08 becomes 0.08/0.84 in a complete Standard run, before
-    /// the weak-link cap. See `docs/SCORING-SYSTEM.md`.
+    /// Original nominal weight used by the first two models. Use the
+    /// recorded CategoryOutcome weight for a particular score card.
     pub fn standard_weight(self) -> f64 {
         match self {
             Self::Compute => 0.26,
@@ -83,7 +82,7 @@ impl CategoryKey {
         }
     }
 
-    /// Categories a standard, rankable total score requires.
+    /// Minimum coverage of a Standard plan, including the network diagnostic.
     pub fn required_for_standard_total() -> [CategoryKey; 5] {
         [
             Self::Compute,
@@ -95,8 +94,8 @@ impl CategoryKey {
     }
 }
 
-/// A workload-oriented composite: a re-weighting of the same category scores
-/// for a specific way of using a server.
+/// A workload-oriented composite. Original models reuse category scores.
+/// The local model requires a fixed list of completed modules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompositeKey {
@@ -144,7 +143,7 @@ impl CompositeKey {
         }
     }
 
-    /// `(category, weight)` pairs. Weights sum to 1.0 per composite.
+    /// Frozen category weights for dbs/0.1.0-dev and dbs/0.2.0-dev.
     pub fn weights(self) -> &'static [(CategoryKey, f64)] {
         use CategoryKey as C;
         match self {
@@ -196,6 +195,49 @@ impl CompositeKey {
             ],
         }
     }
+
+    /// Required modules and relative weights in dbs/0.3.0-dev. Dropping the
+    /// route from Static and VPS leaves their local weights in the same
+    /// proportions. WordPress exercises its own PHP and MariaDB in one stack.
+    pub fn local_weights(self) -> &'static [(&'static str, f64)] {
+        match self {
+            Self::WordpressHosting => &[
+                ("cpu.mixed", 0.20),
+                ("storage.mixed", 0.20),
+                ("wordpress.site", 0.55),
+                ("memory.bandwidth", 0.05),
+            ],
+            // Neither an e-commerce application nor Next.js is exercised.
+            // The enum variants and earlier cards remain readable.
+            Self::PhpCommerce | Self::NodeNextjs => &[],
+            Self::DatabaseServer => &[
+                ("storage.mixed", 0.35),
+                // Preserve the original split of the database weight by
+                // metric mass. Both engines must have completed.
+                ("database.oltp", 0.35 * 5.75 / 11.75),
+                ("database.cache", 0.35 * 6.00 / 11.75),
+                ("memory.bandwidth", 0.20),
+                ("cpu.mixed", 0.10),
+            ],
+            Self::StaticMediaServer => &[
+                ("storage.mixed", 0.30),
+                ("web.static", 0.20),
+                ("cpu.mixed", 0.10),
+            ],
+            Self::BuildServer => &[
+                ("cpu.mixed", 0.45),
+                ("storage.mixed", 0.25),
+                ("memory.bandwidth", 0.20),
+                ("deployment.container", 0.10),
+            ],
+            Self::GeneralPurposeVps => &[
+                ("cpu.mixed", 0.30),
+                ("memory.bandwidth", 0.15),
+                ("storage.mixed", 0.25),
+                ("web.static", 0.15),
+            ],
+        }
+    }
 }
 
 /// A configured, versioned scoring model.
@@ -244,6 +286,13 @@ impl ScoringModel {
     pub fn for_version(version: &str) -> Option<Self> {
         match version {
             SCORING_MODEL_VERSION => Some(Self::current()),
+            "dbs/0.2.0-dev" => Some(Self {
+                version: version.to_string(),
+                reference: crate::reference::reference_dbs_0_2_0_dev(),
+                stability_penalty_span: 0.10,
+                cv_ceiling: 0.20,
+                weak_link_cap_factor: 4.0,
+            }),
             "dbs/0.1.0-dev" => Some(Self {
                 version: "dbs/0.1.0-dev".to_string(),
                 reference: crate::reference::reference_dbs_0_1_0_dev(),
@@ -274,6 +323,9 @@ impl ScoringModel {
         let mut unreferenced: Vec<String> = Vec::new();
         let mut cvs: Vec<f64> = Vec::new();
         let mut instability_flags = 0usize;
+        // Bind the change to the published model ID. The release number of
+        // the verifier must never select a policy for historical evidence.
+        let local = self.version == "dbs/0.3.0-dev";
 
         // A cycling profile is scored from its **last complete cycle**, and the
         // decline is published separately as retention. Averaging a machine's
@@ -304,8 +356,10 @@ impl ScoringModel {
                     unreferenced.push(format!("{module_id}/{}", metric.key));
                     continue;
                 };
-                if let Some(cv) = metric.summary.cv {
-                    cvs.push(cv);
+                if !local || reference.category != CategoryKey::Network {
+                    if let Some(cv) = metric.summary.cv {
+                        cvs.push(cv);
+                    }
                 }
                 // The **anchor's** direction, not the metric's. The bundle is
                 // the operator's to write; the reference profile is this
@@ -374,11 +428,21 @@ impl ScoringModel {
                 continue;
             }
             if let Some(gm) = weighted_geometric_mean(pairs) {
+                let diagnostic = local && key == CategoryKey::Network;
                 categories.push(CategoryOutcome {
                     key,
-                    label: key.label().to_string(),
+                    label: if diagnostic {
+                        "Network (diagnostic)"
+                    } else {
+                        key.label()
+                    }
+                    .to_string(),
                     score: gm * REFERENCE_ANCHOR,
-                    weight: key.standard_weight(),
+                    weight: if diagnostic {
+                        0.0
+                    } else {
+                        key.standard_weight()
+                    },
                     metric_count: pairs.len(),
                     modules: modules_by_category
                         .get(&key)
@@ -422,13 +486,15 @@ impl ScoringModel {
         // required categories are missing it is still shown (a partial run is
         // useful) but `total_is_standard` is false and the run must be reported
         // as Partial rather than ranked.
-        let total_pairs: Vec<(f64, f64)> = categories
-            .iter()
+        // A zero-weight category must also stay out of the cap and balance.
+        let contributing = categories.iter().filter(|c| c.weight > 0.0);
+        let total_pairs: Vec<(f64, f64)> = contributing
+            .clone()
             .map(|c| (c.score / REFERENCE_ANCHOR, c.weight))
             .collect();
         let uncapped_total = weighted_geometric_mean(&total_pairs)
             .map(|gm| gm * REFERENCE_ANCHOR * stability_multiplier);
-        let category_scores: Vec<f64> = categories.iter().map(|c| c.score).collect();
+        let category_scores: Vec<f64> = contributing.map(|c| c.score).collect();
         let total = uncapped_total
             .map(|t| apply_weak_link_cap(t, &category_scores, self.weak_link_cap_factor));
         let weak_link_applied = matches!(
@@ -439,40 +505,25 @@ impl ScoringModel {
             geometric_mean(&category_scores).map(|gm| if gm > 0.0 { min / gm } else { 0.0 })
         });
 
-        // --- composites --------------------------------------------------
-        let composites = CompositeKey::ALL
-            .into_iter()
-            .filter_map(|composite| {
-                let pairs: Vec<(f64, f64)> = composite
-                    .weights()
-                    .iter()
-                    .filter_map(|(cat, w)| present.get(cat).map(|s| (*s / REFERENCE_ANCHOR, *w)))
-                    .collect();
-                let covered: f64 = composite
-                    .weights()
-                    .iter()
-                    .filter(|(cat, _)| present.contains_key(cat))
-                    .map(|(_, w)| *w)
-                    .sum();
-                // Refuse to publish a workload composite from a fragment of its
-                // inputs; below 60% weight coverage the number is noise.
-                if covered < 0.60 {
-                    return None;
-                }
-                weighted_geometric_mean(&pairs).map(|gm| CompositeOutcome {
-                    key: composite,
-                    label: composite.label().to_string(),
-                    score: gm * REFERENCE_ANCHOR,
-                    weight_coverage: covered,
-                })
-            })
-            .collect();
+        let (composites, total_is_standard) = if local {
+            let complete = complete_modules(modules, scored_cycle, &self.reference);
+            let plan = profile.module_ids_v1();
+            let standard = matches!(profile, Profile::Standard | Profile::Deep)
+                && missing_required.is_empty()
+                && modules.len() == plan.len()
+                && plan.iter().all(|id| complete.contains_key(id));
+            (local_composites(&complete), standard)
+        } else {
+            (
+                historical_composites(&present),
+                missing_required.is_empty() && profile.is_standard(),
+            )
+        };
 
-        // --- efficiency ---------------------------------------------------
-        // Legacy field. Equal facet weights reproduce Compute for a complete
-        // CPU basket. Thread scaling is reported separately by cpu.mixed.
+        // Equal facet weights reproduce Compute for a complete CPU basket.
+        // Keep this field for replay, using scaling_efficiency for new runs.
         let efficiency = match (facets.get("multi_core"), facets.get("single_core")) {
-            (Some(multi), Some(single)) if *single > 0.0 => {
+            (Some(multi), Some(single)) if !local && *single > 0.0 => {
                 Some(geometric_mean(&[*multi, *single]).unwrap_or(*single))
             }
             _ => None,
@@ -484,7 +535,7 @@ impl ScoringModel {
             uncalibrated: !self.reference.calibrated,
             profile,
             total,
-            total_is_standard: missing_required.is_empty() && profile.is_standard(),
+            total_is_standard,
             categories,
             facets,
             composites,
@@ -502,6 +553,100 @@ impl ScoringModel {
             sustained,
         }
     }
+}
+
+/// A partial category can still inform the operator. A named use case
+/// requires every anchored key of each named module exactly once. The
+/// independent evidence verifier checks units, samples and version contracts.
+fn complete_modules<'a>(
+    modules: &'a [ModuleResult],
+    cycle: u32,
+    reference: &ReferenceProfile,
+) -> BTreeMap<&'a str, f64> {
+    let mut complete = BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for module in modules.iter().filter(|m| m.cycle == cycle) {
+        let id = module.module.id.as_str();
+        if !seen.insert(id) {
+            complete.remove(id);
+            continue;
+        }
+        if module.status != ModuleStatus::Completed || module.error.is_some() {
+            continue;
+        }
+        let prefix = format!("{id}/");
+        let pairs: Option<Vec<_>> = reference
+            .points
+            .range(prefix.clone()..)
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .map(|(key, point)| {
+                let name = key.strip_prefix(&prefix)?;
+                let mut matching = module.metrics.iter().filter(|m| m.key == name);
+                let metric = matching.next()?;
+                if matching.next().is_some() || metric.summary.n == 0 {
+                    return None;
+                }
+                Some((
+                    normalise(metric.value, point.value, point.direction)?,
+                    point.weight,
+                ))
+            })
+            .collect();
+        if let Some(ratio) = pairs.and_then(|v| weighted_geometric_mean(&v)) {
+            complete.insert(id, ratio);
+        }
+    }
+    complete
+}
+
+fn local_composites(complete: &BTreeMap<&str, f64>) -> Vec<CompositeOutcome> {
+    CompositeKey::ALL
+        .into_iter()
+        .filter_map(|key| {
+            let pairs: Option<Vec<_>> = key
+                .local_weights()
+                .iter()
+                .map(|(id, weight)| Some((*complete.get(id)?, *weight)))
+                .collect();
+            let ratio = weighted_geometric_mean(&pairs?)?;
+            Some(CompositeOutcome {
+                key,
+                label: key.label().to_string(),
+                score: ratio * REFERENCE_ANCHOR,
+                weight_coverage: 1.0,
+            })
+        })
+        .collect()
+}
+
+fn historical_composites(present: &BTreeMap<CategoryKey, f64>) -> Vec<CompositeOutcome> {
+    CompositeKey::ALL
+        .into_iter()
+        .filter_map(|composite| {
+            let pairs: Vec<(f64, f64)> = composite
+                .weights()
+                .iter()
+                .filter_map(|(cat, w)| present.get(cat).map(|s| (*s / REFERENCE_ANCHOR, *w)))
+                .collect();
+            let covered: f64 = composite
+                .weights()
+                .iter()
+                .filter(|(cat, _)| present.contains_key(cat))
+                .map(|(_, w)| *w)
+                .sum();
+            // Refuse to publish a workload composite from a fragment of its
+            // inputs; below 60% weight coverage the number is noise.
+            if covered < 0.60 {
+                return None;
+            }
+            weighted_geometric_mean(&pairs).map(|gm| CompositeOutcome {
+                key: composite,
+                label: composite.label().to_string(),
+                score: gm * REFERENCE_ANCHOR,
+                weight_coverage: covered,
+            })
+        })
+        .collect()
 }
 
 /// Turns a raw value into a dimensionless ratio against the reference.
@@ -532,8 +677,8 @@ fn normalise(value: f64, reference: f64, direction: Direction) -> Option<f64> {
 /// # Why a weighted geometric mean is not enough
 ///
 /// A geometric mean penalises imbalance, but only logarithmically. With the
-/// standard weights, a machine at 4x reference in compute, memory, network and
-/// web but at 0.02x in storage still aggregates to ~1.13x reference - i.e. a
+/// local weights, a machine at 5x reference in compute, memory and web
+/// but at 0.02x in storage still aggregates above reference. A
 /// server whose disk is fifty times slower than a normal one would be reported
 /// as *above average*. That is precisely the failure mode the scoring
 /// requirements forbid, and it is not a hypothetical: a cloud instance whose
@@ -628,8 +773,9 @@ pub struct ScoreCard {
     pub uncalibrated: bool,
     pub profile: Profile,
     pub total: Option<f64>,
-    /// False when the total was computed from an incomplete category set or a
-    /// non-standard profile. Such a total is informative but never rankable.
+    /// Historical models check profile and category coverage. The local
+    /// model also requires a complete Standard or Deep module plan.
+    /// Ranking additionally depends on calibration and independent validation.
     pub total_is_standard: bool,
     pub categories: Vec<CategoryOutcome>,
     /// `single_core` / `multi_core`.
@@ -642,9 +788,10 @@ pub struct ScoreCard {
     pub uncapped_total: Option<f64>,
     /// True when the weak-link cap actually reduced the total.
     pub weak_link_applied: bool,
-    /// Weakest category divided by the geometric mean of all categories, in
+    /// Weakest contributing category divided by their geometric mean, in
     /// `(0, 1]`. 1.0 is a perfectly balanced machine.
     pub balance_index: Option<f64>,
+    /// Present only on historical score cards with two CPU facets.
     pub efficiency_score: Option<f64>,
     pub median_cv: Option<f64>,
     pub instability_flags: usize,
@@ -737,9 +884,7 @@ mod tests {
             .expect("a model this build has published must stay recomputable");
         assert_eq!(old.version, "dbs/0.1.0-dev");
 
-        // The two must actually differ, or the arm is decoration. The five
-        // network latency metrics are anchored in the old model and not in the
-        // new one; that is the whole difference between them.
+        // The five network latency metrics have anchors only in 0.1.
         for key in [
             "ttfb.mean",
             "tcp_connect.mean",
@@ -757,8 +902,8 @@ mod tests {
             );
         }
 
-        // Throughput is scored by both, so the two models agree about what a
-        // link is worth and disagree only about geography.
+        // Throughput has anchors in all versions. Its contribution to
+        // Total changed independently in 0.3.
         for key in ["download.single", "download.multi"] {
             assert!(old.reference.get("network.transfer", key).is_some());
             assert!(current.reference.get("network.transfer", key).is_some());
@@ -1200,11 +1345,11 @@ mod tests {
             &[result_with_category_factors(
                 &model,
                 &[
-                    (C::Compute, 4.0),
-                    (C::Memory, 4.0),
+                    (C::Compute, 5.0),
+                    (C::Memory, 5.0),
                     (C::Storage, 0.02),
-                    (C::Network, 4.0),
-                    (C::Web, 4.0),
+                    (C::Network, 5.0),
+                    (C::Web, 5.0),
                 ],
             )],
         );

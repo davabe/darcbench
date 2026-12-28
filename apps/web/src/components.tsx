@@ -283,6 +283,9 @@ function CategoryTile({
         {Math.round(shown ?? category.score)}
       </div>
       <span className="sr-only">{`${category.label} ${Math.round(category.score)}`}</span>
+      {category.key === 'network' && category.weight === 0 && (
+        <div className="muted">Diagnostic only · excluded from Total, stability and cap</div>
+      )}
       {category.weight > 0 && presentWeight > 0 && Number.isFinite(presentWeight) && (
         <div className="muted">
           Nominal {Math.round(category.weight * 100)}% · mean weight{' '}

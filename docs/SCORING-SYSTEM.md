@@ -1,7 +1,7 @@
 # DARCBench scoring system
 
-The local Linux agent `0.3.0-rc.2` uses **`dbs/0.2.0-dev` with uncalibrated
-DARC-REF-1 targets**. Both supported models set `uncalibrated = true`.
+The local Linux agent `0.3.0-rc.3` uses **`dbs/0.3.0-dev` with uncalibrated
+DARC-REF-1 targets**. All three supported models set `uncalibrated = true`.
 Use the scores to investigate a run. Start with its physical measurements,
 coverage and verdict. A category scores 1000 when the weighted geometric
 mean of its ratios is one. Faster and slower measurements can offset each
@@ -38,7 +38,7 @@ reconstruct missing observations.
 | Storage QD1 read and write p99 | Median of per-repetition nearest-rank p99 latencies | Withheld if fewer than 100 operations per measured repetition or a repetition lacks a tail value |
 | Static web p99 | Median of usable repetition p99 values for successful responses, including delay from scheduled arrival | Below 100 successful requests in a nonempty repetition, p99 equals the maximum. The module warns and can still report a degraded series. |
 | PostgreSQL read and write `latency_estimated_p95` | Normal approximation `mean + 1.645 × standard deviation` from pgbench, weight 0.5 each | The estimate shares the mean's input and can err in either direction. In workload 2.0.0 the printed moments must also agree with the transaction log. |
-| PostgreSQL read and write `latency_p50`, `latency_p95`, `latency_p99` | Diagnostic in both development models | Scheduled latency from the retained log includes client lag. The minimum counts are 2, 20 and 100 observations per phase. |
+| PostgreSQL read and write `latency_p50`, `latency_p95`, `latency_p99` | Diagnostic in all three development models | Scheduled latency from the retained log includes client lag. The minimum counts are 2, 20 and 100 observations per phase. |
 
 For `N` observations, the one-based p99 rank is `ceil(99 × N / 100)`.
 For a reported value `v`, the counts must satisfy
@@ -56,7 +56,9 @@ response and the 198th in 200 is 0.5 ms. If the same boundary changes
 the median repetition p99, the isolated effect on a Standard run with
 all other inputs fixed at their anchors is substantial. The Web factor
 is `100^(1.25/7.25) = 2.2122` and the total factor before any cap is
-`2.2122^(0.18/0.84) ≈ 1.1855`. This [sensitivity test](../crates/darcbench-scoring/tests/model_contracts.rs)
+`2.2122^(0.18/0.76) ≈ 1.2069`. With the historical 0.2 weights the
+factor was `2.2122^(0.18/0.84) ≈ 1.1855`. This
+[sensitivity test](../crates/darcbench-scoring/tests/model_contracts.rs)
 holds mean latency and stability fixed. It does not predict a real score
 change. Equal load fractions can also mean different arrival rates.
 Inspect the absolute load, successes and ties for each repetition before
@@ -121,7 +123,8 @@ rebuilds summaries where samples exist.
 2. Look up each `module_id/metric_key` in the selected reference table.
    A missing key appears in `unreferenced_metrics` and contributes no
    category ratio or CV. An omitted metric has no entry to look up.
-3. Collect each available CV for an anchored key, then use the **anchor's
+3. Collect each available CV for an anchored key that contributes to
+   Total. The current model excludes Network CVs. Use the **anchor's
    direction** to compute the ratio. A higher-is-better ratio is
    `value / anchor`. A lower-is-better ratio is `anchor / value`.
 4. Require positive finite ratios and anchors. A rejected ratio also
@@ -143,20 +146,21 @@ respective subsets.
 A_c = sum of aᵢ in category c
 C_c = 1000 × exp(Σ aᵢ ln(rᵢ) / A_c)
 
-W = sum of nominal weights w_c of present categories
+W = sum of positive nominal weights w_c of present categories
 G = 1000 × exp(Σ w_c ln(C_c / 1000) / W)
 ```
 
-An empty category is absent. Without any category, `total`,
-`uncapped_total` and `balance_index` are absent. Missing inputs receive
+An empty category is absent. Without a positive-weight category,
+`total`, `uncapped_total` and `balance_index` are absent. A network-only
+run keeps the route diagnostic and has no local Total. Missing inputs receive
 no imputed value. Their absence redistributes weight and can raise or
 lower the result. Each category lists its contributing `modules`,
 `metric_count` and **nominal** `weight`. Check the actual metric keys too.
 Two equally sized sets can describe different work.
 
 The report's **mean weight** is the exponent `w_c / W`. For Compute the
-nominal 26% becomes 44.83% with the three Quick categories or 30.95% with
-the five Standard categories. With only Web present its mean weight is
+nominal 26% becomes 44.83% with the three Quick categories or 34.21% with
+the four local categories in Standard. With only Web present its mean weight is
 100%. These shares apply before the stability multiplier and cap. They
 cannot allocate final points additively. The dashboard updates them as
 categories arrive. A full Standard category count can coexist with failed
@@ -165,8 +169,9 @@ modules, an incomplete Deep plan or a Partial verdict.
 ### 2.3 Stability and the weak-link cap
 
 Let `v` be the unweighted median of available CVs collected in section 2.1.
-Let `L` be the lowest present category score. The defaults for both models
-are shown below.
+Let `L` be the lowest score among present categories with positive weight.
+Only those categories enter the balance calculation. All three models use
+the following defaults.
 
 ```text
 stability_index      = clamp(1 − v / 0.20, 0, 1)   if v exists, else 0.5
@@ -190,7 +195,7 @@ The live score event has no uncapped value, so an observed total at the cap
 cannot tell the viewer whether the cap reduced the aggregate. The saved
 card and report carry the recorded decision.
 
-Each available CV has one vote, including those of anchored tail metrics.
+Each included CV has one vote, including those of anchored tail metrics.
 A category with many metrics can have more influence on the median.
 A single erratic subsystem can leave the median unchanged. Warning counts
 in `instability_flags` do not multiply the score. The validator's 0.25
@@ -243,7 +248,7 @@ covers the new union. Failed attempts stay in the evidence.
 
 The provisional message carries categories, facets and Total. Its
 projection needs only the selected cycle. Finalisation recomputes the
-full score card and retention from the complete run. Both frozen models
+full score card and retention from the complete run. All three models
 give the same provisional events as recomputing every prefix in the
 [regression tests](../crates/darcbench-scoring/tests/model_contracts.rs).
 See [the cost experiment](experiments/2026-12-15-event-replay.md#live-score-projections).
@@ -291,17 +296,18 @@ ability to predict application performance requires independent workload data.
 
 The current model has **80 anchors for 11 modules**. Of the 91 catalogued
 metrics, five network path metrics and six observed PostgreSQL percentiles
-lack anchors. Both development models keep the six PostgreSQL diagnostics
+lack anchors. All three development models keep the six PostgreSQL diagnostics
 in `unreferenced_metrics` without changing any score. The table counts all
-possible anchored keys. Actual coverage depends on the run.
+possible anchored keys. Of the 80 anchors, 78 contribute to Total and
+two give a separate Network diagnostic. Actual coverage depends on the run.
 
 | Category | Modules | Anchors | Sum of metric weights | Nominal weight | Effective in complete Standard |
 |---|---|---:|---:|---:|---:|
-| Compute | `cpu.mixed` | 10 | 10.00 | 0.26 | 30.95% |
-| Memory | `memory.bandwidth` | 13 | 13.50 | 0.12 | 14.29% |
-| Storage | `storage.mixed` | 10 | 11.75 | 0.20 | 23.81% |
-| Network | `network.transfer` | 2 | 3.00 | 0.08 | 9.52% |
-| Web | `web.static`, `php.runtime`, `node.runtime`, `wordpress.site` | 26 | 27.00 | 0.18 | 21.43% |
+| Compute | `cpu.mixed` | 10 | 10.00 | 0.26 | 34.21% |
+| Memory | `memory.bandwidth` | 13 | 13.50 | 0.12 | 15.79% |
+| Storage | `storage.mixed` | 10 | 11.75 | 0.20 | 26.32% |
+| Network | `network.transfer` | 2 | 3.00 | 0 | 0% |
+| Web | `web.static`, `php.runtime`, `node.runtime`, `wordpress.site` | 26 | 27.00 | 0.18 | 23.68% |
 | Database | `database.oltp`, `database.cache` | 12 | 11.75 | 0.12 | Absent |
 | Deployment | `deployment.container` | 7 | 6.75 | 0.04 | Absent |
 
@@ -314,59 +320,88 @@ WordPress have no separate category on the card.
 | Plan with every listed category present | Categories | W |
 |---|---|---:|
 | Quick or Endurance | Compute, Memory, Storage | 0.58 |
-| Standard | Quick categories, Network, Web | 0.84 |
+| Standard | Quick categories, Network diagnostic, Web | 0.76 |
 | `standard-local` preset, published as Custom | Quick categories, Web | 0.76 |
-| Deep | All seven | 1.00 |
+| Deep | All seven including Network diagnostic | 0.92 |
 | ReadOnly | Compute, Memory | 0.38 |
 | WebOnly | Web | 0.18 |
 
-`total_is_standard` requires the five Standard categories and a profile
-for which `Profile::is_standard()` is true. That method excludes Custom
-and ReadOnly. Deep can satisfy the flag even if every optional module
-failed. The flag alone establishes neither completeness nor eligibility.
+The Standard profile still requests Network and requires that diagnostic
+for full coverage. `missing_required_categories` lists absent categories
+among Compute, Memory, Storage, Network and Web. With `dbs/0.3.0-dev`,
+`total_is_standard` additionally requires the full Standard or Deep plan,
+with each expected module completed exactly once in the scored cycle
+and all its anchored inputs usable. A failed optional Deep workload
+prevents this flag even with five categories present. Missing inputs can
+still change the value of a partial Total. Check the flag, module statuses
+and independent verdict before comparing totals.
+
+In both historical models the five categories and `Profile::is_standard()`
+sufficed for this flag, so a Deep run could satisfy it even after all six
+optional modules failed. The original cards retain their recorded meaning.
+No value of this flag grants validation or ranking.
 
 ### 4.2 CPU and Efficiency
 
 Compute combines five single-thread and five multi-thread rates with
-equal weights. Let `S` and `M` be the corresponding normalised facet
-scores. With both facets present, `efficiency_score = sqrt(S × M)`.
-On the full ten-key set, **Efficiency equals Compute** up to floating-point
-rounding because `ln(Compute) = (ln(S) + ln(M)) / 2`. With a
-missing facet Efficiency is absent. Unequal surviving facet weights can
-break the identity in incomplete inputs.
+equal weights. The current model reports both facets and sets the legacy
+`efficiency_score` to null. The older models returned the geometric mean
+of the two facet scores when both were present. With all ten anchored
+measurements, that number repeats Compute up to floating-point rounding.
 
-The score uses no worker count, energy or price. Holding single-thread
-rates constant while doubling all multi-thread rates multiplies both
-Compute and Efficiency by `sqrt(2)`. For scaling, use the separate CPU
-context field `scaling_efficiency`. With more than one worker this
-averages the raw paired ratios `multi / (single × threads)` arithmetically.
-The facet scores use different reference rates. Dividing those scores
-cannot recover this measure.
+For scaling, use the separate CPU context field `scaling_efficiency`.
+With more than one worker this averages the raw paired ratios
+`multi / (single × threads)` arithmetically. The facet scores use
+different reference rates. Dividing those scores cannot recover this
+measure. No score accounts for power use or price.
 
 ### 4.3 Workload composites
 
-Each row gives the complete set of category weights. A dash means zero.
+A current composite is a prediction to investigate. It requires **all**
+the named modules in its row. The scorer checks the selected cycle for
+one completed attempt per required module, without an error or degraded
+status. Every anchored key must occur once and supply a nonempty summary
+and a valid positive ratio. The independent validator checks the evidence
+for the reported workload version. A missing composite means insufficient
+evidence. Never substitute zero or an estimate from other categories.
 
-| Composite | Compute | Memory | Storage | Network | Web | Database | Deployment |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| WordPress Hosting | .20 | .05 | .20 | – | .30 | .25 | – |
-| PHP Commerce | .25 | .05 | .15 | – | .25 | .30 | – |
-| Node / Next.js | .40 | .15 | .10 | – | .30 | – | .05 |
-| Database Server | .10 | .20 | .35 | – | – | .35 | – |
-| Static / Media Server | .10 | – | .30 | .40 | .20 | – | – |
-| Build Server | .45 | .20 | .25 | – | – | – | .10 |
-| General Purpose VPS | .30 | .15 | .25 | .15 | .15 | – | – |
+| Composite | Required modules and relative weights |
+|---|---|
+| WordPress Hosting | `cpu.mixed` .20, `storage.mixed` .20, `wordpress.site` .55, `memory.bandwidth` .05 |
+| Database Server | `storage.mixed` .35, `database.oltp` and `database.cache` together .35, `memory.bandwidth` .20, `cpu.mixed` .10 |
+| Static / Media Server | `storage.mixed` .30, `web.static` .20, `cpu.mixed` .10 |
+| Build Server | `cpu.mixed` .45, `storage.mixed` .25, `memory.bandwidth` .20, `deployment.container` .10 |
+| General Purpose VPS | `cpu.mixed` .30, `memory.bandwidth` .15, `storage.mixed` .25, `web.static` .15 |
 
-`weight_coverage` sums the row weights of **present categories**. Below
-0.60 the scorer withholds the composite. Otherwise it applies the weighted
-geometric mean to the category scores, dividing by covered weight. The
-stability multiplier and weak-link cap apply only to Total.
+Compute a weighted geometric mean of each module's anchored ratios, then
+the weighted geometric mean of those module results using the row weights.
+Multiply by 1000. The two means each normalise their own weights. The
+database share splits in proportion to the existing metric weights
+(5.75 for PostgreSQL, 6 for Valkey). Removing the external route leaves
+weight sums of .60 for Static and .85 for VPS. Every published composite
+has `weight_coverage = 1`. Only Total receives the stability penalty and
+weak-link cap.
 
-For example, Quick can yield a Database Server composite with coverage
-`0.10 + 0.20 + 0.35 = 0.65` from CPU, memory and storage alone. Standard
-can yield WordPress Hosting at 0.75 coverage while running only static
-web within Web. Check the workload list before treating a composite as
-evidence about an application.
+The isolated WordPress stack already runs PHP and MariaDB. The new
+composite assigns the former Web and Database allocations (.30 + .25)
+to that stack. Node, the host PHP interpreter and separate database
+benchmarks have no effect on this composite. With all other ratios at
+one, slowing all five WordPress measurements to one tenth of reference
+gives `1000 × 0.1^0.55 ≈ 281.84`. A failed WordPress module withholds
+the composite entirely. These weights are provisional and need independent
+application data to assess predictive value.
+
+Quick has no complete composite. Standard can support the two local
+Static and VPS composites. Neither the PHP nor Node runtime exercises
+a commerce application or Next.js. Their individual measurements remain
+available and the two corresponding application labels are withheld.
+
+For `dbs/0.1.0-dev` and `dbs/0.2.0-dev`, the
+[original weights](../crates/darcbench-scoring/src/model.rs) still apply
+to entire categories. Missing categories are omitted, the rest are
+renormalised and the minimum weight coverage is .60. Thus a historical
+Quick card could give Database Server .65 coverage without a database.
+Recompute the original model before deriving a separate local card.
 
 ## 5. Worked examples and sensitivity
 
@@ -382,9 +417,9 @@ For a five-category Standard example, set Storage to 20, the other four
 categories to 4000 and the multiplier to 1.
 
 ```text
-uncapped_total = 4000 × (20 / 4000)^(0.20 / 0.84) ≈ 1132.91
-balance_index  = 20 / (20 × 4000⁴)^(1/5)          ≈ 0.01443
-total          = min(1132.91, 4 × 20)             = 80
+uncapped_total = 4000 × (20 / 4000)^(0.20 / 0.76) ≈ 992.03
+balance_index  = 20 / (20 × 4000³)^(1/4)          ≈ 0.01880
+total          = min(992.03, 4 × 20)              = 80
 ```
 
 At fixed coverage and stability, multiplying one ratio by `f` multiplies
@@ -394,22 +429,24 @@ If the cap binds throughout and the same category remains uniquely weakest,
 Total follows that category proportionally. Other categories then have
 zero local influence. Reapply the cap after any change.
 
-Network's 0.08 is a nominal weight. For Standard, multiplying both download
-rates by ten multiplies uncapped Total by `10^(0.08 / 0.84) ≈ 1.2452`.
-A sufficiently slow Network can also set the cap.
+In 0.2, multiplying both download rates by ten in Standard multiplied the
+uncapped Total by `10^(0.08 / 0.84) ≈ 1.2452`. A sufficiently slow route
+could set the cap. In 0.3 the diagnostic follows download rates, while
+Total, its stability factor, cap, balance and composites stay unchanged.
+Network failure can still affect the verdict and coverage.
 
 ### 5.2 SHA-256 scenario
 
 Multiplying **both** SHA-256 rates by seven at fixed CV and otherwise
-unchanged inputs multiplies Compute, both facets and Efficiency by
+unchanged inputs multiplies Compute and both facets by
 `7^(2/10) ≈ 1.4758`. With all ten CPU keys the uncapped Total changes by
 `7^(0.2 × 0.26 / W)`.
 
 | Measured categories | W | Increase in uncapped Total |
 |---|---:|---:|
 | Quick set | 0.58 | 19.06% |
-| Standard set | 0.84 | 12.80% |
-| All seven | 1.00 | 10.65% |
+| Standard set | 0.76 | 14.24% |
+| All seven including Network diagnostic | 0.92 | 10.65% |
 
 Seven is a hypothetical factor motivated by the [field observations](FIELD-EVIDENCE.md).
 The [CPU implementation](../crates/darcbench-core/src/cpu_mixed.rs)
@@ -432,18 +469,20 @@ would change 120 historical intervals without changing the medians.
 
 For a separate example, the [signed Deep run beginning 90e392e0](../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json)
 shows how a **model change on the same measurements** affects the result.
-The second row is a calculation from that file using the current anchors.
+The two derived rows use the same file and the same download anchors.
 No workload was rerun.
 
 | Model | Network keys scored | Network | Median CV | Total |
 |---|---:|---:|---:|---:|
 | Original `dbs/0.1.0-dev` | 7 | 2666.06 | 0.4144% | 1185.47 |
 | Recomputed `dbs/0.2.0-dev` | 2 | 4452.25 | 0.3054% | 1245.48 |
+| Recomputed `dbs/0.3.0-dev` | 2 (diagnostic) | 4452.25 | 0.2736% | 1089.53 |
 
 Using download rates in Mbit/s rounded to three decimals gives a Network
 score of `1000 × sqrt((2139.123 / 800) × (6968.522 / 940)) ≈ 4452.25`.
 The original card has `total_is_standard = true` despite six failed
-modules. The change in Total reflects both Network and the set of CVs.
+modules. In 0.3 the flag is false and WordPress Hosting is absent.
+The change in Total reflects both Network and the set of CVs.
 These files preserve historical workloads and cannot establish performance
 under the RC's newer workload versions.
 
@@ -492,14 +531,16 @@ significance or exclude unmeasured contention.
    keys, units, directions and category contributors. Check the full
    version's evidence contract. Missing facts or unusable ratios can
    prevent a decision.
-5. Match agent version and build target. Require release builds, completed
+5. Match agent version, build target and signed executable hash. Require release builds, completed
    runs, successful independent checks and completed modules. Degradation,
    excessive variance, missing metadata or a required contribution absent
    from the selected plan prevent a comparable result. The independent
    reasons apply even when every module reported completion.
 6. Match the [environment digest](../crates/darcbench-inventory/src/lib.rs).
    It includes execution scope, virtualisation, kernel, CPU, memory,
-   storage and link facts. A difference in the digest blocks comparability.
+   storage and link facts. The default `same-host` mode blocks a difference.
+   CLI `--scope cross-host` permits differing inventory digests. An absent
+   or malformed executable hash leaves a comparison unresolved in either mode.
 7. Keep operating systems separate as described in [ADR-0016](adr/0016-client-reference-darc-ref-c1.md).
    This Linux RC checks the target and kernel. It applies no cross-OS
    adjustment.
@@ -512,7 +553,7 @@ is better, with the operands reversed when lower is better.
 ## 7. Validation, versioning and rescoring
 
 The agent writes `darcbench.bundle/1` with protocol `darcbench.events/1`.
-The current validator is `dbv/0.3.0`. Model, validator, workload, schema
+The current validator is `dbv/0.4.0`. Model, validator, workload, schema
 and agent versions have [separate roles](BENCHMARK-MODULE-SPEC.md#version-boundaries).
 
 - Both local and strict checks examine the plan, metric consistency and
@@ -545,8 +586,9 @@ and agent versions have [separate roles](BENCHMARK-MODULE-SPEC.md#version-bounda
   most `SelfReported`. Server validation would also require a calibrated
   Standard total and complete comparison evidence.
 
-The current model scores only `download.single` and `download.multi` in
-Network. The earlier `dbs/0.1.0-dev` model also anchors `ttfb.mean`,
+The current model and `dbs/0.2.0-dev` score only `download.single` and
+`download.multi` in Network. Only the current model excludes Network
+from Total. The earlier `dbs/0.1.0-dev` model also anchors `ttfb.mean`,
 `tcp_connect.mean`, `tcp_connect.jitter`, `tls_handshake.mean` and
 `dns_resolve.mean`. Those five keys remain diagnostic in the current
 model. The [rescore job](../apps/control-plane/src/job.rs) verifies the
@@ -554,11 +596,10 @@ source first and keeps both cards with the source state. The new card
 cannot recover observations the producer omitted.
 
 [ADR-0007](adr/0007-scoring-versioning.md) requires a corpus check for
-score-preserving patches. Minor versions can introduce metrics or
-categories. Changes to weights or aggregation require a major version.
-Retain original and recomputed values together. The historical reference
-constructor currently adds five anchors to the provisional table. Preserve
-both old tables and their calculation rules before changing shared inputs.
+score-preserving patches. Before 1.0 each minor version can introduce
+an incompatible aggregation rule. After 1.0 weight or aggregation changes
+require a major version. Keep the original and recomputed cards together.
+Preserve the 0.1 and 0.2 inputs and formulas when updating any shared code.
 
 ## 8. Source and regression map
 

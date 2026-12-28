@@ -15,6 +15,9 @@ pub fn coverage(card: &ScoreCard) -> String {
 
 /// Nominal and normalized weights describe the geometric mean before capping.
 pub fn weight(card: &ScoreCard, category: &CategoryOutcome) -> String {
+    if category.key == CategoryKey::Network && category.weight == 0.0 {
+        return "Diagnostic only · excluded from Total, stability and cap".into();
+    }
     match card.mean_weight(category.key) {
         Some(fraction) => format!(
             "nominal {:.0}% · mean weight {:.2}%",

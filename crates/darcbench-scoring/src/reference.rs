@@ -320,9 +320,9 @@ pub(crate) fn reference_dbs_0_2_0_dev() -> ReferenceProfile {
     // 1 Gbit/s reference port. Payload rates depend on timing, path,
     // provider and client. An interface inventory cannot validate them.
     //
-    // The nominal category weight is 0.08, renormalised over observed
-    // categories. The weakest category may also set the total's upper bound.
-    // Five path metrics had 4 of 7 weight in the previous model. Here they
+    // The downloads define a diagnostic category in dbs/0.3.0-dev.
+    // In dbs/0.2.0-dev that category had weight 0.08 and could cap Total.
+    // Five path metrics had 4 of 7 weight in dbs/0.1.0-dev. Here they
     // remain visible in unreferenced_metrics. The field observations cannot
     // isolate server processing from network and endpoint effects.
     // See docs/FIELD-EVIDENCE.md for a legacy rate above the interface

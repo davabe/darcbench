@@ -76,6 +76,13 @@ describe('ScoreBoard', () => {
     expect(screen.getByText('Nominal 30% · mean weight 100.00%')).toBeTruthy();
   });
 
+  it('keeps network diagnostics out of both scored weights and facets', () => {
+    render(<ScoreBoard total={500} provisional={false} verdict="partial"
+      categories={[category('network', 12, 0), category('compute', 500, 0.26)]} />);
+    expect(screen.getByText(/Diagnostic only · excluded from Total/)).toBeTruthy();
+    expect(screen.getByText('Nominal 26% · mean weight 100.00%')).toBeTruthy();
+  });
+
   it('renormalizes over scored categories as a provisional basket changes', () => {
     const quick = [
       category('compute', 400, 0.26), category('memory', 800, 0.12),
