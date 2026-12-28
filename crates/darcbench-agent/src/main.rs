@@ -827,6 +827,9 @@ fn write_score_summary(
         )?;
     }
     writeln!(out, "  {}", score_notes::coverage(scores))?;
+    if let Some(note) = score_notes::withheld(scores) {
+        writeln!(out, "  {note}")?;
+    }
     for (key, value) in &scores.facets {
         writeln!(out, "  {key:<12} {value:.0}  derived facet")?;
     }
@@ -1942,6 +1945,9 @@ mod tests {
             .score_run(darcbench_protocol::Profile::Custom, &[]);
         let text = render(&empty);
         assert!(text.contains("No stability estimate"));
+        assert!(text.contains("Insufficient evidence to score WordPress Hosting"));
+        assert!(!text.contains("Next.js"));
+        assert!(!measured.contains("Insufficient evidence to score"));
         assert!(text.contains("total        n/a"));
         assert!(!text.contains("factor"));
         empty.total = Some(400.0);

@@ -22,7 +22,12 @@ pub(super) fn plausible(metric: &Metric) -> bool {
         3 => return summary_matches_samples(s, &[s.min, s.median, s.max]),
         _ => {}
     }
-    if s.cv != (s.mean > f64::EPSILON).then(|| s.stddev / s.mean)
+    let expected_cv = if s.mean > f64::EPSILON {
+        Some(s.stddev / s.mean)
+    } else {
+        None
+    };
+    if s.cv != expected_cv
         || s.mad
             .is_some_and(|mad| !(0.0..=(s.max - s.median).max(s.median - s.min)).contains(&mad))
     {

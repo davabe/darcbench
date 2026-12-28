@@ -189,6 +189,9 @@ pub fn render(bundle: &Bundle) -> String {
         ));
     }
     html.push_str("</div>");
+    if let Some(note) = score_notes::withheld(&bundle.scores) {
+        html.push_str(&format!(r#"<p class="note">{}</p>"#, escape(&note)));
+    }
     if bundle.scores.total.is_some() {
         html.push_str(
             "<p class=\"note\">Mean weights describe the geometric mean before stability and
@@ -1549,6 +1552,18 @@ mod tests {
             "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
         ))
         .expect("signed Deep run")
+    }
+
+    #[test]
+    fn current_reports_distinguish_missing_applications_from_a_zero_score() {
+        let mut bundle = historical();
+        assert!(!render(&bundle).contains("Insufficient evidence to score"));
+        bundle.scores = darcbench_scoring::ScoringModel::current()
+            .score_run(bundle.run.profile, &bundle.modules);
+        let html = render(&bundle);
+        assert!(html.contains("Insufficient evidence to score WordPress Hosting"));
+        assert!(html.contains("non-standard total"));
+        assert!(html.contains("Diagnostic only · excluded from Total"));
     }
 
     #[test]

@@ -259,7 +259,10 @@ impl LoadOutcome {
     /// One core for the entire window represents 100%.
     pub fn process_cpu_pct(&self) -> Option<f64> {
         let cpu = self.process_cpu?;
-        (!self.elapsed.is_zero()).then(|| cpu.as_secs_f64() / self.elapsed.as_secs_f64() * 100.0)
+        if self.elapsed.is_zero() {
+            return None;
+        }
+        Some(cpu.as_secs_f64() / self.elapsed.as_secs_f64() * 100.0)
     }
 
     /// Report the measured condition. Target rejections can produce the

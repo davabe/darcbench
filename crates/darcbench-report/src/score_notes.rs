@@ -10,7 +10,34 @@ pub fn coverage(card: &ScoreCard) -> String {
         .iter()
         .filter(|&&key| card.category(key).is_some())
         .count();
-    format!("Standard categories {present}/{}", required.len())
+    let mut note = format!("Standard categories {present}/{}", required.len());
+    if card.total.is_some() && !card.total_is_standard {
+        note.push_str(" · non-standard total");
+    }
+    note
+}
+
+/// A blank application score means the evidence threshold was not reached.
+/// The supported use cases depend on the model that produced this card.
+pub fn withheld(card: &ScoreCard) -> Option<String> {
+    use darcbench_scoring::model::CompositeKey;
+
+    if card.scoring_model != "dbs/0.3.0-dev" {
+        return None;
+    }
+    let labels: Vec<_> = CompositeKey::ALL
+        .into_iter()
+        .filter(|key| !key.local_weights().is_empty())
+        .filter(|key| !card.composites.iter().any(|score| score.key == *key))
+        .map(CompositeKey::label)
+        .collect();
+    if labels.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Insufficient evidence to score {}",
+        labels.join(", ")
+    ))
 }
 
 /// Nominal and normalized weights describe the geometric mean before capping.

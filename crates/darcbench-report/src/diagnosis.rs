@@ -124,7 +124,11 @@ impl Window<'_> {
                 return None;
             }
         }
-        (n >= 2 && total.is_finite()).then(|| total / n as f64)
+        if n >= 2 && total.is_finite() {
+            Some(total / n as f64)
+        } else {
+            None
+        }
     }
 }
 

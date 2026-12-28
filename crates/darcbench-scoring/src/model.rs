@@ -815,7 +815,11 @@ impl ScoreCard {
     pub fn mean_weight(&self, key: CategoryKey) -> Option<f64> {
         let weight = self.categories.iter().find(|row| row.key == key)?.weight;
         let sum: f64 = self.categories.iter().map(|row| row.weight).sum();
-        (weight > 0.0 && sum.is_finite() && sum >= weight).then(|| weight / sum)
+        if weight > 0.0 && sum.is_finite() && sum >= weight {
+            Some(weight / sum)
+        } else {
+            None
+        }
     }
 
     /// Project a score onto the event wire format. Facets have zero weight

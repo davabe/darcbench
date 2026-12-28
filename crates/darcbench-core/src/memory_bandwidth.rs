@@ -1530,7 +1530,11 @@ impl MemoryBandwidth {
 fn cache_cliff(metrics: &[Metric]) -> Option<f64> {
     let cached = metrics.iter().find(|m| m.key == "cache_read.single")?;
     let dram = metrics.iter().find(|m| m.key == "sequential_read.single")?;
-    (dram.value > 0.0).then(|| cached.value / dram.value)
+    if dram.value > 0.0 {
+        Some(cached.value / dram.value)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
