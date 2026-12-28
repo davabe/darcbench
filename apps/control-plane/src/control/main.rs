@@ -6,6 +6,7 @@ mod evidence;
 mod history;
 mod local;
 mod recovery;
+mod retention;
 
 use anyhow::{ensure, Context};
 use clap::{Parser, Subcommand};
@@ -34,6 +35,8 @@ struct Args {
 enum Action {
     /// Create the schema once, in an empty dedicated database.
     Init,
+    /// Upgrade an existing private database in place with old services stopped.
+    Migrate,
     /// Create a team and print its owner's only copy of the API key.
     Provision {
         #[arg(long)]
@@ -114,9 +117,37 @@ async fn connect(config: &Config, initializing: bool) -> anyhow::Result<Client> 
             .query_one("SELECT v FROM darc.version", &[])
             .await?
             .try_get(0)?;
-        ensure!(version == 1, "unsupported control plane schema");
+        ensure!(
+            version == 2,
+            "expected schema 2, stop older services and run darcbench-control migrate"
+        );
     }
     Ok(client)
+}
+
+async fn migrate(client: &mut Client) -> anyhow::Result<()> {
+    let tx = client.transaction().await?;
+    tx.batch_execute("LOCK TABLE darc.version IN ACCESS EXCLUSIVE MODE")
+        .await?;
+    let version: i32 = tx
+        .query_one("SELECT v FROM darc.version", &[])
+        .await?
+        .try_get(0)?;
+    match version {
+        1 => {
+            tx.query_one(
+                "SELECT set_config('darc.migration_validator',$1,true)",
+                &[&darcbench_report::validate::VALIDATOR_VERSION],
+            )
+            .await?;
+            tx.batch_execute(include_str!("../../migrations/002.sql"))
+                .await?;
+        }
+        2 => {}
+        _ => anyhow::bail!("unsupported control plane schema"),
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn scope(tx: &Transaction<'_>, team: i64) -> Result<(), tokio_postgres::Error> {
@@ -155,18 +186,17 @@ async fn main() -> anyhow::Result<()> {
         .user(args.user)
         .dbname(args.database)
         .options("-c search_path=pg_catalog,darc -c statement_timeout=10000 -c lock_timeout=3000");
-    let initializing = matches!(args.action, Action::Init);
+    let initializing = matches!(args.action, Action::Init | Action::Migrate);
     let mut client = connect(&db, initializing)
         .await
         .context("connect to private database")?;
-    if initializing {
+    if matches!(args.action, Action::Init) {
         client
             .batch_execute(include_str!("../../migrations/001.sql"))
             .await?;
-        return Ok(());
     }
     match args.action {
-        Action::Init => unreachable!(),
+        Action::Init | Action::Migrate => migrate(&mut client).await?,
         Action::Provision { org, team, owner } => {
             let result = provision(&mut client, &org, &team, &owner).await?;
             println!("{result}");

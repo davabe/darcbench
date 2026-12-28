@@ -5,7 +5,7 @@ use super::{
     audit, evidence, scope,
 };
 use axum::http::HeaderMap;
-use darcbench_report::{transfer::transfer_id, Bundle};
+use darcbench_report::{transfer::transfer_id, validate::VALIDATOR_VERSION, Bundle};
 use darcbench_scoring::{CategoryKey, ScoringModel, KNOWN_MODELS, SCORING_MODEL_VERSION};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -17,18 +17,20 @@ pub(super) async fn runs(tx: &Transaction<'_>, a: &Actor, headers: &HeaderMap) -
         Some(value) => value.parse().map_err(|_| BAD)?,
     };
     let rows=tx.query("SELECT jsonb_build_object('seq',r.seq,'run_id',r.run_id,'agent',r.agent,
-        'profile',r.profile,'received',r.received,'model',j.model,
-        'status',CASE WHEN j.failure IS NOT NULL THEN 'rejected' WHEN j.result IS NULL THEN 'queued' ELSE 'processed' END,
+        'profile',r.profile,'received',r.received,'model',$3::text,'validator',$4::text,
+        'status',CASE WHEN r.deleting_store IS NOT NULL THEN 'deleting'
+        WHEN j.model IS NULL THEN 'needs_validation' WHEN j.failure IS NOT NULL THEN 'rejected' WHEN j.result IS NULL THEN 'queued' ELSE 'processed' END,
         'state',j.result->'source_state','uncalibrated',j.result#>'{rescored,uncalibrated}',
         'total',j.result#>'{rescored,total}')
-        FROM runs r JOIN jobs j USING(team,digest) WHERE r.team=$1 AND r.seq<$2 AND j.model=$3
-        ORDER BY r.seq DESC LIMIT 50",&[&a.team,&before,&SCORING_MODEL_VERSION]).await?;
+        FROM runs r LEFT JOIN jobs j ON (j.team,j.digest,j.model,j.validator)=(r.team,r.digest,$3,$4)
+        AND r.deleting_store IS NULL WHERE r.team=$1 AND r.seq<$2
+        ORDER BY r.seq DESC LIMIT 50",&[&a.team,&before,&SCORING_MODEL_VERSION,&VALIDATOR_VERSION]).await?;
     Ok(Value::Array(rows.iter().map(|r| r.get(0)).collect()))
 }
 
 pub(super) async fn detail(tx: &Transaction<'_>, a: &Actor, run: &str) -> Reply {
-    let rows=tx.query("SELECT jsonb_build_object('model',model,'queued',queued,'result',result,'error',failure)
-        FROM runs JOIN jobs USING(team,digest) WHERE team=$1 AND run_id=$2 ORDER BY model",
+    let rows=tx.query("SELECT jsonb_build_object('model',model,'validator',validator,'queued',queued,'result',result,'error',failure)
+        FROM runs JOIN jobs USING(team,digest) WHERE team=$1 AND run_id=$2 AND deleting_store IS NULL ORDER BY model,validator",
         &[&a.team,&run]).await?;
     if rows.is_empty() {
         return Err(MISSING);
@@ -42,7 +44,7 @@ pub(super) async fn enqueue(tx: &Transaction<'_>, a: &Actor, run: &str, body: &[
     ScoringModel::for_version(model).ok_or(BAD)?;
     let digest: String = tx
         .query_opt(
-            "SELECT digest FROM runs WHERE team=$1 AND run_id=$2",
+            "SELECT digest FROM runs WHERE team=$1 AND run_id=$2 AND deleting_store IS NULL FOR SHARE",
             &[&a.team, &run],
         )
         .await?
@@ -50,9 +52,9 @@ pub(super) async fn enqueue(tx: &Transaction<'_>, a: &Actor, run: &str, body: &[
         .get(0);
     let added = tx
         .execute(
-            "INSERT INTO jobs(team,digest,model) VALUES($1,$2,$3) ON CONFLICT(team,digest,model)
+            "INSERT INTO jobs(team,digest,model,validator) VALUES($1,$2,$3,$4) ON CONFLICT(team,digest,model,validator)
             DO UPDATE SET queued=now(),failure=NULL WHERE jobs.failure->>'code'='object_unavailable'",
-            &[&a.team, &digest, &model],
+            &[&a.team, &digest, &model, &VALIDATOR_VERSION],
         )
         .await?
         == 1;
@@ -62,11 +64,42 @@ pub(super) async fn enqueue(tx: &Transaction<'_>, a: &Actor, run: &str, body: &[
             a.team,
             Some(a.id),
             "run.rescore",
-            &format!("{run}/{model}"),
+            &format!("{run}/{model}/{VALIDATOR_VERSION}"),
         )
         .await?;
     }
-    Ok(json!({"created":added,"model":model}))
+    Ok(json!({"created":added,"model":model,"validator":VALIDATOR_VERSION}))
+}
+
+/// Queue missing pairs only, never replace a result or silently retry a rejection.
+/// A bounded batch lets operators repeat the request until it reports zero.
+pub(super) async fn revalidate(tx: &Transaction<'_>, a: &Actor) -> Reply {
+    tx.query_one(
+        "SELECT id FROM teams WHERE id=$1 FOR NO KEY UPDATE",
+        &[&a.team],
+    )
+    .await?;
+    let count = tx
+        .execute(
+            "INSERT INTO jobs(team,digest,model,validator)
+         SELECT r.team,r.digest,$2,$3 FROM runs r
+         WHERE r.team=$1 AND r.deleting_store IS NULL AND NOT EXISTS (
+            SELECT 1 FROM jobs j WHERE (j.team,j.digest,j.model,j.validator)=(r.team,r.digest,$2,$3)
+         ) ORDER BY r.seq LIMIT 100 ON CONFLICT DO NOTHING",
+            &[&a.team, &SCORING_MODEL_VERSION, &VALIDATOR_VERSION],
+        )
+        .await?;
+    if count > 0 {
+        audit(
+            tx,
+            a.team,
+            Some(a.id),
+            "team.revalidate",
+            &format!("{SCORING_MODEL_VERSION}/{VALIDATOR_VERSION}/{count}"),
+        )
+        .await?;
+    }
+    Ok(json!({"created":count,"model":SCORING_MODEL_VERSION,"validator":VALIDATOR_VERSION}))
 }
 
 pub(super) async fn compare(tx: &Transaction<'_>, a: &Actor, left: &str, right: &str) -> Reply {
@@ -77,9 +110,10 @@ pub(super) async fn compare(tx: &Transaction<'_>, a: &Actor, left: &str, right: 
     for run in [left, right] {
         let row = tx
             .query_opt(
-                "SELECT r.agent,j.result FROM runs r JOIN jobs j USING(team,digest)
-            WHERE r.team=$1 AND r.run_id=$2 AND j.model=$3",
-                &[&a.team, &run, &SCORING_MODEL_VERSION],
+                "SELECT r.agent,j.result FROM runs r LEFT JOIN jobs j
+            ON (j.team,j.digest,j.model,j.validator)=(r.team,r.digest,$3,$4)
+            WHERE r.team=$1 AND r.run_id=$2 AND r.deleting_store IS NULL FOR SHARE OF r",
+                &[&a.team, &run, &SCORING_MODEL_VERSION, &VALIDATOR_VERSION],
             )
             .await?
             .ok_or(MISSING)?;
@@ -89,7 +123,7 @@ pub(super) async fn compare(tx: &Transaction<'_>, a: &Actor, left: &str, right: 
     // Side by side only. Even matching profiles and agents don't establish
     // calibration, matching builds, module baskets or stable environments.
     Ok(
-        json!({"rankable":false,"same_profile":pair[0]["scores"]["profile"]==pair[1]["scores"]["profile"],
+        json!({"rankable":false,"validator":VALIDATOR_VERSION,"verification_scope":"bundle_only","same_profile":pair[0]["scores"]["profile"]==pair[1]["scores"]["profile"],
         "same_agent":pair[0]["agent"]==pair[1]["agent"],"runs":pair}),
     )
 }
@@ -121,8 +155,8 @@ pub(super) async fn process_round(client: &mut Client, root: &Path) -> anyhow::R
         // row to a different worker. Never hold this lock on an HTTP request.
         let Some(next)=tx.query_opt("SELECT j.digest,j.model,r.transfer,r.run_id,r.size
             FROM jobs j JOIN runs r USING(team,digest) WHERE j.team=$1 AND result IS NULL AND failure IS NULL
-              AND j.model=ANY($2)
-            ORDER BY queued LIMIT 1 FOR UPDATE OF j SKIP LOCKED",&[&team,&KNOWN_MODELS]).await? else {
+              AND j.model=ANY($2) AND j.validator=$3 AND r.deleting_store IS NULL
+            ORDER BY queued LIMIT 1 FOR UPDATE OF j SKIP LOCKED",&[&team,&KNOWN_MODELS,&VALIDATOR_VERSION]).await? else {
             tx.commit().await?;
             continue;
         };
@@ -141,12 +175,13 @@ pub(super) async fn process_round(client: &mut Client, root: &Path) -> anyhow::R
             .filter(|b| b.run.run_id.as_str() == run && b.digest().is_ok_and(|d| d == digest));
         let Some(bundle) = bundle else {
             tx.execute(
-                "UPDATE jobs SET failure=$4 WHERE team=$1 AND digest=$2 AND model=$3",
+                "UPDATE jobs SET failure=$4 WHERE team=$1 AND digest=$2 AND model=$3 AND validator=$5",
                 &[
                     &team,
                     &digest,
                     &model,
                     &json!({"code":"object_unavailable"}),
+                    &VALIDATOR_VERSION,
                 ],
             )
             .await?;
@@ -155,7 +190,7 @@ pub(super) async fn process_round(client: &mut Client, root: &Path) -> anyhow::R
                 team,
                 None,
                 "job.quarantined",
-                &format!("{run}/{model}"),
+                &format!("{run}/{model}/{VALIDATOR_VERSION}"),
             )
             .await?;
             tx.commit().await?;
@@ -169,11 +204,18 @@ pub(super) async fn process_round(client: &mut Client, root: &Path) -> anyhow::R
             Err(reason) => (None, Some(serde_json::to_value(reason)?), "job.rejected"),
         };
         tx.execute(
-            "UPDATE jobs SET result=$4, failure=$5 WHERE team=$1 AND digest=$2 AND model=$3",
-            &[&team, &digest, &model, &result, &error],
+            "UPDATE jobs SET result=$4, failure=$5 WHERE team=$1 AND digest=$2 AND model=$3 AND validator=$6",
+            &[&team, &digest, &model, &result, &error, &VALIDATOR_VERSION],
         )
         .await?;
-        audit(&tx, team, None, event, &format!("{run}/{model}")).await?;
+        audit(
+            &tx,
+            team,
+            None,
+            event,
+            &format!("{run}/{model}/{VALIDATOR_VERSION}"),
+        )
+        .await?;
         tx.commit().await?;
         processed += 1;
     }
@@ -187,7 +229,12 @@ pub(super) async fn snapshot_rows(tx: &Transaction<'_>, a: &Actor) -> Reply {
     let rows = tx
         .query(
             include_str!("snapshot.sql"),
-            &[&a.team, &SCORING_MODEL_VERSION, &categories],
+            &[
+                &a.team,
+                &SCORING_MODEL_VERSION,
+                &categories,
+                &VALIDATOR_VERSION,
+            ],
         )
         .await?;
     Ok(Value::Array(rows.iter().map(|r| r.get(0)).collect()))

@@ -45,6 +45,11 @@ fn all_six_signatures_survive_and_the_two_models_stay_separate() {
         bundle.verify_signature().expect("original signature");
         assert_eq!(row["bundle_digest"], bundle.digest().expect("digest"));
         assert_eq!(row["source_state"], "partial");
+        assert_eq!(row["verification_scope"], "bundle_only");
+        assert_eq!(
+            row["validator_version"],
+            darcbench_report::validate::VALIDATOR_VERSION
+        );
         assert_eq!(
             row["original"],
             serde_json::to_value(&bundle.scores).expect("original")

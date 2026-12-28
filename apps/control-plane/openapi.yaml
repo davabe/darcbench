@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: DARCBench private history
-  version: 0.2.0
+  version: 0.3.0-rc.3
   description: |
     HTTP over a local Unix socket. Supply exactly one Authorization header.
     All grants belong to one team. There are no cookies, query credentials,
@@ -96,7 +96,9 @@ paths:
         default: {$ref: '#/components/responses/Error'}
   /principals:
     get:
-      summary: List the latest 200 team grants as owner or operator
+      summary: Page through team grants as owner or operator, 200 at a time
+      parameters:
+        - {$ref: '#/components/parameters/BeforeId'}
       responses:
         '200': {$ref: '#/components/responses/List'}
         default: {$ref: '#/components/responses/Error'}
@@ -149,9 +151,30 @@ paths:
         '422': {description: Invalid bundle or signing identity}
         '507': {description: Full declared length would exceed the team storage quota}
         default: {$ref: '#/components/responses/Error'}
+  /revalidate:
+    post:
+      summary: Queue up to 100 missing current model and validator pairs as owner or operator
+      description: Empty body. Repeat until created is zero. Existing jobs are never overwritten.
+      responses:
+        '200':
+          description: Number of new jobs and target versions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [created, model, validator]
+                properties:
+                  created: {type: integer, minimum: 0, maximum: 100}
+                  model: {type: string}
+                  validator: {type: string}
+        default: {$ref: '#/components/responses/Error'}
   /runs:
     get:
-      summary: Latest 50 team runs with jobs under the current model
+      summary: Latest 50 team runs including those awaiting validation or deletion
+      description: |
+        The current model and validator select the displayed job. Status is
+        needs_validation, queued, processed, rejected or deleting. Keep the
+        run's seq for explicit owner confirmation of a deletion.
       parameters:
         - {name: Before-Seq, in: header, description: Exclusive cursor, schema: {type: integer, format: int64}}
       responses:
@@ -161,15 +184,40 @@ paths:
     parameters:
       - {$ref: '#/components/parameters/Run'}
     get:
-      summary: All queued and finished model jobs for one run
+      summary: All queued and finished model and validator jobs for one run
       responses:
         '200': {$ref: '#/components/responses/List'}
+        default: {$ref: '#/components/responses/Error'}
+    delete:
+      summary: Permanently delete a final run and its jobs as team owner
+      description: |
+        Empty body. Supply the exact generation from GET /runs. A deleting
+        entry still counts towards quota. Retry with the same confirmation
+        after interruption, using the same private object directory.
+      parameters:
+        - {name: Confirm-Seq, in: header, required: true, schema: {type: integer, format: int64, minimum: 1}}
+      responses:
+        '200':
+          description: Removed run and logical bytes released
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted, seq, released_bytes]
+                properties:
+                  deleted: {$ref: '#/components/schemas/RunId'}
+                  seq: {type: integer, format: int64}
+                  released_bytes: {type: integer, minimum: 1}
+        '400': {description: Missing or invalid confirmation or unexpected body}
+        '403': {description: Owner required}
+        '404': {description: Run absent on this team}
+        '409': {description: "Stale generation, unfinished job or object mismatch"}
         default: {$ref: '#/components/responses/Error'}
   /runs/{run}/rescore:
     parameters:
       - {$ref: '#/components/parameters/Run'}
     post:
-      summary: Queue a supported target model as owner or operator
+      summary: Queue a supported target model with this validator as owner or operator
       requestBody:
         required: true
         content:
@@ -178,9 +226,9 @@ paths:
               type: object
               required: [model]
               properties:
-                model: {type: string, example: dbs/0.2.0-dev}
+                model: {type: string, example: dbs/0.3.0-dev}
       responses:
-        '200': {description: Model and whether work was scheduled}
+        '200': {description: Model and validator plus whether work was scheduled}
         default: {$ref: '#/components/responses/Error'}
   /compare/{left}/{right}:
     parameters:
@@ -194,7 +242,7 @@ paths:
         default: {$ref: '#/components/responses/Error'}
   /history.html:
     get:
-      summary: Export the latest 50 current-model jobs for offline review
+      summary: Export the latest 50 runs including missing validations and deletion intents
       responses:
         '200':
           description: Self-contained private history
@@ -204,7 +252,9 @@ paths:
         default: {$ref: '#/components/responses/Error'}
   /audit:
     get:
-      summary: Latest 100 committed team events for owners and operators
+      summary: Page through committed team events as owner or operator, 100 at a time
+      parameters:
+        - {$ref: '#/components/parameters/BeforeId'}
       responses:
         '200': {$ref: '#/components/responses/List'}
         default: {$ref: '#/components/responses/Error'}
@@ -214,6 +264,11 @@ components:
       type: http
       scheme: bearer
   parameters:
+    BeforeId:
+      name: Before-Id
+      in: header
+      description: Exclusive id from the last record of the previous page
+      schema: {type: integer, format: int64, minimum: 1}
     Run:
       name: run
       in: path

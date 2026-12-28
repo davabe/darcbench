@@ -7,12 +7,20 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
 import time
 
 root = Path(os.environ["DARC_TEST_ROOT"])
+# Only scripts/check-private.sh creates this private, Unix-only test cluster.
+if (root.parent != Path("/tmp") or not root.name.startswith("darc-private.")
+        or root.is_symlink() or not (root / "pg" / "postmaster.pid").is_file()
+        or not (root / ".s.PGSQL.5432").is_socket()
+        or os.environ["DARC_PG_SOCKET"] != str(root)
+        or os.environ["DARC_PG_DATABASE"] != "darc" or os.environ["DARC_PG_USER"] != "darc"):
+    raise RuntimeError("requires the disposable cluster from scripts/check-private.sh")
 control = os.environ["DARC_CONTROL"]
 agent = os.environ["DARC_AGENT"]
 objects = root / "objects"
@@ -60,6 +68,7 @@ def snapshot_rows(report):
 def check_snapshot(row, job):
     assert row["status"] == "processed" and row["id"] == job["run_id"]
     assert row["state"] == job["source_state"] and row["started"] == job["started_at"]
+    assert row["validator"] == job["validator_version"] and job["verification_scope"] == "bundle_only"
     for displayed, stored in {
         "sampled": "sampled_metrics",
         "summaries": "summary_only_metrics",
@@ -94,8 +103,9 @@ def check_snapshot(row, job):
             assert math.isclose(item["score"], full["score"])
 
 
-def start():
-    server = subprocess.Popen([control, "serve", "--socket", sock, "--objects", objects, "--team-quota-mib", "1"])
+def start(database="darc", store=objects):
+    server = subprocess.Popen([control, "--database", database, "serve", "--socket", sock,
+                               "--objects", store, "--team-quota-mib", "1"])
     for _ in range(200):
         if Path(sock).exists():
             return server
@@ -115,6 +125,35 @@ PSQL = ["psql", "-XAt", "-h", root, "-p", "5432", "-U", "darc", "-d", "darc", "-
 
 def sql(query):
     return subprocess.check_output([*PSQL, "-c", query], text=True).strip()
+
+
+def restore_pair():
+    """Called with all workers and the API stopped. Keep the source intact."""
+    admin = ["-h", root, "-p", "5432", "-U", "bootstrap", "-w"]
+    cluster = subprocess.check_output(
+        ["psql", *admin, "-XAt", "-d", "darc", "-c",
+         "SELECT current_setting('data_directory'), current_setting('listen_addresses')"],
+        text=True, timeout=10)
+    if cluster.strip() != f"{root}/pg|":
+        raise RuntimeError("refusing to back up an unrelated cluster")
+    wait(lambda: sql("SELECT count(*) FROM pg_stat_activity WHERE datname='darc' AND pid<>pg_backend_pid()") == "0")
+    backup = root / "backup"
+    backup.mkdir(mode=0o700)
+    dump = backup / "history.dump"
+    # Forced row-level security requires a separate administrator to dump all teams.
+    subprocess.run(["pg_dump", *admin, "-Fc", "-f", dump, "darc"], check=True, timeout=20)
+    shutil.copytree(objects, backup / "objects", symlinks=True)
+    subprocess.run(["createdb", *admin, "-O", "darc", "restored"], check=True, timeout=20)
+    subprocess.run(["pg_restore", *admin, "--exit-on-error", "--single-transaction",
+                    "-d", "restored", dump], check=True, timeout=20)
+    restored = root / "restored-objects"
+    shutil.copytree(backup / "objects", restored, symlinks=True)
+    assert {p.name for p in objects.iterdir()} == {p.name for p in restored.iterdir()}
+    for path in restored.iterdir():
+        source = objects / path.name
+        assert not path.is_symlink() and not path.samefile(source)
+        assert path.read_bytes() == source.read_bytes()
+    return restored
 
 
 @contextlib.contextmanager
@@ -286,7 +325,10 @@ try:
     assert request(sibling, "runs") == request(other, "runs") == []
     request(sibling, "runs/" + large, status=404)
     assert sql("SELECT count(*) FROM darc.runs") == "0"
-    assert all(r["status"] == "queued" for r in request(owner, "runs"))
+    initial = request(owner, "runs")
+    assert len(initial) == 3 and all(r["status"] == "queued" for r in initial)
+    seq = {r["run_id"]: str(r["seq"]) for r in initial}
+    request(owner, "runs/" + large, "DELETE", status=409, **{"Confirm-Seq": seq[large]})
     queued = snapshot_rows(request(owner, "history.html"))
     assert set(queued) == {large, small, invalid} and all(r["status"] == "queued" for r in queued.values())
     print("OK resume after restart, duplicate, conflict, redaction and row isolation")
@@ -384,6 +426,132 @@ try:
     assert next(item for item in active if item["id"] == pending["id"])["revoked"]
     assert execute(*recover, "lead")["confirm"] != preview["confirm"]
     print("OK owner recovery, rollback, concurrent confirmation, invitations and history")
+    # Rebuild the v1 job key in this disposable cluster. Two accepted jobs
+    # now have an older validator. One is still pending. A rejection only
+    # has the previous model and no known validator. Keep RLS enforced.
+    stop(server)
+    legacy = "dbv/0.3.0"
+    validator = rows[0]["validator"]
+    assert validator != legacy
+    sql(f"""SET darc.team='{team}';
+        ALTER TABLE darc.jobs DROP CONSTRAINT jobs_pkey, DROP COLUMN validator,
+            ADD PRIMARY KEY(team,digest,model);
+        ALTER TABLE darc.runs DROP COLUMN deleting_store;
+        UPDATE darc.jobs SET result=jsonb_set(result, '{{validator_version}}', to_jsonb('{legacy}'::text))
+            WHERE result IS NOT NULL AND model='{current}';
+        UPDATE darc.jobs SET result=NULL WHERE model='{model["model"]}' AND
+            digest=(SELECT digest FROM darc.runs WHERE run_id='{large}');
+        UPDATE darc.jobs SET model='dbs/0.2.0-dev' WHERE failure IS NOT NULL;
+        UPDATE darc.version SET v=1;""")
+    execute(control, "work", "--objects", objects, ok=False)
+    execute(control, "migrate")
+    execute(control, "migrate")
+    assert sql("SELECT v FROM darc.version") == "2"
+    assert sql("SELECT count(*) FROM darc.jobs") == "0"
+    server = start()
+    missing = request(owner, "runs")
+    assert {r["run_id"] for r in missing} == {small, large, invalid}
+    assert all(r["status"] == "needs_validation" and r["total"] is None for r in missing)
+    assert all(r["status"] == "needs_validation" for r in snapshot_rows(request(owner, "history.html")).values())
+    request(owner, f"compare/{small}/{large}", status=409)
+    prior_failure, = request(owner, "runs/" + invalid)
+    assert prior_failure["model"] == "dbs/0.2.0-dev"
+    assert prior_failure["validator"] == "legacy-unknown"
+    assert request(owner, "runs/" + large)[0]["validator"] == validator
+    prior = next(j for j in request(owner, "runs/" + small) if j["model"] == current)
+    assert prior["validator"] == prior["result"]["validator_version"] == legacy
+    request(reader["token"], "revalidate", "POST", status=403)
+    assert request(other, "revalidate", "POST")["created"] == 0
+    assert request(owner, schedule, "POST", {"model": current})["created"]
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        counts = list(pool.map(lambda k: request(k, "revalidate", "POST")["created"],
+                               [op["token"], owner]))
+    assert sorted(counts) == [0, 2]
+    assert request(owner, "revalidate", "POST")["created"] == 0
+    assert all(r["status"] == "queued" for r in request(owner, "runs"))
+    execute(control, "work", "--objects", objects)
+    after = request(owner, "runs/" + small)
+    assert prior in after and len(after) == 3
+    assert prior_failure in request(owner, "runs/" + invalid)
+    assert {j["validator"] for j in after if j["model"] == current} == {validator, legacy}
+    assert request(owner, "runs") == rows
+    assert len(request(owner, f"compare/{small}/{large}")["runs"]) == 2
+    assert request(owner, "revalidate", "POST")["created"] == 0
+    print("OK v1 migration, forced team isolation, immutable validators and idempotent revalidation")
+
+    # Exercise a paired backup on a separate database and directory. Only
+    # the restored service receives the extra scoring request.
+    audit_before = request(owner, "audit")
+    stop(server)
+    restored = restore_pair()
+    server = start("restored", restored)
+    assert request(owner, "runs") == rows
+    assert request(owner, "runs/" + small) == after
+    assert request(owner, "audit") == audit_before
+    assert request(owner, "storage")["committed_bytes"] == used
+    assert request(other, "runs") == request(sibling, "runs") == []
+    request(previous, "me", status=401)
+    probe = {"model": "dbs/0.2.0-dev"}
+    assert request(owner, schedule, "POST", probe)["created"]
+    execute(control, "--database", "restored", "work", "--objects", restored)
+    rescored = next(j for j in request(owner, "runs/" + small) if j["model"] == probe["model"])
+    assert rescored["result"]["run_id"] == small
+    stop(server)
+    server = start()
+    assert request(owner, "runs/" + small) == after
+    assert request(owner, "audit") == audit_before
+    print("OK paired database and object backup, isolated restore and independent rescoring")
+
+    # Delete one rejected run. Re-uploading identical bytes gets a fresh seq.
+    removal = "runs/" + invalid
+    confirm = {"Confirm-Seq": seq[invalid]}
+    for denied in (op["token"], reader["token"], key):
+        request(denied, removal, "DELETE", status=403, **confirm)
+    request(other, removal, "DELETE", status=404, **confirm)
+    request(owner, removal, "DELETE", status=400)
+    request(owner, removal, "DELETE", status=409, **{"Confirm-Seq": seq[large]})
+    invalid_data = (root / "invalid").read_bytes()
+    bad_path = next(p for p in objects.iterdir() if p.read_bytes() == invalid_data)
+    bad_path.rename(unavailable)
+    request(owner, removal, "DELETE", status=409, **confirm)
+    assert request(owner, removal)[0]["error"]
+    bad_path.symlink_to(unavailable)
+    request(owner, removal, "DELETE", status=409, **confirm)
+    bad_path.unlink()
+    unavailable.rename(bad_path)
+    assert request(owner, "storage")["committed_bytes"] == used
+    assert request(owner, removal, "DELETE", **confirm)["released_bytes"] == len(invalid_data)
+    assert not bad_path.exists()
+    assert request(owner, "storage")["committed_bytes"] == used-len(invalid_data)
+    request(owner, removal, status=404)
+    request(owner, removal, "DELETE", status=404, **confirm)
+    assert upload("invalid", key) == invalid
+    execute(control, "work", "--objects", objects)
+    request(owner, removal, "DELETE", status=409, **confirm)
+    assert bad_path.read_bytes() == invalid_data
+
+    # Roll back the final database transaction after the unlink. The intent
+    # and charge survive restart. No worker or fresh upload may revive it.
+    sql("""CREATE FUNCTION darc.fail_deletion() RETURNS trigger LANGUAGE plpgsql AS
+        $$ BEGIN RAISE EXCEPTION 'test interruption'; END $$;
+        CREATE TRIGGER fail_deletion BEFORE DELETE ON darc.jobs
+        FOR EACH ROW EXECUTE FUNCTION darc.fail_deletion();""")
+    request(owner, "runs/" + large, "DELETE", status=500, **{"Confirm-Seq": seq[large]})
+    assert not saved.exists()
+    sql("DROP TRIGGER fail_deletion ON darc.jobs; DROP FUNCTION darc.fail_deletion();")
+    stop(server)
+    server = start()
+    assert request(owner, "storage")["committed_bytes"] == used
+    assert next(r for r in request(owner, "runs") if r["run_id"] == large)["status"] == "deleting"
+    assert snapshot_rows(request(owner, "history.html"))[large]["status"] == "deleting"
+    request(owner, recovery, "POST", model, 404)
+    request(key, path, status=409)
+    assert request(owner, "revalidate", "POST")["created"] == 0
+    assert request(owner, "runs/" + large, "DELETE", **{"Confirm-Seq": seq[large]})["released_bytes"] == len(data)
+    assert request(owner, "storage")["committed_bytes"] == used-len(data)
+    assert {r["run_id"] for r in request(owner, "runs")} == {small, invalid}
+    print("OK owner-only final deletion, stale confirmations, interrupted unlink and quota release")
+
     request(owner, "principals/" + str(op["id"]), "DELETE")
     request(cancelled["token"], "enrol", "POST", {}, 401)
     request(op["token"], "runs", status=401)
@@ -396,8 +564,15 @@ try:
     assert len(recovered) == 1 and recovered[0]["actor"] is None
     assert recovered[0]["subject"] == str(me["id"])
     assert sum(e["event"] == "upload.cancelled" for e in events) == 2
-    assert sum(e["event"] == "job.processed" for e in events) == 4
-    assert sum(e["event"] == "job.rejected" for e in events) == 1
+    assert sum(e["event"] == "job.processed" for e in events) == 7
+    assert sum(e["event"] == "job.rejected" for e in events) == 3
+    for name in ("run.delete_requested", "run.deleted"):
+        assert {e["subject"] for e in events if e["event"] == name and e["actor"] == me["id"]} == {
+            f"{large}/{seq[large]}", f"{invalid}/{seq[invalid]}"}
+    for route in ("audit", "principals"):
+        page = request(owner, route)
+        assert request(owner, route, **{"Before-Id": str(page[0]["id"])}) == page[1:]
+        request(owner, route, status=400, **{"Before-Id": "zero"})
     visible = json.dumps(events + request(owner, "principals"))
     assert all(s not in visible for s in (key, ticket["token"], owner, previous, preview["confirm"]))
     assert key not in sql("SELECT secret_hash FROM darc.principals")

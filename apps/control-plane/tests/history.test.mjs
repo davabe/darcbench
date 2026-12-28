@@ -127,3 +127,16 @@ test('no processed rows leaves the index visible without a print action', t => {
   assert.ok(get('board').hidden && get('print').hidden);
   assert.ok(get('rows').textContent.includes('invalid_signature'));
 });
+
+test('missing validations and deletion intents stay visible without selectable results', t => {
+  const a = { ...run('a'), validator: 'dbv/test' };
+  a.b.model = 'dbs/0.3.0-dev';
+  a.b.categories = [{ key: 'network', count: 2, score: 45 }];
+  const { get } = page(t, [a, { id: run('b').id, status: 'needs_validation' },
+    { id: run('c').id, status: 'deleting' }]);
+  assert.equal(get('a').length, 1);
+  assert.match(get('rows').textContent, /needs_validation.*deleting/);
+  assert.match(get('summary').textContent, /await scheduling/);
+  assert.match(get('evidence').textContent, /Validator dbv\/test.*Event log unchecked/);
+  assert.match(get('caption').textContent, /outside the local total/);
+});

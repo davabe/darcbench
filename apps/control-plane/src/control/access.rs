@@ -145,23 +145,23 @@ pub(super) async fn revoke(tx: &Transaction<'_>, a: &Actor, id: i64) -> Reply {
     Ok(json!({"revoked":id}))
 }
 
-pub(super) async fn list(tx: &Transaction<'_>, a: &Actor) -> Reply {
+pub(super) async fn list(tx: &Transaction<'_>, a: &Actor, before: i64) -> Reply {
     let rows = tx
         .query(
             "SELECT jsonb_build_object('id',id,'name',name,'role',kind,
         'revoked',revoked,'expires',expires,'public_key',public_key)
-        FROM principals WHERE team=$1 ORDER BY id DESC LIMIT 200",
-            &[&a.team],
+        FROM principals WHERE team=$1 AND id<$2 ORDER BY id DESC LIMIT 200",
+            &[&a.team, &before],
         )
         .await?;
     Ok(Value::Array(rows.iter().map(|r| r.get(0)).collect()))
 }
 
-pub(super) async fn events(tx: &Transaction<'_>, a: &Actor) -> Reply {
+pub(super) async fn events(tx: &Transaction<'_>, a: &Actor, before: i64) -> Reply {
     let rows = tx
         .query(
-            "SELECT to_jsonb(e) FROM audit e WHERE team=$1 ORDER BY id DESC LIMIT 100",
-            &[&a.team],
+            "SELECT to_jsonb(e) FROM audit e WHERE team=$1 AND id<$2 ORDER BY id DESC LIMIT 100",
+            &[&a.team, &before],
         )
         .await?;
     Ok(Value::Array(rows.iter().map(|r| r.get(0)).collect()))

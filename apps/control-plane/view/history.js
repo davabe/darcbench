@@ -72,7 +72,9 @@ function evidence(row) {
   const inventory = ' Other relevant inventory gaps · ' + count(row.systemInventoryGaps) + '.';
   const storage = ' Storage attempts without a verified device · ' + count(row.storageTargets) +
     '. QD1 p99 series below 100 operations per repetition · ' + count(row.shortStorageTails) + '.';
-  return metrics + slots + facts + changed + cpu + inventory + storage + unresolved + idle;
+  const validator = row.validator ? ' Validator ' + row.validator + '.' : '';
+  return metrics + slots + facts + changed + cpu + inventory + storage + unresolved + idle +
+    validator + ' Bundle only. Event log unchecked.';
 }
 function paper(left, right) {
   const selected = compare ? [left, right] : [left];
@@ -119,6 +121,9 @@ function render() {
       b.categories.some(c => c.key === 'network' && c.count === 2)) {
     get('caption').textContent = 'Same measurements. Model B scores download throughput and leaves five latency and jitter metrics out of the score.';
   }
+  if (b.model === 'dbs/0.3.0-dev' && b.categories.some(c => c.key === 'network')) {
+    get('caption').textContent += ' In model 0.3, Network is a separate diagnostic outside the local total.';
+  }
   const chart = get('chart');
   chart.replaceChildren();
   const keys = new Set([...a.categories, ...b.categories].map(c => c.key));
@@ -144,6 +149,9 @@ get('count').textContent = runs.length + ' SELECTABLE / ' + rows.length + ' RECO
 get('summary').textContent = runs.length ? 'Select a run to see the signed score and the recalculation. The last column shows the recalculated total.' : 'No selectable runs in this snapshot.';
 if (rows.some(row => row.status === 'duplicate' || row.status === 'conflict')) {
   get('summary').textContent += ' Repeated inputs count once. Conflicting bundles with the same run ID are excluded from selection.';
+}
+if (rows.some(row => row.status === 'needs_validation')) {
+  get('summary').textContent += ' Some runs await scheduling for the current model and validator.';
 }
 for (const row of rows) {
   const line = el('div', null, 'entry');

@@ -8,6 +8,7 @@ use super::{
 use axum::{body::Bytes, http::HeaderMap};
 use darcbench_report::{
     transfer::{transfer_id, MAX_UPLOAD},
+    validate::VALIDATOR_VERSION,
     Bundle,
 };
 use darcbench_scoring::SCORING_MODEL_VERSION;
@@ -100,11 +101,14 @@ pub(super) async fn receive(
     let key: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&a.team, &a.id, &id];
     if let Some(row) = tx
         .query_opt(
-            "SELECT size,run_id FROM runs WHERE team=$1 AND agent=$2 AND transfer=$3",
+            "SELECT size,run_id,deleting_store IS NOT NULL FROM runs WHERE team=$1 AND agent=$2 AND transfer=$3 FOR SHARE",
             key,
         )
         .await?
     {
+        if row.get::<_,bool>(2) {
+            return Err(CONFLICT);
+        }
         // A client may retry the final append after a lost response.
         let size = row.get::<_, i32>(0) as usize;
         if chunk.is_some_and(|c| c.total != size || c.offset + c.bytes.len() != size) {
@@ -210,8 +214,8 @@ pub(super) async fn receive(
         return Err(CONFLICT);
     }
     tx.execute(
-        "INSERT INTO jobs(team,digest,model) VALUES ($1,$2,$3)",
-        &[&a.team, &digest, &SCORING_MODEL_VERSION],
+        "INSERT INTO jobs(team,digest,model,validator) VALUES ($1,$2,$3,$4)",
+        &[&a.team, &digest, &SCORING_MODEL_VERSION, &VALIDATOR_VERSION],
     )
     .await?;
     audit(tx, a.team, Some(a.id), "run.queued", &run).await?;
