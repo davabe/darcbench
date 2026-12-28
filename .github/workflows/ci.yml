@@ -36,7 +36,8 @@ env:
 jobs:
   rust:
     name: Rust
-    runs-on: ubuntu-latest
+    # Use the same image as the native x86-64 archive tests.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -69,18 +70,26 @@ jobs:
 
       # Release, not debug: cpu.mixed calibration in a debug build wastes
       # minutes, and debug builds are not comparable anyway.
-      - name: Compile the release tests before checking load
-        run: cargo test --workspace --release --locked --no-run
-      - name: Check Linux runner load
-        run: |
-          python3 -I scripts/test-ci-load.py
-          python3 -I scripts/check-ci-load.py
+      - name: Test the CI load check
+        run: python3 -I scripts/test-ci-load.py
       - name: Test
         env:
-          # Several agent tests saturate all visible CPUs. Competing tests
-          # can trip the same load checks we need to exercise in isolation.
+          # Several agent tests saturate all visible CPUs. Run them serially.
           RUST_TEST_THREADS: "1"
-        run: cargo test --workspace --release --locked
+        run: |
+          # A preliminary --no-run can still be followed by a rebuild when
+          # apps/web/dist is absent. Cargo invokes this runner after linking,
+          # immediately before each native test binary in its crate directory.
+          runner="$RUNNER_TEMP/run-after-build"
+          cat > "$runner" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          python3 -I "$GITHUB_WORKSPACE/scripts/check-ci-load.py"
+          exec "$@"
+          SH
+          chmod 0700 "$runner"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$runner"
+          cargo test --workspace --release --locked
 
   # The cross-platform ratchet (ADR-0015).
   #

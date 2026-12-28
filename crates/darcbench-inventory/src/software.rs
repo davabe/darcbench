@@ -54,7 +54,7 @@ pub enum ProductionLikelihood {
     Unlikely,
     /// Some server software, web content or incomplete listener coverage.
     Possible,
-    /// Hosting panel and/or public web server actively listening.
+    /// Hosting panel or a listener on a conventional web, database or cache port.
     Likely,
 }
 
