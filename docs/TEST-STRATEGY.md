@@ -178,6 +178,7 @@ python3 -I scripts/check-ci-load.py
 RUST_TEST_THREADS=1 cargo test --workspace --release --locked
 (cd apps/web && pnpm install --frozen-lockfile && pnpm test && pnpm build)
 python3 -I scripts/test-field-study.py
+python3 -I scripts/test-json-timing.py
 python3 -I scripts/test-release-notes.py
 ./scripts/check-links.sh
 ./scripts/e2e.sh

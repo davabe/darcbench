@@ -36,6 +36,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
   separates within-run variability from shifts across five runs.
   The [terminal review](docs/FIELD-STUDY.md#review-sensitivity-in-a-terminal)
   identifies medians sensitive to a single observation.
+- A [standalone Linux experiment](docs/experiments/2026-12-28-json-timing.md)
+  compares elapsed and thread CPU time for fixed batches of JSON work.
+  It is excluded from the distributed agent and scoring model.
 
 ### Workloads
 

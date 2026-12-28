@@ -249,3 +249,7 @@ cost, frequency changes and the effect on subsequent measurements.
 Use a counterbalanced physical trial with a separate workload version
 before adopting any change. This analysis leaves measured rates, the
 calibration policy and scoring anchors untouched.
+
+For a separate fixed-work experiment on a variable JSON single-thread
+series, see [JSON wall and thread timing](experiments/2026-12-28-json-timing.md).
+Keep those private lab traces separate from field attempts.

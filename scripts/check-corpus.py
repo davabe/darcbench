@@ -86,6 +86,16 @@ def check_index(root, pins):
         raise ValueError("possible staged result bundle outside corpus")
     if result.returncode != 1:
         result.check_returncode()
+    # A single private diagnostic row can survive a cancelled collection.
+    result = subprocess.run([
+        "git", "grep", "--cached", "--no-textconv", "-a", "-q", "-E",
+        r'"schema"[[:space:]]*:[[:space:]]*"darcbench\.json-timing/[0-9]+"',
+        "--", ".",
+    ], **options)
+    if result.returncode == 0:
+        raise ValueError("staged JSON timing trace")
+    if result.returncode != 1:
+        result.check_returncode()
 
 
 def check(root, pins):

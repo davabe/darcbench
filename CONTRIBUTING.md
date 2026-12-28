@@ -64,6 +64,7 @@ cargo test --workspace --release --locked
 (cd apps/web && pnpm test && pnpm build)
 ./scripts/check-links.sh
 python3 -I scripts/test-field-study.py
+python3 -I scripts/test-json-timing.py
 python3 -I scripts/test-release-notes.py
 cargo build --locked --release -p darcbench-agent
 ./scripts/check-manifests.sh
