@@ -186,6 +186,13 @@ pub(crate) struct PlanArgs {
     /// Endurance cycle target in minutes. A duration override is custom.
     #[arg(long)]
     pub(crate) duration_minutes: Option<u32>,
+
+    /// Require an isolated host without TCP listeners (including SSH),
+    /// database installations or production signals. Probe selected local
+    /// interpreters and container images. Fail if any module is degraded
+    /// or incomplete. The --force flag cannot bypass these requirements.
+    #[arg(long)]
+    pub(crate) require_all: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -331,6 +338,9 @@ pub(crate) enum Command {
         baseline: String,
         /// The run being judged.
         candidate: String,
+        /// Cross-host allows inventory differences. Other evidence checks still apply.
+        #[arg(long, value_enum, default_value = "same-host")]
+        scope: crate::index::ComparisonScope,
     },
 
     /// Apply a retention policy to the stored runs.
@@ -566,6 +576,28 @@ mod tests {
         assert_eq!(preview.duration_minutes, plan.duration_minutes);
         assert!(Cli::try_parse_from(["darcbench", "doctor", "--force"]).is_err());
         assert!(Cli::try_parse_from(["darcbench", "report", "--diagnostics", "--html"]).is_err());
+    }
+
+    #[test]
+    fn require_all_is_opt_in_for_the_two_plan_commands() {
+        for command in ["doctor", "run"] {
+            for expected in [false, true] {
+                let args = ["darcbench", command]
+                    .into_iter()
+                    .chain(expected.then_some("--require-all"));
+                let plan = match Cli::try_parse_from(args).unwrap().command {
+                    Some(Command::Doctor(args) | Command::Run { plan: args, .. }) => args,
+                    _ => panic!("expected a plan"),
+                };
+                assert_eq!(
+                    crate::runner::RunPlan::from_cli(plan)
+                        .unwrap()
+                        .require_all(),
+                    expected
+                );
+            }
+        }
+        assert!(Cli::try_parse_from(["darcbench", "serve", "--require-all"]).is_err());
     }
 
     #[test]

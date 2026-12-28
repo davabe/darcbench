@@ -403,7 +403,6 @@ impl Shape {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<MetricSpec> {
     SHAPES
         .iter()

@@ -155,7 +155,6 @@ const PHASES: [PhaseMetrics; 2] = [
     },
 ];
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<MetricSpec> {
     PHASES
         .iter()
@@ -164,7 +163,7 @@ pub(crate) fn metric_specs() -> Vec<MetricSpec> {
 }
 
 /// The allow-list key for the image this module needs.
-const IMAGE_KEY: &str = "postgres";
+pub(crate) const IMAGE_KEY: &str = "postgres";
 
 /// Database and superuser the sandbox is created with.
 ///
@@ -461,6 +460,30 @@ fn new_output() -> ModuleOutput {
         metrics: Vec::new(),
         warnings: Vec::new(),
         context,
+    }
+}
+
+/// At most four numeric summaries. Keep them outside the success path so
+/// cancellation or a cleanup error can still explain how far pgbench got.
+/// Never copy child output, per-transaction logs or service configuration.
+#[derive(Default)]
+struct CompletedPhases(std::collections::BTreeMap<&'static str, BenchResult>);
+
+impl CompletedPhases {
+    fn remember(&mut self, key: &'static str, summary: BenchResult, output: &ModuleOutput) {
+        // Admission already checked all counters and, for a scheduled phase,
+        // reconciled the complete transaction log with the summary.
+        if output.metric(key).is_some() {
+            self.0.insert(key, summary);
+        }
+    }
+
+    fn attach(self, error: ModuleError) -> ModuleError {
+        if self.0.is_empty() {
+            error
+        } else {
+            error.with_evidence("pgbench_partial", serde_json::json!(self.0))
+        }
     }
 }
 
@@ -806,7 +829,7 @@ impl BenchmarkModule for DatabaseOltp {
 
     fn run(
         &self,
-        _params: &ModuleParams,
+        params: &ModuleParams,
         reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
         let image = Image::from_allow_list(IMAGE_KEY).ok_or_else(|| {
@@ -826,7 +849,8 @@ impl BenchmarkModule for DatabaseOltp {
         // and this one exists to make the failure legible.
         image.reference().map_err(not_measured)?;
 
-        let runtime = Runtime::discover(reporter).map_err(not_measured)?;
+        let runtime =
+            Runtime::for_run(reporter, params.scratch_dir.as_deref()).map_err(not_measured)?;
         runtime.ensure_image_present(image).map_err(not_measured)?;
         runtime.probe_limits(image)?;
 
@@ -837,21 +861,28 @@ impl BenchmarkModule for DatabaseOltp {
         ];
         let sandbox = Sandbox::launch(&runtime, image, runtime.id(), &env).map_err(not_measured)?;
 
-        let outcome = self.measure(&sandbox).and_then(|mut output| {
-            sandbox.record_resources(IMAGE_KEY, &mut output)?;
-            Ok(output)
-        });
+        let mut completed = CompletedPhases::default();
+        let outcome = self
+            .measure(&sandbox, &mut completed)
+            .and_then(|mut output| {
+                sandbox.record_resources(IMAGE_KEY, &mut output)?;
+                Ok(output)
+            });
         drop(sandbox);
-        runtime.finish(outcome)
+        runtime
+            .finish(outcome)
+            .map_err(|error| completed.attach(error))
     }
 }
 
 impl DatabaseOltp {
     /// Everything after the container is up. Split out so the container's
     /// lifetime is visible in one place in [`BenchmarkModule::run`].
-    fn measure(&self, sandbox: &Sandbox<'_>) -> Result<ModuleOutput, ModuleError> {
-        let seconds = PHASE_SECONDS.to_string();
-
+    fn measure(
+        &self,
+        sandbox: &Sandbox<'_>,
+        completed: &mut CompletedPhases,
+    ) -> Result<ModuleOutput, ModuleError> {
         let build = sandbox
             .exec(
                 &[
@@ -876,28 +907,11 @@ impl DatabaseOltp {
             )));
         }
 
-        let mut output = new_output();
-        for phase in &PHASES {
-            let args = self.phase_args(
-                phase.select_only,
-                &THROUGHPUT_CLIENTS.to_string(),
-                &seconds,
-                None,
-            );
-            let result = self.run_phase(sandbox, &args)?;
-            phase.record_throughput(&mut output, &result);
-        }
-        for phase in &PHASES {
-            let args = self.phase_args(
-                phase.select_only,
-                &LATENCY_CLIENTS.to_string(),
-                &seconds,
-                Some(&LATENCY_RATE.to_string()),
-            );
-            let result = self.run_phase(sandbox, &args)?;
-            let trace = phase.read_trace(sandbox)?;
-            phase.record_latency(&mut output, &result, &trace);
-        }
+        let mut output = self.phases(
+            completed,
+            |args| self.run_phase(sandbox, args),
+            |phase| phase.read_trace(sandbox),
+        )?;
 
         let context = &mut output.context;
         context.extend(self.disclosure(sandbox));
@@ -919,6 +933,41 @@ impl DatabaseOltp {
         );
         Ok(output)
     }
+
+    fn phases(
+        &self,
+        completed: &mut CompletedPhases,
+        mut run: impl FnMut(&[String]) -> Result<BenchResult, ModuleError>,
+        mut read_trace: impl FnMut(&PhaseMetrics) -> Result<latency::Trace, ModuleError>,
+    ) -> Result<ModuleOutput, ModuleError> {
+        let seconds = PHASE_SECONDS.to_string();
+        let mut output = new_output();
+        for phase in &PHASES {
+            let args = self.phase_args(
+                phase.select_only,
+                &THROUGHPUT_CLIENTS.to_string(),
+                &seconds,
+                None,
+            );
+            let result = run(&args)?;
+            phase.record_throughput(&mut output, &result);
+            completed.remember(phase.tps.key, result, &output);
+        }
+        for phase in &PHASES {
+            let args = self.phase_args(
+                phase.select_only,
+                &LATENCY_CLIENTS.to_string(),
+                &seconds,
+                Some(&LATENCY_RATE.to_string()),
+            );
+            let result = run(&args)?;
+            let trace = read_trace(phase)?;
+            phase.record_latency(&mut output, &result, &trace);
+            completed.remember(phase.mean.key, result, &output);
+        }
+        Ok(output)
+    }
+
     fn run_phase(
         &self,
         sandbox: &Sandbox<'_>,

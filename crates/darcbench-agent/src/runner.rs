@@ -596,6 +596,7 @@ pub(crate) const STANDARD_LOCAL_MODULES: [&str; 4] = [
 /// Custom without losing the workload's repetition policy or duration.
 #[derive(Debug)]
 pub(crate) struct RunPlan {
+    require_all: bool,
     profile: Profile,
     workload: Profile,
     modules: Vec<ModuleId>,
@@ -604,12 +605,18 @@ pub(crate) struct RunPlan {
 
 impl RunPlan {
     pub(crate) fn from_cli(args: crate::cli::PlanArgs) -> Result<Self, RunError> {
-        Self::from_selection(
+        let mut plan = Self::from_selection(
             &Registry::builtin(),
             args.profile,
             args.modules,
             args.duration_minutes,
-        )
+        )?;
+        plan.require_all = args.require_all;
+        Ok(plan)
+    }
+
+    pub(crate) fn require_all(&self) -> bool {
+        self.require_all
     }
 
     pub(crate) fn from_selection(
@@ -727,6 +734,7 @@ impl RunPlan {
             params,
             state_dir,
             force,
+            require_all: self.require_all,
             cycle_target: self.cycle_target,
         })
     }
@@ -752,7 +760,11 @@ impl RunPlan {
     ) -> (darcbench_protocol::events::PreflightCompleted, ModuleParams) {
         let state_dir = crate::config::planned_state_dir(state_dir).ok();
         let params = self.parameters(registry, state_dir, inventory);
-        let result = self.preflight(registry, state_dir, inventory, &params, false, thermals);
+        let mut result = self.preflight(registry, state_dir, inventory, &params, false, thermals);
+        if self.require_all && result.passed {
+            let checks = darcbench_modules::prerequisites::check(&self.modules, || false);
+            crate::preflight::record_probes(&mut result, &self.modules, &checks);
+        }
         (result, params)
     }
     pub(crate) fn resolve(
@@ -830,6 +842,7 @@ impl RunPlan {
         }
 
         Ok(Self {
+            require_all: false,
             profile: if custom { Profile::Custom } else { workload },
             workload,
             modules,
@@ -1717,7 +1730,7 @@ impl RunManager {
 
         // --- preflight ---------------------------------------------------
         handle.set_state(RunState::Preflight);
-        handle.emit(Event::PreflightStarted(PreflightStarted {
+        let mut started = PreflightStarted {
             checks: vec![
                 "modules.selected".into(),
                 "modules.known".into(),
@@ -1743,10 +1756,16 @@ impl RunManager {
                 "environment.cgroup_cpu".into(),
                 "process.privileges".into(),
             ],
-        }));
+        };
+        if plan.require_all {
+            started
+                .checks
+                .extend(["system.require_idle".into(), "modules.require_all".into()]);
+        }
+        handle.emit(Event::PreflightStarted(started));
 
         let sampler = TelemetrySampler::new();
-        let preflight = plan.preflight(
+        let mut preflight = plan.preflight(
             &self.registry,
             state_dir,
             &inventory,
@@ -1754,6 +1773,18 @@ impl RunManager {
             force,
             sampler.cpu_thermals(),
         );
+        if plan.require_all && preflight.passed {
+            // A local daemon can take seconds to answer. Keep signal handling
+            // live and include probe failures in the signed preflight event.
+            let ids = plan.modules.clone();
+            let active = handle.clone();
+            let checks = tokio::task::spawn_blocking(move || {
+                darcbench_modules::prerequisites::check(&ids, || active.is_cancelled())
+            })
+            .await
+            .unwrap_or_default();
+            crate::preflight::record_probes(&mut preflight, &plan.modules, &checks);
+        }
         let passed = preflight.passed;
         let mut write_budget = plan.cycle_target.and_then(|_| {
             let storage = plan
@@ -1805,6 +1836,8 @@ impl RunManager {
         let working = scratch.join(handle.id.as_str());
         if let Err(error) = crate::config::ensure_private_directory(&scratch)
             .and_then(|()| crate::config::create_private_directory(&working))
+            .and_then(|()| std::fs::File::open(&scratch)?.sync_all())
+            .and_then(|()| std::fs::File::open(&self.state_dir)?.sync_all())
         {
             tracing::error!(%error, "could not prepare isolated scratch directory");
             #[cfg(test)]
@@ -1979,10 +2012,6 @@ impl RunManager {
                 handle.stop_with_reason("The watchdog stopped unexpectedly.");
             }
         }
-        if let Err(error) = std::fs::remove_dir(&working) {
-            tracing::warn!(%error, "retaining non-empty or inaccessible run scratch");
-        }
-
         let final_state = if handle.is_cancelled() {
             RunState::Cancelled
         } else if failed {
@@ -1999,6 +2028,13 @@ impl RunManager {
             cycle_windows,
         )
         .await;
+        // Leave the run ID discoverable until the final directory exists.
+        // Never remove a non-empty scratch directory or its recovery labels.
+        if handle.published.get().is_some() {
+            if let Err(error) = std::fs::remove_dir(&working) {
+                tracing::warn!(%error, "retaining non-empty or inaccessible run scratch");
+            }
+        }
     }
 
     /// Runs the module set once, appending each result tagged with `cycle`.
@@ -3586,6 +3622,29 @@ mod tests {
             Registry::of([Arc::new(module) as Arc<dyn darcbench_modules::BenchmarkModule>]);
         manager.storage_budget = std::sync::Mutex::new(storage_budget);
         Arc::new(manager)
+    }
+
+    #[tokio::test]
+    async fn require_all_signs_a_refusal_before_the_first_module_even_when_forced() {
+        // A loopback service on an arbitrary port is enough to refuse admission.
+        // The registry replays recorded data should admission ever regress.
+        let _listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let manager = recorded_manager("cpu.mixed", None);
+        let mut plan =
+            RunPlan::resolve(manager.registry(), Profile::Quick, one_module(), None).unwrap();
+        plan.require_all = true;
+        let handle = manager.start(plan, true).unwrap();
+        handle.wait_for_terminal().await;
+        assert_eq!(handle.state(), RunState::Failed);
+        let bundle = manager.stored_bundle(&handle.id).unwrap();
+        bundle.verify_signature().unwrap();
+        assert!(bundle.modules.is_empty());
+        let events = manager.stored_events(&handle.id).unwrap();
+        assert!(events.iter().any(|e| matches!(&e.event, Event::PreflightCompleted(p)
+            if !p.passed && p.findings.iter().any(|f| f.blocking && f.check == "system.require_idle")
+        )));
+        assert!(!events.iter().any(|e| e.kind().starts_with("module.")));
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
     }
 
     /// A fast disk reaches the write allowance long before the clock. Two

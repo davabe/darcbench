@@ -147,6 +147,9 @@ pub(crate) struct PreflightInput<'a> {
     pub(crate) state_dir: Option<&'a std::path::Path>,
     /// Set by `--force`: allows non-blocking warnings to be overridden.
     pub(crate) force: bool,
+    /// CLI-only admission policy. A service or unknown listener state is
+    /// blocking even when ordinary production warnings are acknowledged.
+    pub(crate) require_all: bool,
     /// How long a cycling profile will keep repeating its module set.
     pub(crate) cycle_target: Option<std::time::Duration>,
 }
@@ -713,7 +716,13 @@ fn check(input: &PreflightInput<'_>, results: ResultsSpace) -> PreflightComplete
     }
 
     // --- risk classification -----------------------------------------------------------
-    let risk = classify(max_safety, production, inventory);
+    let risk =
+        if input.require_all && !idle_host(&inventory.software, incomplete_listeners(inventory)) {
+            findings.push(service_refusal());
+            RiskClass::ProductionRisk
+        } else {
+            classify(max_safety, production, inventory)
+        };
 
     let blocking_present = findings.iter().any(|f| f.blocking);
     let warnings_present = findings.iter().any(|f| f.severity == Severity::Warning);
@@ -730,6 +739,65 @@ fn check(input: &PreflightInput<'_>, results: ResultsSpace) -> PreflightComplete
         estimated_network_bytes,
         estimated_peak_memory_bytes,
         estimated_write_volume_bytes,
+    }
+}
+
+fn idle_host(software: &darcbench_inventory::software::SoftwareInfo, incomplete: bool) -> bool {
+    !incomplete
+        && software.production_likelihood == ProductionLikelihood::Unlikely
+        && software.listening_tcp_ports.is_empty()
+        && software.databases.is_empty()
+}
+
+fn service_refusal() -> PreflightFinding {
+    PreflightFinding {
+        check: "system.require_idle".into(),
+        severity: Severity::Error,
+        message: "--require-all requires a dedicated host with complete TCP listener visibility, no TCP listeners (including SSH), no database installations and no production signals. No workloads will run.".into(),
+        blocking: true,
+    }
+}
+
+/// Probe errors are terminal admission decisions. A failed worker or a lost
+/// probe result must never behave like an empty list of errors.
+pub(crate) fn record_probes(
+    result: &mut PreflightCompleted,
+    modules: &[ModuleId],
+    checks: &[Result<&'static str, String>],
+) {
+    if checks.len() != modules.len() || modules.is_empty() {
+        result.passed = false;
+        result.findings.push(PreflightFinding {
+            check: "modules.require_all".into(),
+            severity: Severity::Error,
+            message: "The prerequisite checks did not finish for every module.".into(),
+            blocking: true,
+        });
+        return;
+    }
+    for (id, check) in modules.iter().zip(checks) {
+        let (severity, detail) = match check {
+            Ok(detail) => (Severity::Info, *detail),
+            Err(detail) => (Severity::Error, detail.as_str()),
+        };
+        result.passed &= check.is_ok();
+        result.findings.push(PreflightFinding {
+            check: "modules.require_all".into(),
+            severity,
+            message: format!("`{id}` {detail}"),
+            blocking: check.is_err(),
+        });
+    }
+    // Discovery can spend seconds waiting for an engine. A service may
+    // have started in that interval. Check again just before admission.
+    if result.passed {
+        let mut gaps = Vec::new();
+        let software = darcbench_inventory::software::SoftwareInfo::collect(&mut gaps);
+        if !idle_host(&software, !gaps.is_empty()) {
+            result.risk = RiskClass::ProductionRisk;
+            result.passed = false;
+            result.findings.push(service_refusal());
+        }
     }
 }
 
@@ -798,6 +866,7 @@ mod tests {
             params,
             state_dir: Some(state_dir),
             force: false,
+            require_all: false,
             cycle_target: None,
         }
     }
@@ -1623,6 +1692,85 @@ mod tests {
             .findings
             .iter()
             .any(|f| f.blocking && f.check == "modules.selected"));
+    }
+
+    #[test]
+    fn require_all_refuses_listeners_and_uncertainty_even_when_forced() {
+        let registry = Registry::builtin();
+        let modules = [ModuleId::new("cpu.mixed").unwrap()];
+        let dir = std::env::temp_dir();
+        let params = quick_params(&dir);
+        let assess = |inv: &Inventory, strict| {
+            let mut request = input(inv, &registry, &modules, &dir, &params);
+            request.force = true;
+            request.require_all = strict;
+            run(&request)
+        };
+        let refused = |inv: &Inventory| {
+            let strict = assess(inv, true);
+            assert_eq!(strict.risk, RiskClass::ProductionRisk);
+            assert!(!strict.passed);
+            assert!(strict
+                .findings
+                .iter()
+                .any(|f| f.blocking && f.check == "system.require_idle"));
+            assert!(!assess(inv, false)
+                .findings
+                .iter()
+                .any(|f| f.check == "system.require_idle"));
+        };
+        let mut inv = quiet_inventory();
+        assert!(idle_host(&inv.software, false));
+        for port in [5432, 6379, 22, 80, 443, 30577] {
+            inv.software.listening_tcp_ports = vec![port];
+            refused(&inv);
+        }
+        inv.software.listening_tcp_ports.clear();
+        inv.software
+            .databases
+            .push(darcbench_inventory::software::DetectedSoftware {
+                name: "PostgreSQL".into(),
+                evidence: "test".into(),
+            });
+        refused(&inv);
+        inv.software.databases.clear();
+        inv.software.production_likelihood = ProductionLikelihood::Possible;
+        refused(&inv);
+        inv.software.production_likelihood = ProductionLikelihood::Unlikely;
+        inv.gaps.push(darcbench_inventory::Gap {
+            field: LISTENER_FIELD.into(),
+            reason: "test".into(),
+        });
+        refused(&inv);
+    }
+
+    #[test]
+    fn require_all_refuses_a_missing_runtime_or_incomplete_preflight_worker() {
+        let registry = Registry::builtin();
+        let modules = [
+            ModuleId::new("cpu.mixed").unwrap(),
+            ModuleId::new("php.runtime").unwrap(),
+        ];
+        let dir = std::env::temp_dir();
+        for checks in [
+            vec![Ok("native"), Err("no trusted executable".into())],
+            vec![],
+        ] {
+            let mut result = run(&input(
+                &quiet_inventory(),
+                &registry,
+                &modules,
+                &dir,
+                &quick_params(&dir),
+            ));
+            result.passed = true;
+            record_probes(&mut result, &modules, &checks);
+            assert!(!result.passed);
+            assert!(result
+                .findings
+                .iter()
+                .any(|f| f.blocking && f.check == "modules.require_all"));
+        }
     }
 
     #[test]

@@ -169,7 +169,6 @@ struct Workload {
 const TAIL_UNIT: &str = "ms";
 const TAIL_DIRECTION: Direction = Direction::LowerIsBetter;
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<crate::registry::MetricSpec> {
     use crate::registry::MetricSpec;
     let mut metrics = Vec::new();

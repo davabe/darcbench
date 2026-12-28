@@ -68,7 +68,6 @@ const DOWNLOADS: [(MetricSpec, &str, usize); 2] = [
     ),
 ];
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<MetricSpec> {
     [DNS_MEAN, TCP_MEAN, TCP_JITTER, TLS_MEAN, TTFB_MEAN]
         .into_iter()

@@ -89,7 +89,6 @@ impl Workload {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<MetricSpec> {
     WORKLOADS
         .iter()
@@ -123,7 +122,7 @@ const SCRIPT_NAME: &str = "darcbench-node-bench.cjs";
 /// they live under `$HOME` - not a fixed path, and owned by an ordinary user,
 /// so they would fail the safe-path check anyway. Listing them would only turn
 /// a clean "no Node found" into a confusing rejection.
-const NODE_CANDIDATES: &[&str] = &[
+pub(crate) const NODE_CANDIDATES: &[&str] = &[
     "/usr/local/bin/node",
     "/usr/bin/node",
     // Debian shipped the binary as `nodejs` for years and plenty of hosts still

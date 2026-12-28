@@ -1171,12 +1171,18 @@ finally:
 # the phase below, and shadowing it silently pointed every later curl at a run id.
 INDEX_A="$(sed -n 1p "$STATE/ids.txt")"; INDEX_B="$(sed -n 2p "$STATE/ids.txt")"
 "$BIN" compare "$INDEX_A" "$INDEX_B" --json > "$STATE/compare.json"
+"$BIN" compare --scope cross-host "$INDEX_A" "$INDEX_B" --json > "$STATE/compare-hosts.json"
 "$BIN" compare "$INDEX_A" "$INDEX_B" --no-color > "$STATE/compare.txt"
 curl -q -fsS -H "@$STATE/auth" "$B/api/v1/runs/$INDEX_A/compare/$INDEX_B" > "$STATE/compare-api.json"
 pycheck "comparison is direction-adjusted and names what it could not match" "
 import json
 c=json.load(open('$STATE/compare.json'))
 assert c['baseline']=='$INDEX_A' and c['candidate']=='$INDEX_B'
+assert c['scope']=='same-host'
+across=json.load(open('$STATE/compare-hosts.json'))
+assert across['scope']=='cross-host'
+assert across['inventory_changed'] == (across['baseline_inventory'] != across['candidate_inventory'])
+assert not across['comparable'] and any('profile' in r for r in across['incomparable_reasons'])
 # Same machine, different profiles: the comparison is produced and labelled.
 assert c['comparable'] is False, 'these two runs used different profiles'
 assert any('profile' in r for r in c['incomparable_reasons']), c['incomparable_reasons']

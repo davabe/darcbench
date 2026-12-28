@@ -188,6 +188,21 @@ impl WebLatencyPair {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ComparisonScope {
+    SameHost,
+    CrossHost,
+}
+
+fn executable_hash(hash: Option<&str>) -> Option<&str> {
+    hash.and_then(|h| h.strip_prefix("sha256:")).filter(|h| {
+        h.len() == 64
+            && h.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 /// The result of comparing two runs.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Comparison {
@@ -776,6 +791,15 @@ impl RunIndex {
         baseline: &RunId,
         candidate: &RunId,
     ) -> Result<Option<Comparison>, IndexError> {
+        Self::compare_saved_with_scope(runs, baseline, candidate, ComparisonScope::SameHost)
+    }
+
+    pub(crate) fn compare_saved_with_scope(
+        runs: &Path,
+        baseline: &RunId,
+        candidate: &RunId,
+        scope: ComparisonScope,
+    ) -> Result<Option<Comparison>, IndexError> {
         if !runs.try_exists()? {
             return Ok(None);
         }
@@ -783,6 +807,7 @@ impl RunIndex {
         let pair = Self::in_memory()?;
         let mut problems = Vec::new();
         let mut unknown = Vec::new();
+        let mut baseline_executable = None;
         let mut baseline_paths = std::collections::BTreeMap::new();
         let mut web_latency = WebLatencyPair::default();
         for (side, id) in [("baseline", baseline), ("candidate", candidate)] {
@@ -795,6 +820,18 @@ impl RunIndex {
                 return Err(
                     std::io::Error::other(format!("the {side} signature is invalid")).into(),
                 );
+            }
+            match executable_hash(bundle.meta.agent_build_hash.as_deref()) {
+                None => unknown.push(format!("The {side} lacks a valid agent executable hash.")),
+                Some(hash) if side == "baseline" => baseline_executable = Some(hash.to_owned()),
+                Some(hash)
+                    if baseline_executable
+                        .as_deref()
+                        .is_some_and(|first| first != hash) =>
+                {
+                    problems.push("The signed agent executable hashes differ.".into())
+                }
+                Some(_) => {}
             }
             if validation.evidence.is_err()
                 || validation.recomputation_matched != Some(true)
@@ -862,7 +899,7 @@ impl RunIndex {
             }
             pair.record_as(&bundle, None, validation.verdict.state)?;
         }
-        let mut comparison = pair.compare(baseline.as_str(), candidate.as_str())?;
+        let mut comparison = pair.compare_scoped(baseline.as_str(), candidate.as_str(), scope)?;
         if let Some(view) = &mut comparison {
             view.web_latency = web_latency;
             if !unknown.is_empty() {
@@ -881,16 +918,26 @@ impl RunIndex {
         Ok(comparison)
     }
 
+    #[cfg(test)]
+    fn compare(
+        &self,
+        baseline_id: &str,
+        candidate_id: &str,
+    ) -> Result<Option<Comparison>, IndexError> {
+        self.compare_scoped(baseline_id, candidate_id, ComparisonScope::SameHost)
+    }
+
     /// Compares two indexed runs metric by metric.
     ///
     /// Only cycle 0 is compared. An endurance run's later cycles measure a
     /// machine that has been under load for an hour, and lining cycle 7 of one
     /// run up against cycle 2 of another would compare two different questions;
     /// what a *cycling* run retained is already its own published number.
-    fn compare(
+    fn compare_scoped(
         &self,
         baseline_id: &str,
         candidate_id: &str,
+        scope: ComparisonScope,
     ) -> Result<Option<Comparison>, IndexError> {
         let (Some(baseline), Some(candidate)) = (self.get(baseline_id)?, self.get(candidate_id)?)
         else {
@@ -902,7 +949,7 @@ impl RunIndex {
 
         let mut metrics = Vec::new();
         let mut unmatched = Vec::new();
-        let mut incomparable_reasons = comparability_gaps(&baseline, &candidate);
+        let mut incomparable_reasons = comparability_gaps(&baseline, &candidate, scope);
         let mut comparability_unknown_reasons = Vec::new();
         if !baseline_metrics.keys().eq(candidate_metrics.keys()) {
             incomparable_reasons.push("The two runs measured different sets of metrics.".into());
@@ -1647,9 +1694,15 @@ fn comparison_validation_gaps(
 /// kernel upgrade with one from after is doing something legitimate and
 /// interesting; what they must not do is read the difference as the machine
 /// changing when it was the measurement that changed.
-fn comparability_gaps(baseline: &IndexedRun, candidate: &IndexedRun) -> Vec<String> {
+fn comparability_gaps(
+    baseline: &IndexedRun,
+    candidate: &IndexedRun,
+    scope: ComparisonScope,
+) -> Vec<String> {
     let mut gaps = Vec::new();
-    if baseline.environment_digest != candidate.environment_digest {
+    if scope == ComparisonScope::SameHost
+        && baseline.environment_digest != candidate.environment_digest
+    {
         gaps.push(
             "These runs were taken on machines whose performance-relevant inventory differs \
              (CPU, memory, topology or storage stack). The difference below includes the \
@@ -2126,7 +2179,28 @@ mod tests {
                 .unwrap();
             id
         };
+        b.meta.agent_build_hash = Some(format!("sha256:{}", "a".repeat(64)));
         let baseline = save(&mut b);
+        let mut other = b.clone();
+        other.meta.agent_build_hash = Some(format!("sha256:{}", "b".repeat(64)));
+        let different = save(&mut other);
+        other.meta.agent_build_hash = None;
+        let legacy = save(&mut other);
+        for scope in [ComparisonScope::SameHost, ComparisonScope::CrossHost] {
+            let pair = |id| {
+                RunIndex::compare_saved_with_scope(&runs, &baseline, id, scope)
+                    .unwrap()
+                    .unwrap()
+            };
+            assert!(pair(&different)
+                .incomparable_reasons
+                .iter()
+                .any(|r| r.contains("executable hashes differ")));
+            assert!(pair(&legacy)
+                .comparability_unknown_reasons
+                .iter()
+                .any(|r| r.contains("executable hash")));
+        }
         let mut measured = b.modules[0].context["download_attempts"]["download.single"].clone();
         measured[0]["streams"][0]["ipv6"] = true.into();
         let compare = |b: &mut Bundle, attempts: &serde_json::Value| {
@@ -3172,6 +3246,22 @@ mod tests {
             .unwrap();
         assert!(!comparison.comparable);
         assert!(comparison.incomparable_reasons[0].contains("machines"));
+        let across = index
+            .compare_scoped(
+                baseline.run.run_id.as_str(),
+                candidate.run.run_id.as_str(),
+                ComparisonScope::CrossHost,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            across.incomparable_reasons,
+            comparison.incomparable_reasons[1..]
+        );
+        assert_eq!(
+            across.comparability_unknown_reasons,
+            comparison.comparability_unknown_reasons
+        );
         assert_eq!(
             comparison.metrics.len(),
             1,

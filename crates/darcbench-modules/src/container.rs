@@ -525,6 +525,8 @@ struct Session {
     cleanup_failure: OnceLock<String>,
     checked_limits: OnceLock<ContainerLimits>,
     image_pending: AtomicBool,
+    // Local recovery hint. Its name carries only the random resource label.
+    marker: OnceLock<PathBuf>,
 }
 
 impl Session {
@@ -553,12 +555,47 @@ impl Session {
             cleanup_failure: OnceLock::new(),
             checked_limits: OnceLock::new(),
             image_pending: AtomicBool::new(false),
+            marker: OnceLock::new(),
         })
     }
 }
 
+impl Session {
+    fn journal(&self, scratch: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Record the independent invocation ID before even the limits probe
+        // can create resources. Never overwrite an existing recovery hint.
+        let path = scratch.join(format!("{OWNER_KEY}={}", self.id));
+        let marker = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?;
+        marker.sync_all()?;
+        std::fs::File::open(scratch)?.sync_all()?;
+        self.marker
+            .set(path)
+            .map_err(|_| std::io::Error::other("duplicate container session"))
+    }
+}
+
+/// Decode only an exact recovery marker. A label does not authorize removal.
+pub fn recovery_label(name: &str) -> Option<&str> {
+    let id = name.strip_prefix(OWNER_KEY)?.strip_prefix('=')?;
+    (id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(name)
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(path) = self.marker.get() {
+            if self.cleanup_failure.get().is_none() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
         let _ = std::fs::remove_dir_all(&self.home);
     }
 }
@@ -659,6 +696,23 @@ impl From<ContainerError> for ModuleError {
 }
 
 impl<'a> Runtime<'a> {
+    pub(crate) fn for_run(
+        reporter: &'a dyn ModuleReporter,
+        scratch: Option<&Path>,
+    ) -> Result<Self, ContainerError> {
+        let runtime = Self::discover(reporter)?;
+        if let Some(dir) = scratch {
+            runtime
+                .session
+                .journal(dir)
+                .map_err(|error| ContainerError::RuntimeUnavailable {
+                    runtime: runtime.name(),
+                    detail: format!("cannot persist the container recovery label ({error})"),
+                })?;
+        }
+        Ok(runtime)
+    }
+
     pub(crate) fn discover(reporter: &'a dyn ModuleReporter) -> Result<Self, ContainerError> {
         let (found, rejections) = runtime_exec::discover(RUNTIMES);
         let Some(exec) = found else {
@@ -2544,6 +2598,26 @@ mod tests {
             })
             .unwrap();
         (home, runtime)
+    }
+
+    #[test]
+    fn journal_precedes_launch_and_only_clean_sessions_retire_their_marker() {
+        let dir = Session::create().unwrap();
+        let session = Session::create().unwrap();
+        let label = format!("{OWNER_KEY}={}", session.id);
+        assert_eq!(recovery_label(&label), Some(label.as_str()));
+        assert!(recovery_label(&format!("{label}/..")).is_none());
+        session.journal(&dir.home).unwrap();
+        assert!(dir.home.join(&label).exists());
+        assert!(session.journal(&dir.home).is_err());
+        drop(session);
+        assert!(!dir.home.join(label).exists());
+        let failed = Session::create().unwrap();
+        failed.journal(&dir.home).unwrap();
+        let marker = failed.marker.get().unwrap().clone();
+        failed.cleanup_failure.set("unconfirmed".into()).unwrap();
+        drop(failed);
+        assert!(marker.exists());
     }
 
     fn simulated_unchecked<'a>(

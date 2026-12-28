@@ -867,7 +867,7 @@ pub fn run_with_stdin(
 
 /// A cancellable child gets a private process group. Non-workload callers
 /// such as proxy validators retain their original process semantics.
-fn run_cancellable(
+pub(crate) fn run_cancellable(
     interpreter: &Interpreter,
     args: &[&str],
     timeout: Duration,

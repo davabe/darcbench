@@ -20,6 +20,7 @@ mod preflight;
 mod proxy;
 mod runner;
 mod server;
+mod strict;
 mod tui;
 mod ui;
 
@@ -170,7 +171,8 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
         Some(Command::Compare {
             baseline,
             candidate,
-        }) => compare(&cli, &style, &state_dir, &baseline, &candidate),
+            scope,
+        }) => compare(&cli, &style, &state_dir, &baseline, &candidate, scope),
         Some(Command::Prune {
             older_than_days,
             keep_last,
@@ -882,6 +884,7 @@ async fn run(
     // `start` rather than `run_to_completion`: the run has to be observable
     // while it happens. `run_to_completion` is start-then-await with nothing in
     // between, which is exactly the silence this replaces.
+    let require_all = plan.require_all();
     let signal = shutdown_signal().context("could not register benchmark shutdown signals")?;
     let handle = manager
         .start(plan, force)
@@ -934,6 +937,13 @@ async fn run(
                 ))
             )?;
         }
+    }
+    if require_all && cli.json && handle.state() == RunState::Failed && bundle.modules.is_empty() {
+        noteln!("darcbench: no workloads completed. See the run events or use doctor --require-all --json with the same plan for diagnostics.");
+    }
+    if require_all && handle.state() == RunState::Completed && !strict::complete(&bundle) {
+        noteln!("darcbench: --require-all needs a complete result for every requested module in every cycle, without degradation. See the signed report.");
+        return Ok(1);
     }
     Ok(match handle.state() {
         RunState::Completed if !handle.durability_unconfirmed() => 0,
@@ -1001,6 +1011,12 @@ fn open_reconciled_index(
 /// On stderr, so a listing piped to another tool stays a listing.
 fn warn_interrupted(style: &Style, interrupted: Option<&[artifacts::Interrupted]>) {
     for run in interrupted.unwrap_or_default() {
+        for label in &run.container_labels {
+            noteln!(
+                "{} · check container ownership and activity before cleanup · {label}",
+                run.run_id
+            );
+        }
         noteln!(
             "{}",
             style.yellow(&format!(
@@ -1119,6 +1135,7 @@ fn compare(
     state_dir: &std::path::Path,
     baseline: &str,
     candidate: &str,
+    scope: index::ComparisonScope,
 ) -> Result<i32> {
     // Validated before they reach the index, so a malformed argument is a clear
     // error rather than an empty result that looks like "no such run".
@@ -1130,10 +1147,11 @@ fn compare(
     }
 
     let _state = artifacts::state_lock(state_dir, false)?;
-    let Some(comparison) = index::RunIndex::compare_saved(
+    let Some(comparison) = index::RunIndex::compare_saved_with_scope(
         &state_dir.join("runs"),
         &baseline.parse()?,
         &candidate.parse()?,
+        scope,
     )?
     else {
         noteln!(
@@ -1147,6 +1165,10 @@ fn compare(
         outln!(
             "{}",
             serde_json::to_string(&serde_json::json!({
+                "scope": scope,
+                "inventory_changed": comparison.baseline.environment_digest != comparison.candidate.environment_digest,
+                "baseline_inventory": comparison.baseline.environment_digest,
+                "candidate_inventory": comparison.candidate.environment_digest,
                 "baseline": comparison.baseline.run_id,
                 "candidate": comparison.candidate.run_id,
                 "baseline_info": comparison.baseline.comparison_summary(),
@@ -1170,6 +1192,22 @@ fn compare(
 
     outln!();
     outln!("  {}  {}", brand(style), style.dim("compare"));
+    match scope {
+        index::ComparisonScope::SameHost => {
+            outln!("    same-host · requires matching performance inventories")
+        }
+        index::ComparisonScope::CrossHost => {
+            outln!("    cross-host · differences may include hardware and configuration");
+            outln!(
+                "    baseline inventory  {}",
+                comparison.baseline.environment_digest
+            );
+            outln!(
+                "    candidate inventory {}",
+                comparison.candidate.environment_digest
+            );
+        }
+    }
     outln!();
     for (side, run) in [
         ("baseline ", &comparison.baseline),

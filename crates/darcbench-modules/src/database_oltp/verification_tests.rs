@@ -108,6 +108,127 @@ fn accepts(bundle: &Bundle) -> bool {
         .is_ok_and(|e| e.all_contracts_checked())
 }
 
+/// Drive the real phase loop without a service. Interruptions after the
+/// fourth phase simulate errors during resource collection or cleanup.
+fn interrupted(after: usize, incomplete_log: bool) -> Bundle {
+    let mut completed = CompletedPhases::default();
+    let mut index = 0;
+    let result = DatabaseOltp::new().phases(
+        &mut completed,
+        |args| {
+            if index == after {
+                return Err(ModuleError::Workload("phase stopped".into()));
+            }
+            index += 1;
+            let scheduled = args.iter().any(|s| s == "--rate");
+            let clients = if scheduled { 4 } else { 8 };
+            Ok(BenchResult {
+                select_only: Some(args.iter().any(|s| s == "-S")),
+                scale: Some(10),
+                simple_protocol: true,
+                clients: Some(clients),
+                threads: Some(clients),
+                max_tries: Some(1),
+                duration_s: Some(20),
+                tps: 5.0,
+                transactions: 100,
+                failed: Some(0),
+                latency_mean_ms: 1.0,
+                latency_stddev_ms: Some(0.0),
+                scheduled,
+                schedule_lag_ms: scheduled.then_some(0.2),
+                max_lag_ms: scheduled.then_some(0.2),
+                ..Default::default()
+            })
+        },
+        |_| {
+            let rows: String = (0..100)
+                .map(|i| format!("{} {} 1000 0 1760000000 1234 200\n", i % 4, 1 + i / 4))
+                .collect();
+            Ok(latency::Trace::parse(&rows, !incomplete_log))
+        },
+    );
+    let cause = result.err().unwrap_or(ModuleError::Cancelled);
+    let (cause, context) = completed.attach(cause).into_parts();
+    let mut b = bundle(new_output());
+    let module = &mut b.modules[0];
+    module.context = context;
+    if matches!(cause, ModuleError::Cancelled) {
+        module.status = ModuleStatus::Cancelled;
+        b.run.state = darcbench_protocol::RunState::Cancelled;
+    } else {
+        module.status = ModuleStatus::Failed;
+        module.error = Some(cause.to_string());
+        b.run.state = darcbench_protocol::RunState::Failed;
+    }
+    serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap()
+}
+
+#[test]
+fn pgbench_partial_preserves_only_confirmed_summaries_without_metrics() {
+    for after in 0..=4 {
+        let b = interrupted(after, false);
+        let module = &b.modules[0];
+        let counts = darcbench_report::verify_offline(&b).evidence.unwrap();
+        assert_eq!(counts.incomplete_modules, 1);
+        assert_eq!(counts.contract_checked_modules, 0);
+        assert!(module.metrics.is_empty());
+        if after == 0 {
+            assert!(module.context.is_empty());
+            continue;
+        }
+        let partial = module.context["pgbench_partial"].as_object().unwrap();
+        assert_eq!(partial.len(), after);
+        for key in &[
+            "read.tps",
+            "write.tps",
+            "read.latency_mean",
+            "write.latency_mean",
+        ][..after]
+        {
+            assert_eq!(partial[*key]["transactions"], 100);
+            assert!(partial[*key].get("trace").is_none());
+        }
+    }
+    let b = interrupted(3, true);
+    let partial = b.modules[0].context["pgbench_partial"].as_object().unwrap();
+    assert_eq!(partial.len(), 2);
+    assert!(!partial.contains_key("read.latency_mean"));
+}
+
+#[test]
+fn pgbench_partial_cannot_be_relabelled_or_mixed_with_scored_evidence() {
+    fn rejects(b: &Bundle) {
+        assert_eq!(
+            darcbench_report::verify_offline(b)
+                .evidence
+                .unwrap_err()
+                .field,
+            "context.pgbench_partial"
+        );
+    }
+    let failed = interrupted(3, false);
+    for (key, field, value) in [
+        ("read.tps", "select_only", json!(false)),
+        ("write.tps", "failed", json!(1)),
+        ("read.latency_mean", "transactions", json!(8193)),
+        ("read.latency_mean", "schedule_lag_ms", json!(4.0)),
+        ("read.latency_mean", "trace", json!([])),
+    ] {
+        let mut changed = failed.clone();
+        changed.modules[0].context["pgbench_partial"][key][field] = value;
+        rejects(&changed);
+    }
+    let mut success = simulated(100, 2, true);
+    let mut mixed = failed.clone();
+    mixed.modules[0].metrics = success.modules[0].metrics.clone();
+    rejects(&mixed);
+    success.modules[0]
+        .context
+        .extend(failed.modules[0].context.clone());
+    rejects(&success);
+}
+
 #[test]
 fn scheduled_latency_survives_rounding_and_retains_saturated_phases() {
     for (n, metrics) in [(19, 8), (20, 10), (99, 10), (100, 12), (101, 12)] {

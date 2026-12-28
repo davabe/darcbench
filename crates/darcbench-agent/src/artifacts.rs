@@ -211,6 +211,8 @@ pub(crate) struct Interrupted {
     /// `measuring` or `committing`, whichever the leftovers prove.
     pub(crate) stage: &'static str,
     pub(crate) paths: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) container_labels: Vec<String>,
 }
 
 fn partial_run_id(name: &str) -> Option<RunId> {
@@ -220,7 +222,7 @@ fn partial_run_id(name: &str) -> Option<RunId> {
         .ok()
 }
 
-fn leftovers(root: &Path) -> io::Result<Vec<Interrupted>> {
+fn leftovers(root: &Path, inspect_markers: bool) -> io::Result<Vec<Interrupted>> {
     let runs = root.join("runs");
     let mut found: std::collections::BTreeMap<String, Interrupted> = Default::default();
     // Commits first. A partial commit is the later stage of the same run.
@@ -248,15 +250,32 @@ fn leftovers(root: &Path) -> io::Result<Vec<Interrupted>> {
             if runs.join(id.as_str()).try_exists()? {
                 continue;
             }
-            found
-                .entry(id.to_string())
-                .or_insert_with(|| Interrupted {
-                    run_id: id.to_string(),
-                    stage,
-                    paths: Vec::new(),
-                })
-                .paths
-                .push(entry.path());
+            let record = found.entry(id.to_string()).or_insert_with(|| Interrupted {
+                run_id: id.to_string(),
+                stage,
+                paths: Vec::new(),
+                container_labels: Vec::new(),
+            });
+            record.paths.push(entry.path());
+            if inspect_markers && stage == "measuring" && entry.file_type()?.is_dir() {
+                config::validate_directory(&entry.path(), true).map_err(io::Error::other)?;
+                let children = match fs::read_dir(entry.path()) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    result => result?,
+                };
+                for file in children {
+                    let file = file?;
+                    let Ok(name) = file.file_name().into_string() else {
+                        continue;
+                    };
+                    if darcbench_modules::container::recovery_label(&name).is_some()
+                        && file.file_type()?.is_file()
+                    {
+                        record.container_labels.push(name);
+                    }
+                }
+                record.container_labels.sort();
+            }
         }
     }
     Ok(found.into_values().collect())
@@ -268,16 +287,16 @@ fn leftovers(root: &Path) -> io::Result<Vec<Interrupted>> {
 /// The lock is only probed when something was found, so a status poll on a
 /// clean state directory can never make a starting run see it as busy.
 pub(crate) fn interrupted(root: &Path) -> io::Result<Option<Vec<Interrupted>>> {
-    let before = leftovers(root)?;
+    let before = leftovers(root, false)?;
     if before.is_empty() {
         return Ok(Some(before));
     }
-    if operation_lock(root).is_err() {
+    let Ok(_operation) = operation_lock(root) else {
         return Ok(None);
-    }
-    // A run listed above could have finished before the probe. One that
-    // started after it is absent from the first listing.
-    let after = leftovers(root)?;
+    };
+    // Inspect marker files only while holding the lock. A run listed
+    // above may have completed and retired its scratch directory.
+    let after = leftovers(root, true)?;
     Ok(Some(
         after
             .into_iter()
@@ -488,7 +507,13 @@ mod tests {
         config::create_private_directory(&runs.join(ids[2].as_str())).unwrap();
         config::create_private_directory(&scratch.join("not-a-run")).unwrap();
 
+        let label = "com.getdarc.darcbench.run=0123456789abcdef0123456789abcdef";
+        let marker = scratch.join(ids[0].as_str()).join(label);
+        write_new(&marker, &[]).unwrap();
         let found = interrupted(&root).unwrap().unwrap();
+        let first = found.iter().find(|r| r.run_id == ids[0].as_str()).unwrap();
+        assert_eq!(first.container_labels, [label]);
+        fs::remove_file(marker).unwrap();
         assert_eq!(found.len(), 2, "{found:?}");
         let stage = |id: &RunId| {
             found

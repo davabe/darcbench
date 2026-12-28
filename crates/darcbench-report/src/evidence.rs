@@ -943,6 +943,13 @@ fn check(
                 field: "context.cache_trace",
             });
         }
+        if (id, version) == ("database.oltp", "2.1.0") && !oltp::partial_consistent(module) {
+            return Err(InconsistentMetric {
+                module_index,
+                metric_index: 0,
+                field: "context.pgbench_partial",
+            });
+        }
         if (id, version) == ("deployment.container", "3.1.0") && !deployment::consistent(module) {
             return Err(InconsistentMetric {
                 module_index,
@@ -2654,6 +2661,43 @@ pub(crate) mod contract_tests {
 
     fn omit(m: &mut ModuleResult, key: &str) {
         m.metrics.retain(|metric| metric.key != key);
+    }
+
+    #[test]
+    fn pgbench_partial_is_signed_and_cannot_contribute_to_the_score() {
+        let mut m = result("database.oltp", "2.1.0");
+        m.status = ModuleStatus::Failed;
+        m.error = Some("second phase stopped".into());
+        let mut b = io_tests::quick_bundle(m);
+        b.run.state = darcbench_protocol::RunState::Failed;
+        b.run.duration_ms = 30_000;
+        let model = ScoringModel::current();
+        let key = crate::AgentKey::generate().unwrap();
+        b.scores = model.score_run(b.run.profile, &b.modules);
+        b.sign(&key).unwrap();
+        let historical = crate::verify_offline(&b);
+        assert_eq!(historical.recomputation_matched, Some(true));
+        b.modules[0].context.insert(
+            "pgbench_partial".into(),
+            json!({
+                "read.tps": {
+                    "select_only": true, "scale": 10, "simple_protocol": true,
+                    "clients": 8, "threads": 8, "max_tries": 1, "duration_s": 20,
+                    "truncated": false, "scheduled": false, "max_lag_ms": null,
+                    "tps": 1000.0, "latency_mean_ms": 8.0, "latency_stddev_ms": null,
+                    "schedule_lag_ms": null, "transactions": 20000, "failed": 0,
+                    "aborted_clients": 0
+                }
+            }),
+        );
+        assert!(b.verify_signature().is_err());
+        b.sign(&key).unwrap();
+        let checked = crate::verify_offline(&b);
+        assert_eq!(checked.signature_valid, Some(true));
+        assert_eq!(checked.recomputation_matched, Some(true));
+        assert_eq!(checked.evidence.unwrap().incomplete_modules, 1);
+        assert!(b.scores.categories.is_empty() && b.scores.total.is_none());
+        assert!(crate::performance_diagnostics(&b).metrics.is_empty());
     }
 
     #[test]

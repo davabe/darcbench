@@ -61,7 +61,6 @@ impl Shape {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<MetricSpec> {
     SHAPES
         .iter()
@@ -71,7 +70,7 @@ pub(crate) fn metric_specs() -> Vec<MetricSpec> {
 }
 
 /// The allow-list key for the image this module needs.
-const IMAGE_KEY: &str = "valkey";
+pub(crate) const IMAGE_KEY: &str = "valkey";
 
 /// Concurrent clients.
 ///
@@ -552,7 +551,7 @@ impl BenchmarkModule for DatabaseCache {
 
     fn run(
         &self,
-        _params: &ModuleParams,
+        params: &ModuleParams,
         reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
         let image = Image::from_allow_list(IMAGE_KEY).ok_or_else(|| {
@@ -566,7 +565,8 @@ impl BenchmarkModule for DatabaseCache {
         // misleading "no container runtime".
         image.reference().map_err(not_measured)?;
 
-        let runtime = Runtime::discover(reporter).map_err(not_measured)?;
+        let runtime =
+            Runtime::for_run(reporter, params.scratch_dir.as_deref()).map_err(not_measured)?;
         runtime.ensure_image_present(image).map_err(not_measured)?;
         runtime.probe_limits(image)?;
 

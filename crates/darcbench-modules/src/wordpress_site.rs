@@ -107,14 +107,13 @@ const ARCHIVE: MetricSpec = MetricSpec::lower("database.archive", "ms");
 const ADMIN: MetricSpec = MetricSpec::lower("admin.dashboard", "ms");
 const CAPACITY: MetricSpec = MetricSpec::higher("origin.capacity", "req/s");
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<MetricSpec> {
     vec![COLD, WARM, ARCHIVE, ADMIN, CAPACITY]
 }
 
-const DB_IMAGE_KEY: &str = "mariadb";
-const WP_IMAGE_KEY: &str = "wordpress";
-const CLI_IMAGE_KEY: &str = "wordpress-cli";
+pub(crate) const DB_IMAGE_KEY: &str = "mariadb";
+pub(crate) const WP_IMAGE_KEY: &str = "wordpress";
+pub(crate) const CLI_IMAGE_KEY: &str = "wordpress-cli";
 
 /// The runtime generates separate MariaDB root and application passwords.
 /// The WordPress administrator has its own password for the shared loopback.
@@ -404,7 +403,8 @@ impl BenchmarkModule for WordpressSite {
         reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
         let images = StackImages::resolve()?;
-        let runtime = Runtime::discover(reporter).map_err(not_measured)?;
+        let runtime =
+            Runtime::for_run(reporter, params.scratch_dir.as_deref()).map_err(not_measured)?;
         runtime.require_loopback().map_err(not_measured)?;
         images.ensure_present(&runtime)?;
         runtime.check_storage(crate::container::space::WORDPRESS, None)?;

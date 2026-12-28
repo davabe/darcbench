@@ -180,6 +180,14 @@ const FIREWALLS: &[(&str, &[&str])] = &[
     ),
 ];
 
+// A listener alone does not identify the service. These conventional ports
+// warrant the same conservative treatment as an occupied HTTP(S) port.
+fn service_ports(ports: &[u16]) -> impl Iterator<Item = u16> + '_ {
+    [80, 443, 3306, 5432, 6379, 11211, 27017]
+        .into_iter()
+        .filter(|p| ports.contains(p))
+}
+
 impl SoftwareInfo {
     pub fn collect(gaps: &mut Vec<Gap>) -> Self {
         let listeners = listening_ports();
@@ -198,11 +206,10 @@ impl SoftwareInfo {
         for panel in &panels {
             signals.push(format!("hosting panel detected: {}", panel.name));
         }
-        for port in [80u16, 443] {
-            if listening_tcp_ports.contains(&port) {
-                signals.push(format!("port {port} has an active listener"));
-            }
+        for port in service_ports(&listening_tcp_ports) {
+            signals.push(format!("port {port} has an active listener"));
         }
+        let strong_signal = !signals.is_empty();
         for server in &web_servers {
             signals.push(format!("web server installed: {}", server.name));
         }
@@ -215,9 +222,7 @@ impl SoftwareInfo {
             }
         }
 
-        let production_likelihood = if !panels.is_empty()
-            || (listening_tcp_ports.contains(&443) || listening_tcp_ports.contains(&80))
-        {
+        let production_likelihood = if strong_signal {
             ProductionLikelihood::Likely
         } else if listeners.gap.is_some() || !web_servers.is_empty() || !signals.is_empty() {
             ProductionLikelihood::Possible
@@ -361,6 +366,14 @@ fn socket_state(line: &str, width: usize) -> Option<(u16, u8)> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conventional_database_and_cache_listeners_are_strong_signals() {
+        let services = [80, 443, 3306, 5432, 6379, 11211, 27017];
+        assert_eq!(service_ports(&services).collect::<Vec<_>>(), services);
+        assert_eq!(service_ports(&[22, 8080, 5432]).collect::<Vec<_>>(), [5432]);
+        assert_eq!(service_ports(&[]).count(), 0);
+    }
 
     #[test]
     fn software_detection_runs_and_is_read_only() {

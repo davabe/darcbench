@@ -81,7 +81,6 @@ impl Workload {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<MetricSpec> {
     WORKLOADS
         .iter()
@@ -121,7 +120,7 @@ const SCRIPT_NAME: &str = "darcbench-php-bench.php";
 ///
 /// Every entry still has to pass the safe-path check before it is used, and
 /// every entry that fails is reported whether or not it was reached first.
-const PHP_CANDIDATES: &[&str] = &[
+pub(crate) const PHP_CANDIDATES: &[&str] = &[
     "/usr/local/bin/php",
     "/usr/bin/php",
     "/usr/bin/php8.4",
