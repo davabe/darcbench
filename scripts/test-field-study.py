@@ -75,14 +75,19 @@ class FieldStudy(unittest.TestCase):
         for warmups in ([1], [0, 300], [True, 10], [30, float("nan")]):
             self.assertRaises(ValueError, propose, 2, warmups)
 
-    def test_projection_reports_harm_and_preserves_the_observations(self):
+    @staticmethod
+    def timing_report():
         metrics = {f"{name}.m{i}": dict(observation(7), work_per_rep=100)
                    for name, (_, n) in kit["WORKLOADS"].items() for i in range(n)}
         runs = [{"metrics": copy.deepcopy(metrics)} for _ in range(5)]
         for run in runs:
             run["metrics"]["cpu.mixed.m0"].update(duration_ms=310)
-        report = dict(schema="darcbench.field/1", version=kit["VERSION"], mode="collect",
-                      status="complete", runs=runs, summary=kit["summarise"](runs))
+        return dict(schema="darcbench.field/1", version=kit["VERSION"], mode="collect",
+                    status="complete", runs=runs, summary=kit["summarise"](runs))
+
+    def test_projection_reports_harm_and_preserves_the_observations(self):
+        report = self.timing_report()
+        runs = report["runs"]
         original = copy.deepcopy(report)
         result = timing["study"](report)
         self.assertEqual(report, original)
@@ -94,6 +99,46 @@ class FieldStudy(unittest.TestCase):
         self.assertRaises(ValueError, timing["study"], dict(report, summary={}))
         runs[-1]["metrics"].pop("cpu.mixed.m0")
         self.assertRaises(ValueError, timing["study"], report)
+
+    def test_replacement_range_matches_brute_force_for_both_schedules(self):
+        import statistics
+        for values in ([1] * 7, [1, 2, 3, 4, 5, 6, 7], [8] * 4 + [10] * 3,
+                       [1, 8, 10, 8, 10, 10, 10] * 2, list(range(14, 0, -1))):
+            medians = [statistics.median([*values[:i], x, *values[i + 1:]])
+                       for i in range(len(values)) for x in [0.1, *values, 100]]
+            self.assertEqual(kit["replacement_range"](values), [min(medians), max(medians)])
+        self.assertEqual(observation(7)["median_after_one_replacement"], [10, 10])
+        self.assertEqual(observation(14)["median_after_one_replacement"], [10, 20])
+
+    def test_terminal_review_ranks_by_cv_and_names_the_most_sensitive_attempt(self):
+        report = self.timing_report()
+        item = report["runs"][2]["metrics"]["memory.bandwidth.m0"]
+        item.update(median=8, first_seven=8, median_after_one_replacement=[8, 10])
+        report["summary"] = kit["summarise"](report["runs"])
+        original = copy.deepcopy(report)
+        rows = timing["review"](report).splitlines()[-23:]
+        self.assertEqual(rows[0].split()[0], "memory.bandwidth.m0")
+        self.assertEqual(rows[0].split()[-3:], ["25.00%", "3", "0"])
+        self.assertEqual(report, original)
+        self.assertRaises(ValueError, timing["review"], dict(report, status="incomplete"))
+        for invalid in ([9, 10], [0, 9], [8, float("inf")], [8], None):
+            with patch.dict(item, median_after_one_replacement=invalid):
+                self.assertRaises(ValueError, timing["review"], report)
+        del item["median_after_one_replacement"]
+        self.assertRaises(ValueError, timing["review"], report)
+        self.assertEqual(timing["study"](report)["all"]["series"], 115)
+
+    def test_terminal_review_rejects_control_characters_and_invalid_counts(self):
+        report = self.timing_report()
+        for run in report["runs"]:
+            metrics = run["metrics"]
+            metrics["cpu.mixed.\x1b[31m"] = metrics.pop("cpu.mixed.m0")
+        report["summary"] = kit["summarise"](report["runs"])
+        self.assertRaises(ValueError, timing["review"], report)
+        report = self.timing_report()
+        report["runs"][0]["metrics"]["cpu.mixed.m0"]["n"] = 6
+        report["summary"] = kit["summarise"](report["runs"])
+        self.assertRaises(ValueError, timing["review"], report)
 
     def test_packaged_output_is_normalised_before_the_agent_sees_it(self):
         with tempfile.TemporaryDirectory() as tmp:

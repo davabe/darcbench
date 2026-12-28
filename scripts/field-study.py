@@ -449,6 +449,15 @@ def interior_gap(values):
                for i in range(2, len(ordered) - 1))
 
 
+def replacement_range(values):
+    """Exact median bounds if one measurement changes, at fixed sample count."""
+    ordered = sorted(values)
+    # The median is monotone in every observation. To minimise it, replace
+    # a maximum by a minimum. The opposite replacement maximises it.
+    return [statistics.median([ordered[0], *ordered[:-1]]),
+            statistics.median([*ordered[1:], ordered[-1]])]
+
+
 def measure(metric, module, context):
     key = metric["key"]
     samples = metric["samples"]
@@ -476,6 +485,7 @@ def measure(metric, module, context):
         "warmup_ms": [sample["duration_ms"] for sample in samples[:2]],
         "within_cv": within["cv"], "within_scaled_relative_mad": within["scaled_relative_mad"],
         "interior_gap_fraction": interior_gap(values),
+        "median_after_one_replacement": replacement_range(values),
         "duration_ms": statistics.median(sample["duration_ms"] for sample in measured),
     }
 

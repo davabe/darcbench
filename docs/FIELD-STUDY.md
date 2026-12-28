@@ -197,6 +197,36 @@ It discards time order. Inspect the original sequence before inferring
 drift. This descriptive statistic neither proves distinct modes nor
 changes adaptive sampling, outlier handling or scoring.
 
+### Review sensitivity in a terminal
+
+From the matching source checkout, after verifying a complete series, run
+
+```bash
+python3 -I scripts/study-field-timing.py --review /private/path/measurements/report.json
+```
+
+The table sorts metrics by CV across the five run medians. `Shift` is the
+largest possible percentage change to an individual run median if one
+measured observation takes a different value. `Run` gives the first
+attempt with that maximum. `Ext` counts actual extensions across the five
+attempts. Keep this terminal output private.
+
+Each run records the low and high median in `median_after_one_replacement`.
+The median is monotone in each observation. Replacing a maximum by a
+minimum gives the lower endpoint, and replacing a minimum by a maximum
+gives the upper endpoint. These extremes also cover a replacement outside
+the observed range at either supported sample count. The calculation
+retains seven or fourteen measurements and excludes both warm-ups.
+
+For example, four values of 8 and three of 10 yield a median of 8.
+Changing just one 8 to 10 raises it to 10, a 25% shift. This sensitivity
+is a deterministic bound at fixed sample count. It gives no probability
+of a change and does not replay an adaptive stopping decision. The
+measurement and score stay untouched. Earlier reports without these
+bounds still support the timing simulation if they include warm-up times.
+
+### Simulate a change to batch size
+
 After checking all five local bundles and their event logs, use the
 matching **source checkout** to run this optional offline simulation.
 It needs a complete report that includes the warm-up durations.

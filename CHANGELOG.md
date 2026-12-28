@@ -34,7 +34,8 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - The CPU and memory field kit checks signed package temperature peaks
   and critical margins after each run. It records warm-up durations and
   separates within-run variability from shifts across five runs.
-  See the [offline timing analysis](docs/FIELD-STUDY.md#diagnose-batch-sizing).
+  The [terminal review](docs/FIELD-STUDY.md#review-sensitivity-in-a-terminal)
+  identifies medians sensitive to a single observation.
 
 ### Workloads
 

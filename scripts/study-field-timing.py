@@ -59,7 +59,7 @@ def sensitivity(items):
     }
 
 
-def study(report):
+def checked_runs(report):
     if (report["schema"] != "darcbench.field/1" or report["version"] != kit["VERSION"]
             or report["mode"] != "collect" or report["status"] != "complete"
             or len(report["runs"]) != kit["ATTEMPTS"]):
@@ -70,23 +70,69 @@ def study(report):
         raise ValueError("Metric set changed")
     if kit["summarise"](runs) != report["summary"]:
         raise ValueError("Summary differs from runs")
-    results = {}
+    groups = {}
     for name, (_, count) in kit["WORKLOADS"].items():
-        subset = [key for key in keys if key.startswith(name + ".")]
-        if len(subset) != count:
+        groups[name] = [key for key in keys if key.startswith(name + ".")]
+        if len(groups[name]) != count:
             raise ValueError("Unexpected module metric count")
-        results[name] = sensitivity([run["metrics"][key] for run in runs for key in subset])
     if sum(n for _, n in kit["WORKLOADS"].values()) != len(keys):
         raise ValueError("Unexpected module")
+    for run in runs:
+        for item in run["metrics"].values():
+            if type(item["n"]) is not int or item["n"] not in (7, 14):
+                raise ValueError("Invalid sample count")
+    return runs, groups
+
+
+def study(report):
+    runs, groups = checked_runs(report)
+    results = {}
+    for name, subset in groups.items():
+        results[name] = sensitivity([run["metrics"][key] for run in runs for key in subset])
     results["all"] = sensitivity([item for run in runs for item in run["metrics"].values()])
     return results
+
+
+def review(report):
+    """Private terminal view. Keep the rate, timing and repetition decisions separate."""
+    runs, _ = checked_runs(report)
+    rows = []
+    for key, summary in report["summary"].items():
+        if not isinstance(key, str) or not key.isascii() or not key.isprintable() or len(key) > 80:
+            raise ValueError("Invalid metric key")
+        shifts = []
+        for run in runs:
+            item = run["metrics"][key]
+            limits = item.get("median_after_one_replacement")
+            if not isinstance(limits, list) or len(limits) != 2:
+                raise ValueError("Expected two replacement bounds")
+            low, high = limits
+            middle = item["median"]
+            if not all(map(positive, (low, middle, high))) or not low <= middle <= high:
+                raise ValueError("Invalid replacement range")
+            shifts.append(max((middle - low) / middle, (high - middle) / middle))
+        worst = max(shifts)
+        rows.append((summary["selected"]["cv"], key, worst,
+                     shifts.index(worst) + 1, summary["extensions"]))
+    lines = ["Private field review | five runs | unsigned | uncalibrated",
+             "CV across run medians. Shift is the largest possible median change",
+             "after replacing one measured value at fixed n. Run identifies that attempt.",
+             "Ext counts actual extensions. Rows are sorted by descending CV.",
+             "", f"{'Metric':<42} {'CV':>8} {'Shift':>9} {'Run':>4} {'Ext':>4}"]
+    for cv, key, worst, attempt, extensions in sorted(rows, key=lambda r: (-r[0], r[1])):
+        lines.append(f"{key:<42} {cv:8.2%} {worst:9.2%} {attempt:4d} {extensions:4d}")
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
+    parser.add_argument("--review", action="store_true",
+                        help="Show between-run variability and one-observation sensitivity")
     args = parser.parse_args()
     try:
-        print(json.dumps(study(json.loads(args.report.read_bytes())), indent=2, allow_nan=False))
-    except (KeyError, ValueError, TypeError, OSError, ArithmeticError, kit["Stop"]):
-        parser.error("Need one complete report with matching summaries and warm-up durations")
+        report = json.loads(args.report.read_bytes())
+        print(review(report) if args.review else json.dumps(study(report), indent=2, allow_nan=False))
+    except (KeyError, ValueError, TypeError, AttributeError, OSError, ArithmeticError, kit["Stop"]):
+        field = "median replacement bounds" if args.review else "warm-up durations"
+        parser.error(f"Need one complete report with matching summaries and {field}")
