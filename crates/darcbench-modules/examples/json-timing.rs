@@ -257,23 +257,25 @@ fn main() -> io::Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
     #[test]
-    fn complete_only_after_all_batches_and_post_checks() -> io::Result<()> {
+    fn complete_only_after_all_batches_and_post_checks() {
         let cool = CpuThermals {
             cpu_temp_c: Some(40.0),
             cpu_critical_margin_c: Some(55.0),
             ..Default::default()
         };
         let mut out = Vec::new();
-        trials(&mut out, cool, || cool, || Ok(1))?;
+        trials(&mut out, cool, || cool, || Ok(1)).expect("write the complete fixture");
         let rows: Vec<serde_json::Value> = out
             .split(|&b| b == b'\n')
             .filter(|line| !line.is_empty())
             .map(serde_json::from_slice)
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, _>>()
+            .expect("decode every diagnostic row");
         assert_eq!(rows.len(), 73);
         assert_eq!(rows[72], serde_json::json!({"complete":true}));
         for (i, row) in rows[..72].iter().enumerate() {
@@ -300,7 +302,6 @@ mod tests {
         assert!(failed.is_err());
         assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 72);
         assert!(!out.ends_with(b"{\"complete\":true}\n"));
-        Ok(())
     }
 
     #[test]
@@ -314,13 +315,12 @@ mod tests {
     }
 
     #[test]
-    fn control_does_not_claim_cpu_time() -> io::Result<()> {
-        let timing = observe(false, || Ok(()))?;
+    fn control_does_not_claim_cpu_time() {
+        let timing = observe(false, || Ok(())).expect("time the uninstrumented control");
         assert!(timing.window_ns >= timing.wall_ns);
         assert!(timing.thread_cpu_ns.is_none());
         assert!(timing.migrations.is_none());
         assert!(observe(true, || Err(io::Error::other("failed"))).is_err());
-        Ok(())
     }
 
     #[test]
