@@ -2,7 +2,7 @@
 
 This analysis uses STRIDE and the trust boundaries in
 [the architecture](ARCHITECTURE.md). It describes the implementation prepared
-for the local `0.3.0-rc.2` candidate. References to code and tests explain
+for the local `0.3.0-rc.3` candidate. References to code and tests explain
 how to inspect a control. They imply no external audit, approval, deployment
 or execution of a release workflow.
 
@@ -325,7 +325,7 @@ absent. The release test also hashes the packaged executable independently
 and checks the claim on a run interrupted after replacing a private copy.
 
 Offline and private checks award at most `SelfReported`. Scores under
-`dbs/0.2.0-dev` are uncalibrated. A public service with nonce redemption,
+`dbs/0.3.0-dev` are uncalibrated. A public service with nonce redemption,
 build checks and higher verification tiers is [design work](PUBLIC-RESULTS.md).
 A release artifact attestation alone cannot prevent replay of old results.
 

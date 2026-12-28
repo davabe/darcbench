@@ -1,6 +1,6 @@
 # DARCBench benchmark methodology
 
-This document describes the **local Linux agent 0.3.0-rc.2**. Read it
+This document describes the **local Linux agent 0.3.0-rc.3**. Read it
 alongside the [module catalogue and version rules](BENCHMARK-MODULE-SPEC.md)
 and the [scoring system](SCORING-SYSTEM.md). Historical observations below
 retain the workload definitions used to collect them. This release candidate
@@ -647,7 +647,10 @@ concurrency throughout that span.
 Each timed metric requires three good measured repetitions. An unusable
 measured download degrades the module even when enough other attempts
 succeed. Inspect all attempts before interpreting the surviving rates.
-The current model scores only `download.single` and `download.multi`.
+The diagnostic Network category uses `download.single` and `download.multi`.
+In `dbs/0.3.0-dev` Network has no influence on Total, including the cap,
+balance and stability calculation. An incomplete network attempt can still
+make a Standard or Deep run partial.
 These application rates include client and service costs. They cannot
 isolate a link bottleneck. Loss, upload and separate IPv4 and IPv6 scores
 are outside this workload. The [TLS design](adr/0011-network-tls-client.md)
@@ -1103,12 +1106,20 @@ historical evidence stays missing.
 saved bundles and refuses a bad signature. A failed independent check,
 degraded or incomplete module, interrupted run, non-release build or
 Custom result prevents a comparable verdict. It checks agent version,
-target, environment digest, scoring model and calibration status, profiles,
+target, signed executable SHA-256, scoring model and calibration status, profiles,
 cycle duration, scheduled modules, metric coverage, units, directions,
 category contributors, workload majors and signed fingerprints. The
 independent variance limit, required metadata and required contributions
 within the profile also apply. Quick can legitimately omit Network and Web.
 This omission alone does not prevent local comparison of two Quick runs.
+
+The dashboard and CLI default to `same-host`. A differing performance
+inventory digest blocks that comparison. CLI `compare --scope cross-host`
+permits that difference alone and prints both inventory digests. A missing
+or malformed executable hash leaves identity unknown. Different hashes
+conflict even when both builds report the same version. Check published
+artifact provenance separately. Matching inventories cannot identify an
+individual machine.
 
 A known conflict is `incomparable`. Without a known conflict, insufficient
 verified evidence can leave the status `unknown`. Matching on the available
@@ -1132,7 +1143,7 @@ performance.
 ## 6. Invalidation rules
 
 The [validator](../crates/darcbench-report/src/validate.rs) applies
-`dbv/0.3.0`. For a saved result, offline verification checks the signature,
+`dbv/0.4.0`. For a saved result, offline verification checks the signature,
 [metric evidence](../crates/darcbench-report/src/evidence.rs) and score
 card against the original model. The local verdict produced during a run
 has a different scope. It cannot replace verification of the saved file.

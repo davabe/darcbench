@@ -42,6 +42,41 @@ and refuses private upload of any file with either kind of data. Redacted
 presentations change the visible fields. Keep the original privately for
 verification.
 
+### Required review before publication
+
+Keep new runs, reports and event logs outside the repository. Use synthetic
+fixtures for new tests. Before pushing, stage the intended changes, inspect
+the staged files locally and run the same offline checks as CI.
+
+```bash
+python3 -I scripts/test-corpus.py
+python3 -I scripts/check-corpus.py
+```
+
+The [guard](../scripts/check-corpus.py) pins the six originals and their
+README by path and SHA-256 as of `d74de04`. It checks the working tree and
+Git index under `corpus/`. Elsewhere it checks staged artifact names and
+looks for the set of field names emitted by the signed bundle writer.
+Renamed archives, encoded data, excerpts, arbitrary text and older commits
+can escape detection. CI runs after a push, when disclosure may already have
+occurred. Never attach rejected files to a public issue or CI log.
+
+Before another release or redistribution, the maintainer must record a
+private review of the legacy files, including permission for continued
+publication, exposure through identifiers and free text, and the decision
+to retain or withdraw each file. A matching digest establishes continuity
+of bytes only. Review changes to the guard and workflow separately.
+
+To withdraw a file, replace affected regression inputs with synthetic
+fixtures first. Search for `corpus/2026-08` and the filename across the
+workspace, including Rust compile-time includes. Remove the original and
+its entry in `PINNED` together. Update the archive documentation and its
+digest after review, or remove the directory and leave `PINNED` empty for
+full retirement. Update links and rerun the checks and workspace tests.
+Never repin a changed result. Deleting a file from the current tree leaves
+copies in history, forks, caches and existing releases. Coordinate any
+further removal privately through the [security process](../SECURITY.md).
+
 ## Cloud metadata
 
 Inventory discovery infers the cloud platform from DMI strings. It does
@@ -101,7 +136,9 @@ fields, verifies the signature and checks the installation key. It sends
 a compact redacted representation over a local Unix socket. The service
 retains the submitted evidence, operator-provided labels, public keys,
 credential hashes, job results and an audit of committed changes. Uploading
-a bundle does not create a public page. An offline export can disclose
+a bundle does not create a public page. A team owner can delete a completed
+run and its job history. Audit records and existing backup or export copies
+remain subject to their own retention policies. An offline export can disclose
 results and identifiers to anyone with access to the file.
 
 Public sharing, account deletion rules and any later use of aggregate

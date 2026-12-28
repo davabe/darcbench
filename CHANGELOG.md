@@ -7,6 +7,41 @@ own [version boundaries](docs/RELEASE-STRATEGY.md).
 
 ## [Unreleased]
 
+## [0.3.0-rc.3] — 2026-12-28
+
+Candidate for isolated evaluation. Scores remain **uncalibrated**.
+
+### Changed
+
+- `dbs/0.3.0-dev` excludes network diagnostics from Total, its stability
+  factor and its weakest-category cap. Application scores require direct
+  workload evidence. Both prior models remain available for verification.
+- Use `doctor --require-all` and `run --require-all` in isolated automation.
+  The normal completion code still allows partial results.
+- Validator `dbv/0.4.0` checks optional diagnostics from interrupted pgbench
+  phases. Completed phase summaries from a later failure remain unscored.
+- Treat conventional database and cache ports as production signals.
+  Record recovery labels before launching container workloads.
+- Local comparisons check the signed executable hash. CLI `compare`
+  defaults to `--scope same-host`. Use `--scope cross-host` to permit
+  differences in the performance inventory.
+- Private history adds owner deletion, paged audit and principal records,
+  and revalidation. **Upgrade required**. Stop the API and workers, back
+  up PostgreSQL and the object store together, then run
+  `darcbench-control migrate`. See [private operations](apps/control-plane/PRIVATE.md).
+- CI restricts publication of raw results. Post-publication checks verify
+  the release channel on GitHub.
+
+### Workloads
+
+Unchanged measurement versions from RC2. Start a fresh study with the
+matching agent and helper. Keep all previous measurements and score cards.
+
+- `cpu.mixed@1.2.1`, `memory.bandwidth@4.0.0`, `storage.mixed@3.1.3`
+- `network.transfer@4.0.1`, `web.static@2.1.2`, `php.runtime@2.0.1`
+- `node.runtime@4.0.0`, `database.oltp@2.1.0`, `database.cache@2.2.0`
+- `wordpress.site@2.0.1`, `deployment.container@3.1.0`
+
 ## [0.3.0-rc.2] — 2026-12-22
 
 A correction release after an audit of every crate, the dashboard and the

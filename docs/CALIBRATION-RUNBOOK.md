@@ -2,7 +2,7 @@
 
 This is the planned physical qualification procedure in
 [Scoring §3.1](SCORING-SYSTEM.md#31-calibration-procedure). Release
-0.3.0-rc.2 still uses **uncalibrated** `dbs/0.2.0-dev`. No operator command
+0.3.0-rc.3 still uses **uncalibrated** `dbs/0.3.0-dev`. No operator command
 in this release turns measurements into official scores.
 
 Use the [field protocol](FIELD-STUDY.md) for the separate experiment on
@@ -175,3 +175,70 @@ requires a separately declared series.
    approved public evidence set and reproducible methods. Resolve disclosure
    and privacy constraints before recruiting reference hosts. A private
    exploratory bundle cannot be silently promoted or rewritten.
+
+### 5.1 Offline screening
+
+Use [calibration.py](../scripts/calibration.py) from the reviewed RC3
+checkout with Python 3.11 or later. Work on a private, immutable copy of
+the verified evidence. Each directory needs only `bundle.json` and
+`events.ndjson`. Leave the agent's private state on the host. Keep the
+original checksums, statuses and full attempt log separately for review.
+
+Create a CSV with one row per included run, in chronological order within
+each host. Use distinct pseudonyms for the physical hosts and consistent
+pseudonyms for their vendors. Use lowercase ASCII letters, digits, hyphens
+and underscores, starting with a letter, up to 32 characters. Directories
+are relative to the CSV and must stay under its directory. The first two
+rows might look like this.
+
+```csv
+host,vendor,directory
+h01,v01,h01/attempt01
+h01,v01,h01/attempt02
+```
+
+Provide exactly ten rows per host for at least three hosts and at least
+two vendors. Predeclare any expansion beyond three hosts. Every included
+host has equal weight. Keep extra runs for a separately declared analysis.
+Use the same trusted executable and SHA-256 as in §3. The script checks
+the digest before invoking only `verify --events`. It takes a temporary
+private copy of each bundle for verification, so keep the temporary
+directory on approved storage.
+
+```bash
+umask 077
+python3 -B scripts/test-calibration.py
+python3 scripts/calibration.py "$CAMPAIGN/manifest.csv" \
+  --agent "$AGENT" --sha256 "$AGENT_SHA256" >"$CAMPAIGN/screening.json"
+```
+
+| Exit | Interpretation |
+| --- | --- |
+| 0 | The batch passed the automated checks. Manual review remains mandatory. |
+| 1 | The JSON report lists every anchor above 5% between-host sample CV in `rejected_by_cv`. Withhold those anchors. |
+| 2 | A prerequisite, artifact or evidence check failed. Inspect stderr and the attempt log. Discard any empty or partial output file. |
+
+The script requires a complete Deep plan, the RC3 x86-64 musl release,
+bare-metal scope, local and offline verdicts from `dbv/0.4.0`, and
+verification of the signature, event stream, telemetry, original card and workload
+contracts. It rejects duplicate run IDs and bundle or event digests,
+intervals below 30 minutes, within-host changes in environment digest
+or workload fingerprint, and missing, duplicate, nonpositive or
+inconsistently labelled anchor measurements.
+
+The report counts coverage for all 91 catalogued metrics. It takes each
+verified run's `value` for the 80 current anchors, including two diagnostic
+downloads. It reports host medians, within-host sample CVs, the median of
+host medians and their sample CV as a fraction. Only the between-host CV
+is tested against `0.05`. An absent unanchored diagnostic remains visible
+in coverage. A median reported for a rejected anchor is for investigation.
+
+**Manual review remains mandatory.** Confirm the host and vendor mapping,
+hardware, privileges, approved build provenance, working conditions,
+clock accuracy and actual idle time. Reconcile every row against the
+full attempt log and inspect failures, missing samples, warnings, route
+changes, storage identity, within-host variation and any modules in
+`different_fingerprints_across_hosts`. Resolve comparability before using
+any affected anchor. Do not infer independence from a run ID, signing
+key or environment digest. Screening cannot approve a public release,
+change a score or establish physical calibration.

@@ -1,6 +1,6 @@
 # Public results on darcbench.com
 
-**Design status.** The local `0.3.0-rc.2` candidate preparation includes
+**Design status.** The local `0.3.0-rc.3` candidate preparation includes
 offline validation and a [private history preview](../apps/control-plane/PRIVATE.md).
 Public submission, share links, nonce issuance, provider claims, disputes and
 leaderboards remain proposed work. This document describes the evidence those
@@ -147,7 +147,7 @@ public evidence or dispute endpoint.
 |---|---|
 | Methodology, release and report documentation | Can be published independently of submissions |
 | Phase 5 private history | Local preview with team credentials, resumable uploads, object storage, jobs and unranked exports. Remote transport and opt-in share links remain future work |
-| Calibration | `dbs/0.2.0-dev` uses provisional anchors. The [calibration runbook](CALIBRATION-RUNBOOK.md) describes the reference measurements for `dbs/1.0.0` |
+| Calibration | `dbs/0.3.0-dev` uses provisional anchors. The [calibration runbook](CALIBRATION-RUNBOOK.md) describes the reference measurements for `dbs/1.0.0` |
 | Phase 6 public ranking | Requires calibration, nonce and run-token handling, release build checks and the public intake controls above |
 
 The [roadmap](ROADMAP.md) keeps calibration and the public verification

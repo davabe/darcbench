@@ -1,5 +1,19 @@
 # Session continuity
 
+## 2026-12-28 | 0.3.0-rc.3 under review
+
+- The [candidate](../CHANGELOG.md) is pending review. No publication,
+  field qualification, independent reviewer or reference calibration is implied.
+- Keep the five-host [field study](FIELD-STUDY.md) separate from
+  [reference calibration](CALIBRATION-RUNBOOK.md). Collect new runs with
+  one verified executable. Validate predictions on independent application
+  workloads before using composites for purchasing decisions.
+- Operators must stop the private API and workers, back up the database and
+  object store together and [migrate](../apps/control-plane/PRIVATE.md)
+  before switching binaries. Revalidate stored results after upgrades.
+- The six signed historical originals require a separate publication review.
+  Preserve their bytes. New machine evidence stays private by default.
+
 ## 2026-12-22 | 0.3.0-rc.2
 
 A correction release. The [release notes](../CHANGELOG.md) list the audit

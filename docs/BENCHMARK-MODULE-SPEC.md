@@ -1,7 +1,7 @@
 # Benchmark module specification
 
 This specification describes the eleven built-in Linux workloads in the local
-`0.3.0-rc.2` agent. The [Rust interface](../crates/darcbench-core/src/module.rs)
+`0.3.0-rc.3` agent. The [Rust interface](../crates/darcbench-core/src/module.rs)
 is compiled into the agent. The [registry](../crates/darcbench-modules/src/registry.rs)
 selects trusted implementations by ID. A JSON file describes a workload and
 cannot install or replace code.
@@ -10,14 +10,14 @@ cannot install or replace code.
 
 | Contract | RC identifier | What it governs |
 |---|---|---|
-| Agent | `0.3.0-rc.2` | Build, orchestration and local interfaces |
+| Agent | `0.3.0-rc.3` | Build, orchestration and local interfaces |
 | Catalogue | `darcbench.module/1` | Published workload manifests |
 | Workload | Three numeric components per module | The experiment behind each metric |
 | Event stream | `darcbench.events/1` | Live run events |
 | Signed evidence | `darcbench.bundle/1` | Stored run, modules, environment and scores |
 | Workload conditions | `darcbench.comparability/1` | Canonical per-module fingerprint |
-| Scoring | `dbs/0.2.0-dev` | Current provisional reference values, weights and aggregation |
-| Validation | `dbv/0.3.0` | Evidence checks and verdict rules |
+| Scoring | `dbs/0.3.0-dev` | Current provisional reference values, weights and aggregation |
+| Validation | `dbv/0.4.0` | Evidence checks and verdict rules |
 
 The Rust trait has no stable binary plug-in ABI. Changing a workload does
 not automatically change the bundle schema or the scoring model. Preserve

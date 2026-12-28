@@ -15,6 +15,10 @@ crates/darcbench-agent/ui-dist/
 agent.key
 .darcbench-state-v1
 darcbench-run-*.json
+bundle.json
+events.ndjson
+report.html
+run_*.json
 
 # Editors / OS
 .DS_Store

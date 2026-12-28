@@ -19,8 +19,8 @@ import sys
 import time
 from typing import NamedTuple
 
-VERSION = "0.3.0-rc.2"
-MODEL = "dbs/0.2.0-dev"
+VERSION = "0.3.0-rc.3"
+MODEL = "dbs/0.3.0-dev"
 WORKLOADS = {"cpu.mixed": ("1.2.1", 10), "memory.bandwidth": ("4.0.0", 13)}
 PLAN = ["--profile", "standard", "--modules", ",".join(WORKLOADS)]
 SHAPE = ("single_bytes", "multi_bytes_per_thread", "cache_bytes", "peak_alloc_bytes")

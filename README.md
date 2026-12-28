@@ -16,22 +16,22 @@ things, and refuses to publish a number it cannot defend.
 
 ## Status
 
-**0.3.0-rc.2 is a Linux release candidate for field testing.**
+**0.3.0-rc.3 is a Linux release candidate for field testing.**
 The measurement engine and offline reports are available for evaluation.
 Physical reference calibration and public ranking remain open.
 
 | | |
 |---|---|
 | ✅ Working | Agent, embedded dashboard, live event streaming, cancellation, eleven modules (`cpu.mixed`, `memory.bandwidth`, `storage.mixed`, `network.transfer`, `web.static`, `php.runtime`, `node.runtime`, `database.oltp`, `database.cache`, `wordpress.site`, `deployment.container`), every profile, scoring pipeline, signed result bundles, HTML/JSON/NDJSON reports, tamper detection, external load-generator mode, reverse-proxy integration |
-| ⚠️ Not calibrated | The scoring model `dbs/0.2.0-dev` has **not** been calibrated against reference hardware. Raw measurements are real; scores are development output |
+| ⚠️ Not calibrated | The scoring model `dbs/0.3.0-dev` has **not** been calibrated against reference hardware. Raw measurements are real; scores are development output |
 | Phase 5 in progress | [Private history](apps/control-plane/PRIVATE.md), agent enrolment, resumable uploads, independent rescoring and offline comparisons |
 | ⏳ Not built yet | Public service, remote run initiation, server verification tiers, public results and leaderboards |
 
-Every score this build produces is flagged `uncalibrated`. A `standard` run on a
-healthy machine completes with every required category measured; it still
-cannot be `Validated`, because that tier needs a calibrated model and a server
-that recomputes the score. That is the correct answer, not a limitation we are
-hiding.
+Scores remain `uncalibrated`. A standard total requires a complete Standard
+or Deep plan with all referenced inputs. It does not establish independent
+validation. The external Network category is diagnostic and has no weight
+in Total. Missing direct application evidence withholds the corresponding
+application score. See the [scoring rules](docs/SCORING-SYSTEM.md).
 
 Default `quick` and `standard-local` avoid external measurement traffic.
 Standard and Deep run [network.transfer](docs/BENCHMARK-METHODOLOGY.md#network).
@@ -66,9 +66,10 @@ DARCBench is built around four commitments:
 3. **Results you can check.** Bundles are Ed25519-signed over canonical JSON.
    The server never trusts a bundle's own verdict — it recomputes every score
    from the raw metrics. Edit a score and both checks fail.
-4. **Safe on a production machine.** No configuration is ever modified. No port
-   is ever taken over. No production database is ever touched. Preflight
-   classifies the risk, shows what the run will cost, and refuses when it should.
+4. **Use an isolated machine.** A run can consume available CPU, memory,
+   storage bandwidth and network capacity. Inspect the plan with `doctor`
+   and check for other tenants and services. Production detection is a
+   heuristic. Even `read-only` applies load and writes result files.
 
 ---
 
@@ -223,15 +224,23 @@ darcbench uninstall           reports what it would remove; --confirm to do it
 Global: `--json`, `--no-color`, `--non-interactive`, `--home <dir>`,
 `--log <level>`.
 
+For unattended checks on a dedicated machine with no TCP listeners, use
+`darcbench doctor --require-all --profile quick` followed by
+`darcbench run --require-all --profile quick`. Default completion can
+include failed modules. See [strict checks](docs/OPERATIONS.md#strict-cli-checks)
+for exit codes and prerequisites. For a deliberate comparison across
+inventories use `darcbench compare --scope cross-host <a> <b>`.
+
 ## Profiles
 
-| Profile | Duration | Purpose | Status |
+| Profile | Nominal duration | Purpose | Status |
 |---|---|---|---|
 | `quick` | 3–6 min | First look at a VPS · makes no outbound connection | ✅ |
-| `standard` | 10–20 min | The comparable score: the five required categories | ✅ |
+| `standard-local` | Varies | Standard sampling on CPU, memory, storage and loopback web, classified Custom | ✅ |
+| `standard` | 10–20 min | Includes external network diagnostics and loopback web | ✅ |
 | `deep` | 30–60 min | Everything, including PHP, Node, databases, WordPress and containers | ✅ |
-| `endurance` | 1 h | Throttling, burst credits, noisy neighbours | ✅ |
-| `read-only` | 4–8 min | Sensitive production hosts | ✅ |
+| `endurance` | 1 h | Observe sustained performance and telemetry | ✅ |
+| `read-only` | 4–8 min | CPU and memory only | ✅ |
 | `web` | 8–15 min | Static, TLS, PHP, Node | ✅ |
 
 A profile with no implemented modules says so and refuses to start, rather than
@@ -242,11 +251,9 @@ a run that cannot measure write throughput, write latency or fsync cost must not
 be able to claim a comparable total.
 
 `endurance` is the only profile that repeats. It runs its module set in cycles
-for an hour, then reports how much of the opening performance survived and
-*why* it did not — thermal throttling, burst credits running out, a noisy
-neighbour, or an honest "the telemetry does not explain this". A three-minute
-benchmark of a burstable instance measures its credit balance rather than the
-instance, and this is the profile that does not.
+for a target hour and reports how much of the opening performance survived.
+Telemetry can suggest possible causes. Attribution needs independent
+evidence. Durations vary with the machine, preparation and extra sampling.
 
 ---
 

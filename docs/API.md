@@ -68,7 +68,7 @@ Clients branch on `code`, never on `message`.
 
 ### `GET /healthz` — unauthenticated
 ```json
-{ "status": "ok", "agent_version": "0.3.0-rc.2" }
+{ "status": "ok", "agent_version": "0.3.0-rc.3" }
 ```
 
 ### `GET /api/v1/meta` — unauthenticated
@@ -78,9 +78,9 @@ inventory. The dashboard shell and assets are also public.
 
 ```json
 {
-  "product": "DARCBench", "agent_version": "0.3.0-rc.2",
+  "product": "DARCBench", "agent_version": "0.3.0-rc.3",
   "protocol": "darcbench.events/1", "bundle_schema": "darcbench.bundle/1",
-  "scoring_model": "dbs/0.2.0-dev", "scoring_calibrated": false,
+  "scoring_model": "dbs/0.3.0-dev", "scoring_calibrated": false,
   "authentication_required": true, "loopback_only": true
 }
 ```
@@ -232,7 +232,10 @@ The signed JSON bundle, and the self-contained HTML report.
 
 The agent rereads the two original bundles, verifies each independently
 and constructs a temporary index for the pair. The persistent history
-cache does not decide comparability. The example omits some side metadata.
+cache does not decide comparability. The API uses the same-host policy.
+A different inventory or executable hash blocks a match. Missing executable
+evidence leaves identity unknown. CLI `compare --scope cross-host` can
+permit a different inventory. The example omits some side metadata.
 
 ```json
 {

@@ -1,6 +1,6 @@
 # Installation and discovery
 
-This guide covers the local Linux candidate `0.3.0-rc.2`. It has no published
+This guide covers the local Linux candidate `0.3.0-rc.3`. It has no published
 release or tag. The examples use a source checkout. The distribution plan and
 publication checks are in [Release strategy](RELEASE-STRATEGY.md).
 
@@ -52,7 +52,7 @@ workload can start. Missing information appears in `gaps` where detected.
 
 | Production likelihood | Signals |
 |---|---|
-| `Likely` | A hosting panel or a TCP listener on port 80 or 443 |
+| `Likely` | A hosting panel or a TCP listener on port 80, 443, 3306, 5432, 6379, 11211 or 27017 |
 | `Possible` | Installed web server, non-empty `/var/www` or incomplete TCP listener coverage without a stronger signal |
 | `Unlikely` | No production signals and complete TCP listener tables |
 
@@ -68,6 +68,11 @@ risk level, proceeding requires `run --force`. A blocker always stops the run.
 Review [workload prerequisites](ARCHITECTURE.md#workload-prerequisites) before
 selecting PHP, Node or container workloads. Runtime discovery, image checks
 and execution can still fail after preflight.
+
+The optional [strict CLI policy](OPERATIONS.md#strict-cli-checks) blocks
+all TCP listeners including SSH, incomplete listener discovery, detected
+database installations and production signals. Check other workloads and
+tenants independently even when all probes pass.
 
 ## Dashboard access
 

@@ -46,11 +46,11 @@ Requirements are numbered and testable. Status: ✅ implemented and tested,
 | # | Requirement | Status |
 |---|---|---|
 | B1 | Warm-up repetitions, excluded from statistics but retained and flagged | ✅ |
-| B2 | ≥5 measured repetitions in every profile | ✅ |
+| B2 | Default repeated workloads target at least five samples. Network and service phases have separate acceptance rules | ✅ |
 | B3 | Median headline, plus stddev, CV and non-parametric CI where n permits | ✅ |
 | B4 | Outliers flagged, never silently removed | ✅ |
 | B5 | Iteration counts calibrated so a repetition lands in a trustworthy duration | ✅ |
-| B6 | Repetitions shorter than 20 ms rejected | ✅ |
+| B6 | Keep short harness repetitions and flag durations below 20 ms | ✅ |
 | B7 | Deterministic corpora from a fixed seed | ✅ |
 | B8 | Workloads cannot be optimised away | ✅ (black_box + scaling tests) |
 | B9 | Telemetry sampled at ≤1 Hz to bound observer overhead | ✅ |
@@ -65,13 +65,13 @@ Requirements are numbered and testable. Status: ✅ implemented and tested,
 | C1 | Higher is always better | ✅ |
 | C2 | Latency inverted exactly once | ✅ |
 | C3 | One catastrophic subsystem cannot be hidden | ✅ (geometric mean + weak-link cap) |
-| C4 | Core count alone cannot buy a good score | ✅ (facets + efficiency) |
-| C5 | Network cannot dominate a compute-oriented score | ✅ (8% cap) |
+| C4 | Core count alone cannot buy a good score | ✅ (compute facets and scaling evidence) |
+| C5 | Network cannot dominate a compute-oriented score | ✅ (diagnostic only in dbs/0.3.0-dev) |
 | C6 | Scores versioned; never changed silently | ✅ |
 | C7 | Raw measurements always accompany scores | ✅ |
 | C8 | Any historical run rescoreable without re-running | ✅ (pure function) |
 | C9 | Uncalibrated models declare themselves | ✅ (enforced by test) |
-| C10 | Workload composites withheld below 60% input coverage | ✅ |
+| C10 | Require complete direct workload evidence for current application scores | ✅ |
 
 ## Verification
 
@@ -120,4 +120,4 @@ Requirements are numbered and testable. Status: ✅ implemented and tested,
 | P3 | DMI serial numbers and UUIDs never collected | ✅ |
 | P4 | Run ids are random, not derived from host properties | ✅ |
 | P5 | Public sharing is opt-in | ⏳ Phase 6 |
-| P6 | Standalone mode makes no outbound connection | ✅ |
+| P6 | Quick and standard-local avoid external measurement traffic. Standard and Deep contact external endpoints | ✅ |

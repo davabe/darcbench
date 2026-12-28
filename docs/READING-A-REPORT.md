@@ -43,16 +43,20 @@ somebody else. If it is high, the result describes the neighbours as well.
 ## 3. What did it measure?
 
 Prefer the metrics table over the scores. Each row has a physical unit, such
-as milliseconds or MB/s, and is the median of several repetitions.
+as milliseconds or MB/s. Inspect the count and the method. A repeated
+measurement usually reports a median. Some service phases have one
+observation or an estimate derived from a summary.
 
 - **Direction.** Lower is better for times, higher for rates.
-- **CV** is the spread between repetitions relative to their mean. The lower,
-  the steadier. Above 25% the verifier reports a mean or a median as too
-  variable, and a second run may well give a different figure.
-- **p99** is the slowest one in a hundred. Users notice it more than the mean.
-  A database or a shop with a good mean and a poor p99 feels slow.
-- **fsync latency** is the time to make a write safe. It limits databases and
-  queues far more than the sequential speed on a provider's page.
+- **CV** measures spread relative to the mean. Where the verifier applies
+  the 25% threshold, a larger CV triggers a second check of the relative
+  median absolute deviation or, for older records, the confidence interval.
+  If neither exists, high CV alone suffices. Tails and dispersion metrics
+  have separate treatment.
+- **p99** estimates the 99th percentile. Its resolution depends on sample
+  count, timer and estimator. Check how many observations support it.
+- **fsync latency** measures the wait for the storage stack to acknowledge
+  a flush. Durability through power loss needs separate verification.
 
 ## 4. What is the score for?
 
@@ -61,7 +65,7 @@ reference values. **Those values are provisional.** Every score is marked
 `uncalibrated` until the reference hardware has been measured, so use it to
 find the weak part of one machine and not to rank machines.
 
-- The categories say more than the total. A weak one limits the total to four
+- The categories say more than the total. A weak contributing category limits the total to four
   times its own value, and the report says when that happened.
 - The total does not include price. It is no estimate of how much faster your
   application will run.
@@ -71,8 +75,15 @@ find the weak part of one machine and not to rank machines.
 Let the tool answer whether the question is fair.
 
 ```bash
-darcbench compare <run A> <run B>
+darcbench compare <baseline> <candidate>
+darcbench compare --scope cross-host <baseline> <candidate>
 ```
+
+The default `same-host` check requires matching performance inventories.
+It cannot prove physical identity. The explicit `cross-host` mode allows
+different inventories and reports both digests. Both modes require the
+same executable hash, comparable workload settings and adequate evidence.
+A signed hash identifies the reported build. Verify its provenance separately.
 
 `comparable` means that both runs did the same work under known conditions.
 `incomparable` and `unknown` come with reasons, and no difference should be
@@ -82,11 +93,11 @@ is no larger than the difference between two runs of the same server.
 
 ## 6. Will it last?
 
-Only an `endurance` run answers this. **Window retention** is the part of the
+Use `endurance` to observe the test window. **Window retention** is the part of the
 opening performance left at the end. Values close to 100% are good. A lower
 value has several possible causes, including heat, exhausted burst credits and
-a busy neighbour. The report shows the evidence for each and says when it is
-not enough to tell them apart.
+a busy neighbour. Treat telemetry as clues. Check provider and host records
+before attributing a cause.
 
 ## Common mistakes
 

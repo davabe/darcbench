@@ -1,8 +1,8 @@
 # Roadmap
 
-## Candidate status on 22 December 2026
+## Candidate status on 28 December 2026
 
-**0.3.0-rc.2 is ready for controlled field evaluation when the checks
+**0.3.0-rc.3 is in preparation. Start controlled field evaluation only when the checks
 on that exact revision pass.** No public ranking, physical reference,
 production deployment or stable release is implied. Use
 [session continuity](SESSION-CONTINUITY.md) for the next handoff.
@@ -31,7 +31,7 @@ production deployment or stable release is implied. Use
 4. Qualify the separate [DARC-REF-1 campaign](CALIBRATION-RUNBOOK.md).
    Three matching hosts from at least two vendors must complete ten
    full Deep runs each under approved conditions. The provisional
-   `dbs/0.2.0-dev` model cannot produce a validated public score.
+   `dbs/0.3.0-dev` model cannot produce a validated public score.
 
 ## Historical phase record
 
@@ -286,7 +286,7 @@ hardware lands within the CV targets in BENCHMARK-METHODOLOGY.md.
 **Where the phase stands.** Every deliverable except calibration is now closed.
 Calibration is not close to closing, and no amount of further coding moves it:
 it needs three physical DARC-REF-1-class machines, which is the assumption
-stated at the top of this document. Until then `dbs/0.2.0-dev` reports itself
+stated at the top of this document. Until then `dbs/0.3.0-dev` reports itself
 uncalibrated in every bundle, report and API response, and none of the exit
 criteria above can be met — a `Validated`-eligible total requires a calibrated
 model by definition.

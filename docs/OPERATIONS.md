@@ -101,6 +101,31 @@ interpreting the results.
    the CLI or an authenticated `POST /api/v1/runs/{id}/cancel`. Retain
    interrupted results when investigating a failure.
 
+### Strict CLI checks
+
+Use the same flags in both commands on a dedicated idle machine with a
+local console. Keep SSH and the dashboard off this machine during the run.
+
+```bash
+darcbench doctor --require-all --profile quick &&
+  darcbench run --require-all --profile quick
+```
+
+The opt-in policy refuses any visible TCP listener, including loopback,
+incomplete listener coverage, detected database installations or production
+signals. On admissible hosts it probes selected PHP and Node interpreters,
+the local container engine and the required pinned images. Preload images
+beforehand. These checks start no containers and cannot predict every
+runtime failure. The run checks readiness again. Even `--force` cannot
+override a blocker.
+
+A preflight refusal prevents measurement. After a completed run a failed,
+degraded, skipped or missing selected module or missing metric yields exit
+1 and leaves the signed evidence for review. In automation require exit 0
+and verify the evidence and verdict independently. Quick and explicit
+subsets can finish all selected work and remain Partial or Custom. Without
+`--require-all` a completed run can exit 0 with failed modules.
+
 ### Runs that end early
 
 An interrupt, a termination signal and a dropped SSH session all cancel the
@@ -113,6 +138,14 @@ start of `darcbench serve` name such runs, how far they got and the paths left
 behind. `status --json` lists them under `interrupted`, or gives null while
 another process is running a benchmark and nothing can be concluded. The agent
 never deletes the leftovers. Inspect and remove them yourself.
+
+Before provisioning, each container module persists its random resource
+label in the run's scratch directory. For interrupted work see
+`interrupted[].container_labels`. A marker can precede the first launch.
+Confirm the run has stopped, check the matching engine, inspect exact
+labels on containers, networks and images and check for other users before
+removing resources. Never prune all resources sharing a label key. For a
+completed run with a cleanup error, use the label in the module result.
 
 ## Interpreting results
 
