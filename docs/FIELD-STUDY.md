@@ -188,6 +188,15 @@ CV can coexist with a large shift between runs. Inspect the range of work
 counts and the worst absolute timing error alongside the median error.
 These fields are additive diagnostics in the unsigned field report.
 
+When rates appear to switch between levels, inspect each attempt's
+`interior_gap_fraction`. Sort the measured values, retain adjacent pairs
+with at least two observations on either side of the split, then take the
+largest (upper − lower) / upper. This excludes a gap caused solely by one
+extreme value. For example, five values of 8 and two of 10 give 0.2.
+It discards time order. Inspect the original sequence before inferring
+drift. This descriptive statistic neither proves distinct modes nor
+changes adaptive sampling, outlier handling or scoring.
+
 After checking all five local bundles and their event logs, use the
 matching **source checkout** to run this optional offline simulation.
 It needs a complete report that includes the warm-up durations.

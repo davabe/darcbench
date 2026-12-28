@@ -493,6 +493,15 @@ class FieldStudy(unittest.TestCase):
         self.assertEqual(result["duration_ms"], 270)
         self.assertAlmostEqual(result["within_cv"], (81 / 7) ** 0.5 / (61 / 7))
         self.assertEqual(result["within_scaled_relative_mad"], 0)
+        self.assertEqual(result["interior_gap_fraction"], 0)
+
+    def test_interior_gap_ignores_lone_extremes_and_retains_repeated_shifts(self):
+        gap = kit["interior_gap"]
+        self.assertEqual(gap([1, 10, 10, 10, 10, 10, 100]), 0)
+        # Either side may have only two measurements. Order is immaterial.
+        self.assertAlmostEqual(gap([10, 8, 10, 10, 8, 10, 10]), 0.2)
+        self.assertAlmostEqual(gap([8] * 12 + [10] * 2), 0.2)
+        self.assertAlmostEqual(gap([8, 8, 10, 10, 11, 11, 100]), 0.2)
 
     def test_no_reordering_or_missing_samples(self):
         for key, value in (("rep", 0), ("warmup", True), ("value", float("nan")), ("duration_ms", 0)):

@@ -442,6 +442,13 @@ def preflight_event(events):
     raise Stop("Missing run preflight")
 
 
+def interior_gap(values):
+    """Largest relative spacing with at least two measurements on each side."""
+    ordered = sorted(values)
+    return max((ordered[i] - ordered[i - 1]) / ordered[i]
+               for i in range(2, len(ordered) - 1))
+
+
 def measure(metric, module, context):
     key = metric["key"]
     samples = metric["samples"]
@@ -468,6 +475,7 @@ def measure(metric, module, context):
         "work_per_rep": work, "outliers": len(metric["outliers"]),
         "warmup_ms": [sample["duration_ms"] for sample in samples[:2]],
         "within_cv": within["cv"], "within_scaled_relative_mad": within["scaled_relative_mad"],
+        "interior_gap_fraction": interior_gap(values),
         "duration_ms": statistics.median(sample["duration_ms"] for sample in measured),
     }
 
