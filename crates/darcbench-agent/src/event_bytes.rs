@@ -50,18 +50,17 @@ impl EventBytes {
         // optional, so keep a plain copy on expansion or any encoder error.
         let mut encoded = vec![0; BLOCK * 7 / 8];
         let mut encoder = Compress::new(Compression::fast(), true);
-        let mut chunks = self.tail.chunks_exact(BLOCK);
-        for bytes in &mut chunks {
+        let (chunks, rest) = self.tail.as_chunks::<BLOCK>();
+        for bytes in chunks {
             encoder.reset();
             let block = match encoder.compress(bytes, &mut encoded, FlushCompress::Finish) {
                 Ok(Status::StreamEnd) if encoder.total_in() == BLOCK as u64 => {
                     Block::Zlib(encoded[..encoder.total_out() as usize].into())
                 }
-                _ => Block::Plain(bytes.into()),
+                _ => Block::Plain(bytes.as_slice().into()),
             };
             self.blocks.push(block);
         }
-        let rest = chunks.remainder();
         if self.tail.capacity() > 2 * BLOCK {
             self.tail = rest.to_vec();
         } else {
