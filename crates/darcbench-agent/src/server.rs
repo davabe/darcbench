@@ -776,34 +776,47 @@ async fn get_bundle(
     blocking(move || bundle_value(&state, &id)).await.map(Json)
 }
 
-fn bundle_value(state: &AppState, id: &RunId) -> Result<serde_json::Value, ApiError> {
-    let bundle = match state.manager.get(id) {
-        Some(handle) => handle.bundle().ok_or_else(|| {
-            ApiError::new(
-                StatusCode::CONFLICT,
-                "run_incomplete",
-                "The run has not finished, so there is no result bundle yet.",
-            )
-        })?,
-        // A run from an earlier process. Its bundle is on disk; see
-        // `RunManager::stored_bundle`.
-        None => state
-            .manager
-            .stored_bundle(id)
-            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?,
-    };
-    if bundle.environment.has_private_mount_data() {
-        return Err(ApiError::new(StatusCode::CONFLICT, "legacy_private_inventory",
-            "This historical signature covers private mount data or a hardware address. Verify the original bundle locally."));
+/// The live handle owns its immutable bundle. Historical results remain
+/// local to this blocking request, with their usual signature checks.
+fn with_bundle<T>(
+    state: &AppState,
+    id: &RunId,
+    incomplete: &'static str,
+    read: impl FnOnce(&darcbench_report::Bundle) -> Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    if let Some(handle) = state.manager.get(id) {
+        let bundle = handle
+            .bundle()
+            .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "run_incomplete", incomplete))?;
+        return read(bundle);
     }
-    serde_json::to_value(&bundle).map_err(|e| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "bundle encoding failed",
-        )
-        .with_detail(e.to_string())
-    })
+    let bundle = state
+        .manager
+        .stored_bundle(id)
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?;
+    read(&bundle)
+}
+
+fn bundle_value(state: &AppState, id: &RunId) -> Result<serde_json::Value, ApiError> {
+    with_bundle(
+        state,
+        id,
+        "The run has not finished, so there is no result bundle yet.",
+        |bundle| {
+            if bundle.environment.has_private_mount_data() {
+                return Err(ApiError::new(StatusCode::CONFLICT, "legacy_private_inventory",
+            "This historical signature covers private mount data or a hardware address. Verify the original bundle locally."));
+            }
+            serde_json::to_value(bundle).map_err(|e| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "bundle encoding failed",
+                )
+                .with_detail(e.to_string())
+            })
+        },
+    )
 }
 
 async fn get_report(
@@ -819,20 +832,9 @@ async fn get_report(
 }
 
 fn report_html(state: &AppState, id: &RunId) -> Result<String, ApiError> {
-    let bundle = match state.manager.get(id) {
-        Some(handle) => handle.bundle().ok_or_else(|| {
-            ApiError::new(
-                StatusCode::CONFLICT,
-                "run_incomplete",
-                "The run has not finished.",
-            )
-        })?,
-        None => state
-            .manager
-            .stored_bundle(id)
-            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?,
-    };
-    Ok(darcbench_report::html::render(&bundle))
+    with_bundle(state, id, "The run has not finished.", |bundle| {
+        Ok(darcbench_report::html::render(bundle))
+    })
 }
 
 /// Boxed so the live and the replayed-from-disk paths can share one return

@@ -863,6 +863,13 @@ fn write_score_summary(
     }
 }
 
+fn write_json_line(writer: impl Write, value: &impl serde::Serialize) -> io::Result<()> {
+    let mut out = io::BufWriter::new(writer);
+    serde_json::to_writer(&mut out, value).map_err(io::Error::other)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
 async fn run(
     cli: &Cli,
     style: &Style,
@@ -886,22 +893,19 @@ async fn run(
     let manager = Arc::new(RunManager::new(state_dir.clone(), key));
     manager.reconcile_index();
 
-    let dashboard = tui::should_render(style.is_enabled(), cli.no_tui);
+    let dashboard = !cli.json && tui::should_render(style.is_enabled(), cli.no_tui);
 
-    // No banner is printed here. Each of the three paths below already
-    // introduces the run: the dashboard draws its own header, `follow::plain`
-    // prints one from `run.created` - where it can also report the module count
-    // and agent version, which are not known until the run exists - and `--json`
-    // must emit nothing but the bundle. Printing one here as well put the
-    // banner on screen twice for every plain-output run.
-    //
-    // `start` rather than `run_to_completion`: the run has to be observable
-    // while it happens. `run_to_completion` is start-then-await with nothing in
-    // between, which is exactly the silence this replaces.
+    // Plain output and the TUI subscribe after the run has started. Only
+    // the JSON command can promise there will be no readers of the live stream.
+    let delivery = if cli.json {
+        runner::EventDelivery::LogOnly
+    } else {
+        runner::EventDelivery::Live
+    };
     let require_all = plan.require_all();
     let signal = shutdown_signal().context("could not register benchmark shutdown signals")?;
     let handle = manager
-        .start(plan, force)
+        .start_with_delivery(plan, force, delivery)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let observe = async {
@@ -926,13 +930,13 @@ async fn run(
 
     if let Some(export) = export {
         export
-            .write(&serde_json::to_vec_pretty(&bundle)?)
+            .write_json(bundle)
             .context("could not write the additional --output file")?;
     }
 
     let mut out = io::stdout();
     if cli.json {
-        writeln!(out, "{}", serde_json::to_string(&bundle)?)?;
+        write_json_line(out.lock(), bundle)?;
     } else {
         writeln!(out)?;
         writeln!(out, "  run          {}", handle.id)?;
@@ -955,7 +959,7 @@ async fn run(
     if require_all && cli.json && handle.state() == RunState::Failed && bundle.modules.is_empty() {
         noteln!("darcbench: no workloads completed. See the run events or use doctor --require-all --json with the same plan for diagnostics.");
     }
-    if require_all && handle.state() == RunState::Completed && !strict::complete(&bundle) {
+    if require_all && handle.state() == RunState::Completed && !strict::complete(bundle) {
         noteln!("darcbench: --require-all needs a complete result for every requested module in every cycle, without degradation. See the signed report.");
         return Ok(1);
     }
@@ -1847,6 +1851,29 @@ fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: boo
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_line_matches_compact_output_across_buffer_boundaries_and_reports_flush_errors() {
+        let value = serde_json::json!({"data":"ñ\n".repeat(32_768),"completed":true});
+        let mut bytes = Vec::new();
+        write_json_line(&mut bytes, &value).unwrap();
+        let mut expected = serde_json::to_vec(&value).unwrap();
+        expected.push(b'\n');
+        assert_eq!(bytes, expected);
+        struct FailsOnFlush;
+        impl std::io::Write for FailsOnFlush {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        assert_eq!(
+            write_json_line(FailsOnFlush, &value).unwrap_err().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+    }
 
     #[test]
     fn the_ignored_signal_mask_is_read_from_the_right_line() {

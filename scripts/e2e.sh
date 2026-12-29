@@ -366,6 +366,13 @@ assert not leftovers, f'the storage fixture was not cleaned up: {leftovers}'
 "
 
 RUN_DIR=$(find "$DARCBENCH_HOME/runs" -mindepth 1 -maxdepth 1 -type d | head -1)
+try "streamed pretty export matches the committed bundle byte for byte" cmp "$STATE/extra.json" "$RUN_DIR/bundle.json"
+pycheck "JSON stdout contains exactly one complete compact line" "
+import json
+raw=open('$STATE/run.json','rb').read()
+assert raw.endswith(bytes([10])) and raw.count(bytes([10]))==1
+assert json.loads(raw)==json.load(open('$RUN_DIR/bundle.json'))
+"
 pycheck "QD1 latency ranks match observed counts and any withheld p99" "
 import json,math
 b=json.load(open('$RUN_DIR/bundle.json'))

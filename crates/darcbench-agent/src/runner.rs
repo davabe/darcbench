@@ -16,7 +16,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::index::RunIndex;
@@ -866,6 +866,20 @@ struct AttemptWarnings {
     allocation: Option<Warning>,
 }
 
+/// Only the standalone JSON command has no live clients. Choose before
+/// dispatch, since an empty subscriber list cannot rule out a late viewer.
+#[derive(Clone, Copy)]
+pub(crate) enum EventDelivery {
+    Live,
+    LogOnly,
+}
+
+struct LiveEvents {
+    replay: VecDeque<Envelope>,
+    /// Closed by the terminal event, leaving the replay window available.
+    sender: Option<broadcast::Sender<Envelope>>,
+}
+
 /// Live state of one run.
 pub(crate) struct RunHandle {
     pub(crate) id: RunId,
@@ -884,12 +898,8 @@ pub(crate) struct RunHandle {
     /// cheap from the blocking module threads.
     state: watch::Sender<RunState>,
     state_rx: watch::Receiver<RunState>,
-    /// Replay buffer, oldest first. A `VecDeque` rather than a `Vec` because
-    /// eviction happens on *every* event once the buffer is full, and
-    /// `Vec::remove(0)` shifts all 4096 entries each time.
-    events: RwLock<VecDeque<Envelope>>,
-    /// True once the replay buffer has dropped events.
-    truncated: AtomicBool,
+    /// This lock orders all emissions, including runs without a replay window.
+    events: RwLock<Option<LiveEvents>>,
     /// The full stream until publication, including failed saves.
     record: Mutex<EventRecord>,
     /// Set only when the bundle has reached its final path. A later prune
@@ -897,9 +907,6 @@ pub(crate) struct RunHandle {
     published: std::sync::OnceLock<std::fs::Metadata>,
     /// A sync error after publication cannot change a signed outcome.
     durability_unconfirmed: AtomicBool,
-    // Drop the live channel on the terminal event even while the handle
-    // remains available for replay. Reconnecting at the final ID gets EOF.
-    tx: Mutex<Option<broadcast::Sender<Envelope>>>,
     /// Workers poll this one-way flag inside measured loops. There are no
     /// async waiters or child tokens on a run. The separate server shutdown
     /// token still wakes async waiters.
@@ -907,7 +914,9 @@ pub(crate) struct RunHandle {
     results: Mutex<Vec<ModuleResult>>,
     completed_in_cycle: AtomicU32,
     telemetry: Mutex<Vec<TelemetrySnapshot>>,
-    bundle: RwLock<Option<Bundle>>,
+    /// Published exactly once. Readers borrow the immutable result, including
+    /// all retained samples, for the lifetime of this handle.
+    bundle: OnceLock<Bundle>,
     current_module: RwLock<Option<Arc<ModuleId>>>,
     /// Why the watchdog stopped the run, if it did.
     stopped_because: RwLock<Option<String>>,
@@ -933,13 +942,30 @@ impl std::fmt::Debug for RunHandle {
 }
 
 impl RunHandle {
+    #[cfg(test)]
     fn new(
         id: RunId,
         profile: Profile,
         modules: Vec<ModuleRef>,
         cycle_target: Option<Duration>,
     ) -> Arc<Self> {
-        let (tx, _) = broadcast::channel(REPLAY_BUFFER);
+        Self::with_delivery(id, profile, modules, cycle_target, EventDelivery::Live)
+    }
+
+    fn with_delivery(
+        id: RunId,
+        profile: Profile,
+        modules: Vec<ModuleRef>,
+        cycle_target: Option<Duration>,
+        delivery: EventDelivery,
+    ) -> Arc<Self> {
+        let live = match delivery {
+            EventDelivery::Live => Some(LiveEvents {
+                replay: VecDeque::new(),
+                sender: Some(broadcast::channel(REPLAY_BUFFER).0),
+            }),
+            EventDelivery::LogOnly => None,
+        };
         let (state, state_rx) = watch::channel(RunState::Created);
         Arc::new(Self {
             id,
@@ -951,17 +977,15 @@ impl RunHandle {
             seq: AtomicU64::new(0),
             state,
             state_rx,
-            events: RwLock::new(VecDeque::new()),
-            truncated: AtomicBool::new(false),
+            events: RwLock::new(live),
             record: Mutex::new(EventRecord::new()),
             published: std::sync::OnceLock::new(),
             durability_unconfirmed: AtomicBool::new(false),
-            tx: Mutex::new(Some(tx)),
             cancelled: AtomicBool::new(false),
             results: Mutex::new(Vec::new()),
             completed_in_cycle: AtomicU32::new(0),
             telemetry: Mutex::new(Vec::new()),
-            bundle: RwLock::new(None),
+            bundle: OnceLock::new(),
             current_module: RwLock::new(None),
             stopped_because: RwLock::new(None),
             attempt_warnings: Mutex::new(AttemptWarnings::default()),
@@ -1184,20 +1208,21 @@ impl RunHandle {
     }
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Envelope> {
-        self.tx
-            .lock()
+        self.events
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
+            .and_then(|live| live.sender.as_ref())
             .map_or_else(|| broadcast::channel(1).1, broadcast::Sender::subscribe)
     }
 
     /// Events with `seq > after`, for replay after a reconnect.
     ///
-    /// Returns `None` when the requested position has already fallen out of
-    /// the buffer: the client must refetch rather than be given a gap it
-    /// cannot detect.
+    /// Returns `None` if replay was disabled or the requested position fell
+    /// out of the buffer. A client must be able to distinguish gaps from EOF.
     pub(crate) fn events_since(&self, after: Option<u64>) -> Option<Vec<Envelope>> {
-        let events = self.events.read().ok()?;
+        let live = self.events.read().ok()?;
+        let events = &live.as_ref()?.replay;
         match after {
             None => Some(events.iter().cloned().collect()),
             Some(after) => {
@@ -1206,9 +1231,7 @@ impl RunHandle {
                 // would panic a debug build and wrap to 0 in a release one.
                 let needed = after.saturating_add(1);
                 let first_available = events.front().map(|e| e.seq);
-                if self.truncated.load(Ordering::Relaxed)
-                    && first_available.is_some_and(|first| needed < first)
-                {
+                if first_available.is_some_and(|first| needed < first) {
                     return None;
                 }
                 // The buffer is ordered by `seq` (see `emit`), so the resume
@@ -1219,8 +1242,8 @@ impl RunHandle {
         }
     }
 
-    pub(crate) fn bundle(&self) -> Option<Bundle> {
-        self.bundle.read().ok().and_then(|b| b.clone())
+    pub(crate) fn bundle(&self) -> Option<&Bundle> {
+        self.bundle.get()
     }
 
     pub(crate) fn durability_unconfirmed(&self) -> bool {
@@ -1234,19 +1257,16 @@ impl RunHandle {
             self.completed_in_cycle.load(Ordering::Relaxed) as usize,
             self.modules.len(),
         );
-        // Read the three fields that are needed straight out of the stored
-        // bundle rather than cloning it. A bundle carries the full inventory,
-        // every metric and every per-repetition sample, and `list()` calls this
-        // once per run the agent has ever executed.
         let (finished_at, total_score, result_state) = self
-            .bundle
-            .read()
-            .ok()
-            .and_then(|slot| {
-                slot.as_ref()
-                    .map(|b| (b.run.finished_at, b.scores.total, b.verdict.state))
+            .bundle()
+            .map(|b| {
+                (
+                    Some(b.run.finished_at),
+                    b.scores.total,
+                    Some(b.verdict.state),
+                )
             })
-            .map_or((None, None, None), |(f, t, s)| (Some(f), t, Some(s)));
+            .unwrap_or_default();
         RunSummary {
             run_id: self.id.clone(),
             profile: self.profile,
@@ -1280,7 +1300,11 @@ impl RunHandle {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let envelope = self.envelope(self.seq.load(Ordering::Relaxed), event);
-        self.publish(&mut events, envelope);
+        self.record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .append(&envelope);
+        self.dispatch(&mut events, envelope);
     }
 
     fn envelope(&self, seq: u64, event: Event) -> Envelope {
@@ -1294,50 +1318,26 @@ impl RunHandle {
         }
     }
 
-    fn publish(&self, events: &mut VecDeque<Envelope>, envelope: Envelope) {
+    /// Called under the emission lock after the envelope has been recorded.
+    /// A successful commit already wrote its two terminal events to disk.
+    fn dispatch(&self, events: &mut Option<LiveEvents>, envelope: Envelope) {
         self.seq.store(envelope.seq + 1, Ordering::Relaxed);
-        // The permanent record is appended to here, inside the same critical
-        // section that allocates `seq`, so the file on disk and the digest carry
-        // events in exactly the order the sequence numbers claim.
-        //
-        // It is a *separate* structure from the replay buffer below, and that
-        // separation is the point. The replay buffer is bounded because a
-        // reconnecting browser only needs recent history; the record is the
-        // audit log and must be complete. Deriving `events.ndjson` and
-        // `events_digest` from the bounded buffer worked only for as long as no
-        // profile emitted more than REPLAY_BUFFER events - which the endurance
-        // profile does after about an hour, at which point the log would have
-        // begun at a nonzero sequence number while `event_count` went on
-        // claiming the whole stream.
-        {
-            let mut record = self
-                .record
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            record.append(&envelope);
+        let Some(live) = events else {
+            return;
+        };
+        if live.replay.len() >= REPLAY_BUFFER {
+            live.replay.pop_front();
         }
-
-        if events.len() >= REPLAY_BUFFER {
-            events.pop_front();
-            self.truncated.store(true, Ordering::Relaxed);
-        }
-        // Holding the same lock as subscribe() prevents a new listener from
-        // joining between the receiver check and the replay append. With no
-        // listeners, move even large module results straight into the queue.
-        let mut sender = self
-            .tx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A new subscriber cannot join between the count and queue insertion.
         let terminal = envelope.event.is_stream_terminal();
-        if let Some(tx) = sender.as_ref().filter(|tx| tx.receiver_count() > 0) {
-            events.push_back(envelope.clone());
-            // The last listener can still disconnect before the send.
+        if let Some(tx) = live.sender.as_ref().filter(|tx| tx.receiver_count() > 0) {
+            live.replay.push_back(envelope.clone());
             let _ = tx.send(envelope);
         } else {
-            events.push_back(envelope);
+            live.replay.push_back(envelope);
         }
         if terminal {
-            *sender = None;
+            live.sender = None;
         }
     }
 
@@ -1685,13 +1685,22 @@ impl RunManager {
         plan: RunPlan,
         force: bool,
     ) -> Result<Arc<RunHandle>, RunError> {
+        self.start_with_delivery(plan, force, EventDelivery::Live)
+    }
+
+    pub(crate) fn start_with_delivery(
+        self: &Arc<Self>,
+        plan: RunPlan,
+        force: bool,
+        delivery: EventDelivery,
+    ) -> Result<Arc<RunHandle>, RunError> {
         let refs: Vec<ModuleRef> = plan
             .modules
             .iter()
             .filter_map(|id| self.registry.get(id).map(|m| m.manifest().module_ref()))
             .collect();
         let id = RunId::try_new().map_err(|e| RunError::Internal(e.to_string()))?;
-        let handle = RunHandle::new(id, plan.profile, refs, plan.cycle_target);
+        let handle = RunHandle::with_delivery(id, plan.profile, refs, plan.cycle_target, delivery);
 
         // Claim the single-run slot atomically. Checking `active()` under a read
         // lock and inserting under a later write lock would let two concurrent
@@ -2445,16 +2454,13 @@ impl RunManager {
                          Durability is unconfirmed. Copy the artifacts to reliable storage."
                     );
                 }
-                *handle
-                    .bundle
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bundle);
+                handle.bundle.get_or_init(|| bundle);
                 let mut events = handle
                     .events
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for envelope in tail {
-                    handle.publish(&mut events, envelope);
+                    handle.dispatch(&mut events, envelope);
                 }
                 // The visible record now replaces this full copy. Keep the
                 // bounded replay queue for viewers already following the run.
@@ -2476,10 +2482,7 @@ impl RunManager {
                 bundle.verdict = validate_bundle(&bundle, false).verdict;
                 let failed = Self::completed(&bundle, event_count);
                 if bundle.sign(&self.key).is_ok() {
-                    *handle
-                        .bundle
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bundle);
+                    handle.bundle.get_or_init(|| bundle);
                 }
                 handle.emit(failed);
                 handle.set_state(RunState::Failed);
@@ -2840,7 +2843,7 @@ mod tests {
             bundle.run.events_digest = handle.record.lock().unwrap().digest_so_far();
             bundle.sign(&self.key).unwrap();
             self.persist(&handle, &bundle).unwrap();
-            *handle.bundle.write().unwrap() = Some(bundle);
+            assert!(handle.bundle.set(bundle).is_ok());
             handle.set_state(RunState::Completed);
             self.runs.write().unwrap().handles.push(handle);
             id
@@ -3231,7 +3234,20 @@ mod tests {
     }
 
     async fn finalise_rejected_run(manager: &RunManager) -> Arc<RunHandle> {
-        let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None);
+        rejected_run_with_delivery(manager, EventDelivery::Live).await
+    }
+
+    async fn rejected_run_with_delivery(
+        manager: &RunManager,
+        delivery: EventDelivery,
+    ) -> Arc<RunHandle> {
+        let handle = RunHandle::with_delivery(
+            RunId::try_new().unwrap(),
+            Profile::Custom,
+            vec![],
+            None,
+            delivery,
+        );
         handle.emit(Event::RunCreated(RunCreated {
             profile: handle.profile,
             modules: handle.modules.clone(),
@@ -3265,6 +3281,63 @@ mod tests {
             )
             .await;
         handle
+    }
+
+    #[tokio::test]
+    async fn log_only_commit_persists_both_terminal_events_without_a_replay_copy() {
+        let manager = manager();
+        let handle = rejected_run_with_delivery(&manager, EventDelivery::LogOnly).await;
+        let bundle = handle.bundle().unwrap();
+        assert!(std::ptr::eq(bundle, handle.bundle().unwrap()));
+        assert_eq!(bundle, &manager.stored_bundle(&handle.id).unwrap());
+        bundle.verify_signature().unwrap();
+        let events = manager.stored_events(&handle.id).unwrap();
+        assert_eq!(events.len() as u64, bundle.run.event_count + 2);
+        assert!(matches!(
+            events[events.len() - 2].event,
+            Event::ReportGenerated(_)
+        ));
+        assert!(events.last().unwrap().event.is_stream_terminal());
+        assert_eq!(handle.last_seq() + 1, events.len() as u64);
+        assert_eq!(handle.summary().finished_at, Some(bundle.run.finished_at));
+        let record = handle.record.lock().unwrap();
+        assert_eq!(record.ndjson.capacity(), 0);
+        assert_eq!(record.digest_so_far(), bundle.run.events_digest);
+        assert!(handle.events_since(None).is_none());
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn log_only_failed_save_keeps_the_record_and_never_claims_publication() {
+        let manager = manager();
+        // A regular file in place of the runs directory forces a save error.
+        let runs = manager.state_dir.join("runs");
+        if runs.is_dir() {
+            std::fs::remove_dir(&runs).unwrap();
+        }
+        crate::artifacts::write_new(&runs, b"sentinel").unwrap();
+        let handle = rejected_run_with_delivery(&manager, EventDelivery::LogOnly).await;
+        assert_eq!(handle.state(), RunState::Failed);
+        assert!(handle.published.get().is_none());
+        assert_eq!(std::fs::read(runs).unwrap(), b"sentinel");
+        let bundle = handle.bundle().unwrap();
+        bundle.verify_signature().unwrap();
+        let record = handle.record.lock().unwrap();
+        let events: Vec<Envelope> = record
+            .ndjson
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(events.len() as u64, bundle.run.event_count + 1);
+        assert!(events
+            .iter()
+            .enumerate()
+            .all(|(n, e)| e.seq == n as u64 && !matches!(e.event, Event::ReportGenerated(_))));
+        assert!(
+            matches!(&events.last().unwrap().event, Event::RunCompleted(e) if e.state==RunState::Failed)
+        );
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
     }
 
     #[tokio::test]
@@ -3691,7 +3764,7 @@ mod tests {
             );
             // The verifier has to accept the early end. It still rejects the
             // recorded metrics, which belong to an older workload version.
-            let checked = darcbench_report::verify_offline(&bundle);
+            let checked = darcbench_report::verify_offline(bundle);
             assert_ne!(checked.evidence.unwrap_err().field, "run.duration_ms");
             assert_eq!(
                 bundle.scores.sustained.is_some(),
@@ -3802,7 +3875,7 @@ mod tests {
         assert_eq!(handle.telemetry.lock().unwrap().capacity(), 0);
         assert_eq!(handle.results.lock().unwrap().capacity(), 0);
         assert_eq!(handle.record.lock().unwrap().ndjson.capacity(), 0);
-        assert_eq!(manager.stored_bundle(&handle.id).unwrap(), bundle);
+        assert_eq!(&manager.stored_bundle(&handle.id).unwrap(), bundle);
 
         let _ = std::fs::remove_dir_all(&manager.state_dir);
     }
@@ -4845,6 +4918,9 @@ mod tests {
                 .events
                 .read()
                 .unwrap()
+                .as_ref()
+                .unwrap()
+                .replay
                 .iter()
                 .any(|e| matches!(e.event, Event::ModuleStarted(_)))
         };
@@ -4895,7 +4971,7 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == WarningCode::ExternalLoad));
-        assert!(darcbench_report::verify_offline(&bundle).evidence.is_ok());
+        assert!(darcbench_report::verify_offline(bundle).evidence.is_ok());
         assert!(bundle
             .verdict
             .reasons
@@ -5192,6 +5268,49 @@ mod tests {
     }
 
     #[test]
+    fn log_only_is_gapless_beyond_the_live_replay_limit() {
+        use sha2::Digest;
+        let handle = RunHandle::with_delivery(
+            RunId::try_new().unwrap(),
+            Profile::Quick,
+            vec![],
+            None,
+            EventDelivery::LogOnly,
+        );
+        assert!(handle.events.read().unwrap().is_none());
+        assert!(matches!(
+            handle.subscribe().try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+        let n = REPLAY_BUFFER + 17;
+        for i in 0..n {
+            handle.emit(Event::Heartbeat(Heartbeat {
+                state: RunState::Running,
+                last_seq: i.saturating_sub(1) as u64,
+            }));
+        }
+        assert!(handle.events_since(None).is_none());
+        assert!(handle.events_since(Some(0)).is_none());
+        assert_eq!(handle.last_seq() + 1, n as u64);
+        let record = handle.record.lock().unwrap();
+        assert!(!record.failed);
+        let mut digest = sha2::Sha256::new();
+        let mut lines = record.ndjson.split(|&b| b == b'\n');
+        for i in 0..n {
+            let e: Envelope = serde_json::from_slice(lines.next().unwrap()).unwrap();
+            assert_eq!(e.seq, i as u64);
+            digest.update(darcbench_report::canonical_json(&e).unwrap());
+            digest.update(b"\n");
+        }
+        assert_eq!(lines.next(), Some(&[][..]));
+        assert_eq!(lines.next(), None);
+        assert_eq!(
+            record.digest_so_far(),
+            format!("sha256:{}", hex::encode(digest.finalize()))
+        );
+    }
+
+    #[test]
     fn an_unobserved_terminal_event_moves_into_replay_and_closes_the_stream() {
         use sha2::Digest;
 
@@ -5212,7 +5331,7 @@ mod tests {
         }));
 
         let events = handle.events.read().unwrap();
-        let envelope = events.back().unwrap();
+        let envelope = events.as_ref().unwrap().replay.back().unwrap();
         assert!(matches!(
             &envelope.event,
             Event::RunCompleted(done) if done.verdict.validator_version.as_ptr() == allocation
@@ -5362,7 +5481,7 @@ mod tests {
         // The replay buffer is *supposed* to have dropped its prefix.
         let replayable = handle.events_since(None).expect("events");
         assert_eq!(replayable.len(), REPLAY_BUFFER);
-        assert!(handle.truncated.load(Ordering::Relaxed));
+        assert_eq!(replayable[0].seq, (overflow - REPLAY_BUFFER) as u64);
 
         // The record must not have.
         let record = handle.record.lock().expect("record");

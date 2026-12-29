@@ -51,6 +51,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - The agent writes directly into the event log buffer and avoids cloning
   events for absent subscribers. Cancellation and replay retain their
   original evidence requirements.
+- `run --json` skips the live replay queue and broadcast channel. The CLI
+  streams output and the optional export from the immutable signed result.
+  Browser sessions retain reconnect support, including `serve --json`.
 
 ### Workloads
 

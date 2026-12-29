@@ -178,6 +178,13 @@ record, retain `events.ndjson` with the matching bundle.
 ## 5. Integrity
 
 The live replay queue and the complete run record have different lifetimes.
+Standalone `run --json` has no live readers. It omits the replay queue and
+broadcast channel and keeps the full ordered log for the same signed
+commit. Plain output, the terminal dashboard and `serve --json` all retain
+live delivery. An empty subscriber list never disables replay on a live run.
+A committed report has an immutable bundle. The CLI streams its compact
+JSON line and optional pretty export from that same result.
+
 The agent accumulates the record in memory and writes the NDJSON file when
 it commits the run directory. A process crash before that commit can lose
 the log.

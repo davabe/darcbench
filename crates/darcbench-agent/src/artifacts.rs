@@ -118,17 +118,22 @@ impl<'a> Export<'a> {
         Ok(())
     }
 
-    pub(crate) fn write(self, data: &[u8]) -> io::Result<()> {
+    pub(crate) fn write_json(self, value: &impl serde::Serialize) -> io::Result<()> {
         use rustix::fs::{openat, Mode, OFlags};
+        // Check that the bundle can be encoded before creating the destination.
+        // Unlinking a failed export by name could remove a replacement file.
+        serde_json::to_writer(io::sink(), value)?;
         self.check_parent()?;
-        let mut file = File::from(openat(
+        let file = File::from(openat(
             &self.directory,
             self.name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?);
-        file.write_all(data)?;
-        file.sync_all()
+        let mut writer = io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, value)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()
     }
 }
 
@@ -447,7 +452,7 @@ mod tests {
         let old = parent.join("old");
         fs::rename(&dir, &old).unwrap();
         symlink(&root, &dir).unwrap();
-        assert!(export.write(b"data").is_err());
+        assert!(export.write_json(&true).is_err());
         assert!(!root.join("out.json").exists());
         assert!(!old.join("out.json").exists());
         fs::remove_file(&dir).unwrap();
@@ -455,17 +460,56 @@ mod tests {
         let export = Export::plan(&root, &path).unwrap();
         symlink(root.join("absent"), &path).unwrap();
         assert!(Export::plan(&root, &path).is_err());
-        assert!(export.write(b"data").is_err());
+        assert!(export.write_json(&true).is_err());
         assert!(path.is_symlink());
         fs::remove_file(&path).unwrap();
-        Export::plan(&root, &path).unwrap().write(b"data").unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"data");
+        Export::plan(&root, &path)
+            .unwrap()
+            .write_json(&true)
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"true");
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077, 0);
         assert!(Export::plan(&root, &path).is_err());
         assert!(uninstall(&root, true).unwrap());
-        assert_eq!(fs::read(&path).unwrap(), b"data");
+        assert_eq!(fs::read(&path).unwrap(), b"true");
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
+        fs::remove_dir(parent).unwrap();
+    }
+
+    #[test]
+    fn exports_match_pretty_json_across_buffer_flushes() {
+        let root = state();
+        let parent = root.parent().unwrap();
+        let path = parent.join("out.json");
+        let value = serde_json::json!({
+            "measurements": vec![("A\nB", 1.25); 1024],
+            "complete": true,
+        });
+        Export::plan(&root, &path)
+            .unwrap()
+            .write_json(&value)
+            .unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            serde_json::to_vec_pretty(&value).unwrap()
+        );
+        fs::remove_file(path).unwrap();
+        assert!(uninstall(&root, true).unwrap());
+        fs::remove_dir(parent).unwrap();
+    }
+
+    #[test]
+    fn invalid_json_does_not_create_an_export() {
+        let root = state();
+        let parent = root.parent().unwrap();
+        let path = parent.join("out.json");
+        let invalid_keys = std::collections::BTreeMap::from([((1, 2), true)]);
+        let export = Export::plan(&root, &path).unwrap();
+        let error = export.write_json(&invalid_keys).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!path.exists());
+        assert!(uninstall(&root, true).unwrap());
         fs::remove_dir(parent).unwrap();
     }
 
