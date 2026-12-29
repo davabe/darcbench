@@ -78,11 +78,25 @@ pub struct CycleRss {
     pub observed: Option<crate::bundle::AgentRss>,
 }
 
-/// Check a stream with an optional need for later replay. No events are
-/// returned to callers until the entire signed prefix and terminal pair pass.
+/// Verify an in-memory log for full replay.
 pub fn verify(bundle: &Bundle, raw: &str) -> Result<VerifiedLog, LogError> {
+    verify_replay(bundle, raw.as_bytes(), None)
+}
+
+/// Verify the entire log while retaining only events after the last ID the
+/// client received. Even an empty replay requires a valid signed prefix and
+/// both terminal notifications before it can be returned.
+pub fn verify_replay(
+    bundle: &Bundle,
+    reader: impl BufRead,
+    after: Option<u64>,
+) -> Result<VerifiedLog, LogError> {
     let mut events = Vec::new();
-    let summary = check_stream(bundle, raw.as_bytes(), |event| events.push(event))?;
+    let summary = check_stream(bundle, reader, |event| {
+        if after.is_none_or(|id| event.seq > id) {
+            events.push(event);
+        }
+    })?;
     Ok(VerifiedLog {
         events,
         telemetry_recomputed: summary.telemetry_recomputed,
@@ -2119,6 +2133,34 @@ mod tests {
             Err(LogError::TooLarge(1))
         );
         assert!(reader.get_ref().limit() > 0);
+    }
+
+    #[test]
+    fn resumed_replay_retains_only_the_tail_but_checks_the_whole_log() {
+        let (bundle, raw) = signed_stream(endurance_bundle(2), &[preflight()], |_| {});
+        let full = verify(&bundle, &raw).unwrap();
+        let last = full.events.len() - 1;
+        for index in [0, last / 2, last - 2, last - 1, last] {
+            let reader = std::io::BufReader::with_capacity(113, raw.as_bytes());
+            let replay = verify_replay(&bundle, reader, Some(full.events[index].seq)).unwrap();
+            assert_eq!(replay.events, full.events[index + 1..]);
+            assert_eq!(replay.telemetry_recomputed, full.telemetry_recomputed);
+        }
+        let empty = verify_replay(&bundle, raw.as_bytes(), Some(u64::MAX)).unwrap();
+        assert_eq!(empty.events.capacity(), 0);
+
+        // A field missing from the typed envelope still contributes to the
+        // digest, even when the client already has the entire signed prefix.
+        let changed = raw.replacen(r#""seq":0"#, r#""seq":0,"extension":true"#, 1);
+        assert_eq!(
+            verify_replay(&bundle, changed.as_bytes(), Some(bundle.run.event_count)).unwrap_err(),
+            LogError::Digest
+        );
+        let truncated = raw.trim_end().rsplit_once('\n').unwrap().0;
+        assert_eq!(
+            verify_replay(&bundle, truncated.as_bytes(), Some(u64::MAX)).unwrap_err(),
+            LogError::Count
+        );
     }
 
     #[test]

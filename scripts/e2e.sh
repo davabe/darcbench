@@ -802,6 +802,39 @@ assert kinds[-1] == 'run.completed', 'replay must end where the log ends, got ' 
 on_disk = sum(1 for _ in open('$RUN_DIR/events.ndjson'))
 assert len(seqs) == on_disk, f'replayed {len(seqs)} of {on_disk} recorded events'
 "
+pycheck "disk SSE resumes after Last-Event-ID and verifies the skipped prefix" "
+import http.client, json, shutil
+from contextlib import closing
+from pathlib import Path
+prefix = json.load(open('$RUN_DIR/bundle.json'))['run']['event_count']
+def resume(after):
+    headers = {'Authorization': 'Bearer $TOKEN', 'Last-Event-ID': str(after)}
+    with closing(http.client.HTTPConnection('127.0.0.1', int('$PORT'), timeout=30)) as conn:
+        conn.request('GET', '/api/v1/runs/$RUN_ID/events', headers=headers)
+        with conn.getresponse() as response:
+            return response.status, response.read()
+
+status, body = resume(prefix - 1)
+assert status == 200
+assert [int(l[3:]) for l in body.splitlines() if l.startswith(b'id:')] == [prefix, prefix + 1]
+events = [json.loads(l[5:]) for l in body.splitlines() if l.startswith(b'data:')]
+assert [(e['seq'], e['type']) for e in events] == [(prefix, 'report.generated'), (prefix + 1, 'run.completed')]
+assert resume(prefix + 1) == (200, b'')
+
+# Keep every ID and the requested tail intact. Only the signed first record changes.
+log = Path('$RUN_DIR/events.ndjson')
+saved = log.replace('$STATE/original.ndjson')
+try:
+    with saved.open('rb') as src, log.open('xb') as dst:
+        first = json.loads(src.readline())
+        first['test_annotation'] = True
+        dst.write(json.dumps(first).encode() + b'\n')
+        shutil.copyfileobj(src, dst)
+    status, body = resume(prefix - 1)
+    assert status == 500 and json.loads(body)['code'] == 'event_log_unreadable'
+finally:
+    saved.replace(log)
+"
 check "a cancel against a finished run is refused as finished" \
   "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H "@$STATE/auth" "$B/api/v1/runs/$RUN_ID/cancel")" "409"
 check "an unknown run id is still 404"  "$(curl -q -s -o /dev/null -w '%{http_code}' -H "@$STATE/auth" "$B/api/v1/runs/run_$(printf '0%.0s' $(seq 32))/bundle")" "404"

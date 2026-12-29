@@ -9,10 +9,10 @@
  *  - Motion is opt-out via `prefers-reduced-motion` in the stylesheet.
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 
 import type { CategoryScore, PreflightCompleted, RiskClass } from './types';
-import { metricId, type LogLine, type MetricRow, type TelemetryPoint } from './useRunStream';
+import { metricId, type CycleWindow, type LogLine, type MetricRow, type TelemetryPoint } from './useRunStream';
 import { formatMeasurements } from './format';
 
 /**
@@ -423,7 +423,51 @@ export function Telemetry({
   );
 }
 
-export function MetricTable({ metrics }: { metrics: MetricRow[] }) {
+function CycleBrowser({ first, second, index, latestIndex, select }: CycleWindow) {
+  const label = `Cycles ${first} and ${second}`;
+  const latest = index === latestIndex;
+  return (
+    <div className="controls cycle-browser" role="group" aria-label="Finished measurements">
+      <span aria-live="polite" aria-atomic="true">
+        {label} · {latest ? 'following latest' : 'browsing history'}
+      </span>
+      <input
+        type="range" min={0} max={latestIndex} value={index}
+        aria-label="Browse measured cycles" aria-valuetext={label}
+        onChange={event => select(event.currentTarget.valueAsNumber)}
+      />
+      <button disabled={index === 0} onClick={() => select(index - 1)}>Older</button>
+      <button disabled={latest} onClick={() => select(index + 1)}>Newer</button>
+      <button disabled={latest} onClick={() => select(latestIndex)}>Latest</button>
+    </div>
+  );
+}
+
+// A new sample changes only its own row. Leave finished intervals formatted.
+const MeasurementRow = memo(function MeasurementRow({ metric }: { metric: MetricRow }) {
+  const { summary } = metric;
+  const cv = summary?.cv ?? null;
+  const [value, low, high] = formatMeasurements(metric.value, ...(summary?.ci95 ?? []));
+  return (
+    <tr>
+      <td><code>{metric.module}</code></td>
+      <td>{metric.cycle ?? '—'}</td>
+      <td>
+        <code>{metric.key}</code>
+        {!summary && <span className="pill">live</span>}
+      </td>
+      <td className="num">{value}</td>
+      <td>{metric.unit}</td>
+      <td className="num">{summary?.n ?? '—'}</td>
+      <td className="num">{cv === null ? '—' : `${(cv * 100).toFixed(1)}%`}</td>
+      <td className="num">{summary?.ci95 ? `${low} – ${high}` : '—'}</td>
+    </tr>
+  );
+});
+
+export const MetricTable = memo(function MetricTable({
+  metrics, cycleWindow,
+}: { metrics: MetricRow[]; cycleWindow?: CycleWindow }) {
   return (
     <section className="panel" aria-labelledby="metrics-heading">
       <h2 id="metrics-heading">Raw measurements</h2>
@@ -433,6 +477,7 @@ export function MetricTable({ metrics }: { metrics: MetricRow[] }) {
         can reduce coverage substantially.
         Cycle numbers start at zero.
       </p>
+      {cycleWindow && <CycleBrowser {...cycleWindow} />}
       <div className="table-scroll">
         <table>
           <thead>
@@ -455,36 +500,13 @@ export function MetricTable({ metrics }: { metrics: MetricRow[] }) {
                 </td>
               </tr>
             )}
-            {metrics.map((metric) => {
-              const { summary } = metric;
-              const cv = summary?.cv ?? null;
-              const [value, low, high] = formatMeasurements(metric.value, ...(summary?.ci95 ?? []));
-              return (
-                <tr key={metricId(metric)}>
-                  <td><code>{metric.module}</code></td>
-                  <td>{metric.cycle ?? '—'}</td>
-                  <td>
-                    <code>{metric.key}</code>
-                    {!summary && <span className="pill">live</span>}
-                  </td>
-                  <td className="num">{value}</td>
-                  <td>{metric.unit}</td>
-                  <td className="num">{summary?.n ?? '—'}</td>
-                  <td className="num">
-                    {cv === null ? '—' : `${(cv * 100).toFixed(1)}%`}
-                  </td>
-                  <td className="num">
-                    {summary?.ci95 ? `${low} – ${high}` : '—'}
-                  </td>
-                </tr>
-              );
-            })}
+            {metrics.map(metric => <MeasurementRow key={metricId(metric)} metric={metric} />)}
           </tbody>
         </table>
       </div>
     </section>
   );
-}
+});
 
 export function EventLog({ lines }: { lines: LogLine[] }) {
   return (

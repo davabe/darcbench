@@ -1042,10 +1042,11 @@ impl Bundle {
     /// adding a member to the schema requires an explicit encoding decision.
     /// The signed payload always includes a diagnosis (possibly null). The
     /// stored document omits both absent optional fields.
-    fn canonical_document(
+    fn write_canonical_document(
         &self,
         document: Document,
-    ) -> Result<Vec<u8>, crate::canonical::CanonicalError> {
+        writer: impl std::io::Write,
+    ) -> Result<(), crate::canonical::CanonicalError> {
         use crate::canonical::canonical_value;
         use serde::ser::{SerializeMap, Serializer};
         let Self {
@@ -1059,8 +1060,7 @@ impl Bundle {
             telemetry,
             verdict,
         } = self;
-        let mut bytes = Vec::new();
-        let mut serializer = serde_json::Serializer::new(&mut bytes);
+        let mut serializer = serde_json::Serializer::new(writer);
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("environment", &canonical_value(environment)?)?;
         map.serialize_entry("meta", &canonical_value(meta)?)?;
@@ -1079,8 +1079,19 @@ impl Bundle {
         map.serialize_entry("telemetry", &canonical_value(telemetry)?)?;
         map.serialize_entry("verdict", &canonical_value(verdict)?)?;
         map.end()?;
+        Ok(())
+    }
+
+    /// Ed25519 signing and verification need a contiguous message.
+    fn canonical_document(
+        &self,
+        document: Document,
+    ) -> Result<Vec<u8>, crate::canonical::CanonicalError> {
+        let mut bytes = Vec::new();
+        self.write_canonical_document(document, &mut bytes)?;
         Ok(bytes)
     }
+
     /// Signs the bundle in place.
     pub fn sign(&mut self, key: &AgentKey) -> Result<(), SigningError> {
         // New signatures must survive ordinary serialization even when the
@@ -1116,12 +1127,16 @@ impl Bundle {
     /// included. This is the identifier used for deduplication and replay
     /// detection.
     pub fn digest(&self) -> Result<String, crate::canonical::CanonicalError> {
-        // Preserve the identity of historical evidence without exporting it.
+        use serde::ser::Error as _;
         use sha2::{Digest, Sha256};
-        let bytes = darcbench_inventory::redact::with_legacy_mounts(|| {
-            self.canonical_document(Document::FullBundle)
+        // Batch small JSON writes without retaining the entire document.
+        // Preserve the identity of historical evidence without exporting it.
+        let mut writer = std::io::BufWriter::new(Sha256::new());
+        darcbench_inventory::redact::with_legacy_mounts(|| {
+            self.write_canonical_document(Document::FullBundle, &mut writer)
         })?;
-        Ok(format!("sha256:{}", hex::encode(Sha256::digest(bytes))))
+        let hasher = writer.into_inner().map_err(serde_json::Error::custom)?;
+        Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
     }
 
     /// Result state a purely local bundle is entitled to claim.
@@ -1920,6 +1935,10 @@ mod tests {
                     b.canonical_document(Document::FullBundle).unwrap(),
                     canonical_json(&b).unwrap()
                 );
+                let expected = darcbench_inventory::redact::with_legacy_mounts(|| {
+                    crate::canonical::canonical_digest(&b).unwrap()
+                });
+                assert_eq!(b.digest().unwrap(), expected);
                 if let Some(sig) = &b.signature {
                     assert_eq!(&key.sign(&original).unwrap(), sig);
                     crate::signing::verify(&original, sig).unwrap();

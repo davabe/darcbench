@@ -888,7 +888,7 @@ async fn stream_events(
     // replay it and close - rather than 404 for a run the list just showed.
     let Some(handle) = state.manager.get(&id) else {
         let replay = blocking(move || {
-            state.manager.stored_events(&id).ok_or_else(|| {
+            state.manager.stored_events(&id, last_seen).ok_or_else(|| {
                 if state.manager.stored_bundle(&id).is_some() {
                     // The result survived and its log did not. Say which, rather
                     // than reporting the run as absent when it plainly is not.
@@ -904,12 +904,7 @@ async fn stream_events(
             })
         })
         .await?;
-        let stream = tokio_stream::iter(
-            replay
-                .into_iter()
-                .filter(move |envelope| last_seen.is_none_or(|seen| envelope.seq > seen))
-                .map(|envelope| Ok(sse_from(&envelope))),
-        );
+        let stream = tokio_stream::iter(replay).map(|envelope| Ok(sse_from(&envelope)));
         // No keep-alive: this stream ends on its own once the log is drained.
         return Ok(Sse::new(Box::pin(stream) as EventStream).into_response());
     };

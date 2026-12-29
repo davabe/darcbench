@@ -5,7 +5,7 @@
 //! files actually inspected. A late arrival makes remove_dir fail safely.
 
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use darcbench_protocol::RunId;
@@ -137,17 +137,29 @@ impl<'a> Export<'a> {
     }
 }
 
-pub(crate) fn read_file(runs: &Path, id: &RunId, name: &str) -> io::Result<Vec<u8>> {
+/// Pin the checked file so a replay can read it incrementally.
+pub(crate) fn open_file(runs: &Path, id: &RunId, name: &str) -> io::Result<File> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+
     config::validate_directory(runs, true).map_err(io::Error::other)?;
     let dir = runs.join(id.as_str());
     config::validate_directory(&dir, true).map_err(io::Error::other)?;
-    let file = dir.join(name);
-    config::validate_regular_file(&file).map_err(io::Error::other)?;
-    fs::read(file)
+    let path = dir.join(name);
+    let checked = config::regular_file_metadata(&path).map_err(io::Error::other)?;
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    let file = File::from(open(&path, flags, Mode::empty())?);
+    let opened = file.metadata()?;
+    if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) {
+        return Err(invalid("run file changed while opening"));
+    }
+    Ok(file)
 }
 
 pub(crate) fn read_bundle(runs: &Path, id: &RunId) -> io::Result<Bundle> {
-    let raw = read_file(runs, id, "bundle.json")?;
+    let mut raw = Vec::new();
+    open_file(runs, id, "bundle.json")?.read_to_end(&mut raw)?;
     let bundle = Bundle::from_json(&raw)?;
     if &bundle.run.run_id != id {
         return Err(invalid(format!("run id does not match directory {id}")));

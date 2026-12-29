@@ -185,9 +185,14 @@ live delivery. An empty subscriber list never disables replay on a live run.
 A committed report has an immutable bundle. The CLI streams its compact
 JSON line and optional pretty export from that same result.
 
-The agent accumulates the record in memory and writes the NDJSON file when
-it commits the run directory. A process crash before that commit can lose
-the log.
+The agent keeps the record in memory until it commits the run directory.
+Between Endurance cycles, outside timed modules, the agent compresses
+complete 256 KiB blocks with zlib if they shrink by at least one eighth.
+Other blocks and the pending tail remain plain. Capacity checks count
+every uncompressed byte. The agent restores blocks individually when
+writing the ordinary NDJSON file and aborts publication on a decoding
+error. The digest still covers the canonical events. A crash before
+commit can lose the log.
 
 For a committed run, let `N` equal `bundle.run.event_count`.
 
@@ -329,9 +334,12 @@ These checks detect inconsistent accounts of a run. An operator
 controlling the signing key can still fabricate mutually consistent data.
 
 The CLI reads one envelope at a time and retains the current attempt's
-observations plus the telemetry needed for diagnosis. The SSE replay API
-collects the events and releases them to the caller only after the same
-checks and a clean end of file. See the
+observations plus the telemetry needed for diagnosis. Stored SSE replay
+uses the same reader and retains only the requested events for delivery.
+It checks the entire file, including the prefix through `Last-Event-ID`,
+before sending anything. A late cursor reduces buffering. Verification
+time still scales with the full log and a request without a cursor
+retains every event for delivery. See the
 [paired verification study](experiments/2026-12-15-event-replay.md).
 
 ## 6. Compatibility

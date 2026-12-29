@@ -361,6 +361,49 @@ describe('joining a run the picker cannot offer', () => {
     expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Check preflight' }).disabled).toBe(false);
   });
 
+  it('browses measured cycles without losing the live sample or moving a pinned pair', async () => {
+    const { source } = await joinCustom();
+    let seq = 0;
+    function pass(cycle: number, empty = false) {
+      const event = moduleCompleted(seq++, empty ? [] : [metric('rate', 100 + cycle)]);
+      event.result.cycle = cycle;
+      source.dispatchEvent(new MessageEvent(event.type, { data: JSON.stringify(event) }));
+    }
+    act(() => {
+      pass(0);
+      pass(1, true);
+      pass(2);
+      pass(10);
+      pass(11);
+    });
+    const raw = within(screen.getByRole('region', { name: 'Raw measurements' }));
+    const slider = await raw.findByRole('slider', { name: 'Browse measured cycles' });
+    const cycles = () => raw.getAllByText('rate').map(cell => cell.closest('tr')!.cells[1]!.textContent);
+    const button = (name: string) => raw.getByRole<HTMLButtonElement>('button', { name });
+    expect(cycles()).toEqual(['10', '11']);
+    expect(button('Latest').disabled).toBe(true);
+    fireEvent.click(button('Older'));
+    expect(cycles()).toEqual(['2', '10']);
+    fireEvent.change(slider, { target: { value: '0' } });
+    expect(slider.getAttribute('aria-valuetext')).toBe('Cycles 0 and 2');
+    expect(button('Older').disabled).toBe(true);
+    act(() => {
+      pass(12);
+      const live = sample(seq++);
+      source.dispatchEvent(new MessageEvent(live.type, { data: JSON.stringify(live) }));
+    });
+    await raw.findByText('live');
+    expect(cycles()).toEqual(['0', '2']);
+    expect(screen.getByRole('region', { name: 'Cycle drift' }).textContent).toContain('0 to 12');
+    fireEvent.click(button('Newer'));
+    expect(cycles()).toEqual(['2', '10']);
+    fireEvent.click(button('Latest'));
+    expect(cycles()).toEqual(['11', '12']);
+    act(() => pass(13));
+    await waitFor(() => expect(cycles()).toEqual(['12', '13']));
+    expect(raw.queryByText('live')).toBeNull();
+  });
+
   it('keeps live samples separate from cycle medians and marks incomplete telemetry after a gap', async () => {
     const { source } = await joinCustom();
     const late = moduleCompleted(2, [metric('hash.single', 60)]);

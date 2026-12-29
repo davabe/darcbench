@@ -380,6 +380,49 @@ describe('useRunStream', () => {
     ]);
   });
 
+  it('bounds the displayed history and reuses finished rows while samples arrive', () => {
+    const { hook, source } = connected();
+    const count = 1000;
+    act(() => {
+      for (let i = 0; i < count; i++) {
+        const event = moduleCompleted(i);
+        event.result.cycle = i;
+        source.emit(event);
+      }
+      vi.advanceTimersByTime(FLUSH_MS);
+    });
+    const finished = hook.result.current.metrics;
+    expect(finished).toHaveLength(2);
+    expect(finished.map(row => row.cycle)).toEqual([count - 2, count - 1]);
+    expect(hook.result.current.view.results).toHaveLength(count);
+    act(() => {
+      source.emit(sample(count));
+      vi.advanceTimersByTime(FLUSH_MS);
+    });
+    const rows = hook.result.current.metrics;
+    expect(rows.map(row => row.cycle)).toEqual([count - 2, count - 1, null]);
+    expect(rows[0]).toBe(finished[0]);
+    expect(rows[1]).toBe(finished[1]);
+  });
+
+  it('follows the latest measurements again when switching runs', () => {
+    const { hook, source } = connected();
+    function replay(stream: FakeEventSource, runId: string) {
+      for (let cycle = 0; cycle < 3; cycle++) {
+        const event = moduleCompleted(cycle);
+        event.result.cycle = cycle;
+        stream.emit({ ...event, run_id: runId });
+      }
+      vi.advanceTimersByTime(FLUSH_MS);
+    }
+    act(() => replay(source, runCreated(0).run_id));
+    act(() => hook.result.current.cycleWindow!.select(0));
+    expect(hook.result.current.metrics.map(row => row.cycle)).toEqual([0, 1]);
+    act(() => hook.result.current.connect('run_other'));
+    act(() => replay(FakeEventSource.instances.at(-1)!, 'run_other'));
+    expect(hook.result.current.metrics.map(row => row.cycle)).toEqual([1, 2]);
+  });
+
   it('ignores foreign frames and flags a missing sequence', () => {
     const { hook, source } = connected();
     act(() => {

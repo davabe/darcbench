@@ -54,6 +54,12 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - `run --json` skips the live replay queue and broadcast channel. The CLI
   streams output and the optional export from the immutable signed result.
   Browser sessions retain reconnect support, including `serve --json`.
+- Endurance compacts complete log blocks in memory between cycles. The
+  saved NDJSON and space checks still use the full uncompressed record.
+  Computing the bundle digest now streams the canonical document.
+- Stored SSE resumes buffer only the requested events and still check
+  the complete signed log. In the dashboard, browse two measured cycles
+  at a time alongside incoming samples.
 
 ### Workloads
 

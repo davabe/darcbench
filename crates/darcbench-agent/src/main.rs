@@ -11,6 +11,7 @@ mod artifacts;
 mod cli;
 mod config;
 mod connected;
+mod event_bytes;
 mod evidence_cost;
 mod external;
 mod follow;

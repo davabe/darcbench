@@ -53,7 +53,7 @@ export default function App() {
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const { view, metrics, connect } = useRunStream();
+  const { view, metrics, cycleWindow, connect } = useRunStream();
 
   useEffect(() => {
     let cancelled = false;
@@ -393,7 +393,7 @@ export default function App() {
 
       <CycleDriftPanel results={view.results} incomplete={view.incomplete} />
 
-      <MetricTable metrics={metrics} />
+      <MetricTable metrics={metrics} cycleWindow={cycleWindow} />
 
       {/* Below this run's own measurements, because it is about a different
           question: not what this machine did, but what changed since last time.

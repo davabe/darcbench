@@ -17,7 +17,7 @@
  * to a bounded ring buffer, and the log is capped.
  */
 
-import { useCallback, useEffect, useMemo, useReducer, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { api } from './api';
 import { EVENT_KINDS, PROTOCOL_VERSION } from './types';
 import type {
@@ -86,6 +86,28 @@ export interface MetricRow {
 
 export function metricId(row: MetricRow): string {
   return JSON.stringify([row.module, row.cycle, row.key]);
+}
+
+export interface CycleWindow {
+  first: number;
+  second: number;
+  index: number;
+  latestIndex: number;
+  select: (index: number) => void;
+}
+
+// Retain all results for drift and review, but only expand two measured
+// cycles into table rows. A missing cycle or an empty result takes no slot.
+function indexMeasurements(results: ModuleResult[]) {
+  const byCycle = new Map<number, ModuleResult[]>();
+  for (const result of results) {
+    if (!result.metrics.length) continue;
+    const cycle = result.cycle ?? 0;
+    const group = byCycle.get(cycle) ?? [];
+    group.push(result);
+    byCycle.set(cycle, group);
+  }
+  return { byCycle, cycles: [...byCycle.keys()].sort((a, b) => a - b) };
 }
 
 function withoutModule(live: Map<string, MetricRow>, module: string) {
@@ -361,6 +383,7 @@ export { reduce as reduceRunView, initial as initialRunView, LOG_LIMIT, TELEMETR
 
 export function useRunStream() {
   const [view, dispatch] = useReducer(reduce, initial);
+  const [pinnedCycle, setPinnedCycle] = useState<number | null>(null);
   const sourceRef = useRef<EventSource | null>(null);
   const pendingRef = useRef<DarcEvent[]>([]);
   const flushRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -390,7 +413,10 @@ export function useRunStream() {
     function subscribe(runId: string, retry = true) {
       disconnect();
       pendingRef.current = [];
-      if (retry) dispatch({ type: 'reset', runId });
+      if (retry) {
+        setPinnedCycle(null);
+        dispatch({ type: 'reset', runId });
+      }
 
       const source = new EventSource(api.eventsUrl(runId));
       sourceRef.current = source;
@@ -465,18 +491,33 @@ export function useRunStream() {
     }
   }, [view.state, disconnect]);
 
-  const metrics = useMemo(() => {
-    const merged = new Map(view.liveMetrics);
-    for (const result of view.results) {
-      for (const metric of result.metrics) {
-        const row = { ...metric, module: result.module.id, cycle: result.cycle ?? 0 };
-        merged.set(metricId(row), row);
+  const { byCycle, cycles } = useMemo(() => indexMeasurements(view.results), [view.results]);
+  const { finished, cycleWindow } = useMemo(() => {
+    const latestIndex = Math.max(0, cycles.length - 2);
+    const pinnedIndex = pinnedCycle === null ? -1 : cycles.indexOf(pinnedCycle);
+    const index = pinnedIndex < 0 ? latestIndex : pinnedIndex;
+    const rows = new Map<string, MetricRow>();
+    for (const cycle of cycles.slice(index, index + 2)) {
+      for (const result of byCycle.get(cycle)!) {
+        for (const metric of result.metrics) {
+          const row = { ...metric, module: result.module.id, cycle };
+          rows.set(metricId(row), row);
+        }
       }
     }
-    return Array.from(merged.values()).sort((a, b) =>
-      a.module.localeCompare(b.module) || a.key.localeCompare(b.key) || (a.cycle ?? Infinity) - (b.cycle ?? Infinity),
-    );
-  }, [view.liveMetrics, view.results]);
+    const cycleWindow: CycleWindow | undefined = latestIndex > 0 ? {
+      first: cycles[index]!, second: cycles[index + 1]!, index, latestIndex,
+      select: next => setPinnedCycle(next === latestIndex ? null : cycles[next] ?? null),
+    } : undefined;
+    return { finished: [...rows.values()], cycleWindow };
+  }, [byCycle, cycles, pinnedCycle]);
 
-  return { view, metrics, connect, disconnect };
+  // Samples have no cycle on the wire. Keep them visible while browsing,
+  // and never visit the run's full history on a sample or telemetry tick.
+  const metrics = useMemo(() =>
+    [...finished, ...view.liveMetrics.values()].sort((a, b) =>
+      a.module.localeCompare(b.module) || a.key.localeCompare(b.key) || (a.cycle ?? Infinity) - (b.cycle ?? Infinity),
+    ), [view.liveMetrics, finished]);
+
+  return { view, metrics, cycleWindow, connect, disconnect };
 }

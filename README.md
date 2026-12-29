@@ -254,6 +254,10 @@ be able to claim a comparable total.
 for a target hour and reports how much of the opening performance survived.
 Telemetry can suggest possible causes. Attribution needs independent
 evidence. Durations vary with the machine, preparation and extra sampling.
+The dashboard's **Raw measurements** table follows the two latest cycles
+with results. Use **Older** and **Newer** or the slider to inspect earlier
+cycles. **Latest** resumes automatic updates. Live samples stay visible
+while you browse. The signed bundle retains the complete history.
 
 ---
 

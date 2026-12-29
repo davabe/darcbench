@@ -68,13 +68,12 @@ const TELEMETRY_INTERVAL_MS: u64 = 1000;
 /// * `digest` is a running SHA-256 over the *canonical* (DCJ/1) form, which is
 ///   what a signature can be checked against independently of formatting.
 ///
-/// Retaining serialised bytes rather than `Envelope` values is deliberate:
-/// it is the smaller of the two, it is exactly what gets written, and it makes
-/// the memory cost of a long run proportional to the file it produces. The
-/// stream includes every sample and result, so cost varies by cycle rate.
+/// Keep the exact wire bytes in memory. On multi-cycle runs, compact
+/// completed blocks between passes. Capacity planning always uses the
+/// uncompressed size, including every sample and result.
 #[derive(Debug)]
 struct EventRecord {
-    ndjson: Vec<u8>,
+    ndjson: crate::event_bytes::EventBytes,
     digest: sha2::Sha256,
     failed: bool,
 }
@@ -83,7 +82,7 @@ impl EventRecord {
     fn new() -> Self {
         use sha2::Digest;
         Self {
-            ndjson: Vec::new(),
+            ndjson: Default::default(),
             digest: sha2::Sha256::new(),
             failed: false,
         }
@@ -91,14 +90,9 @@ impl EventRecord {
 
     /// Write directly into the log, keeping its last complete line on error.
     fn append_line(&mut self, value: &impl serde::Serialize) -> serde_json::Result<()> {
-        let start = self.ndjson.len();
-        if let Err(error) = serde_json::to_writer(&mut self.ndjson, value) {
-            self.ndjson.truncate(start);
-            self.failed = true;
-            return Err(error);
-        }
-        self.ndjson.push(b'\n');
-        Ok(())
+        let result = self.ndjson.append_line(value);
+        self.failed |= result.is_err();
+        result
     }
 
     fn append(&mut self, envelope: &Envelope) {
@@ -1578,19 +1572,14 @@ impl RunManager {
         crate::artifacts::read_signed_bundle(&self.state_dir.join("runs"), id).ok()
     }
 
-    /// The recorded event log for a run this process did not execute.
-    ///
-    /// Strict: a line that will not parse yields `None` for the whole log
-    /// rather than a shorter one. The SSE contract is that a client is never
-    /// handed an undetectable gap, and silently skipping a malformed record
-    /// would break exactly that - the caller reports the log as unreadable
-    /// instead.
-    pub(crate) fn stored_events(&self, id: &RunId) -> Option<Vec<Envelope>> {
+    /// A reconnect needs only the unseen events. A gap or corruption anywhere
+    /// in the recorded log still makes the entire replay unavailable.
+    pub(crate) fn stored_events(&self, id: &RunId, after: Option<u64>) -> Option<Vec<Envelope>> {
         let runs = self.state_dir.join("runs");
         let bundle = crate::artifacts::read_bundle(&runs, id).ok()?;
-        let bytes = crate::artifacts::read_file(&runs, id, "events.ndjson").ok()?;
-        let raw = std::str::from_utf8(&bytes).ok()?;
-        match darcbench_report::event_log::verify(&bundle, raw) {
+        let file = crate::artifacts::open_file(&runs, id, "events.ndjson").ok()?;
+        let reader = std::io::BufReader::new(file);
+        match darcbench_report::event_log::verify_replay(&bundle, reader, after) {
             Ok(log) => Some(log.events),
             Err(error) => {
                 tracing::warn!(%id, %error, "stored event log rejected");
@@ -1919,7 +1908,7 @@ impl RunManager {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .ndjson
-                    .len() as u64;
+                    .len();
                 let results = self.state_dir.join("runs");
                 if let Err(reason) = evidence.check_next(
                     cycle,
@@ -1946,6 +1935,19 @@ impl RunManager {
                     *reason = Some(darcbench_report::bundle::WRITE_ALLOWANCE_SPENT.into());
                 }
                 break;
+            }
+            if cycle > 0 {
+                // Outside timed modules and telemetry windows, only once the
+                // uncompressed record has passed the next-cycle space checks.
+                handle
+                    .record
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ndjson
+                    .seal();
+                if handle.is_cancelled() {
+                    break;
+                }
             }
             let window_start = handle.cycle_target.map(|_| handle.telemetry_count());
             let progress = self
@@ -2468,7 +2470,7 @@ impl RunManager {
                     .record
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .ndjson = Vec::new();
+                    .ndjson = Default::default();
                 handle.set_state(state);
             }
             Err(error) => {
@@ -2525,7 +2527,7 @@ impl RunManager {
             if record.failed || handle.seq.load(Ordering::Relaxed) != bundle.run.event_count {
                 return Err(RunError::Internal("event stream is incomplete".into()));
             }
-            record.ndjson.len() as u64
+            record.ndjson.len()
         };
         let digest = bundle
             .digest()
@@ -2578,7 +2580,7 @@ impl RunManager {
                 return Err(RunError::Internal("event stream is incomplete".into()));
             }
             let mut file = crate::config::new_private_file(&dir.join("events.ndjson"))?;
-            file.write_all(&record.ndjson)?;
+            record.ndjson.write_to(&mut file)?;
             for event in &tail {
                 serde_json::to_writer(&mut file, event).map_err(std::io::Error::other)?;
                 file.write_all(b"\n")?;
@@ -2886,7 +2888,7 @@ mod tests {
         assert!(handle.published.get().is_none());
         assert!(manager.visible(&handle));
         let failed = handle.bundle().expect("recoverable failure evidence");
-        assert!(!handle.record.lock().unwrap().ndjson.is_empty());
+        assert!(handle.record.lock().unwrap().ndjson.len() > 0);
         assert_eq!(failed.run.state, RunState::Failed);
         assert_eq!(failed.verdict.state, ResultState::Invalid);
         failed.verify_signature().unwrap();
@@ -3255,9 +3257,21 @@ mod tests {
             scoring_model: manager.model.version.clone(),
             environment_digest: "test".into(),
         }));
+        // Exercise both successful publication and failed persistence with
+        // multiple sealed blocks, a partial line and an uncompressed suffix.
+        let large = matches!(delivery, EventDelivery::LogOnly);
         handle.emit(Event::PreflightStarted(PreflightStarted {
-            checks: vec!["modules.selected".into()],
+            checks: vec![if large {
+                "x".repeat(524_288)
+            } else {
+                "modules.selected".into()
+            }],
         }));
+        if large {
+            let mut record = handle.record.lock().unwrap();
+            record.ndjson.seal();
+            assert!((record.ndjson.retained_bytes() as u64) < record.ndjson.len());
+        }
         handle.emit(Event::PreflightCompleted(
             darcbench_protocol::events::PreflightCompleted {
                 risk: darcbench_protocol::events::RiskClass::Unsupported,
@@ -3291,7 +3305,7 @@ mod tests {
         assert!(std::ptr::eq(bundle, handle.bundle().unwrap()));
         assert_eq!(bundle, &manager.stored_bundle(&handle.id).unwrap());
         bundle.verify_signature().unwrap();
-        let events = manager.stored_events(&handle.id).unwrap();
+        let events = manager.stored_events(&handle.id, None).unwrap();
         assert_eq!(events.len() as u64, bundle.run.event_count + 2);
         assert!(matches!(
             events[events.len() - 2].event,
@@ -3301,7 +3315,7 @@ mod tests {
         assert_eq!(handle.last_seq() + 1, events.len() as u64);
         assert_eq!(handle.summary().finished_at, Some(bundle.run.finished_at));
         let record = handle.record.lock().unwrap();
-        assert_eq!(record.ndjson.capacity(), 0);
+        assert_eq!(record.ndjson.retained_bytes(), 0);
         assert_eq!(record.digest_so_far(), bundle.run.events_digest);
         assert!(handle.events_since(None).is_none());
         std::fs::remove_dir_all(&manager.state_dir).unwrap();
@@ -3325,6 +3339,7 @@ mod tests {
         let record = handle.record.lock().unwrap();
         let events: Vec<Envelope> = record
             .ndjson
+            .restored()
             .split(|&b| b == b'\n')
             .filter(|line| !line.is_empty())
             .map(|line| serde_json::from_slice(line).unwrap())
@@ -3356,7 +3371,7 @@ mod tests {
             serde_json::to_value(handle.summary()).unwrap()["durability_unconfirmed"],
             true
         );
-        let events = manager.stored_events(&handle.id).unwrap();
+        let events = manager.stored_events(&handle.id, None).unwrap();
         assert_eq!(handle.events_since(None).unwrap(), events);
         assert_eq!(manager.index().count().unwrap(), 1);
         let restarted = RunManager::new(manager.state_dir.clone(), manager.key.clone());
@@ -3370,6 +3385,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stored_replay_resumes_from_a_checked_file() {
+        let manager = manager();
+        let handle = finalise_rejected_run(&manager).await;
+        let events = handle.events_since(None).unwrap();
+        let last = events.last().unwrap().seq;
+        let resume = |after| manager.stored_events(&handle.id, Some(after));
+        assert_eq!(resume(last - 1).unwrap(), events[events.len() - 1..]);
+        assert!(resume(last).unwrap().is_empty());
+
+        // A link to the same valid bytes must still fail the state directory
+        // checks, even when there are no events left to return.
+        let path = manager.run_dir(&handle.id).join("events.ndjson");
+        let other = path.with_extension("saved");
+        std::fs::hard_link(&path, &other).unwrap();
+        assert!(resume(last).is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(resume(last).is_none());
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn committed_events_must_be_gapless_and_match_the_signed_prefix() {
         let manager = manager();
         let handle = finalise_rejected_run(&manager).await;
@@ -3379,10 +3416,10 @@ mod tests {
             .get("durability_unconfirmed")
             .is_none());
         let events = manager
-            .stored_events(&handle.id)
+            .stored_events(&handle.id, None)
             .expect("valid recorded failure");
         assert_eq!(handle.events_since(None).unwrap(), events);
-        assert_eq!(handle.record.lock().unwrap().ndjson.capacity(), 0);
+        assert_eq!(handle.record.lock().unwrap().ndjson.retained_bytes(), 0);
         let bundle = manager.stored_bundle(&handle.id).unwrap();
         let persisted = manager.run_dir(&handle.id).join("bundle.json");
         assert_eq!(
@@ -3441,8 +3478,12 @@ mod tests {
                 .join("\n");
             std::fs::write(&path, log).unwrap();
             assert!(
-                manager.stored_events(&handle.id).is_none(),
+                manager.stored_events(&handle.id, None).is_none(),
                 "changed {field}"
+            );
+            assert!(
+                manager.stored_events(&handle.id, Some(u64::MAX)).is_none(),
+                "changed {field} before the cursor"
             );
         }
         std::fs::remove_dir_all(&manager.state_dir).unwrap();
@@ -3722,7 +3763,7 @@ mod tests {
         let bundle = manager.stored_bundle(&handle.id).unwrap();
         bundle.verify_signature().unwrap();
         assert!(bundle.modules.is_empty());
-        let events = manager.stored_events(&handle.id).unwrap();
+        let events = manager.stored_events(&handle.id, None).unwrap();
         assert!(events.iter().any(|e| matches!(&e.event, Event::PreflightCompleted(p)
             if !p.passed && p.findings.iter().any(|f| f.blocking && f.check == "system.require_idle")
         )));
@@ -3850,7 +3891,7 @@ mod tests {
             end = window.end;
         }
         let history = manager
-            .stored_events(&handle.id)
+            .stored_events(&handle.id, None)
             .expect("signed event stream");
         let projections: Vec<_> = history
             .iter()
@@ -3874,7 +3915,7 @@ mod tests {
         assert_eq!(handle.summary().progress, 1.0);
         assert_eq!(handle.telemetry.lock().unwrap().capacity(), 0);
         assert_eq!(handle.results.lock().unwrap().capacity(), 0);
-        assert_eq!(handle.record.lock().unwrap().ndjson.capacity(), 0);
+        assert_eq!(handle.record.lock().unwrap().ndjson.retained_bytes(), 0);
         assert_eq!(&manager.stored_bundle(&handle.id).unwrap(), bundle);
 
         let _ = std::fs::remove_dir_all(&manager.state_dir);
@@ -4742,7 +4783,7 @@ mod tests {
             ..Default::default()
         };
         handle.record_telemetry(Some(ModuleId::new("storage.mixed").unwrap()), tick);
-        let bytes = handle.record.lock().unwrap().ndjson.len() as u64;
+        let bytes = handle.record.lock().unwrap().ndjson.len();
         let plan = crate::evidence_cost::EvidencePlan::default();
         let allowance = plan.cost(1, 1).output - plan.cost(1, 0).output;
         assert!(
@@ -5292,10 +5333,13 @@ mod tests {
         assert!(handle.events_since(None).is_none());
         assert!(handle.events_since(Some(0)).is_none());
         assert_eq!(handle.last_seq() + 1, n as u64);
-        let record = handle.record.lock().unwrap();
+        let mut record = handle.record.lock().unwrap();
         assert!(!record.failed);
+        record.ndjson.seal();
+        assert!((record.ndjson.retained_bytes() as u64) < record.ndjson.len());
         let mut digest = sha2::Sha256::new();
-        let mut lines = record.ndjson.split(|&b| b == b'\n');
+        let restored = record.ndjson.restored();
+        let mut lines = restored.split(|&b| b == b'\n');
         for i in 0..n {
             let e: Envelope = serde_json::from_slice(lines.next().unwrap()).unwrap();
             assert_eq!(e.seq, i as u64);
@@ -5344,7 +5388,7 @@ mod tests {
         let record = handle.record.lock().unwrap();
         let mut wire = serde_json::to_vec(envelope).unwrap();
         wire.push(b'\n');
-        assert_eq!(record.ndjson, wire);
+        assert_eq!(record.ndjson.restored(), wire);
         let mut canonical = darcbench_report::canonical_json(envelope).unwrap();
         canonical.push(b'\n');
         assert_eq!(
@@ -5361,7 +5405,7 @@ mod tests {
         let invalid = std::collections::BTreeMap::from([((1, 2), 3)]);
         assert!(record.append_line(&invalid).is_err());
         record.append_line(&4).unwrap();
-        assert_eq!(record.ndjson, b"1\n4\n");
+        assert_eq!(record.ndjson.restored(), b"1\n4\n");
         assert!(record.failed);
     }
 
@@ -5485,8 +5529,8 @@ mod tests {
 
         // The record must not have.
         let record = handle.record.lock().expect("record");
-        let lines: Vec<&[u8]> = record
-            .ndjson
+        let restored = record.ndjson.restored();
+        let lines: Vec<&[u8]> = restored
             .split(|b| *b == b'\n')
             .filter(|l| !l.is_empty())
             .collect();
