@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "cpu.mixed",
-  "version": "3.0.0",
+  "version": "4.0.0",
   "title": "Mixed CPU workloads",
   "purpose": "Measure per-core and aggregate CPU performance across hashing, compression, serialisation, integer and floating-point work representative of web server duty.",
   "category": "compute",
@@ -41,7 +41,7 @@
       "key": "json_roundtrip",
       "unit": "ops/s",
       "direction": "higher_is_better",
-      "description": "Serialise 64 records into a fresh, exactly sized buffer and parse the pre-encoded document.",
+      "description": "Serialise 64 records into a bounded worker buffer and parse the pre-encoded document into a fixed array of borrowed records.",
       "represents": "API serialisation and parsing"
     },
     {
@@ -128,7 +128,7 @@
     "nonpositive elapsed time",
     "measurement produced no usable samples"
   ],
-  "cleanup": "None required: the module allocates only heap memory, which is released when it returns.",
+  "cleanup": "None required. Work buffers are dropped when the module returns.",
   "stability_cv_bound": 0.15,
   "comparability": [
     "module.version",

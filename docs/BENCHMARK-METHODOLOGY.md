@@ -297,7 +297,7 @@ repeated switches. These derived diagnostics leave signed scores unchanged.
 
 ## 3. CPU
 
-[`cpu.mixed` 3.0.0](../benchmarks/cpu/cpu.mixed.json) measures five
+[`cpu.mixed` 4.0.0](../benchmarks/cpu/cpu.mixed.json) measures five
 independent kernels with a single worker and with the effective thread
 count. For each shape divide the work per iteration times iterations per
 worker times workers by elapsed seconds.
@@ -343,7 +343,16 @@ operation. The decoder allocates the record vector once per operation.
 This measures a typed API path. It does not represent the allocation costs
 of constructing a general-purpose JSON tree for an unknown schema.
 
-Keep CPU 1.x, 2.x and 3.x results separate. The scoring formula and
+Version 4.0.0 keeps this schema, input, operation count and byte sequence.
+Each worker reserves 16 KiB on its stack per batch and rewrites exactly
+the reference length on every iteration. An oversized document, a short
+write or an unexpected trailing byte fails the operation. The parser fills
+a fixed array of 64 typed products on the stack and checks the page and
+total. Both shapes time the same code, including scratch initialisation.
+This removes the two large heap requests per iteration from version 3.
+The complete agent still retains evidence as the run progresses.
+
+Keep CPU 1.x, 2.x, 3.x and 4.x results separate. The scoring formula and
 provisional anchors remain unchanged.
 Physical qualification of the new workload needs fresh reference runs.
 

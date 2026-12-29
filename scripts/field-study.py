@@ -22,7 +22,7 @@ from typing import NamedTuple
 VERSION = "0.3.0-rc.3"
 MODEL = "dbs/0.3.0-dev"
 SCHEMA = "darcbench.field/2"
-WORKLOADS = {"cpu.mixed": ("3.0.0", 10), "memory.bandwidth": ("4.0.0", 13)}
+WORKLOADS = {"cpu.mixed": ("4.0.0", 10), "memory.bandwidth": ("4.0.0", 13)}
 MODULE_VERSIONS = {name: version for name, (version, _) in WORKLOADS.items()}
 EXPECTED_MODULES = " and ".join(f"{name}@{version}" for name, version in MODULE_VERSIONS.items())
 PLAN = ["--profile", "standard", "--modules", ",".join(WORKLOADS)]

@@ -183,7 +183,7 @@ pycheck "doctor reports workload versions, uncalibrated model, storage wear and 
 import json
 d=json.load(open('$STATE/doctor.json'))
 assert set(d['module_versions'])==set(d['modules'])
-assert d['module_versions']['cpu.mixed']=='3.0.0'
+assert d['module_versions']['cpu.mixed']=='4.0.0'
 assert d['scoring_calibrated'] is False, 'model must report itself uncalibrated'
 assert d['preflight']['estimated_bytes_written'] > 0, 'storage.mixed must declare the space it needs'
 assert d['preflight']['estimated_write_volume_bytes'] > d['preflight']['estimated_bytes_written'], \
@@ -205,7 +205,7 @@ with tempfile.TemporaryDirectory() as d:
     p=subprocess.run(cmd,cwd=d,env=env,capture_output=True,timeout=60)
     assert p.returncode==2,p.stderr
     doctor=json.loads(p.stdout)
-    assert doctor['module_versions']=={'cpu.mixed':'3.0.0'}
+    assert doctor['module_versions']=={'cpu.mixed':'4.0.0'}
     result=doctor['preflight']
     assert not result['passed']
     assert any(f['blocking'] and f['check']=='state.directory' for f in result['findings'])
@@ -300,7 +300,7 @@ for mod in b['modules']:
             else:
                 assert len(times)==(3 if times[1]<c['target_rep_ms']/4 or max(times[:2])>2*min(times[:2]) else 2)
     if mid=='cpu.mixed':
-        assert mod['module']['version']=='3.0.0'
+        assert mod['module']['version']=='4.0.0'
         assert c['darcbench.comparability']['facts']['module.version']==3
         flags=c['isa_dispatch']
         assert c['darcbench.comparability']['facts']['isa_dispatch']==flags
@@ -474,7 +474,6 @@ for e in available:
         assert math.isclose(e['cpu_'+k+'_pct'],100*t[k+'_ticks']/t['total_ticks'],abs_tol=1e-11)
     assert math.isclose(e['cpu_external_busy_pct'],max(0,busy-agent),abs_tol=1e-11)
 "
-try "report includes the sampled process memory range" grep -q "Agent resident memory" "$RUN_DIR/report.html"
 try "report carries the uncalibrated banner" grep -q "Provisional scores" "$RUN_DIR/report.html"
 pycheck "Quick shows the weights used in its mean and the recorded stability adjustment" "
 import json
@@ -515,6 +514,24 @@ echo
 echo "Verification"
 try "honest bundle verifies" "$BIN" verify "$RUN_DIR/bundle.json"
 "$BIN" verify --json "$RUN_DIR/bundle.json" --events "$RUN_DIR/events.ndjson" > "$STATE/audit.json"
+pycheck "Quick verification and HTML agree on agent RSS endpoints, range and coverage" "
+import json
+log=json.load(open('$STATE/audit.json'))['event_log']
+summary=json.load(open('$RUN_DIR/bundle.json'))['telemetry']
+assert log['consistent'] and log['telemetry_recomputed']
+assert log['telemetry_ticks']==summary['samples']
+assert log['agent_rss']==summary['agent_rss'] and log['agent_rss_by_cycle']==[]
+def size(n):
+    if n is None:
+        return 'unavailable'
+    return f'{n>>20} MiB' if n%(1<<20)==0 else f'{n>>10} KiB'
+rss=log['agent_rss']
+expected=('<th>Agent resident memory</th><td>First tick {}, last tick {}. '
+          'Observed range {} to {} ({}/{} ticks).').format(
+    size(rss['first_bytes']),size(rss['last_bytes']),size(rss['min_bytes']),size(rss['max_bytes']),
+    rss['samples'],log['telemetry_ticks'])
+assert expected in open('$RUN_DIR/report.html',encoding='utf-8').read()
+"
 pycheck "independent evidence agrees with all quick metrics" "
 import json
 checked=json.load(open('$STATE/audit.json'))
@@ -972,6 +989,8 @@ assert [w['cycle'] for w in windows]==cycles
 log=json.load(open('$STATE/cycle-check.json'))['event_log']
 assert log['consistent'] and log['telemetry_recomputed']
 rss=[e.get('agent_rss_bytes') for e in map(json.loads,open('$DARCBENCH_HOME/runs/$CYCLING_ID/events.ndjson')) if e['type']=='module.telemetry']
+assert log['telemetry_ticks']==len(rss)==b['telemetry']['samples']
+assert log['agent_rss']==b['telemetry']['agent_rss']
 assert len(log['agent_rss_by_cycle'])==len(windows)
 for w,row in zip(windows,log['agent_rss_by_cycle']):
     series=rss[w['start']:w['end']]

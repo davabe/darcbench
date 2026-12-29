@@ -43,7 +43,7 @@ pub(super) fn confirmed_batch(probes: &serde_json::Value, target: f64) -> Option
 pub(super) fn confirmed_kernel(m: &ModuleResult) -> bool {
     matches!(
         (m.module.id.as_str(), m.module.version.as_str()),
-        ("cpu.mixed", "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0")
+        ("cpu.mixed", "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0" | "4.0.0")
             | ("memory.bandwidth", "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0")
     )
 }
@@ -100,7 +100,9 @@ pub(crate) fn calibration_floor_ms(m: &ModuleResult, key: &str, workload: Profil
         ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
             return super::io_validation::storage::calibration_floor_ms(m, key, workload);
         }
-        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0") => "iterations",
+        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0" | "4.0.0") => {
+            "iterations"
+        }
         ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => "passes",
         _ => return Some(0.0),
     };

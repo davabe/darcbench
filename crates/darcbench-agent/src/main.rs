@@ -1654,6 +1654,8 @@ fn verify(
                         "events": log.events,
                         "signed_prefix": bundle.run.event_count,
                         "telemetry_recomputed": log.telemetry_recomputed,
+                        "telemetry_ticks": bundle.telemetry.samples,
+                        "agent_rss": bundle.telemetry.agent_rss.filter(|_| log.telemetry_recomputed),
                         "agent_rss_by_cycle": log.agent_rss_by_cycle,
                     }),
                     Err(error) => serde_json::json!({"consistent": false, "error": error.to_string()}),

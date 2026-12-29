@@ -86,9 +86,15 @@ The agent omits missing, malformed and zero readings. This is a sample
 taken during the run. The dashboard peak covers only received samples.
 The [signed summary](DATA-MODEL.md) records coverage and endpoints.
 
-With a verified event stream, `verify --events events.ndjson --json`
-includes `event_log.agent_rss_by_cycle`. The list is empty for a single
-pass or absent RSS evidence. Otherwise each entry carries the zero-based
+After a successful log check, `verify bundle.json --events events.ndjson --json`
+reports the total tick count in `event_log.telemetry_ticks`. For any profile,
+`event_log.agent_rss` contains the whole-run summary verified against the
+log. It is null if no reading was available or the verifier could only
+check the historical tick count. Compare `agent_rss.samples` with
+`telemetry_ticks` to assess coverage.
+
+The `event_log.agent_rss_by_cycle` list is empty for a single pass or
+absent RSS evidence. Otherwise each entry carries the zero-based
 `cycle`, scheduled `ticks` in the signed half-open window, and `observed`
 using the same coverage fields as the summary. An empty window or a
 window with no readable samples has a null observation. Do not subtract

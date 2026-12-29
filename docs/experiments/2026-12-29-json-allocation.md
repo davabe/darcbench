@@ -2,9 +2,10 @@
 
 ## Decision
 
-Since 2.0.0 the CPU module times one new allocation for the serialised output per
-operation, sized from the reference encoded in setup. It still writes all
-64 records and parses their pre-encoded equivalent. Both worker shapes
+In 4.0.0 the CPU module uses a fixed output buffer per worker batch and a
+fixed array of typed products for each parse. It still writes all 64 records
+and parses their pre-encoded equivalent. Versions 2 and 3 allocated a fresh
+output vector on each operation. Both worker shapes
 use the [same implementation](../../crates/darcbench-core/src/workloads.rs).
 Allocation cost changed, so run comparison requires a new CPU major.
 Existing reports retain the original evidence, model and scores.
@@ -46,12 +47,36 @@ CPU 3.0.0 keeps the reference bytes and output policy. The input uses a
 fixed product schema. Each parse borrows string slices from the reference
 and reads every product into one pre-sized vector. The change removes
 per-key string ownership and independent map nodes from decoding. This
-changes what the workload measures. Keep all three CPU majors separate.
+changes what the workload measures.
+
+## Isolating worker memory
+
+A stable rate did not establish stable memory usage. Separate fresh
+processes repeated corpus construction and destruction for 18 passes.
+One control skipped workers. Another launched 52 batches of eight workers
+per pass with empty bodies. A third exercised an 8 KiB temporary per worker.
+For each of the five individual workloads the same launch schedule ran only
+that kernel, leaving the other slots empty. Each JSON worker processed eight
+documents per batch and each other active worker ran one operation. Read
+process RSS after dropping the corpora and compare pass 18 with pass 1.
+
+The JSON arm retained substantially more RSS than each of the seven other
+arms on both machines. This measures process residency after the work.
+It cannot distinguish memory still in use from allocator caches or prove
+a permanent leak. A diagnostic repeat with 512 JSON operations per active
+worker tested sensitivity to the number of operations per batch.
+
+Version 4.0.0 replaces the output vector with a checked slice of a 16 KiB
+stack buffer. Deserialisation fills a fixed 64-element array. This removes
+both per-operation buffer requests while retaining the serialised fixture
+and the strict decoder. The full agent still keeps samples, results and
+the event stream. Compare the slope of per-cycle minima as well as the
+sampled peak. Keep all four CPU majors separate.
 
 ## Repeat the checks
 
 1. Run `cargo test --locked -p darcbench-core --lib workloads::tests::json_`.
-   The fixtures check byte equality, a different document size, capacity
+   The fixtures check byte equality, a different document size, bounded writes
    and an incorrect reference length. They require no timing thresholds.
 2. On a dedicated physical host run the [private timing diagnostic](2026-12-28-json-timing.md).
    Retain the exact source, compiler, link method and executable digest.

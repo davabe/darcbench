@@ -104,6 +104,17 @@ class Calibration(unittest.TestCase):
                               lambda row: observation(*row))
         self.assertEqual(report["anchors"][KEY]["median_of_medians"], 101)
 
+    def test_calibration_requires_current_cpu_even_when_plan_and_result_agree(self):
+        self.assertEqual(VERSIONS["cpu.mixed"], "4.0.0")
+        for version in ("1.2.1", "2.0.0", "3.0.0", "4.0.1"):
+            def change(bundle, result):
+                # The synthetic plan and module result refer to the same version record.
+                cpu = next(m for m in bundle["run"]["modules"] if m["id"] == "cpu.mixed")
+                cpu["version"] = version
+
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, "h0, run 2: wrong workloads"):
+                campaign([100, 100, 100], change)
+
     def test_refuses_ineligible_bundles(self):
         changes = [
             lambda b, r: r.update(signature_valid=False),
@@ -119,8 +130,6 @@ class Calibration(unittest.TestCase):
             lambda b, r: b["run"].update(events_digest="events-h0-0"),
             lambda b, r: b["run"].update(environment_digest="other"),
             lambda b, r: b["run"].update(profile="custom"),
-            lambda b, r: next(m for m in b["run"]["modules"] if m["id"] == "cpu.mixed").update(version="1.2.1"),
-            lambda b, r: next(m for m in b["run"]["modules"] if m["id"] == "cpu.mixed").update(version="2.0.0"),
             lambda b, r: b["run"].update(started_at="2026-01-01T00:59:59Z"),
             lambda b, r: b["meta"].update(agent_build_hash="other"),
             lambda b, r: b["scores"].update(scoring_model="dbs/0.2.0-dev"),

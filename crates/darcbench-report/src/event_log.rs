@@ -965,7 +965,9 @@ fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Resu
         let seconds = match (m.id.as_str(), m.version.as_str()) {
             // Each shape budgets eight 200 ms phases. Memory adds a
             // second per shape, storage adds fixture fill at 600 MiB/s.
-            ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0") => 16,
+            ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0" | "4.0.0") => {
+                16
+            }
             ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => 34,
             ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
                 13 + (fixture >> 20).div_ceil(600)
@@ -1083,6 +1085,78 @@ mod tests {
     };
     use darcbench_scoring::ScoringModel;
 
+    fn rss_tick(agent_rss_bytes: Option<u64>) -> Event {
+        let sample = TelemetrySnapshot {
+            agent_rss_bytes,
+            ..Default::default()
+        };
+        Event::ModuleTelemetry(
+            serde_json::from_value(serde_json::to_value(sample).unwrap()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn agent_rss_single_tick_and_unreadable_cycle_keep_their_boundaries() {
+        use crate::bundle::AgentRss;
+
+        let mut b = endurance_bundle(2);
+        b.telemetry.cycle_windows[0].end = 1;
+        b.telemetry.cycle_windows[1].start = 1;
+        b.telemetry.cycle_windows[1].end = 3;
+        let (mut b, log) = signed_stream(b, &[preflight()], |events| {
+            events.insert(7, (0, rss_tick(Some(8192))));
+            let last = events
+                .iter()
+                .rposition(|(_, event)| matches!(event, Event::ModuleStarted(_)))
+                .unwrap();
+            let ms = events[last].0;
+            events.splice(
+                last + 1..last + 1,
+                [(ms, rss_tick(None)), (ms, rss_tick(None))],
+            );
+        });
+        let single = AgentRss {
+            samples: 1,
+            min_bytes: 8192,
+            max_bytes: 8192,
+            first_bytes: Some(8192),
+            last_bytes: Some(8192),
+        };
+        let checked = verify_reader(&b, log.as_bytes()).unwrap();
+        assert_eq!(
+            checked.agent_rss_by_cycle,
+            [
+                CycleRss {
+                    cycle: 0,
+                    ticks: 1,
+                    observed: Some(single)
+                },
+                CycleRss {
+                    cycle: 1,
+                    ticks: 2,
+                    observed: None
+                },
+            ]
+        );
+        let whole_run = AgentRss {
+            last_bytes: None,
+            ..single
+        };
+        assert_eq!(b.telemetry.agent_rss, Some(whole_run));
+        // Even without a log, three observations cannot fit when the last
+        // tick is missing, nor can one reading cover two different ticks.
+        for impossible in [
+            AgentRss {
+                samples: 3,
+                ..whole_run
+            },
+            single,
+        ] {
+            b.telemetry.agent_rss = Some(impossible);
+            assert!(!b.telemetry_consistent());
+        }
+    }
+
     #[test]
     fn agent_rss_coverage_is_recomputed_from_the_signed_ticks() {
         let stream = |rss: [Option<u64>; 3]| {
@@ -1091,21 +1165,7 @@ mod tests {
             b.telemetry.cycle_windows[1].start = 3;
             b.telemetry.cycle_windows[1].end = 3;
             make_signed_stream(b, &[preflight()], |events| {
-                events.splice(
-                    7..7,
-                    rss.map(|value| {
-                        let s = TelemetrySnapshot {
-                            agent_rss_bytes: value,
-                            ..Default::default()
-                        };
-                        (
-                            0,
-                            Event::ModuleTelemetry(
-                                serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap(),
-                            ),
-                        )
-                    }),
-                );
+                events.splice(7..7, rss.map(|value| (0, rss_tick(value))));
             })
         };
         let (mut b, log) = stream([None, Some(8192), Some(4096)]);
@@ -1895,7 +1955,7 @@ mod tests {
 
     #[test]
     fn v4_cancelled_before_storage_still_binds_the_fill_time_to_the_signed_footprint() {
-        for cpu_version in ["1.2.1", "2.0.0", "3.0.0"] {
+        for cpu_version in ["1.2.1", "2.0.0", "3.0.0", "4.0.0"] {
             check_cancelled_storage_footprint(cpu_version);
         }
     }

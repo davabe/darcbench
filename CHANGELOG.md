@@ -54,14 +54,13 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Workloads
 
-JSON serialisation reserves a fresh, exactly sized output buffer for each
-operation. This prevents repeated growth through allocator size classes.
-The parser reads the same 64 records into a contiguous typed collection
-and borrows each string from the reference. These changes affect timed
-work. Start a new baseline for runs containing CPU. Historical 1.x and
-2.x results still verify. The field kit checks versions before applying load.
+JSON serialisation writes the entire document into a bounded worker buffer.
+The parser reads all 64 records into a fixed array, borrowing strings from
+the reference. Both buffers live on the worker stack. These changes affect
+timed work. Start a new baseline for runs containing CPU. Historical 1.x,
+2.x and 3.x results still verify. The field kit checks versions before load.
 
-- `cpu.mixed@3.0.0`, `memory.bandwidth@4.0.0`, `storage.mixed@3.1.3`
+- `cpu.mixed@4.0.0`, `memory.bandwidth@4.0.0`, `storage.mixed@3.1.3`
 - `network.transfer@4.0.1`, `web.static@2.1.2`, `php.runtime@2.0.1`
 - `node.runtime@4.0.0`, `database.oltp@2.1.0`, `database.cache@2.2.0`
 - `wordpress.site@2.0.1`, `deployment.container@3.1.0`

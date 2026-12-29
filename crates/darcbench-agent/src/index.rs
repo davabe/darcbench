@@ -2259,6 +2259,7 @@ mod tests {
         );
         template.environment.platform.architecture = "x86_64".into();
         template.meta.build_target = "x86_64-linux".into();
+        let baselines = ["1.2.1", "2.0.0", "3.0.0", "4.0.0"];
         let record = |version: &str, ssse3: Option<bool>| {
             let mut b = template.clone();
             b.run.run_id = RunId::try_new().unwrap();
@@ -2284,7 +2285,7 @@ mod tests {
                 "threads",
                 "calibration_policy",
             ];
-            if matches!(version, "1.2.1" | "2.0.0" | "3.0.0") {
+            if baselines.contains(&version) {
                 keys.push("isa_dispatch");
             }
             fingerprint_with(&mut b, &keys);
@@ -2295,42 +2296,40 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 original.facts.contains_key("isa_dispatch"),
-                matches!(version, "1.2.1" | "2.0.0" | "3.0.0")
+                baselines.contains(&version)
             );
             b.run.run_id
         };
         let baseline = record("1.2.0", Some(true));
-        let compare = |other: RunId| {
+        let compare = |left: &RunId, right: &RunId| {
             index
-                .compare(baseline.as_str(), other.as_str())
+                .compare(left.as_str(), right.as_str())
                 .unwrap()
                 .unwrap()
         };
-        assert!(compare(record("1.2.1", Some(true))).comparable);
-        // Same machine, flags and measurement settings. The JSON output
-        // allocation (v2) and typed document (v3) each require a new baseline.
-        for (previous, current) in [("1.2.1", "2.0.0"), ("2.0.0", "3.0.0")] {
-            let run = record(current, Some(true));
-            let compare_current = |version: &str| {
-                let other = record(version, Some(true));
-                index
-                    .compare(run.as_str(), other.as_str())
-                    .unwrap()
-                    .unwrap()
-            };
-            assert!(compare_current(current).comparable);
-            let cross = compare_current(previous);
-            assert_eq!(
-                cross.comparability_status,
-                ComparabilityStatus::Incomparable
-            );
-            assert!(cross
-                .incomparable_reasons
-                .iter()
-                .any(|s| s.contains("major versions")));
+        let runs = baselines.map(|version| record(version, Some(true)));
+        assert!(compare(&baseline, &runs[0]).comparable);
+        // Keep every CPU major separate even on the same machine with
+        // identical flags and measurement settings.
+        for (i, run) in runs.iter().enumerate() {
+            assert!(compare(run, &record(baselines[i], Some(true))).comparable);
+            for (j, previous) in runs[..i].iter().enumerate() {
+                let cross = compare(run, previous);
+                assert_eq!(
+                    cross.comparability_status,
+                    ComparabilityStatus::Incomparable,
+                    "{} vs {}",
+                    baselines[i],
+                    baselines[j]
+                );
+                assert!(cross
+                    .incomparable_reasons
+                    .iter()
+                    .any(|s| s.contains("major versions")));
+            }
         }
         for version in ["1.2.0", "1.2.1"] {
-            let changed = compare(record(version, Some(false)));
+            let changed = compare(&baseline, &record(version, Some(false)));
             assert_eq!(
                 changed.comparability_status,
                 ComparabilityStatus::Incomparable
@@ -2341,7 +2340,7 @@ mod tests {
                 .any(|s| s.contains("isa_dispatch")));
         }
         assert_eq!(
-            compare(record("1.2.0", None)).comparability_status,
+            compare(&baseline, &record("1.2.0", None)).comparability_status,
             ComparabilityStatus::Unknown
         );
     }

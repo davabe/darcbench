@@ -364,7 +364,7 @@ mod tests {
         assert_eq!(rows[72], serde_json::json!({"complete":true}));
         for (i, row) in rows[..72].iter().enumerate() {
             assert_eq!(row["schema"], "darcbench.json-timing/2");
-            assert_eq!(row["version"], "3.0.0");
+            assert_eq!(row["version"], "4.0.0");
             assert_eq!(row["minor_faults"], 11 * OPERATIONS);
             assert_eq!(row["rss_start_kib"], 4096);
             assert_eq!(row["rss_end_kib"], 4096);

@@ -13,7 +13,10 @@ import runpy
 import statistics
 
 kit = runpy.run_path(str(Path(__file__).with_name("field-study.py")))
-ARCHIVED_PLAN = {"cpu.mixed": "2.0.0", "memory.bandwidth": "4.0.0"}
+ARCHIVED_PLANS = (
+    {"cpu.mixed": "2.0.0", "memory.bandwidth": "4.0.0"},
+    {"cpu.mixed": "3.0.0", "memory.bandwidth": "4.0.0"},
+)
 TARGET = kit["TARGET_MS"]
 LIMIT = 1 << 24  # darcbench-core/src/harness.rs MAX_CALIBRATION_ITERATIONS
 
@@ -80,7 +83,7 @@ def checked_runs(report):
     # Multiple RC3 workload plans share a report schema and metric counts.
     if report["schema"] == kit["SCHEMA"]:
         versions = report.get("module_versions")
-        if versions not in (kit["MODULE_VERSIONS"], ARCHIVED_PLAN):
+        if versions not in (kit["MODULE_VERSIONS"], *ARCHIVED_PLANS):
             raise VersionMismatch("Missing or unsupported field workload versions")
         if any(run.get("module_versions") != versions for run in runs):
             raise VersionMismatch("Field run workload versions differ from the report plan")

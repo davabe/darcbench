@@ -1,6 +1,6 @@
 # CPU and memory field study
 
-This is the offline field protocol for 0.3.0-rc.3 with `cpu.mixed@3.0.0`
+This is the offline field protocol for 0.3.0-rc.3 with `cpu.mixed@4.0.0`
 and `memory.bandwidth@4.0.0`. Use one copy of the
 tested Linux package on **at least five distinct dedicated physical hosts**.
 A coordinator assigns one alias per chassis and keeps that mapping private.
@@ -28,9 +28,9 @@ new series with the new build and its matching helper. Never combine
 observations across these acquisition methods. An existing production
 refusal remains final for that attempt.
 
-Earlier RC3 builds used CPU 1.x or 2.0.0. CPU 3.0.0 serialises typed
-product records and parses the reference document into typed records
-with borrowed strings. This changes the work measured by both JSON
+Earlier RC3 builds used CPU 1.x, 2.0.0 or 3.0.0. CPU 4.0.0 writes the
+same typed document and decodes all 64 records with bounded storage on
+each worker's stack. This changes the work measured by both JSON
 metrics. Start five fresh runs on each host, even when the agent version
 and metric names match an earlier series.
 
@@ -84,7 +84,7 @@ python3 -I field-study.py "${opts[@]}" --output ../preview
 ```
 
 Before each attempt, the helper checks that `module_versions` in
-`doctor --json` lists exactly `cpu.mixed@3.0.0` and
+`doctor --json` lists exactly `cpu.mixed@4.0.0` and
 `memory.bandwidth@4.0.0`. A missing or mismatched version stops collection
 before any workload starts. The helper checks the signed plan and module
 results again after verification. The `darcbench.field/2` report records
@@ -304,6 +304,6 @@ calibration policy and scoring anchors untouched.
 
 For a separate fixed-work experiment on a variable JSON single-thread
 series, see [JSON wall and thread timing](experiments/2026-12-28-json-timing.md).
-The `darcbench.json-timing/2` format covers both CPU 2.0.0 and 3.0.0.
+The `darcbench.json-timing/2` format covers CPU 2.0.0, 3.0.0 and 4.0.0.
 Each trace must use one workload version throughout, including warm-ups.
 Keep those private lab traces separate from field attempts.

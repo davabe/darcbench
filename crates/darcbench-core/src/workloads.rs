@@ -294,7 +294,7 @@ impl Workload for CompressDeflate {
 // --------------------------------------------------------------------------
 
 // Declaration order follows the original JSON object's sorted keys.
-#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 struct Attributes<T> {
     rating: f64,
@@ -302,7 +302,7 @@ struct Attributes<T> {
     weight_g: u64,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 struct Product<T> {
     attributes: Attributes<T>,
@@ -314,28 +314,31 @@ struct Product<T> {
     title: T,
 }
 
-#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct Page<T> {
+#[derive(Debug, serde::Serialize)]
+struct Page {
     page: usize,
-    #[serde(
-        deserialize_with = "read_products",
-        bound(deserialize = "T: serde::Deserialize<'de>")
-    )]
-    records: Vec<Product<T>>,
+    records: Vec<Product<String>>,
     total: usize,
 }
 
-// An unbounded Vec grows through several size classes. Allocate one
-// contiguous set of records and require the exact corpus length.
-fn read_products<'de, T, D>(input: D) -> Result<Vec<Product<T>>, D::Error>
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ParsedPage<'a> {
+    page: usize,
+    #[serde(borrow, deserialize_with = "read_products")]
+    records: [Product<&'a str>; JsonRoundtrip::RECORDS],
+    total: usize,
+}
+
+// Keep the complete typed result on the worker stack. An oversized or
+// truncated array must fail even if the document advertises the right total.
+fn read_products<'de, D>(input: D) -> Result<[Product<&'de str>; JsonRoundtrip::RECORDS], D::Error>
 where
-    T: serde::Deserialize<'de>,
     D: serde::Deserializer<'de>,
 {
-    struct Records<T>(std::marker::PhantomData<T>);
-    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Records<T> {
-        type Value = Vec<Product<T>>;
+    struct Records;
+    impl<'de> serde::de::Visitor<'de> for Records {
+        type Value = [Product<&'de str>; JsonRoundtrip::RECORDS];
 
         fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(fmt, "exactly {} product records", JsonRoundtrip::RECORDS)
@@ -345,12 +348,11 @@ where
             self,
             mut seq: A,
         ) -> Result<Self::Value, A::Error> {
-            let mut rows = Vec::with_capacity(JsonRoundtrip::RECORDS);
-            for i in 0..JsonRoundtrip::RECORDS {
-                rows.push(
-                    seq.next_element()?
-                        .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?,
-                );
+            let mut rows = std::array::from_fn(|_| Product::default());
+            for (i, row) in rows.iter_mut().enumerate() {
+                *row = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?;
             }
             if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
                 return Err(serde::de::Error::invalid_length(rows.len() + 1, &self));
@@ -358,14 +360,14 @@ where
             Ok(rows)
         }
     }
-    input.deserialize_seq(Records(std::marker::PhantomData))
+    input.deserialize_seq(Records)
 }
 
 /// Serialise an owned API page and deserialise its full schema, borrowing
 /// strings from the independent reference document.
 #[derive(Debug)]
 pub struct JsonRoundtrip {
-    document: Page<String>,
+    document: Page,
     serialized: String,
 }
 
@@ -401,17 +403,21 @@ impl JsonRoundtrip {
         }
     }
 
-    /// Keep one fresh allocation per operation. Growing the output through
-    /// size classes can repeatedly fault in new slabs on the static agent.
-    /// Only the size comes from the reference. Every byte is written again.
-    fn encode(&self) -> Result<Vec<u8>, ModuleError> {
-        let len = self.serialized.len();
-        let mut text = Vec::with_capacity(len);
-        serde_json::to_writer(&mut text, black_box(&self.document))
-            .map_err(|e| ModuleError::Workload(format!("JSON encoding failed: {e}")))?;
-        if text.len() != len || text.capacity() != len {
+    const OUTPUT_BYTES: usize = 16 * 1024;
+
+    // Every byte is rewritten on each operation. The reference supplies
+    // only the required length, never the bytes being measured.
+    fn encode<'a>(&self, output: &'a mut [u8]) -> Result<&'a [u8], ModuleError> {
+        let text = output
+            .get_mut(..self.serialized.len())
+            .ok_or_else(|| ModuleError::Workload("unexpected JSON output length".into()))?;
+        let mut tail = &mut *text;
+        serde_json::to_writer(&mut tail, black_box(&self.document)).map_err(|e| {
+            ModuleError::Workload(format!("JSON output length or encoding failed: {e}"))
+        })?;
+        if !tail.is_empty() {
             return Err(ModuleError::Workload(
-                "unexpected JSON output length or buffer growth".into(),
+                "unexpected JSON output length".into(),
             ));
         }
         Ok(text)
@@ -451,17 +457,18 @@ impl Workload for JsonRoundtrip {
         iterations: u64,
         reporter: &dyn ModuleReporter,
     ) -> Result<u64, ModuleError> {
+        let mut output = [0u8; Self::OUTPUT_BYTES];
         let mut acc = 0u64;
         for step in checked_iterations(iterations, reporter) {
             step?;
-            let text = self.encode()?;
-            let value = serde_json::from_str::<Page<&str>>(black_box(&self.serialized))
+            let text = self.encode(&mut output)?;
+            let value = serde_json::from_str::<ParsedPage<'_>>(black_box(&self.serialized))
                 .map_err(|e| ModuleError::Workload(format!("JSON parsing failed: {e}")))?;
-            if black_box(&value).total != Self::RECORDS || value.page != 1 {
+            if black_box(&value.records).len() != value.total || value.page != 1 {
                 return Err(ModuleError::Workload("unexpected JSON record count".into()));
             }
             acc = acc
-                .wrapping_add(black_box(&text).len() as u64)
+                .wrapping_add(black_box(text).len() as u64)
                 .wrapping_add(Self::RECORDS as u64);
         }
         Ok(black_box(acc))
@@ -692,16 +699,17 @@ mod tests {
     #[test]
     fn json_bytes_and_borrowed_records_match_the_reference() {
         let work = JsonRoundtrip::new();
-        let bytes = work.encode().unwrap();
+        let mut output = [0xA5; JsonRoundtrip::OUTPUT_BYTES];
+        let bytes = work.encode(&mut output).unwrap();
         // Independent vector from the original deterministic Value tree.
         assert_eq!(bytes.len(), 14_819);
         assert_eq!(
-            format!("{:x}", Sha256::digest(&bytes)),
+            format!("{:x}", Sha256::digest(bytes)),
             "1dbf767a45557b5ebd095d68f2176ab7ead2742ce270d938646fbf6b05891e47"
         );
-        let decoded: Page<&str> = serde_json::from_slice(&bytes).unwrap();
+        let decoded: ParsedPage<'_> = serde_json::from_slice(bytes).unwrap();
         assert_eq!(decoded.records.len(), JsonRoundtrip::RECORDS);
-        assert_eq!(decoded.records.capacity(), JsonRoundtrip::RECORDS);
+        assert_eq!((decoded.page, decoded.total), (1, JsonRoundtrip::RECORDS));
         for row in &decoded.records {
             for text in [row.sku, row.title, row.attributes.warehouse]
                 .into_iter()
@@ -710,7 +718,10 @@ mod tests {
                 assert!(bytes.as_ptr_range().contains(&text.as_ptr()));
             }
         }
-        assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+        assert_eq!(
+            serde_json::to_vec(&decoded.records[..]).unwrap(),
+            serde_json::to_vec(&work.document.records).unwrap()
+        );
     }
 
     #[test]
@@ -718,13 +729,13 @@ mod tests {
         let mut work = JsonRoundtrip::new();
         let last = work.document.records.pop().unwrap();
         let short = serde_json::to_string(&work.document).unwrap();
-        assert!(serde_json::from_str::<Page<&str>>(&short).is_err());
+        assert!(serde_json::from_str::<ParsedPage<'_>>(&short).is_err());
         work.document.records.push(last);
         work.document
             .records
             .push(JsonRoundtrip::new().document.records.pop().unwrap());
         let long = serde_json::to_string(&work.document).unwrap();
-        assert!(serde_json::from_str::<Page<&str>>(&long).is_err());
+        assert!(serde_json::from_str::<ParsedPage<'_>>(&long).is_err());
         // Keep reference length intact so this exercises decoding.
         let mut bad = JsonRoundtrip::new();
         bad.serialized = bad.serialized.replacen("price_cents", "wrong_field", 1);
@@ -735,22 +746,49 @@ mod tests {
     }
 
     #[test]
-    fn json_output_is_exactly_sized_and_fully_rewritten() {
+    fn json_output_reuses_the_exact_slice_and_fully_rewrites_it() {
         let mut work = JsonRoundtrip::new();
         let expected = work.serialized.clone();
         assert!(!expected.is_empty());
         // A same-length change to the reference must not change the output.
         work.serialized = " ".repeat(expected.len());
-        let bytes = work.encode().unwrap();
+        let mut output = [0xA5; JsonRoundtrip::OUTPUT_BYTES];
+        let bytes = work.encode(&mut output).unwrap();
         assert_eq!(bytes, expected.as_bytes());
-        assert_eq!(bytes.capacity(), expected.len());
+        assert!(output[expected.len()..].iter().all(|&b| b == 0xA5));
         // Output size must follow the document rather than a hard-coded size.
         work.document.records[0].title = "ñ".to_owned();
         work.serialized = serde_json::to_string(&work.document).unwrap();
-        let small = work.encode().unwrap();
+        let small = work.encode(&mut output).unwrap();
         assert_ne!(small.len(), expected.len());
         assert_eq!(small, work.serialized.as_bytes());
-        assert_eq!(small.capacity(), small.len());
+        assert_eq!(small.len(), work.serialized.len());
+        assert!(work
+            .encode(&mut output[..work.serialized.len() - 1])
+            .is_err());
+        work.serialized.push(' ');
+        assert!(work.encode(&mut output).is_err());
+    }
+
+    #[test]
+    fn json_worker_credits_the_full_document_and_checks_page_metadata() {
+        let mut work = JsonRoundtrip::new();
+        let reporter = NullReporter::default();
+        let expected = (work.serialized.len() + JsonRoundtrip::RECORDS) as u64;
+        assert_eq!(work.execute_checked(0, &reporter).unwrap(), 0);
+        assert_eq!(work.execute_checked(3, &reporter).unwrap(), 3 * expected);
+        for (from, to) in [
+            (r#""page":1"#, r#""page":2"#),
+            (r#""total":64"#, r#""total":63"#),
+        ] {
+            work.serialized = serde_json::to_string(&work.document)
+                .unwrap()
+                .replacen(from, to, 1);
+            assert!(matches!(
+                work.execute_checked(1, &reporter),
+                Err(ModuleError::Workload(ref message)) if message.contains("record count")
+            ));
+        }
     }
 
     #[test]
