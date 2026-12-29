@@ -2,11 +2,11 @@
 
 ## 2026-12-29 | CPU baseline reset
 
-- The pending RC3 now uses `cpu.mixed@2.0.0`. A matching agent version
-  alone cannot identify the allocation policy. Check the executable hash
+- The pending RC3 now uses `cpu.mixed@3.0.0`. A matching agent version
+  alone cannot identify the JSON workload. Check the executable hash
   and `doctor --json` module versions before starting a fresh series.
 - See the [JSON allocation experiment](experiments/2026-12-29-json-allocation.md).
-  Preserve the 1.x results and keep private traces out of the repository.
+  Preserve 1.x and 2.x results and keep private traces out of the repository.
 
 ## 2026-12-28 | 0.3.0-rc.3 under review
 
@@ -56,7 +56,7 @@ qualification. No reference calibration or public ranking is claimed.
 - `dbs/0.2.0-dev` remains provisional. Keep the six historical
   [signed originals](../corpus/2026-08/) unmodified. Verify them under
   their original model before inspecting any alternative weights.
-- The current CPU and memory study uses `cpu.mixed@1.2.1` and
+- The initial CPU and memory study used `cpu.mixed@1.2.1` and
   `memory.bandwidth@4.0.0`. Use the [offline study](FIELD-STUDY.md) for
   five separate physical hosts. Record workload versions and comparability
   fingerprints. Never mix the old first-touch variants or a diagnostic

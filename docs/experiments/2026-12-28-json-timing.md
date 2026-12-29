@@ -7,13 +7,14 @@ thread, spends more elapsed time outside that clock, or both. It reuses
 with the same deterministic 64-record input. It runs independently of the
 agent. Its output is unsigned, carries no score and cannot qualify a host.
 
-The current trace (`darcbench.json-timing/2`) uses `cpu.mixed` 2.0.0.
+The current trace (`darcbench.json-timing/2`) uses `cpu.mixed` 3.0.0.
 Each operation allocates a fresh output buffer sized from the reference,
 serialises the full document and parses the reference. The memory readings
 help detect renewed page faults and resident growth such as those seen
 when the old output buffer repeatedly doubled under Zig's SmpAllocator.
 The analyser accepts historical `/1` traces only with `cpu.mixed` 1.2.1
-and omits memory summaries for them. Keep the two series separate.
+and omits memory summaries for them. Historical `/2` traces can also carry
+CPU 2.0.0. Each trace must use one version. Keep the results separate.
 
 ## Run on a dedicated lab machine
 

@@ -22,8 +22,9 @@ from typing import NamedTuple
 VERSION = "0.3.0-rc.3"
 MODEL = "dbs/0.3.0-dev"
 SCHEMA = "darcbench.field/2"
-WORKLOADS = {"cpu.mixed": ("2.0.0", 10), "memory.bandwidth": ("4.0.0", 13)}
+WORKLOADS = {"cpu.mixed": ("3.0.0", 10), "memory.bandwidth": ("4.0.0", 13)}
 MODULE_VERSIONS = {name: version for name, (version, _) in WORKLOADS.items()}
+EXPECTED_MODULES = " and ".join(f"{name}@{version}" for name, version in MODULE_VERSIONS.items())
 PLAN = ["--profile", "standard", "--modules", ",".join(WORKLOADS)]
 SHAPE = ("single_bytes", "multi_bytes_per_thread", "cache_bytes", "peak_alloc_bytes")
 ATTEMPTS = 5
@@ -98,7 +99,8 @@ def admit(inspect, doctor, baseline):
             "Wrong distribution")
     require(doctor["profile"] == "custom" and doctor["workload_profile"] == "standard"
             and doctor["modules"] == list(WORKLOADS), "Wrong study plan")
-    require(doctor.get("module_versions") == MODULE_VERSIONS, "Wrong workload versions")
+    require(doctor.get("module_versions") == MODULE_VERSIONS,
+            f"Wrong workload versions in doctor. Expected {EXPECTED_MODULES}")
     check_preflight(doctor["preflight"])
     workers = doctor["effective_cpus"]
     require(0 < workers == doctor["worker_limit"] == doctor["affinity_cpus"]
@@ -504,7 +506,7 @@ def analyse(bundle, doctor, expected_hash, target):
             and scores["total_is_standard"] is False, "Unexpected score model or status")
     expected = [{"id": k, "version": v} for k, v in MODULE_VERSIONS.items()]
     require(run["modules"] == expected == [m["module"] for m in bundle["modules"]],
-            "Wrong workloads or versions")
+            f"Wrong workloads or versions in bundle. Expected {EXPECTED_MODULES}")
     metrics, comparability, flags = {}, [], {}
     for module in bundle["modules"]:
         name, context = module["module"]["id"], module["context"]

@@ -453,7 +453,7 @@ pub(crate) fn comparison_coverage(
 /// Older and unrecognised versions have no complete comparison contract.
 pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'static str]> {
     let keys: &[&str] = match (id, version) {
-        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0") => {
+        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0") => {
             const KEYS: &[&str] = &[
                 "module.version",
                 "platform.architecture",
@@ -463,7 +463,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 "isa_dispatch",
             ];
             match version {
-                "1.2.1" | "2.0.0" => KEYS,
+                "1.2.1" | "2.0.0" | "3.0.0" => KEYS,
                 "1.2.0" => &KEYS[..5],
                 _ => &KEYS[..4],
             }
@@ -980,7 +980,7 @@ fn check(
             });
         }
         let io_evidence = match (id, version) {
-            ("cpu.mixed", "1.1.0" | "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0") => {
+            ("cpu.mixed", "1.1.0" | "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0") => {
                 check_sampling(module, module_index, profile, workload_profile)?;
                 check_cpu_work(module, module_index)?;
                 Ok(())
@@ -1905,7 +1905,8 @@ fn close_positive(rate: f64, expected: f64) -> bool {
         && (rate - expected).abs() <= 1e-12 * expected
 }
 
-/// The v1 CPU workload defines a fixed amount of work per iteration.
+/// CPU v1 through v3 credit the same units per iteration. The JSON
+/// implementation changes across majors, so their baselines stay separate.
 /// Recover each rate independently, including warm-ups, using the measured
 /// common window. This checks arithmetic, not whether the work actually ran.
 fn check_cpu_work(module: &ModuleResult, module_index: usize) -> Result<(), InconsistentMetric> {
@@ -1941,7 +1942,7 @@ fn check_cpu_work(module: &ModuleResult, module_index: usize) -> Result<(), Inco
 
     if matches!(
         module.module.version.as_str(),
-        "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0"
+        "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0"
     ) && context.get("timing").and_then(|v| v.as_str())
         != Some("wall_clock_including_worker_launch_and_join")
     {
@@ -2330,7 +2331,7 @@ pub(crate) mod contract_tests {
     fn confirmed_fixture(id: &str) -> ModuleResult {
         let mut m = frozen_fixture(id);
         let (version, suffix) = if id == "cpu.mixed" {
-            ("2.0.0", "iterations")
+            ("3.0.0", "iterations")
         } else {
             ("3.1.1", "passes")
         };
@@ -2357,6 +2358,15 @@ pub(crate) mod contract_tests {
         }
         m.context.insert("calibration_probes".into(), traces);
         m
+    }
+
+    /// The three JSON baselines have the same signed evidence layout.
+    pub(crate) fn cpu_fixture(version: &str) -> ModuleResult {
+        let mut cpu = confirmed_fixture("cpu.mixed");
+        cpu.module.version = version.into();
+        cpu.context
+            .insert("workload_version".into(), version.into());
+        cpu
     }
 
     pub(crate) fn fixture(id: &str) -> ModuleResult {
@@ -2529,8 +2539,14 @@ pub(crate) mod contract_tests {
 
     #[test]
     fn current_dispatch_requires_all_signed_runtime_flags_with_boolean_values() {
-        let b = super::io_tests::quick_bundle(confirmed_fixture("cpu.mixed"));
-        check_bundle(&b, None).unwrap();
+        for version in ["1.2.1", "2.0.0", "3.0.0"] {
+            check_cpu_dispatch(version);
+        }
+    }
+
+    fn check_cpu_dispatch(version: &str) {
+        let b = super::io_tests::quick_bundle(cpu_fixture(version));
+        assert!(check_bundle(&b, None).unwrap().all_contracts_checked());
         for invalid in [json!(1), json!(null), json!("enabled")] {
             let mut m = b.clone();
             m.modules[0].context["isa_dispatch"]["avx2"] = invalid;
@@ -2549,6 +2565,30 @@ pub(crate) mod contract_tests {
             check_bundle(&m, None).unwrap_err().field,
             "context.isa_dispatch"
         );
+    }
+
+    #[test]
+    fn cpu_json_baselines_require_the_same_timing_and_calibration_evidence() {
+        for version in ["1.2.1", "2.0.0", "3.0.0"] {
+            let cpu = cpu_fixture(version);
+            assert!(inspect(&cpu).unwrap().all_contracts_checked());
+            for field in ["timing", "target_rep_ms", "calibration_probes"] {
+                let mut bad = cpu.clone();
+                bad.context.remove(field);
+                assert_eq!(
+                    inspect(&bad).unwrap_err().field,
+                    format!("context.{field}"),
+                    "{version}"
+                );
+            }
+            let mut bad = cpu;
+            bad.context["calibration_probes"]["json_roundtrip.multi"][0]["iterations"] = json!(2);
+            assert_eq!(
+                inspect(&bad).unwrap_err().field,
+                "context.calibration_probes",
+                "{version}"
+            );
+        }
     }
 
     #[test]

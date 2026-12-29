@@ -26,7 +26,7 @@ enum Source {
 
 fn source(m: &ModuleResult) -> Option<Source> {
     Some(match (m.module.id.as_str(), m.module.version.as_str()) {
-        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0") => {
+        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0") => {
             Source::Kernel(Kernel::Cpu)
         }
         ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => {
@@ -431,7 +431,12 @@ mod tests {
 
     #[test]
     fn only_a_fixed_worker_plan_proves_the_per_worker_batch_after_cancellation() {
-        for id in ["cpu.mixed", "memory.bandwidth"] {
+        for (id, version) in [
+            ("cpu.mixed", "1.2.1"),
+            ("cpu.mixed", "2.0.0"),
+            ("cpu.mixed", "3.0.0"),
+            ("memory.bandwidth", "3.1.2"),
+        ] {
             let mut m = crate::evidence::tests::quick_fixture(id);
             let mut events = direct_events(&m);
             m.metrics.clear();
@@ -446,7 +451,7 @@ mod tests {
                 matches_attempt(m, Profile::Quick, workers, &events[..7])
             };
             assert!(accepts(&m, 2));
-            m.module.version = if id == "cpu.mixed" { "1.2.1" } else { "3.1.2" }.into();
+            m.module.version = version.into();
             assert!(!accepts(&m, 2));
             assert!(accepts(&m, 3));
         }

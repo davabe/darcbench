@@ -63,7 +63,7 @@ PostgreSQL also retains the underlying scheduled transactions in context.
 
 | Workload | Version | Policy | Safety class | Space | Metrics | Bound |
 |---|---|---|---|---:|---:|---:|
-| [`cpu.mixed`](../benchmarks/cpu/cpu.mixed.json) | 2.0.0 | Adaptive | `compute_intensive` | 0 | 10 | 0.15 |
+| [`cpu.mixed`](../benchmarks/cpu/cpu.mixed.json) | 3.0.0 | Adaptive | `compute_intensive` | 0 | 10 | 0.15 |
 | [`memory.bandwidth`](../benchmarks/memory/memory.bandwidth.json) | 4.0.0 | Adaptive | `compute_intensive` | 0 | 13 | 0.15 |
 | [`storage.mixed`](../benchmarks/storage/storage.mixed.json) | 3.1.3 | Profiled | `writes_temporary_files` | 2 GiB | 10 | 0.20 |
 | [`network.transfer`](../benchmarks/network/network.transfer.json) | 4.0.1 | Profiled | `uses_network` | 0 | 7 | 0.30 |
@@ -239,13 +239,14 @@ Version 1.1.0 introduced the adaptive schedule and 1.1.2 recorded the
 worker selection policy. Version 1.2.0 confirms calibration probes and retains the
 five workload definitions and both thread shapes. Version 1.2.1 also
 binds the runtime feature map to the fingerprint. Version 2.0.0 changes
-the timed allocation of the JSON output in both shapes. The compiled manifest
-exposes the following subset of fields.
+the timed allocation of the JSON output in both shapes. Version 3.0.0
+uses a typed document and borrows strings when decoding. The compiled
+manifest exposes the following subset of fields.
 
 ```json
 {
   "id": "cpu.mixed",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "repetition_policy": "adaptive_cpu_memory",
   "safety_class": "compute_intensive",
   "dependencies": [],

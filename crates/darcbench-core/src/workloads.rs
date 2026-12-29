@@ -293,12 +293,79 @@ impl Workload for CompressDeflate {
 // json_roundtrip
 // --------------------------------------------------------------------------
 
-/// Serialise then parse a realistic API document. Every JSON API, every
-/// server-rendered page fetching structured data, and every log pipeline pays
-/// this cost.
+// Declaration order follows the original JSON object's sorted keys.
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Attributes<T> {
+    rating: f64,
+    warehouse: T,
+    weight_g: u64,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Product<T> {
+    attributes: Attributes<T>,
+    id: usize,
+    in_stock: bool,
+    price_cents: u64,
+    sku: T,
+    tags: [T; 3],
+    title: T,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Page<T> {
+    page: usize,
+    #[serde(
+        deserialize_with = "read_products",
+        bound(deserialize = "T: serde::Deserialize<'de>")
+    )]
+    records: Vec<Product<T>>,
+    total: usize,
+}
+
+// An unbounded Vec grows through several size classes. Allocate one
+// contiguous set of records and require the exact corpus length.
+fn read_products<'de, T, D>(input: D) -> Result<Vec<Product<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    struct Records<T>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for Records<T> {
+        type Value = Vec<Product<T>>;
+
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(fmt, "exactly {} product records", JsonRoundtrip::RECORDS)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut rows = Vec::with_capacity(JsonRoundtrip::RECORDS);
+            for i in 0..JsonRoundtrip::RECORDS {
+                rows.push(
+                    seq.next_element()?
+                        .ok_or_else(|| serde::de::Error::invalid_length(i, &self))?,
+                );
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::invalid_length(rows.len() + 1, &self));
+            }
+            Ok(rows)
+        }
+    }
+    input.deserialize_seq(Records(std::marker::PhantomData))
+}
+
+/// Serialise an owned API page and deserialise its full schema, borrowing
+/// strings from the independent reference document.
 #[derive(Debug)]
 pub struct JsonRoundtrip {
-    document: serde_json::Value,
+    document: Page<String>,
     serialized: String,
 }
 
@@ -307,24 +374,26 @@ impl JsonRoundtrip {
 
     pub fn new() -> Self {
         let mut rng = SplitMix64::new(CORPUS_SEED ^ 0x7777);
-        let records: Vec<serde_json::Value> = (0..Self::RECORDS)
-            .map(|i| {
-                serde_json::json!({
-                    "id": i,
-                    "sku": format!("SKU-{:08X}", rng.next_u64() & 0xFFFF_FFFF),
-                    "title": "Deterministic product record for benchmark corpus",
-                    "price_cents": rng.next_u64() % 100_000,
-                    "in_stock": rng.next_u64().is_multiple_of(2),
-                    "tags": ["hosting", "server", "benchmark"],
-                    "attributes": {
-                        "weight_g": rng.next_u64() % 5_000,
-                        "rating": (rng.next_u64() % 500) as f64 / 100.0,
-                        "warehouse": format!("eu-{}", rng.next_u64() % 8),
-                    }
-                })
+        let records = (0..Self::RECORDS)
+            .map(|id| Product {
+                id,
+                sku: format!("SKU-{:08X}", rng.next_u64() & 0xFFFF_FFFF),
+                title: "Deterministic product record for benchmark corpus".to_owned(),
+                price_cents: rng.next_u64() % 100_000,
+                in_stock: rng.next_u64().is_multiple_of(2),
+                tags: ["hosting", "server", "benchmark"].map(String::from),
+                attributes: Attributes {
+                    weight_g: rng.next_u64() % 5_000,
+                    rating: (rng.next_u64() % 500) as f64 / 100.0,
+                    warehouse: format!("eu-{}", rng.next_u64() % 8),
+                },
             })
             .collect();
-        let document = serde_json::json!({ "records": records, "page": 1, "total": Self::RECORDS });
+        let document = Page {
+            records,
+            page: 1,
+            total: Self::RECORDS,
+        };
         let serialized = serde_json::to_string(&document).unwrap_or_default();
         Self {
             document,
@@ -386,9 +455,9 @@ impl Workload for JsonRoundtrip {
         for step in checked_iterations(iterations, reporter) {
             step?;
             let text = self.encode()?;
-            let value = serde_json::from_str::<serde_json::Value>(black_box(&self.serialized))
+            let value = serde_json::from_str::<Page<&str>>(black_box(&self.serialized))
                 .map_err(|e| ModuleError::Workload(format!("JSON parsing failed: {e}")))?;
-            if black_box(&value)["total"].as_u64() != Some(Self::RECORDS as u64) {
+            if black_box(&value).total != Self::RECORDS || value.page != 1 {
                 return Err(ModuleError::Workload("unexpected JSON record count".into()));
             }
             acc = acc
@@ -621,6 +690,51 @@ mod tests {
     }
 
     #[test]
+    fn json_bytes_and_borrowed_records_match_the_reference() {
+        let work = JsonRoundtrip::new();
+        let bytes = work.encode().unwrap();
+        // Independent vector from the original deterministic Value tree.
+        assert_eq!(bytes.len(), 14_819);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            "1dbf767a45557b5ebd095d68f2176ab7ead2742ce270d938646fbf6b05891e47"
+        );
+        let decoded: Page<&str> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.records.len(), JsonRoundtrip::RECORDS);
+        assert_eq!(decoded.records.capacity(), JsonRoundtrip::RECORDS);
+        for row in &decoded.records {
+            for text in [row.sku, row.title, row.attributes.warehouse]
+                .into_iter()
+                .chain(row.tags)
+            {
+                assert!(bytes.as_ptr_range().contains(&text.as_ptr()));
+            }
+        }
+        assert_eq!(serde_json::to_vec(&decoded).unwrap(), bytes);
+    }
+
+    #[test]
+    fn json_rejects_incomplete_or_extra_work_even_with_correct_total() {
+        let mut work = JsonRoundtrip::new();
+        let last = work.document.records.pop().unwrap();
+        let short = serde_json::to_string(&work.document).unwrap();
+        assert!(serde_json::from_str::<Page<&str>>(&short).is_err());
+        work.document.records.push(last);
+        work.document
+            .records
+            .push(JsonRoundtrip::new().document.records.pop().unwrap());
+        let long = serde_json::to_string(&work.document).unwrap();
+        assert!(serde_json::from_str::<Page<&str>>(&long).is_err());
+        // Keep reference length intact so this exercises decoding.
+        let mut bad = JsonRoundtrip::new();
+        bad.serialized = bad.serialized.replacen("price_cents", "wrong_field", 1);
+        assert!(matches!(
+            bad.execute_checked(1, &NullReporter::default()),
+            Err(ModuleError::Workload(ref message)) if message.contains("parsing failed")
+        ));
+    }
+
+    #[test]
     fn json_output_is_exactly_sized_and_fully_rewritten() {
         let mut work = JsonRoundtrip::new();
         let expected = work.serialized.clone();
@@ -631,9 +745,10 @@ mod tests {
         assert_eq!(bytes, expected.as_bytes());
         assert_eq!(bytes.capacity(), expected.len());
         // Output size must follow the document rather than a hard-coded size.
-        work.document = serde_json::json!({"test": "ñ"});
+        work.document.records[0].title = "ñ".to_owned();
         work.serialized = serde_json::to_string(&work.document).unwrap();
         let small = work.encode().unwrap();
+        assert_ne!(small.len(), expected.len());
         assert_eq!(small, work.serialized.as_bytes());
         assert_eq!(small.capacity(), small.len());
     }

@@ -1,6 +1,6 @@
 # CPU and memory field study
 
-This is the offline field protocol for 0.3.0-rc.3 with `cpu.mixed@2.0.0`
+This is the offline field protocol for 0.3.0-rc.3 with `cpu.mixed@3.0.0`
 and `memory.bandwidth@4.0.0`. Use one copy of the
 tested Linux package on **at least five distinct dedicated physical hosts**.
 A coordinator assigns one alias per chassis and keeps that mapping private.
@@ -23,9 +23,16 @@ revision. The model remains `dbs/0.3.0-dev` and uncalibrated.
 
 0.3.0-rc.1 requires package, die or CPU thermal-zone telemetry. 0.3.0-rc.2
 adds an experimental Intel core-only path and reads AMD processors that
-expose only a control temperature. RC3 changes the scoring model. Start a new series with the new build and
-its matching helper. Never combine observations across these acquisition
-methods. An existing production refusal remains final for that attempt.
+expose only a control temperature. RC3 changes the scoring model. Start a
+new series with the new build and its matching helper. Never combine
+observations across these acquisition methods. An existing production
+refusal remains final for that attempt.
+
+Earlier RC3 builds used CPU 1.x or 2.0.0. CPU 3.0.0 serialises typed
+product records and parses the reference document into typed records
+with borrowed strings. This changes the work measured by both JSON
+metrics. Start five fresh runs on each host, even when the agent version
+and metric names match an earlier series.
 
 ## Before starting
 
@@ -76,11 +83,13 @@ opts=(--commit "$COMMIT" --sha256 "$AGENT_SHA256" --label "$LABEL")
 python3 -I field-study.py "${opts[@]}" --output ../preview
 ```
 
-Earlier RC3 development builds used CPU 1.x. The JSON allocation change
-requires a fresh series. The helper checks the `module_versions` object in
-`doctor --json` against the selected contracts before running a workload.
-The `darcbench.field/2` report records these versions for the plan and
-each verified run. Retain the matching executable hash and helper.
+Before each attempt, the helper checks that `module_versions` in
+`doctor --json` lists exactly `cpu.mixed@3.0.0` and
+`memory.bandwidth@4.0.0`. A missing or mismatched version stops collection
+before any workload starts. The helper checks the signed plan and module
+results again after verification. The `darcbench.field/2` report records
+versions for the plan and each verified run. Retain the matching executable
+hash and helper.
 
 Review `../preview/attempt-01/{inspect,doctor}.json`, the terminal warnings
 and the readiness conditions. Confirm the exact module list, zero workload
@@ -211,9 +220,14 @@ From the matching source checkout, after verifying a complete series, run
 python3 -I scripts/study-field-timing.py --review /private/path/measurements/report.json
 ```
 
-The offline reader labels historical `darcbench.field/1` reports as
-archival. Those summaries lack the version map. Keep them separate and
-rely on the original signed bundles for their workload versions.
+Both offline analyses require the version map in every `darcbench.field/2`
+run to match the report plan. They accept a complete CPU 2.0.0 and memory
+4.0.0 series for archival review only. The terminal labels it `Archive only`
+and the simulation sets `archive_only` to true while retaining the recorded
+versions. The same archive label applies to `darcbench.field/1` reports.
+Their summaries lack the version map, so the simulation returns null for
+`module_versions`. Check the original signed bundles for those versions.
+Keep each series separate.
 
 The table sorts metrics by CV across the five run medians. `Shift` is the
 largest possible percentage change to an individual run median if one
@@ -262,4 +276,6 @@ calibration policy and scoring anchors untouched.
 
 For a separate fixed-work experiment on a variable JSON single-thread
 series, see [JSON wall and thread timing](experiments/2026-12-28-json-timing.md).
+The `darcbench.json-timing/2` format covers both CPU 2.0.0 and 3.0.0.
+Each trace must use one workload version throughout, including warm-ups.
 Keep those private lab traces separate from field attempts.

@@ -18,7 +18,8 @@ timing = runpy.run_path(str(Path(__file__).with_name("study-field-timing.py")))
 Stop = kit["Stop"]
 TARGET = "x86_64-unknown-linux-musl"
 HASH = "f" * 64
-VERSIONS = {"cpu.mixed": "2.0.0", "memory.bandwidth": "4.0.0"}
+VERSIONS = {"cpu.mixed": "3.0.0", "memory.bandwidth": "4.0.0"}
+ARCHIVED = {**VERSIONS, "cpu.mixed": "2.0.0"}
 STALE = {**VERSIONS, "cpu.mixed": "1.2.1"}
 
 
@@ -79,20 +80,36 @@ class FieldStudy(unittest.TestCase):
             self.assertRaises(ValueError, propose, 2, warmups)
 
     @staticmethod
-    def timing_report():
+    def timing_report(versions=VERSIONS):
         metrics = {f"{name}.m{i}": dict(observation(7), work_per_rep=100)
                    for name, (_, n) in kit["WORKLOADS"].items() for i in range(n)}
-        runs = [{"metrics": copy.deepcopy(metrics), "module_versions": VERSIONS.copy()} for _ in range(5)]
+        runs = [{"metrics": copy.deepcopy(metrics), "module_versions": versions.copy()} for _ in range(5)]
         for run in runs:
             run["metrics"]["cpu.mixed.m0"].update(duration_ms=310)
         return dict(schema="darcbench.field/2", version=kit["VERSION"], mode="collect",
-                    module_versions=VERSIONS.copy(),
+                    module_versions=versions.copy(),
                     status="complete", runs=runs, summary=kit["summarise"](runs))
+
+    def test_versioned_reports_require_one_supported_plan_across_all_attempts(self):
+        for versions, other in ((VERSIONS, ARCHIVED), (ARCHIVED, VERSIONS)):
+            with self.subTest(versions=versions):
+                report = self.timing_report(versions)
+                result = timing["study"](report)
+                self.assertEqual(result["module_versions"], versions)
+                self.assertIs(result["archive_only"], versions == ARCHIVED)
+                review = timing["review"](report)
+                self.assertIn("cpu.mixed@" + versions["cpu.mixed"], review)
+                self.assertEqual("Archive only" in review, versions == ARCHIVED)
+                for item in (report, report["runs"][-1]):
+                    with patch.dict(item, module_versions=other):
+                        for action in ("study", "review"):
+                            self.assertRaisesRegex(ValueError, "differ from the report plan",
+                                                   timing[action], report)
+        for versions in ({**ARCHIVED, "memory.bandwidth": "3.0.0"}, {**VERSIONS, "cpu.mixed": "3.0.1"}):
+            self.assertRaisesRegex(ValueError, "unsupported", timing["study"], self.timing_report(versions))
 
     def test_review_separates_unversioned_archives_from_current_measurements(self):
         report = self.timing_report()
-        self.assertEqual(timing["study"](report)["module_versions"], VERSIONS)
-        self.assertIn("cpu.mixed@2.0.0", timing["review"](report))
 
         def rejected():
             for action in ("study", "review"):
@@ -115,6 +132,7 @@ class FieldStudy(unittest.TestCase):
         for run in report["runs"]:
             del run["module_versions"]
         self.assertIsNone(timing["study"](report)["module_versions"])
+        self.assertIs(timing["study"](report)["archive_only"], True)
         self.assertIn("Archive only", timing["review"](report))
         report["schema"] = "darcbench.field/2"
         rejected()
@@ -240,8 +258,8 @@ class FieldStudy(unittest.TestCase):
 
     def test_versions_are_required_before_any_load(self):
         inspect, doctor = readiness()
-        for versions in (STALE, {"cpu.mixed": "2.0.0"}, {**VERSIONS, "other": "1.0.0"}):
-            with self.subTest(versions=versions), self.assertRaisesRegex(Stop, "workload versions"):
+        for versions in (ARCHIVED, STALE, {"cpu.mixed": "3.0.0"}, {**VERSIONS, "other": "1.0.0"}):
+            with self.subTest(versions=versions), self.assertRaisesRegex(Stop, "doctor.*cpu.mixed@3.0.0"):
                 kit["admit"](inspect, dict(doctor, module_versions=versions), None)
         del doctor["module_versions"]
         self.assertRaisesRegex(Stop, "workload versions", kit["admit"], inspect, doctor, None)
@@ -630,9 +648,10 @@ class FieldStudy(unittest.TestCase):
         self.assertEqual(len(result["metrics"]), 23)
         self.assertEqual(result["module_versions"], VERSIONS)
         # Even a consistent older plan and result from the same RC are ineligible.
-        with patch.dict(modules[0]["module"], version=STALE["cpu.mixed"]):
-            with self.assertRaisesRegex(Stop, "Wrong workloads"):
-                kit["analyse"](bundle, doctor, HASH, TARGET)
+        for versions in (ARCHIVED, STALE):
+            with patch.dict(modules[0]["module"], version=versions["cpu.mixed"]):
+                with self.assertRaisesRegex(Stop, "bundle.*cpu.mixed@3.0.0"):
+                    kit["analyse"](bundle, doctor, HASH, TARGET)
         self.assertRaises(Stop, kit["analyse"], bundle, doctor, "e" * 64, TARGET)
         self.assertRaises(Stop, kit["analyse"], bundle, doctor, HASH, "other")
         with patch.dict(modules[1]["context"], cache_domains=None):

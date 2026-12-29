@@ -120,6 +120,7 @@ class Calibration(unittest.TestCase):
             lambda b, r: b["run"].update(environment_digest="other"),
             lambda b, r: b["run"].update(profile="custom"),
             lambda b, r: next(m for m in b["run"]["modules"] if m["id"] == "cpu.mixed").update(version="1.2.1"),
+            lambda b, r: next(m for m in b["run"]["modules"] if m["id"] == "cpu.mixed").update(version="2.0.0"),
             lambda b, r: b["run"].update(started_at="2026-01-01T00:59:59Z"),
             lambda b, r: b["meta"].update(agent_build_hash="other"),
             lambda b, r: b["scores"].update(scoring_model="dbs/0.2.0-dev"),

@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "cpu.mixed",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "title": "Mixed CPU workloads",
   "purpose": "Measure per-core and aggregate CPU performance across hashing, compression, serialisation, integer and floating-point work representative of web server duty.",
   "category": "compute",

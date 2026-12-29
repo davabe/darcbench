@@ -17,7 +17,7 @@ def fixture(legacy=False):
                 t.update(thread_cpu_ns=90_000_000, migrations=0)
             t.update(wall_ns=ms * 10**6, window_ns=(ms + (arm == "B")) * 10**6)
             records.append(dict(schema="darcbench.json-timing/1" if legacy else "darcbench.json-timing/2",
-                                version="1.2.1" if legacy else "2.0.0",
+                                version="1.2.1" if legacy else "3.0.0",
                                 batch=batch, index=index, arm=arm, operations=2048,
                                 warmup=index < 2, timing=t, peak_c=50, margin_c=45))
             if not legacy:
@@ -35,7 +35,7 @@ class Timing(unittest.TestCase):
         rows[14]["rss_start_kib"] = 7000
         rows[17]["rss_end_kib"] = 4000
         result = lab["analyse"](rows)
-        self.assertEqual(result["version"], "2.0.0")
+        self.assertEqual(result["version"], "3.0.0")
         self.assertEqual(result["batches"][0]["memory"], dict(
             missing_minor_faults=0, minor_faults_per_operation=0,
             rss_change_kib=0, max_sampled_rss_kib=4096))
@@ -57,11 +57,26 @@ class Timing(unittest.TestCase):
         self.assertRaises(ValueError, lab["analyse"], rows)
         old[9]["minor_faults"] = 0
         self.assertRaises(ValueError, lab["analyse"], old)
-        for legacy, wrong_version in [(True, "2.0.0"), (False, "1.2.1")]:
+        for legacy, wrong_version in [(True, "2.0.0"), (True, "3.0.0"), (False, "1.2.1"), (False, "3.0.1")]:
             rows = fixture(legacy=legacy)
             for row in rows[:-1]:
                 row["version"] = wrong_version
             self.assertRaises(ValueError, lab["analyse"], rows)
+
+    def test_same_trace_format_preserves_each_workload_and_refuses_mixing(self):
+        for version, other in (("2.0.0", "3.0.0"), ("3.0.0", "2.0.0")):
+            rows = fixture()
+            for row in rows[:-1]:
+                row["version"] = version
+            result = lab["analyse"](rows)
+            self.assertEqual(result["schema"], "darcbench.json-timing/2")
+            self.assertEqual(result["version"], version)
+            self.assertTrue(all("memory" in batch for batch in result["batches"]))
+            for index in (0, 9, -2):
+                with self.subTest(version=version, index=index):
+                    rows[index]["version"] = other
+                    self.assertRaisesRegex(ValueError, "one schema and CPU workload version", lab["analyse"], rows)
+                    rows[index]["version"] = version
 
     def test_reject_unsafe_rss_and_malformed_faults_even_in_warmups(self):
         for change in (dict(rss_start_kib=0), dict(rss_end_kib=None), dict(rss_end_kib=True),

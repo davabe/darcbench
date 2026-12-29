@@ -13,8 +13,13 @@ import runpy
 import statistics
 
 kit = runpy.run_path(str(Path(__file__).with_name("field-study.py")))
+ARCHIVED_PLAN = {"cpu.mixed": "2.0.0", "memory.bandwidth": "4.0.0"}
 TARGET = kit["TARGET_MS"]
 LIMIT = 1 << 24  # darcbench-core/src/harness.rs MAX_CALIBRATION_ITERATIONS
+
+
+class VersionMismatch(ValueError):
+    """Fixed diagnostic safe to display without echoing private report fields."""
 
 
 def positive(value):
@@ -65,13 +70,16 @@ def checked_runs(report):
             or len(report["runs"]) != kit["ATTEMPTS"]):
         raise ValueError("Expected a complete field series")
     runs = report["runs"]
-    # The agent version alone cannot distinguish the two RC3 workload plans.
+    # Multiple RC3 workload plans share a report schema and metric counts.
     if report["schema"] == kit["SCHEMA"]:
-        if any(item.get("module_versions") != kit["MODULE_VERSIONS"] for item in [report, *runs]):
-            raise ValueError("Unexpected field workload versions")
+        versions = report.get("module_versions")
+        if versions not in (kit["MODULE_VERSIONS"], ARCHIVED_PLAN):
+            raise VersionMismatch("Missing or unsupported field workload versions")
+        if any(run.get("module_versions") != versions for run in runs):
+            raise VersionMismatch("Field run workload versions differ from the report plan")
     elif report["schema"] == "darcbench.field/1":
         if any("module_versions" in item for item in [report, *runs]):
-            raise ValueError("Mixed field report formats")
+            raise VersionMismatch("Mixed field report formats")
     else:
         raise ValueError("Unexpected field report schema")
     keys = runs[0]["metrics"].keys()
@@ -95,7 +103,8 @@ def checked_runs(report):
 
 def study(report):
     runs, groups = checked_runs(report)
-    results = {"module_versions": report.get("module_versions")}
+    versions = report.get("module_versions")
+    results = {"module_versions": versions, "archive_only": versions != kit["MODULE_VERSIONS"]}
     for name, subset in groups.items():
         results[name] = sensitivity([run["metrics"][key] for run in runs for key in subset])
     results["all"] = sensitivity([item for run in runs for item in run["metrics"].values()])
@@ -125,7 +134,9 @@ def review(report):
                      shifts.index(worst) + 1, summary["extensions"]))
     versions = report.get("module_versions")
     plan = (" | ".join(f"{name}@{versions[name]}" for name in kit["WORKLOADS"])
-            if versions else "Archive only | workload versions unrecorded")
+            if versions else "workload versions unrecorded")
+    if versions != kit["MODULE_VERSIONS"]:
+        plan = "Archive only | " + plan
     lines = ["Private field review | five runs | unsigned | uncalibrated", plan,
              "CV across run medians. Shift is the largest possible median change",
              "after replacing one measured value at fixed n. Run identifies that attempt.",
@@ -145,6 +156,8 @@ if __name__ == "__main__":
     try:
         report = json.loads(args.report.read_bytes())
         print(review(report) if args.review else json.dumps(study(report), indent=2, allow_nan=False))
+    except VersionMismatch as exc:
+        parser.error(str(exc))
     except (KeyError, ValueError, TypeError, AttributeError, OSError, ArithmeticError, kit["Stop"]):
         field = "median replacement bounds" if args.review else "warm-up durations"
         parser.error(f"Need one complete report with consistent workload versions, matching summaries and {field}")

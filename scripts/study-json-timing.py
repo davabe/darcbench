@@ -10,10 +10,14 @@ ORDER = "ABBABAAB"
 COUNTERS = ("thread_cpu_ns", "voluntary", "involuntary", "migrations", "start_khz", "end_khz")
 LEGACY = "darcbench.json-timing/1"
 CURRENT = "darcbench.json-timing/2"
-VERSIONS = {LEGACY: "1.2.1", CURRENT: "2.0.0"}
+VERSIONS = {LEGACY: ("1.2.1",), CURRENT: ("2.0.0", "3.0.0")}
 MEMORY = {"rss_start_kib", "rss_end_kib", "minor_faults"}
 RSS_LIMIT_KIB = 256 << 10
 GROWTH_LIMIT_KIB = 128 << 10
+
+
+class VersionMismatch(ValueError):
+    """Fixed diagnostic safe to display without echoing private trace fields."""
 
 
 def require(ok):
@@ -26,7 +30,9 @@ def validate(records):
             and records[-1]["complete"] is True)
     require(type(records[0]) is dict)
     schema = records[0].get("schema")
-    require(type(schema) is str and schema in VERSIONS)
+    version = records[0].get("version")
+    if type(schema) is not str or version not in VERSIONS.get(schema, ()):
+        raise VersionMismatch("Unsupported JSON timing schema or CPU workload version")
     fields = {"schema", "version", "batch", "index", "arm", "warmup", "operations",
               "peak_c", "margin_c", "timing"}
     if schema == CURRENT:
@@ -36,9 +42,10 @@ def validate(records):
     for n, record in enumerate(records[:-1]):
         batch, index = divmod(n, 9)
         arm = ORDER[batch]
-        require(set(record) == fields and record["schema"] == schema
-                and record["version"] == VERSIONS[schema]
-                and type(record["batch"]) is int and record["batch"] == batch
+        require(type(record) is dict and set(record) == fields)
+        if record["schema"] != schema or record["version"] != version:
+            raise VersionMismatch("JSON timing records must all use one schema and CPU workload version")
+        require(type(record["batch"]) is int and record["batch"] == batch
                 and type(record["index"]) is int and record["index"] == index
                 and record["arm"] == arm and record["warmup"] is (index < 2)
                 and type(record["operations"]) is int and record["operations"] == 2048)
@@ -123,7 +130,7 @@ def analyse(records):
     for i in range(0, len(batches), 2):
         a, b = sorted(batches[i:i+2], key=lambda row: row["arm"])
         pairs.append({key: b[key] / a[key] - 1 for key in ("median_wall_ms", "median_window_ms")})
-    return dict(schema=schema, version=VERSIONS[schema], batches=batches,
+    return dict(schema=schema, version=records[0]["version"], batches=batches,
                 paired_b_over_a_minus_one=pairs)
 
 
@@ -142,5 +149,7 @@ if __name__ == "__main__":
         require(len(raw) <= 1_000_000)
         records = [json.loads(line, object_pairs_hook=unique) for line in raw.splitlines()]
         print(json.dumps(analyse(records), indent=2, allow_nan=False))
+    except VersionMismatch as exc:
+        parser.error(str(exc))
     except (ValueError, OSError, TypeError, KeyError, IndexError, RecursionError, ArithmeticError):
         parser.error("Expected one complete unmodified JSON timing trace")

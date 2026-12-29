@@ -1,8 +1,8 @@
-# JSON output allocation in cpu.mixed 2.0.0
+# JSON allocation and repeated CPU cycles
 
 ## Decision
 
-The CPU module times one new allocation for the serialised output per
+Since 2.0.0 the CPU module times one new allocation for the serialised output per
 operation, sized from the reference encoded in setup. It still writes all
 64 records and parses their pre-encoded equivalent. Both worker shapes
 use the [same implementation](../../crates/darcbench-core/src/workloads.rs).
@@ -31,6 +31,23 @@ not establish a permanent leak or explain every historical slow sample.
 Different linkers and allocation policies can behave differently even
 when they both produce a static musl executable.
 
+## Repeated cycles
+
+The 2.0.0 output fix left a distinct effect. Within a series, repetitions
+could agree closely even as later cycles in the same agent process ran at
+lower rates. In particular, one physical x86-64 host showed an increase
+in data TLB misses and L1 load misses per operation without renewed page
+faults. Other single-worker kernels remained stable. Processor event
+definitions differ between models. These observations are consistent
+with a larger spread of memory accesses across pages, but cannot identify
+the exact object or explain every shift.
+
+CPU 3.0.0 keeps the reference bytes and output policy. The input uses a
+fixed product schema. Each parse borrows string slices from the reference
+and reads every product into one pre-sized vector. The change removes
+per-key string ownership and independent map nodes from decoding. This
+changes what the workload measures. Keep all three CPU majors separate.
+
 ## Repeat the checks
 
 1. Run `cargo test --locked -p darcbench-core --lib workloads::tests::json_`.
@@ -52,6 +69,12 @@ when they both produce a static musl executable.
    other CPU kernels and background activity. Restrict external counters
    to the test process. Correlate samples with the signed event timeline.
    Process RSS includes other workloads and can miss brief peaks.
+
+5. On a dedicated idle host, check the CPU module alone with an Endurance
+   target of three minutes. Compare the first and last cycle medians and
+   retain every intermediate cycle. Review both thread shapes, the other
+   CPU kernels, thermal telemetry and memory. Repeat in a fresh process.
+   A small gap within a cycle cannot establish stability across cycles.
 
 The field protocol and [reference qualification](../CALIBRATION-RUNBOOK.md)
 are separate. Do not publish raw machine data, diagnostic traces or keys.

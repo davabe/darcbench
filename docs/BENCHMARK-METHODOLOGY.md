@@ -297,7 +297,7 @@ repeated switches. These derived diagnostics leave signed scores unchanged.
 
 ## 3. CPU
 
-[`cpu.mixed` 2.0.0](../benchmarks/cpu/cpu.mixed.json) measures five
+[`cpu.mixed` 3.0.0](../benchmarks/cpu/cpu.mixed.json) measures five
 independent kernels with a single worker and with the effective thread
 count. For each shape divide the work per iteration times iterations per
 worker times workers by elapsed seconds.
@@ -334,8 +334,17 @@ could trigger repeated page allocation under the static allocator, making
 equivalent batches run at different rates. See the
 [allocation experiment](experiments/2026-12-29-json-allocation.md).
 
-Do not pool CPU 1.x and 2.x samples or compare their computed scores
-directly. The scoring formula and provisional anchors remain unchanged.
+Version 3.0.0 retains the exact encoded bytes. The encoder uses an owned
+product page and the decoder reads all fields of the independent reference
+into 64 contiguous typed records. String slices borrow the reference. The
+fixed input has no escaped string content requiring a temporary owned copy.
+Missing, extra or mistyped fields and a different record count fail the
+operation. The decoder allocates the record vector once per operation.
+This measures a typed API path. It does not represent the allocation costs
+of constructing a general-purpose JSON tree for an unknown schema.
+
+Keep CPU 1.x, 2.x and 3.x results separate. The scoring formula and
+provisional anchors remain unchanged.
 Physical qualification of the new workload needs fresh reference runs.
 
 A common wall interval includes worker creation, launch skew, scratch

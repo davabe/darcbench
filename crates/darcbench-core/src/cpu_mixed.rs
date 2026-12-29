@@ -54,7 +54,8 @@ use crate::workloads::{cpu_workloads, Workload};
 /// Version 1.2.1 binds runtime instruction checks to comparisons.
 /// Version 2.0.0 sizes the JSON output buffer before each encoding.
 /// This changes the timed allocation policy in both worker shapes.
-pub const VERSION: &str = "2.0.0";
+/// Version 3.0.0 uses a typed API page with borrowed strings on decode.
+pub const VERSION: &str = "3.0.0";
 
 const DIRECTION: Direction = Direction::HigherIsBetter;
 
