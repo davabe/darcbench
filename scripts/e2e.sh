@@ -301,7 +301,8 @@ for mod in b['modules']:
                 assert len(times)==(3 if times[1]<c['target_rep_ms']/4 or max(times[:2])>2*min(times[:2]) else 2)
     if mid=='cpu.mixed':
         assert mod['module']['version']=='4.0.0'
-        assert c['darcbench.comparability']['facts']['module.version']==3
+        major=int(mod['module']['version'].split('.')[0])
+        assert c['darcbench.comparability']['facts']['module.version']==major
         flags=c['isa_dispatch']
         assert c['darcbench.comparability']['facts']['isa_dispatch']==flags
         arch=b['environment']['platform']['architecture']
