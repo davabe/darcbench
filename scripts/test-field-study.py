@@ -18,6 +18,8 @@ timing = runpy.run_path(str(Path(__file__).with_name("study-field-timing.py")))
 Stop = kit["Stop"]
 TARGET = "x86_64-unknown-linux-musl"
 HASH = "f" * 64
+VERSIONS = {"cpu.mixed": "2.0.0", "memory.bandwidth": "4.0.0"}
+STALE = {**VERSIONS, "cpu.mixed": "1.2.1"}
 
 
 def readiness():
@@ -34,7 +36,8 @@ def readiness():
     doctor = {
         "agent_version": kit["VERSION"], "ui_bundled": True, "scoring_model": kit["MODEL"],
         "scoring_calibrated": False, "profile": "custom", "workload_profile": "standard",
-        "modules": list(kit["WORKLOADS"]), "cpu_temp_c": 40, "cpu_critical_margin_c": 50,
+        "modules": list(VERSIONS), "module_versions": VERSIONS.copy(),
+        "cpu_temp_c": 40, "cpu_critical_margin_c": 50,
         "preflight": {"passed": True, "risk": "heavy_load", "findings": [],
                       "estimated_network_bytes": 0, "estimated_bytes_written": 0,
                       "estimated_write_volume_bytes": 0},
@@ -79,11 +82,42 @@ class FieldStudy(unittest.TestCase):
     def timing_report():
         metrics = {f"{name}.m{i}": dict(observation(7), work_per_rep=100)
                    for name, (_, n) in kit["WORKLOADS"].items() for i in range(n)}
-        runs = [{"metrics": copy.deepcopy(metrics)} for _ in range(5)]
+        runs = [{"metrics": copy.deepcopy(metrics), "module_versions": VERSIONS.copy()} for _ in range(5)]
         for run in runs:
             run["metrics"]["cpu.mixed.m0"].update(duration_ms=310)
-        return dict(schema="darcbench.field/1", version=kit["VERSION"], mode="collect",
+        return dict(schema="darcbench.field/2", version=kit["VERSION"], mode="collect",
+                    module_versions=VERSIONS.copy(),
                     status="complete", runs=runs, summary=kit["summarise"](runs))
+
+    def test_review_separates_unversioned_archives_from_current_measurements(self):
+        report = self.timing_report()
+        self.assertEqual(timing["study"](report)["module_versions"], VERSIONS)
+        self.assertIn("cpu.mixed@2.0.0", timing["review"](report))
+
+        def rejected():
+            for action in ("study", "review"):
+                self.assertRaises(ValueError, timing[action], report)
+
+        with patch.dict(report, module_versions=STALE):
+            rejected()
+        with patch.dict(report["runs"][1], module_versions=STALE):
+            rejected()
+        with patch.dict(report["runs"][0]):
+            del report["runs"][0]["module_versions"]
+            rejected()
+        for item in [report, *report["runs"]]:
+            item["module_versions"] = STALE
+        rejected()
+        report["schema"] = "darcbench.field/1"
+        rejected()
+        del report["module_versions"]
+        rejected()
+        for run in report["runs"]:
+            del run["module_versions"]
+        self.assertIsNone(timing["study"](report)["module_versions"])
+        self.assertIn("Archive only", timing["review"](report))
+        report["schema"] = "darcbench.field/2"
+        rejected()
 
     def test_projection_reports_harm_and_preserves_the_observations(self):
         report = self.timing_report()
@@ -203,6 +237,14 @@ class FieldStudy(unittest.TestCase):
         for invalid in [None, {}, {"l2": [], "last_level": []}]:
             with patch.dict(plan, cache_domains=invalid), self.assertRaisesRegex(Stop, "Cache domain coverage"):
                 kit["admit"](inspect, doctor, None)
+
+    def test_versions_are_required_before_any_load(self):
+        inspect, doctor = readiness()
+        for versions in (STALE, {"cpu.mixed": "2.0.0"}, {**VERSIONS, "other": "1.0.0"}):
+            with self.subTest(versions=versions), self.assertRaisesRegex(Stop, "workload versions"):
+                kit["admit"](inspect, dict(doctor, module_versions=versions), None)
+        del doctor["module_versions"]
+        self.assertRaisesRegex(Stop, "workload versions", kit["admit"], inspect, doctor, None)
 
     @staticmethod
     def package(root):
@@ -586,6 +628,11 @@ class FieldStudy(unittest.TestCase):
         }
         result, _ = kit["analyse"](bundle, doctor, HASH, TARGET)
         self.assertEqual(len(result["metrics"]), 23)
+        self.assertEqual(result["module_versions"], VERSIONS)
+        # Even a consistent older plan and result from the same RC are ineligible.
+        with patch.dict(modules[0]["module"], version=STALE["cpu.mixed"]):
+            with self.assertRaisesRegex(Stop, "Wrong workloads"):
+                kit["analyse"](bundle, doctor, HASH, TARGET)
         self.assertRaises(Stop, kit["analyse"], bundle, doctor, "e" * 64, TARGET)
         self.assertRaises(Stop, kit["analyse"], bundle, doctor, HASH, "other")
         with patch.dict(modules[1]["context"], cache_domains=None):

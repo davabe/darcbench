@@ -335,6 +335,16 @@ fn doctor(
         .any(|id| id.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID)
         .then(|| memory_scope::MemoryScope::observe(&inventory.cpu, &params));
     if cli.json {
+        // A prerelease can keep its agent version across workload revisions.
+        // Let offline callers verify the selected contracts before load.
+        let module_versions: std::collections::BTreeMap<_, _> = plan
+            .modules()
+            .iter()
+            .filter_map(|id| {
+                let module = registry.get(id)?;
+                Some((id.as_str(), module.manifest().version.clone()))
+            })
+            .collect();
         outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -358,6 +368,7 @@ fn doctor(
                 "memory_capacity": inventory.memory_capacity(),
                 "memory_plan": memory_plan,
                 "modules": plan.modules(),
+                "module_versions": module_versions,
                 "preflight": result,
                 "gaps": inventory.gaps,
             }))?

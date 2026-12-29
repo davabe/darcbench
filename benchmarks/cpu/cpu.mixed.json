@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "cpu.mixed",
-  "version": "1.2.1",
+  "version": "2.0.0",
   "title": "Mixed CPU workloads",
   "purpose": "Measure per-core and aggregate CPU performance across hashing, compression, serialisation, integer and floating-point work representative of web server duty.",
   "category": "compute",
@@ -41,7 +41,7 @@
       "key": "json_roundtrip",
       "unit": "ops/s",
       "direction": "higher_is_better",
-      "description": "Serialise and parse a 64-record product document.",
+      "description": "Serialise 64 records into a fresh, exactly sized buffer and parse the pre-encoded document.",
       "represents": "API serialisation and parsing"
     },
     {

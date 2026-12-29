@@ -21,7 +21,9 @@ from typing import NamedTuple
 
 VERSION = "0.3.0-rc.3"
 MODEL = "dbs/0.3.0-dev"
-WORKLOADS = {"cpu.mixed": ("1.2.1", 10), "memory.bandwidth": ("4.0.0", 13)}
+SCHEMA = "darcbench.field/2"
+WORKLOADS = {"cpu.mixed": ("2.0.0", 10), "memory.bandwidth": ("4.0.0", 13)}
+MODULE_VERSIONS = {name: version for name, (version, _) in WORKLOADS.items()}
 PLAN = ["--profile", "standard", "--modules", ",".join(WORKLOADS)]
 SHAPE = ("single_bytes", "multi_bytes_per_thread", "cache_bytes", "peak_alloc_bytes")
 ATTEMPTS = 5
@@ -96,6 +98,7 @@ def admit(inspect, doctor, baseline):
             "Wrong distribution")
     require(doctor["profile"] == "custom" and doctor["workload_profile"] == "standard"
             and doctor["modules"] == list(WORKLOADS), "Wrong study plan")
+    require(doctor.get("module_versions") == MODULE_VERSIONS, "Wrong workload versions")
     check_preflight(doctor["preflight"])
     workers = doctor["effective_cpus"]
     require(0 < workers == doctor["worker_limit"] == doctor["affinity_cpus"]
@@ -499,7 +502,7 @@ def analyse(bundle, doctor, expected_hash, target):
             and run["state"] == "completed", "Run incomplete or wrong plan")
     require(scores["scoring_model"] == MODEL and scores["uncalibrated"] is True
             and scores["total_is_standard"] is False, "Unexpected score model or status")
-    expected = [{"id": k, "version": v} for k, (v, _) in WORKLOADS.items()]
+    expected = [{"id": k, "version": v} for k, v in MODULE_VERSIONS.items()]
     require(run["modules"] == expected == [m["module"] for m in bundle["modules"]],
             "Wrong workloads or versions")
     metrics, comparability, flags = {}, [], {}
@@ -522,7 +525,8 @@ def analyse(bundle, doctor, expected_hash, target):
             key = name + "." + metric["key"]
             require(key not in metrics, "Duplicate metric")
             metrics[key] = measure(metric, name, context)
-    return {"duration_ms": run["duration_ms"], "flags": flags, "metrics": metrics}, comparability
+    return {"duration_ms": run["duration_ms"], "flags": flags, "metrics": metrics,
+            "module_versions": {m["id"]: m["version"] for m in run["modules"]}}, comparability
 
 
 def spread(values):
@@ -710,7 +714,8 @@ def main():
     except OSError:
         parser.error("Cannot create a new study directory")
     report = {
-        "schema": "darcbench.field/1", "label": args.label or secrets.token_hex(6),
+        "schema": SCHEMA, "label": args.label or secrets.token_hex(6),
+        "module_versions": MODULE_VERSIONS,
         "version": VERSION, "commit": args.commit, "target": args.target,
         "agent_sha256": args.sha256, "mode": "collect" if args.collect else "preview",
         "status": "incomplete", "runs": [],

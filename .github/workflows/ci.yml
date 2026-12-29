@@ -401,6 +401,11 @@ jobs:
           rustup show
           ./scripts/build-static.sh --target "$TARGET"
 
+      # Exercise the same allocator path as the agent without collecting
+      # machine traces or including the lab probe in the release archive.
+      - name: Compile the standalone JSON diagnostic
+        run: ./scripts/build-static.sh --target "$TARGET" --json-timing
+
       - name: Package the static agent and verify its inventory
         run: |
           ./scripts/package-static.sh build "$TARGET" "$VERSION" dist

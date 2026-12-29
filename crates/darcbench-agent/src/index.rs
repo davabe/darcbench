@@ -2284,7 +2284,7 @@ mod tests {
                 "threads",
                 "calibration_policy",
             ];
-            if version == "1.2.1" {
+            if matches!(version, "1.2.1" | "2.0.0") {
                 keys.push("isa_dispatch");
             }
             fingerprint_with(&mut b, &keys);
@@ -2295,7 +2295,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 original.facts.contains_key("isa_dispatch"),
-                version == "1.2.1"
+                matches!(version, "1.2.1" | "2.0.0")
             );
             b.run.run_id
         };
@@ -2307,6 +2307,27 @@ mod tests {
                 .unwrap()
         };
         assert!(compare(record("1.2.1", Some(true))).comparable);
+        // Same machine, flags and measurement settings. Only the JSON
+        // allocation policy changes, which requires a fresh baseline.
+        let current = record("2.0.0", Some(true));
+        let other = record("2.0.0", Some(true));
+        let previous = record("1.2.1", Some(true));
+        let compare_current = |id: &RunId| {
+            index
+                .compare(current.as_str(), id.as_str())
+                .unwrap()
+                .unwrap()
+        };
+        assert!(compare_current(&other).comparable);
+        let cross = compare_current(&previous);
+        assert_eq!(
+            cross.comparability_status,
+            ComparabilityStatus::Incomparable
+        );
+        assert!(cross
+            .incomparable_reasons
+            .iter()
+            .any(|s| s.contains("major versions")));
         for version in ["1.2.0", "1.2.1"] {
             let changed = compare(record(version, Some(false)));
             assert_eq!(

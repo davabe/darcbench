@@ -8,6 +8,12 @@ from statistics import mean, median
 
 ORDER = "ABBABAAB"
 COUNTERS = ("thread_cpu_ns", "voluntary", "involuntary", "migrations", "start_khz", "end_khz")
+LEGACY = "darcbench.json-timing/1"
+CURRENT = "darcbench.json-timing/2"
+VERSIONS = {LEGACY: "1.2.1", CURRENT: "2.0.0"}
+MEMORY = {"rss_start_kib", "rss_end_kib", "minor_faults"}
+RSS_LIMIT_KIB = 256 << 10
+GROWTH_LIMIT_KIB = 128 << 10
 
 
 def require(ok):
@@ -18,26 +24,53 @@ def require(ok):
 def validate(records):
     require(len(records) == len(ORDER) * 9 + 1 and records[-1] == {"complete": True}
             and records[-1]["complete"] is True)
+    require(type(records[0]) is dict)
+    schema = records[0].get("schema")
+    require(type(schema) is str and schema in VERSIONS)
+    fields = {"schema", "version", "batch", "index", "arm", "warmup", "operations",
+              "peak_c", "margin_c", "timing"}
+    if schema == CURRENT:
+        fields.update(MEMORY)
+        initial_rss = records[0].get("rss_start_kib")
     groups = [[] for _ in ORDER]
     for n, record in enumerate(records[:-1]):
         batch, index = divmod(n, 9)
         arm = ORDER[batch]
-        require(record["schema"] == "darcbench.json-timing/1" and record["version"] == "1.2.1"
+        require(set(record) == fields and record["schema"] == schema
+                and record["version"] == VERSIONS[schema]
                 and type(record["batch"]) is int and record["batch"] == batch
                 and type(record["index"]) is int and record["index"] == index
                 and record["arm"] == arm and record["warmup"] is (index < 2)
-                and record["operations"] == 2048)
+                and type(record["operations"]) is int and record["operations"] == 2048)
         require(type(record["peak_c"]) in (int, float) and 0 < record["peak_c"] < 85
                 and type(record["margin_c"]) in (int, float) and 5 < record["margin_c"] <= 150)
         t = record["timing"]
-        require(type(t["wall_ns"]) is int and type(t["window_ns"]) is int
+        require(set(t) == {"wall_ns", "window_ns", *COUNTERS}
+                and type(t["wall_ns"]) is int and type(t["window_ns"]) is int
                 and 0 < t["wall_ns"] <= t["window_ns"] < 90_000_000_000)
         for key in COUNTERS:
             x = t[key]
             require(x is None or (arm == "B" and type(x) is int and 0 <= x < 2**64))
+        if schema == CURRENT:
+            for key in ("rss_start_kib", "rss_end_kib"):
+                rss = record[key]
+                require(type(rss) is int and 0 < rss < RSS_LIMIT_KIB
+                        and rss - initial_rss < GROWTH_LIMIT_KIB)
+            faults = record["minor_faults"]
+            require(faults is None or (type(faults) is int and 0 <= faults < 2**64))
         if index >= 2:
-            groups[batch].append(t)
+            groups[batch].append(record)
     return groups
+
+
+def memory_summary(rows):
+    missing = sum(row["minor_faults"] is None for row in rows)
+    # Suppress the entire rate when any measured delta was unavailable or reset.
+    rate = None if missing else (sum(row["minor_faults"] for row in rows)
+                                 / sum(row["operations"] for row in rows))
+    return dict(missing_minor_faults=missing, minor_faults_per_operation=rate,
+                rss_change_kib=rows[-1]["rss_end_kib"] - rows[0]["rss_start_kib"],
+                max_sampled_rss_kib=max(max(r["rss_start_kib"], r["rss_end_kib"]) for r in rows))
 
 
 def decompose(rows):
@@ -73,20 +106,25 @@ def decompose(rows):
 
 def analyse(records):
     groups = validate(records)
+    schema = records[0]["schema"]
     batches = []
-    for i, rows in enumerate(groups):
+    for i, measured in enumerate(groups):
+        rows = [record["timing"] for record in measured]
         item = dict(batch=i, arm=ORDER[i],
                     median_wall_ms=median(t["wall_ns"] for t in rows) / 1e6,
                     median_window_ms=median(t["window_ns"] for t in rows) / 1e6)
         if ORDER[i] == "B":
             item["diagnostic"] = decompose(rows)
+        if schema == CURRENT:
+            item["memory"] = memory_summary(measured)
         batches.append(item)
     # Adjacent pairs are AB, BA, BA, AB. Always report B relative to A.
     pairs = []
     for i in range(0, len(batches), 2):
         a, b = sorted(batches[i:i+2], key=lambda row: row["arm"])
         pairs.append({key: b[key] / a[key] - 1 for key in ("median_wall_ms", "median_window_ms")})
-    return {"batches": batches, "paired_b_over_a_minus_one": pairs}
+    return dict(schema=schema, version=VERSIONS[schema], batches=batches,
+                paired_b_over_a_minus_one=pairs)
 
 
 def unique(items):

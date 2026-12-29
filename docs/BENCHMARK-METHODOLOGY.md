@@ -297,7 +297,7 @@ repeated switches. These derived diagnostics leave signed scores unchanged.
 
 ## 3. CPU
 
-[`cpu.mixed` 1.2.1](../benchmarks/cpu/cpu.mixed.json) measures five
+[`cpu.mixed` 2.0.0](../benchmarks/cpu/cpu.mixed.json) measures five
 independent kernels with a single worker and with the effective thread
 count. For each shape divide the work per iteration times iterations per
 worker times workers by elapsed seconds.
@@ -323,6 +323,20 @@ alone cannot establish which instructions the processor executed. From
 CPU 1.1.1 through 1.2.0 the reader verifies the original fingerprint and
 uses the separately signed map to derive an equivalent comparison key.
 Missing observations leave the comparison unresolved.
+
+Version 2.0.0 changes the JSON output allocation policy. The deterministic
+document is encoded once during setup. For each timed operation each worker
+reserves a new byte vector of that reference length, writes the entire
+document again and parses the pre-encoded reference. The encoder rejects
+a size mismatch or unexpected growth. The output allocation, serialisation,
+parse and destruction are all timed. Growing from a small starting capacity
+could trigger repeated page allocation under the static allocator, making
+equivalent batches run at different rates. See the
+[allocation experiment](experiments/2026-12-29-json-allocation.md).
+
+Do not pool CPU 1.x and 2.x samples or compare their computed scores
+directly. The scoring formula and provisional anchors remain unchanged.
+Physical qualification of the new workload needs fresh reference runs.
 
 A common wall interval includes worker creation, launch skew, scratch
 allocation and joins. Workers run independent copies without a start

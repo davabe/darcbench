@@ -331,6 +331,22 @@ impl JsonRoundtrip {
             serialized,
         }
     }
+
+    /// Keep one fresh allocation per operation. Growing the output through
+    /// size classes can repeatedly fault in new slabs on the static agent.
+    /// Only the size comes from the reference. Every byte is written again.
+    fn encode(&self) -> Result<Vec<u8>, ModuleError> {
+        let len = self.serialized.len();
+        let mut text = Vec::with_capacity(len);
+        serde_json::to_writer(&mut text, black_box(&self.document))
+            .map_err(|e| ModuleError::Workload(format!("JSON encoding failed: {e}")))?;
+        if text.len() != len || text.capacity() != len {
+            return Err(ModuleError::Workload(
+                "unexpected JSON output length or buffer growth".into(),
+            ));
+        }
+        Ok(text)
+    }
 }
 
 impl Default for JsonRoundtrip {
@@ -369,8 +385,7 @@ impl Workload for JsonRoundtrip {
         let mut acc = 0u64;
         for step in checked_iterations(iterations, reporter) {
             step?;
-            let text = serde_json::to_string(black_box(&self.document))
-                .map_err(|e| ModuleError::Workload(format!("JSON encoding failed: {e}")))?;
+            let text = self.encode()?;
             let value = serde_json::from_str::<serde_json::Value>(black_box(&self.serialized))
                 .map_err(|e| ModuleError::Workload(format!("JSON parsing failed: {e}")))?;
             if black_box(&value)["total"].as_u64() != Some(Self::RECORDS as u64) {
@@ -551,7 +566,7 @@ impl Workload for FloatMatmul {
     }
 }
 
-/// The workload set of `cpu.mixed` version 1.
+/// The workload set of `cpu.mixed`.
 pub fn cpu_workloads() -> Vec<Box<dyn Workload>> {
     vec![
         Box::new(CryptoSha256::new()),
@@ -603,6 +618,34 @@ mod tests {
             JsonRoundtrip::new().serialized,
             JsonRoundtrip::new().serialized
         );
+    }
+
+    #[test]
+    fn json_output_is_exactly_sized_and_fully_rewritten() {
+        let mut work = JsonRoundtrip::new();
+        let expected = work.serialized.clone();
+        assert!(!expected.is_empty());
+        // A same-length change to the reference must not change the output.
+        work.serialized = " ".repeat(expected.len());
+        let bytes = work.encode().unwrap();
+        assert_eq!(bytes, expected.as_bytes());
+        assert_eq!(bytes.capacity(), expected.len());
+        // Output size must follow the document rather than a hard-coded size.
+        work.document = serde_json::json!({"test": "ñ"});
+        work.serialized = serde_json::to_string(&work.document).unwrap();
+        let small = work.encode().unwrap();
+        assert_eq!(small, work.serialized.as_bytes());
+        assert_eq!(small.capacity(), small.len());
+    }
+
+    #[test]
+    fn json_reference_off_by_one_fails_instead_of_crediting_work() {
+        let mut work = JsonRoundtrip::new();
+        work.serialized.pop();
+        assert!(matches!(
+            work.execute_checked(1, &NullReporter::default()),
+            Err(ModuleError::Workload(ref message)) if message.contains("output length")
+        ));
     }
 
     #[test]

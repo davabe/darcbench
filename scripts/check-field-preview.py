@@ -17,6 +17,7 @@ def require(ok, reason):
 
 
 def check(agent, commit):
+    kit = runpy.run_path(str(Path(__file__).with_name("field-study.py")))
     with tempfile.TemporaryDirectory(prefix="darcbench-field-") as tmp:
         root = Path(tmp).resolve()
         package = root / "package"
@@ -35,20 +36,22 @@ def check(agent, commit):
         require(report["mode"] == "preview" and not report["runs"]
                 and not (attempt / "run.json").exists() and not (preview / "state").exists(),
                 "The field preview must not start a measurement or create agent state")
-        require(report["commit"] == commit and report["agent_sha256"] == digest,
+        require(report["commit"] == commit and report["agent_sha256"] == digest
+                and report["schema"] == kit["SCHEMA"] and report["version"] == kit["VERSION"]
+                and report["module_versions"] == kit["MODULE_VERSIONS"],
                 "The field preview lost its package identity")
         for command in ("inspect", "doctor"):
             status = json.loads((attempt / f"{command}.status.json").read_bytes())
             if status["exit"] != 0:
                 detail = ""
                 if command == "doctor":
-                    kit = runpy.run_path(str(Path(__file__).with_name("field-study.py")))
                     detail = kit["refusal_summary"](attempt / "doctor.json")
                 raise SystemExit(f"Packaged field preview failed at {command}{detail}")
         doctor = json.loads((attempt / "doctor.json").read_bytes())
         plan = doctor["preflight"]
         require(doctor["profile"] == "custom" and doctor["workload_profile"] == "standard"
                 and doctor["modules"] == ["cpu.mixed", "memory.bandwidth"]
+                and doctor["module_versions"] == report["module_versions"]
                 and plan["passed"] is True and all(plan[key] == 0 for key in (
                     "estimated_network_bytes", "estimated_bytes_written", "estimated_write_volume_bytes")),
                 "Unexpected field plan or failed admission")

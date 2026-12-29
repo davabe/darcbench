@@ -13,7 +13,8 @@
 # release must be buildable by a contributor who cannot install packages, and
 # pinning the compiler pins the generated code for the C half of the binary.
 #
-# Usage:  scripts/build-static.sh [--check] [--target <triple>]
+# Usage:  scripts/build-static.sh [--check] [--json-timing] [--target <triple>]
+#           --json-timing  build the private lab probe instead of the agent
 #           --check   verify the toolchain and exit without building
 #           --target  x86_64-unknown-linux-musl (default) or
 #                     aarch64-unknown-linux-musl
@@ -25,10 +26,12 @@
 set -euo pipefail
 
 CHECK_ONLY=0
+JSON_TIMING=0
 TARGET="x86_64-unknown-linux-musl"
 while [ $# -gt 0 ]; do
     case "$1" in
         --check) CHECK_ONLY=1 ;;
+        --json-timing) JSON_TIMING=1 ;;
         --target)
             [ $# -ge 2 ] || { echo "--target needs a value" >&2; exit 2; }
             TARGET="$2"
@@ -160,9 +163,18 @@ say "building $TARGET"
 # `--locked`: a static binary is what gets published and what calibration runs,
 # so it is built from the committed lockfile, never from whatever the registry
 # would resolve today.
-cargo build --release --locked --target-dir "$ROOT/target" --target "$TARGET" -p darcbench-agent
+if [ "$JSON_TIMING" = 1 ]; then
+    # Match the agent's libc, link mode and allocator. Never collect on the builder.
+    build=(-p darcbench-modules --example json-timing)
+    BIN="$ROOT/target/$TARGET/release/examples/json-timing"
+    smoke=--check
+else
+    build=(-p darcbench-agent)
+    BIN="$ROOT/target/$TARGET/release/darcbench"
+    smoke=--version
+fi
+cargo build --release --locked --target-dir "$ROOT/target" --target "$TARGET" "${build[@]}"
 
-BIN="$ROOT/target/$TARGET/release/darcbench"
 file -b -- "$BIN" | grep -q "statically linked" || {
     echo "the built binary is not statically linked" >&2
     exit 1
@@ -186,7 +198,7 @@ import sys
 binary = Path(sys.argv[1]).read_bytes()
 for path in sys.argv[2:]:
     if os.fsencode(path) + b"/" in binary:
-        raise SystemExit("the static agent contains a local build path")
+        raise SystemExit("the static binary contains a local build path")
 PY
 
 # The hash goes in the bundle as `agent_build_hash`, so it is the thing that
@@ -197,5 +209,5 @@ sha256sum "$BIN"
 # The binary is only run when it can be: an arm64 build on an x86-64 host is
 # checked by `file` above and executed by whoever has the hardware (or qemu).
 if [ "$ARCH" = "$(uname -m)" ]; then
-    "$BIN" --version
+    "$BIN" "$smoke"
 fi

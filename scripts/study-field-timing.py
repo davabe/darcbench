@@ -60,11 +60,20 @@ def sensitivity(items):
 
 
 def checked_runs(report):
-    if (report["schema"] != "darcbench.field/1" or report["version"] != kit["VERSION"]
+    if (report["version"] != kit["VERSION"]
             or report["mode"] != "collect" or report["status"] != "complete"
             or len(report["runs"]) != kit["ATTEMPTS"]):
         raise ValueError("Expected a complete field series")
     runs = report["runs"]
+    # The agent version alone cannot distinguish the two RC3 workload plans.
+    if report["schema"] == kit["SCHEMA"]:
+        if any(item.get("module_versions") != kit["MODULE_VERSIONS"] for item in [report, *runs]):
+            raise ValueError("Unexpected field workload versions")
+    elif report["schema"] == "darcbench.field/1":
+        if any("module_versions" in item for item in [report, *runs]):
+            raise ValueError("Mixed field report formats")
+    else:
+        raise ValueError("Unexpected field report schema")
     keys = runs[0]["metrics"].keys()
     if any(run["metrics"].keys() != keys for run in runs):
         raise ValueError("Metric set changed")
@@ -86,7 +95,7 @@ def checked_runs(report):
 
 def study(report):
     runs, groups = checked_runs(report)
-    results = {}
+    results = {"module_versions": report.get("module_versions")}
     for name, subset in groups.items():
         results[name] = sensitivity([run["metrics"][key] for run in runs for key in subset])
     results["all"] = sensitivity([item for run in runs for item in run["metrics"].values()])
@@ -114,7 +123,10 @@ def review(report):
         worst = max(shifts)
         rows.append((summary["selected"]["cv"], key, worst,
                      shifts.index(worst) + 1, summary["extensions"]))
-    lines = ["Private field review | five runs | unsigned | uncalibrated",
+    versions = report.get("module_versions")
+    plan = (" | ".join(f"{name}@{versions[name]}" for name in kit["WORKLOADS"])
+            if versions else "Archive only | workload versions unrecorded")
+    lines = ["Private field review | five runs | unsigned | uncalibrated", plan,
              "CV across run medians. Shift is the largest possible median change",
              "after replacing one measured value at fixed n. Run identifies that attempt.",
              "Ext counts actual extensions. Rows are sorted by descending CV.",
@@ -135,4 +147,4 @@ if __name__ == "__main__":
         print(review(report) if args.review else json.dumps(study(report), indent=2, allow_nan=False))
     except (KeyError, ValueError, TypeError, AttributeError, OSError, ArithmeticError, kit["Stop"]):
         field = "median replacement bounds" if args.review else "warm-up durations"
-        parser.error(f"Need one complete report with matching summaries and {field}")
+        parser.error(f"Need one complete report with consistent workload versions, matching summaries and {field}")

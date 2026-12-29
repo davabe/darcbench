@@ -453,7 +453,7 @@ pub(crate) fn comparison_coverage(
 /// Older and unrecognised versions have no complete comparison contract.
 pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'static str]> {
     let keys: &[&str] = match (id, version) {
-        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1") => {
+        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0") => {
             const KEYS: &[&str] = &[
                 "module.version",
                 "platform.architecture",
@@ -463,7 +463,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 "isa_dispatch",
             ];
             match version {
-                "1.2.1" => KEYS,
+                "1.2.1" | "2.0.0" => KEYS,
                 "1.2.0" => &KEYS[..5],
                 _ => &KEYS[..4],
             }
@@ -980,7 +980,7 @@ fn check(
             });
         }
         let io_evidence = match (id, version) {
-            ("cpu.mixed", "1.1.0" | "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1") => {
+            ("cpu.mixed", "1.1.0" | "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0") => {
                 check_sampling(module, module_index, profile, workload_profile)?;
                 check_cpu_work(module, module_index)?;
                 Ok(())
@@ -1773,6 +1773,7 @@ fn check_sampling(
             | "1.1.2"
             | "1.2.0"
             | "1.2.1"
+            | "2.0.0"
             | "3.0.0"
             | "3.0.1"
             | "3.1.0"
@@ -1845,6 +1846,7 @@ fn check_sampling(
                 | "1.1.2"
                 | "1.2.0"
                 | "1.2.1"
+                | "2.0.0"
                 | "3.0.0"
                 | "3.0.1"
                 | "3.1.0"
@@ -1939,7 +1941,7 @@ fn check_cpu_work(module: &ModuleResult, module_index: usize) -> Result<(), Inco
 
     if matches!(
         module.module.version.as_str(),
-        "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1"
+        "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0"
     ) && context.get("timing").and_then(|v| v.as_str())
         != Some("wall_clock_including_worker_launch_and_join")
     {
@@ -2328,7 +2330,7 @@ pub(crate) mod contract_tests {
     fn confirmed_fixture(id: &str) -> ModuleResult {
         let mut m = frozen_fixture(id);
         let (version, suffix) = if id == "cpu.mixed" {
-            ("1.2.1", "iterations")
+            ("2.0.0", "iterations")
         } else {
             ("3.1.1", "passes")
         };

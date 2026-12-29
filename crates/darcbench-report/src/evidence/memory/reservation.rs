@@ -34,7 +34,7 @@ impl Forecast {
         // estimate excludes its 1..=4 seconds of initial fixture writes.
         for m in &run.modules {
             let (times, reps, costs) = match (m.id.as_str(), m.version.as_str()) {
-                ("cpu.mixed", "1.2.1") => ([16, 54, 135, 33], adaptive, [40, 48, 80]),
+                ("cpu.mixed", "1.2.1" | "2.0.0") => ([16, 54, 135, 33], adaptive, [40, 48, 80]),
                 ("memory.bandwidth", "4.0.0") => ([34, 84, 189, 56], adaptive, [62, 74, 113]),
                 ("storage.mixed", "3.1.3") => {
                     plan.storage = true;

@@ -42,10 +42,13 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Workloads
 
-Unchanged measurement versions from RC2. Start a fresh study with the
-matching agent and helper. Keep all previous measurements and score cards.
+JSON serialisation reserves a fresh, exactly sized output buffer for each
+operation. This prevents repeated growth through allocator size classes.
+The CPU workload major changes because allocation is timed. Start a new
+baseline for runs containing this module. Historical signed results still
+verify. The field kit checks module versions before applying load.
 
-- `cpu.mixed@1.2.1`, `memory.bandwidth@4.0.0`, `storage.mixed@3.1.3`
+- `cpu.mixed@2.0.0`, `memory.bandwidth@4.0.0`, `storage.mixed@3.1.3`
 - `network.transfer@4.0.1`, `web.static@2.1.2`, `php.runtime@2.0.1`
 - `node.runtime@4.0.0`, `database.oltp@2.1.0`, `database.cache@2.2.0`
 - `wordpress.site@2.0.1`, `deployment.container@3.1.0`

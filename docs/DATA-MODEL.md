@@ -72,8 +72,8 @@ The inventory's `gaps` describe missing observations.
 The local comparison key can include observations already signed outside
 the original fingerprint. CPU 1.1.1 through 1.2.0 require the complete
 `isa_dispatch` map for this derivation. The index and cycle diagnostics
-verify the version's own fingerprint first. CPU 1.2.1 includes this map
-directly. The original record, signature and score card remain unchanged.
+verify the version's own fingerprint first. CPU 1.2.1 and 2.0.0 include this map
+directly. Their different majors separate the two allocation policies. The original record, signature and score card remain unchanged.
 
 ## The derived layer
 

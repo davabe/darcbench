@@ -934,7 +934,7 @@ fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Resu
         let seconds = match (m.id.as_str(), m.version.as_str()) {
             // Each shape budgets eight 200 ms phases. Memory adds a
             // second per shape, storage adds fixture fill at 600 MiB/s.
-            ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1") => 16,
+            ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0") => 16,
             ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => 34,
             ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
                 13 + (fixture >> 20).div_ceil(600)
@@ -1777,8 +1777,18 @@ mod tests {
 
     #[test]
     fn v4_cancelled_before_storage_still_binds_the_fill_time_to_the_signed_footprint() {
+        for cpu_version in ["1.2.1", "2.0.0"] {
+            check_cancelled_storage_footprint(cpu_version);
+        }
+    }
+
+    fn check_cancelled_storage_footprint(cpu_version: &str) {
         use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
-        let mut b = quick_bundle(fixture("cpu.mixed"));
+        let mut cpu = fixture("cpu.mixed");
+        cpu.module.version = cpu_version.into();
+        cpu.context
+            .insert("workload_version".into(), cpu_version.into());
+        let mut b = quick_bundle(cpu);
         b.modules.push(fixture("memory.bandwidth"));
         b.run.modules.push(b.modules[1].module.clone());
         b.run.modules.push(fixture("storage.mixed").module);

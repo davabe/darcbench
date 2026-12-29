@@ -115,11 +115,14 @@ class Corpus(unittest.TestCase):
 
     def test_interrupted_json_timing_trace_is_private_even_when_renamed(self):
         trace = self.root / "renamed.log"
-        trace.write_text(json.dumps(dict(schema="darcbench.json-timing/1", index=0)) + "\n")
-        self.git("add", trace.name)
-        trace.unlink()
-        with self.assertRaisesRegex(ValueError, "JSON timing trace"):
-            check(self.root, self.pins)
+        for version in (1, 2):
+            with self.subTest(version=version):
+                row = dict(schema=f"darcbench.json-timing/{version}", index=0)
+                trace.write_text(json.dumps(row) + "\n")
+                self.git("add", trace.name)
+                trace.unlink()
+                with self.assertRaisesRegex(ValueError, "JSON timing trace"):
+                    check(self.root, self.pins)
 
 
 if __name__ == "__main__":

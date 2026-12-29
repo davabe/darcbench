@@ -1,6 +1,6 @@
 # CPU and memory field study
 
-This is the offline field protocol for 0.3.0-rc.3 with `cpu.mixed@1.2.1`
+This is the offline field protocol for 0.3.0-rc.3 with `cpu.mixed@2.0.0`
 and `memory.bandwidth@4.0.0`. Use one copy of the
 tested Linux package on **at least five distinct dedicated physical hosts**.
 A coordinator assigns one alias per chassis and keeps that mapping private.
@@ -75,6 +75,12 @@ printf '%s  darcbench\n' "$AGENT_SHA256" | sha256sum --check --strict
 opts=(--commit "$COMMIT" --sha256 "$AGENT_SHA256" --label "$LABEL")
 python3 -I field-study.py "${opts[@]}" --output ../preview
 ```
+
+Earlier RC3 development builds used CPU 1.x. The JSON allocation change
+requires a fresh series. The helper checks the `module_versions` object in
+`doctor --json` against the selected contracts before running a workload.
+The `darcbench.field/2` report records these versions for the plan and
+each verified run. Retain the matching executable hash and helper.
 
 Review `../preview/attempt-01/{inspect,doctor}.json`, the terminal warnings
 and the readiness conditions. Confirm the exact module list, zero workload
@@ -204,6 +210,10 @@ From the matching source checkout, after verifying a complete series, run
 ```bash
 python3 -I scripts/study-field-timing.py --review /private/path/measurements/report.json
 ```
+
+The offline reader labels historical `darcbench.field/1` reports as
+archival. Those summaries lack the version map. Keep them separate and
+rely on the original signed bundles for their workload versions.
 
 The table sorts metrics by CV across the five run medians. `Shift` is the
 largest possible percentage change to an individual run median if one

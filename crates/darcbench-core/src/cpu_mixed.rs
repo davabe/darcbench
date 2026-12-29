@@ -52,7 +52,9 @@ use crate::workloads::{cpu_workloads, Workload};
 /// Version 1.1.2 records whether the worker count was fixed by the caller.
 /// Version 1.2.0 records every probe and confirms threshold crossings.
 /// Version 1.2.1 binds runtime instruction checks to comparisons.
-pub const VERSION: &str = "1.2.1";
+/// Version 2.0.0 sizes the JSON output buffer before each encoding.
+/// This changes the timed allocation policy in both worker shapes.
+pub const VERSION: &str = "2.0.0";
 
 const DIRECTION: Direction = Direction::HigherIsBetter;
 

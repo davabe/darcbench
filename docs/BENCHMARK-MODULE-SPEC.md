@@ -63,7 +63,7 @@ PostgreSQL also retains the underlying scheduled transactions in context.
 
 | Workload | Version | Policy | Safety class | Space | Metrics | Bound |
 |---|---|---|---|---:|---:|---:|
-| [`cpu.mixed`](../benchmarks/cpu/cpu.mixed.json) | 1.2.1 | Adaptive | `compute_intensive` | 0 | 10 | 0.15 |
+| [`cpu.mixed`](../benchmarks/cpu/cpu.mixed.json) | 2.0.0 | Adaptive | `compute_intensive` | 0 | 10 | 0.15 |
 | [`memory.bandwidth`](../benchmarks/memory/memory.bandwidth.json) | 4.0.0 | Adaptive | `compute_intensive` | 0 | 13 | 0.15 |
 | [`storage.mixed`](../benchmarks/storage/storage.mixed.json) | 3.1.3 | Profiled | `writes_temporary_files` | 2 GiB | 10 | 0.20 |
 | [`network.transfer`](../benchmarks/network/network.transfer.json) | 4.0.1 | Profiled | `uses_network` | 0 | 7 | 0.30 |
@@ -238,13 +238,14 @@ whether the *whole runs* compare.
 Version 1.1.0 introduced the adaptive schedule and 1.1.2 recorded the
 worker selection policy. Version 1.2.0 confirms calibration probes and retains the
 five workload definitions and both thread shapes. Version 1.2.1 also
-binds the runtime feature map to the fingerprint. The compiled manifest
+binds the runtime feature map to the fingerprint. Version 2.0.0 changes
+the timed allocation of the JSON output in both shapes. The compiled manifest
 exposes the following subset of fields.
 
 ```json
 {
   "id": "cpu.mixed",
-  "version": "1.2.1",
+  "version": "2.0.0",
   "repetition_policy": "adaptive_cpu_memory",
   "safety_class": "compute_intensive",
   "dependencies": [],
@@ -255,7 +256,7 @@ exposes the following subset of fields.
 }
 ```
 
-The signed `module.version` fact is 1. CPU instruction dispatch,
+The signed `module.version` fact is 2. CPU instruction dispatch,
 thread placement and background activity still require interpretation. See
 the [CPU evidence study](experiments/2026-12-15-cpu-evidence.md).
 

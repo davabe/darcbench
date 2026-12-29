@@ -8,7 +8,7 @@ use serde_json::Value;
 pub(super) fn fixed(m: &ModuleResult) -> bool {
     matches!(
         (m.module.id.as_str(), m.module.version.as_str()),
-        ("cpu.mixed", "1.1.2" | "1.2.0" | "1.2.1")
+        ("cpu.mixed", "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0")
             | (
                 "memory.bandwidth",
                 "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0"
@@ -89,7 +89,7 @@ pub(super) fn check(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
             return Err(mismatch("context.build_target"));
         }
         if m.module.id.as_str() == "cpu.mixed" {
-            let valid = if m.module.version == "1.2.1" {
+            let valid = if matches!(m.module.version.as_str(), "1.2.1" | "2.0.0") {
                 complete_dispatch(m, arch)
             } else {
                 dispatch(m, arch)

@@ -7,7 +7,7 @@ import unittest
 lab = runpy.run_path(str(Path(__file__).with_name("study-json-timing.py")))
 
 
-def fixture():
+def fixture(legacy=False):
     records = []
     for batch, arm in enumerate("ABBABAAB"):
         for index in range(9):
@@ -16,13 +16,67 @@ def fixture():
             if arm == "B":
                 t.update(thread_cpu_ns=90_000_000, migrations=0)
             t.update(wall_ns=ms * 10**6, window_ns=(ms + (arm == "B")) * 10**6)
-            records.append(dict(schema="darcbench.json-timing/1", version="1.2.1",
+            records.append(dict(schema="darcbench.json-timing/1" if legacy else "darcbench.json-timing/2",
+                                version="1.2.1" if legacy else "2.0.0",
                                 batch=batch, index=index, arm=arm, operations=2048,
                                 warmup=index < 2, timing=t, peak_c=50, margin_c=45))
+            if not legacy:
+                records[-1].update(minor_faults=None if index < 2 else 0,
+                                   rss_start_kib=10_000 if index < 2 else 4096,
+                                   rss_end_kib=4096)
     return [*records, {"complete": True}]
 
 
 class Timing(unittest.TestCase):
+    def test_memory_in_both_arms_excludes_warmups_and_preserves_signed_rss(self):
+        rows = fixture()
+        for row in rows[11:18]:
+            row["minor_faults"] = 11 * row["operations"]
+        rows[14]["rss_start_kib"] = 7000
+        rows[17]["rss_end_kib"] = 4000
+        result = lab["analyse"](rows)
+        self.assertEqual(result["version"], "2.0.0")
+        self.assertEqual(result["batches"][0]["memory"], dict(
+            missing_minor_faults=0, minor_faults_per_operation=0,
+            rss_change_kib=0, max_sampled_rss_kib=4096))
+        self.assertEqual(result["batches"][1]["memory"], dict(
+            missing_minor_faults=0, minor_faults_per_operation=11,
+            rss_change_kib=-96, max_sampled_rss_kib=7000))
+        rows[16]["minor_faults"] = None
+        memory = lab["analyse"](rows)["batches"][1]["memory"]
+        self.assertIsNone(memory["minor_faults_per_operation"])
+        self.assertEqual(memory["missing_minor_faults"], 1)
+
+    def test_historical_schema_stays_separate(self):
+        old = fixture(legacy=True)
+        result = lab["analyse"](old)
+        self.assertEqual(result["version"], "1.2.1")
+        self.assertNotIn("memory", result["batches"][1])
+        rows = fixture()
+        rows[9] = old[9]
+        self.assertRaises(ValueError, lab["analyse"], rows)
+        old[9]["minor_faults"] = 0
+        self.assertRaises(ValueError, lab["analyse"], old)
+        for legacy, wrong_version in [(True, "2.0.0"), (False, "1.2.1")]:
+            rows = fixture(legacy=legacy)
+            for row in rows[:-1]:
+                row["version"] = wrong_version
+            self.assertRaises(ValueError, lab["analyse"], rows)
+
+    def test_reject_unsafe_rss_and_malformed_faults_even_in_warmups(self):
+        for change in (dict(rss_start_kib=0), dict(rss_end_kib=None), dict(rss_end_kib=True),
+                       dict(rss_end_kib=10_000 + (128 << 10)), dict(minor_faults=False),
+                       dict(minor_faults=-1), dict(minor_faults=2**64), dict(minor_faults=1.5)):
+            rows = fixture()
+            rows[9].update(change)
+            self.assertRaises(ValueError, lab["analyse"], rows)
+        rows = fixture()
+        rows[0]["rss_start_kib"] = 256 << 10
+        self.assertRaises(ValueError, lab["analyse"], rows)
+        rows = fixture()
+        del rows[20]["minor_faults"]
+        self.assertRaises(ValueError, lab["analyse"], rows)
+
     def test_wait_and_extra_cpu_can_have_identical_wall_times(self):
         rows = fixture()
         wait = lab["analyse"](rows)

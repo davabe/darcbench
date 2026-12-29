@@ -2,7 +2,7 @@
 //! See docs/experiments/2026-12-28-json-timing.md before collecting.
 use darcbench_core::module::NullReporter;
 use darcbench_core::workloads::{JsonRoundtrip, Workload};
-use darcbench_inventory::platform::Scope;
+use darcbench_inventory::platform::{available_memory_now, Scope};
 use darcbench_inventory::software::ProductionLikelihood;
 use darcbench_inventory::telemetry::CpuThermals;
 use darcbench_inventory::{Inventory, TelemetrySampler};
@@ -16,6 +16,9 @@ const ORDER: &[u8] = b"ABBABAAB";
 const OPERATIONS: u64 = 2048;
 const WARMUPS: usize = 2;
 const MEASURED: usize = 7;
+const MIN_HEADROOM: u64 = 512 << 20;
+const RSS_LIMIT_KIB: u64 = 256 << 10;
+const GROWTH_LIMIT_KIB: u64 = 128 << 10;
 
 fn thread_time() -> Option<Duration> {
     let stamp = clock_gettime_dynamic(DynamicClockId::Known(ClockId::ThreadCPUTime)).ok()?;
@@ -37,16 +40,19 @@ struct Snapshot {
     frequency_khz: Option<u64>,
 }
 
-fn frequency() -> Option<u64> {
-    // Field 39 is the last CPU. The parenthesised command can include spaces and ')'.
-    let stat = fs::read_to_string("/proc/thread-self/stat").ok()?;
-    let cpu: u32 = stat
-        .rsplit_once(')')?
+fn stat_field(stat: &str, number: usize) -> Option<u64> {
+    // Field 2 (comm) can contain spaces and ')'. The suffix starts at field 3.
+    stat.rsplit_once(')')?
         .1
-        .split_whitespace()
-        .nth(36)?
+        .split_ascii_whitespace()
+        .nth(number.checked_sub(3)?)?
         .parse()
-        .ok()?;
+        .ok()
+}
+
+fn frequency() -> Option<u64> {
+    let stat = fs::read_to_string("/proc/thread-self/stat").ok()?;
+    let cpu = stat_field(&stat, 39)?;
     fs::read_to_string(format!(
         "/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq"
     ))
@@ -55,6 +61,39 @@ fn frequency() -> Option<u64> {
     .parse()
     .ok()
     .filter(|v| *v > 0)
+}
+
+fn rss_kib(status: &str) -> Option<u64> {
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let mut fields = value.split_ascii_whitespace();
+    let kib = fields.next()?.parse().ok()?;
+    (fields.next()? == "kB" && fields.next().is_none() && kib > 0).then_some(kib)
+}
+
+#[derive(Clone, Copy)]
+struct Memory {
+    rss_kib: Option<u64>,
+    minor_faults: Option<u64>,
+}
+
+fn memory() -> Memory {
+    Memory {
+        rss_kib: fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| rss_kib(&s)),
+        // Field 10 counts this thread's faults. Field 11 includes child activity.
+        minor_faults: fs::read_to_string("/proc/thread-self/stat")
+            .ok()
+            .and_then(|s| stat_field(&s, 10)),
+    }
+}
+
+fn safe_rss(rss: Option<u64>, initial: Option<u64>) -> bool {
+    rss.zip(initial).is_some_and(|(current, start)| {
+        current > 0 && current < RSS_LIMIT_KIB && current.saturating_sub(start) < GROWTH_LIMIT_KIB
+    })
 }
 
 fn snapshot() -> Snapshot {
@@ -157,6 +196,9 @@ struct Row {
     operations: u64,
     peak_c: Option<f64>,
     margin_c: Option<f64>,
+    rss_start_kib: Option<u64>,
+    rss_end_kib: Option<u64>,
+    minor_faults: Option<u64>,
     timing: Timing,
 }
 
@@ -174,7 +216,8 @@ fn collect() -> io::Result<()> {
     trials(
         io::stdout().lock(),
         baseline,
-        || sampler.cpu_thermals(),
+        || (sampler.cpu_thermals(), available_memory_now()),
+        memory,
         || {
             work.execute_checked(OPERATIONS, &reporter)
                 .map_err(io::Error::other)
@@ -185,14 +228,16 @@ fn collect() -> io::Result<()> {
 fn trials(
     mut output: impl Write,
     baseline: CpuThermals,
-    mut read: impl FnMut() -> CpuThermals,
+    mut read: impl FnMut() -> (CpuThermals, u64),
+    mut read_memory: impl FnMut() -> Memory,
     mut execute: impl FnMut() -> io::Result<u64>,
 ) -> io::Result<()> {
     let mut expected = None;
+    let mut initial_rss = None;
     let started = Instant::now();
     for (batch, &arm) in ORDER.iter().enumerate() {
         for index in 0..WARMUPS + MEASURED {
-            let reading = read();
+            let (reading, headroom) = read();
             if !safe(reading, false)
                 || reading.cpu_core_coverage != baseline.cpu_core_coverage
                 || started.elapsed() >= Duration::from_secs(90)
@@ -201,14 +246,23 @@ fn trials(
                     "temperature, coverage or time limit before sample",
                 ));
             }
+            // Both arms, including warm-ups. Never reset the baseline between batches.
+            let before = read_memory();
+            initial_rss = initial_rss.or(before.rss_kib);
+            if headroom < MIN_HEADROOM || !safe_rss(before.rss_kib, initial_rss) {
+                return Err(io::Error::other(
+                    "missing or unsafe RSS or memory headroom before sample",
+                ));
+            }
             let mut checksum = 0;
             let timing = observe(arm == b'B', || {
                 checksum = execute()?;
                 Ok(())
             })?;
-            let after = read();
+            let end = read_memory();
+            let (after, headroom) = read();
             let row = Row {
-                schema: "darcbench.json-timing/1",
+                schema: "darcbench.json-timing/2",
                 version: darcbench_core::cpu_mixed::VERSION,
                 batch,
                 arm: char::from(arm),
@@ -217,11 +271,19 @@ fn trials(
                 operations: OPERATIONS,
                 peak_c: after.cpu_temp_c,
                 margin_c: after.cpu_critical_margin_c,
+                rss_start_kib: before.rss_kib,
+                rss_end_kib: end.rss_kib,
+                minor_faults: delta(before.minor_faults, end.minor_faults),
                 timing,
             };
             serde_json::to_writer(&mut output, &row)?;
             writeln!(output)?;
             output.flush()?;
+            if headroom < MIN_HEADROOM || !safe_rss(end.rss_kib, initial_rss) {
+                return Err(io::Error::other(
+                    "missing or unsafe RSS or memory headroom after sample",
+                ));
+            }
             if checksum == 0
                 || checksum != *expected.get_or_insert(checksum)
                 || !safe(after, false)
@@ -261,15 +323,37 @@ fn main() -> io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn complete_only_after_all_batches_and_post_checks() {
-        let cool = CpuThermals {
+    const STABLE: Memory = Memory {
+        rss_kib: Some(4096),
+        minor_faults: Some(42),
+    };
+
+    fn cool() -> CpuThermals {
+        CpuThermals {
             cpu_temp_c: Some(40.0),
             cpu_critical_margin_c: Some(55.0),
             ..Default::default()
-        };
+        }
+    }
+
+    #[test]
+    fn complete_only_after_all_batches_and_post_checks() {
         let mut out = Vec::new();
-        trials(&mut out, cool, || cool, || Ok(1)).expect("write the complete fixture");
+        let mut faults = 0;
+        trials(
+            &mut out,
+            cool(),
+            || (cool(), MIN_HEADROOM),
+            || {
+                faults += 11 * OPERATIONS;
+                Memory {
+                    minor_faults: Some(faults),
+                    ..STABLE
+                }
+            },
+            || Ok(1),
+        )
+        .expect("write the complete fixture");
         let rows: Vec<serde_json::Value> = out
             .split(|&b| b == b'\n')
             .filter(|line| !line.is_empty())
@@ -279,29 +363,87 @@ mod tests {
         assert_eq!(rows.len(), 73);
         assert_eq!(rows[72], serde_json::json!({"complete":true}));
         for (i, row) in rows[..72].iter().enumerate() {
+            assert_eq!(row["schema"], "darcbench.json-timing/2");
+            assert_eq!(row["version"], "2.0.0");
+            assert_eq!(row["minor_faults"], 11 * OPERATIONS);
+            assert_eq!(row["rss_start_kib"], 4096);
+            assert_eq!(row["rss_end_kib"], 4096);
             assert_eq!(row["index"], i % 9);
             assert_eq!(row["batch"], i / 9);
             assert_eq!(row["arm"], char::from(ORDER[i / 9]).to_string());
             assert_eq!(row["warmup"], i % 9 < 2);
         }
         out.clear();
-        let mut calls = 0;
+        let mut calls = 0_u64;
         let failed = trials(
             &mut out,
-            cool,
+            cool(),
             || {
                 calls += 1;
                 if calls == 144 {
-                    CpuThermals::default()
+                    (CpuThermals::default(), MIN_HEADROOM)
                 } else {
-                    cool
+                    (cool(), MIN_HEADROOM)
                 }
             },
+            || STABLE,
             || Ok(1),
         );
         assert!(failed.is_err());
         assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 72);
         assert!(!out.ends_with(b"{\"complete\":true}\n"));
+    }
+
+    #[test]
+    fn memory_limits_stop_before_work_and_keep_the_aborting_warmup() {
+        for (rss_kib, headroom) in [
+            (None, MIN_HEADROOM),
+            (Some(RSS_LIMIT_KIB), MIN_HEADROOM),
+            (Some(1), MIN_HEADROOM - 1),
+        ] {
+            let mut out = Vec::new();
+            let result = trials(
+                &mut out,
+                cool(),
+                || (cool(), headroom),
+                || Memory { rss_kib, ..STABLE },
+                || panic!("unsafe start"),
+            );
+            assert!(result.is_err() && out.is_empty());
+        }
+        let mut out = Vec::new();
+        let mut calls = 0_u64;
+        let result = trials(
+            &mut out,
+            cool(),
+            || (cool(), MIN_HEADROOM),
+            || {
+                // A cumulative rise in two steps, each below the growth limit.
+                let rss = 4096 + calls.div_ceil(2) * (GROWTH_LIMIT_KIB / 2);
+                calls += 1;
+                Memory {
+                    rss_kib: Some(rss),
+                    minor_faults: None,
+                }
+            },
+            || Ok(1),
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, 4);
+        assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 2);
+        assert!(!out.ends_with(b"{\"complete\":true}\n"));
+        assert!(safe_rss(Some(4096), Some(8192)));
+    }
+
+    #[test]
+    fn linux_fields_distinguish_faults_from_children_and_check_rss_units() {
+        let stat = "1 (a ) thread) R 1 2 3 4 5 6 0 999 1000";
+        assert_eq!(stat_field(stat, 10), Some(0));
+        assert_eq!(stat_field("1 (thread) R 1 2", 10), None);
+        assert_eq!(rss_kib("VmSize:\t123 kB\nVmRSS:\t  456 kB\n"), Some(456));
+        for text in ["", "VmRSS: 0 kB", "VmRSS: 1 MB", "VmRSS: 10 kB x"] {
+            assert_eq!(rss_kib(text), None);
+        }
     }
 
     #[test]

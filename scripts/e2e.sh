@@ -179,9 +179,11 @@ print("Preflight refused" + detail)
 PY
   exit "$status"
 fi
-pycheck "doctor reports uncalibrated model, storage wear and zero egress" "
+pycheck "doctor reports workload versions, uncalibrated model, storage wear and zero egress" "
 import json
 d=json.load(open('$STATE/doctor.json'))
+assert set(d['module_versions'])==set(d['modules'])
+assert d['module_versions']['cpu.mixed']=='2.0.0'
 assert d['scoring_calibrated'] is False, 'model must report itself uncalibrated'
 assert d['preflight']['estimated_bytes_written'] > 0, 'storage.mixed must declare the space it needs'
 assert d['preflight']['estimated_write_volume_bytes'] > d['preflight']['estimated_bytes_written'], \
@@ -202,7 +204,9 @@ with tempfile.TemporaryDirectory() as d:
     cmd=[os.path.abspath(os.environ['DARCBENCH_BIN']),'doctor','--json','--modules','cpu.mixed']
     p=subprocess.run(cmd,cwd=d,env=env,capture_output=True,timeout=60)
     assert p.returncode==2,p.stderr
-    result=json.loads(p.stdout)['preflight']
+    doctor=json.loads(p.stdout)
+    assert doctor['module_versions']=={'cpu.mixed':'2.0.0'}
+    result=doctor['preflight']
     assert not result['passed']
     assert any(f['blocking'] and f['check']=='state.directory' for f in result['findings'])
     assert os.listdir(d)==[]
@@ -258,6 +262,8 @@ b=json.load(open('$STATE/run.json'))
 assert b['meta']['schema']=='darcbench.bundle/1'
 assert b['meta']['build_profile']=='release', 'e2e must run a release build'
 assert b['run']['state']=='completed'
+assert b['run']['modules']==[m['module'] for m in b['modules']]
+assert {m['id']:m['version'] for m in b['run']['modules']}==json.load(open('$STATE/doctor.json'))['module_versions']
 got={m['module']['id']: len(m['metrics']) for m in b['modules']}
 # Check the signed data even if the separate release coverage gate will fail.
 assert len(b['modules'])==len(got)==3
@@ -294,7 +300,8 @@ for mod in b['modules']:
             else:
                 assert len(times)==(3 if times[1]<c['target_rep_ms']/4 or max(times[:2])>2*min(times[:2]) else 2)
     if mid=='cpu.mixed':
-        assert mod['module']['version']=='1.2.1'
+        assert mod['module']['version']=='2.0.0'
+        assert c['darcbench.comparability']['facts']['module.version']==2
         flags=c['isa_dispatch']
         assert c['darcbench.comparability']['facts']['isa_dispatch']==flags
         arch=b['environment']['platform']['architecture']
