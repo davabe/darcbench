@@ -593,6 +593,9 @@ pub struct TelemetrySummary {
     pub cpu_steal_pct_mean: f64,
     pub cpu_iowait_pct_mean: f64,
     pub load1_max: f64,
+    /// Reporting only. Independent of the host and cgroup memory budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_rss: Option<AgentRss>,
     pub mem_used_bytes_max: u64,
     pub swap_used_bytes_max: u64,
     pub cpu_freq_mhz_first: Option<f64>,
@@ -610,6 +613,67 @@ pub struct TelemetrySummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_core_coverage: Option<darcbench_protocol::events::CoreCoverage>,
     pub psi_cpu_some_avg10_max: Option<f64>,
+}
+
+/// Process RSS at telemetry ticks. Endpoints correspond to the scheduled
+/// ticks even when the first or last reading is unavailable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRss {
+    pub samples: usize,
+    pub min_bytes: u64,
+    pub max_bytes: u64,
+    pub first_bytes: Option<u64>,
+    pub last_bytes: Option<u64>,
+}
+
+impl AgentRss {
+    pub(crate) fn collect(ticks: &[darcbench_inventory::TelemetrySnapshot]) -> Option<Self> {
+        let mut observed = ticks.iter().filter_map(|s| s.agent_rss_bytes);
+        let first = observed.next()?;
+        let mut result = Self {
+            samples: 1,
+            min_bytes: first,
+            max_bytes: first,
+            first_bytes: ticks.first()?.agent_rss_bytes,
+            last_bytes: ticks.last()?.agent_rss_bytes,
+        };
+        for n in observed {
+            result.samples += 1;
+            result.min_bytes = result.min_bytes.min(n);
+            result.max_bytes = result.max_bytes.max(n);
+        }
+        Some(result)
+    }
+
+    fn fits(self, ticks: usize) -> bool {
+        if ticks == 0
+            || self.samples == 0
+            || self.samples > ticks
+            || self.min_bytes == 0
+            || self.min_bytes > self.max_bytes
+            || !self.min_bytes.is_multiple_of(1024)
+            || !self.max_bytes.is_multiple_of(1024)
+            || (ticks == 1 && self.first_bytes != self.last_bytes)
+        {
+            return false;
+        }
+        let ends = [self.first_bytes, self.last_bytes];
+        let values = ends.into_iter().take(ticks.min(2)).flatten();
+        if !values
+            .clone()
+            .all(|n| (self.min_bytes..=self.max_bytes).contains(&n) && n.is_multiple_of(1024))
+        {
+            return false;
+        }
+        // Reserve a distinct interior observation for each extremum that
+        // is absent from the endpoint ticks. Missing endpoints stay missing.
+        let endpoints = values.count();
+        let needed = usize::from(!ends.contains(&Some(self.min_bytes)))
+            + usize::from(
+                self.min_bytes != self.max_bytes && !ends.contains(&Some(self.max_bytes)),
+            );
+        (endpoints + needed..=endpoints + ticks.saturating_sub(2)).contains(&self.samples)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -771,6 +835,7 @@ impl TelemetrySummary {
                 .map(|s| s.load1)
                 .reduce(f64::max)
                 .unwrap_or(0.0),
+            agent_rss: AgentRss::collect(samples),
             mem_used_bytes_max: samples
                 .iter()
                 .filter(|s| s.procfs.is_none_or(|r| r.memory))
@@ -934,7 +999,9 @@ impl Bundle {
                 return false;
             }
         }
-        if !t.plausible_procfs()
+        if t.agent_rss
+            .is_some_and(|rss| !current || !rss.fits(t.samples))
+            || !t.plausible_procfs()
             || (current && !t.plausible_cpu())
             || (current
                 && self.run.state == RunState::Completed

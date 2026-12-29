@@ -89,21 +89,26 @@ impl EventRecord {
         }
     }
 
+    /// Write directly into the log, keeping its last complete line on error.
+    fn append_line(&mut self, value: &impl serde::Serialize) -> serde_json::Result<()> {
+        let start = self.ndjson.len();
+        if let Err(error) = serde_json::to_writer(&mut self.ndjson, value) {
+            self.ndjson.truncate(start);
+            self.failed = true;
+            return Err(error);
+        }
+        self.ndjson.push(b'\n');
+        Ok(())
+    }
+
     fn append(&mut self, envelope: &Envelope) {
         use sha2::Digest;
         // A failure here is a bug in the event types, not a runtime condition,
         // and dropping the event from the record while it stays in the replay
         // buffer would be the one outcome worse than either. Both encodings are
         // therefore attempted independently and a failure is loud.
-        match serde_json::to_vec(envelope) {
-            Ok(bytes) => {
-                self.ndjson.extend_from_slice(&bytes);
-                self.ndjson.push(b'\n');
-            }
-            Err(error) => {
-                self.failed = true;
-                tracing::error!(%error, seq = envelope.seq, "event could not be encoded");
-            }
+        if let Err(error) = self.append_line(envelope) {
+            tracing::error!(%error, seq = envelope.seq, "event could not be encoded");
         }
         match darcbench_report::canonical_json(envelope) {
             Ok(bytes) => {
@@ -1058,6 +1063,7 @@ impl RunHandle {
             cpu_iowait_pct: snapshot.cpu_iowait_pct,
             procfs: snapshot.procfs,
             load1: snapshot.load1,
+            agent_rss_bytes: snapshot.agent_rss_bytes,
             mem_used_bytes: snapshot.mem_used_bytes,
             mem_total_bytes: snapshot.mem_total_bytes,
             swap_used_bytes: snapshot.swap_used_bytes,
@@ -1315,19 +1321,23 @@ impl RunHandle {
             events.pop_front();
             self.truncated.store(true, Ordering::Relaxed);
         }
-        events.push_back(envelope.clone());
-        // A send error only means nobody is listening right now, which is
-        // normal: the event is already in the replay buffer.
+        // Holding the same lock as subscribe() prevents a new listener from
+        // joining between the receiver check and the replay append. With no
+        // listeners, move even large module results straight into the queue.
         let mut sender = self
             .tx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(tx) = sender.as_ref() {
-            let terminal = envelope.event.is_stream_terminal();
+        let terminal = envelope.event.is_stream_terminal();
+        if let Some(tx) = sender.as_ref().filter(|tx| tx.receiver_count() > 0) {
+            events.push_back(envelope.clone());
+            // The last listener can still disconnect before the send.
             let _ = tx.send(envelope);
-            if terminal {
-                *sender = None;
-            }
+        } else {
+            events.push_back(envelope);
+        }
+        if terminal {
+            *sender = None;
         }
     }
 
@@ -4641,6 +4651,7 @@ mod tests {
                 swap: true,
             }),
             load1: 2.25,
+            agent_rss_bytes: Some(8 << 30),
             mem_used_bytes: 18 << 30,
             mem_total_bytes: 32 << 30,
             swap_used_bytes: 123 << 20,
@@ -5178,6 +5189,61 @@ mod tests {
             manager.list().is_empty(),
             "a rejected request must not create a run"
         );
+    }
+
+    #[test]
+    fn an_unobserved_terminal_event_moves_into_replay_and_closes_the_stream() {
+        use sha2::Digest;
+
+        let handle = watchdog_handle();
+        let validator_version = "fixture".to_string();
+        let allocation = validator_version.as_ptr();
+        handle.emit(Event::RunCompleted(RunCompleted {
+            state: RunState::Cancelled,
+            verdict: darcbench_protocol::Verdict {
+                state: ResultState::Invalid,
+                reasons: vec![],
+                validator_version,
+            },
+            duration_ms: 1,
+            modules_completed: 0,
+            modules_failed: 0,
+            final_seq: 0,
+        }));
+
+        let events = handle.events.read().unwrap();
+        let envelope = events.back().unwrap();
+        assert!(matches!(
+            &envelope.event,
+            Event::RunCompleted(done) if done.verdict.validator_version.as_ptr() == allocation
+        ));
+        assert!(matches!(
+            handle.subscribe().try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+
+        let record = handle.record.lock().unwrap();
+        let mut wire = serde_json::to_vec(envelope).unwrap();
+        wire.push(b'\n');
+        assert_eq!(record.ndjson, wire);
+        let mut canonical = darcbench_report::canonical_json(envelope).unwrap();
+        canonical.push(b'\n');
+        assert_eq!(
+            record.digest_so_far(),
+            format!("sha256:{}", hex::encode(sha2::Sha256::digest(canonical)))
+        );
+    }
+
+    #[test]
+    fn an_encoding_error_discards_only_the_partial_line_and_blocks_publication() {
+        let mut record = EventRecord::new();
+        record.append_line(&1).unwrap();
+        // A tuple key fails after the opening brace has reached the writer.
+        let invalid = std::collections::BTreeMap::from([((1, 2), 3)]);
+        assert!(record.append_line(&invalid).is_err());
+        record.append_line(&4).unwrap();
+        assert_eq!(record.ndjson, b"1\n4\n");
+        assert!(record.failed);
     }
 
     /// Subscribing before snapshotting the backlog must leave no gap.

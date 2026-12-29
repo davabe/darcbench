@@ -212,22 +212,50 @@ It discards time order. Inspect the original sequence before inferring
 drift. This descriptive statistic neither proves distinct modes nor
 changes adaptive sampling, outlier handling or scoring.
 
-### Review sensitivity in a terminal
+### Review changes in run order
 
 From the matching source checkout, after verifying a complete series, run
 
 ```bash
-python3 -I scripts/study-field-timing.py --review /private/path/measurements/report.json
+python3 -I scripts/study-field-timing.py --drift /private/path/measurements/report.json
 ```
 
-Both offline analyses require the version map in every `darcbench.field/2`
+The table sorts by `Peak`, the largest CV within a run. `Run` identifies
+the first attempt with that peak. Compare `CV7` across the five first-seven
+medians with `CV` across the five selected medians. Each run contributes
+once, even when it extends to fourteen measurements. `Ext` counts those
+extensions. All CVs use the original metric values.
+
+Read `R2` through `R5` in order. Each compares the selected median of that
+attempt with run 1. For throughput the change is `current / first − 1`.
+For latency it is `first / current − 1`, so a drop from 10 ns to 8 ns
+corresponds to +25% performance. Positive means faster in both cases.
+Matching endpoints can conceal an intervening slowdown. An unusual
+first run affects every comparison. Inspect the original observations
+before inferring a trend or a cause.
+
+Even zero between-run CV can hide a noisy attempt. For example, replacing
+one of seven identical values of 10 with a 1 leaves the median at 10 and
+MAD at zero, but the within-run CV reaches 39.04%. Check the peak attempt,
+including outliers and degraded modules, alongside the other four.
+
+All offline analyses require the version map in every `darcbench.field/2`
 run to match the report plan. They accept a complete CPU 2.0.0 and memory
 4.0.0 series for archival review only. The terminal labels it `Archive only`
 and the simulation sets `archive_only` to true while retaining the recorded
 versions. The same archive label applies to `darcbench.field/1` reports.
 Their summaries lack the version map, so the simulation returns null for
-`module_versions`. Check the original signed bundles for those versions.
-Keep each series separate.
+`module_versions`. Check the original signed bundles for those versions
+and confirm run order against the attempt directories. The unsigned report
+cannot authenticate order. The analyses reject duplicate JSON fields,
+missing attempts and changes to units or directions. Keep each series
+separate and the output private.
+
+### Review sensitivity in a terminal
+
+```bash
+python3 -I scripts/study-field-timing.py --review /private/path/measurements/report.json
+```
 
 The table sorts metrics by CV across the five run medians. `Shift` is the
 largest possible percentage change to an individual run median if one

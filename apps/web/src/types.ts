@@ -190,6 +190,8 @@ export type DarcEvent =
       load1: number;
       mem_used_bytes: number;
       mem_total_bytes: number;
+      /** Resident memory of the agent process alone, if observed. */
+      agent_rss_bytes?: number;
       swap_used_bytes: number;
       cpu_freq_mhz: number | null;
       cpu_temp_c: number | null;

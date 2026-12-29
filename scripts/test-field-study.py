@@ -9,6 +9,7 @@ from pathlib import Path
 import runpy
 import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -53,7 +54,7 @@ def measured(n):
     # A low, outlying measured value and two high warm-ups remain visible.
     numbers = [1] + [10] * 6 + [20] * (n - 7)
     return {
-        "key": "metric", "summary": {"n": n}, "direction": "higher", "unit": "MiB/s",
+        "key": "metric", "summary": {"n": n}, "direction": "higher_is_better", "unit": "MiB/s",
         "value": 10 if n == 7 else 15, "outliers": [0],
         "samples": [{"rep": i if i < 2 else i - 2, "warmup": i < 2,
                      "value": value, "duration_ms": 270} for i, value in enumerate([99, 99] + numbers)],
@@ -100,9 +101,10 @@ class FieldStudy(unittest.TestCase):
                 review = timing["review"](report)
                 self.assertIn("cpu.mixed@" + versions["cpu.mixed"], review)
                 self.assertEqual("Archive only" in review, versions == ARCHIVED)
+                self.assertEqual("Archive only" in timing["drift"](report), versions == ARCHIVED)
                 for item in (report, report["runs"][-1]):
                     with patch.dict(item, module_versions=other):
-                        for action in ("study", "review"):
+                        for action in ("study", "review", "drift"):
                             self.assertRaisesRegex(ValueError, "differ from the report plan",
                                                    timing[action], report)
         for versions in ({**ARCHIVED, "memory.bandwidth": "3.0.0"}, {**VERSIONS, "cpu.mixed": "3.0.1"}):
@@ -112,7 +114,7 @@ class FieldStudy(unittest.TestCase):
         report = self.timing_report()
 
         def rejected():
-            for action in ("study", "review"):
+            for action in ("study", "review", "drift"):
                 self.assertRaises(ValueError, timing[action], report)
 
         with patch.dict(report, module_versions=STALE):
@@ -134,6 +136,7 @@ class FieldStudy(unittest.TestCase):
         self.assertIsNone(timing["study"](report)["module_versions"])
         self.assertIs(timing["study"](report)["archive_only"], True)
         self.assertIn("Archive only", timing["review"](report))
+        self.assertIn("Archive only", timing["drift"](report))
         report["schema"] = "darcbench.field/2"
         rejected()
 
@@ -187,10 +190,88 @@ class FieldStudy(unittest.TestCase):
             metrics["cpu.mixed.\x1b[31m"] = metrics.pop("cpu.mixed.m0")
         report["summary"] = kit["summarise"](report["runs"])
         self.assertRaises(ValueError, timing["review"], report)
+        self.assertRaises(ValueError, timing["drift"], report)
         report = self.timing_report()
         report["runs"][0]["metrics"]["cpu.mixed.m0"]["n"] = 6
         report["summary"] = kit["summarise"](report["runs"])
         self.assertRaises(ValueError, timing["review"], report)
+
+    def test_drift_retains_reversals_and_inverts_latency_ratios(self):
+        report = self.timing_report()
+        for run, value in zip(report["runs"], (10, 8, 12.5, 10, 8)):
+            for key in ("cpu.mixed.m0", "memory.bandwidth.m0"):
+                item = run["metrics"][key]
+                item.update(median=value, first_seven=value, median_after_one_replacement=[value, value])
+            run["metrics"]["memory.bandwidth.m0"].update(unit="ns", direction="lower_is_better")
+        report["summary"] = kit["summarise"](report["runs"])
+        original = copy.deepcopy(report)
+        rows = [line.split() for line in timing["drift"](report).splitlines()[-23:]]
+        changes = {row[0]: row[5:9] for row in rows}
+        self.assertEqual(changes["cpu.mixed.m0"], ["-20.00%", "+25.00%", "+0.00%", "-20.00%"])
+        self.assertEqual(changes["memory.bandwidth.m0"], ["+25.00%", "-20.00%", "+0.00%", "+25.00%"])
+        self.assertEqual(report, original)
+
+    def test_drift_surfaces_a_hidden_outlier_and_paired_extension_effect(self):
+        report = self.timing_report()
+        runs = report["runs"]
+        # One low sample leaves all run medians, MAD and replacement bounds unchanged.
+        for run in runs:
+            for item in run["metrics"].values():
+                item.update(within_cv=0, outliers=0)
+        runs[2]["metrics"]["memory.bandwidth.m1"] = observation(7)
+        report["summary"] = kit["summarise"](runs)
+        row = timing["drift"](report).splitlines()[-23].split()
+        self.assertEqual(row[:5], ["memory.bandwidth.m1", "0.00%", "0.00%",
+                                  f"{observation(7)['within_cv']:.2%}", "3"])
+        self.assertEqual(row[5:], ["+0.00%"] * 4 + ["0"])
+        runs[1]["metrics"]["cpu.mixed.m1"] = observation(14)
+        report["summary"] = kit["summarise"](runs)
+        row = timing["drift"](report).splitlines()[-23].split()
+        self.assertEqual(row[:3], ["cpu.mixed.m1", "0.00%", "20.33%"])
+        self.assertEqual(row[4:], ["2", "+50.00%", "+0.00%", "+0.00%", "+0.00%", "1"])
+
+    def test_drift_refuses_missing_or_impossible_observations(self):
+        archive = self.timing_report(ARCHIVED)
+        for run in archive["runs"]:
+            for item in run["metrics"].values():
+                del item["median_after_one_replacement"], item["warmup_ms"]
+        self.assertIn("R5", timing["drift"](archive))
+        report = self.timing_report()
+        for index in (0, 2, 4):
+            run = report["runs"][index]
+            with patch.dict(run["metrics"]):
+                del run["metrics"]["cpu.mixed.m0"]
+                self.assertRaisesRegex(ValueError, "Metric set", timing["drift"], report)
+        # A changed low within-run value can leave both the median and maximum unchanged.
+        item = report["runs"][1]["metrics"]["cpu.mixed.m0"]
+        for field, bad in (("within_cv", -1), ("within_cv", False), ("within_cv", float("inf")),
+                           ("within_cv", 3), ("within_cv", float("nan")), ("unit", ""),
+                           ("median", None), ("median", 0), ("first_seven", True),
+                           ("first_seven", 9), ("duration_ms", float("nan"))):
+            with self.subTest(field=field, bad=bad), patch.dict(item, {field: bad}):
+                for mode in ("study", "review", "drift"):
+                    self.assertRaises(ValueError, timing[mode], report)
+        for field, bad in (("unit", "ns"), ("direction", "lower_is_better")):
+            with patch.dict(item, {field: bad}), self.assertRaisesRegex(timing["kit"]["Stop"], "definition"):
+                timing["drift"](report)
+        for run in report["runs"]:
+            run["metrics"]["cpu.mixed.m0"]["direction"] = "unknown"
+        report["summary"] = kit["summarise"](report["runs"])
+        self.assertRaisesRegex(ValueError, "direction", timing["drift"], report)
+
+    def test_drift_cli_rejects_duplicate_fields_without_echoing_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.json"
+            command = [sys.executable, "-I", timing["__file__"], "--drift", path]
+            report = json.dumps(self.timing_report())
+            path.write_text(report)
+            result = subprocess.run(command, text=True, capture_output=True, check=True)
+            self.assertIn("R5", result.stdout)
+            path.write_text(report.replace('"median":', '"median":"PRIVATE","median":', 1))
+            result = subprocess.run(command, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("PRIVATE", result.stderr)
 
     def test_packaged_output_is_normalised_before_the_agent_sees_it(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -447,6 +447,10 @@ import json
 summary=json.load(open('$RUN_DIR/bundle.json'))['telemetry']
 ticks=[e for e in map(json.loads,open('$RUN_DIR/events.ndjson')) if e['type']=='module.telemetry']
 assert ticks and len(ticks)==summary['samples']
+rss=[e['agent_rss_bytes'] for e in ticks if 'agent_rss_bytes' in e]
+assert rss and all(type(n) is int and n>0 and n%1024==0 for n in rss)
+assert summary['agent_rss']==dict(samples=len(rss),min_bytes=min(rss),max_bytes=max(rss),
+    first_bytes=ticks[0].get('agent_rss_bytes'),last_bytes=ticks[-1].get('agent_rss_bytes'))
 for field,key in [('load1','load1'),('memory','mem_used_bytes'),('swap','swap_used_bytes')]:
     valid=[e[key] for e in ticks if e['procfs'][field]]
     assert summary['procfs_samples'][field]==len(valid)
@@ -470,6 +474,7 @@ for e in available:
         assert math.isclose(e['cpu_'+k+'_pct'],100*t[k+'_ticks']/t['total_ticks'],abs_tol=1e-11)
     assert math.isclose(e['cpu_external_busy_pct'],max(0,busy-agent),abs_tol=1e-11)
 "
+try "report includes the sampled process memory range" grep -q "Agent resident memory" "$RUN_DIR/report.html"
 try "report carries the uncalibrated banner" grep -q "Provisional scores" "$RUN_DIR/report.html"
 pycheck "Quick shows the weights used in its mean and the recorded stability adjustment" "
 import json
@@ -944,8 +949,11 @@ echo
 echo "Endurance cycles"
 required_run "$STATE/endurance.json" "$BIN" run --profile endurance --duration-minutes 2 --modules cpu.mixed --json
 CYCLING_ID=$(python3 -c "import json; print(json.load(open('$STATE/endurance.json'))['run']['run_id'])")
-try "independent replay reconstructs Endurance telemetry and diagnosis" \
-  "$BIN" verify "$STATE/endurance.json" --events "$DARCBENCH_HOME/runs/$CYCLING_ID/events.ndjson"
+if "$BIN" verify "$STATE/endurance.json" --events "$DARCBENCH_HOME/runs/$CYCLING_ID/events.ndjson" --json > "$STATE/cycle-check.json"; then
+  ok "independent replay reconstructs Endurance telemetry and diagnosis"
+else
+  bad "independent replay rejected Endurance evidence"
+fi
 pycheck "a cycling run repeats, tags its cycles and reports what it retained" "
 import json
 b=json.load(open('$STATE/endurance.json'))
@@ -961,6 +969,15 @@ assert len(cycles) >= 2, f'a cycling run must complete at least two cycles, got 
 assert cycles==list(range(len(cycles))), f'cycles must be tagged in order: {cycles}'
 windows=b['telemetry']['cycle_windows']
 assert [w['cycle'] for w in windows]==cycles
+log=json.load(open('$STATE/cycle-check.json'))['event_log']
+assert log['consistent'] and log['telemetry_recomputed']
+rss=[e.get('agent_rss_bytes') for e in map(json.loads,open('$DARCBENCH_HOME/runs/$CYCLING_ID/events.ndjson')) if e['type']=='module.telemetry']
+assert len(log['agent_rss_by_cycle'])==len(windows)
+for w,row in zip(windows,log['agent_rss_by_cycle']):
+    series=rss[w['start']:w['end']]
+    valid=[n for n in series if n is not None]
+    expected=dict(first_bytes=series[0],last_bytes=series[-1],min_bytes=min(valid),max_bytes=max(valid),samples=len(valid)) if valid else None
+    assert row==dict(cycle=w['cycle'],ticks=len(series),observed=expected)
 end=0
 for w in windows:
     assert end <= w['start'] <= w['end'] <= b['telemetry']['samples']

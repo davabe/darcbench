@@ -40,6 +40,18 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
   compares elapsed and thread CPU time for fixed batches of JSON work.
   It is excluded from the distributed agent and scoring model.
 
+### Endurance diagnostics
+
+- The dashboard compares the first and last complete cycles and shows
+  the agent's sampled resident memory independently of system memory.
+  Signed reports and event verification retain the observed RSS range,
+  exact endpoint coverage and sample count.
+- The offline field review adds `--drift` to show changes in run order,
+  including intermediate excursions. No measurements are discarded.
+- The agent writes directly into the event log buffer and avoids cloning
+  events for absent subscribers. Cancellation and replay retain their
+  original evidence requirements.
+
 ### Workloads
 
 JSON serialisation reserves a fresh, exactly sized output buffer for each

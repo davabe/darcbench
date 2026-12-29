@@ -322,9 +322,13 @@ const gib = (bytes: number) => bytes > 0 && bytes < 0.05 * 1024 ** 3 ? '<0.1' : 
 export function Telemetry({
   latest,
   history,
+  agentRssPeakBytes,
+  agentRssPartial,
 }: {
   latest: TelemetryPoint | null;
   history: TelemetryPoint[];
+  agentRssPeakBytes?: number | null;
+  agentRssPartial?: boolean;
 }) {
   return (
     <section className="panel" aria-labelledby="telemetry-heading" aria-live="off">
@@ -380,6 +384,19 @@ export function Telemetry({
           <div className="tile-value">{latest?.memUsed != null ? `${gib(latest.memUsed)} GiB` : '—'}</div>
           {latest?.memTotal != null && <div className="muted">of {gib(latest.memTotal)} GiB in /proc/meminfo</div>}
         </div>
+        {latest && (
+          <div className="tile">
+            <div className="tile-label">Agent RSS</div>
+            <div className="tile-value">
+              {latest.agentRssBytes == null ? 'Unavailable' : byteEstimate(latest.agentRssBytes)}
+            </div>
+            {agentRssPeakBytes != null && (
+              <div className="muted">
+                Sampled peak {byteEstimate(agentRssPeakBytes)}{agentRssPartial && ' · partial coverage'}
+              </div>
+            )}
+          </div>
+        )}
         <div className="tile">
           <div className="tile-label">CPU clock</div>
           <div className="tile-value">{latest?.freqMhz ? `${Math.round(latest.freqMhz)} MHz` : 'n/a'}</div>

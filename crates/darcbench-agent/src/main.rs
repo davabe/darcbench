@@ -1654,6 +1654,7 @@ fn verify(
                         "events": log.events,
                         "signed_prefix": bundle.run.event_count,
                         "telemetry_recomputed": log.telemetry_recomputed,
+                        "agent_rss_by_cycle": log.agent_rss_by_cycle,
                     }),
                     Err(error) => serde_json::json!({"consistent": false, "error": error.to_string()}),
                 }),
@@ -1757,15 +1758,36 @@ fn verify(
         }
         if let Some(log) = &log {
             match log {
-                Ok(verified) => outln!(
-                    "  event log        {} signed events and 2 notifications checked, {}",
-                    bundle.run.event_count,
-                    if verified.telemetry_recomputed {
-                        "telemetry recomputed"
-                    } else {
-                        "legacy telemetry count checked"
+                Ok(verified) => {
+                    outln!(
+                        "  event log        {} signed events and 2 notifications checked, {}",
+                        bundle.run.event_count,
+                        if verified.telemetry_recomputed {
+                            "telemetry recomputed"
+                        } else {
+                            "legacy telemetry count checked"
+                        }
+                    );
+                    if let Some(rss) = bundle
+                        .telemetry
+                        .agent_rss
+                        .filter(|_| verified.telemetry_recomputed)
+                    {
+                        outln!(
+                            "  agent RSS        {} to {} observed ({}/{} ticks)",
+                            human_bytes(rss.min_bytes),
+                            human_bytes(rss.max_bytes),
+                            rss.samples,
+                            bundle.telemetry.samples
+                        );
+                        if !verified.agent_rss_by_cycle.is_empty() {
+                            outln!(
+                                "                   {} cycle windows available with --json",
+                                verified.agent_rss_by_cycle.len()
+                            );
+                        }
                     }
-                ),
+                }
                 Err(error) => outln!("  event log        {}", style.red(&error.to_string())),
             }
         }

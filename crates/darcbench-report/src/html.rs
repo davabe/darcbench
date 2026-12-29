@@ -649,6 +649,7 @@ pub fn render(bundle: &Bundle) -> String {
         <tr><th>Mean I/O wait</th><td>{iowait}</td></tr>
         {cgroup}
         <tr><th>Peak load1</th><td>{load}</td></tr>
+        <tr><th>Agent resident memory</th><td>{rss}</td></tr>
         <tr><th>Peak visible memory used</th><td>{memory}</td></tr>
         <tr><th>Peak visible swap used</th><td>{swap}</td></tr>
         <tr><th>Reported CPU frequency drift</th><td>{drift}</td></tr>
@@ -689,6 +690,11 @@ pub fn render(bundle: &Bundle) -> String {
         ),
         iowait = available(t.cpu_samples, format!("{:.2}%", t.cpu_iowait_pct_mean)),
         load = procfs(t.procfs_samples.map(|c| c.load1), format!("{:.2}", t.load1_max)),
+        rss = t.agent_rss.map(|r| {
+            let at = |value: Option<u64>| value.map(size).unwrap_or_else(|| "unavailable".to_owned());
+            format!("First tick {}, last tick {}. Observed range {} to {} ({}/{} ticks). Process RSS includes shared pages. Sampling can miss brief peaks.",
+                at(r.first_bytes),at(r.last_bytes),size(r.min_bytes),size(r.max_bytes),r.samples,t.samples)
+        }).unwrap_or_else(|| "unavailable".to_owned()),
         memory = procfs(t.procfs_samples.map(|c| c.memory), size(t.mem_used_bytes_max)),
         swap = procfs(t.procfs_samples.map(|c| c.swap), size(t.swap_used_bytes_max)),
         drift = t
@@ -1488,6 +1494,21 @@ mod tests {
         assert!(html.contains("Peak visible swap used</th><td>0 B (1/2 ticks)"));
         b.telemetry.swap_used_bytes_max = 4096;
         assert!(render(&b).contains("Peak visible swap used</th><td>4 KiB"));
+    }
+
+    #[test]
+    fn agent_rss_distinguishes_a_missing_endpoint_from_zero() {
+        let mut b = bundle();
+        assert!(render(&b).contains("Agent resident memory</th><td>unavailable"));
+        let rss = |n| darcbench_inventory::TelemetrySnapshot {
+            agent_rss_bytes: n,
+            ..Default::default()
+        };
+        b.telemetry =
+            TelemetrySummary::from_samples(&[rss(None), rss(Some(8192)), rss(Some(4096))]);
+        let html = render(&b);
+        assert!(html.contains("First tick unavailable, last tick 4 KiB"));
+        assert!(html.contains("Observed range 4 KiB to 8 KiB (2/3 ticks)"));
     }
 
     #[test]

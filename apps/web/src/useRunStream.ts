@@ -59,6 +59,7 @@ export interface TelemetryPoint {
   load1: number | null;
   memUsed: number | null;
   memTotal: number | null;
+  agentRssBytes?: number | null;
   freqMhz: number | null;
   tempC: number | null;
   criticalMarginC?: number;
@@ -110,6 +111,8 @@ export interface RunView {
   results: ModuleResult[];
   telemetry: TelemetryPoint[];
   latest: TelemetryPoint | null;
+  agentRssPeakBytes: number | null;
+  agentRssMissing: boolean;
   total: number | null;
   categories: CategoryScore[];
   scoresFinal: boolean;
@@ -138,6 +141,8 @@ const initial: RunView = {
   results: [],
   telemetry: [],
   latest: null,
+  agentRssPeakBytes: null,
+  agentRssMissing: false,
   total: null,
   categories: [],
   scoresFinal: false,
@@ -243,6 +248,9 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
     }
 
     case 'module.telemetry': {
+      const rss = event.agent_rss_bytes;
+      const agentRssBytes = rss != null && Number.isSafeInteger(rss) && rss > 0 && rss % 1024 === 0
+        ? rss : null;
       const point: TelemetryPoint = {
         monoMs: event.mono_ms,
         cpuBusy: event.cpu_unavailable ? null : event.cpu_busy_pct,
@@ -257,6 +265,7 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
         load1: event.procfs?.load1 === false ? null : event.load1,
         memUsed: event.procfs?.memory === false || !event.mem_total_bytes ? null : event.mem_used_bytes,
         memTotal: event.procfs?.memory === false || !event.mem_total_bytes ? null : event.mem_total_bytes,
+        agentRssBytes,
         freqMhz: event.cpu_freq_mhz ?? null,
         tempC: event.cpu_temp_c ?? null,
         criticalMarginC: event.cpu_critical_margin_c,
@@ -267,6 +276,10 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
       return {
         ...base,
         latest: point,
+        // Preserve the sampled peak even after the oldest point leaves the chart.
+        agentRssPeakBytes: agentRssBytes === null ? state.agentRssPeakBytes
+          : Math.max(state.agentRssPeakBytes ?? agentRssBytes, agentRssBytes),
+        agentRssMissing: state.agentRssMissing || agentRssBytes === null,
         telemetry: telemetry.length > TELEMETRY_WINDOW ? telemetry.slice(telemetry.length - TELEMETRY_WINDOW) : telemetry,
       };
     }

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Offline sensitivity analysis for one complete, locally reviewed field report.
 
-The report is unsigned. This simulation cannot establish provenance, change
-the measured rates, predict scheduling effects or qualify scoring anchors.
+The report is unsigned. These diagnostics cannot establish provenance,
+predict scheduling effects or qualify scoring anchors.
 """
 
 import argparse
@@ -24,6 +24,13 @@ class VersionMismatch(ValueError):
 
 def positive(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
+def unique(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError("Duplicate field in report")
+    return result
 
 
 def proposal(work, warmups):
@@ -67,7 +74,7 @@ def sensitivity(items):
 def checked_runs(report):
     if (report["version"] != kit["VERSION"]
             or report["mode"] != "collect" or report["status"] != "complete"
-            or len(report["runs"]) != kit["ATTEMPTS"]):
+            or not isinstance(report["runs"], list) or len(report["runs"]) != kit["ATTEMPTS"]):
         raise ValueError("Expected a complete field series")
     runs = report["runs"]
     # Multiple RC3 workload plans share a report schema and metric counts.
@@ -83,10 +90,11 @@ def checked_runs(report):
     else:
         raise ValueError("Unexpected field report schema")
     keys = runs[0]["metrics"].keys()
+    if any(not isinstance(key, str) or not key.isascii() or not key.isprintable() or len(key) > 80
+           for key in keys):
+        raise ValueError("Invalid metric key")
     if any(run["metrics"].keys() != keys for run in runs):
         raise ValueError("Metric set changed")
-    if kit["summarise"](runs) != report["summary"]:
-        raise ValueError("Summary differs from runs")
     groups = {}
     for name, (_, count) in kit["WORKLOADS"].items():
         groups[name] = [key for key in keys if key.startswith(name + ".")]
@@ -96,8 +104,20 @@ def checked_runs(report):
         raise ValueError("Unexpected module")
     for run in runs:
         for item in run["metrics"].values():
-            if type(item["n"]) is not int or item["n"] not in (7, 14):
+            n = item.get("n")
+            if type(n) is not int or n not in (7, 14):
                 raise ValueError("Invalid sample count")
+            if not isinstance(item.get("unit"), str) or not item["unit"].strip():
+                raise ValueError("Invalid metric unit")
+            if (not all(positive(item.get(k)) for k in ("median", "first_seven", "duration_ms"))
+                    or (n == 7 and item["median"] != item["first_seven"])):
+                raise ValueError("Invalid run medians")
+            cv = item.get("within_cv")
+            # One nonzero value maximises sample CV at sqrt(n). Allow for rounding.
+            if type(cv) not in (int, float) or not 0 <= cv <= math.sqrt(n) * (1 + 1e-12):
+                raise ValueError("Invalid within-run CV")
+    if kit["summarise"](runs) != report["summary"]:
+        raise ValueError("Summary differs from runs")
     return runs, groups
 
 
@@ -111,13 +131,50 @@ def study(report):
     return results
 
 
+def review_header(report):
+    versions = report.get("module_versions")
+    plan = (" | ".join(f"{name}@{versions[name]}" for name in kit["WORKLOADS"])
+            if versions else "workload versions unrecorded")
+    if versions != kit["MODULE_VERSIONS"]:
+        plan = "Archive only | " + plan
+    return ["Private field review | five runs | unsigned | uncalibrated", plan]
+
+
+def drift(report):
+    """Show ordered performance changes without hiding intermediate reversals."""
+    runs, _ = checked_runs(report)
+    lines = review_header(report) + [
+        "CV7 and CV compare the first-seven and selected medians across runs.",
+        "Peak is the largest within-run CV. Run gives its first occurrence.",
+        "R2-R5 compare selected performance with run 1. Positive means faster.",
+        "Ext counts extensions. Rows are sorted by descending Peak.",
+        "", f"{'Metric':<42} {'CV7':>8} {'CV':>8} {'Peak':>8} {'Run':>4}"
+            f" {'R2':>9} {'R3':>9} {'R4':>9} {'R5':>9} {'Ext':>4}"]
+    rows = sorted(report["summary"].items(), key=lambda row: (-row[1]["max_within_cv"], row[0]))
+    for key, summary in rows:
+        items = [run["metrics"][key] for run in runs]
+        first = items[0]["median"]
+        within = [item["within_cv"] for item in items]
+        peak = max(within)
+        if summary["direction"] == "higher_is_better":
+            ratios = [item["median"] / first for item in items[1:]]
+        elif summary["direction"] == "lower_is_better":
+            ratios = [first / item["median"] for item in items[1:]]
+        else:
+            raise ValueError("Unknown metric direction")
+        if not all(positive(ratio) and math.isfinite(ratio * 100) for ratio in ratios):
+            raise ValueError("Invalid performance ratio")
+        changes = " ".join(f"{ratio - 1:+9.2%}" for ratio in ratios)
+        lines.append(f"{key:<42} {summary['first_seven']['cv']:8.2%} {summary['selected']['cv']:8.2%} "
+                     f"{peak:8.2%} {within.index(peak) + 1:4d} {changes} {summary['extensions']:4d}")
+    return "\n".join(lines)
+
+
 def review(report):
     """Private terminal view. Keep the rate, timing and repetition decisions separate."""
     runs, _ = checked_runs(report)
     rows = []
     for key, summary in report["summary"].items():
-        if not isinstance(key, str) or not key.isascii() or not key.isprintable() or len(key) > 80:
-            raise ValueError("Invalid metric key")
         shifts = []
         for run in runs:
             item = run["metrics"][key]
@@ -132,16 +189,11 @@ def review(report):
         worst = max(shifts)
         rows.append((summary["selected"]["cv"], key, worst,
                      shifts.index(worst) + 1, summary["extensions"]))
-    versions = report.get("module_versions")
-    plan = (" | ".join(f"{name}@{versions[name]}" for name in kit["WORKLOADS"])
-            if versions else "workload versions unrecorded")
-    if versions != kit["MODULE_VERSIONS"]:
-        plan = "Archive only | " + plan
-    lines = ["Private field review | five runs | unsigned | uncalibrated", plan,
-             "CV across run medians. Shift is the largest possible median change",
-             "after replacing one measured value at fixed n. Run identifies that attempt.",
-             "Ext counts actual extensions. Rows are sorted by descending CV.",
-             "", f"{'Metric':<42} {'CV':>8} {'Shift':>9} {'Run':>4} {'Ext':>4}"]
+    lines = review_header(report) + [
+        "CV across run medians. Shift is the largest possible median change",
+        "after replacing one measured value at fixed n. Run identifies that attempt.",
+        "Ext counts actual extensions. Rows are sorted by descending CV.",
+        "", f"{'Metric':<42} {'CV':>8} {'Shift':>9} {'Run':>4} {'Ext':>4}"]
     for cv, key, worst, attempt, extensions in sorted(rows, key=lambda r: (-r[0], r[1])):
         lines.append(f"{key:<42} {cv:8.2%} {worst:9.2%} {attempt:4d} {extensions:4d}")
     return "\n".join(lines)
@@ -150,14 +202,24 @@ def review(report):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("report", type=Path)
-    parser.add_argument("--review", action="store_true",
-                        help="Show between-run variability and one-observation sensitivity")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--review", action="store_true",
+                      help="Show between-run variability and one-observation sensitivity")
+    mode.add_argument("--drift", action="store_true",
+                      help="Compare within-run variability and ordered changes from the first run")
     args = parser.parse_args()
     try:
-        report = json.loads(args.report.read_bytes())
-        print(review(report) if args.review else json.dumps(study(report), indent=2, allow_nan=False))
+        report = json.loads(args.report.read_bytes(), object_pairs_hook=unique)
+        if args.drift:
+            print(drift(report))
+        elif args.review:
+            print(review(report))
+        else:
+            print(json.dumps(study(report), indent=2, allow_nan=False))
     except VersionMismatch as exc:
         parser.error(str(exc))
-    except (KeyError, ValueError, TypeError, AttributeError, OSError, ArithmeticError, kit["Stop"]):
-        field = "median replacement bounds" if args.review else "warm-up durations"
+    except (KeyError, ValueError, TypeError, AttributeError, OSError, ArithmeticError,
+            RecursionError, kit["Stop"]):
+        field = ("valid medians, directions and within-run CVs" if args.drift else
+                 "median replacement bounds" if args.review else "warm-up durations")
         parser.error(f"Need one complete report with consistent workload versions, matching summaries and {field}")

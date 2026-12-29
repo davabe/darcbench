@@ -135,11 +135,9 @@ interface ChangeReading {
  * correctly by everyone and "1.12" is not - the same call the CLI's `compare`
  * makes, and deliberately the same arithmetic, so the two agree to the digit.
  *
- * The direction is the agent's, not ours. `ratio` arrives direction-adjusted:
- * above 1.0 means the candidate did better whether the metric counts throughput
- * or latency. Nothing here inspects the metric to decide which way is up,
- * because that decision has already been made once, correctly, by the code that
- * knows each metric's declared direction.
+ * Both the agent's run comparison and the dashboard's cycle comparison
+ * supply a direction-adjusted ratio. Above 1.0 means better performance
+ * whether the metric counts throughput or latency.
  *
  * The word is derived from the *rounded* percentage rather than from the raw
  * ratio, so a change that displays as `0.0%` is never captioned "better". A
@@ -147,7 +145,7 @@ interface ChangeReading {
  * finding, and printing it as one would be the UI manufacturing a signal out of
  * float noise.
  */
-function readChange(ratio: number): ChangeReading {
+export function readChange(ratio: number): ChangeReading {
   const percent = Math.round((ratio - 1) * 1000) / 10;
   if (percent > 0) {
     return { percent, text: `+${percent.toFixed(1)}%`, word: 'better', toneClass: 'delta-better' };
@@ -166,7 +164,7 @@ function readChange(ratio: number): ChangeReading {
  * and to a reader who cannot distinguish `--ok` from `--bad` - so the sign and
  * the word carry the meaning and the colour only reinforces it.
  */
-function ChangeCell({ reading }: { reading: ChangeReading }) {
+export function ChangeCell({ reading }: { reading: ChangeReading }) {
   return (
     <span className={`delta ${reading.toneClass}`}>
       <span className="delta-value">{reading.text}</span>

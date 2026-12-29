@@ -1,8 +1,8 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import type { AgentMeta, PreflightCompleted, ProfileInfo } from './types';
-import { preflightCompleted, runCompleted, runCreated, telemetry } from './test/events';
+import { metric, moduleCompleted, preflightCompleted, runCompleted, runCreated, sample, telemetry } from './test/events';
 import fallbackHtml from '../../../crates/darcbench-agent/ui/fallback.html?raw';
 import fallbackJs from '../../../crates/darcbench-agent/ui/fallback.js?raw';
 
@@ -334,7 +334,7 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
 });
 
 describe('joining a run the picker cannot offer', () => {
-  it('returns to an available profile when it ends', async () => {
+  async function joinCustom() {
     let source!: EventTarget;
     vi.stubGlobal('EventSource', class extends EventTarget {
       constructor() {
@@ -348,12 +348,43 @@ describe('joining a run the picker cannot offer', () => {
     await renderApp();
     const picker = await screen.findByLabelText<HTMLSelectElement>('Profile');
     await waitFor(() => expect(picker.value).toBe('custom'));
+    return { source, picker };
+  }
 
+  it('returns to an available profile when it ends', async () => {
+    const { source, picker } = await joinCustom();
     act(() => {
       const event = runCompleted(0);
       source.dispatchEvent(new MessageEvent(event.type, { data: JSON.stringify(event) }));
     });
     await waitFor(() => expect(picker.value).toBe('standard'));
     expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Check preflight' }).disabled).toBe(false);
+  });
+
+  it('keeps live samples separate from cycle medians and marks incomplete telemetry after a gap', async () => {
+    const { source } = await joinCustom();
+    const late = moduleCompleted(2, [metric('hash.single', 60)]);
+    late.result.cycle = 1;
+    act(() => {
+      for (const event of [
+        { ...runCreated(0, ['cpu.mixed']), profile: 'custom' }, moduleCompleted(1), late,
+        sample(3, { value: 300 }), { ...telemetry(4), agent_rss_bytes: 2 ** 24 },
+      ]) {
+        source.dispatchEvent(new MessageEvent(event.type, { data: JSON.stringify(event) }));
+      }
+    });
+    const panel = await screen.findByRole('region', { name: 'Cycle drift' });
+    expect(within(panel).getByText('-50.0%')).toBeTruthy();
+    const raw = within(screen.getByRole('region', { name: 'Raw measurements' }));
+    expect(raw.getAllByText('hash.single')).toHaveLength(3);
+    expect(raw.getByText('live')).toBeTruthy();
+    expect(screen.getByText('Sampled peak 16.0 MiB')).toBeTruthy();
+    act(() => {
+      const event = runCompleted(6);
+      source.dispatchEvent(new MessageEvent(event.type, { data: JSON.stringify(event) }));
+    });
+    expect(screen.queryByRole('region', { name: 'Cycle drift' })).toBeNull();
+    expect(screen.getByText('Sampled peak 16.0 MiB · partial coverage')).toBeTruthy();
+    expect(raw.getAllByText('hash.single')).toHaveLength(2);
   });
 });

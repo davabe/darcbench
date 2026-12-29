@@ -290,6 +290,10 @@ pub struct TelemetryEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub procfs: Option<ProcfsReadings>,
     pub load1: f64,
+    /// Agent process resident bytes at this tick. Includes shared pages
+    /// and runtime overhead. Child processes and other tasks are excluded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_rss_bytes: Option<u64>,
     pub mem_used_bytes: u64,
     pub mem_total_bytes: u64,
     pub swap_used_bytes: u64,

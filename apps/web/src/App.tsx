@@ -10,6 +10,7 @@ import {
   Telemetry,
 } from './components';
 import { RunComparisonPanel } from './comparison';
+import { CycleDriftPanel } from './cycleDrift';
 import { CategoryBalancePanel } from './radar';
 import type { AgentMeta, Inventory, MemoryCapacity, PreflightCompleted, ProfileInfo } from './types';
 import { useRunStream } from './useRunStream';
@@ -383,7 +384,14 @@ export default function App() {
           score event has arrived. */}
       <CategoryBalancePanel categories={view.categories} total={view.total} />
 
-      <Telemetry latest={view.latest} history={view.telemetry} />
+      <Telemetry
+        latest={view.latest}
+        history={view.telemetry}
+        agentRssPeakBytes={view.agentRssPeakBytes}
+        agentRssPartial={view.incomplete || view.agentRssMissing}
+      />
+
+      <CycleDriftPanel results={view.results} incomplete={view.incomplete} />
 
       <MetricTable metrics={metrics} />
 

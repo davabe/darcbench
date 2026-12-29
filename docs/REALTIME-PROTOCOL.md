@@ -80,6 +80,21 @@ rate fields with no valid interval. Both numeric fields of an unavailable
 source are zero placeholders for v1 readers. Omission in a historical
 event cannot prove that a zero was a successful read.
 
+The optional `module.telemetry.agent_rss_bytes` is the resident size of
+the agent process at this tick, in bytes. Linux supplies `VmRSS` in KiB.
+The agent omits missing, malformed and zero readings. This is a sample
+taken during the run. The dashboard peak covers only received samples.
+The [signed summary](DATA-MODEL.md) records coverage and endpoints.
+
+With a verified event stream, `verify --events events.ndjson --json`
+includes `event_log.agent_rss_by_cycle`. The list is empty for a single
+pass or absent RSS evidence. Otherwise each entry carries the zero-based
+`cycle`, scheduled `ticks` in the signed half-open window, and `observed`
+using the same coverage fields as the summary. An empty window or a
+window with no readable samples has a null observation. Do not subtract
+arbitrary endpoints to infer a leak. Different phases can have different
+working sets and the process retains evidence until the run closes.
+
 When present, `module.telemetry.procfs` reports separate booleans for
 `load1`, `memory` and `swap`. A false flag marks the corresponding numeric
 fields as zero placeholders. Memory requires both `MemTotal` and

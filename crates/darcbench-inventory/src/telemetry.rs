@@ -29,6 +29,28 @@ use serde::{Deserialize, Serialize};
 
 use crate::read_into;
 
+// Linux expresses this field in KiB with the literal unit kB. A missing
+// or malformed observation must not turn into a zero on the trend line.
+fn agent_rss(status: &str) -> Option<u64> {
+    let mut readings = status
+        .lines()
+        .filter_map(|line| line.strip_prefix("VmRSS:"));
+    let mut fields = readings.next()?.split_ascii_whitespace();
+    let digits = fields.next()?;
+    if !digits.bytes().all(|c| c.is_ascii_digit())
+        || fields.next()? != "kB"
+        || fields.next().is_some()
+        || readings.next().is_some()
+    {
+        return None;
+    }
+    digits
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+        .filter(|n| *n > 0)
+}
+
 /// One telemetry observation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TelemetrySnapshot {
@@ -47,6 +69,10 @@ pub struct TelemetrySnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub procfs: Option<ProcfsReadings>,
     pub load1: f64,
+    /// Agent process resident bytes at this tick. Includes shared pages
+    /// and runtime overhead. Child processes and other tasks are excluded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_rss_bytes: Option<u64>,
     pub mem_used_bytes: u64,
     pub mem_total_bytes: u64,
     pub swap_used_bytes: u64,
@@ -508,6 +534,9 @@ impl TelemetrySampler {
             None
         };
         snapshot.load1 = load1.unwrap_or(0.0);
+        if read_into("/proc/self/status", &mut self.buffer) {
+            snapshot.agent_rss_bytes = agent_rss(&self.buffer);
+        }
 
         // Only the four fields a snapshot carries, parsed in place. The full
         // `MemoryInfo` collector reads two extra files and allocates two owned
@@ -1170,6 +1199,28 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         assert!(sampler.cpu_thermals().cpu_critical_margin_partial);
         assert_eq!(sampler.cpu_temperature(), None);
+    }
+
+    #[test]
+    fn agent_rss_is_optional_and_counts_only_unambiguous_resident_kib() {
+        assert_eq!(
+            agent_rss("VmSize: 10 kB\nVmRSS:\t8 kB\nRssAnon: 3 kB"),
+            Some(8192)
+        );
+        for bad in [
+            "",
+            "VmRSS: 0 kB",
+            "VmRSS: 1 MB",
+            "VmRSS: -1 kB",
+            "VmRSS: +1 kB",
+            "VmRSS: 4 kB extra",
+            "VmRSS: 8 kB\nVmRSS: 4 kB",
+            "VmRSS: 18014398509481984 kB",
+        ] {
+            assert_eq!(agent_rss(bad), None);
+        }
+        let value = serde_json::to_value(TelemetrySnapshot::default()).unwrap();
+        assert!(value.get("agent_rss_bytes").is_none());
     }
 
     #[test]

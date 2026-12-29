@@ -65,6 +65,17 @@ pub struct VerifiedLog {
 pub struct VerifiedSummary {
     pub events: usize,
     pub telemetry_recomputed: bool,
+    /// Derived only after verifying the entire log and its signed windows.
+    pub agent_rss_by_cycle: Vec<CycleRss>,
+}
+
+/// A window with missing ticks stays in place. The sampled range describes
+/// all agent activity during this cycle, including retained evidence.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct CycleRss {
+    pub cycle: u32,
+    pub ticks: usize,
+    pub observed: Option<crate::bundle::AgentRss>,
 }
 
 /// Check a stream with an optional need for later replay. No events are
@@ -215,7 +226,21 @@ fn check_stream(
             return Err(LogError::Diagnosis);
         }
     }
+    let mut agent_rss_by_cycle = Vec::new();
+    if current && bundle.telemetry.agent_rss.is_some() {
+        for window in &bundle.telemetry.cycle_windows {
+            let ticks = samples
+                .get(window.start..window.end)
+                .ok_or(LogError::Telemetry)?;
+            agent_rss_by_cycle.push(CycleRss {
+                cycle: window.cycle,
+                ticks: ticks.len(),
+                observed: crate::bundle::AgentRss::collect(ticks),
+            });
+        }
+    }
     Ok(VerifiedSummary {
+        agent_rss_by_cycle,
         events: count,
         telemetry_recomputed: current,
     })
@@ -267,6 +292,12 @@ fn valid_counter_intervals(samples: &[TelemetrySnapshot]) -> bool {
         .iter()
         .find_map(|s| s.cpu_time.map(|t| t.ticks_per_second));
     for sample in samples {
+        if sample
+            .agent_rss_bytes
+            .is_some_and(|n| n == 0 || !n.is_multiple_of(1024))
+        {
+            return false;
+        }
         if sample.procfs.is_some() != has_procfs {
             return false;
         }
@@ -1051,6 +1082,93 @@ mod tests {
         PreflightFinding, ReportGenerated, RiskClass, RunCreated, Severity,
     };
     use darcbench_scoring::ScoringModel;
+
+    #[test]
+    fn agent_rss_coverage_is_recomputed_from_the_signed_ticks() {
+        let stream = |rss: [Option<u64>; 3]| {
+            let mut b = endurance_bundle(2);
+            b.telemetry.cycle_windows[0].end = 3;
+            b.telemetry.cycle_windows[1].start = 3;
+            b.telemetry.cycle_windows[1].end = 3;
+            make_signed_stream(b, &[preflight()], |events| {
+                events.splice(
+                    7..7,
+                    rss.map(|value| {
+                        let s = TelemetrySnapshot {
+                            agent_rss_bytes: value,
+                            ..Default::default()
+                        };
+                        (
+                            0,
+                            Event::ModuleTelemetry(
+                                serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap(),
+                            ),
+                        )
+                    }),
+                );
+            })
+        };
+        let (mut b, log) = stream([None, Some(8192), Some(4096)]);
+        assert!(verify(&b, &log).unwrap().telemetry_recomputed);
+        let checked = verify_reader(&b, log.as_bytes()).unwrap();
+        assert_eq!(
+            checked.agent_rss_by_cycle,
+            vec![
+                CycleRss {
+                    cycle: 0,
+                    ticks: 3,
+                    observed: b.telemetry.agent_rss
+                },
+                CycleRss {
+                    cycle: 1,
+                    ticks: 0,
+                    observed: None
+                },
+            ]
+        );
+        let measured = b.telemetry.agent_rss.as_mut().unwrap();
+        assert_eq!(measured.samples, 2);
+        assert_eq!(measured.first_bytes, None);
+        assert_eq!(measured.last_bytes, Some(4096));
+        measured.max_bytes = 16384;
+        // Keep both the signature and the terminal report descriptor valid
+        // to isolate the discrepancy in the telemetry summary.
+        let check_changed = |candidate: &mut Bundle| {
+            candidate
+                .sign(&crate::AgentKey::generate().unwrap())
+                .unwrap();
+            let mut lines: Vec<_> = log.lines().map(str::to_owned).collect();
+            let line = &mut lines[candidate.run.event_count as usize];
+            let mut envelope: Envelope = serde_json::from_str(line).unwrap();
+            let Event::ReportGenerated(report) = &mut envelope.event else {
+                unreachable!()
+            };
+            report.bundle_sha256 = candidate.digest().unwrap();
+            report.bytes = serde_json::to_vec_pretty(&candidate).unwrap().len() as u64;
+            *line = serde_json::to_string(&envelope).unwrap();
+            assert!(matches!(
+                verify(candidate, &lines.join("\n")),
+                Err(LogError::Telemetry)
+            ));
+        };
+        check_changed(&mut b);
+        b.telemetry.agent_rss = None;
+        check_changed(&mut b);
+        for invalid in [0, 4097] {
+            let (bad, events) = stream([Some(1024), Some(invalid), Some(8192)]);
+            assert!(matches!(verify(&bad, &events), Err(LogError::Telemetry)));
+        }
+        let (old, events) = stream([None, None, None]);
+        assert!(!serde_json::to_value(&old.telemetry)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("agent_rss"));
+        assert!(verify_reader(&old, events.as_bytes())
+            .unwrap()
+            .agent_rss_by_cycle
+            .is_empty());
+    }
 
     #[test]
     fn signed_replay_distinguishes_missing_procfs_fields_from_observed_zeroes() {

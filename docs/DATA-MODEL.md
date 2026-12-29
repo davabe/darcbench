@@ -127,6 +127,17 @@ consumption. A historical inventory without the remaining allowance
 cannot establish current-style headroom. Volatile usage and headroom are
 excluded from the environment digest.
 
+The optional signed `telemetry.agent_rss` covers the local agent process.
+It reports `samples`, `min_bytes` and `max_bytes` from successful observations.
+`first_bytes` and `last_bytes` are null if the respective boundary tick
+lacked a reading. Both refer to the same observation for a single tick.
+No valid observations means the whole object is absent. Historical reports
+may lack this signal. A verifier with the event log reconstructs every field.
+A sampled maximum can miss short peaks. Resident memory includes shared
+pages and retained results, excludes child processes and does not measure
+live allocator objects. The observation does not contribute to scoring,
+admission, the inventory digest or comparison eligibility.
+
 `events_digest` covers the first `event_count` ordered envelopes. The two
 final notifications refer back to the completed bundle. The full telemetry
 series is in `events.ndjson`. See the

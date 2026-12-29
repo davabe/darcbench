@@ -390,6 +390,7 @@ mod tests {
             cpu_iowait_pct: 0.0,
             procfs: None,
             load1: 4.0,
+            agent_rss_bytes: None,
             mem_used_bytes: 0,
             mem_total_bytes: 0,
             swap_used_bytes: 0,

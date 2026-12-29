@@ -151,6 +151,19 @@ describe('Telemetry', () => {
     expect(screen.queryByText(/elevated CPU steal/)).toBeNull();
   });
 
+  it('distinguishes current agent RSS, an earlier sampled peak and unknown readings', () => {
+    const agent = () => within(screen.getByText('Agent RSS').parentElement!);
+    const { rerender } = render(<Telemetry latest={point()} history={[]} />);
+    expect(agent().getByText('Unavailable')).toBeTruthy();
+    expect(agent().queryByText(/peak/)).toBeNull();
+    rerender(<Telemetry latest={point({ agentRssBytes: 2 ** 23 })} history={[]} agentRssPeakBytes={2 ** 24} />);
+    expect(agent().getByText('8.0 MiB')).toBeTruthy();
+    expect(agent().getByText('Sampled peak 16.0 MiB')).toBeTruthy();
+    rerender(<Telemetry latest={point()} history={[]} agentRssPeakBytes={2 ** 24} agentRssPartial />);
+    expect(agent().getByText('Unavailable')).toBeTruthy();
+    expect(agent().getByText('Sampled peak 16.0 MiB · partial coverage')).toBeTruthy();
+  });
+
   it('shows the core-only source and keeps lost coverage visible without a margin', () => {
     const coreCoverage = { channels: 12, alarm: false, at_max: false };
     const { rerender } = render(

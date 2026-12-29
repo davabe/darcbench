@@ -116,6 +116,29 @@ describe('the event fold', () => {
     expect(partial.latest).toMatchObject({ cpuBusy: 7, cpuExternal: null });
   });
 
+  it('keeps agent RSS independent of host memory and preserves sampled peaks beyond the chart', () => {
+    const first = { ...telemetry(0), agent_rss_bytes: 2048, procfs: { load1: true, memory: false, swap: false } };
+    const view = fold([first]);
+    expect(view.latest).toMatchObject({ memUsed: null, agentRssBytes: 2048 });
+    const later = fold(Array.from({ length: TELEMETRY_WINDOW }, (_, i) =>
+      ({ ...telemetry(i + 1), agent_rss_bytes: 1024 })), view);
+    expect(later.telemetry[0]?.agentRssBytes).toBe(1024);
+    expect(later).toMatchObject({ agentRssPeakBytes: 2048, agentRssMissing: false });
+    const gap = fold([telemetry(TELEMETRY_WINDOW + 1)], later);
+    expect(gap.latest?.agentRssBytes).toBeNull();
+    expect(gap).toMatchObject({ agentRssPeakBytes: 2048, agentRssMissing: true });
+    const next = reduceRunView(gap, { type: 'reset', runId: 'run_y' });
+    expect(next).toMatchObject({ agentRssPeakBytes: null, agentRssMissing: false });
+  });
+
+  it.each([undefined, 0, -1024, 1025, 2 ** 53, NaN])('rejects unavailable or malformed agent RSS (%s)', rss => {
+    const view = fold([{ ...telemetry(0), agent_rss_bytes: rss }]);
+    expect(view.latest?.agentRssBytes).toBeNull();
+    expect(view).toMatchObject({ agentRssPeakBytes: null, agentRssMissing: true });
+    const later = fold([{ ...telemetry(1), agent_rss_bytes: 4096 }], view);
+    expect(later).toMatchObject({ agentRssPeakBytes: 4096, agentRssMissing: true });
+  });
+
   it('retains source and alarm flags only on the tick reporting them', () => {
     const coverage = { channels: 12, alarm: true, at_max: false };
     const view = fold([
