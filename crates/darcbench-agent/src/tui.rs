@@ -717,8 +717,8 @@ pub(crate) async fn drive(handle: Arc<RunHandle>) -> Result<Outcome> {
     let backlog = handle.events_since(None).unwrap_or_default();
 
     let mut view = View::new(handle.profile);
-    for envelope in &backlog {
-        view.fold(envelope);
+    for envelope in backlog {
+        view.fold(&envelope);
     }
 
     let guard = TerminalGuard::enter()?;
@@ -801,7 +801,7 @@ enum Stream {
 /// Returns once the channel is empty, so the caller can draw one frame that
 /// reflects everything that has arrived rather than one event out of a burst.
 fn drain(
-    events: &mut tokio::sync::broadcast::Receiver<Envelope>,
+    events: &mut tokio::sync::broadcast::Receiver<Arc<Envelope>>,
     handle: &RunHandle,
     view: &mut View,
 ) -> Stream {

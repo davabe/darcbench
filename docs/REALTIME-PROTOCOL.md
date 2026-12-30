@@ -192,6 +192,10 @@ Standalone `run --json` has no live readers. It omits the replay queue and
 broadcast channel and keeps the full ordered log for the same signed
 commit. Plain output, the terminal dashboard and `serve --json` all retain
 live delivery. An empty subscriber list never disables replay on a live run.
+The channel, replay window and reconnecting readers share each immutable
+event. A slow reader can finish a snapshot after the window moves on.
+The [live replay measurements](experiments/2026-12-30-history.md#live-replay)
+cover the cost of taking snapshots and the memory they retain.
 A committed report has an immutable bundle. The CLI streams its compact
 JSON line and optional pretty export from that same result.
 

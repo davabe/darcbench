@@ -934,9 +934,11 @@ pub(crate) enum EventDelivery {
 }
 
 struct LiveEvents {
-    replay: VecDeque<Envelope>,
+    // The replay window, channel and any reconnecting viewers refer to
+    // one immutable frame. A snapshot never clones its strings or payload.
+    replay: VecDeque<Arc<Envelope>>,
     /// Closed by the terminal event, leaving the replay window available.
-    sender: Option<broadcast::Sender<Envelope>>,
+    sender: Option<broadcast::Sender<Arc<Envelope>>>,
 }
 
 /// Store pass number and completed module count together. A reader
@@ -1283,7 +1285,7 @@ impl RunHandle {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Envelope> {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<Envelope>> {
         self.events
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1313,7 +1315,7 @@ impl RunHandle {
     ///
     /// Returns `None` if replay was disabled or the requested position fell
     /// out of the buffer. A client must be able to distinguish gaps from EOF.
-    pub(crate) fn events_since(&self, after: Option<u64>) -> Option<Vec<Envelope>> {
+    pub(crate) fn events_since(&self, after: Option<u64>) -> Option<Vec<Arc<Envelope>>> {
         let live = self.events.read().ok()?;
         let events = &live.as_ref()?.replay;
         match after {
@@ -1421,12 +1423,11 @@ impl RunHandle {
         }
         // A new subscriber cannot join between the count and queue insertion.
         let terminal = envelope.event.is_stream_terminal();
+        let envelope = Arc::new(envelope);
         if let Some(tx) = live.sender.as_ref().filter(|tx| tx.receiver_count() > 0) {
-            live.replay.push_back(envelope.clone());
-            let _ = tx.send(envelope);
-        } else {
-            live.replay.push_back(envelope);
+            let _ = tx.send(Arc::clone(&envelope));
         }
+        live.replay.push_back(envelope);
         if terminal {
             live.sender = None;
         }
@@ -3668,7 +3669,12 @@ mod tests {
             true
         );
         let events = manager.stored_events(&handle.id, None).unwrap();
-        assert_eq!(handle.events_since(None).unwrap(), events);
+        assert!(handle
+            .events_since(None)
+            .unwrap()
+            .iter()
+            .map(AsRef::as_ref)
+            .eq(&events));
         assert_eq!(manager.index().count().unwrap(), 1);
         let restarted = RunManager::new(manager.state_dir.clone(), manager.key.clone());
         restarted.reconcile_index();
@@ -3687,7 +3693,10 @@ mod tests {
         let events = handle.events_since(None).unwrap();
         let last = events.last().unwrap().seq;
         let resume = |after| manager.stored_events(&handle.id, Some(after));
-        assert_eq!(resume(last - 1).unwrap(), events[events.len() - 1..]);
+        assert_eq!(
+            resume(last - 1).unwrap().as_slice(),
+            std::slice::from_ref(events.last().unwrap().as_ref())
+        );
         assert!(resume(last).unwrap().is_empty());
 
         // A link to the same valid bytes must still fail the state directory
@@ -3714,7 +3723,12 @@ mod tests {
         let events = manager
             .stored_events(&handle.id, None)
             .expect("valid recorded failure");
-        assert_eq!(handle.events_since(None).unwrap(), events);
+        assert!(handle
+            .events_since(None)
+            .unwrap()
+            .iter()
+            .map(AsRef::as_ref)
+            .eq(&events));
         assert_eq!(handle.record.lock().unwrap().ndjson.retained_bytes(), 0);
         let bundle = manager.stored_bundle(&handle.id).unwrap();
         let persisted = manager.run_dir(&handle.id).join("bundle.json");
@@ -5215,6 +5229,32 @@ mod tests {
     }
 
     #[test]
+    fn subscribers_and_reconnects_share_the_frame_until_the_last_viewer_leaves() {
+        let handle = watchdog_handle();
+        let mut first = handle.subscribe();
+        let mut second = handle.subscribe();
+        handle.emit_test_events(1);
+        let snapshot = handle.events_since(None).unwrap();
+        let another = handle.events_since(None).unwrap();
+        let live = first.try_recv().unwrap();
+        let delayed = second.try_recv().unwrap();
+        assert!(Arc::ptr_eq(&snapshot[0], &another[0]));
+        assert!(Arc::ptr_eq(&snapshot[0], &live));
+        assert!(Arc::ptr_eq(&live, &delayed));
+        let saved = Arc::downgrade(&live);
+        drop((live, first, second, another, snapshot));
+        // A slow reader can still finish after the window moves on.
+        handle.emit_test_events(REPLAY_BUFFER + 1);
+        assert!(handle.events_since(Some(0)).is_none());
+        assert_eq!(delayed.seq, 0);
+        assert!(
+            matches!(&delayed.event, Event::ModuleWarning(e) if e.warning.message.len() == 1024)
+        );
+        drop(delayed);
+        assert!(saved.upgrade().is_none());
+    }
+
+    #[test]
     fn an_unobserved_terminal_event_moves_into_replay_and_closes_the_stream() {
         use sha2::Digest;
 
@@ -5235,7 +5275,7 @@ mod tests {
         }));
 
         let events = handle.events.read().unwrap();
-        let envelope = events.as_ref().unwrap().replay.back().unwrap();
+        let envelope = events.as_ref().unwrap().replay.back().unwrap().as_ref();
         assert!(matches!(
             &envelope.event,
             Event::RunCompleted(done) if done.verdict.validator_version.as_ptr() == allocation
@@ -5348,8 +5388,8 @@ mod tests {
     /// Mirrors the SSE handler's merge: replay the backlog, then take live
     /// events strictly newer than the last replayed one.
     fn collect(
-        backlog: &[darcbench_protocol::Envelope],
-        live: &mut tokio::sync::broadcast::Receiver<darcbench_protocol::Envelope>,
+        backlog: &[Arc<Envelope>],
+        live: &mut broadcast::Receiver<Arc<Envelope>>,
     ) -> Vec<u64> {
         let highest_replayed = backlog.last().map(|e| e.seq);
         let mut seen: Vec<u64> = backlog.iter().map(|e| e.seq).collect();
