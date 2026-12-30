@@ -83,10 +83,29 @@ pub struct PreparedReplay<R> {
 /// signed prefix or replace any signature, telemetry or terminal checks.
 pub fn prepare_replay<R: Read + Seek>(
     bundle: &Bundle,
+    reader: R,
+    after: Option<u64>,
+) -> Result<PreparedReplay<R>, LogError> {
+    prepare(Authenticated::new(bundle)?, reader, after)
+}
+
+impl crate::AuthenticatedBundle {
+    /// Validate the complete recording against this immutable signed bundle
+    /// and prepare a checked replay, including when resuming after a cursor.
+    pub fn prepare_replay<R: Read + Seek>(
+        &self,
+        reader: R,
+        after: Option<u64>,
+    ) -> Result<PreparedReplay<R>, LogError> {
+        prepare(Authenticated(self), reader, after)
+    }
+}
+
+fn prepare<R: Read + Seek>(
+    authenticated: Authenticated<'_>,
     mut reader: R,
     after: Option<u64>,
 ) -> Result<PreparedReplay<R>, LogError> {
-    let authenticated = Authenticated::new(bundle)?;
     let start = reader.stream_position().map_err(|_| LogError::Read(1))?;
     let mut index = Index::default();
     with_policy(RedactionPolicy::Redact, || {

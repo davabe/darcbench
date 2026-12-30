@@ -32,7 +32,8 @@ use tokio_stream::{Stream, StreamExt};
 
 use crate::config::AccessToken;
 use crate::runner::{
-    PlanProfile, RunError, RunManager, RunPlan, AGENT_VERSION, STANDARD_LOCAL_MODULES,
+    PlanProfile, RunError, RunManager, RunPlan, StoredReplayError, AGENT_VERSION,
+    STANDARD_LOCAL_MODULES,
 };
 use crate::ui;
 
@@ -65,6 +66,29 @@ async fn blocking<T: Send + 'static>(
             "The request could not be completed.",
         )
     })?
+}
+
+// A review, a replay and a download can all decode the same large bundle.
+// Keep the shared slot until the blocking task finishes, even if the
+// request has already been cancelled. Transfers and live controls run
+// outside this slot.
+static RECORDING_READ: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+async fn recording_read<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let slot = RECORDING_READ.acquire().await.map_err(|_| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "state_busy",
+            "The recording reader is unavailable.",
+        )
+    })?;
+    blocking(move || {
+        let _slot = slot;
+        work()
+    })
+    .await
 }
 
 #[derive(Clone)]
@@ -673,7 +697,7 @@ async fn compare_runs(
     let baseline = parse_run_id(&baseline)?;
     let candidate = parse_run_id(&candidate)?;
 
-    blocking(move || {
+    recording_read(move || {
         let _read = state.history_lock()?;
         let comparison = state
             .manager
@@ -741,23 +765,28 @@ async fn get_run(
     // to resume an SSE stream, the clients derive their position from the events
     // themselves, and reading the whole log to produce a number nobody consumes
     // is not worth a file read per request.
-    let indexed = state
-        .manager
-        .index()
-        .get(id.as_str())
-        .ok()
-        .flatten()
-        .filter(|row| {
-            state
-                .manager
-                .bundle_metadata(&id)
-                .is_some_and(|meta| row.matches_file(&meta))
-        })
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?;
-    Ok(Json(serde_json::json!({
-        "summary": indexed_summary(&indexed),
-        "last_seq": serde_json::Value::Null,
-    })))
+    // The archive index and file metadata can block on disk. This small
+    // lookup does not need the recording slot or a full history scan.
+    blocking(move || {
+        let indexed = state
+            .manager
+            .index()
+            .get(id.as_str())
+            .ok()
+            .flatten()
+            .filter(|row| {
+                state
+                    .manager
+                    .bundle_metadata(&id)
+                    .is_some_and(|meta| row.matches_file(&meta))
+            })
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?;
+        Ok(Json(serde_json::json!({
+            "summary": indexed_summary(&indexed),
+            "last_seq": serde_json::Value::Null,
+        })))
+    })
+    .await
 }
 
 async fn cancel_run(
@@ -796,7 +825,7 @@ async fn get_bundle(
 ) -> Result<Response, ApiError> {
     require(&headers, &query, &state, false)?;
     let id = parse_run_id(&run_id)?;
-    let bytes = blocking(move || bundle_bytes(&state, &id)).await?;
+    let bytes = recording_read(move || bundle_bytes(&state, &id)).await?;
     Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
@@ -871,7 +900,7 @@ async fn get_report(
 ) -> Result<Response, ApiError> {
     require(&headers, &query, &state, false)?;
     let id = parse_run_id(&run_id)?;
-    let html = blocking(move || report_html(&state, &id)).await?;
+    let html = recording_read(move || report_html(&state, &id)).await?;
     Ok(([(header::CONTENT_TYPE, "text/html; charset=utf-8")], html).into_response())
 }
 
@@ -941,25 +970,23 @@ async fn recorded_events(
     last_seen: Option<u64>,
 ) -> Result<Response, ApiError> {
     let manager = state.manager.clone();
-    let replay = blocking(move || {
+    let replay = recording_read(move || {
         let _read = state.history_lock()?;
-        state.manager.stored_replay(&id, last_seen).ok_or_else(|| {
-            if let Some(bundle) = state.manager.stored_bundle(&id) {
-                if bundle.has_private_diagnostic() {
-                    return private_diagnostic();
-                }
-                // The result survived and its log did not. Say which, rather
-                // than reporting the run as absent when it plainly is not.
-                ApiError::new(
+        state
+            .manager
+            .stored_replay(&id, last_seen)
+            .map_err(|error| match error {
+                StoredReplayError::PrivateDiagnostic => private_diagnostic(),
+                StoredReplayError::LogUnavailable => ApiError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "event_log_unreadable",
                     "The run exists and its bundle is readable, but `events.ndjson` is \
                          missing or contains a record that could not be decoded.",
-                )
-            } else {
-                ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run.")
-            }
-        })
+                ),
+                StoredReplayError::UnknownRun => {
+                    ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run.")
+                }
+            })
     })
     .await?;
     let stream = replay::StoredEvents::new(replay, manager);
@@ -1085,6 +1112,26 @@ async fn security_headers(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn disconnected_request_holds_the_slot_only_until_the_read_finishes() {
+        use std::time::Duration;
+        let (started, wait) = tokio::sync::oneshot::channel();
+        let (release, finish) = std::sync::mpsc::channel();
+        let first = tokio::spawn(recording_read(move || {
+            let _ = started.send(());
+            let _ = finish.recv_timeout(Duration::from_secs(10));
+            Ok(())
+        }));
+        wait.await.unwrap();
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(RECORDING_READ.try_acquire().is_err());
+        // Unrelated work still has access to the blocking pool.
+        assert_eq!(blocking(|| Ok(17)).await.unwrap(), 17);
+        release.send(()).unwrap();
+        assert_eq!(recording_read(|| Ok(23)).await.unwrap(), 23);
+    }
 
     #[test]
     fn a_misspelled_limit_cannot_expand_the_workload() {
@@ -1595,6 +1642,10 @@ mod tests {
         let failure = review(&id, cookie()).await.err().unwrap();
         assert_eq!(failure.status, StatusCode::CONFLICT);
         assert_eq!(failure.code, "review_unavailable");
+        std::fs::write(manager.run_dir(&id).join("bundle.json"), b"partial").unwrap();
+        let unknown = fetch(&id, cookie(), Some(last - 2)).await.err().unwrap();
+        assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+        assert_eq!(unknown.code, "unknown_run");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1658,7 +1709,10 @@ mod tests {
             replayed.extend(batch);
         }
         assert!(replayed.iter().copied().eq(expected.iter().map(|e| e.seq)));
-        assert!(manager.stored_replay(&id, None).is_none());
+        assert!(matches!(
+            manager.stored_replay(&id, None),
+            Err(StoredReplayError::LogUnavailable)
+        ));
         std::fs::write(&path, &text).unwrap();
         let new_stream = || {
             replay::StoredEvents::new(manager.stored_replay(&id, None).unwrap(), manager.clone())

@@ -275,7 +275,16 @@ verification is underway. Wait for the current operation to finish and
 retry explicitly. Listing summaries, following live events, checking
 progress and cancelling a run remain available.
 
-The server releases the lock before waiting for a client to read. Each
+Within one server process, heavy history requests wait their turn to
+prepare a response. Reviews, score and sample views, comparison, bundle
+downloads, HTML reports and the initial verification for disk replay
+share one slot. A disconnected client leaves the slot occupied until
+its current verification finishes. Large concurrent requests may take
+longer. The [local comparison](experiments/2026-12-30-history.md#simultaneous-readers)
+quantifies the effect on memory and latency.
+
+The server releases the lock and slot before sending the response.
+Slow readers can still retain encoded response bytes in memory. Each
 batch of saved events takes a new lock. If a run starts between batches,
 delivery can end early. Check for `run.completed` and resume after the
 run using the last contiguous event ID. Clients should close a failed
@@ -308,8 +317,8 @@ Authenticated read-only JSON for the history tab. The agent opens the
 published files even for a run still in memory. It checks the bundle
 signature, reads the entire event log, checks measurement evidence and
 reproduces the score card with the declared model. It returns the view
-only after all those checks succeed. The agent serializes concurrent
-reviews to limit peak memory. A fresh request starts the checks again.
+only after all those checks succeed. A fresh request starts the checks
+again, even for a previously reviewed run.
 
 The `darcbench.review/1` projection carries the run ID, event protocol,
 bundle digest, event count, profile, timing, versions, preflight,

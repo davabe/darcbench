@@ -135,6 +135,13 @@ const RETAINED_RUNS_IN_MEMORY: usize = 8;
 
 pub(crate) type StoredReplay = darcbench_report::event_log::PreparedReplay<std::fs::File>;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StoredReplayError {
+    UnknownRun,
+    PrivateDiagnostic,
+    LogUnavailable,
+}
+
 /// Cycles an endurance run completes before the duration target may end it.
 ///
 /// Two, because retention is a comparison and one measurement is not one. A
@@ -1679,28 +1686,34 @@ impl RunManager {
 
     /// A reconnect needs only the unseen events. A gap or corruption anywhere
     /// in the recorded log still makes the entire replay unavailable.
-    pub(crate) fn stored_replay(&self, id: &RunId, after: Option<u64>) -> Option<StoredReplay> {
-        let runs = self.state_dir.join("runs");
-        let bundle = crate::artifacts::read_bundle(&runs, id).ok()?;
+    pub(crate) fn stored_replay(
+        &self,
+        id: &RunId,
+        after: Option<u64>,
+    ) -> Result<StoredReplay, StoredReplayError> {
+        // Keep one authenticated snapshot for privacy, replay and errors.
+        // Reopening the path on failure could classify a replacement file.
+        let bundle = self
+            .stored_bundle(id)
+            .ok_or(StoredReplayError::UnknownRun)?;
         // Rewriting a module.failed envelope would change the signed prefix.
         // Withhold the entire replay, including requests after the failure.
         if bundle.has_private_diagnostic() {
-            return None;
+            return Err(StoredReplayError::PrivateDiagnostic);
         }
-        let file = self.stored_log(id).ok()?;
-        match darcbench_report::event_log::prepare_replay(&bundle, file, after) {
-            Ok(log) => Some(log),
-            Err(error) => {
-                tracing::warn!(%id, %error, "stored event log rejected");
-                None
-            }
-        }
+        let file = self
+            .stored_log(id)
+            .map_err(|_| StoredReplayError::LogUnavailable)?;
+        bundle.prepare_replay(file, after).map_err(|error| {
+            tracing::warn!(%id, %error, "stored event log rejected");
+            StoredReplayError::LogUnavailable
+        })
     }
 
     #[cfg(test)]
     fn stored_events(&self, id: &RunId, after: Option<u64>) -> Option<Vec<Envelope>> {
         let mut events = Vec::new();
-        let mut replay = self.stored_replay(id, after)?;
+        let mut replay = self.stored_replay(id, after).ok()?;
         while let Some(batch) = replay
             .next_batch(|_, _, json| serde_json::from_str::<Envelope>(json))
             .ok()?

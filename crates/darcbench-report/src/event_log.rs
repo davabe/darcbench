@@ -2143,6 +2143,7 @@ mod tests {
     fn prepared_replay_matches_every_selected_envelope_across_batch_boundaries() {
         use std::io::Cursor;
         let (bundle, raw) = signed_stream(endurance_bundle(2), &[preflight()], |_| {});
+        let authenticated = crate::AuthenticatedBundle::try_from(bundle.clone()).unwrap();
         let expected = verify(&bundle, &raw).unwrap().events;
         assert!(expected.len() > 128);
         let ordered = expected
@@ -2161,6 +2162,7 @@ mod tests {
             ] {
                 let mut reader = Cursor::new(format!("prefix{text}").into_bytes());
                 reader.set_position(6);
+                let mut checked = authenticated.prepare_replay(reader.clone(), after).unwrap();
                 let mut replay = prepare_replay(&bundle, reader, after).unwrap();
                 let mut actual = Vec::new();
                 while let Some(batch) = replay
@@ -2174,9 +2176,15 @@ mod tests {
                     .unwrap()
                 {
                     assert!(!batch.is_empty() && batch.len() <= 128);
+                    let same = checked
+                        .next_batch(|_, _, json| serde_json::from_str::<Envelope>(json).unwrap())
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(same, batch);
                     actual.extend(batch);
                 }
                 assert!(replay.next_batch(|_, _, _| ()).unwrap().is_none());
+                assert!(checked.next_batch(|_, _, _| ()).unwrap().is_none());
                 assert!(actual
                     .iter()
                     .eq(expected.iter().filter(|e| after.is_none_or(|a| e.seq > a))));
@@ -2184,6 +2192,10 @@ mod tests {
         }
         for after in [None, Some(u64::MAX)] {
             let tampered = raw.replacen(r#""seq":0"#, r#""seq":0,"extra":true"#, 1);
+            assert!(matches!(
+                authenticated.prepare_replay(Cursor::new(tampered.as_bytes()), after),
+                Err(LogError::Digest)
+            ));
             assert!(matches!(
                 prepare_replay(&bundle, Cursor::new(tampered), after),
                 Err(LogError::Digest)
@@ -2193,6 +2205,10 @@ mod tests {
                 .take(expected.len() - 1)
                 .collect::<Vec<_>>()
                 .join("\n");
+            assert!(matches!(
+                authenticated.prepare_replay(Cursor::new(missing_tail.as_bytes()), after),
+                Err(LogError::Count)
+            ));
             assert!(matches!(
                 prepare_replay(&bundle, Cursor::new(missing_tail), after),
                 Err(LogError::Count)

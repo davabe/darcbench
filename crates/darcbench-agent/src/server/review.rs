@@ -1,7 +1,7 @@
 //! Compact, read-only history. All information comes from one authenticated
 //! bundle and its entire checked log. The projection is not signed evidence.
 
-use super::{blocking, parse_run_id, require, ApiError, AppState, TokenQuery};
+use super::{parse_run_id, recording_read, require, ApiError, AppState, TokenQuery};
 use crate::samples::{self, Selection};
 use crate::summary::score;
 use axum::{
@@ -121,14 +121,8 @@ pub(super) async fn get_samples(
 }
 
 async fn read(state: AppState, id: RunId, view: View) -> Result<Response, ApiError> {
-    // Concurrent tabs must not multiply the memory cost of checking large
-    // bundles. Keep the permit until the blocking operation itself ends,
-    // even if the browser disconnected while the agent was reading.
-    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
-    let slot = SLOT.acquire().await.map_err(|_| unavailable())?;
     let sheet = matches!(view, View::Sheet(_));
-    let bytes = blocking(move || {
-        let _slot = slot;
+    let bytes = recording_read(move || {
         let _read = state.history_lock()?;
         let bundle = state
             .manager
