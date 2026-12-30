@@ -180,18 +180,20 @@ The Rust job, GNU end-to-end job and native archive tests use the Ubuntu
 24.04 image family. A [GNU job on the rolling image](https://github.com/davabe/darcbench/actions/runs/52709861848/job/163129448775)
 stopped before measurement when the agent detected a service listener.
 The log cannot identify the service or establish why it was present.
-Keeping the runner family consistent removes one variable. It does
-not guarantee an idle host. A listener that triggers the same warning
-on a pinned image must still fail the job.
+The [Rust job on the pinned image](https://github.com/davabe/darcbench/actions/runs/52718556494/job/163158262875)
+also saw a service listener. Keeping the runner family consistent
+removes one variable but cannot guarantee an idle host.
 
 On Linux CI, compile the test executables first. Before starting the suite
 or an end-to-end job, [check the one-minute load](../scripts/check-ci-load.py)
 per CPU in the affinity mask. Allow up to 180 seconds to reach 0.70 or
-less, sampling every five seconds. A timeout or invalid reading fails
-the job. This reduces exposure to residual build activity. It does not
-identify its source or guarantee isolation. The agent still performs
-its full preflight and runtime checks. Never retry a failed measurement
-to select a better outcome.
+less, sampling every five seconds. For live tests and end-to-end jobs,
+also supply the built agent. A CPU-only `doctor` checks service listeners
+within that same deadline. Only the preview may repeat while a listener
+is present. A persistent listener, incomplete coverage, invalid preview
+or other refusal fails the job. Checks report categories only. The
+agent still performs its full preflight and runtime checks. Never retry
+a failed measurement to select a better outcome.
 
 ```bash
 cargo fmt --all --check
@@ -201,6 +203,8 @@ python3 -I scripts/test-static-linker.py
 cargo test --workspace --release --locked --no-run
 python3 -I scripts/check-ci-load.py
 RUST_TEST_THREADS=1 cargo test --workspace --release --locked
+cargo build --release --locked -p darcbench-agent --bin darcbench
+python3 -I scripts/check-ci-load.py --agent target/release/darcbench
 cargo test --locked --release -p darcbench-agent --bin darcbench -- --ignored --test-threads=1 runner::tests::live::
 (cd apps/web && pnpm install --frozen-lockfile && pnpm test && pnpm build)
 python3 -I scripts/test-field-study.py
