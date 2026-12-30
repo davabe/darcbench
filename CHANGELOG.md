@@ -70,9 +70,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Endurance compacts complete log blocks in memory between cycles. The
   saved NDJSON and space checks still use the full uncompressed record.
   Computing the bundle digest now streams the canonical document.
-- Stored SSE resumes buffer only the requested events and still check
-  the complete signed log. In the dashboard, browse two measured cycles
-  at a time alongside incoming samples.
+- Stored SSE replay checks the entire recording and indexes the requested
+  range. Each batch is checked again before delivery. In the dashboard,
+  browse two measured cycles at a time alongside incoming samples.
 - CPU and memory calibration batches stay compact during Endurance, final
   scoring and offline verification. The agent still reserves headroom for
   expanding all traces. Signed JSON is unchanged. In Rust, convert existing

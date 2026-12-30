@@ -20,7 +20,7 @@ darcbench-protocol.workspace = true
 darcbench-inventory.workspace = true
 darcbench-scoring.workspace = true
 darcbench-modules.workspace = true
-darcbench-report.workspace = true
+darcbench-report = { workspace = true, features = ["ring-digest"] }
 
 anyhow.workspace = true
 axum.workspace = true

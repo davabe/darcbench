@@ -10,15 +10,18 @@ use darcbench_protocol::events::{
 };
 use darcbench_protocol::metrics::ModuleStatus;
 use darcbench_protocol::{Profile, RunState};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, Read};
 
 use crate::evidence::stream;
 use crate::{bundle::COMPARABILITY_CONTEXT_KEY, Bundle};
 
+mod replay;
 mod telemetry;
 #[cfg(test)]
 use crate::TelemetrySummary;
+pub use replay::{prepare_replay, PreparedReplay};
 #[cfg(test)]
 use telemetry::{thermal_stop_consistent, valid_counter_intervals};
 
@@ -100,7 +103,7 @@ pub fn verify_replay(
     after: Option<u64>,
 ) -> Result<VerifiedLog, LogError> {
     let mut events = Vec::new();
-    let summary = check_stream(Authenticated::new(bundle)?, reader, |event| {
+    let summary = check_stream(Authenticated::new(bundle)?, reader, |event, _| {
         if after.is_none_or(|id| event.seq > id) {
             events.push(event);
         }
@@ -117,7 +120,7 @@ pub fn verify_reader(
     bundle: &Bundle,
     reader: impl std::io::BufRead,
 ) -> Result<VerifiedSummary, LogError> {
-    check_stream(Authenticated::new(bundle)?, reader, drop)
+    check_stream(Authenticated::new(bundle)?, reader, |_, _| {})
 }
 
 /// Check the bundle and its event stream together. Both results are
@@ -129,7 +132,7 @@ pub fn verify_recording(
 ) -> (crate::ValidationOutcome, Result<VerifiedSummary, LogError>) {
     let outcome = crate::verify_offline(bundle);
     let log = if outcome.signature_valid == Some(true) {
-        check_stream(Authenticated(bundle), reader, drop)
+        check_stream(Authenticated(bundle), reader, |_, _| {})
     } else {
         Err(LogError::Signature)
     };
@@ -144,7 +147,7 @@ impl crate::AuthenticatedBundle {
         reader: impl BufRead,
     ) -> (crate::ValidationOutcome, Result<VerifiedSummary, LogError>) {
         let outcome = self.verify_offline();
-        let log = check_stream(Authenticated(self), reader, drop);
+        let log = check_stream(Authenticated(self), reader, |_, _| {});
         (outcome, log)
     }
 }
@@ -163,7 +166,7 @@ impl<'a> Authenticated<'a> {
 fn check_stream(
     Authenticated(bundle): Authenticated<'_>,
     mut reader: impl std::io::BufRead,
-    mut retain: impl FnMut(Envelope),
+    mut retain: impl FnMut(Envelope, &[u8]),
 ) -> Result<VerifiedSummary, LogError> {
     let prefix = usize::try_from(bundle.run.event_count).map_err(|_| LogError::Count)?;
     let expected = prefix.checked_add(2).ok_or(LogError::Count)?;
@@ -171,7 +174,7 @@ fn check_stream(
         return Err(LogError::Count);
     }
     let current = bundle.run.workload_profile.is_some();
-    let mut digest = Sha256::new();
+    let mut digest = crate::canonical::StreamDigest::default();
     let mut review = telemetry::Review::default();
     let mut ticks = 0;
     let mut attempts = Attempts::default();
@@ -242,12 +245,12 @@ fn check_stream(
                     .and_then(|()| check_end(bundle, &event, i, prefix, &mut bundle_digest));
             }
         }
-        retain(event);
+        retain(event, &line);
     }
     if count != expected {
         return Err(LogError::Count);
     }
-    if format!("sha256:{}", hex::encode(digest.finalize())) != bundle.run.events_digest {
+    if format!("sha256:{}", hex::encode(digest.finish())) != bundle.run.events_digest {
         return Err(LogError::Digest);
     }
     semantic?;
@@ -2068,6 +2071,92 @@ mod tests {
             signed_replay(b, &[check]).map(|_| ()),
             Err(LogError::Preflight)
         );
+    }
+
+    #[test]
+    fn prepared_replay_matches_every_selected_envelope_across_batch_boundaries() {
+        use std::io::Cursor;
+        let (bundle, raw) = signed_stream(endurance_bundle(2), &[preflight()], |_| {});
+        let expected = verify(&bundle, &raw).unwrap().events;
+        assert!(expected.len() > 128);
+        let ordered = expected
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for text in [raw.clone(), raw.trim_end().replace('\n', "\r\n"), ordered] {
+            for after in [
+                None,
+                Some(0),
+                Some(126),
+                Some(127),
+                Some(128),
+                Some(u64::MAX),
+            ] {
+                let mut reader = Cursor::new(format!("prefix{text}").into_bytes());
+                reader.set_position(6);
+                let mut replay = prepare_replay(&bundle, reader, after).unwrap();
+                let mut actual = Vec::new();
+                while let Some(batch) = replay
+                    .next_batch(|seq, kind, json| {
+                        let event: Envelope = serde_json::from_str(json).unwrap();
+                        assert_eq!(event.seq, seq);
+                        assert_eq!(event.kind(), kind);
+                        assert_eq!(serde_json::to_string(&event).unwrap(), json);
+                        event
+                    })
+                    .unwrap()
+                {
+                    assert!(!batch.is_empty() && batch.len() <= 128);
+                    actual.extend(batch);
+                }
+                assert!(replay.next_batch(|_, _, _| ()).unwrap().is_none());
+                assert!(actual
+                    .iter()
+                    .eq(expected.iter().filter(|e| after.is_none_or(|a| e.seq > a))));
+            }
+        }
+        for after in [None, Some(u64::MAX)] {
+            let tampered = raw.replacen(r#""seq":0"#, r#""seq":0,"extra":true"#, 1);
+            assert!(matches!(
+                prepare_replay(&bundle, Cursor::new(tampered), after),
+                Err(LogError::Digest)
+            ));
+            let missing_tail = raw
+                .lines()
+                .take(expected.len() - 1)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(matches!(
+                prepare_replay(&bundle, Cursor::new(missing_tail), after),
+                Err(LogError::Count)
+            ));
+        }
+    }
+
+    #[test]
+    fn replay_never_forwards_extra_fields_from_an_unsigned_notification() {
+        let (bundle, raw) = signed_stream(endurance_bundle(2), &[preflight()], |_| {});
+        let envelopes = verify(&bundle, &raw).unwrap().events;
+        let mut ordered: Vec<_> = envelopes
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect();
+        let expected = ordered.last().unwrap().clone();
+        let last = ordered.last_mut().unwrap();
+        assert_eq!(last.pop(), Some('}'));
+        last.push_str(r#","extra":"private value"}"#);
+        let mut replay = prepare_replay(
+            &bundle,
+            std::io::Cursor::new(ordered.join("\r\n")),
+            Some(bundle.run.event_count),
+        )
+        .unwrap();
+        let frames = replay
+            .next_batch(|_, _, json| json.to_owned())
+            .unwrap()
+            .unwrap();
+        assert_eq!(frames, [expected]);
     }
 
     #[test]

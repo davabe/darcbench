@@ -997,15 +997,14 @@ impl Bundle {
     /// detection.
     pub fn digest(&self) -> Result<String, crate::canonical::CanonicalError> {
         use serde::ser::Error as _;
-        use sha2::{Digest, Sha256};
         // Batch small JSON writes without retaining the entire document.
         // Preserve the identity of historical evidence without exporting it.
-        let mut writer = std::io::BufWriter::new(Sha256::new());
+        let mut writer = std::io::BufWriter::new(crate::canonical::StreamDigest::default());
         darcbench_inventory::redact::with_legacy_mounts(|| {
             self.write_canonical_document(Document::FullBundle, &mut writer)
         })?;
         let hasher = writer.into_inner().map_err(serde_json::Error::custom)?;
-        Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+        Ok(format!("sha256:{}", hex::encode(hasher.finish())))
     }
 
     /// Result state a purely local bundle is entitled to claim.

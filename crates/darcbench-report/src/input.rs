@@ -114,8 +114,8 @@ impl<'de> Visitor<'de> for EventValue {
 }
 
 /// Compare in place without allocating another potentially large document.
-/// A different spelling falls through to the order-independent check below.
-fn matches_agent_encoding(bundle: &Bundle, bytes: &[u8]) -> bool {
+/// A different spelling requires the caller's general JSON path.
+pub(crate) fn matches_agent_encoding(value: &impl serde::Serialize, bytes: &[u8]) -> bool {
     struct Compare<'a>(&'a [u8]);
 
     impl Write for Compare<'_> {
@@ -131,9 +131,9 @@ fn matches_agent_encoding(bundle: &Bundle, bytes: &[u8]) -> bool {
 
     let mut output = Compare(bytes);
     let result = if bytes.starts_with(b"{\n") {
-        serde_json::to_writer_pretty(&mut output, bundle)
+        serde_json::to_writer_pretty(&mut output, value)
     } else {
-        serde_json::to_writer(&mut output, bundle)
+        serde_json::to_writer(&mut output, value)
     };
     result.is_ok() && output.0.is_empty()
 }

@@ -136,6 +136,8 @@ impl EventRecord {
 /// not a correctness requirement.
 const RETAINED_RUNS_IN_MEMORY: usize = 8;
 
+pub(crate) type StoredReplay = darcbench_report::event_log::PreparedReplay<std::fs::File>;
+
 /// Cycles an endurance run completes before the duration target may end it.
 ///
 /// Two, because retention is a comparison and one measurement is not one. A
@@ -1595,18 +1597,32 @@ impl RunManager {
 
     /// A reconnect needs only the unseen events. A gap or corruption anywhere
     /// in the recorded log still makes the entire replay unavailable.
-    pub(crate) fn stored_events(&self, id: &RunId, after: Option<u64>) -> Option<Vec<Envelope>> {
+    pub(crate) fn stored_replay(&self, id: &RunId, after: Option<u64>) -> Option<StoredReplay> {
         let runs = self.state_dir.join("runs");
         let bundle = crate::artifacts::read_bundle(&runs, id).ok()?;
         let file = crate::artifacts::open_file(&runs, id, "events.ndjson").ok()?;
-        let reader = std::io::BufReader::new(file);
-        match darcbench_report::event_log::verify_replay(&bundle, reader, after) {
-            Ok(log) => Some(log.events),
+        match darcbench_report::event_log::prepare_replay(&bundle, file, after) {
+            Ok(log) => Some(log),
             Err(error) => {
                 tracing::warn!(%id, %error, "stored event log rejected");
                 None
             }
         }
+    }
+
+    #[cfg(test)]
+    fn stored_events(&self, id: &RunId, after: Option<u64>) -> Option<Vec<Envelope>> {
+        let mut events = Vec::new();
+        let mut replay = self.stored_replay(id, after)?;
+        while let Some(batch) = replay
+            .next_batch(|_, _, json| serde_json::from_str::<Envelope>(json))
+            .ok()?
+        {
+            for event in batch {
+                events.push(event.ok()?);
+            }
+        }
+        Some(events)
     }
 
     /// Brings the index back into agreement with the bundles on disk.
@@ -2858,6 +2874,14 @@ mod tests {
             let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Quick, vec![], None);
             self.runs.write().unwrap().handles.push(handle.clone());
             handle
+        }
+
+        /// Persist a signed refusal with one event larger than a replay batch.
+        pub(crate) async fn publish_large_test_log(&self) -> RunId {
+            rejected_run_with_delivery(self, EventDelivery::LogOnly)
+                .await
+                .id
+                .clone()
         }
 
         /// Publish an owned, signed record through the same rename and index

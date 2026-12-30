@@ -8,7 +8,13 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# The agent already links ring for TLS. Standalone verifiers can still
+# build without that provider or its C toolchain.
+ring-digest = ["dep:ring"]
+
 [dependencies]
+ring = { workspace = true, optional = true }
 rustix.workspace = true
 darcbench-protocol.workspace = true
 darcbench-inventory.workspace = true

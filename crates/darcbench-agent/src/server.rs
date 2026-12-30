@@ -36,6 +36,8 @@ use crate::runner::{
 };
 use crate::ui;
 
+mod replay;
+
 /// Prefix of the session cookie the UI exchanges its bootstrap token for.
 const SESSION_COOKIE: &str = "darcbench_session";
 
@@ -846,9 +848,13 @@ type EventStream =
 /// reconnecting client can resume with `Last-Event-ID`.
 fn sse_from(envelope: &Envelope) -> SseEvent {
     let payload = serde_json::to_string(envelope).unwrap_or_else(|_| "{}".to_string());
+    sse_payload(envelope.seq, envelope.kind(), &payload)
+}
+
+fn sse_payload(seq: u64, kind: &str, payload: &str) -> SseEvent {
     SseEvent::default()
-        .id(envelope.seq.to_string())
-        .event(envelope.kind())
+        .id(seq.to_string())
+        .event(kind)
         .data(payload)
 }
 
@@ -888,7 +894,7 @@ async fn stream_events(
     // replay it and close - rather than 404 for a run the list just showed.
     let Some(handle) = state.manager.get(&id) else {
         let replay = blocking(move || {
-            state.manager.stored_events(&id, last_seen).ok_or_else(|| {
+            state.manager.stored_replay(&id, last_seen).ok_or_else(|| {
                 if state.manager.stored_bundle(&id).is_some() {
                     // The result survived and its log did not. Say which, rather
                     // than reporting the run as absent when it plainly is not.
@@ -904,7 +910,7 @@ async fn stream_events(
             })
         })
         .await?;
-        let stream = tokio_stream::iter(replay).map(|envelope| Ok(sse_from(&envelope)));
+        let stream = replay::StoredEvents::new(replay);
         // No keep-alive: this stream ends on its own once the log is drained.
         return Ok(Sse::new(Box::pin(stream) as EventStream).into_response());
     };
@@ -1184,6 +1190,79 @@ mod tests {
         assert!(answer.contains("replay_unavailable"));
 
         server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_replay_matches_the_wire_and_stops_before_a_replaced_batch() {
+        let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&dir).unwrap();
+        let key = darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap();
+        let manager = Arc::new(RunManager::new(dir.clone(), Arc::new(key)));
+        let id = manager.publish_large_test_log().await;
+        let path = manager.run_dir(&id).join("events.ndjson");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let bundle = manager.stored_bundle(&id).unwrap();
+        let expected = darcbench_report::event_log::verify(&bundle, &text)
+            .unwrap()
+            .events;
+        let state = AppState {
+            manager: manager.clone(),
+            token: token(),
+            session: session(),
+            loopback_only: true,
+        };
+        for after in [None, Some(0), Some(1), Some(u64::MAX)] {
+            let query = TokenQuery {
+                token: None,
+                last_event_id: after,
+            };
+            let headers = headers_with(
+                header::AUTHORIZATION,
+                &format!("Bearer {}", token().expose()),
+            );
+            let response = stream_events(
+                State(state.clone()),
+                headers,
+                Path(id.to_string()),
+                Query(query),
+            )
+            .await
+            .unwrap();
+            let actual = axum::body::to_bytes(response.into_body(), 2 << 20)
+                .await
+                .unwrap();
+            let frames = expected
+                .iter()
+                .filter(|e| after.is_none_or(|n| e.seq > n))
+                .map(|e| Ok::<_, std::convert::Infallible>(sse_from(e)))
+                .collect::<Vec<_>>();
+            let reference = Sse::new(tokio_stream::iter(frames)).into_response();
+            assert_eq!(
+                actual,
+                axum::body::to_bytes(reference.into_body(), 2 << 20)
+                    .await
+                    .unwrap()
+            );
+        }
+        let mut initial = manager.stored_replay(&id, None).unwrap();
+        std::fs::write(&path, format!("{text}\nextra\n")).unwrap();
+        let mut replayed = Vec::new();
+        while let Some(batch) = initial.next_batch(|seq, _, _| seq).unwrap() {
+            replayed.extend(batch);
+        }
+        assert!(replayed.iter().copied().eq(expected.iter().map(|e| e.seq)));
+        assert!(manager.stored_replay(&id, None).is_none());
+        std::fs::write(&path, &text).unwrap();
+        let mut stream = replay::StoredEvents::new(manager.stored_replay(&id, None).unwrap());
+        // The second record exceeds one batch. A stalled client must not
+        // trigger a read of that record or get any frame after the change.
+        assert!(stream.next().await.is_some());
+        let changed = text.replacen("xxxxxxxx", "yyyyyyyy", 1);
+        assert_ne!(text, changed);
+        std::fs::write(&path, changed).unwrap();
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

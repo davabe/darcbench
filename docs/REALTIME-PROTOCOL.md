@@ -194,12 +194,11 @@ writing the ordinary NDJSON file and aborts publication on a decoding
 error. The digest still covers the canonical events. A crash before
 commit can lose the log.
 
-During a repeated run, the agent keeps CPU and memory calibration batches
-in typed arrays alongside the scoring inputs. The `module.completed` event
-still carries the full context. Before final scoring, including after an
-interruption, the agent restores the original arrays of JSON objects. Failed
-attempts and unfamiliar formats keep their complete context throughout.
-The live memory check includes an allowance for restoring earlier batches.
+The agent keeps CPU and memory calibration batches in typed arrays during
+the run, final scoring and verification. The `module.completed` event and
+signed bundle carry the full JSON context, including after an interruption.
+Unfamiliar formats retain every field. The live memory check still reserves
+space for readers that expand the complete timer table.
 
 Each `module.telemetry` event carries the complete observation. The agent
 accumulates the summary in tick order. It retains frequency, temperature,
@@ -355,11 +354,22 @@ controlling the signing key can still fabricate mutually consistent data.
 
 The CLI reads one envelope at a time and retains the current attempt's
 observations plus the telemetry needed for diagnosis. Stored SSE replay
-uses the same reader and retains only the requested events for delivery.
-It checks the entire file, including the prefix through `Last-Event-ID`,
-before sending anything. A late cursor reduces buffering. Verification
-time still scales with the full log and a request without a cursor
-retains every event for delivery. See the
+uses the same reader. It checks the entire file, including the prefix
+through `Last-Event-ID`, before sending anything. Verification time still
+scales with the full log.
+
+For delivery the server keeps the original file open and indexes the
+selected lines in batches of up to 128 events or 256 KiB. An individual
+larger event occupies its own batch, up to the normal 16 MiB event limit.
+The index records each batch's byte length and SHA-256 in memory, plus a
+one-byte tag per selected event. As the client reads, the server rereads
+one batch at a time and checks its bytes against the index. It reuses
+JSON only when it matched the redacted typed envelope byte for byte.
+Other events are decoded and serialised again. A truncated
+or changed batch closes the stream before the affected event. Appended
+lines beyond the verified recording never enter that response. Each new
+connection verifies the recording again. These local checks leave the
+signed prefix and its two terminal notifications unchanged. See the
 [paired verification study](experiments/2026-12-15-event-replay.md).
 
 ## 6. Compatibility
