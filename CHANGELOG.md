@@ -63,6 +63,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Endurance diagnostics
 
+- Saved CPU 4.0.0 reports show per-kernel parallel speedup, efficiency
+  and the effect of changing one timed observation per series per cycle.
+  The terminal summary shows the range across kernels.
 - `report --summary` checks a saved recording and shows its local verdict,
   evidence coverage, spread, retention and telemetry in a terminal.
   Invalid runs keep their verdict with scores withheld.

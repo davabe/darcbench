@@ -1,4 +1,5 @@
 import { api } from './api';
+import { type CpuScaling, validScaling } from './cpuScaling';
 import { validCapacity } from './webCapacity';
 import type { CycleResult, Measurement } from './measurements';
 import { PROTOCOL_VERSION, type DarcEvent, type PreflightCompleted, type ResultState } from './types';
@@ -35,6 +36,7 @@ export interface SavedReview {
   agent_rss_missing: boolean;
   telemetry: Extract<DarcEvent, { type: 'module.telemetry' }>[];
   milestones: Milestone[];
+  cpu_scaling?: CpuScaling;
   results: CycleResult[];
 }
 
@@ -106,6 +108,7 @@ function decode(data: SavedReview, runId: string): Review {
     metrics += result.metrics.length;
   }
   check(metrics === data.metrics);
+  if (data.cpu_scaling !== undefined) check(validScaling(data.cpu_scaling, results));
   const history = telemetry.map(item => {
     check(item.type === 'module.telemetry' && item.seq < report.seq);
     return telemetryPoint(item);

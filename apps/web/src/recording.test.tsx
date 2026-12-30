@@ -73,6 +73,26 @@ function savedWeb() {
   return { data, web };
 }
 
+function savedCpu() {
+  const data = saved();
+  const keys = ['crypto_sha256', 'compress_deflate', 'json_roundtrip', 'integer_sort', 'float_matmul'] as const;
+  const cpu = data.cpu_scaling = {
+    workers: 8, cycles: data.results.length,
+    kernels: keys.map(key => ({
+      key, speedup: 6, efficiency: 0.75, min_speedup: 5, max_speedup: 7,
+      speedup_after_one_replacement: [4.9, 6.5] as [number, number],
+    })),
+  };
+  for (const row of data.results) {
+    row.module = { id: 'cpu.mixed', version: '4.0.0' };
+    row.metrics = keys.flatMap(key => ['single', 'multi'].map(shape => ({
+      ...row.metrics[0]!, key: `${key}.${shape}`, value: shape === 'single' ? 1 : [5, 6, 6, 7][row.cycle!]!,
+    })));
+  }
+  data.metrics = data.evidence.sampled_metrics = data.results.length * 10;
+  return { data, cpu };
+}
+
 describe('saved recording', () => {
   it('uses only the cookie and publishes the checked projection at once', async () => {
     let finish!: (v: Response) => void;
@@ -104,6 +124,46 @@ describe('saved recording', () => {
     expect(request).toHaveBeenCalledTimes(2);
     expect(FakeEventSource.instances).toHaveLength(0);
   });
+
+  it('keeps the CPU speedup summary over all matched cycles when moving the window', async () => {
+    const { data } = savedCpu();
+    request.mockResolvedValue(response(data));
+    render(<App />);
+    const section = await screen.findByRole('region', { name: 'CPU parallel scaling' });
+    expect(section.textContent).toContain('8 logical workers versus one · 4 matched cycles');
+    const table = screen.getByRole('region', { name: 'Speedup by CPU kernel' });
+    expect(table.textContent).toContain('Integer sort');
+    expect(table.textContent).toContain('6.000×');
+    expect(table.textContent).toContain('75.0%');
+    expect(table.textContent).toContain('5.000–7.000×');
+    expect(table.textContent).toContain('4.900–6.500×');
+    const all = section.textContent;
+    fireEvent.click(screen.getByText('Older'));
+    expect(section.textContent).toEqual(all);
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['workers', 'efficiency', 'count', 'cycle', 'version', 'duplicate', 'unknown', 'range', 'bounds'] as const)(
+    'rejects inconsistent CPU scaling (%s)', async issue => {
+      const { data, cpu } = savedCpu();
+      const first = cpu.kernels[0]!;
+      switch (issue) {
+        case 'workers': cpu.workers = 1; break;
+        case 'efficiency': first.efficiency = 1; break;
+        case 'count': cpu.cycles--; break;
+        case 'cycle': data.results[2]!.cycle = 1; break;
+        case 'version': data.results[1]!.module.version = '3.0.0'; break;
+        case 'duplicate': cpu.kernels[2] = first; break;
+        case 'unknown': Object.assign(first, { key: 'unlisted' }); break;
+        case 'range': first.min_speedup = 10; break;
+        case 'bounds': first.speedup_after_one_replacement[1] = 4; break;
+      }
+      request.mockResolvedValue(response(data));
+      render(<App />);
+      expect((await screen.findByRole('alert')).textContent).toMatch(/Recording unavailable/);
+      expect(screen.queryByText(/CPU parallel scaling/)).toBeNull();
+    },
+  );
 
   it('keeps process CPU and transfer counts with their original cycle', async () => {
     const { data, web } = savedWeb();

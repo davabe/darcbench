@@ -1,3 +1,5 @@
+import { DiagnosticTable, type Column } from './DiagnosticTable';
+
 /** Process counters cover both sides of loopback. Keep these aggregates
  * separate from the per-window medians in the measurement table. */
 const shapes = {
@@ -65,7 +67,7 @@ export function LoopbackNote() {
 const decimal = (value: number | null) =>
   value === null ? 'Unavailable' : value > 0 && value < 0.01 ? '<0.01' : value.toFixed(2);
 
-const columns: [string, (s: Shape) => string | number][] = [
+const columns: Column<Shape>[] = [
   ['CPU µs/response', s => decimal(s.cpu_us_per_success)],
   ['CPU %', s => decimal(s.process_cpu_pct)],
   ['CPU windows', s => `${s.cpu_windows}/${s.repetitions}`],
@@ -84,29 +86,8 @@ export function WebCapacityDetails({ cycle, web }: CycleCapacity) {
         For waiting time, see the latency measurements. Body volume includes successful responses
         across timed windows, excluding headers and warm-ups.
       </p>
-      <div className="table-scroll" tabIndex={0} role="region" aria-label={`HTTP capacity in cycle ${cycle}`}>
-        <table>
-          <thead>
-            <tr>
-              <th scope="col">Workload</th>
-              {columns.map(([label]) => <th key={label} scope="col" className="num">{label}</th>)}
-            </tr>
-          </thead>
-          <tbody>
-            {web.shapes.map(s => (
-              <tr key={s.key}>
-                <th scope="row">{shapes[s.key][0]}</th>
-                {columns.map(([label, value]) => (
-                  <td className="num" key={label}>
-                    <span className="web-field" aria-hidden="true">{label}</span>
-                    <span>{value(s)}</span>
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+      <DiagnosticTable title={`HTTP capacity in cycle ${cycle}`} heading="Workload"
+        rows={web.shapes} label={s => shapes[s.key][0]} columns={columns} />
       {web.shapes.some(s => s.cpu_us_per_success === null) && (
         <p className="muted">Cost per response requires a positive CPU reading and successful requests in every window, with no errors.</p>
       )}

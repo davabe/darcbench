@@ -364,6 +364,29 @@ the arithmetic mean across kernels of `multi / (single × workers)`. Values
 below 0.5 prompt an informational warning. SMT sharing, quotas, scheduling,
 memory traffic and frequency changes can all affect it.
 
+For `cpu.mixed@4.0.0`, the saved review also pairs **each kernel**
+within each observed cycle. Divide the median timed multi-worker rate by
+the median timed single-worker rate. Report the median of the cycle
+ratios, their observed minimum and maximum, and the median ratio divided
+by the logical worker count. A 2× speedup at four workers gives 50%
+efficiency. This quantity has no upper cap. It does not measure utilization
+or predict performance at other worker counts.
+
+Both series need at least three positive timed samples. The review
+requires one result for every observed cycle starting at zero, the same
+worker count above one and consistent CPU settings. Cycling reviews also
+require complete comparison facts for this module. For each sorted
+series, replace up to one reading with any positive value at fixed sample
+count. Each central rank can move by one place in either direction.
+The lowest possible median equals the median after excluding the two
+largest values from the original series. Excluding the two smallest
+gives the highest. Apply these changes independently to both series in
+each cycle. Divide low multi by high single for the lower bound and
+high multi by low single for the upper bound, then take the median
+across cycles on each side. The resulting interval describes sensitivity
+to these replacements. It has no probability interpretation and never
+changes scoring, validation or the recorded samples.
+
 With the locked `sha2` 0.10.9 defaults the x86 accelerated path checks SHA,
 SSE2, SSSE3 and SSE4.1 together. AArch64 acceleration requires the optional
 `asm` feature absent in this build. `context.isa_dispatch` describes

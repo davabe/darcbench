@@ -236,6 +236,28 @@ fn observations(out: &mut impl Write, d: &PerformanceDiagnostics) -> io::Result<
             writeln!(out, "               {:<26} {us}", shape.key)?;
         }
     }
+    if let Some(cpu) = &d.cpu_scaling {
+        let mut ranked = cpu.kernels.iter().collect::<Vec<_>>();
+        ranked.sort_by(|a, b| a.speedup.total_cmp(&b.speedup));
+        if let (Some(lo), Some(hi)) = (ranked.first(), ranked.last()) {
+            writeln!(
+                out,
+                "CPU speedup    {} logical workers vs 1, median per kernel",
+                cpu.workers
+            )?;
+            let [a, b, _] = darcbench_report::measurement::format_row([lo.speedup, hi.speedup, 1.]);
+            let first = format!("{a}x {}", lo.key);
+            let last = format!("{b}x {}", hi.key);
+            if a == b {
+                writeln!(out, "               {a}x across all kernels")?;
+            } else if first.len() + last.len() <= 60 {
+                writeln!(out, "               {first} to {last}")?;
+            } else {
+                writeln!(out, "Lowest speedup {first}")?;
+                writeln!(out, "Highest        {last}")?;
+            }
+        }
+    }
     let mut screened = 0;
     let mut signals = 0;
     let mut inside = 0;

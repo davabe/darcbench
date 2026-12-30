@@ -893,6 +893,45 @@ fn render_web_latency(html: &mut String, report: &crate::PerformanceDiagnostics)
     }
 }
 
+fn render_cpu_scaling(html: &mut String, report: &crate::PerformanceDiagnostics) {
+    let Some(cpu) = &report.cpu_scaling else {
+        return;
+    };
+    html.push_str(&format!(
+        r#"<h3>CPU parallel scaling</h3>
+        <p>{} logical workers versus one. Each cycle pairs the median rate with multiple
+        workers and the median with one. Speedup is the median of these ratios across
+        {} matched cycle(s). Efficiency divides speedup by the worker count.
+        It can exceed 100% and does not measure CPU utilization.</p>
+        <p>The last column shows how far the median speedup could move if up to one
+        timed observation in each series in every cycle changed. This sensitivity
+        check has no confidence level. It leaves the score unchanged.</p>
+        <div class="scroll"><table class="metrics"><thead><tr>
+        <th scope="col">Kernel</th><th scope="col">Speedup</th><th scope="col">Efficiency</th>
+        <th scope="col">Observed range</th><th scope="col">One replacement per series</th>
+        </tr></thead><tbody>"#,
+        cpu.workers, cpu.cycles
+    ));
+    for k in &cpu.kernels {
+        let [lo, hi] = k.speedup_after_one_replacement;
+        // Keep all ratios, including the break-even point, distinguishable.
+        let [center, min, max, low, high, _] =
+            crate::measurement::format_row([k.speedup, k.min_speedup, k.max_speedup, lo, hi, 1.]);
+        let range = |a: String, b: String| {
+            if a == b {
+                a
+            } else {
+                format!("{a}–{b}")
+            }
+        };
+        html.push_str(&format!(
+            r#"<tr><th scope="row">{}</th><td>{center}×</td><td>{:.1}%</td><td>{}×</td><td>{}×</td></tr>"#,
+            escape(k.key), 100. * k.efficiency, range(min, max), range(low, high)
+        ));
+    }
+    html.push_str("</tbody></table></div>");
+}
+
 fn render_memory_plan(html: &mut String, report: &crate::PerformanceDiagnostics) {
     let mut plans = report
         .cycles
@@ -1145,6 +1184,7 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
         html.push_str("<p>Short-run retention compares medians over the first and last thirds of measured attempts, with at least two attempts per window. It requires five usable observations overall and every attempt in both windows to succeed. It cannot establish sustained capacity.</p>");
     }
     render_sensitivity(html, report);
+    render_cpu_scaling(html, report);
     render_memory_plan(html, report);
     render_write_windows(html, report);
     render_tail_depth(html, report);
@@ -1759,6 +1799,33 @@ mod tests {
         assert!(html.contains(
             "<td>Read</td><td>0.020000</td><td>0.040000</td><td>0.060000</td><td>0.080000</td>"
         ));
+    }
+
+    #[test]
+    fn cpu_scaling_explains_its_measurement_and_limits_once() {
+        use crate::evidence::{contract_tests::cpu_fixture, io_tests::quick_bundle};
+        let table = |b: &Bundle| {
+            let mut html = String::new();
+            render_cpu_scaling(&mut html, &crate::performance_diagnostics(b));
+            html
+        };
+        let html = table(&quick_bundle(cpu_fixture("4.0.0")));
+        assert_eq!(html.matches("CPU parallel scaling").count(), 1);
+        assert_eq!(html.matches("scope=\"row\"").count(), 5);
+        assert!(html.contains("8 logical workers versus one"));
+        assert!(html.contains("integer_sort"));
+        assert!(html.contains("One replacement per series"));
+        assert!(html.contains("no confidence level"));
+        assert!(table(&quick_bundle(cpu_fixture("3.0.0"))).is_empty());
+        let mut d = crate::performance_diagnostics(&quick_bundle(cpu_fixture("4.0.0")));
+        let k = &mut d.cpu_scaling.as_mut().unwrap().kernels[0];
+        k.speedup = 1.00002;
+        k.min_speedup = k.speedup;
+        k.max_speedup = k.speedup;
+        k.speedup_after_one_replacement = [0.99999, 1.00003];
+        let mut narrow = String::new();
+        render_cpu_scaling(&mut narrow, &d);
+        assert!(narrow.contains("<td>1.00002×</td><td>0.99999–1.00003×</td>"));
     }
 
     #[test]

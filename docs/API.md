@@ -283,6 +283,12 @@ runs can still be reviewed. No score is published by this endpoint.
   `n`, `cv` and `ci95`. `settings` indicates whether the display settings
   match the first observation of this module. A change suppresses its
   descriptive drift. Full comparison eligibility is checked separately.
+- Optional top-level `cpu_scaling` covers all matched CPU cycles. It
+  contains `workers`, `cycles` and five `kernels`. Each row has `key`,
+  `speedup`, `min_speedup`, `max_speedup`, `efficiency` (fraction) and
+  `speedup_after_one_replacement` (lower and upper ratios). For eligibility
+  and the [sensitivity calculation](BENCHMARK-METHODOLOGY.md), see the CPU
+  methodology. The same object appears in `report --diagnostics`.
 - A `web.static` 2.2.0 result can include `web_capacity` with the connection
   count and five workload summaries. The fields match `report --diagnostics`.
   `cpu_windows` counts measured windows with a CPU reading. A null

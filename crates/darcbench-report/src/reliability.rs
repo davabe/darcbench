@@ -16,6 +16,9 @@ use crate::Bundle;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PerformanceDiagnostics {
     pub across_cycles: bool,
+    /// Per-kernel parallel speedup at the observed logical worker count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_scaling: Option<crate::CpuScaling>,
     /// All observed cycle indices, including partial cycles.
     pub observed_cycles: usize,
     /// Modules whose verified comparison facts changed between cycles.
@@ -902,6 +905,10 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
     }
     PerformanceDiagnostics {
         across_cycles,
+        cpu_scaling: coverage
+            .as_ref()
+            .ok()
+            .and_then(|c| crate::evidence::scaling(bundle, c)),
         observed_cycles: cycles.len(),
         changed_modules: coverage
             .as_ref()

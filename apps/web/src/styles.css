@@ -638,7 +638,7 @@ progress {
   font-size: 0.9rem;
 }
 
-.web-capacity th[scope="row"] {
+.diagnostic-table th[scope="row"] {
   font: inherit;
   color: inherit;
   text-transform: none;
@@ -646,18 +646,18 @@ progress {
 }
 
 /* Uppercasing the micro sign turns µs into ΜS. Preserve unit casing. */
-.web-capacity th[scope="col"] {
+.diagnostic-table th[scope="col"] {
   text-transform: none;
   letter-spacing: normal;
   font-size: 0.75rem;
 }
 
-.web-field {
+.diagnostic-field {
   display: none;
 }
 
 @media (max-width: 950px) {
-  .web-capacity thead {
+  .diagnostic-table thead {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -665,12 +665,12 @@ progress {
     clip-path: inset(50%);
   }
 
-  .web-capacity table,
-  .web-capacity tbody {
+  .diagnostic-table table,
+  .diagnostic-table tbody {
     display: block;
   }
 
-  .web-capacity tbody tr {
+  .diagnostic-table tbody tr {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 7rem), 1fr));
     gap: 0.5rem;
@@ -678,12 +678,12 @@ progress {
     border-bottom: 1px solid var(--line);
   }
 
-  .web-capacity th[scope="row"] {
+  .diagnostic-table th[scope="row"] {
     grid-column: 1 / -1;
     font-weight: 650;
   }
 
-  .web-capacity tbody :is(th, td) {
+  .diagnostic-table tbody :is(th, td) {
     text-align: left;
     padding: 0;
     border: 0;
@@ -691,7 +691,7 @@ progress {
     overflow-wrap: anywhere;
   }
 
-  .web-field {
+  .diagnostic-field {
     display: block;
     color: var(--dim);
     font-size: 0.75rem;

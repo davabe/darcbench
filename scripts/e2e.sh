@@ -627,6 +627,7 @@ assert root.name in text and '$AGENT_DIGEST' in text
 assert str(log['events'])+' events checked' in text
 assert 'signature OK' in text and 'score card OK' in text and 'uncalibrated' in text
 assert 'Agent RSS' in text and 'Cycles ' not in text and chr(27) not in text
+assert ('CPU speedup' in text)==('cpu_scaling' in json.load(open('$STATE/diagnostics.json'))['diagnostics'])
 for flag in ['--json','--html','--diagnostics']:
     call(chosen+[flag],2)
 call(['--json',*chosen],2)
@@ -644,6 +645,33 @@ try:
 finally:
     saved.replace(events)
 assert call(chosen,0)==text
+"
+pycheck "CPU speedup and sensitivity agree with independent changes to each timed series" "
+import json, math, statistics
+b=json.load(open('$RUN_DIR/bundle.json'))
+m=next(m for m in b['modules'] if m['module']['id']=='cpu.mixed')
+workers=m['context']['threads']
+cpu=json.load(open('$STATE/diagnostics.json'))['diagnostics'].get('cpu_scaling')
+html=open('$RUN_DIR/report.html').read()
+assert ('CPU parallel scaling' in html)==(workers>1)
+if workers==1:
+    assert cpu is None
+else:
+    assert (cpu['cycles'],cpu['workers'])==(1,workers)
+    values={x['key']:[s['value'] for s in x['samples'] if not s['warmup']] for x in m['metrics']}
+    assert len(cpu['kernels'])==5 and {k['key']+'.single' for k in cpu['kernels']}=={k for k in values if k.endswith('.single')}
+    def changes(v):
+        assert len(v)>=3
+        return [statistics.median(v[:i]+[next_value]+v[i+1:]) for i in range(len(v)) for next_value in (min(v),max(v))]
+    for k in cpu['kernels']:
+        a=values[k['key']+'.single']
+        z=values[k['key']+'.multi']
+        ratio=statistics.median(z)/statistics.median(a)
+        assert all(math.isclose(k[key],ratio,rel_tol=1e-12) for key in ['min_speedup','speedup','max_speedup'])
+        assert math.isclose(k['efficiency'],ratio/workers,rel_tol=1e-12)
+        perturbed=[x/y for x in changes(z) for y in changes(a)]
+        lo,hi=k['speedup_after_one_replacement']
+        assert math.isclose(lo,min(perturbed),rel_tol=1e-12) and math.isclose(hi,max(perturbed),rel_tol=1e-12)
 "
 pycheck "the signed memory plan appears in the offline diagnostics" "
 import json
@@ -893,6 +921,7 @@ review = json.loads(raw)
 assert review['schema'] == 'darcbench.review/1' and review['run_id'] == '$RUN_ID'
 assert review['events'] == prefix + 2 and review['score_reproduced'] is True
 assert review['bundle_digest'] == events[0]['bundle_sha256']
+assert review.get('cpu_scaling') == json.load(open('$STATE/diagnostics.json'))['diagnostics'].get('cpu_scaling')
 assert 'environment' not in review and 'scores' not in review
 assert len(review['milestones']) <= 300 and len(review['telemetry']) <= 180
 assert all(e['type'] == 'module.telemetry' for e in review['telemetry'])

@@ -35,6 +35,16 @@ changes between cycles from changes within each cycle. Web CPU time per
 successful response includes both ends of the local connection. Use
 `report "$RUN_ID" --diagnostics` for the underlying breakdown.
 
+**Read CPU speedup per task.** A speedup of 3× with eight workers means
+three times the measured throughput of one worker, or 37.5% scaling
+efficiency. It cannot tell you how busy the CPUs were or which worker
+count would be fastest. The terminal shows the two ends of the range
+across tasks. The saved recording and HTML show each task separately.
+The observed range covers the recorded cycles. The last column asks
+how much one changed reading in each series could move the estimate.
+If those bounds cross 1×, that change alone could reverse or erase
+the measured advantage. The bounds have no confidence level.
+
 ## 1. Can the report be trusted?
 
 Go to **Local verification** first. The state is one of these.
