@@ -401,7 +401,7 @@ pub(crate) enum Command {
         confirm: bool,
     },
 
-    /// Read a saved result, summary, score breakdown, repetitions, timeline or HTML.
+    /// Read a saved result, summary, score breakdown, print sheet, repetitions, timeline or HTML.
     Report {
         /// Run id. Defaults to the most recent completed run.
         run_id: Option<String>,
@@ -421,6 +421,10 @@ pub(crate) enum Command {
         /// Reproduce a completed score from its recording. Add --json for exact ratios.
         #[arg(long, conflicts_with_all = ["summary", "html", "diagnostics", "timeline", "samples"])]
         score: bool,
+
+        /// Emit a printable HTML score sheet after checking the bundle and events.ndjson.
+        #[arg(long, conflicts_with_all = ["summary", "score", "html", "diagnostics", "timeline", "samples", "cycle", "json"])]
+        sheet: bool,
 
         /// Check the full recording and show time windows. Add --json for all ranges.
         #[arg(long, conflicts_with_all = ["summary", "html", "diagnostics"])]
@@ -538,10 +542,15 @@ impl Cli {
     // has checked the subcommand's own conflicts. Cover both argument orders.
     pub(crate) fn checked_output(self) -> Result<Self, clap::Error> {
         use clap::CommandFactory;
-        if self.json && matches!(self.command, Some(Command::Report { summary: true, .. })) {
+        if self.json {
+            let mode = match self.command {
+                Some(Command::Report { summary: true, .. }) => "--summary",
+                Some(Command::Report { sheet: true, .. }) => "--sheet",
+                _ => return Ok(self),
+            };
             return Err(Self::command().error(
                 clap::error::ErrorKind::ArgumentConflict,
-                "--summary cannot be used with --json",
+                format!("{mode} cannot be used with --json"),
             ));
         }
         Ok(self)
@@ -672,6 +681,43 @@ mod tests {
                 i
             ])
             .is_err());
+        }
+    }
+
+    #[test]
+    fn printable_sheet_is_a_standalone_output() {
+        for args in [
+            vec!["report", "--sheet"],
+            vec!["report", "my-run", "--sheet"],
+        ] {
+            let parsed = Cli::try_parse_from(std::iter::once("darcbench").chain(args))
+                .and_then(Cli::checked_output)
+                .unwrap();
+            assert!(matches!(
+                parsed.command,
+                Some(Command::Report { sheet: true, .. })
+            ));
+        }
+        for args in [
+            vec!["--json", "report", "--sheet"],
+            vec!["report", "--sheet", "--json"],
+            vec!["report", "--sheet", "--summary"],
+            vec!["report", "--score", "--sheet"],
+            vec!["report", "--sheet", "--html"],
+            vec!["report", "--sheet", "--diagnostics"],
+            vec!["report", "--timeline", "--sheet"],
+            vec![
+                "report",
+                "--sheet",
+                "--samples",
+                "cpu.mixed/crypto_sha256.single",
+            ],
+            vec!["report", "--cycle", "0", "--sheet"],
+        ] {
+            let err = Cli::try_parse_from(std::iter::once("darcbench").chain(args))
+                .and_then(Cli::checked_output)
+                .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
         }
     }
 

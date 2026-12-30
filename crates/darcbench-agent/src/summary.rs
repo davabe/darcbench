@@ -18,6 +18,7 @@ mod timeline;
 #[derive(Clone, Copy)]
 pub(crate) enum View<'a> {
     Summary,
+    Sheet,
     Score {
         json: bool,
     },
@@ -35,6 +36,7 @@ impl View<'_> {
     fn name(self) -> &'static str {
         match self {
             Self::Summary => "Summary",
+            Self::Sheet => "Score sheet",
             Self::Score { .. } => "Score breakdown",
             Self::Timeline { .. } => "Timeline",
             Self::Samples { .. } => "Samples",
@@ -83,10 +85,14 @@ fn review(
 ) -> io::Result<i32> {
     let label = view.name();
     let (check, log) = match view {
-        View::Score { json } => {
+        View::Score { .. } | View::Sheet => {
             return match score::read(b, events, None) {
                 Ok(data) => {
-                    data.print(out, json)?;
+                    if let View::Score { json } = view {
+                        data.print(out, json)?;
+                    } else {
+                        out.write_all(data.sheet().as_bytes())?;
+                    }
                     Ok(0)
                 }
                 Err(error) => {
@@ -617,7 +623,7 @@ fn telemetry(out: &mut impl Write, t: &darcbench_report::TelemetrySummary) -> io
 mod tests {
     use super::*;
 
-    fn historical() -> Bundle {
+    pub(super) fn historical() -> Bundle {
         serde_json::from_str(include_str!(
             "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
         ))
@@ -679,6 +685,7 @@ mod tests {
         let selection = "cpu.mixed/integer_sort.multi".parse().unwrap();
         for view in [
             View::Summary,
+            View::Sheet,
             View::Score { json: false },
             View::Score { json: true },
             View::Timeline { json: false },

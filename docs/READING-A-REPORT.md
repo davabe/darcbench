@@ -63,6 +63,21 @@ weights and all required sources. For the underlying repetitions, copy the
 metric name and cycle into `report "$RUN_ID" --samples MODULE/METRIC --cycle N`.
 The [scoring rules](SCORING-SYSTEM.md) explain independent verification.
 
+### Print a score sheet
+
+Open **Explain score** and select **Printable score sheet**. From a
+terminal, [save the same HTML](OPERATIONS.md) with `report RUN_ID --sheet`.
+Open the file offline and use the browser's Print command. Select A4 or
+US Letter in portrait and turn off browser headers and footers. Check the
+preview before saving to PDF. A browser can add the file path or URL.
+
+Check the verdict, workload and number of standard categories first.
+An unavailable total or application score means there was insufficient
+evidence. The digest at the bottom identifies the source recording.
+Someone can edit a printout, so keep the original signed bundle and
+events to reproduce it. Use `--score --json` for unrounded numbers and
+`--summary` to investigate warnings.
+
 ### Check the measurements and conditions
 
 **Interrupted attempts** lists observations made before a failure

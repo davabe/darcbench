@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from 'react';
+import { api } from './api';
 import { DiagnosticTable } from './DiagnosticTable';
 import { formatMeasurements } from './format';
 import { SamplesDialog } from './SamplesDialog';
@@ -134,6 +135,8 @@ function Explanation({ review, data }: { review: SavedReview; data: Breakdown })
         <span>Cycle {cycle}
           {data.total !== null && (data.total_is_standard ? ' · Standard total' : ' · Non-standard total')}
         </span>
+        <a href={api.sheetUrl(review.run_id, review.bundle_digest)}
+          target="_blank" rel="noopener noreferrer">Printable score sheet</a>
       </p>
       {degraded.size > 0 && (
         <p className="score-caution">

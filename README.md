@@ -219,6 +219,7 @@ darcbench compare <a> <b>     two runs, metric by metric
 darcbench report [run_id]     stored bundle, or --html / --diagnostics
 darcbench report --summary    check the latest completed recording in a terminal
 darcbench report --score      trace the inputs, stability adjustment and cap (add --json for detail)
+darcbench report --sheet      write a checked, printable score summary to stdout as HTML
 darcbench report --timeline   inspect telemetry across the whole recording (add --json for ranges)
 darcbench report --samples MODULE/METRIC   inspect repetitions for one cycle
 darcbench verify <bundle>     signature + score recomputation

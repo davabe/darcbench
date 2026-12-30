@@ -119,6 +119,13 @@ A run ID contains a `run_` prefix and 128 random bits. The ID alone is
 independent of the host. Signed bundles also contain a stable public key
 and key ID. Runs signed by the same installation can be linked.
 
+The printable score sheet omits the run ID, inventory, paths, timestamps,
+warning text and keys. It retains performance data, workload, duration,
+warning counts and the complete bundle digest. Anyone with a matching
+recording can link the two. The dashboard's sheet URL includes the run ID
+and digest. Disable browser print headers and footers and inspect the
+resulting PDF, including its metadata, before sharing it.
+
 The SHA-256 `environment_digest` groups performance-relevant facts including
 device names and models, CPU topology and flags, available affinity and
 budget data, total memory, kernel, virtualization, root filesystem and the

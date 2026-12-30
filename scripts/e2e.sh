@@ -672,6 +672,16 @@ assert report['breakdown']['scored_cycle']==0 and report['breakdown']['uncalibra
 pathlib.Path('$STATE/score.json').write_text(exact)
 for flag in ['--summary','--html','--diagnostics','--timeline']:
     call(score+[flag],2)
+sheet=['report',root.name,'--sheet']
+page=call(sheet,0)
+assert page==call(['report','--sheet'],0)
+assert page.startswith('<!doctype html>') and report['bundle_digest'] in page
+assert 'Uncalibrated' in page and 'Standard categories' in page
+assert root.name not in page and '<script' not in page and chr(27) not in page
+pathlib.Path('$STATE/sheet.html').write_text(page)
+for flag in ['--summary','--html','--diagnostics','--timeline','--score','--json']:
+    call(sheet+[flag],2)
+call(['--json',*sheet],2)
 events=root/'events.ndjson'
 saved=events.with_suffix('.saved')
 events.rename(saved)
@@ -679,10 +689,12 @@ try:
     call(chosen,1)
     call(timeline,1)
     call(score,1)
+    call(sheet,1)
     events.symlink_to(saved.name)
     call(chosen,1)
     call(timeline+['--json'],1)
     call(score+['--json'],1)
+    call(sheet,1)
     events.unlink()
     events.write_bytes(b'{}\n')
     call(chosen,3)
@@ -690,6 +702,7 @@ try:
     call(timeline+['--json'],3)
     call(score,3)
     call(score+['--json'],3)
+    call(sheet,3)
     call(['report',root.name,'--samples','cpu.mixed/integer_sort.multi','--json'],3)
     call(['report','--summary'],3)
 finally:
@@ -697,6 +710,7 @@ finally:
 assert call(chosen,0)==text
 assert call(timeline,0)==series
 assert call(score,0)==detail
+assert call(sheet,0)==page
 "
 try "timeline agrees with all recorded ticks and signed cycle offsets" \
   python3 -I "$ROOT/scripts/check-timeline.py" "$RUN_DIR" "$STATE/timeline.json"
@@ -1023,17 +1037,22 @@ other = query['digest'][:-1] + ('1' if query['digest'][-1] == '0' else '0')
 score_endpoint = 'score?' + urlencode({'digest':query['digest']})
 status, raw = resume(prefix, score_endpoint)
 assert status == 200 and json.loads(raw) == json.load(open('$STATE/score.json'))
+sheet_endpoint = 'sheet?' + urlencode({'digest':query['digest']})
+status, raw = resume(prefix, sheet_endpoint)
+assert status == 200 and raw == Path('$STATE/sheet.html').read_bytes()
 for digest, code, err in [
     (other, 409, 'recording_changed'),
     ('', 400, 'invalid_digest'),
     (query['digest'][:-1], 400, 'invalid_digest'),
     ('sha256:'+'A'*64, 400, 'invalid_digest'),
 ]:
-    status, raw = resume(prefix, 'score?' + urlencode({'digest':digest}))
-    assert status == code and json.loads(raw)['code'] == err
-    assert 'breakdown' not in json.loads(raw)
+    for view in ['score', 'sheet']:
+        status, raw = resume(prefix, view + '?' + urlencode({'digest':digest}))
+        assert status == code and json.loads(raw)['code'] == err
+        assert 'breakdown' not in json.loads(raw) and b'<html' not in raw
 for extra in ['&token=unused', '&other=field', '&digest=again']:
     assert resume(prefix, score_endpoint + extra)[0] == 400
+    assert resume(prefix, sheet_endpoint + extra)[0] == 400
 for change, code, err in [
     ({'digest':other}, 409, 'recording_changed'),
     ({'digest':''}, 400, 'invalid_series'),
@@ -1060,6 +1079,7 @@ try:
     assert status == 409 and json.loads(body)['code'] == 'review_unavailable'
     assert resume(prefix, endpoint) == (status, body)
     assert resume(prefix, score_endpoint) == (status, body)
+    assert resume(prefix, sheet_endpoint) == (status, body)
 finally:
     saved.replace(log)
 "
@@ -1073,6 +1093,7 @@ check "recording requires a token" "$(curl -q -s -o /dev/null -w '%{http_code}' 
 check "review requires a token" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/review")" "401"
 check "the samples endpoint requires authentication" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/samples")" "401"
 check "the score endpoint requires authentication" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/score")" "401"
+check "the score sheet requires authentication" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/sheet")" "401"
 curl -q -fsS -o /dev/null -c "$STATE/cookies" -X POST -H "@$STATE/auth" "$B/api/v1/session"
 SESSION=$(awk '$6 ~ /^darcbench_session_[0-9a-f]+$/ {print $7}' "$STATE/cookies")
 if [[ -n "$SESSION" && "$SESSION" != "$TOKEN" ]]; then ok "session is a separate credential"; else bad "session separation"; fi
@@ -1083,6 +1104,8 @@ check "cookie auth reads the checked review" "$(curl -q -s --max-time 30 -o /dev
 SCORE_DIGEST=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["bundle_digest"])' "$STATE/score.json")
 check "a session reads the same checked score as the CLI" "$(curl -q -s --max-time 30 -o "$STATE/session-score.json" -w '%{http_code}' -b "$STATE/cookies" --get --data-urlencode "digest=$SCORE_DIGEST" "$B/api/v1/runs/$RUN_ID/score")" "200"
 pycheck "CLI and session score projections agree" "import json; assert json.load(open('$STATE/score.json'))==json.load(open('$STATE/session-score.json'))"
+check "a session reads the checked score sheet" "$(curl -q -s --max-time 30 -o "$STATE/session-sheet.html" -w '%{http_code}' -b "$STATE/cookies" --get --data-urlencode "digest=$SCORE_DIGEST" "$B/api/v1/runs/$RUN_ID/sheet")" "200"
+try "CLI and session score sheets agree byte for byte" cmp "$STATE/sheet.html" "$STATE/session-sheet.html"
 check "cookie cannot reveal identifying fields" "$(curl -q -fsS -b "$STATE/cookies" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "True"
 check "loopback bearer can request identifying fields" "$(curl -q -fsS -H "@$STATE/auth" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "False"
 check "cookie auth cannot start a run" "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -b "$STATE/cookies" -H 'Content-Type: application/json' -d '{}' "$B/api/v1/runs")" "403"
@@ -1296,6 +1319,20 @@ assert d['evidence']['samples'] > 0, 'a diagnosis must rest on telemetry actuall
 "$BIN" report "$CYCLING_ID" --summary > "$STATE/within.txt"
 "$BIN" report "$CYCLING_ID" --timeline --json > "$STATE/cycling-timeline.json"
 "$BIN" report "$CYCLING_ID" --score --json > "$STATE/cycling-score.json"
+"$BIN" report "$CYCLING_ID" --sheet > "$STATE/cycling-sheet.html"
+pycheck "the printable sheet follows the scored cycle and complete windows" "
+import json
+sheet=open('$STATE/cycling-sheet.html').read()
+source=json.load(open('$STATE/cycling-score.json'))
+diag=json.load(open('$STATE/within.json'))['diagnostics']
+assert source['bundle_digest'] in sheet and source['run_id'] not in sheet
+assert 'Scored cycle <b>%d</b>'%source['breakdown']['scored_cycle'] in sheet
+complete=sum(c['complete_for_retention'] for c in diag['cycles'])
+assert 'Complete cycles <b>%d of %d</b>'%(complete,diag['observed_cycles']) in sheet
+value=diag['aggregate_retention']
+printed='unavailable' if value is None else f'{100*value:.2f}%'
+assert f'Closing vs opening performance <b>{printed}</b>' in sheet
+"
 try "each Endurance timeline window matches its recorded ticks" \
   python3 -I "$ROOT/scripts/check-timeline.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" "$STATE/cycling-timeline.json"
 try "the last measured Endurance cycle has its own repetitions" \
@@ -1755,6 +1792,9 @@ assert b'for diagnosis only' in text.stdout and b'Total' not in text.stdout
 v=json.loads(raw.stdout)
 assert v['state']=='cancelled' and v['local_verdict']=='invalid' and 'scores' not in v
 assert v['timeline'] is None or v['timeline']['ticks']>0
+for flag in ('--sheet','--score'):
+    r=subprocess.run([*cmd[:-1],flag],capture_output=True,timeout=60)
+    assert r.returncode==3 and not r.stdout
 "
 
 # Wait for a real module start so a fast failure at preflight cannot pass.

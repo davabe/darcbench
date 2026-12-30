@@ -397,6 +397,15 @@ to review the current result. An inconsistent recording returns
 `409 review_unavailable`. A cancelled or invalid result has no score
 breakdown and returns `409 score_unavailable`.
 
+### `GET /api/v1/runs/{run_id}/sheet`
+
+Send the same credentials and single `digest` parameter as for `/score`.
+The sheet shares its verification, concurrency limits and error responses.
+Success returns `text/html; charset=utf-8` containing the same bytes as
+`report RUN_ID --sheet`. The dashboard opens a new tab using its read-only
+session. The HTML needs no scripts, fonts or styles from the server.
+Review the [sharing precautions](PRIVACY.md#linkability) before printing.
+
 ### `GET /api/v1/runs/{run_id}/samples`
 
 Send a bearer header or the dashboard session cookie. This route accepts

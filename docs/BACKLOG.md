@@ -249,8 +249,8 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 - [x] [Inspect individual repetitions](DATA-MODEL.md#individual-repetitions)
       by cycle in a saved recording or from the terminal. Recheck each
       series against the signed recording on demand.
-- [ ] Consider an additional local print view. Private history already
-      provides an offline comparator and printable score sheet.
+- [x] [Print a checked score sheet](READING-A-REPORT.md#print-a-score-sheet)
+      from the local dashboard or the terminal without a history service.
 - [ ] Settings: telemetry rate, theme, redaction preference.
 - [x] [Playwright in CI](TEST-STRATEGY.md#running) checks the embedded
       recording view, session boundary and selected series on the GNU

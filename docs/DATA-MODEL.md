@@ -215,6 +215,7 @@ index against files. It does not independently validate the measurements.
 | `GET /api/v1/runs/{id}/recording` | Verify the published bundle and log and replay saved events over SSE. |
 | `GET /api/v1/runs/{id}/review` | Reproduce the score card and return a compact local view of a fully checked recording. |
 | `GET /api/v1/runs/{id}/score` | Recheck the open recording by digest and return the score breakdown for its selected cycle. |
+| `GET /api/v1/runs/{id}/sheet` | Recheck the same recording and return a printable HTML summary for the same scoring cycle. |
 | `GET /api/v1/runs/{id}/samples` | Check the recording again and return one series for a specific bundle digest, module, metric and cycle. |
 | `GET /api/v1/runs/{baseline}/compare/{candidate}` | Load the two saved bundles and validate the pair independently of the cached listing. |
 
@@ -266,7 +267,7 @@ also allows inspection of a cancelled or failed run and never falls back
 to a different run. Signature verification alone does not establish
 measurement validity or the accuracy of the machine clock.
 
-`--summary`, `--score`, `--samples` and `--timeline` use the same selection
+`--summary`, `--score`, `--sheet`, `--samples` and `--timeline` use the same selection
 and check the local `events.ndjson`. They verify the signed prefix and cross-check the
 two final notifications. A damaged or missing log for the selected run
 stops the check. It never substitutes a different log or falls back to
@@ -465,6 +466,13 @@ A zero-weight diagnostic category can still be present. The
 [scoring rules](SCORING-SYSTEM.md) define the individual weights,
 stability inputs and threshold for each kind of application score.
 The output contains performance data. Keep it private like the original.
+
+`report RUN_ID --sheet` applies the same checks and exit statuses as
+`--score`. The standalone HTML uses rounded numbers. It counts warnings
+across the recording and degraded inputs in the scored cycle. For timed
+cycles, the closing-to-opening comparison uses the same complete windows
+and workload checks as the diagnostics. Missing evidence stays unavailable.
+Keep the signed files for verification. The sheet itself is unsigned.
 
 ### Individual repetitions
 

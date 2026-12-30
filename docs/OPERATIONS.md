@@ -164,6 +164,17 @@ stdout. Check `local_verdict`, `breakdown.total_is_standard` and
 `breakdown.total` set to null. Use `--cycle` only with `--samples`.
 The scoring model selects its own cycle.
 
+For a private handout, write to a new file in a directory you control.
+
+```sh
+(umask 077 && set -C && darcbench report "$RUN_ID" --sheet > score.html)
+```
+
+Open the file only after exit 0. Set `RUN_ID` to the saved recording ID
+or omit the argument to use the usual latest-run selection. The
+[printing guide](READING-A-REPORT.md#print-a-score-sheet) covers the
+dashboard and browser settings.
+
 ### Runs that end early
 
 An interrupt, a termination signal and a dropped SSH session all cancel the

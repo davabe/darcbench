@@ -236,6 +236,10 @@ describe('checked score inputs', () => {
     expect(await ready()).toBeTruthy();
     const [url, init] = request.mock.calls[1]!;
     expect(url).toBe(`./api/v1/runs/${id}/score?digest=${encodeURIComponent(digest)}`);
+    const sheet = screen.getByRole('link', { name: 'Printable score sheet' });
+    expect(sheet.getAttribute('href')).toBe(`./api/v1/runs/${id}/sheet?digest=${encodeURIComponent(digest)}`);
+    expect(sheet.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(sheet.getAttribute('target')).toBe('_blank');
     expect(init).toMatchObject({ credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store' });
     expect(init!.headers).toBeUndefined();
     expect(screen.getByText('Diagnostic only')).toBeTruthy();
@@ -258,6 +262,7 @@ describe('checked score inputs', () => {
     render(<App />);
     await screen.findByText('Raw measurements');
     expect(screen.queryByRole('button', { name: 'Explain score' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Printable score sheet' })).toBeNull();
   });
 
   it('rechecks after a busy response and discards a changed recording', async () => {

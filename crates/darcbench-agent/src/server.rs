@@ -107,6 +107,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{run_id}/recording", get(stream_recording))
         .route("/api/v1/runs/{run_id}/review", get(review::get_review))
         .route("/api/v1/runs/{run_id}/score", get(review::get_score))
+        .route("/api/v1/runs/{run_id}/sheet", get(review::get_sheet))
         .route("/api/v1/runs/{run_id}/samples", get(review::get_samples))
         .route("/api/v1/runs/{run_id}/bundle", get(get_bundle))
         .route("/api/v1/runs/{run_id}/report", get(get_report))
@@ -1368,6 +1369,15 @@ mod tests {
                 ),
                 (auth(), score_query(), StatusCode::CONFLICT),
             ] {
+                let error = review::get_sheet(
+                    State(state.clone()),
+                    headers.clone(),
+                    path(),
+                    selection.clone(),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error.status, status);
                 let error = review::get_score(State(state.clone()), headers, path(), selection)
                     .await
                     .unwrap_err();
@@ -1403,6 +1413,9 @@ mod tests {
                 .await
                 .err(),
             review::get_score(State(state.clone()), auth(), path(), score_query())
+                .await
+                .err(),
+            review::get_sheet(State(state.clone()), auth(), path(), score_query())
                 .await
                 .err(),
             get_report(State(state), auth(), path(), query())

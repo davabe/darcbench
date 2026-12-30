@@ -32,6 +32,7 @@ pub(super) async fn get_review(
 enum View {
     Review,
     Score(String),
+    Sheet(String),
     Samples(Selection, u32, String),
 }
 
@@ -43,7 +44,7 @@ fn valid_digest(digest: &str) -> bool {
     })
 }
 
-#[derive(Default, serde::Deserialize)]
+#[derive(Clone, Default, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct ScoreQuery {
     digest: String,
@@ -55,8 +56,27 @@ pub(super) async fn get_score(
     Path(run_id): Path<String>,
     Query(query): Query<ScoreQuery>,
 ) -> Result<Response, ApiError> {
-    require(&headers, &TokenQuery::default(), &state, false)?;
-    let id = parse_run_id(&run_id)?;
+    score_view(state, &headers, &run_id, query, View::Score).await
+}
+
+pub(super) async fn get_sheet(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    Query(query): Query<ScoreQuery>,
+) -> Result<Response, ApiError> {
+    score_view(state, &headers, &run_id, query, View::Sheet).await
+}
+
+async fn score_view(
+    state: AppState,
+    headers: &HeaderMap,
+    run_id: &str,
+    query: ScoreQuery,
+    format: fn(String) -> View,
+) -> Result<Response, ApiError> {
+    require(headers, &TokenQuery::default(), &state, false)?;
+    let id = parse_run_id(run_id)?;
     if !valid_digest(&query.digest) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -64,7 +84,7 @@ pub(super) async fn get_score(
             "Supply the bundle digest from the saved review.",
         ));
     }
-    read(state, id, View::Score(query.digest)).await
+    read(state, id, format(query.digest)).await
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -106,6 +126,7 @@ async fn read(state: AppState, id: RunId, view: View) -> Result<Response, ApiErr
     // even if the browser disconnected while the agent was reading.
     static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let slot = SLOT.acquire().await.map_err(|_| unavailable())?;
+    let sheet = matches!(view, View::Sheet(_));
     let bytes = blocking(move || {
         let _slot = slot;
         let _read = state.history_lock()?;
@@ -114,7 +135,7 @@ async fn read(state: AppState, id: RunId, view: View) -> Result<Response, ApiErr
             .stored_bundle(&id)
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?;
         let file = state.manager.stored_log(&id).map_err(|_| unavailable())?;
-        if let View::Score(digest) = &view {
+        if let View::Score(digest) | View::Sheet(digest) = &view {
             let result =
                 score::read(&bundle, BufReader::new(file), Some(digest)).map_err(|error| {
                     match error {
@@ -131,6 +152,9 @@ async fn read(state: AppState, id: RunId, view: View) -> Result<Response, ApiErr
                         ),
                     }
                 })?;
+            if sheet {
+                return Ok(result.sheet().into_bytes());
+            }
             return serde_json::to_vec(&result).map_err(|_| unavailable());
         }
         if let View::Samples(selection, cycle, digest) = view {
@@ -161,7 +185,12 @@ async fn read(state: AppState, id: RunId, view: View) -> Result<Response, ApiErr
         encode(&bundle, &tail)
     })
     .await?;
-    Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+    let content_type = if sheet {
+        "text/html; charset=utf-8"
+    } else {
+        "application/json"
+    };
+    Ok(([(header::CONTENT_TYPE, content_type)], bytes).into_response())
 }
 
 fn unavailable() -> ApiError {

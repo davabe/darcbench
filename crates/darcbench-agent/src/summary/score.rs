@@ -10,6 +10,8 @@ use darcbench_report::{
 use darcbench_scoring::{model::breakdown::Availability, ScoreBreakdown, ScoringModel};
 use std::io::{self, BufRead, Write};
 
+mod sheet;
+
 #[derive(serde::Serialize)]
 pub(crate) struct Score<'a> {
     schema: &'static str,

@@ -17,6 +17,7 @@ async function check(browser, origin, id, cookie, width) {
     const review = path + '/review';
     const samples = path + '/samples';
     const score = path + '/score';
+    const sheet = path + '/sheet';
     const calls = [];
     let violation = false;
     // Restrict even an accidental request before sending it to the server.
@@ -30,7 +31,7 @@ async function check(browser, origin, id, cookie, width) {
       const permitted = pathname === samples
         ? selection && url.searchParams.size === 4
           && Object.entries(selection).every(([key, value]) => url.searchParams.get(key) === value)
-        : pathname === score
+        : pathname === score || pathname === sheet
           ? digest && url.searchParams.size === 1 && url.searchParams.get('digest') === digest
           : (asset || pathname === review) && !url.search;
       if (!permitted || url.origin !== origin || req.method() !== 'GET' || 'authorization' in req.headers()) {
@@ -104,6 +105,24 @@ async function check(browser, origin, id, cookie, width) {
       assert.equal(detail.run_id, id);
       assert.equal(detail.breakdown.scored_cycle, data.variation.scored_cycle);
       assert.equal(detail.breakdown.uncalibrated, true);
+      const print = page.getByRole('link', { name: 'Printable score sheet', exact: true });
+      await print.waitFor({ state: 'visible' });
+      assert.equal(await print.evaluate(el => el.href), origin + sheet + '?' + new URLSearchParams({ digest }));
+      assert.equal(await print.getAttribute('target'), '_blank');
+      assert.equal(await print.getAttribute('rel'), 'noopener noreferrer');
+      stage = 'printable score sheet';
+      const [tab] = await Promise.all([
+        context.waitForEvent('page', { timeout: 20000 }), print.press('Enter'),
+      ]);
+      await tab.getByRole('heading', { name: 'Score sheet', exact: true }).waitFor({ timeout: 20000 });
+      assert.equal(await tab.locator('.digest code').textContent(), digest);
+      assert.ok(await tab.evaluate(() => !window.opener && !document.referrer &&
+        document.documentElement.scrollWidth <= innerWidth && getComputedStyle(document.querySelector('.hero')).display === 'grid'));
+      const paper = await tab.innerText('body');
+      assert.ok(!paper.includes(id) && !paper.includes(cookie.value));
+      assert.equal(await tab.locator('script, img, iframe, a').count(), 0);
+      await tab.close();
+      stage = 'inspect score inputs';
       const compute = detail.breakdown.categories.find(g => g.category === 'compute');
       const summary = page.locator('.score-group summary').filter({ hasText: 'Compute' });
       await summary.press('Enter');
@@ -131,7 +150,7 @@ async function check(browser, origin, id, cookie, width) {
     }
     stage = 'page width and request inventory';
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    assert.deepEqual(calls, cookie ? [review, samples, score, samples] : [review]);
+    assert.deepEqual(calls, cookie ? [review, samples, score, sheet, samples] : [review]);
     assert.equal(violation, false);
   } finally {
     await context.close();
