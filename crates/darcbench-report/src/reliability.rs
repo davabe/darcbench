@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use darcbench_protocol::{
     metrics::{ModuleStatus, WarningCode},
-    stats::{separated_band_switches, MIN_SPREAD_SAMPLES as MIN_SERIES, WIDE_RATIO},
-    Direction, Metric, ModuleResult, Profile,
+    stats::{separated_band_cutoff, MIN_SPREAD_SAMPLES as MIN_SERIES, WIDE_RATIO},
+    Direction, ModuleResult, Profile,
 };
 use darcbench_scoring::{sustained, CategoryKey, ScoringModel};
 use serde::{Deserialize, Serialize};
@@ -298,6 +298,10 @@ pub enum Separation {
 type Point = (usize, f64);
 
 fn median(mut values: Vec<f64>) -> Option<f64> {
+    median_in_place(&mut values)
+}
+
+fn median_in_place(values: &mut [f64]) -> Option<f64> {
     values.sort_by(f64::total_cmp);
     let mid = values.len() / 2;
     let high = *values.get(mid)?;
@@ -314,38 +318,38 @@ fn ratio(a: f64, b: f64) -> Option<f64> {
     (r.is_finite() && r > 0.0).then_some(r)
 }
 
-fn spread(points: &[Point]) -> Option<SeriesSpread> {
+// Within-cycle screens never use the median adjacent ratio. Sort once
+// for the rank statistics and locate transitions in the original sequence.
+fn ranked_spread(
+    points: &[Point],
+    sorted: &mut Vec<f64>,
+    unknown_positions: bool,
+) -> Option<SeriesSpread> {
     let n = points.len();
     if n < 2 {
         return None;
     }
-    let mut sorted: Vec<_> = points.iter().map(|p| p.1).collect();
-    // Gaps can hide arbitrarily many transitions. Report spread without a
-    // temporal label in that case. Classify before sorting the observations.
-    let separation = if points
-        .windows(2)
-        .all(|w| w[0].0.checked_add(1) == Some(w[1].0))
-    {
-        separated_band_switches(&sorted).map(|count| match count {
-            1 => Separation::SingleTransition,
-            _ => Separation::RepeatedSwitches,
-        })
-    } else {
-        None
-    };
+    sorted.clear();
+    sorted.extend(points.iter().map(|p| p.1));
     sorted.sort_by(f64::total_cmp);
-    let adjacent_ratio = median(
-        points
-            .windows(2)
-            .filter_map(|w| {
-                let [(i, a), (j, b)] = [w[0], w[1]];
-                (i.checked_add(1) == Some(j))
-                    .then(|| ratio(a.max(b), a.min(b)))
-                    .flatten()
-            })
-            .collect(),
-    );
     let trim = n / 4;
+    let separation = separated_band_cutoff(sorted)
+        .filter(|_| {
+            !unknown_positions
+                && points
+                    .windows(2)
+                    .all(|w| w[0].0.checked_add(1) == Some(w[1].0))
+        })
+        .map(|high| {
+            let switches = points
+                .windows(2)
+                .filter(|w| (w[0].1 >= high) != (w[1].1 >= high))
+                .count();
+            match switches {
+                1 => Separation::SingleTransition,
+                _ => Separation::RepeatedSwitches,
+            }
+        });
     Some(SeriesSpread {
         full_ratio: ratio(sorted[n - 1], sorted[0])?,
         middle_ratio: if n >= MIN_SERIES {
@@ -353,16 +357,23 @@ fn spread(points: &[Point]) -> Option<SeriesSpread> {
         } else {
             None
         },
-        adjacent_ratio,
+        adjacent_ratio: None,
         separation,
     })
 }
 
 fn located_spread(points: &[Point], unknown_positions: bool) -> Option<SeriesSpread> {
-    let mut result = spread(points)?;
-    if unknown_positions {
-        result.adjacent_ratio = None;
-        result.separation = None;
+    let mut scratch = Vec::new();
+    let mut result = ranked_spread(points, &mut scratch, unknown_positions)?;
+    if !unknown_positions {
+        scratch.clear();
+        scratch.extend(points.windows(2).filter_map(|w| {
+            let [(i, a), (j, b)] = [w[0], w[1]];
+            (i.checked_add(1) == Some(j))
+                .then(|| ratio(a.max(b), a.min(b)))
+                .flatten()
+        }));
+        result.adjacent_ratio = median_in_place(&mut scratch);
     }
     Some(result)
 }
@@ -403,25 +414,22 @@ fn cycle_windows(complete: &[u32], points: &[Point]) -> Option<WindowCoverage> {
         return None;
     }
     let width = sustained::retention_window_width(complete.len());
-    let observed = |cycle: &u32| {
-        points
-            .binary_search_by_key(&(*cycle as usize), |p| p.0)
-            .is_ok()
-    };
-    let opening_successes = complete
-        .iter()
-        .take(width)
-        .copied()
-        .filter(observed)
-        .count();
-    let closing_successes = complete
-        .iter()
-        .rev()
-        .take(width)
-        .copied()
-        .filter(observed)
-        .count();
-    if opening_successes + closing_successes == 0 && !complete.iter().any(observed) {
+    // Both lists are ordered. Count a cycle once even if a malformed
+    // input repeats its metric. A missing middle differs from no overlap.
+    let mut observations = points.iter().peekable();
+    let mut opening_successes = 0;
+    let mut closing_successes = 0;
+    let mut overlap = false;
+    for (index, &cycle) in complete.iter().enumerate() {
+        let cycle = cycle as usize;
+        while observations.next_if(|p| p.0 < cycle).is_some() {}
+        if observations.peek().is_some_and(|p| p.0 == cycle) {
+            overlap = true;
+            opening_successes += usize::from(index < width);
+            closing_successes += usize::from(index >= complete.len() - width);
+        }
+    }
+    if !overlap {
         // A metric seen only outside complete cycles never entered this basket.
         return None;
     }
@@ -454,13 +462,18 @@ fn short_retention(
     points: &[Point],
     windows: &WindowCoverage,
     direction: Direction,
+    scratch: &mut Vec<f64>,
 ) -> Option<f64> {
     let width = windows.width;
     if points.len() < MIN_SERIES || !windows.complete() {
         return None;
     }
-    let opening = median(points.iter().take(width).map(|p| p.1).collect())?;
-    let closing = median(points.iter().rev().take(width).map(|p| p.1).collect())?;
+    scratch.clear();
+    scratch.extend(points.iter().take(width).map(|p| p.1));
+    let opening = median_in_place(scratch)?;
+    scratch.clear();
+    scratch.extend(points.iter().rev().take(width).map(|p| p.1));
+    let closing = median_in_place(scratch)?;
     performance_ratio(opening, closing, direction)
 }
 
@@ -497,7 +510,8 @@ fn storage_write_windows(module: &ModuleResult) -> impl Iterator<Item = StorageW
         {
             return None;
         }
-        let diagnostic_ratio = short_retention(&values, &diagnostic, metric.direction)?;
+        let diagnostic_ratio =
+            short_retention(&values, &diagnostic, metric.direction, &mut Vec::new())?;
         Some(StorageWriteWindows {
             key: metric.key.clone(),
             repetitions: values.len(),
@@ -649,7 +663,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
     }
     let planned: BTreeSet<_> = bundle.run.modules.iter().map(|m| m.id.as_str()).collect();
     let mut missing = planned.clone();
-    let mut groups: BTreeMap<String, Vec<(&ModuleResult, &Metric)>> = BTreeMap::new();
+    let mut groups: BTreeMap<(&str, &str), Vec<_>> = BTreeMap::new();
     for module in &bundle.modules {
         cycles.entry(module.cycle).or_default().push(module);
         if !matches!(
@@ -659,10 +673,12 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             continue;
         }
         let id = module.module.id.as_str();
-        for metric in &module.metrics {
+        if !module.metrics.is_empty() {
             missing.remove(id);
+        }
+        for metric in &module.metrics {
             groups
-                .entry(format!("{id}/{}", metric.key))
+                .entry((id, &metric.key))
                 .or_default()
                 .push((module, metric));
         }
@@ -684,8 +700,11 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             && c.idle_web.is_empty()
             && c.unresolved_web.is_empty()
     });
-    let mut metrics = Vec::new();
-    for (key, mut entries) in groups {
+    let mut metrics = Vec::with_capacity(groups.len());
+    let mut scratch = Vec::new();
+    let mut values = Vec::new();
+    for ((id, name), mut entries) in groups {
+        let key = format!("{id}/{name}");
         entries.sort_by_key(|(module, _)| module.cycle);
         let (first, metric) = entries[0];
         let anchor = model
@@ -714,7 +733,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             && entries
                 .windows(2)
                 .all(|pair| pair[0].0.cycle != pair[1].0.cycle);
-        let mut points = Vec::new();
+        let mut points = Vec::with_capacity(if across_cycles { entries.len() } else { 0 });
         let mut usable_samples = 0;
         let mut failed_samples = 0;
         let mut unlocated_failures = 0;
@@ -733,7 +752,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 unlocated_failures += missing;
             }
             failed_samples += missing;
-            let mut values = Vec::new();
+            values.clear();
             // A partial HTTP response set measures only survivors. Preserve all
             // windows in the cycle detail but leave a gap at the original
             // position when estimating a change in service latency.
@@ -782,18 +801,21 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 if values.len() >= MIN_SERIES {
                     within_cycles_checked += 1;
                     within_cycle_signals += usize::from(
-                        located_spread(&values, unknown).is_some_and(|s| s.needs_review()),
+                        ranked_spread(&values, &mut scratch, unknown)
+                            .is_some_and(|s| s.needs_review()),
                     );
                     if consistent_series && !unknown {
                         if let Some(ratio) = short_windows(&values, failed_samples - prior_failures)
-                            .and_then(|w| short_retention(&values, &w, current.direction))
+                            .and_then(|w| {
+                                short_retention(&values, &w, current.direction, &mut scratch)
+                            })
                         {
                             within_retention.push(ratio);
                         }
                     }
                 }
             } else {
-                points = values;
+                points = std::mem::take(&mut values);
             }
         }
         let unknown_positions = !across_cycles && unlocated_failures > 0;
@@ -813,7 +835,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             } else {
                 short_windows
                     .as_ref()
-                    .and_then(|w| short_retention(&points, w, metric.direction))
+                    .and_then(|w| short_retention(&points, w, metric.direction, &mut scratch))
             };
         let before_first_complete = complete.first().and_then(|&first_cycle| {
             let &(earliest, _) = points.first()?;
@@ -838,7 +860,9 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             category: anchor.map(|a| a.category),
             consistent_series,
             observations: if across_cycles {
-                points.iter().map(|p| p.0).collect::<BTreeSet<_>>().len()
+                // Entries were sorted above. Invalid duplicates still count once.
+                usize::from(!points.is_empty())
+                    + points.windows(2).filter(|w| w[0].0 != w[1].0).count()
             } else {
                 usable_samples
             },
@@ -869,6 +893,9 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         });
     }
 
+    // Preserve the order of the published keys, including category ties.
+    // For example "cpu.mixed/x" precedes "cpu/x" in the combined spelling.
+    metrics.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     let comparable = sustained.as_ref().filter(|_| {
         aggregate_comparable
             && metrics
@@ -990,7 +1017,7 @@ mod tests {
     use crate::bundle::CycleWindow;
     use crate::diagnosis::{diagnose_cycles, SustainedSignal};
     use darcbench_inventory::TelemetrySnapshot;
-    use darcbench_protocol::{stats::summarize, MetricSample};
+    use darcbench_protocol::{stats::summarize, Metric, MetricSample};
 
     const CORPUS: [&str; 6] = [
         include_str!("../../../corpus/2026-08/run_091150b5bd82f17a78f8b500771d65c8.json"),
@@ -1345,6 +1372,68 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_order_uses_the_full_key_and_counts_each_cycle_once() {
+        let mut b = fixture();
+        b.run.profile = Profile::Endurance;
+        let mut m = b.modules[0].clone();
+        m.metrics.truncate(1);
+        let metric = &mut m.metrics[0];
+        metric.key = "a/b".to_owned();
+        series(metric, &[10., 10., 10., 20., 20.]);
+        b.modules.clear();
+        for (id, cycle) in [
+            ("cpu", u32::MAX),
+            ("cpu.mixed", 0),
+            ("cpu", 2),
+            ("cpu.mixed.ax", 1),
+            ("cpu", 2),
+        ] {
+            m.module.id = id.parse().unwrap();
+            m.cycle = cycle;
+            b.modules.push(m.clone());
+        }
+        let d = performance_diagnostics(&b);
+        assert_eq!(
+            d.metrics.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(),
+            ["cpu.mixed.ax/a/b", "cpu.mixed/a/b", "cpu/a/b"]
+        );
+        assert_eq!(d.metrics[2].observations, 2);
+        assert_eq!(d.metrics[2].usable_samples, 15);
+        assert!(!d.metrics[2].consistent_series);
+        assert!(d.metrics[2].retention.is_none());
+    }
+
+    #[test]
+    fn within_cycle_scratch_preserves_gaps_and_does_not_reuse_old_values() {
+        let mut scratch = Vec::new();
+        for (n, changed, gap, unknown) in [
+            (120, true, false, false),
+            (5, false, false, false),
+            (7, true, true, false),
+            (5, true, false, true),
+            (5, true, false, false),
+        ] {
+            let points = (0..n)
+                .map(|i| {
+                    let high = i >= n / 2;
+                    (
+                        i + usize::from(gap && high),
+                        if high && changed { 2. } else { 1. },
+                    )
+                })
+                .collect::<Vec<_>>();
+            let ranked = ranked_spread(&points, &mut scratch, unknown).unwrap();
+            let complete = located_spread(&points, unknown).unwrap();
+            assert_eq!(ranked.needs_review(), changed);
+            assert_eq!(ranked.separation.is_some(), changed && !gap && !unknown);
+            assert_eq!(ranked.separation, complete.separation);
+            assert_eq!(ranked.middle_ratio, complete.middle_ratio);
+            assert_eq!(ranked.full_ratio, complete.full_ratio);
+            assert_eq!(complete.adjacent_ratio.is_some(), !unknown);
+        }
+    }
+
+    #[test]
     fn window_coverage_respects_partial_cycle_numbers_and_middle_gaps() {
         let complete = [1, 3, 4, 5, 8, 11];
         let points = |ids: &[usize]| ids.iter().map(|&i| (i, 1.0)).collect::<Vec<_>>();
@@ -1361,6 +1450,14 @@ mod tests {
             .unwrap()
             .complete());
         assert!(!cycle_windows(&complete, &points(&[5])).unwrap().complete());
+        assert_eq!(
+            cycle_windows(&complete, &points(&[1, 1, 11, 11])),
+            Some(WindowCoverage {
+                width: 2,
+                opening_successes: 1,
+                closing_successes: 1
+            })
+        );
         assert!(cycle_windows(&[1], &points(&[1])).is_none());
     }
 
@@ -1531,7 +1628,8 @@ mod tests {
             short_retention(
                 &points,
                 &short_windows(&points, 0).unwrap(),
-                Direction::LowerIsBetter
+                Direction::LowerIsBetter,
+                &mut Vec::new(),
             ),
             Some(0.5)
         );
@@ -1619,7 +1717,7 @@ mod tests {
         assert_eq!(series.separation, None);
         assert!(series.needs_review());
         let points = [(0, 50.), (2, 100.), (4, 50.), (6, 100.), (8, 50.)];
-        let gapped = spread(&points).unwrap();
+        let gapped = located_spread(&points, false).unwrap();
         assert_eq!(gapped.adjacent_ratio, None);
         assert_eq!(gapped.separation, None);
     }
