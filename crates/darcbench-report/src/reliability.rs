@@ -16,6 +16,10 @@ use crate::Bundle;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PerformanceDiagnostics {
     pub conditions: crate::RunConditions,
+    /// Published series CVs, separate from retention and the variation of
+    /// medians over time. The source scoring model determines membership.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variation: Option<darcbench_scoring::Variation>,
     pub across_cycles: bool,
     /// Per-kernel parallel speedup at the observed logical worker count.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -906,6 +910,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
     }
     PerformanceDiagnostics {
         conditions: bundle.run.conditions(),
+        variation: model.as_ref().and_then(|m| m.variation(&bundle.modules)),
         across_cycles,
         cpu_scaling: coverage
             .as_ref()

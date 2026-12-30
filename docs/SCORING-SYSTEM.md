@@ -201,6 +201,13 @@ A single erratic subsystem can leave the median unchanged. Warning counts
 in `instability_flags` do not multiply the score. The validator's 0.25
 rule and module warnings are separate from this continuous penalty.
 
+The [category view](READING-A-REPORT.md) shows the median CV of each
+category in the selected cycle. The overall median still pools eligible
+metric CVs directly. Consider three CPU series with CVs of 1%, 2% and 3%
+and one memory series at 28%. The overall median is 2.5%. The category
+medians are 2% and 28%. Their midpoint of 15% plays no part in the
+calculation. There is no extra per-category penalty.
+
 ### 2.4 Endurance and sustained performance
 
 Endurance repeats CPU, memory and storage on the Quick schedule with fresh

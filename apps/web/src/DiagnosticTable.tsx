@@ -1,4 +1,6 @@
-export type Column<T> = [string, (row: T) => string | number];
+import type { ReactNode } from 'react';
+
+export type Column<T> = [string, (row: T) => ReactNode];
 
 interface Props<T> {
   title: string;

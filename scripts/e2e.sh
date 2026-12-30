@@ -632,6 +632,8 @@ assert root.name in text and '$AGENT_DIGEST' in text
 assert str(log['events'])+' events checked' in text
 assert 'signature OK' in text and 'score card OK' in text and 'uncalibrated' in text
 assert 'Agent RSS' in text and 'Cycles ' not in text and chr(27) not in text
+assert 'Series CV' in text and 'Peak across all cycles' in text
+assert 'Variation by category' in (root/'report.html').read_text()
 assert ('CPU speedup' in text)==('cpu_scaling' in json.load(open('$STATE/diagnostics.json'))['diagnostics'])
 for flag in ['--json','--html','--diagnostics']:
     call(chosen+[flag],2)
@@ -675,6 +677,8 @@ try "timeline agrees with all recorded ticks and signed cycle offsets" \
   python3 -I "$ROOT/scripts/check-timeline.py" "$RUN_DIR" "$STATE/timeline.json"
 try "repetitions and each omitted median match the signed metric" \
   python3 -I "$ROOT/scripts/check-samples.py" "$RUN_DIR" "$STATE/samples.json"
+try "category variation agrees with each series and the score card" \
+  python3 -I "$ROOT/scripts/check-variation.py" "$RUN_DIR" "$STATE/diagnostics.json"
 pycheck "CPU speedup and sensitivity agree with independent changes to each timed series" "
 import json, math, statistics
 b=json.load(open('$RUN_DIR/bundle.json'))
@@ -954,6 +958,7 @@ assert review['schema'] == 'darcbench.review/1' and review['run_id'] == '$RUN_ID
 assert review['events'] == prefix + 2 and review['score_reproduced'] is True
 assert review['bundle_digest'] == events[0]['bundle_sha256']
 assert review.get('cpu_scaling') == json.load(open('$STATE/diagnostics.json'))['diagnostics'].get('cpu_scaling')
+assert review['variation'] == json.load(open('$STATE/diagnostics.json'))['diagnostics']['variation']
 assert review['conditions'] == json.load(open('$STATE/diagnostics.json'))['diagnostics']['conditions']
 cli = json.load(open('$STATE/timeline.json'))
 assert all(review[k] == cli[k] for k in cli if k != 'schema')
@@ -1249,6 +1254,8 @@ try "each Endurance timeline window matches its recorded ticks" \
   python3 -I "$ROOT/scripts/check-timeline.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" "$STATE/cycling-timeline.json"
 try "the last measured Endurance cycle has its own repetitions" \
   python3 -I "$ROOT/scripts/check-samples.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" "$STATE/cycling-samples.json" last
+try "Endurance locates peak variation across all cycles independently of the score" \
+  python3 -I "$ROOT/scripts/check-variation.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" "$STATE/within.json"
 pycheck "terminal cycle counts and retention match the independent diagnosis" "
 import json
 d=json.load(open('$STATE/within.json'))['diagnostics']

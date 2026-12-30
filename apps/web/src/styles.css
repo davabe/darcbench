@@ -675,6 +675,51 @@ progress {
   text-underline-offset: 0.24em;
 }
 
+.variation .sample-trigger {
+  max-width: 100%;
+  min-height: 1.6rem;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: inherit;
+}
+
+@media (max-width: 950px) {
+  .variation .diagnostic-table tbody tr {
+    grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 2.4fr);
+  }
+}
+
+@media (max-width: 700px) {
+  .variation .diagnostic-table tbody tr {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 480px) {
+  .variation > p:first-of-type {
+    font-size: 0.9rem;
+  }
+
+  .variation .diagnostic-table tbody tr {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .variation .diagnostic-table td:nth-child(2),
+  .variation .diagnostic-table td:last-child {
+    grid-column: 1 / -1;
+  }
+
+  .variation .diagnostic-table td:nth-child(2) .diagnostic-field {
+    display: inline;
+    margin-right: 0.5rem;
+  }
+}
+
+.variation .sample-flag {
+  display: block;
+  font-size: 0.8rem;
+}
+
 .samples-dialog {
   width: min(54rem, calc(100% - 1.5rem));
   max-width: none;

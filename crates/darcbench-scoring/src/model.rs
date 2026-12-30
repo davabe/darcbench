@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::reference::{provisional_reference, Facet, ReferenceProfile};
 use crate::SCORING_MODEL_VERSION;
 
+mod variation;
+pub use variation::{CategoryVariation, PeakVariation, Variation};
+
 /// Score assigned to DARC-REF-1 in every category and in the total.
 ///
 /// 1000 was chosen over a larger anchor (Geekbench-style 2500, PassMark-style
@@ -304,6 +307,10 @@ impl ScoringModel {
         }
     }
 
+    fn includes_stability(&self, key: CategoryKey) -> bool {
+        self.version != "dbs/0.3.0-dev" || key != CategoryKey::Network
+    }
+
     /// Scores a run.
     ///
     /// Pure: identical inputs always yield identical outputs, which is what
@@ -356,7 +363,7 @@ impl ScoringModel {
                     unreferenced.push(format!("{module_id}/{}", metric.key));
                     continue;
                 };
-                if !local || reference.category != CategoryKey::Network {
+                if self.includes_stability(reference.category) {
                     if let Some(cv) = metric.summary.cv {
                         cvs.push(cv);
                     }
@@ -1023,6 +1030,100 @@ mod tests {
             error: None,
             context: Default::default(),
         }
+    }
+
+    #[test]
+    fn variation_reproduces_all_models_and_keeps_network_policy_versioned() {
+        let mut cpu = module_result_at("cpu.mixed", 1.);
+        let mut network = module_result_at("network.transfer", 1.);
+        for m in &mut network.metrics {
+            m.summary.cv = Some(0.50);
+        }
+        cpu.metrics.truncate(1);
+        cpu.metrics[0].summary.cv = Some(0.02);
+        cpu.metrics
+            .push(metric("unrecognised", 10., &[1., 10., 10.]));
+        let modules = [network, cpu];
+        for id in crate::KNOWN_MODELS {
+            let model = ScoringModel::for_version(id).unwrap();
+            let card = model.score_run(Profile::Custom, &modules);
+            let breakdown = model.variation(&modules).unwrap();
+            assert_eq!(card.median_cv, breakdown.median_cv, "{id}");
+            let [cpu, network] = breakdown.categories.as_slice() else {
+                panic!()
+            };
+            assert_eq!(cpu.keys.len(), 1);
+            assert_eq!(cpu.median_cv, Some(0.02));
+            assert!(cpu.included_in_stability);
+            assert_eq!(network.category, CategoryKey::Network);
+            assert_eq!(network.median_cv, Some(0.5));
+            assert_eq!(network.included_in_stability, *id != "dbs/0.3.0-dev");
+            if !network.included_in_stability {
+                assert_eq!(breakdown.median_cv, cpu.median_cv);
+            }
+        }
+    }
+
+    #[test]
+    fn peak_variation_finds_a_partial_degraded_cycle_outside_the_score() {
+        let model = ScoringModel::current();
+        let mut cpu = module_result_at("cpu.mixed", 1.);
+        let mut ram = module_result_at("memory.bandwidth", 1.);
+        cpu.cycle = 1;
+        ram.cycle = 1;
+        cpu.metrics[0].summary.cv = None;
+        let mut noisy = cpu.clone();
+        noisy.cycle = 2;
+        noisy.status = ModuleStatus::Degraded;
+        noisy.metrics[1].summary.cv = Some(0.5);
+        noisy.metrics[1].samples.clear();
+        noisy.metrics[2].summary.cv = Some(0.5);
+        let key = format!("cpu.mixed/{}", noisy.metrics[1].key);
+        noisy.metrics.reverse();
+        let mut later = noisy.clone();
+        later.cycle = 3;
+        let mut failed = ram.clone();
+        failed.cycle = 2;
+        failed.status = ModuleStatus::Failed;
+        failed.metrics[0].summary.cv = Some(0.8);
+        let modules = [later, cpu, noisy, failed, ram];
+        let original = model.score_run(Profile::Custom, &modules);
+        let detail = model.variation(&modules).unwrap();
+        assert_eq!(detail.scored_cycle, 1);
+        assert_eq!(detail.median_cv, original.median_cv);
+        let cpu = &detail.categories[0];
+        assert_eq!(
+            (cpu.present, cpu.with_cv, cpu.median_cv),
+            (10, 9, Some(0.0))
+        );
+        assert_eq!(
+            cpu.peak,
+            Some(PeakVariation {
+                cycle: 2,
+                cv: 0.5,
+                key,
+                degraded: true,
+                summary_only: true,
+            })
+        );
+        assert_eq!(detail.categories[1].peak.as_ref().unwrap().cv, 0.0);
+        assert_eq!(original, model.score_run(Profile::Custom, &modules));
+    }
+
+    #[test]
+    fn missing_cvs_are_distinct_from_steady_measurements() {
+        let model = ScoringModel::current();
+        assert!(model.variation(&[]).is_none());
+        let mut cpu = module_result_at("cpu.mixed", 1.);
+        for metric in &mut cpu.metrics {
+            metric.summary.cv = None;
+        }
+        let report = model.variation(std::slice::from_ref(&cpu)).unwrap();
+        assert_eq!(report.median_cv, None);
+        assert_eq!(report.categories[0].with_cv, 0);
+        assert_eq!(report.categories[0].peak, None);
+        cpu.metrics[0].summary.cv = Some(f64::NAN);
+        assert!(model.variation(&[cpu]).is_none());
     }
 
     /// A category score must say which workloads produced it.

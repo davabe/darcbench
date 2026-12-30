@@ -55,6 +55,15 @@ pub fn weight(card: &ScoreCard, category: &CategoryOutcome) -> String {
     }
 }
 
+/// Keep a very narrow positive series distinguishable from identical values.
+pub fn cv(value: f64) -> String {
+    if value > 0.0 && value < 0.0001 {
+        "<0.01%".to_owned()
+    } else {
+        format!("{:.2}%", 100.0 * value)
+    }
+}
+
 /// The numeric fallback coincides with an observed 10% median CV. Only
 /// the CV field distinguishes those cases in a signed card.
 pub fn stability(card: &ScoreCard) -> String {

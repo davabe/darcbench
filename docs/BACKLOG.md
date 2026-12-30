@@ -25,9 +25,10 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       measured. Verified on real runs: jitter CV 0.80 then 0.90, and
       `network.transfer` is no longer a verdict reason.
 
-- [ ] **Per-category stability**, replacing the single median-CV multiplier. The
-      current model can under-weight one very unstable subsystem inside an
-      otherwise steady run.
+- [x] Report variation by category, including the peak series in
+      earlier and partial cycles. See [the reading guide](READING-A-REPORT.md).
+- [ ] Evaluate a per-category stability multiplier on a physical corpus.
+      A single median can hide one highly variable subsystem.
 - [ ] **Validate category weights against real application benchmarks.** They are
       currently reasoned, not fitted. Any change is a scoring major bump.
 - [ ] **Fit `cv_ceiling` and `weak_link_cap_factor` to a real corpus.** Both are

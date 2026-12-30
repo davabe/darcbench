@@ -286,7 +286,41 @@ fn heading(
     Ok(())
 }
 
+fn variation(out: &mut impl Write, v: &darcbench_scoring::Variation) -> io::Result<()> {
+    let pct = score_notes::cv;
+    writeln!(
+        out,
+        "Series CV      Cycle {} median (CVs/present)   Peak across all cycles",
+        v.scored_cycle
+    )?;
+    for row in &v.categories {
+        let name = row.category.key();
+        let median = row.median_cv.map_or_else(|| "n/a".into(), pct);
+        let coverage = format!("({}/{})", row.with_cv, row.present);
+        let first = format!("{name:<15}{median:>8} {coverage:<9}");
+        let Some(peak) = &row.peak else {
+            writeln!(out, "{}   unavailable", first.trim_end())?;
+            continue;
+        };
+        let value = pct(peak.cv);
+        let line = format!("{first} {value:>8} c{}", peak.cycle);
+        let key = safe_key(&peak.key);
+        if line.len() + key.len() < 80 {
+            writeln!(out, "{line} {key}")?;
+        } else {
+            writeln!(out, "{line}\n               {key}")?;
+        }
+    }
+    if v.categories.iter().any(|row| !row.included_in_stability) {
+        writeln!(out, "               Network is excluded from stability.")?;
+    }
+    Ok(())
+}
+
 fn observations(out: &mut impl Write, d: &PerformanceDiagnostics) -> io::Result<()> {
+    if let Some(v) = &d.variation {
+        variation(out, v)?;
+    }
     if d.across_cycles {
         let complete = d.cycles.iter().filter(|c| c.complete_for_retention).count();
         writeln!(
@@ -468,6 +502,30 @@ mod tests {
             "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn series_variation_names_the_exact_peak_cycle_with_safe_metric_keys() {
+        let mut data = performance_diagnostics(&historical()).variation.unwrap();
+        let row = &mut data.categories[0];
+        row.category = darcbench_scoring::CategoryKey::Network;
+        row.median_cv = Some(0.00001);
+        row.included_in_stability = false;
+        row.peak = Some(darcbench_scoring::PeakVariation {
+            cycle: 99,
+            key: "cpu.mixed/experimental\x1b[2J".into(),
+            cv: 0.375,
+            degraded: true,
+            summary_only: false,
+        });
+        let mut out = vec![];
+        variation(&mut out, &data).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("37.50% c99 metric name omitted"));
+        assert!(text.contains("<0.01%"));
+        assert!(!text.contains("experimental"));
+        assert!(text.contains("Network is excluded"));
+        assert!(text.lines().all(|line| line.len() <= 80));
     }
 
     #[test]

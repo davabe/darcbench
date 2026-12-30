@@ -232,6 +232,8 @@ Global: `--json`, `--no-color`, `--non-interactive`, `--home <dir>`,
 `--log <level>`.
 
 For long jobs over SSH, see [control from a second terminal](docs/OPERATIONS.md#control-from-a-second-terminal).
+The [category breakdown](docs/READING-A-REPORT.md) in `report --summary`
+shows the cycle and metric with the widest relative spread in each category.
 
 To investigate a surprising result, try
 `darcbench report --samples cpu.mixed/integer_sort.multi --cycle 0`.

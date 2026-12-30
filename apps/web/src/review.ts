@@ -2,6 +2,7 @@ import { api } from './api';
 import { type CpuScaling, validScaling } from './cpuScaling';
 import { type RunConditions, validConditions } from './runConditions';
 import { type Timeline, validTimeline } from './timeline';
+import { type Variation, validVariation } from './variation';
 import { validCapacity } from './webCapacity';
 import type { CycleResult, Measurement } from './measurements';
 import { PROTOCOL_VERSION, type DarcEvent, type PreflightCompleted, type ResultState } from './types';
@@ -41,6 +42,7 @@ export interface SavedReview {
   telemetry: Extract<DarcEvent, { type: 'module.telemetry' }>[];
   milestones: Milestone[];
   cpu_scaling?: CpuScaling;
+  variation?: Variation;
   results: CycleResult[];
 }
 
@@ -116,6 +118,9 @@ function decode(data: SavedReview, runId: string): Review {
     metrics += result.metrics.length;
   }
   check(metrics === data.metrics);
+  if (data.variation !== undefined) {
+    check(validVariation(data.variation, results, data.scoring_model));
+  }
   if (data.cpu_scaling !== undefined) {
     check(validScaling(data.cpu_scaling, results));
     // Older review responses can omit the count. Keep their warnings visible.

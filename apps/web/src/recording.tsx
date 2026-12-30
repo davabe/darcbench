@@ -5,6 +5,7 @@ import { CycleDriftPanel } from './cycleDrift';
 import { CpuScalingPanel } from './cpuScaling';
 import { RunNotices } from './runConditions';
 import { TimelinePanel } from './TimelinePanel';
+import { VariationPanel } from './VariationPanel';
 import { readReview, ReviewBusy, type Review } from './review';
 import { LOG_LIMIT, useMeasurements } from './useRunStream';
 
@@ -58,6 +59,7 @@ function Results({ view, data }: Review) {
         <RiskPanel check={view.preflight} heading="Recorded preflight" />
       )}
       <CycleDriftPanel results={view.results} incomplete={false} />
+      {data.variation && <VariationPanel review={data} variation={data.variation} />}
       {data.cpu_scaling && <CpuScalingPanel cpu={data.cpu_scaling} />}
       <MetricTable metrics={metrics} cycleWindow={cycleWindow} webCapacity={webCapacity} recorded review={data} />
       {data.timeline && <TimelinePanel timeline={data.timeline} />}

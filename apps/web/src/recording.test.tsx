@@ -6,6 +6,7 @@ import { cycleResult } from './measurements';
 import type { SavedReview } from './review';
 import type { Series } from './samples';
 import type { Timeline, TimeWindow } from './timeline';
+import type { Variation } from './variation';
 import type { WebCapacity } from './webCapacity';
 import { FakeEventSource } from './test/eventSource';
 import { moduleCompleted, runCompleted, runCreated, telemetry } from './test/events';
@@ -139,6 +140,93 @@ function series(cycle = 2): Series {
     ],
   };
 }
+
+function withVariation(): SavedReview & { variation: Variation } {
+  const data = saved();
+  const net = data.results[1]!;
+  net.module = { id: 'network.transfer', version: '1.0.0' };
+  net.cycle = 0;
+  net.metrics[0]!.key = 'download.single';
+  net.metrics[0]!.summary.cv = 0.85;
+  data.results[2]!.status = 'degraded';
+  data.results[2]!.metrics[0]!.summary.cv = 0.42;
+  // The same peak was seen again. Report its first occurrence.
+  data.results[3]!.metrics[0]!.summary.cv = 0.42;
+  return {
+    ...data, scoring_model: 'dbs/0.3.0-dev', variation: {
+      scored_cycle: 0, median_cv: 0.01,
+      categories: [
+        { category: 'compute', included_in_stability: true, keys: ['cpu.mixed/hash.single'],
+          present: 1, with_cv: 1, median_cv: 0.01,
+          peak: { cycle: 2, key: 'cpu.mixed/hash.single', cv: 0.42, degraded: true, summary_only: false } },
+        { category: 'network', included_in_stability: false, keys: ['network.transfer/download.single'],
+          present: 1, with_cv: 1, median_cv: 0.85,
+          peak: { cycle: 0, key: 'network.transfer/download.single', cv: 0.85, degraded: false, summary_only: true } },
+      ],
+    },
+  };
+}
+
+describe('recorded variation', () => {
+  it('opens the first peak cycle even after an incomplete pass, without selecting a different score', async () => {
+    request.mockResolvedValueOnce(response(withVariation()))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ ...series(), module_status: 'degraded' })));
+    render(<App />);
+    expect(await screen.findByText(/Cycle 0 · Overall median CV 1.00%/)).toBeTruthy();
+    expect(screen.getByText('Excluded')).toBeTruthy();
+    expect(screen.getByText('42.00%')).toBeTruthy();
+    expect(screen.getByText('Summary only')).toBeTruthy();
+    expect(request).toHaveBeenCalledTimes(1);
+    const button = screen.getByRole('button', { name: 'Inspect peak CV for cpu.mixed/hash.single cycle 2' });
+    button.focus();
+    fireEvent.click(button);
+    expect(await screen.findByRole('table', { name: 'Recorded repetitions' })).toBeTruthy();
+    expect(request.mock.calls[1]![0]).toContain('metric=hash.single&cycle=2&digest=');
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(document.activeElement).toBe(button);
+  });
+
+  it('distinguishes a missing CV from zero and follows the earlier network policy', async () => {
+    const data = withVariation();
+    data.scoring_model = 'dbs/0.2.0-dev';
+    data.results[0]!.metrics[0]!.summary.cv = null;
+    data.results[1]!.metrics[0]!.summary.cv = 0;
+    const [compute, network] = data.variation.categories;
+    compute!.median_cv = null;
+    compute!.with_cv = 0;
+    network!.included_in_stability = true;
+    network!.median_cv = network!.peak!.cv = data.variation.median_cv = 0;
+    request.mockResolvedValueOnce(response(data));
+    render(<App />);
+    expect(await screen.findByText(/Overall median CV 0.00%/)).toBeTruthy();
+    expect(screen.getByText('No observations')).toBeTruthy();
+    expect(screen.queryByText('Excluded')).toBeNull();
+  });
+
+  const invalid: [string, (v: Variation) => void][] = [
+    ['cycle', v => { v.scored_cycle = 3; }],
+    ['overall median', v => { v.median_cv = 0.85; }],
+    ['category median', v => { v.categories[0]!.median_cv = 0; }],
+    ['missing CV', v => { v.categories[0]!.with_cv = 0; }],
+    ['coverage', v => { v.categories[0]!.present++; }],
+    ['network rule', v => { v.categories[1]!.included_in_stability = true; }],
+    ['duplicate metric', v => { v.categories[1]!.keys.push(v.categories[0]!.keys[0]!); }],
+    ['unknown key', v => { v.categories[0]!.keys.push('cpu.mixed/missing'); }],
+    ['missing peak', v => { v.categories[0]!.peak = null; }],
+    ['different peak', v => { v.categories[0]!.peak!.cv = 0; }],
+    ['wrong peak key', v => { v.categories[0]!.peak!.key = 'unrelated'; }],
+    ['later peak', v => { v.categories[0]!.peak!.cycle = 3; v.categories[0]!.peak!.degraded = false; }],
+    ['status', v => { v.categories[0]!.peak!.degraded = false; }],
+  ];
+  it.each(invalid)('refuses a conflicting %s without rendering any result', async (_, edit) => {
+    const data = withVariation();
+    edit(data.variation);
+    request.mockResolvedValueOnce(response(data));
+    render(<App />);
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.queryByText('Raw measurements')).toBeNull();
+  });
+});
 
 describe('recorded repetitions', () => {
   const show = (cycle = 2) => screen.getByRole('button', {

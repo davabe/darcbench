@@ -35,7 +35,8 @@ pub mod reference;
 pub mod sustained;
 
 pub use model::{
-    CategoryKey, CategoryOutcome, CompositeOutcome, ScoreCard, ScoringModel, REFERENCE_ANCHOR,
+    CategoryKey, CategoryOutcome, CategoryVariation, CompositeOutcome, PeakVariation, ScoreCard,
+    ScoringModel, Variation, REFERENCE_ANCHOR,
 };
 pub use provisional::ProvisionalScores;
 pub use reference::{ReferencePoint, ReferenceProfile};

@@ -52,6 +52,23 @@ changes between cycles from changes within each cycle. Web CPU time per
 successful response includes both ends of the local connection. Use
 `report "$RUN_ID" --diagnostics` for the underlying breakdown.
 
+**Find an unstable series.** Read **Variation by category** in the
+dashboard or HTML report, or **Series CV** in the terminal. The median
+column uses the cycle chosen by the scoring model. A count of 9/10
+means nine of the ten recorded metrics with a reference had a coefficient
+of variation. An unavailable CV contributes no observation. Zero means
+the reported spread was zero. The current model excludes Network from
+stability. Older models included it.
+
+The peak is the highest CV within a single series anywhere in the
+recording. A row can show a steady median in cycle 7 and a 30% peak in
+cycle 2. Check cycle 2 for a transient problem. In a saved recording,
+select the peak metric to see that series directly. In the terminal,
+`c2` means `--cycle 2`. Some workloads retained only a summary. The
+peak can come from a degraded module or a partial cycle. A longer
+recording gives more opportunities for an extreme value. Inspect
+coverage, settings and sample counts before comparing peaks.
+
 **Locate a change in a long run.** Use `--timeline` with the same files
 and exit statuses as `--summary`. Each row starts at the indicated number
 of seconds after the run began. The three CPU columns show peak busy,

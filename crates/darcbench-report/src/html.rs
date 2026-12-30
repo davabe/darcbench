@@ -334,6 +334,13 @@ fn render_checked(bundle: &Bundle, checked: crate::ValidationOutcome) -> String 
     }
 
     if let Some(report) = diagnostics {
+        if let Some(v) = report
+            .variation
+            .as_ref()
+            .filter(|_| checked.score_card == Some(Ok(())))
+        {
+            render_variation(&mut html, v);
+        }
         render_diagnostics(&mut html, &report);
     }
 
@@ -1162,6 +1169,54 @@ fn render_sensitivity(html: &mut String, report: &crate::PerformanceDiagnostics)
     }
 }
 
+fn render_variation(html: &mut String, v: &darcbench_scoring::Variation) {
+    let pct = |cv: f64| escape(&score_notes::cv(cv)).into_owned();
+    html.push_str(&format!(
+        r#"<section><h2>Variation by category</h2>
+        <p>Each coefficient of variation (CV) describes one series of repetitions.
+        The stability calculation uses the median of available CVs from eligible metrics in
+        cycle {}. It gives each metric one vote. The peak columns include every cycle,
+        even a partial cycle. These figures do not measure changes in speed between cycles.</p>
+        <div class="scroll"><table class="metrics"><thead><tr>
+        <th>Category</th><th>Used for stability</th><th>CVs / present</th>
+        <th>Median CV</th><th>Peak CV</th><th>Cycle at peak</th><th>Metric at peak</th>
+        </tr></thead><tbody>"#,
+        v.scored_cycle
+    ));
+    for row in &v.categories {
+        let median = row.median_cv.map_or_else(|| "Unavailable".into(), pct);
+        let eligibility = match (row.included_in_stability, row.with_cv) {
+            (false, _) => "Excluded",
+            (true, 0) => "No observations",
+            (true, _) => "Yes",
+        };
+        html.push_str(&format!(
+            "<tr><th scope=\"row\">{}</th><td>{eligibility}</td><td>{}/{}</td><td>{median}</td>",
+            row.category.key(),
+            row.with_cv,
+            row.present
+        ));
+        if let Some(peak) = &row.peak {
+            html.push_str(&format!(
+                "<td>{}</td><td>{}</td><td><code>{}</code>{}{}</td>",
+                pct(peak.cv),
+                peak.cycle,
+                escape(&peak.key),
+                if peak.degraded { " · degraded" } else { "" },
+                if peak.summary_only {
+                    " · summary only"
+                } else {
+                    ""
+                }
+            ));
+        } else {
+            html.push_str("<td colspan=\"3\">Unavailable</td>");
+        }
+        html.push_str("</tr>");
+    }
+    html.push_str("</tbody></table></div></section>");
+}
+
 fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics) {
     let retention = |value: Option<f64>| {
         value
@@ -1735,6 +1790,29 @@ mod tests {
             "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
         ))
         .expect("signed Deep run")
+    }
+
+    #[test]
+    fn variation_separates_the_scored_median_from_peaks_and_escapes_names() {
+        let b = historical();
+        let mut v = crate::performance_diagnostics(&b).variation.unwrap();
+        assert_eq!(v.median_cv, b.scores.median_cv);
+        let row = &mut v.categories[0];
+        row.median_cv = Some(0.00001);
+        row.peak = Some(darcbench_scoring::PeakVariation {
+            cycle: 91,
+            key: "<peak>".into(),
+            cv: 0.28,
+            degraded: true,
+            summary_only: true,
+        });
+        let mut html = String::new();
+        render_variation(&mut html, &v);
+        assert!(html.contains("28.00%</td><td>91"));
+        assert!(html.contains("&lt;0.01%"));
+        assert!(html.contains("&lt;peak&gt;</code> · degraded · summary only"));
+        assert!(!html.contains("<peak>"));
+        assert!(render(&b).contains("Variation by category"));
     }
 
     #[test]

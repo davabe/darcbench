@@ -152,6 +152,8 @@ struct Review<'a> {
     milestones: Vec<Milestone<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cpu_scaling: Option<darcbench_report::CpuScaling>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variation: Option<darcbench_scoring::Variation>,
     results: Results<'a>,
 }
 
@@ -193,6 +195,8 @@ fn encode(b: &AuthenticatedBundle, tail: &RecordingTail) -> Result<Vec<u8>, ApiE
         timeline: &tail.timeline,
         milestones: tail.milestones.iter().map(Milestone).collect(),
         cpu_scaling: darcbench_report::cpu_scaling_diagnostics(b),
+        variation: darcbench_scoring::ScoringModel::for_version(&b.scores.scoring_model)
+            .and_then(|m| m.variation(&b.modules)),
         results: Results(&b.modules),
     };
     serde_json::to_vec(&view).map_err(|_| unavailable())

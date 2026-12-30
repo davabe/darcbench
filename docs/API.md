@@ -294,6 +294,17 @@ runs can still be reviewed. No score is published by this endpoint.
   `n`, `cv` and `ci95`. `settings` indicates whether the display settings
   match the first observation of this module. A change suppresses its
   descriptive drift. Full comparison eligibility is checked separately.
+- Optional `variation` reports the model's `scored_cycle`, overall
+  `median_cv` and `categories`. Each row identifies a `category`, its
+  `included_in_stability` policy and recognised `keys` seen in completed
+  or degraded attempts. In the selected cycle, `present` counts those
+  observed, `with_cv` counts those reporting a coefficient of variation
+  and `median_cv` summarises the available CVs as fractions.
+  The optional `peak` covers all cycles, breaking ties by earliest
+  cycle and then ascending key. It reports `key`, `cycle`, `cv`,
+  `degraded` and `summary_only`. A null median or peak means there
+  was no eligible observation for that statistic. The same object
+  appears in `report --diagnostics`.
 - Optional top-level `cpu_scaling` covers all matched CPU cycles. It
   contains `workers`, `cycles`, `degraded_cycles` and five `kernels`.
   When the recorded allocation is complete and consistent,
