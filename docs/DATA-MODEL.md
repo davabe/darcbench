@@ -170,8 +170,9 @@ The agent validates the directory layout and regular files. Run paths use
 parsed run IDs and fixed artifact names.
 
 On Linux the agent prepares `runs/.<run_id>.partial`, writes and syncs the
-three files, then renames the directory into place without replacing an
-existing run. Interrupted writes can leave a staging directory. Inspect
+HTML and event log, then writes and syncs the signed bundle. Only the
+directory rename publishes the files. It cannot replace an existing run.
+Interrupted writes can leave a staging directory. Inspect
 unexpected files before attempting removal. A separately requested
 `run --output` writes an additional bundle in an existing directory outside
 agent state. The agent resolves the parent before the run and holds it

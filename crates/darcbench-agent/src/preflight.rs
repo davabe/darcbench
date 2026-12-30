@@ -171,6 +171,7 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
         .map(|dir| ResultsSpace::at(&dir.join("runs")))
         .unwrap_or(ResultsSpace {
             free: None,
+            inodes: None,
             memory_backed: true,
         });
     check(input, results)
@@ -431,6 +432,14 @@ fn check(input: &PreflightInput<'_>, results: ResultsSpace) -> PreflightComplete
     }
     // --- disk space --------------------------------------------------------
     if let Some(dir) = input.state_dir {
+        if let Err(limit) = results.check_inodes() {
+            findings.push(PreflightFinding {
+                check: "storage.results_inodes".into(),
+                severity: Severity::Error,
+                message: limit.to_string(),
+                blocking: true,
+            });
+        }
         check_space(
             &mut findings,
             darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(dir),
@@ -1313,6 +1322,36 @@ mod tests {
     }
 
     #[test]
+    fn results_inodes_are_a_hard_limit_even_with_force_and_plenty_of_bytes() {
+        let inv = quiet_inventory();
+        let registry = Registry::builtin();
+        let modules = [ModuleId::new("web.static").unwrap()];
+        let dir = std::env::temp_dir();
+        let params = quick_params(&dir);
+        let mut plan = input(&inv, &registry, &modules, &dir, &params);
+        plan.force = true;
+        for inodes in [None, Some(0), Some(3), Some(4)] {
+            let result = check(
+                &plan,
+                ResultsSpace {
+                    free: Some(8 << 30),
+                    inodes,
+                    memory_backed: false,
+                },
+            );
+            let blocked = result.findings.iter().any(|f| {
+                f.blocking
+                    && f.check == "storage.results_inodes"
+                    && f.message.contains("4 free inodes")
+            });
+            assert_eq!(blocked, inodes.is_some_and(|n| n < 4));
+            if blocked {
+                assert!(!result.passed);
+            }
+        }
+    }
+
+    #[test]
     fn even_a_single_pass_needs_room_to_commit_the_evidence() {
         let inv = quiet_inventory();
         let registry = Registry::builtin();
@@ -1331,6 +1370,7 @@ mod tests {
             ] {
                 let results = ResultsSpace {
                     free,
+                    inodes: None,
                     memory_backed,
                 };
                 let check = check(&input, results);

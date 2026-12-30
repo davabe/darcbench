@@ -166,7 +166,9 @@ fail.
 | Unit coverage includes test code | Measure release workflows separately before setting a coverage threshold |
 
 See the [isolated proxy rehearsal](experiments/2026-12-30-proxy.md)
-for the separate Nginx and Apache configuration checks.
+for the separate Nginx and Apache configuration checks. The
+[publication rehearsal](experiments/2026-12-30-publication.md) covers
+mounts with limited bytes or inodes and loss of space during a workload.
 
 ## Rust unit coverage
 

@@ -378,7 +378,7 @@ def refusal_summary(path, root=Path("/sys/class/hwmon")):
                 notes.append(code)
             elif finding.get("blocking") is True:
                 if code in ("state.directory", "storage.free_space", "storage.results_space",
-                            "storage.scratch_space", "cpu.thermal", "memory.allocation",
+                            "storage.results_inodes", "storage.scratch_space", "cpu.thermal", "memory.allocation",
                             "memory.worker_budget", "run.retained_evidence", "modules.dependencies"):
                     notes.append(code)
                 else:

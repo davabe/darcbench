@@ -411,11 +411,12 @@ class FieldStudy(unittest.TestCase):
                 {"check": "system.production", "message": "PRIVATE"},
                 {"check": "system.listener_coverage"}, {"check": "system.load"},
                 {"check": "state.directory", "blocking": True, "message": "PRIVATE"},
+                {"check": "storage.results_inodes", "blocking": True, "message": "PRIVATE"},
                 {"check": "PRIVATE", "blocking": True}, {"check": "PRIVATE", "blocking": True},
                 {"check": "PRIVATE"}]}}))
             self.assertEqual(kit["refusal_summary"](path, root),
                              " (production risk, system.production, system.listener_coverage, "
-                             "system.load, state.directory, other blocker)")
+                             "system.load, state.directory, storage.results_inodes, other blocker)")
             for invalid in (b"", b"null", b"[]", b"{}", b'{"preflight":null}', b"\xff"):
                 path.write_bytes(invalid)
                 self.assertEqual(kit["refusal_summary"](path, root), "")

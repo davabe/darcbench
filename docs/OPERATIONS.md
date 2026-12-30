@@ -185,6 +185,13 @@ affected filesystem. It is rounded up from the byte deficit, so subtracting
 the displayed values can give a different answer. If the free space could
 not be read, restore access to the mount before retrying.
 
+If you see `storage.results_inodes`, check `df -i` on the filesystem that
+holds `runs/`. Even with ample free bytes, a full inode pool prevents new
+files. Publishing needs at least four free inodes, plus one for each
+missing parent directory. The index, scratch files and other writers
+may need additional space. A filesystem reporting no fixed inode pool
+still has to pass the free byte and memory checks.
+
 The agent checks space again between Endurance cycles and before saving the
 actual files. A late failure to save leaves a failed, invalid run. The CLI
 withholds the scores and prints the reason. A memory-backed results mount

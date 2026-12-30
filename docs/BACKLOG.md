@@ -258,8 +258,10 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 
 ## Testing
 
-- [ ] Extend end-to-end failure coverage across low space, missing
-      prerequisites, occupied ports, failed container or database startup,
+- [x] Exercise [limited free space and inodes](experiments/2026-12-30-publication.md)
+      in a disposable guest, including exhaustion after measurement starts.
+- [ ] Extend end-to-end failure coverage across missing prerequisites,
+      occupied ports, failed container or database startup,
       invalid WordPress provisioning and unavailable network services.
       Include post-failure cleanup and retention of partial evidence.
 - [x] ~~`scripts/e2e.sh` never fetches a per-run endpoint for a run it did not

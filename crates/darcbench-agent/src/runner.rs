@@ -1875,6 +1875,7 @@ impl RunManager {
                 "state.directory".into(),
                 "storage.free_space".into(),
                 "storage.results_space".into(),
+                "storage.results_inodes".into(),
                 "storage.scratch_space".into(),
                 "storage.md_raid".into(),
                 "storage.md_mismatch".into(),
@@ -2674,9 +2675,6 @@ impl RunManager {
     /// The signed prefix includes score.final. The last two log entries
     /// reference the signed bundle and therefore lie outside that prefix.
     fn persist(&self, handle: &RunHandle, bundle: &Bundle) -> Result<PublishedRun, RunError> {
-        use crate::artifacts::write_new;
-        use std::io::Write;
-
         let runs = self.state_dir.join("runs");
         crate::config::ensure_private_directory(&runs)?;
         let logged_bytes = {
@@ -2703,50 +2701,7 @@ impl RunManager {
         let dir = runs.join(format!(".{}.partial", handle.id));
         let final_dir = self.run_dir(&handle.id);
         crate::config::create_private_directory(&dir)?;
-        let published = {
-            let file = crate::config::new_private_file(&dir.join("bundle.json"))?;
-            let mut writer = std::io::BufWriter::new(file);
-            serde_json::to_writer_pretty(&mut writer, bundle).map_err(std::io::Error::other)?;
-            writer.flush()?;
-            writer.get_ref().sync_all()?;
-            writer.get_ref().metadata()?
-        };
-        let bytes = published.len();
-        if bytes != expected {
-            return Err(RunError::Internal(
-                "serialized bundle size changed during commit".into(),
-            ));
-        }
-        let first = bundle.run.event_count;
-        let tail = [
-            handle.envelope(
-                first,
-                Event::ReportGenerated(ReportGenerated {
-                    formats: vec!["json".into(), "html".into()],
-                    bundle_sha256: digest,
-                    bytes,
-                }),
-            ),
-            handle.envelope(first + 1, Self::completed(bundle, first + 1)),
-        ];
-        write_new(&dir.join("report.html"), html.as_bytes())?;
-        drop(html);
-        {
-            let record = handle
-                .record
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if record.failed || handle.seq.load(Ordering::Relaxed) != first {
-                return Err(RunError::Internal("event stream is incomplete".into()));
-            }
-            let mut file = crate::config::new_private_file(&dir.join("events.ndjson"))?;
-            record.ndjson.write_to(&mut file)?;
-            for event in &tail {
-                serde_json::to_writer(&mut file, event).map_err(std::io::Error::other)?;
-                file.write_all(b"\n")?;
-            }
-            file.sync_all()?;
-        }
+        let (published, tail) = Self::stage_files(&dir, handle, bundle, html, digest, expected)?;
         std::fs::File::open(&dir)?.sync_all()?;
         #[cfg(target_os = "linux")]
         {
@@ -2765,6 +2720,67 @@ impl RunManager {
             tracing::warn!(%error, "the next reconciliation will retry indexing this run");
         }
         Ok(PublishedRun { tail, sync_error })
+    }
+
+    /// Write the signed bundle only after both companion files are durable.
+    /// If either fails, an interrupted directory cannot offer a self-contained
+    /// success record while the caller receives a signed failure.
+    fn stage_files(
+        dir: &std::path::Path,
+        handle: &RunHandle,
+        bundle: &Bundle,
+        html: String,
+        digest: String,
+        expected: u64,
+    ) -> Result<(std::fs::Metadata, [Envelope; 2]), RunError> {
+        use crate::artifacts::write_new;
+        use std::io::Write;
+
+        let first = bundle.run.event_count;
+        let tail = [
+            handle.envelope(
+                first,
+                Event::ReportGenerated(ReportGenerated {
+                    formats: vec!["json".into(), "html".into()],
+                    bundle_sha256: digest,
+                    bytes: expected,
+                }),
+            ),
+            handle.envelope(first + 1, Self::completed(bundle, first + 1)),
+        ];
+        write_new(&dir.join("report.html"), html.as_bytes())?;
+        drop(html);
+        {
+            let record = handle
+                .record
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if record.failed || handle.seq.load(Ordering::Relaxed) != first {
+                return Err(RunError::Internal("event stream is incomplete".into()));
+            }
+            let mut file = crate::config::new_private_file(&dir.join("events.ndjson"))?;
+            record.ndjson.write_to(&mut file)?;
+            for event in &tail {
+                serde_json::to_writer(&mut file, event).map_err(std::io::Error::from)?;
+                file.write_all(b"\n")?;
+            }
+            file.sync_all()?;
+        }
+        let published = {
+            let file = crate::config::new_private_file(&dir.join("bundle.json"))?;
+            let mut writer = std::io::BufWriter::new(file);
+            serde_json::to_writer_pretty(&mut writer, bundle).map_err(std::io::Error::from)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            writer.get_ref().metadata()?
+        };
+        let bytes = published.len();
+        if bytes != expected {
+            return Err(RunError::Internal(
+                "serialized bundle size changed during commit".into(),
+            ));
+        }
+        Ok((published, tail))
     }
 
     fn sync_runs(&self, runs: &std::path::Path) -> std::io::Result<()> {
@@ -3085,6 +3101,36 @@ mod tests {
         assert!(matches!(&events.last().unwrap().event,
             Event::RunCompleted(end) if end.state == RunState::Failed));
         std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_companion_file_cannot_leave_a_signed_success_in_staging() {
+        let manager = manager();
+        let id = manager.publish_test_run(0);
+        let bundle = manager.stored_bundle(&id).unwrap();
+        let handle = RunHandle::new(id, bundle.run.profile, bundle.run.modules.clone(), None);
+        for name in ["report.html", "events.ndjson", "bundle.json"] {
+            let stage = manager.state_dir.join(format!("test-stage-{name}"));
+            crate::config::create_private_directory(&stage).unwrap();
+            let occupied = stage.join(name);
+            crate::artifacts::write_new(&occupied, b"sentinel").unwrap();
+            let result = RunManager::stage_files(
+                &stage,
+                &handle,
+                &bundle,
+                "html".into(),
+                bundle.digest().unwrap(),
+                bundle.pretty_json_len().unwrap(),
+            );
+            assert!(
+                matches!(result,Err(RunError::Io(e)) if e.kind()==std::io::ErrorKind::AlreadyExists)
+            );
+            assert_eq!(std::fs::read(&occupied).unwrap(), b"sentinel");
+            if name != "bundle.json" {
+                assert!(!stage.join("bundle.json").exists());
+            }
+        }
+        std::fs::remove_dir_all(manager.state_dir.clone()).unwrap();
     }
 
     #[test]
@@ -3414,6 +3460,7 @@ mod tests {
         );
         let limit = crate::evidence_cost::ResultsSpace {
             free: Some(crate::preflight::MIN_FREE_BYTES),
+            inodes: None,
             memory_backed: false,
         }
         .check_commit(1, 1, 1, 0)
