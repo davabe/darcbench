@@ -1,5 +1,7 @@
 //! The result bundle format (`darcbench.bundle/1`).
 
+pub(crate) mod totals;
+
 use darcbench_inventory::Inventory;
 use darcbench_protocol::{
     ModuleRef, Profile, ResultState, RunId, RunState, Verdict, BUNDLE_SCHEMA_VERSION,
@@ -638,24 +640,6 @@ pub struct AgentRss {
 }
 
 impl AgentRss {
-    pub(crate) fn collect(ticks: &[darcbench_inventory::TelemetrySnapshot]) -> Option<Self> {
-        let mut observed = ticks.iter().filter_map(|s| s.agent_rss_bytes);
-        let first = observed.next()?;
-        let mut result = Self {
-            samples: 1,
-            min_bytes: first,
-            max_bytes: first,
-            first_bytes: ticks.first()?.agent_rss_bytes,
-            last_bytes: ticks.last()?.agent_rss_bytes,
-        };
-        for n in observed {
-            result.samples += 1;
-            result.min_bytes = result.min_bytes.min(n);
-            result.max_bytes = result.max_bytes.max(n);
-        }
-        Some(result)
-    }
-
     fn fits(self, ticks: usize) -> bool {
         if ticks == 0
             || self.samples == 0
@@ -694,19 +678,6 @@ pub struct ProcfsSamples {
     pub swap: usize,
 }
 
-impl ProcfsSamples {
-    fn collect(samples: &[darcbench_inventory::TelemetrySnapshot]) -> Option<Self> {
-        let mut counts = Self::default();
-        for sample in samples {
-            let reading = sample.procfs?;
-            counts.load1 += usize::from(reading.load1);
-            counts.memory += usize::from(reading.memory);
-            counts.swap += usize::from(reading.swap);
-        }
-        Some(counts)
-    }
-}
-
 /// Observed cgroup v2 subtree deltas. An unreadable optional counter in any
 /// included interval leaves its aggregate absent.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -728,29 +699,6 @@ impl CgroupCpuSummary {
             && self.intervals <= samples
             && self.elapsed_usec >= self.intervals as u64
             && self.elapsed_usec / 1000 <= duration_ms
-    }
-
-    fn collect(samples: &[darcbench_inventory::TelemetrySnapshot]) -> Option<Self> {
-        let mut intervals = samples.iter().filter_map(|s| s.cgroup_cpu);
-        let first = intervals.next()?;
-        let mut total = Self {
-            intervals: 1,
-            elapsed_usec: first.elapsed_usec,
-            usage_usec: first.usage_usec,
-            periods: first.periods,
-            throttled_periods: first.throttled_periods,
-            throttled_usec: first.throttled_usec,
-        };
-        let add = |a: Option<u64>, b: Option<u64>| a?.checked_add(b?);
-        for interval in intervals {
-            total.intervals += 1;
-            total.elapsed_usec = total.elapsed_usec.checked_add(interval.elapsed_usec)?;
-            total.usage_usec = total.usage_usec.checked_add(interval.usage_usec)?;
-            total.periods = add(total.periods, interval.periods);
-            total.throttled_periods = add(total.throttled_periods, interval.throttled_periods);
-            total.throttled_usec = add(total.throttled_usec, interval.throttled_usec);
-        }
-        (total.elapsed_usec > 0).then_some(total)
     }
 }
 
@@ -797,101 +745,11 @@ impl TelemetrySummary {
 
     /// Builds a summary from a telemetry series.
     pub fn from_samples(samples: &[darcbench_inventory::TelemetrySnapshot]) -> Self {
-        if samples.is_empty() {
-            return Self::default();
+        let mut summary = totals::Totals::default();
+        for tick in samples {
+            summary.observe(tick);
         }
-        // The CPU percentages are aggregated over the ticks that actually read
-        // `/proc/stat`. A failed read leaves placeholder zeroes in the snapshot,
-        // and averaging those in would report a machine as quieter than it was
-        // observed to be - on the same figures that justify a degraded verdict.
-        // Load, memory and swap each have independent coverage.
-        let cpu: Vec<&darcbench_inventory::TelemetrySnapshot> =
-            samples.iter().filter(|s| !s.cpu_unavailable).collect();
-        // Both fold to 0.0 rather than to the identity when no tick was
-        // readable: `fold(NEG_INFINITY, max)` over an empty set yields
-        // `-inf`, which DCJ/1 refuses to canonicalise, so a host that could
-        // not read `/proc/stat` once would produce a bundle that cannot be
-        // signed.
-        let cpu_mean = |f: fn(&darcbench_inventory::TelemetrySnapshot) -> f64| -> f64 {
-            if cpu.is_empty() {
-                return 0.0;
-            }
-            cpu.iter().map(|s| f(s)).sum::<f64>() / cpu.len() as f64
-        };
-        let cpu_max = |f: fn(&darcbench_inventory::TelemetrySnapshot) -> f64| -> f64 {
-            cpu.iter().map(|s| f(s)).fold(0.0_f64, f64::max)
-        };
-
-        Self {
-            samples: samples.len(),
-            cycle_windows: Vec::new(),
-            cpu_samples: Some(cpu.len()),
-            cpu_external_samples: Some(cpu.iter().filter(|s| !s.cpu_external_unavailable).count()),
-            procfs_samples: ProcfsSamples::collect(samples),
-            cgroup_cpu: CgroupCpuSummary::collect(samples),
-            cpu_busy_pct_mean: cpu_mean(|s| s.cpu_busy_pct),
-            cpu_external_busy_pct_max: cpu_max(|s| {
-                if s.cpu_external_unavailable {
-                    0.0
-                } else {
-                    s.cpu_external_busy_pct
-                }
-            }),
-            cpu_steal_pct_max: cpu_max(|s| s.cpu_steal_pct),
-            cpu_steal_pct_mean: cpu_mean(|s| s.cpu_steal_pct),
-            cpu_iowait_pct_mean: cpu_mean(|s| s.cpu_iowait_pct),
-            load1_max: samples
-                .iter()
-                .filter(|s| s.procfs.is_none_or(|r| r.load1))
-                .map(|s| s.load1)
-                .reduce(f64::max)
-                .unwrap_or(0.0),
-            agent_rss: AgentRss::collect(samples),
-            mem_used_bytes_max: samples
-                .iter()
-                .filter(|s| s.procfs.is_none_or(|r| r.memory))
-                .map(|s| s.mem_used_bytes)
-                .max()
-                .unwrap_or(0),
-            swap_used_bytes_max: samples
-                .iter()
-                .filter(|s| s.procfs.is_none_or(|r| r.swap))
-                .map(|s| s.swap_used_bytes)
-                .max()
-                .unwrap_or(0),
-            cpu_freq_mhz_first: samples.first().and_then(|s| s.cpu_freq_mhz),
-            cpu_freq_mhz_last: samples.last().and_then(|s| s.cpu_freq_mhz),
-            cpu_temp_c_max: samples
-                .iter()
-                .filter_map(|s| s.cpu_temp_c)
-                .fold(None, |acc: Option<f64>, v| {
-                    Some(acc.map_or(v, |a| a.max(v)))
-                }),
-            cpu_critical_margin_c_min: samples
-                .iter()
-                .filter_map(|s| s.cpu_critical_margin_c)
-                .reduce(f64::min),
-            cpu_critical_margin_samples: Some(
-                samples
-                    .iter()
-                    .filter(|s| s.cpu_critical_margin_c.is_some())
-                    .count(),
-            ),
-            cpu_critical_margin_partial: samples.iter().any(|s| s.cpu_critical_margin_partial),
-            cpu_core_coverage: samples.iter().filter_map(|s| s.cpu_core_coverage).reduce(
-                |mut total, reading| {
-                    total.alarm |= reading.alarm;
-                    total.at_max |= reading.at_max;
-                    total
-                },
-            ),
-            psi_cpu_some_avg10_max: samples
-                .iter()
-                .filter_map(|s| s.psi_cpu_some_avg10)
-                .fold(None, |acc: Option<f64>, v| {
-                    Some(acc.map_or(v, |a| a.max(v)))
-                }),
-        }
+        summary.finish()
     }
 
     /// Fractional clock drop between the first and last observation.

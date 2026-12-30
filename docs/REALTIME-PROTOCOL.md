@@ -205,9 +205,14 @@ Each `module.telemetry` event carries the complete observation. The agent
 accumulates the summary in tick order. It retains frequency, temperature,
 steal time, interval length and throttling evidence until scoring identifies
 the comparison windows. Unavailable readings still occupy their scheduled
-positions. The verifier recomputes the summary directly from recorded
-observations. Memory use during a run still grows with the number of
-results and ticks. Finalisation requires space for the complete bundle.
+positions. The verifier has its own accumulator for the recorded
+observations. It checks source coverage, clocks, counter gaps and thermal
+stops in order. It computes the RSS endpoints as each signed window closes.
+Only a sustained result needs a history of diagnosis inputs. Every event
+still passes duplicate-key checks and the full signed prefix contributes to
+the digest, including fields unknown to this reader. Memory use during a
+run still grows with the number of results and ticks. Finalisation
+requires space for the complete bundle.
 
 For a committed run, let `N` equal `bundle.run.event_count`.
 

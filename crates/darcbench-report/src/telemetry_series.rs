@@ -1,5 +1,6 @@
 //! Accumulate the agent's summary while full observations go to the event
-//! log. Replay independently derives the summary with `from_samples`.
+//! log. Replay independently derives the summary with the same accumulator
+//! as `TelemetrySummary::from_samples`.
 
 use darcbench_inventory::TelemetrySnapshot;
 use darcbench_protocol::{events::CgroupCpuInterval, ModuleResult};

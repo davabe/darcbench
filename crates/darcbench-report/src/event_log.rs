@@ -14,7 +14,13 @@ use sha2::{Digest, Sha256};
 use std::io::{BufRead, Read};
 
 use crate::evidence::stream;
-use crate::{bundle::COMPARABILITY_CONTEXT_KEY, Bundle, TelemetrySummary};
+use crate::{bundle::COMPARABILITY_CONTEXT_KEY, Bundle};
+
+mod telemetry;
+#[cfg(test)]
+use crate::TelemetrySummary;
+#[cfg(test)]
+use telemetry::{thermal_stop_consistent, valid_counter_intervals};
 
 // A corrupt stream without a newline must not consume the entire log in
 // one allocation. This applies per envelope, independently of run duration.
@@ -103,8 +109,8 @@ pub fn verify_replay(
     })
 }
 
-/// The CLI needs only a verdict. Retain the telemetry for diagnosis and the
-/// observations from the current attempt. Do not materialise the whole log.
+/// The CLI needs only a verdict. Fold counters on arrival and keep only the
+/// inputs to the signed diagnosis and the current attempt's observations.
 pub fn verify_reader(
     bundle: &Bundle,
     reader: impl std::io::BufRead,
@@ -125,7 +131,8 @@ fn check_stream(
     }
     let current = bundle.run.workload_profile.is_some();
     let mut digest = Sha256::new();
-    let mut samples = Vec::new();
+    let mut review = telemetry::Review::default();
+    let mut ticks = 0;
     let mut attempts = Attempts::default();
     let mut semantic = Ok(());
     let mut previous = 0;
@@ -172,11 +179,12 @@ fn check_stream(
             return Err(LogError::Event(count));
         }
         previous = event.mono_ms;
-        if let Event::ModuleTelemetry(_) = &event.event {
-            // The wire format flattens all fields of a TelemetrySnapshot.
-            let tick = serde_json::from_slice::<TelemetrySnapshot>(&line).map_err(invalid)?;
-            if samples.len() < bundle.telemetry.samples {
-                samples.push(tick);
+        if let Event::ModuleTelemetry(sample) = &event.event {
+            if ticks < bundle.telemetry.samples {
+                if current {
+                    review.observe(bundle, ticks, &TelemetrySnapshot::from(sample.as_ref()));
+                }
+                ticks += 1;
             } else if semantic.is_ok() {
                 semantic = Err(LogError::Telemetry);
             }
@@ -200,203 +208,29 @@ fn check_stream(
         return Err(LogError::Digest);
     }
     semantic?;
-    if samples.len() != bundle.telemetry.samples || !bundle.telemetry_consistent() {
+    if ticks != bundle.telemetry.samples || !bundle.telemetry_consistent() {
         return Err(LogError::Telemetry);
     }
-    if current {
+    let agent_rss_by_cycle = if current {
         let mut declarations = attempts
             .preflight
             .iter()
             .flat_map(|(_, preflight)| &preflight.findings)
             .filter(|finding| finding.check == "cpu.core_channels");
         let cores = declarations.next().is_some_and(|finding| !finding.blocking);
-        if declarations.next().is_some() {
-            return Err(LogError::Telemetry);
-        }
-        if samples.iter().any(|s| match s.cpu_core_coverage {
-            Some(c) => !cores || bundle.environment.cpu.physical_cores != Some(c.channels),
-            None => cores,
-        }) {
+        if declarations.next().is_some() || !review.matches_core_source(cores) {
             return Err(LogError::Telemetry);
         }
         attempts.finish(bundle)?;
-        let mut summary = TelemetrySummary::from_samples(&samples);
-        summary
-            .cycle_windows
-            .clone_from(&bundle.telemetry.cycle_windows);
-        if summary != bundle.telemetry
-            || !valid_counter_intervals(&samples)
-            || !thermal_stop_consistent(&samples, bundle.run.state)
-        {
-            return Err(LogError::Telemetry);
-        }
-        let diagnosis = crate::diagnosis::diagnose_cycles(
-            bundle.scores.sustained.as_ref(),
-            &bundle.modules,
-            &samples,
-            &summary.cycle_windows,
-        );
-        if diagnosis != bundle.sustained_diagnosis {
-            return Err(LogError::Diagnosis);
-        }
-    }
-    let mut agent_rss_by_cycle = Vec::new();
-    if current && bundle.telemetry.agent_rss.is_some() {
-        for window in &bundle.telemetry.cycle_windows {
-            let ticks = samples
-                .get(window.start..window.end)
-                .ok_or(LogError::Telemetry)?;
-            agent_rss_by_cycle.push(CycleRss {
-                cycle: window.cycle,
-                ticks: ticks.len(),
-                observed: crate::bundle::AgentRss::collect(ticks),
-            });
-        }
-    }
+        review.finish(bundle)?
+    } else {
+        Vec::new()
+    };
     Ok(VerifiedSummary {
         agent_rss_by_cycle,
         events: count,
         telemetry_recomputed: current,
     })
-}
-
-/// Check the process share independently in seconds. The producer uses
-/// checked integer cross-products to avoid rounding at guard thresholds.
-fn valid_cpu_time(sample: &TelemetrySnapshot) -> bool {
-    let Some(t) = sample.cpu_time else {
-        return sample.cpu_external_unavailable;
-    };
-    if sample.cpu_interval_ticks.is_none()
-        || sample.cpu_external_unavailable
-        || t.elapsed_ns == 0
-        || t.online_cpus == 0
-        || t.ticks_per_second == 0
-        || t.total_ticks == 0
-        || t.busy_ticks
-            .checked_add(t.steal_ticks)
-            .and_then(|v| v.checked_add(t.iowait_ticks))
-            .is_none_or(|v| v > t.total_ticks)
-    {
-        return false;
-    }
-    let pct = |ticks| 100.0 * ticks as f64 / t.total_ticks as f64;
-    let busy = pct(t.busy_ticks);
-    let capacity = t.elapsed_ns as f64 * 1e-9 * f64::from(t.online_cpus);
-    let own = t.process_ticks as f64 / f64::from(t.ticks_per_second);
-    let residual = (busy - 100.0 * own / capacity).max(0.0);
-    // Absolute error in percentage points. Subtraction near zero makes
-    // a relative tolerance unsuitable.
-    let same = |a: f64, b: f64| (a - b).abs() <= 128.0 * f64::EPSILON * 100.0;
-    same(sample.cpu_busy_pct, busy)
-        && same(sample.cpu_iowait_pct, pct(t.iowait_ticks))
-        && same(sample.cpu_steal_pct, pct(t.steal_ticks))
-        && same(sample.cpu_external_busy_pct, residual)
-}
-
-/// The sampler takes a baseline before the first recorded tick. A delta
-/// can bridge missing reads but cannot extend across a successful reading.
-/// Older events omit the span. A counter reset can also start a fresh
-/// baseline on a tick that did not itself supply a percentage.
-fn valid_counter_intervals(samples: &[TelemetrySnapshot]) -> bool {
-    let mut missed = 0u32;
-    let has_procfs = samples.first().is_some_and(|s| s.procfs.is_some());
-    // Legacy streams omit every interval. Once a clock is supplied it
-    // must account for every available residual in the same stream.
-    let hz = samples
-        .iter()
-        .find_map(|s| s.cpu_time.map(|t| t.ticks_per_second));
-    for sample in samples {
-        if sample
-            .agent_rss_bytes
-            .is_some_and(|n| n == 0 || !n.is_multiple_of(1024))
-        {
-            return false;
-        }
-        if sample.procfs.is_some() != has_procfs {
-            return false;
-        }
-        if let Some(observed) = sample.procfs {
-            if !sample.load1.is_finite()
-                || sample.load1 < 0.0
-                || (!observed.load1 && sample.load1 != 0.0)
-                || observed.memory != (sample.mem_total_bytes > 0)
-                || (!observed.swap && sample.swap_used_bytes != 0)
-            {
-                return false;
-            }
-        }
-        if hz.is_some()
-            && (!valid_cpu_time(sample)
-                || sample
-                    .cpu_time
-                    .is_some_and(|t| Some(t.ticks_per_second) != hz))
-        {
-            return false;
-        }
-        let busy = sample.cpu_busy_pct;
-        let residual = sample.cpu_external_busy_pct;
-        let steal = sample.cpu_steal_pct;
-        let wait = sample.cpu_iowait_pct;
-        let rates = [busy, residual, steal, wait];
-        if rates.iter().any(|v| !(0.0..=100.0).contains(v))
-            || busy + steal + wait > 100.0 * (1.0 + 8.0 * f64::EPSILON)
-            || residual > busy
-            || (sample.cpu_unavailable && rates.iter().any(|&v| v != 0.0))
-            || (sample.cpu_external_unavailable && residual != 0.0)
-            || sample.mem_used_bytes > sample.mem_total_bytes
-        {
-            return false;
-        }
-        if (sample.disk_unavailable
-            && (sample.disk_read_bytes_per_s != 0 || sample.disk_write_bytes_per_s != 0))
-            || (sample.net_unavailable
-                && (sample.net_rx_bytes_per_s != 0 || sample.net_tx_bytes_per_s != 0))
-        {
-            return false;
-        }
-        if let Some(span) = sample.cpu_interval_ticks {
-            if span == 0 || sample.cpu_unavailable || span > missed.saturating_add(1) {
-                return false;
-            }
-        }
-        missed = if sample.cpu_unavailable {
-            missed.saturating_add(1)
-        } else {
-            0
-        };
-    }
-    true
-}
-
-/// The sampler exits at the first abort. A worker may finish an invocation
-/// before seeing cancellation, but there cannot be another watchdog tick.
-/// These are the thresholds of the signed workload-profile producer.
-fn thermal_stop_consistent(samples: &[TelemetrySnapshot], state: RunState) -> bool {
-    let mut hot = 0;
-    for (index, sample) in samples.iter().enumerate() {
-        if sample.cpu_temp_c.is_some_and(|temp| temp >= 100.0) {
-            hot += 1;
-        } else {
-            hot = 0;
-        }
-        let core_stop = sample.cpu_core_coverage.is_some_and(|coverage| {
-            coverage.must_stop(
-                sample.cpu_temp_c,
-                sample.cpu_critical_margin_c,
-                sample.cpu_critical_margin_partial,
-                false,
-            )
-        });
-        if core_stop
-            || hot == 30
-            || sample
-                .cpu_critical_margin_c
-                .is_some_and(|margin| margin <= 0.0)
-        {
-            return index + 1 == samples.len() && state != RunState::Completed;
-        }
-    }
-    true
 }
 
 fn check_end(bundle: &Bundle, event: &Envelope, i: usize, prefix: usize) -> Result<(), LogError> {
@@ -1522,6 +1356,102 @@ mod tests {
                 elapsed_ns: 1_000_000_000,
             }),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn typed_observation_matches_the_flat_wire_including_legacy_defaults() {
+        use darcbench_protocol::events::{CgroupCpuInterval, CoreCoverage, ProcfsReadings};
+
+        let mut rich = timed_tick();
+        rich.cpu_critical_margin_partial = true;
+        rich.cpu_critical_margin_c = Some(2.0);
+        rich.cpu_core_coverage = Some(CoreCoverage {
+            channels: 4,
+            alarm: true,
+            at_max: false,
+        });
+        rich.cpu_temp_c = Some(71.0);
+        rich.cpu_freq_mhz = Some(1500.0);
+        rich.agent_rss_bytes = Some(65536);
+        rich.procfs = Some(ProcfsReadings {
+            memory: true,
+            load1: true,
+            swap: true,
+        });
+        rich.load1 = -0.0;
+        rich.mem_total_bytes = u64::MAX;
+        rich.mem_used_bytes = (1 << 54) + 1;
+        rich.swap_used_bytes = 4096;
+        rich.cgroup_cpu = Some(CgroupCpuInterval {
+            elapsed_usec: 99,
+            usage_usec: 33,
+            periods: Some(12),
+            throttled_periods: Some(3),
+            throttled_usec: None,
+        });
+        rich.psi_cpu_some_avg10 = Some(7.75);
+        rich.psi_mem_some_avg10 = Some(1.125);
+        rich.psi_io_some_avg10 = Some(2.875);
+        rich.disk_read_bytes_per_s = 18;
+        rich.disk_write_bytes_per_s = 22;
+        rich.net_rx_bytes_per_s = 93;
+        rich.net_tx_bytes_per_s = 74;
+        let missing = TelemetrySnapshot {
+            cpu_unavailable: true,
+            cpu_external_unavailable: true,
+            net_unavailable: true,
+            disk_unavailable: true,
+            ..Default::default()
+        };
+        let mut legacy = serde_json::to_value(TelemetrySnapshot::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, v| !v.is_null() && !v.is_boolean() && k != "cpu_external_busy_pct");
+        let mut current = serde_json::to_value(rich).unwrap();
+        current["module"] = "cpu.mixed".into();
+        current["future_field"] = serde_json::json!({"version": 2});
+        for mut value in [current, legacy, serde_json::to_value(missing).unwrap()] {
+            value["type"] = "module.telemetry".into();
+            let line = serde_json::to_vec(&value).unwrap();
+            let by_wire: TelemetrySnapshot = serde_json::from_slice(&line).unwrap();
+            let event = serde_json::from_value(crate::input::event_value(&line).unwrap()).unwrap();
+            let Event::ModuleTelemetry(body) = event else {
+                panic!("wrong event")
+            };
+            let projection = TelemetrySnapshot::from(body.as_ref());
+            assert_eq!(
+                serde_json::to_vec(&projection).unwrap(),
+                serde_json::to_vec(&by_wire).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn missing_residuals_do_not_choose_or_reset_the_clock_mode() {
+        let missing = TelemetrySnapshot {
+            cpu_external_unavailable: true,
+            ..Default::default()
+        };
+        let legacy = TelemetrySnapshot::default();
+        assert!(valid_counter_intervals(&[
+            missing.clone(),
+            timed_tick(),
+            missing.clone()
+        ]));
+        assert!(valid_counter_intervals(&[
+            missing.clone(),
+            legacy.clone(),
+            missing.clone()
+        ]));
+        for (first, last) in [(legacy.clone(), timed_tick()), (timed_tick(), legacy)] {
+            assert!(!valid_counter_intervals(&[
+                missing.clone(),
+                first,
+                missing.clone(),
+                last
+            ]));
         }
     }
 

@@ -95,8 +95,8 @@ pub(crate) struct DiagnosisTick {
     throttled: bool,
 }
 
-/// The verifier already holds the full snapshots for counter checks. Use
-/// the same window calculations without allocating a second series there.
+/// Share the diagnosis window calculation between the slice API, the
+/// producer and the verifier without retaining full snapshots in a stream.
 pub(crate) trait Observation {
     fn diagnosis_tick(&self) -> DiagnosisTick;
 }
