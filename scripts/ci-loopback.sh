@@ -45,7 +45,8 @@ case "$kind" in
     ;;
   e2e)
     export DARCBENCH_BIN="$agent" DARCBENCH_EXPECTED_TARGET="$1"
-    exec "$scripts/e2e.sh" --require-dashboard
+    shift
+    exec "$scripts/e2e.sh" --require-dashboard "$@"
     ;;
   *) exit 2 ;;
 esac

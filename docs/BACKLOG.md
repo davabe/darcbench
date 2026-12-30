@@ -249,7 +249,9 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 - [ ] Consider an additional local print view. Private history already
       provides an offline comparator and printable score sheet.
 - [ ] Settings: telemetry rate, theme, redaction preference.
-- [ ] Automated Playwright tests in CI; today browser verification is manual.
+- [x] [Playwright in CI](TEST-STRATEGY.md#running) checks the embedded
+      recording view, session boundary and selected series on the GNU
+      end-to-end job at mobile and desktop widths.
 
 ## Testing
 

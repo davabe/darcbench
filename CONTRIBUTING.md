@@ -78,6 +78,11 @@ They run real workloads with preflight enabled. For a quick check of the
 agent and report logic without these runs, use
 `cargo test --locked -p darcbench-agent -p darcbench-report`.
 
+On an isolated test VM with `/usr/bin/google-chrome` and the locked
+dashboard dependencies installed, use
+`./scripts/e2e.sh --require-dashboard --browser` for the GNU CI browser
+checks. Run this once in place of the end-to-end command above.
+
 ## Code standards
 
 **Rust**

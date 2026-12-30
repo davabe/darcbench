@@ -273,8 +273,22 @@ jobs:
       - name: Module manifests match the compiled registry
         run: ./scripts/check-manifests.sh
 
+      # Use Chrome from the hosted image and the locked driver. The actual
+      # browser runs only inside the same network namespace as the agent.
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          package_json_file: apps/web/package.json
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.20.0
+      - name: Install locked browser driver
+        working-directory: apps/web
+        run: |
+          /usr/bin/google-chrome --version
+          pnpm install --frozen-lockfile --ignore-scripts
+
       - name: End-to-end on loopback only
-        run: ./scripts/ci-loopback.sh e2e "$PWD/target/release/darcbench" x86_64-unknown-linux-gnu
+        run: ./scripts/ci-loopback.sh e2e "$PWD/target/release/darcbench" x86_64-unknown-linux-gnu --browser
 
       - name: Private history with temporary PostgreSQL
         run: ./scripts/check-private.sh

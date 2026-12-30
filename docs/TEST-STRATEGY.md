@@ -200,6 +200,16 @@ preview, listens on a local cache port and checks that the agent now
 refuses the run. A fresh preview must pass after the socket closes.
 The job fails if isolation or any of these checks fails.
 
+The GNU end-to-end job runs the [Chrome check](../apps/web/scripts/check-recording.mjs)
+after collecting Quick and Endurance results and before pruning either run.
+It uses the embedded production UI, checks rejection without a session and
+opens both recordings with a read-only session at 320 and 1366 pixels. It
+checks the event count, selects the peak compute CV by keyboard, matches
+the digest, cycle and repetitions and returns focus to the original button.
+The page may only read its own assets, the review and the selected series.
+The driver comes from the frozen web lockfile. The runner supplies Chrome.
+Neither is shipped in an archive.
+
 This arrangement exercises local transports without exposing the test
 services to the runner network. It shares the VM's CPU, memory and disks.
 It cannot establish whether another network namespace is hosting a

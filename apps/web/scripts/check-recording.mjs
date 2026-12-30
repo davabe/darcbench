@@ -1,0 +1,135 @@
+// Smoke-test the embedded production dashboard in the isolated E2E harness.
+// Receive only curl's read-only session jar on stdin. Never log cookies,
+// request URLs, raw Playwright errors or page contents on a failed check.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { chromium } from 'playwright-core';
+
+let stage = 'test inputs';
+
+async function check(browser, origin, id, cookie, width) {
+  stage = 'opening recording at ' + width + 'px';
+  const context = await browser.newContext({
+    viewport: { width, height: 850 }, locale: 'en-US', serviceWorkers: 'block',
+  });
+  try {
+    const path = '/api/v1/runs/' + id;
+    const review = path + '/review';
+    const samples = path + '/samples';
+    const calls = [];
+    let violation = false;
+    // Restrict even an accidental request before sending it to the server.
+    let selection;
+    await context.route('**/*', async route => {
+      const req = route.request();
+      const url = new URL(req.url());
+      const { pathname } = url;
+      const asset = pathname === '/' || pathname.startsWith('/assets/') || pathname === '/favicon.ico';
+      const permitted = pathname === samples
+        ? selection && url.searchParams.size === 4
+          && Object.entries(selection).every(([key, value]) => url.searchParams.get(key) === value)
+        : (asset || pathname === review) && !url.search;
+      if (!permitted || url.origin !== origin || req.method() !== 'GET' || 'authorization' in req.headers()) {
+        violation = true;
+        return route.abort();
+      }
+      if (!asset) calls.push(pathname);
+      return route.continue();
+    });
+    if (cookie) await context.addCookies([cookie]);
+    const page = await context.newPage();
+    page.setDefaultTimeout(20000);
+    page.on('pageerror', () => { violation = true; });
+    const response = endpoint => page.waitForResponse(r => new URL(r.url()).pathname === endpoint);
+    const [loaded] = await Promise.all([
+      response(review),
+      page.goto(origin + '/#recording=' + id, { waitUntil: 'domcontentloaded' }),
+    ]);
+    stage = 'session boundary';
+    assert.equal(loaded.status(), cookie ? 200 : 401);
+    assert.equal(await page.evaluate(() => document.cookie), '');
+    const result = page.getByRole('heading', { name: 'Recorded result', exact: true });
+    if (!cookie) {
+      await page.getByRole('alert').waitFor();
+      assert.equal(await result.count(), 0);
+    } else {
+      stage = 'checked review';
+      const data = await loaded.json();
+      assert.equal(data.run_id, id);
+      assert.equal(data.score_reproduced, true);
+      await result.waitFor();
+      assert.equal(await page.getByRole('heading', { name: 'Run control' }).count(), 0);
+      assert.equal(await page.getByText('Events', { exact: true })
+        .evaluate(el => el.nextElementSibling.textContent), data.events.toLocaleString('en-US'));
+      assert.deepEqual(calls, [review]);
+      stage = 'peak variation';
+      const { peak } = data.variation.categories.find(row => row.category === 'compute');
+      assert.equal(peak.summary_only, false);
+      const [module, metric] = peak.key.split('/');
+      const cycle = String(peak.cycle);
+      const trigger = page.getByRole('button', {
+        name: 'Inspect peak CV for ' + peak.key + ' cycle ' + cycle, exact: true,
+      });
+      await trigger.focus();
+      selection = { digest: data.bundle_digest, module, metric, cycle };
+      const [fetched] = await Promise.all([response(samples), trigger.press('Enter')]);
+      assert.equal(fetched.status(), 200);
+      const picked = await fetched.json();
+      assert.equal(picked.run_id, id);
+      assert.equal(picked.bundle_digest, data.bundle_digest);
+      assert.equal(picked.module + '/' + picked.metric, peak.key);
+      assert.equal(picked.cycle, peak.cycle);
+      stage = 'repetitions and keyboard navigation';
+      const dialog = page.getByRole('dialog', { name: 'Repetitions' });
+      const table = dialog.getByRole('table', { name: 'Recorded repetitions' });
+      await table.waitFor();
+      assert.ok(picked.n > 0);
+      assert.equal(await table.locator('tbody tr').count(), picked.samples.length);
+      assert.equal(await table.locator('tr.measured').count(), picked.n);
+      assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+      assert.ok(await trigger.evaluate(el => el === document.activeElement));
+      assert.ok(!(await page.innerText('body')).includes(cookie.value));
+    }
+    stage = 'page width and request inventory';
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.deepEqual(calls, cookie ? [review, samples] : [review]);
+    assert.equal(violation, false);
+  } finally {
+    await context.close();
+  }
+}
+
+async function main() {
+  const [port, ...ids] = process.argv.slice(2);
+  assert.ok(/^[1-9][0-9]{0,4}$/.test(port) && Number(port) <= 65535);
+  assert.ok(ids.length > 0 && ids.every(id => /^run_[0-9a-f]{32}$/.test(id)));
+  const origin = 'http://127.0.0.1:' + port;
+  const rows = readFileSync(0, 'utf8').split(/\r?\n/).filter(row => row.startsWith('#HttpOnly_'));
+  assert.equal(rows.length, 1);
+  const fields = rows[0].split('\t');
+  assert.deepEqual(fields.slice(0, 4), ['#HttpOnly_127.0.0.1', 'FALSE', '/', 'FALSE']);
+  const [, , , , , name, value] = fields;
+  assert.ok(/^darcbench_session_[a-f0-9]{12}$/.test(name) && /^[a-f0-9]{64}$/.test(value));
+  const cookie = { name, value, url: origin + '/', httpOnly: true, sameSite: 'Strict' };
+  stage = 'starting Chrome';
+  const browser = await chromium.launch({
+    executablePath: '/usr/bin/google-chrome',
+    headless: true,
+    args: ['--disable-background-networking', '--disable-sync', '--disable-component-update'],
+  });
+  try {
+    await check(browser, origin, ids[0], null, 390);
+    for (const id of ids) {
+      for (const width of [320, 1366]) await check(browser, origin, id, cookie, width);
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+main().catch(() => {
+  console.error('Browser check failed during ' + stage);
+  process.exitCode = 1;
+});

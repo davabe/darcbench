@@ -10,8 +10,9 @@
 set -euo pipefail
 umask 077
 
-if [[ $# -gt 1 || ( $# -eq 1 && $1 != --require-dashboard ) ]]; then
-  echo "usage: scripts/e2e.sh [--require-dashboard]" >&2
+if [[ $# -gt 2 || ( $# -ge 1 && $1 != --require-dashboard ) ||
+      ( $# -eq 2 && $2 != --browser ) ]]; then
+  echo "usage: scripts/e2e.sh [--require-dashboard [--browser]]" >&2
   exit 2
 fi
 
@@ -1569,6 +1570,17 @@ else ok "comparing an unknown run fails cleanly"; fi
 if "$BIN" compare not-a-run-id "$INDEX_B" --json > /dev/null 2>&1; then
   bad "a malformed run id must be rejected"
 else ok "a malformed run id is rejected"; fi
+
+# Exercise both saved runs after measurement and before pruning the older
+# one. Chrome gets only the restricted session. Keep it out of command lines.
+if [[ ${2:-} == --browser ]]; then
+  if timeout 180 node "$ROOT/apps/web/scripts/check-recording.mjs" \
+      "$PORT" "$RUN_ID" "$CYCLING_ID" < "$STATE/cookies"; then
+    ok "Chrome reads Quick and Endurance recordings and checks the selected peak repetitions"
+  else
+    bad "Chrome could not review the recordings"
+  fi
+fi
 
 if "$BIN" prune --json > /dev/null 2>&1; then bad "a prune with no policy must refuse"
 else ok "a prune with no policy refuses"; fi
