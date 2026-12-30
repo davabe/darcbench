@@ -998,12 +998,14 @@ progress {
   transform: translateX(-1px);
 }
 
-.web-capacity {
+.web-capacity,
+.phase-timing {
   border-block-start: 1px solid var(--line);
   padding: 0.65rem 0;
 }
 
-.web-capacity summary {
+.web-capacity summary,
+.phase-timing summary {
   cursor: pointer;
   color: var(--cyan);
   font-size: 0.9rem;

@@ -420,6 +420,28 @@ the event count, signed prefix length and whether telemetry was recomputed.
 A consistent log can document a cancelled or invalid result. The signature
 associates the evidence with a key. A key holder can still fabricate evidence.
 
+### PostgreSQL timing
+
+For `database.oltp` 2.0.0 and 2.1.0, `report --diagnostics` can add
+`diagnostics.cycles[].pgbench_timing`. The checked recording projection
+exposes the same array under `results[]` for that module and cycle.
+Each row represents one verified scheduled phase, `read` or `write`.
+An absent array means no supported timing summary is available. Older
+agents omit the field. Interrupted attempts use a separate projection.
+
+| Field | Meaning |
+|---|---|
+| `clients`, `offered_tps`, `transactions` | Configured client count and aggregate target, followed by the number of recorded transactions. |
+| `scheduled_us`, `lag_us`, `after_dispatch_us` | Integer sums in microseconds. The last two sum to the first. Concurrent latencies overlap in wall time. |
+| `p95` | Three separate nearest ranks with the same field names and units. Null below 20 transactions. |
+| `reported_lag_ms`, `tolerance_ms`, `generator_saturated` | Rounded mean lag from pgbench, the limit and the result of comparing them with strict `>`. |
+
+Divide the sums by `transactions × 1000` for means in milliseconds.
+Lag share divides `lag_us` by `scheduled_us`. Derive each transaction's
+time after dispatch before ranking. Means from the trace can differ
+slightly from the rounded summary. Use the recorded summary for the
+warning. No transaction rows enter the browser projection.
+
 ### Score breakdown
 
 ```sh

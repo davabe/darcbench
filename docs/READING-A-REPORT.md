@@ -79,6 +79,24 @@ A missing observation leaves the amount of work unknown. The terminal
 summary shows up to eight attempts. The HTML report, recording view
 and `report --diagnostics` include every recognised interruption.
 
+**Check PostgreSQL dispatch delay.** Compare the read-only and read/write
+phases separately. A scheduled latency of 50 ms with 35 ms of lag means
+that the transaction waited 35 ms to start and took another 15 ms to
+finish. The latter includes client work. A high lag share can mean that
+earlier transactions kept the clients busy.
+
+The four clients share an offered rate of 200 transactions per second.
+That allows an average of 20 ms per transaction after dispatch, even if
+all four clients stay busy. A workload averaging 25 ms would need five
+busy clients to sustain that rate at the same latency. A lower mean
+can still hide bursts and uneven delays. The warning uses a different
+quantity, the mean lag reported by pgbench. It triggers above 5 ms.
+
+Read each observed p95 on its own. The slowest starts and the slowest
+finishes can be different transactions. Subtracting two percentiles
+cannot recover the third. The report leaves p95 blank below 20
+transactions. It preserves the original scheduled latency and score.
+
 **Check what actually ran.** A Custom run can use the Endurance schedule.
 The time target helps the agent decide whether to start another whole
 cycle. For example, a three-minute request that records 168 seconds is

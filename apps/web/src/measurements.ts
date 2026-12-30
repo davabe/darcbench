@@ -1,5 +1,6 @@
 import type { Metric, ModuleResult, Summary } from './types';
 import type { WebCapacity } from './webCapacity';
+import type { PgbenchTiming } from './pgbench';
 
 /** The table and cycle comparison use the final estimates. All repetitions,
  * calibration attempts and diagnostics stay in the signed bundle. */
@@ -11,6 +12,7 @@ export type CycleResult = Pick<ModuleResult, 'module' | 'cycle' | 'status'> & {
   settings: string;
   metrics: Measurement[];
   web_capacity?: WebCapacity;
+  pgbench_timing?: PgbenchTiming[];
 };
 
 // Only compare settings exposed by the cycling modules. The final report

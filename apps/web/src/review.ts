@@ -5,6 +5,7 @@ import { type RunConditions, validConditions } from './runConditions';
 import { type Timeline, validTimeline } from './timeline';
 import { type Variation, validVariation } from './variation';
 import { validCapacity } from './webCapacity';
+import { validTiming } from './pgbench';
 import type { CycleResult, Measurement } from './measurements';
 import { PROTOCOL_VERSION, type DarcEvent, type PreflightCompleted, type ResultState } from './types';
 import {
@@ -118,6 +119,7 @@ function decode(data: SavedReview, runId: string): Review {
       check(result.module.id === 'web.static' && result.module.version === '2.2.0'
         && validCapacity(result.web_capacity));
     }
+    if (result.pgbench_timing !== undefined) check(validTiming(result.pgbench_timing, result));
     metrics += result.metrics.length;
   }
   check(metrics === data.metrics);

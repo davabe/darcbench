@@ -70,6 +70,9 @@ pub struct CycleDiagnostics {
     pub web_capacity: Option<crate::WebCapacity>,
     /// Open-loop load and order statistics, only when recorded.
     pub web_latency: Option<crate::WebLatency>,
+    /// Per-transaction decomposition of validated pgbench 17 latency phases.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pgbench_timing: Vec<crate::PgbenchTiming>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -583,6 +586,7 @@ fn cycle_diagnostics(
     let mut memory_plan = None;
     let mut web_capacity = None;
     let mut web_latency = None;
+    let mut pgbench_timing = Vec::new();
     for module in modules {
         let id = module.module.id.as_str();
         match module.status {
@@ -597,6 +601,9 @@ fn cycle_diagnostics(
                 if id == "web.static" {
                     web_capacity = crate::evidence::capacity_diagnostics(module);
                     web_latency = crate::evidence::latency_diagnostics(module);
+                }
+                if id == "database.oltp" {
+                    pgbench_timing = crate::pgbench_timing_diagnostics(module);
                 }
             }
             ModuleStatus::Cancelled => {
@@ -628,6 +635,7 @@ fn cycle_diagnostics(
         memory_plan,
         web_capacity,
         web_latency,
+        pgbench_timing,
     }
 }
 

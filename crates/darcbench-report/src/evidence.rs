@@ -23,6 +23,7 @@ pub(crate) use memory::check_reservation;
 mod network;
 pub use network::paths::{measured_network_paths, NetworkPath};
 mod oltp;
+pub use oltp::{pgbench_timing_diagnostics, PgbenchP95, PgbenchTiming};
 mod sandbox;
 mod scaling;
 pub(crate) use scaling::scaling;

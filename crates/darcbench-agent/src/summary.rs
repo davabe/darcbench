@@ -363,6 +363,79 @@ fn variation(out: &mut impl Write, v: &darcbench_scoring::Variation) -> io::Resu
     Ok(())
 }
 
+fn pgbench(out: &mut impl Write, d: &PerformanceDiagnostics) -> io::Result<()> {
+    use darcbench_report::measurement::{milliseconds, time_share};
+    let mut rows = d
+        .cycles
+        .iter()
+        .flat_map(|c| c.pgbench_timing.iter().map(move |t| (c.cycle, t)))
+        .peekable();
+    let Some((_, first)) = rows.peek() else {
+        return Ok(());
+    };
+    writeln!(
+        out,
+        "PostgreSQL     Scheduled time includes dispatch lag. All times in ms."
+    )?;
+    writeln!(
+        out,
+        "               After dispatch includes client and database work."
+    )?;
+    writeln!(
+        out,
+        "               {} clients at {} tx/s allow {} ms on average after dispatch.",
+        first.clients,
+        first.offered_tps,
+        first.client_budget_ms()
+    )?;
+    for (cycle, t) in rows.by_ref().take(6) {
+        writeln!(
+            out,
+            "  c{cycle} {}   {} transactions at {} offered tx/s",
+            t.phase, t.transactions, t.offered_tps
+        )?;
+        writeln!(
+            out,
+            "    Mean       scheduled {:>10}   lag {:>10}   after {:>10}",
+            milliseconds(t.mean_scheduled_ms()),
+            milliseconds(t.mean_lag_ms()),
+            milliseconds(t.mean_after_dispatch_ms())
+        )?;
+        if let Some(p) = &t.p95 {
+            writeln!(
+                out,
+                "    p95        scheduled {:>10.3}   lag {:>10.3}   after {:>10.3}",
+                p.scheduled_us as f64 / 1000.,
+                p.lag_us as f64 / 1000.,
+                p.after_dispatch_us as f64 / 1000.
+            )?;
+        } else {
+            writeln!(out, "    p95        unavailable below 20 transactions")?;
+        }
+        let state = if t.generator_saturated {
+            "generator saturated"
+        } else {
+            "within tolerance"
+        };
+        writeln!(
+            out,
+            "    Lag share  {}   {state} (reported mean limit {} ms)",
+            time_share(t.lag_share()),
+            t.tolerance_ms
+        )?;
+    }
+    if rows.next().is_some() {
+        writeln!(
+            out,
+            "               First 6 phases shown. See --diagnostics for all phases."
+        )?;
+    }
+    writeln!(
+        out,
+        "               Each p95 ranks its own observations. Percentiles do not add."
+    )
+}
+
 fn observations(out: &mut impl Write, d: &PerformanceDiagnostics) -> io::Result<()> {
     if let Some(v) = &d.variation {
         variation(out, v)?;
@@ -409,6 +482,7 @@ fn observations(out: &mut impl Write, d: &PerformanceDiagnostics) -> io::Result<
             writeln!(out, "               {:<26} {us}", shape.key)?;
         }
     }
+    pgbench(out, d)?;
     if let Some(cpu) = &d.cpu_scaling {
         let mut ranked = cpu.kernels.iter().collect::<Vec<_>>();
         ranked.sort_by(|a, b| a.speedup.total_cmp(&b.speedup));
@@ -709,6 +783,51 @@ mod tests {
             assert!(text.contains("1.25% peak") && text.contains("21.0 C"));
             assert_eq!(text.contains("(partial)"), partial);
         }
+    }
+
+    #[test]
+    fn pgbench_summary_bounds_lines_and_preserves_tiny_positive_intervals() {
+        use darcbench_report::{PgbenchP95, PgbenchTiming};
+        let mut d = performance_diagnostics(&historical());
+        let mut out = vec![];
+        pgbench(&mut out, &d).unwrap();
+        assert!(out.is_empty());
+        let mut row = PgbenchTiming {
+            phase: "write",
+            clients: 4,
+            offered_tps: 200,
+            transactions: 8192,
+            scheduled_us: 8192 * 300_000_000,
+            lag_us: 8192 * 300_000_000 - 1,
+            after_dispatch_us: 1,
+            reported_lag_ms: 300000.,
+            tolerance_ms: 5.,
+            generator_saturated: true,
+            p95: Some(PgbenchP95 {
+                scheduled_us: 300000000,
+                lag_us: 300000000,
+                after_dispatch_us: 0,
+            }),
+        };
+        d.cycles.truncate(1);
+        d.cycles[0].cycle = u32::MAX;
+        d.cycles[0].pgbench_timing = vec![row.clone(); 7];
+        row.phase = "read";
+        row.transactions = 19;
+        row.p95 = None;
+        row.scheduled_us = 19000;
+        row.lag_us = 1;
+        row.after_dispatch_us = 18999;
+        row.reported_lag_ms = 0.;
+        row.generator_saturated = false;
+        d.cycles[0].pgbench_timing[0] = row;
+        pgbench(&mut out, &d).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("Lag share").count(), 6);
+        assert!(text.contains("First 6 phases") && text.contains("--diagnostics"));
+        assert!(text.contains("unavailable below 20") && text.contains("within tolerance"));
+        assert!(text.contains(">99.99%") && text.contains("<0.01%") && text.contains("<0.001"));
+        assert!(text.contains("generator saturated") && text.lines().all(|l| l.len() <= 80));
     }
 
     #[test]

@@ -1,5 +1,27 @@
 //! Formatting of raw measurements in the terminal and offline reports.
 
+/// A phase can have just one microsecond of work across thousands of
+/// transactions. Preserve the distinction between a tiny mean and zero.
+pub fn milliseconds(ms: f64) -> String {
+    if ms > 0.0 && ms < 0.001 {
+        "<0.001".into()
+    } else {
+        format!("{ms:.3}")
+    }
+}
+
+/// Distinguish a small positive contribution from zero and a nearly
+/// complete share from all of the measured time.
+pub fn time_share(share: f64) -> String {
+    if share > 0.0 && share < 0.0001 {
+        "<0.01%".into()
+    } else if share > 0.9999 && share < 1.0 {
+        ">99.99%".into()
+    } else {
+        format!("{:.2}%", 100.0 * share)
+    }
+}
+
 /// Keep the same scale across a short row, such as a median with its bounds
 /// or two measurements in a comparison. Add digits only when rounding would
 /// make distinct values look identical. This conveys recorded differences

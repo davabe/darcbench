@@ -327,6 +327,8 @@ struct Cycle<'a> {
     metrics: Vec<Estimate<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     web_capacity: Option<darcbench_report::WebCapacity>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pgbench_timing: Vec<darcbench_report::PgbenchTiming>,
 }
 
 // Keep in sync with measurements.ts. Compare the values here to avoid
@@ -384,6 +386,7 @@ impl Serialize for Results<'_> {
                 },
                 metrics: m.metrics.iter().map(Estimate::from).collect(),
                 web_capacity: darcbench_report::web_capacity_diagnostics(m),
+                pgbench_timing: darcbench_report::pgbench_timing_diagnostics(m),
             })
         }))
     }

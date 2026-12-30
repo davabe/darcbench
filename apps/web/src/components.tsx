@@ -17,6 +17,7 @@ import { formatMeasurements } from './format';
 import { SamplesDialog } from './SamplesDialog';
 import type { SavedReview } from './review';
 import { LoopbackNote, WebCapacityDetails, type CycleCapacity } from './webCapacity';
+import { PgbenchDetails, type CycleTiming } from './pgbench';
 
 /**
  * Whether this dashboard may spend anything on decoration right now.
@@ -485,10 +486,10 @@ const MeasurementRow = memo(function MeasurementRow({ metric, inspect }: {
 });
 
 export const MetricTable = memo(function MetricTable({
-  metrics, cycleWindow, webCapacity, recorded = false, review,
+  metrics, cycleWindow, webCapacity, pgbench, recorded = false, review,
 }: {
   metrics: MetricRow[]; cycleWindow?: CycleWindow; webCapacity?: CycleCapacity[];
-  recorded?: boolean; review?: SavedReview;
+  recorded?: boolean; review?: SavedReview; pgbench?: CycleTiming[];
 }) {
   const [selected, inspect] = useState<MetricRow | null>(null);
   return (
@@ -507,6 +508,7 @@ export const MetricTable = memo(function MetricTable({
       {cycleWindow && <CycleBrowser {...cycleWindow} recorded={recorded} />}
       {(!!webCapacity?.length || metrics.some(m => m.module === 'web.static')) && <LoopbackNote />}
       {webCapacity?.map(item => <WebCapacityDetails key={item.cycle} {...item} />)}
+      {pgbench?.map(item => <PgbenchDetails key={item.cycle} {...item} />)}
       <div className="table-scroll raw-measurements" role="region" aria-label="Measurement values" tabIndex={0}>
         <table>
           <thead>

@@ -3,6 +3,7 @@ import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { cycleResult } from './measurements';
+import type { PgbenchTiming } from './pgbench';
 import type { SavedReview } from './review';
 import type { Series } from './samples';
 import { readScore, type Breakdown } from './score';
@@ -84,6 +85,29 @@ beforeEach(() => {
 afterEach(() => {
   window.history.replaceState({}, '', '/');
 });
+
+function savedPostgres() {
+  const data = saved();
+  const work = data.results[2]!;
+  work.module = { id: 'database.oltp', version: '2.1.0' };
+  work.status = 'degraded';
+  work.metrics = ['read.latency_mean', 'read.latency_p95', 'write.latency_mean'].map(key => ({
+    ...work.metrics[0]!, key, value: 12, unit: 'ms', direction: 'lower_is_better',
+  }));
+  data.metrics += 2;
+  const read: PgbenchTiming = {
+    phase: 'read', clients: 4, offered_tps: 200, transactions: 100,
+    scheduled_us: 1_200_000, lag_us: 500_040, after_dispatch_us: 699_960,
+    reported_lag_ms: 5, tolerance_ms: 5, generator_saturated: false,
+    p95: { scheduled_us: 12000, lag_us: 10000, after_dispatch_us: 12000 },
+  };
+  const write: PgbenchTiming = {
+    ...read, phase: 'write', transactions: 19, p95: null, generator_saturated: true,
+    scheduled_us: 228_000, lag_us: 227_999, after_dispatch_us: 1, reported_lag_ms: 12,
+  };
+  work.pgbench_timing = [read, write];
+  return { data, work, read, write };
+}
 
 function savedWeb() {
   const data = saved();
@@ -475,6 +499,88 @@ describe('recorded repetitions', () => {
 });
 
 describe('saved recording', () => {
+  it('keeps pgbench dispatch lag and paired p95s in the selected cycle', async () => {
+    const { data, read } = savedPostgres();
+    Object.assign(read, { private: 'PRIVATE' });
+    request.mockResolvedValue(response(data));
+    render(<App />);
+    const region = await screen.findByRole('region', { name: 'PostgreSQL dispatch delay in cycle 2' });
+    expect(region.closest('details')?.open).toBe(true);
+    for (const text of ['Read-only', 'Read/write', '5.000 / 10.000', '7.000 / 12.000',
+      '<0.001 / —', '41.67%', '>99.99%']) {
+      expect(region.textContent).toContain(text);
+    }
+    expect(document.body.textContent).toContain('Read/write mean lag was 12.000 ms');
+    expect(document.body.textContent).toContain('With 4 clients the target allows 20 ms');
+    expect(document.body.textContent).not.toContain('Read-only mean lag');
+    expect(document.body.textContent).not.toContain('PRIVATE');
+    fireEvent.click(screen.getByText('Older'));
+    expect(screen.getByText(/PostgreSQL dispatch delay/)).toBeTruthy();
+    fireEvent.click(screen.getByText('Older'));
+    expect(screen.queryByText(/PostgreSQL dispatch delay/)).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows one supported phase on a legacy run without inventing the other', async () => {
+    const { data, work, read } = savedPostgres();
+    work.module.version = '2.0.0';
+    work.pgbench_timing = [read];
+    work.metrics.pop();
+    data.metrics--;
+    request.mockResolvedValue(response(data));
+    render(<App />);
+    const summary = await screen.findByText(/PostgreSQL dispatch delay/);
+    expect(summary.closest('details')?.open).toBe(false);
+    fireEvent.click(summary);
+    expect(document.body.textContent).not.toContain('Read/write');
+    expect(document.body.textContent).not.toContain('Generator saturated');
+    expect(document.body.textContent).not.toContain('fewer than 20 transactions');
+  });
+
+  it.each(['module', 'version', 'order', 'missing', 'repeat', 'units', 'direction', 'status',
+    'total', 'negative', 'lag', 'limit', 'saturated', 'rate', 'clients', 'fraction', 'zero', 'extra',
+    'short', 'rank', 'unpaired', 'marginal', 'missing tail', 'missing p95', 'mean'] as const)(
+    'rejects inconsistent PostgreSQL timing (%s)', async issue => {
+      const { data, work, read, write } = savedPostgres();
+      switch (issue) {
+        case 'module': work.module.id = 'database.cache'; break;
+        case 'version': work.module.version = '1.0.2'; break;
+        case 'order': work.pgbench_timing!.reverse(); break;
+        case 'missing': work.pgbench_timing!.pop(); break;
+        case 'repeat': work.pgbench_timing = [read, read]; break;
+        case 'units': work.metrics[0]!.unit = 's'; break;
+        case 'direction': work.metrics[0]!.direction = 'higher_is_better'; break;
+        case 'status': work.status = 'completed'; break;
+        case 'total': read.after_dispatch_us++; break;
+        case 'negative': write.lag_us = -1; break;
+        case 'lag': read.reported_lag_ms = 4.999; break;
+        case 'limit': read.tolerance_ms = 6; break;
+        case 'saturated': read.generator_saturated = true; break;
+        case 'rate': read.offered_tps = 201; break;
+        case 'clients': read.clients = 5; break;
+        case 'fraction': read.transactions += 0.1; break;
+        case 'zero': read.transactions = 0; break;
+        case 'extra': read.transactions = 8193; break;
+        case 'short': write.p95 = read.p95; break;
+        case 'rank': read.p95!.scheduled_us++; break;
+        case 'unpaired': read.p95!.after_dispatch_us++; break;
+        case 'marginal':
+          read.lag_us = 1;
+          read.after_dispatch_us = read.scheduled_us - 1;
+          read.reported_lag_ms = 0;
+          read.p95!.lag_us = 1;
+          break;
+        case 'missing tail': read.p95 = null; break;
+        case 'missing p95': work.metrics[1]!.key = 'read.latency_estimated_p95'; break;
+        case 'mean': work.metrics[0]!.value += 0.001; break;
+      }
+      request.mockResolvedValue(response(data));
+      render(<App />);
+      expect((await screen.findByRole('alert')).textContent).toMatch(/Recording unavailable/);
+      expect(screen.queryByText(/PostgreSQL dispatch delay/)).toBeNull();
+    },
+  );
+
   it('separates partial work from measured results and never renders raw context', async () => {
     const data = saved('failed');
     data.evidence.incomplete_modules = 4;

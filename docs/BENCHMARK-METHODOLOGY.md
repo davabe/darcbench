@@ -954,6 +954,23 @@ the independent pgbench summary. An incomplete phase loses all its latency
 metrics. A warning identifies the failure and available rows remain in
 the bundle.
 
+The [pgbench 17 rate schedule](https://www.postgresql.org/docs/17/pgbench.html#PGBENCH-OPTION-RATE)
+can put a transaction behind another transaction on the same client.
+Subtract schedule lag from scheduled latency within each transaction.
+The report computes a second distribution from those paired differences
+and a third from the lags themselves. Use the same p95 rank and sample
+floor in all three. These diagnostics do not change the metrics.
+Total lag divided by total scheduled latency measures the share of
+accumulated latency spent waiting to start. It is distinct from the
+fraction of transactions delayed and from server utilisation.
+
+At a sustained rate of `R` transactions per second, `C` serial clients
+have at most `1000 × C / R` milliseconds on average per transaction
+after dispatch. This necessary condition assumes continuously busy
+clients. It cannot guarantee a delay-free schedule or identify a
+bottleneck. The reported mean lag above 5 ms remains the only
+saturation test for this workload.
+
 An unsuccessful pgbench exit stops the sequence immediately. This also
 applies if pgbench explicitly reports no space left on the device. A
 zero failed-transaction count alone cannot distinguish a successful phase

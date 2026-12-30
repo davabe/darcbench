@@ -14,6 +14,12 @@ use darcbench_protocol::{
 use serde::Deserialize;
 use serde_json::Value;
 
+mod timing;
+pub use timing::{pgbench_timing_diagnostics, PgbenchP95, PgbenchTiming};
+
+const LAG_TOLERANCE_MS: f64 = 5.0;
+const SCHEDULED_CLIENTS: u64 = 4;
+
 pub(super) fn comparability(version: &str) -> Option<&'static [&'static str]> {
     const KEYS: &[&str] = &[
         "postgres_image",
@@ -91,7 +97,7 @@ struct Summary {
 
 impl Summary {
     fn matches(&self, read: bool, scheduled: bool) -> bool {
-        let clients = if scheduled { 4 } else { 8 };
+        let clients = if scheduled { SCHEDULED_CLIENTS } else { 8 };
         self.select_only == Some(read)
             && self.scale == Some(10)
             && self.simple_protocol
@@ -143,7 +149,7 @@ impl Phase {
         {
             return None;
         }
-        let mut next = [1_u64; 4];
+        let mut next = [1_u64; SCHEDULED_CLIENTS as usize];
         let mut values = Vec::with_capacity(rows.len());
         let mut lag_total = 0;
         let mut worst_lag = 0;
@@ -230,6 +236,13 @@ pub(super) fn partial_consistent(module: &ModuleResult) -> bool {
 }
 
 pub(super) fn check(module: &ModuleResult) -> Result<(), Issue> {
+    check_with(module, |_, _, _| {})
+}
+
+fn check_with(
+    module: &ModuleResult,
+    mut verified: impl FnMut(&'static str, &Phase, &[u64]),
+) -> Result<(), Issue> {
     for (key, expected) in [
         ("workload_version", module.module.version.as_str()),
         ("scale_factor", "10"),
@@ -295,7 +308,7 @@ pub(super) fn check(module: &ModuleResult) -> Result<(), Issue> {
                 &estimate,
                 summary.latency_mean_ms + 1.645 * summary.latency_stddev_ms.ok_or(issue)?,
             )
-            || saturated != (summary.schedule_lag_ms.ok_or(issue)? > 5.0)
+            || saturated != (summary.schedule_lag_ms.ok_or(issue)? > LAG_TOLERANCE_MS)
         {
             return Err(issue);
         }
@@ -312,6 +325,7 @@ pub(super) fn check(module: &ModuleResult) -> Result<(), Issue> {
                 return Err(issue);
             }
         }
+        verified(prefix, &phase, &sorted);
     }
     Ok(())
 }

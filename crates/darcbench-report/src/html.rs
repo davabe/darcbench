@@ -828,6 +828,61 @@ fn render_web_capacity(html: &mut String, report: &crate::PerformanceDiagnostics
     }
 }
 
+fn render_pgbench(html: &mut String, report: &crate::PerformanceDiagnostics) {
+    use crate::measurement::{milliseconds, time_share};
+    let mut phases = report
+        .cycles
+        .iter()
+        .flat_map(|cycle| cycle.pgbench_timing.iter().map(move |t| (cycle.cycle, t)))
+        .peekable();
+    let Some((_, first)) = phases.peek() else {
+        return;
+    };
+    html.push_str(&format!(
+        "<h3>PostgreSQL dispatch delay</h3>
+         <p>At {} transactions per second, {} clients can spend at most {} ms on
+         average per transaction after dispatch to sustain the target. Even a
+         lower mean can hide delays when requests arrive in bursts.</p>",
+        first.offered_tps,
+        first.clients,
+        first.client_budget_ms()
+    ));
+    html.push_str(
+        "<p>Scheduled latency includes time waiting to start a transaction. Lag share
+         divides total dispatch lag by total scheduled latency across the same transactions.
+         After dispatch includes client and database work. A saturated generator can also
+         reflect clients waiting for earlier transactions to finish.</p>
+         <p>Each time column shows mean and observed p95 in milliseconds.
+         Subtract lag inside each transaction before ranking. Percentiles do not add.
+         A dash means fewer than 20 transactions. Saturation uses the rounded mean
+         lag reported by pgbench. All recorded metrics and scores stay unchanged.</p>
+         <table><thead><tr><th>Cycle</th><th>Phase</th><th>Offered tx/s</th>
+         <th>Transactions</th><th>Scheduled<br>mean / p95</th><th>Lag<br>mean / p95</th>
+         <th>After dispatch<br>mean / p95</th><th>Lag share</th><th>Generator</th></tr></thead><tbody>",
+    );
+    for (cycle, t) in phases {
+        let pair = |mean, us: Option<u64>| {
+            let p95 = us.map_or_else(|| "—".into(), |n| format!("{:.3}", n as f64 / 1000.));
+            format!("{} / {p95}", escape(&milliseconds(mean)))
+        };
+        let tail = t.p95.as_ref();
+        let state = if t.generator_saturated {
+            "Saturated"
+        } else {
+            "Within tolerance"
+        };
+        html.push_str(&format!(
+            "<tr><td>{cycle}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{state} ({:.3} ms, limit {} ms)</td></tr>",
+            escape(t.phase), t.offered_tps, t.transactions,
+            pair(t.mean_scheduled_ms(), tail.map(|p| p.scheduled_us)),
+            pair(t.mean_lag_ms(), tail.map(|p| p.lag_us)),
+            pair(t.mean_after_dispatch_ms(), tail.map(|p| p.after_dispatch_us)),
+            escape(&time_share(t.lag_share())), t.reported_lag_ms, t.tolerance_ms,
+        ));
+    }
+    html.push_str("</tbody></table>");
+}
+
 fn render_web_latency(html: &mut String, report: &crate::PerformanceDiagnostics) {
     let mut cycles = report
         .cycles
@@ -1336,6 +1391,7 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
     render_storage_calibration(html, report);
     render_web_capacity(html, report);
     render_web_latency(html, report);
+    render_pgbench(html, report);
     for module in &report.missing_modules {
         html.push_str(&format!(
             "<p>No measurements available for <code>{}</code>.</p>",
@@ -2093,6 +2149,46 @@ mod tests {
     }
 
     #[test]
+    fn pgbench_reports_pair_observed_distributions_and_preserve_missing_tails() {
+        let mut report = crate::performance_diagnostics(&historical());
+        let mut html = String::new();
+        render_pgbench(&mut html, &report);
+        assert!(html.is_empty());
+        let mut row = crate::PgbenchTiming {
+            phase: "read",
+            clients: 4,
+            offered_tps: 200,
+            transactions: 100,
+            scheduled_us: 1_200_000,
+            lag_us: 500_000,
+            after_dispatch_us: 700_000,
+            reported_lag_ms: 5.,
+            tolerance_ms: 5.,
+            generator_saturated: false,
+            p95: Some(crate::PgbenchP95 {
+                scheduled_us: 12_000,
+                lag_us: 10_000,
+                after_dispatch_us: 12_000,
+            }),
+        };
+        report.cycles[0].pgbench_timing.push(row.clone());
+        row.phase = "write";
+        row.transactions = 10;
+        row.p95 = None;
+        row.lag_us = row.scheduled_us - 1;
+        row.after_dispatch_us = 1;
+        row.reported_lag_ms = 120.;
+        row.generator_saturated = true;
+        report.cycles[0].pgbench_timing.push(row);
+        render_diagnostics(&mut html, &report);
+        assert!(html.contains("PostgreSQL dispatch delay"));
+        assert!(html.contains("<td>5.000 / 10.000</td><td>7.000 / 12.000</td><td>41.67%</td>"));
+        assert!(html.contains("Within tolerance (5.000 ms, limit 5 ms)"));
+        assert!(html.contains("Saturated (120.000 ms, limit 5 ms)"));
+        assert!(html.contains("<td>&lt;0.001 / —</td><td>&gt;99.99%</td>"));
+    }
+
+    #[test]
     fn web_tail_shows_offered_load_successes_and_ties_per_measured_repetition() {
         use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
         let b = quick_bundle(fixture("web.static"));
@@ -2137,6 +2233,7 @@ mod tests {
             memory_plan: None,
             web_capacity: None,
             web_latency: None,
+            pgbench_timing: vec![],
         });
         report.metrics[0].after_scored_cycle = Some((2, 0.41));
         let mut html = String::new();

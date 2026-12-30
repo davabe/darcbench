@@ -91,3 +91,21 @@ It exited 1 and verification exited 0. Every input in the Database
 category carried the degraded marker. The database application withheld
 its score. An integrity check and a complete workload plan answer
 different questions.
+
+## Scheduled latency
+
+Replay both latency phases from three signed PostgreSQL runs under
+emulation. Independently walk each client's sequence numbers and verify
+the transaction count. Sum scheduled latency and lag as integers.
+Subtract lag in each row, sort each of the three columns independently
+and take one-based rank `ceil(0.95 × N)` for at least 20 rows.
+
+Across the six phases the terminal, generated HTML, machine-readable
+diagnostics and recording API agreed with this calculation. Two
+interrupted runs produced no timing distribution. A separate test
+uses constant 12 ms scheduled latency and equal numbers of 0 and
+10 ms dispatch lags. The observed p95 after dispatch is 12 ms.
+Subtracting the two marginal p95 values would incorrectly give 2 ms.
+
+The emulated workload exercises backlog and disclosure rules. It
+provides no physical database reference value.
