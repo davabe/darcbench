@@ -25,7 +25,7 @@ pub(super) fn bundle(output: ModuleOutput) -> Bundle {
     module.module.version = VERSION.into();
     bundle.run.modules = vec![module.module.clone()];
     module.duration_ms = 99_000.0;
-    module.context = output.context;
+    module.context = output.context.into();
     module.context.insert(
         "sandbox".into(),
         json!({
@@ -152,7 +152,7 @@ fn interrupted(after: usize, incomplete_log: bool) -> Bundle {
     let (cause, context) = completed.attach(cause).into_parts();
     let mut b = bundle(new_output());
     let module = &mut b.modules[0];
-    module.context = context;
+    module.context = context.into();
     if matches!(cause, ModuleError::Cancelled) {
         module.status = ModuleStatus::Cancelled;
         b.run.state = darcbench_protocol::RunState::Cancelled;

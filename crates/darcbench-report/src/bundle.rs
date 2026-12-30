@@ -470,7 +470,7 @@ pub fn bound_comparability_record(
     if contract.is_some_and(|required| {
         required
             .iter()
-            .any(|key| nested_fact(key).is_some() && module.context.contains_key(*key))
+            .any(|key| nested_fact(key).is_some() && module.context.contains_key(key))
     }) {
         return Err(ComparabilityRecordError::Malformed);
     }

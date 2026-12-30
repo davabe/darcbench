@@ -2169,24 +2169,25 @@ impl RunManager {
             // An interrupted module is still an observed attempt. Keep the
             // timing and any contention even when it produced no final metrics.
             // In-flight samples remain in the signed event prefix.
-            let incomplete = |status, error, warnings, context| {
-                let mut results = handle
-                    .results
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                results.push_incomplete(ModuleResult {
-                    module: module_ref.clone(),
-                    status,
-                    cycle,
-                    started_at,
-                    finished_at,
-                    duration_ms,
-                    metrics: Vec::new(),
-                    warnings,
-                    error,
-                    context,
-                });
-            };
+            let incomplete =
+                |status, error, warnings, context: serde_json::Map<String, serde_json::Value>| {
+                    let mut results = handle
+                        .results
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    results.push_incomplete(ModuleResult {
+                        module: module_ref.clone(),
+                        status,
+                        cycle,
+                        started_at,
+                        finished_at,
+                        duration_ms,
+                        metrics: Vec::new(),
+                        warnings,
+                        error,
+                        context: context.into(),
+                    });
+                };
 
             match outcome {
                 Ok(Ok(mut output)) => {
@@ -2217,7 +2218,7 @@ impl RunManager {
                         metrics: output.metrics,
                         warnings: output.warnings,
                         error: None,
-                        context: output.context,
+                        context: output.context.into(),
                     };
                     let result = handle
                         .results

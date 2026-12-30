@@ -25,6 +25,7 @@
 //! property, not an oversight - see `docs/THREAT-MODEL.md` (T-AGENT-RCE).
 
 pub mod cache;
+mod context;
 pub mod deployment;
 pub mod events;
 pub mod external;
@@ -34,8 +35,7 @@ pub mod run;
 pub mod stats;
 mod timestamp;
 
-pub use timestamp::Timestamp;
-
+pub use context::ModuleContext;
 pub use events::{Envelope, Event};
 pub use ids::{ModuleId, ModuleRef, RunId};
 pub use metrics::{Direction, Metric, MetricSample, ModuleResult};
@@ -43,6 +43,7 @@ pub use run::{
     Profile, ResultState, RunState, RunSummary, Verdict, VerdictReason, ENDURANCE_DEFAULT_MINUTES,
     ENDURANCE_MAX_MINUTES, ENDURANCE_MIN_MINUTES,
 };
+pub use timestamp::Timestamp;
 
 /// Version of the real-time event protocol produced by this crate.
 ///

@@ -1751,11 +1751,7 @@ fn check_sampling(
             .get("calibration_policy")
             .and_then(Value::as_str)
             != Some("confirm_threshold_v1")
-            || module
-                .context
-                .get("calibration_probes")
-                .and_then(Value::as_object)
-                .is_none_or(|p| p.len() != module.metrics.len()))
+            || module.context.calibration_len() != Some(module.metrics.len()))
     {
         return Err(mismatch("context.calibration_probes"));
     }
@@ -2455,7 +2451,8 @@ pub(crate) mod contract_tests {
             })
             .as_object()
             .unwrap()
-            .clone();
+            .clone()
+            .into();
         }
         module
             .context
@@ -3734,7 +3731,7 @@ pub(crate) mod io_tests {
             started_at: "2026-12-15T00:00:00Z".parse().unwrap(),
             finished_at: "2026-12-15T00:00:20Z".parse().unwrap(),
             duration_ms: 20_000.0,
-            context: serde_json::Map::new(),
+            context: Default::default(),
             warnings: vec![],
             metrics: vec![],
             error: None,
@@ -3831,7 +3828,7 @@ pub(crate) mod io_tests {
                 {"offered_rate_per_s":500.0, "scheduled":150, "completed":150, "errors":0,
                  "worker_starvation":0, "slip_mean_ms":0.1, "saturated":false}
             ],
-        }).as_object().unwrap().clone();
+        }).as_object().unwrap().clone().into();
         m
     }
 
@@ -5356,7 +5353,7 @@ pub(crate) mod io_tests {
                 "target_rep_ms":200,"warmup_reps":1,"measured_reps":5,
             },
             "calibration":calibration,"io_counts":counts,"short_run_retention_ratio":retention,
-        }).as_object().unwrap().clone();
+        }).as_object().unwrap().clone().into();
         m
     }
 

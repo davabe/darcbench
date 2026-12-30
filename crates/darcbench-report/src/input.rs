@@ -264,6 +264,59 @@ mod tests {
     }
 
     #[test]
+    fn signed_calibration_timers_survive_both_read_paths_and_reject_duplicates() {
+        let key = crate::signing::AgentKey::generate().expect("keygen");
+        let mut original = Bundle::from_json(ORIGINAL.as_bytes()).expect("historical input");
+        original.environment.redact_for_signing();
+        let trace = serde_json::json!({
+            "test.metric":[{"iterations":1,"elapsed_ms":[-0.0,1.0,u64::MAX]}]
+        });
+        original.modules[0]
+            .context
+            .insert("calibration_probes".into(), trace);
+        original.sign(&key).expect("signed");
+        let digest = original.digest().expect("digest");
+        let encoded = serde_json::to_string(&original).expect("compact");
+        let sorted = serde_json::to_value(&original).expect("sorted");
+        for bytes in [
+            encoded.as_bytes().to_vec(),
+            serde_json::to_vec_pretty(&original).expect("pretty"),
+            serde_json::to_vec(&sorted).expect("ordered"),
+            encoded
+                .replace("test.metric", r"test\u002emetric")
+                .into_bytes(),
+        ] {
+            let parsed = Bundle::from_json(&bytes).expect("preserved");
+            assert_eq!(parsed.modules[0].context.calibration_size(), Some((1, 1)));
+            parsed.verify_signature().expect("signature");
+            assert_eq!(parsed.digest().expect("digest"), digest);
+            assert_eq!(
+                serde_json::to_string(&parsed).expect("same fields"),
+                encoded
+            );
+        }
+        let changed = encoded.replacen("[-0.0,1.0,", "[0.0,1.0,", 1);
+        assert_ne!(changed, encoded);
+        let different = Bundle::from_json(changed.as_bytes()).expect("valid shape");
+        assert!(different.verify_signature().is_err());
+        for (field, replacement) in [
+            (
+                r#""elapsed_ms":[-0.0"#,
+                r#""elapsed\u005fms":[],"elapsed_ms":[-0.0"#,
+            ),
+            (r#""test.metric":["#, r#""test.metric":[],"test.metric":["#),
+            (
+                r#""calibration_probes":{"#,
+                r#""calibration_probes":{},"calibration_probes":{"#,
+            ),
+        ] {
+            let duplicate = encoded.replacen(field, replacement, 1);
+            assert_ne!(duplicate, encoded);
+            assert!(Bundle::from_json(duplicate.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn rejects_fields_lost_before_signature_verification() {
         for changed in [
             rewritten(r#""meta": {"#, r#""meta": {"comment":true,"#),

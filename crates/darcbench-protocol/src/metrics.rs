@@ -158,7 +158,7 @@ pub struct ModuleResult {
     /// Free-form, typed-at-the-edge module context (thread count, work sizes,
     /// compiler target). Used for comparability checks, never for scoring.
     #[serde(default)]
-    pub context: serde_json::Map<String, serde_json::Value>,
+    pub context: crate::ModuleContext,
 }
 
 impl ModuleResult {

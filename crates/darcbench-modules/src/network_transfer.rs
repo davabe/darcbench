@@ -2626,7 +2626,7 @@ mod tests {
         bundle.run.workload_profile = Some(darcbench_protocol::Profile::Quick);
         bundle.run.environment_digest = bundle.environment.performance_digest();
         module.metrics = output.metrics;
-        module.context = output.context;
+        module.context = output.context.into();
         module.warnings = output.warnings;
         align_test_clocks(module);
         module.status = if module.warnings.iter().any(|w| w.code.degrades_result()) {

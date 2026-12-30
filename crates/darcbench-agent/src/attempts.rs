@@ -1,106 +1,13 @@
-//! The event log and the final bundle both include all calibration timers.
-//! Provisional scoring uses the metrics, and only storage reads its context
-//! between cycles. Keep the many small CPU/RAM probe maps in typed form
-//! until finalisation, without changing the object sent to live readers.
-
-use std::collections::BTreeMap;
+//! Keep full module results available for both live events and scoring.
+//! Compact calibration storage stays in place through finalisation. Reserve
+//! the same space as before for readers that request all probe objects.
 
 use darcbench_modules::{cpu_mixed, memory_bandwidth};
 use darcbench_protocol::ModuleResult;
-use serde_json::{Number, Value};
-
-const PROBES: &str = "calibration_probes";
-
-#[derive(Debug)]
-struct Batch {
-    iterations: u64,
-    // Keep the original number type, including integer and fractional timers.
-    elapsed_ms: Box<[Number]>,
-}
-
-impl Batch {
-    fn expand(self) -> Value {
-        Value::Object(
-            [
-                (
-                    "elapsed_ms".to_owned(),
-                    Value::from(self.elapsed_ms.into_vec()),
-                ),
-                ("iterations".to_owned(), Value::from(self.iterations)),
-            ]
-            .into_iter()
-            .collect(),
-        )
-    }
-}
-
-#[derive(Debug)]
-struct Probes(BTreeMap<String, Vec<Batch>>);
-
-impl Probes {
-    fn read(result: &ModuleResult) -> Option<Self> {
-        if !matches!(
-            result.module.id.as_str(),
-            cpu_mixed::MODULE_ID | memory_bandwidth::MODULE_ID
-        ) {
-            return None;
-        }
-        // Do not coerce unknown or future fields, tuple-like arrays, or
-        // floating-point iteration counts into a different JSON shape.
-        let data = result.context.get(PROBES)?.as_object()?;
-        if data.is_empty() {
-            return None;
-        }
-        let mut traces = BTreeMap::new();
-        for (key, values) in data {
-            let batches = values.as_array()?;
-            let mut trace = Vec::with_capacity(batches.len());
-            for value in batches {
-                let batch = value.as_object()?;
-                let elapsed = batch.get("elapsed_ms")?.as_array()?;
-                if batch.len() != 2 || !(1..=3).contains(&elapsed.len()) {
-                    return None;
-                }
-                trace.push(Batch {
-                    iterations: batch.get("iterations")?.as_u64()?,
-                    elapsed_ms: elapsed
-                        .iter()
-                        .map(|n| n.as_number().cloned())
-                        .collect::<Option<_>>()?,
-                });
-            }
-            traces.insert(key.clone(), trace);
-        }
-        Some(Self(traces))
-    }
-
-    fn restore_bytes(&self) -> u64 {
-        // Allow a KiB per small object for its B-tree node, keys, timer
-        // array and allocation overhead, plus one per metric and one root.
-        self.0.values().fold(1024u64, |bytes, batches| {
-            bytes
-                .saturating_add(1024)
-                .saturating_add((batches.len() as u64).saturating_mul(1024))
-        })
-    }
-
-    fn expand(self) -> Value {
-        let map = self
-            .0
-            .into_iter()
-            .map(|(key, batches)| {
-                let items = batches.into_iter().map(Batch::expand).collect();
-                (key, Value::Array(items))
-            })
-            .collect();
-        Value::Object(map)
-    }
-}
 
 #[derive(Debug, Default)]
 pub(crate) struct Attempts {
     ordered: Vec<ModuleResult>,
-    probes: Vec<(usize, Probes)>,
     restore_bytes: u64,
 }
 
@@ -109,18 +16,24 @@ impl Attempts {
         self.ordered.push(result);
     }
 
-    /// Store only the scoring view for repeated runs. Return the full result
-    /// for module.completed. The attempt list stays append-only.
-    pub(crate) fn completed(&mut self, mut result: ModuleResult, cycling: bool) -> ModuleResult {
-        if let Some(probes) = cycling.then(|| Probes::read(&result)).flatten() {
-            self.restore_bytes = self.restore_bytes.saturating_add(probes.restore_bytes());
-            self.probes.push((self.ordered.len(), probes));
-            let original = result.context[PROBES].take();
-            self.ordered.push(result.clone());
-            result.context[PROBES] = original;
-        } else {
-            self.ordered.push(result.clone());
+    pub(crate) fn completed(&mut self, result: ModuleResult, cycling: bool) -> ModuleResult {
+        if cycling
+            && matches!(
+                result.module.id.as_str(),
+                cpu_mixed::MODULE_ID | memory_bandwidth::MODULE_ID
+            )
+        {
+            if let Some((metrics, batches)) = result.context.calibration_size() {
+                // One KiB per timer object and per metric, including the root.
+                let objects = 1_u64
+                    .saturating_add(metrics as u64)
+                    .saturating_add(batches as u64);
+                self.restore_bytes = self
+                    .restore_bytes
+                    .saturating_add(objects.saturating_mul(1024));
+            }
         }
+        self.ordered.push(result.clone());
         result
     }
 
@@ -132,10 +45,7 @@ impl Attempts {
         self.restore_bytes
     }
 
-    pub(crate) fn into_results(mut self) -> Vec<ModuleResult> {
-        for (index, probes) in self.probes {
-            self.ordered[index].context[PROBES] = probes.expand();
-        }
+    pub(crate) fn into_results(self) -> Vec<ModuleResult> {
         self.ordered
     }
 }
@@ -145,7 +55,9 @@ impl Attempts {
 mod tests {
     use super::*;
     use darcbench_protocol::{metrics::ModuleStatus, ModuleId, ModuleRef, Timestamp};
-    use serde_json::json;
+    use serde_json::{json, Value};
+
+    const PROBES: &str = "calibration_probes";
 
     fn attempt(id: &str, cycle: u32, data: Value) -> ModuleResult {
         let now = Timestamp::now();
@@ -169,7 +81,7 @@ mod tests {
     }
 
     #[test]
-    fn restores_exact_events_after_mixed_attempts_and_a_cancellation() {
+    fn preserves_exact_events_after_mixed_attempts_and_a_cancellation() {
         let data = json!({
             "first":[{"iterations":1,"elapsed_ms":[0.503]},
                      {"iterations":16,"elapsed_ms":[12.012, 9.50, 11.6]}],
@@ -192,7 +104,15 @@ mod tests {
                         serde_json::to_vec(&result).unwrap(),
                         serde_json::to_vec(&event).unwrap()
                     );
-                    assert!(history.scoring_view().last().unwrap().context[PROBES].is_null());
+                    assert_eq!(
+                        history
+                            .scoring_view()
+                            .last()
+                            .unwrap()
+                            .context
+                            .calibration_size(),
+                        Some((2, 3))
+                    );
                 }
                 expected.push(result);
             }
@@ -246,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn unfamiliar_contexts_and_single_pass_results_are_left_alone() {
+    fn unfamiliar_contexts_and_single_pass_results_do_not_reserve_extra_space() {
         let valid = json!({"a":[{"iterations":4, "elapsed_ms":[0.125]}]});
         for (id, cycling, value) in [
             ("storage.mixed", true, valid.clone()),

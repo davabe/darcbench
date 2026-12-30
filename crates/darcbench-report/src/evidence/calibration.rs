@@ -113,8 +113,8 @@ pub(crate) fn calibration_floor_ms(m: &ModuleResult, key: &str, workload: Profil
         .as_u64()?;
     let target = schedule(workload).2 as f64;
     if confirmed_kernel(m) {
-        let trace = m.context.get("calibration_probes")?.get(key)?;
-        let (selected, elapsed) = confirmed_batch(trace, target)?;
+        let trace = m.context.calibration_trace(key)?;
+        let (selected, elapsed) = confirmed_batch(&trace, target)?;
         return (selected == count && elapsed.is_finite()).then_some(elapsed);
     }
     Some(if (1..1 << 24).contains(&count) {

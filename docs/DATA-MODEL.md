@@ -320,6 +320,16 @@ require a newer reader. Keep the original file. The typed
 `verify_signature` method cannot detect fields discarded by another parser.
 The private server additionally requires the exact compact redacted encoding.
 
+In Rust, `ModuleResult.context` uses `ModuleContext`. Convert a
+`serde_json::Map<String, Value>` with `.into()` in either direction.
+The wire field remains a JSON object. The reader stores recognised
+`calibration_probes` batches in numeric arrays and preserves each original
+JSON number, including integer and fractional timers. It keeps unfamiliar
+layouts and additional fields in full. Serialisation reads these arrays
+directly. The verifier can inspect an individual trace without building
+the complete probe table. Reading the entire table as JSON builds it on
+demand. Editing a result leaves other copies unchanged.
+
 Verification separates the signature, measurement evidence, recomputed
 score card and verdict. `score_card_matched` checks the declared model
 against the reported metrics. Its value is null for an unsupported model.

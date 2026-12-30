@@ -2668,7 +2668,8 @@ mod tests {
             })
             .as_object()
             .unwrap()
-            .clone();
+            .clone()
+            .into();
             fingerprint_with(&mut b, &keys);
             index.record_with_source(&b, None).unwrap();
             b
