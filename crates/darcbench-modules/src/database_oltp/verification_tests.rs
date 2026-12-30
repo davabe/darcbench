@@ -115,7 +115,16 @@ fn interrupted(after: usize, incomplete_log: bool) -> Bundle {
     let mut index = 0;
     let result = DatabaseOltp::new().phases(
         &mut completed,
-        |args| {
+        |key, args| {
+            assert_eq!(
+                key,
+                [
+                    "read.tps",
+                    "write.tps",
+                    "read.latency_mean",
+                    "write.latency_mean"
+                ][index]
+            );
             if index == after {
                 return Err(ModuleError::Workload("phase stopped".into()));
             }
@@ -194,6 +203,77 @@ fn pgbench_partial_preserves_only_confirmed_summaries_without_metrics() {
     let partial = b.modules[0].context["pgbench_partial"].as_object().unwrap();
     assert_eq!(partial.len(), 2);
     assert!(!partial.contains_key("read.latency_mean"));
+}
+
+#[test]
+fn full_volume_stops_the_second_phase_without_exposing_server_output() {
+    let mut completed = CompletedPhases::default();
+    let mut executed = Vec::new();
+    let outcome = DatabaseOltp::new().phases(
+        &mut completed,
+        |key, _| {
+            executed.push(key);
+            if key == "read.tps" {
+                return Ok(BenchResult {
+                    select_only: Some(true),
+                    scale: Some(10),
+                    simple_protocol: true,
+                    clients: Some(8),
+                    threads: Some(8),
+                    max_tries: Some(1),
+                    duration_s: Some(20),
+                    tps: 100.0,
+                    transactions: 2000,
+                    failed: Some(0),
+                    latency_mean_ms: 80.0,
+                    ..Default::default()
+                });
+            }
+            let output = Output {
+                stdout: "number of failed transactions: 0 (NaN%)\n".into(),
+                stderr: "pgbench: error: client 1 script 0 aborted in command 9 query 0: ERROR:  \
+                         could not extend file \"private-path\": No space left on device\n"
+                    .into(),
+                status: Some(2),
+                elapsed: Duration::from_millis(10),
+            };
+            check_pgbench(Some(key), &output)?;
+            panic!("an aborted phase cannot supply a summary")
+        },
+        |_| panic!("a later phase must never run"),
+    );
+    assert_eq!(executed, ["read.tps", "write.tps"]);
+    let (cause, context) = completed.attach(outcome.err().unwrap()).into_parts();
+    assert!(matches!(cause, ModuleError::Workload(_)));
+    assert_eq!(cause.to_string(), "workload failed: pgbench stopped during write.tps (exit 2). pgbench reported no space left on device.");
+    assert_eq!(context["pgbench_partial"].as_object().unwrap().len(), 1);
+    assert_eq!(context["pgbench_partial"]["read.tps"]["transactions"], 2000);
+    assert!(!serde_json::to_string(&context).unwrap().contains("private"));
+}
+
+#[test]
+fn pgbench_setup_and_runtime_errors_use_fixed_labels() {
+    let mut output = Output {
+        stdout: "private-stdout: No space left on device".into(),
+        stderr: "private-stderr: No space left on device".into(),
+        status: None,
+        elapsed: Duration::ZERO,
+    };
+    let error = check_pgbench(None, &output).unwrap_err();
+    assert!(matches!(error, ModuleError::Precondition(_)));
+    assert_eq!(
+        error.to_string(),
+        "precondition not met: pgbench stopped during dataset setup (no exit code)."
+    );
+    output.status = Some(0);
+    assert!(check_pgbench(Some("read.tps"), &output).is_ok());
+    output.stderr = "pgbench: error: private: No space left on device\r\n".into();
+    for key in [None, Some("read.latency_mean"), Some("write.latency_mean")] {
+        let failure = check_pgbench(key, &output).unwrap_err().to_string();
+        assert!(!failure.contains("private"));
+        assert!(failure.contains(key.unwrap_or("dataset setup")));
+        assert!(failure.contains("no space left"));
+    }
 }
 
 #[test]

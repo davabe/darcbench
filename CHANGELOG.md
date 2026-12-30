@@ -152,6 +152,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Web capacity windows now record elapsed and process CPU time. The
   HTML report and diagnostics show the payload volume, CPU coverage
   and CPU work per successful response. Scoring weights stay unchanged.
+- The PostgreSQL workload identifies the failing pgbench stage and
+  reports an explicit space error without including database paths or
+  command output. Earlier confirmed phases remain diagnostic only.
 
 ### Workloads
 

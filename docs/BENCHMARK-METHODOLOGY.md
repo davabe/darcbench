@@ -939,6 +939,16 @@ the independent pgbench summary. An incomplete phase loses all its latency
 metrics. A warning identifies the failure and available rows remain in
 the bundle.
 
+An unsuccessful pgbench exit stops the sequence immediately. This also
+applies if pgbench explicitly reports no space left on the device. A
+zero failed-transaction count alone cannot distinguish a successful phase
+from one that lost all clients. Setup and phase errors give the stage,
+exit status when available and a fixed description for that space error.
+Child output can contain database paths and is excluded from these messages.
+An interrupted module may retain earlier confirmed summaries in
+`pgbench_partial` for diagnosis. These carry no scored metrics, cannot
+reconstruct a transaction log and do not authorise a later phase.
+
 The scored **estimated** p95 still uses the printed mean plus 1.645 times
 the printed standard deviation. See the
 [paired logging study](experiments/2026-12-15-pgbench-tails.md) for errors

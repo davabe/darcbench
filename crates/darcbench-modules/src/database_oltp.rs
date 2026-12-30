@@ -111,6 +111,7 @@ use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
     RepetitionPolicy, SafetyClass,
 };
+use crate::runtime_exec::Output;
 
 /// Workload-definition version. Major bump = results are not comparable.
 pub const VERSION: &str = "2.1.0";
@@ -900,16 +901,11 @@ impl DatabaseOltp {
                 BUILD_TIMEOUT,
             )
             .map_err(not_measured)?;
-        if !build.succeeded() {
-            return Err(ModuleError::Precondition(format!(
-                "the dataset could not be built, so there is nothing to measure: {}",
-                first_line(&format!("{}{}", build.stderr, build.stdout))
-            )));
-        }
+        check_pgbench(None, &build)?;
 
         let mut output = self.phases(
             completed,
-            |args| self.run_phase(sandbox, args),
+            |key, args| self.run_phase(sandbox, key, args),
             |phase| phase.read_trace(sandbox),
         )?;
 
@@ -937,7 +933,7 @@ impl DatabaseOltp {
     fn phases(
         &self,
         completed: &mut CompletedPhases,
-        mut run: impl FnMut(&[String]) -> Result<BenchResult, ModuleError>,
+        mut run: impl FnMut(&'static str, &[String]) -> Result<BenchResult, ModuleError>,
         mut read_trace: impl FnMut(&PhaseMetrics) -> Result<latency::Trace, ModuleError>,
     ) -> Result<ModuleOutput, ModuleError> {
         let seconds = PHASE_SECONDS.to_string();
@@ -949,7 +945,7 @@ impl DatabaseOltp {
                 &seconds,
                 None,
             );
-            let result = run(&args)?;
+            let result = run(phase.tps.key, &args)?;
             phase.record_throughput(&mut output, &result);
             completed.remember(phase.tps.key, result, &output);
         }
@@ -960,7 +956,7 @@ impl DatabaseOltp {
                 &seconds,
                 Some(&LATENCY_RATE.to_string()),
             );
-            let result = run(&args)?;
+            let result = run(phase.mean.key, &args)?;
             let trace = read_trace(phase)?;
             phase.record_latency(&mut output, &result, &trace);
             completed.remember(phase.mean.key, result, &output);
@@ -971,17 +967,14 @@ impl DatabaseOltp {
     fn run_phase(
         &self,
         sandbox: &Sandbox<'_>,
+        key: &'static str,
         args: &[String],
     ) -> Result<BenchResult, ModuleError> {
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = sandbox
             .exec(&borrowed, EXEC_TIMEOUT)
             .map_err(not_measured)?;
-        if !output.succeeded() {
-            return Err(ModuleError::Workload(
-                "pgbench exited unsuccessfully, discarding its partial summary".into(),
-            ));
-        }
+        check_pgbench(Some(key), &output)?;
         Ok(parse_pgbench(&output.stdout, &output.stderr))
     }
 
@@ -1090,12 +1083,31 @@ fn single(value: f64) -> Summary {
     }
 }
 
-fn first_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("no output")
-        .to_string()
+/// Never quote database paths, queries, client output or runtime text in a
+/// signed error. A full data directory can abort all clients and still print
+/// a zero failed-transaction count. Stop before parsing that partial summary.
+fn check_pgbench(key: Option<&'static str>, output: &Output) -> Result<(), ModuleError> {
+    let no_space = output.stderr.lines().any(|line| {
+        line.starts_with("pgbench: error:") && line.ends_with(": No space left on device")
+    });
+    if output.succeeded() && !no_space {
+        return Ok(());
+    }
+    let stage = key.unwrap_or("dataset setup");
+    let status = output
+        .status
+        .map_or_else(|| "no exit code".to_string(), |code| format!("exit {code}"));
+    let detail = if no_space {
+        " pgbench reported no space left on device."
+    } else {
+        ""
+    };
+    let message = format!("pgbench stopped during {stage} ({status}).{detail}");
+    Err(if key.is_some() {
+        ModuleError::Workload(message)
+    } else {
+        ModuleError::Precondition(message)
+    })
 }
 
 #[cfg(test)]
