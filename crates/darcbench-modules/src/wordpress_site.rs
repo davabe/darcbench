@@ -486,7 +486,7 @@ impl WordpressSite {
                 ..Launch::default()
             },
         )
-        .map_err(not_measured)?;
+        .map_err(setup_error("database startup"))?;
 
         // The web container addresses the database by the network alias the
         // tier gives it, which is the image key.
@@ -517,7 +517,7 @@ impl WordpressSite {
                 ..Launch::default()
             },
         )
-        .map_err(not_measured)?;
+        .map_err(setup_error("web startup"))?;
 
         let address = web
             .address()
@@ -619,7 +619,7 @@ impl WordpressSite {
                 &options,
                 SETUP_TIMEOUT,
             )
-            .map_err(not_measured)?;
+            .map_err(setup_error("WP-CLI installation"))?;
         if !installed.succeeded() {
             // A prompt can echo input. Never put its output in a bundle.
             return Err(ModuleError::Precondition(
@@ -657,7 +657,7 @@ impl WordpressSite {
                 },
                 SETUP_TIMEOUT,
             )
-            .map_err(not_measured)?;
+            .map_err(setup_error("WP-CLI import"))?;
 
         if !output.succeeded() {
             return Err(ModuleError::Precondition(
@@ -1260,6 +1260,17 @@ pub(crate) fn parse_import(output: &str) -> Option<Imported> {
     })
 }
 
+/// The stack has several services. Keep the public step next to a
+/// precondition failure without reclassifying cancellation or cleanup.
+fn setup_error(step: &'static str) -> impl FnOnce(ContainerError) -> ModuleError {
+    move |error| match ModuleError::from(error) {
+        ModuleError::Precondition(detail) => {
+            ModuleError::Precondition(format!("During WordPress {step}, {detail}"))
+        }
+        other => other,
+    }
+}
+
 fn not_measured(error: ContainerError) -> ModuleError {
     error.into()
 }
@@ -1269,6 +1280,37 @@ fn not_measured(error: ContainerError) -> ModuleError {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_steps_distinguish_failures_and_preserve_cancellation_and_cleanup() {
+        for step in [
+            "database startup",
+            "web startup",
+            "WP-CLI installation",
+            "WP-CLI import",
+        ] {
+            let error = setup_error(step)(ContainerError::Exited {
+                status: "exited (1)".into(),
+                waited: Duration::from_secs(43),
+                log: "private-marker".into(),
+            });
+            let text = error.to_string();
+            assert!(matches!(error, ModuleError::Precondition(_)));
+            assert!(text.contains(step) && text.contains("exited (1) after 43s"));
+            assert!(!text.contains("private-marker"));
+            assert!(matches!(
+                setup_error(step)(ContainerError::Exec {
+                    runtime: "docker".into(),
+                    source: crate::runtime_exec::ExecError::Cancelled,
+                }),
+                ModuleError::Cancelled
+            ));
+            assert!(
+                matches!(setup_error(step)(ContainerError::Cleanup("owner label".into())),
+                ModuleError::Workload(detail) if detail == "owner label")
+            );
+        }
+    }
 
     #[test]
     fn the_module_id_is_valid() {

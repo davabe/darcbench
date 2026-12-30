@@ -56,6 +56,25 @@ must return 422 with no committed object or reserved quota. The
 checks both cases. This recognises specific historical error messages,
 with the [limits of that check](../PRIVACY.md#container-diagnostics).
 
+## Repeatability and readiness
+
+An emulated WordPress run stopped during startup with exit 1. The
+original recording did not identify which service exited. Repeat the
+same plan four times in one boot with independent run directories.
+Between attempts check that the service containers, volumes and custom
+networks have been removed. All four attempts returned five metrics
+each and passed signature, event and score checks. One reported high
+variance in the administration dashboard. This leaves the original
+startup cause unresolved.
+
+The command double for both engines separates an exit code of 137
+from explicit confirmation of an out-of-memory kill. Failed, ambiguous
+and warning-bearing replies keep the exit status without attributing a
+cause. Further tests delay the readiness command or the inspection
+beyond the shared budget and cancel at each stage. Confirm that an
+expired budget starts no new probe and that cancellation still retires
+the owned service.
+
 ## Partial work
 
 - Stop Valkey after both GET phases, immediately before SET. The

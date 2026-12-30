@@ -32,7 +32,30 @@ case "$1" in
             *) echo "29.1.3" ;;
         esac ;;
     inspect)
-        if test -e "$HOME/early-exit"; then echo "exited 17"; else echo "running 0"; fi ;;
+        if test "${3:-}" = '{{.State.OOMKilled}}'; then
+            if test -e "$HOME/oom-bad"; then
+                printf 'true\nprivate-marker\n'
+            elif test -e "$HOME/oom-failed"; then
+                echo true
+                exit 1
+            elif test -e "$HOME/oom-stderr"; then
+                echo private-marker >&2
+                echo true
+            elif test -e "$HOME/oom"; then
+                echo true
+            else
+                echo false
+            fi
+            exit 0
+        fi
+        if test -e "$HOME/slow-inspect"; then exec /bin/sleep 10; fi
+        if test -e "$HOME/exit-137"; then
+            echo "exited 137"
+        elif test -e "$HOME/early-exit"; then
+            echo "exited 17"
+        else
+            echo "running 0"
+        fi ;;
     logs) echo "/home/private-marker" ;;
     image)
         test "$2" = inspect
@@ -63,6 +86,8 @@ case "$1" in
         esac ;;
     port) echo "127.0.0.1:40123"; echo "0.0.0.0:40123" ;;
     rm|rmi) test ! -e "$HOME/remove-error" ;;
-    build|exec) test ! -e "$HOME/failed" && test ! -e "$HOME/early-exit" ;;
+    build|exec)
+        if test -e "$HOME/slow-probe"; then exec /bin/sleep 10; fi
+        test ! -e "$HOME/failed" && test ! -e "$HOME/early-exit" ;;
     *) exit 3 ;;
 esac

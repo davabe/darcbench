@@ -37,6 +37,13 @@ exit status. It accepts only the expected response shapes for engine
 and service versions, settings and WordPress import receipts. A malformed
 response cannot become a version or a configuration fact by default.
 
+If a service exits during readiness, the agent can report the terminal
+state, exit code and elapsed time. A separate, successful inspection
+with an unambiguous true `OOMKilled` flag can add a memory warning.
+Exit 137 alone cannot establish the cause. WordPress prefixes startup
+errors with a fixed step so the database, web and WP-CLI failures can
+be distinguished without a service log.
+
 Older recordings may include excerpts in a signed module failure. The
 reader recognises the error formats used for failed engine queries,
 launches, readiness and WordPress import checks. For those recordings

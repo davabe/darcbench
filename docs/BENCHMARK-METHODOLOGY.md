@@ -925,6 +925,14 @@ service evidence and the scope of each counter. A local client inside
 the service contributes to its CPU time. Memory peaks can include
 startup and preparation.
 
+MariaDB, WordPress, Valkey and PostgreSQL each have a 90-second
+readiness budget after launch and limit checks. Port connections,
+in-container probes, inspections and pauses share the remaining time.
+Each daemon probe gets at most five seconds. A late readiness reply
+cannot start a measurement. Scheduling, process termination and resource
+cleanup can add wall time. The deployment module times its own readiness
+workload separately.
+
 The agent creates disposable resources. No operator database is accepted
 as a target. Check runtime permissions, image availability, memory,
 daemon disk space and cleanup warnings. A local daemon can retain layers
