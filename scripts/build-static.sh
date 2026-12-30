@@ -186,6 +186,12 @@ if [ "$JSON_TIMING" = 0 ]; then
         exit 1
     }
     say "verified 4 KiB code boundaries for all seven project crates"
+    if ! read -r count layout rest < "$probe/core-layout" ||
+        [[ ! "$count" =~ ^[1-9][0-9]*$ || ! "$layout" =~ ^[0-9a-f]{64}$ || -n "$rest" ]]; then
+        echo "missing or malformed kernel layout digest" >&2
+        exit 1
+    fi
+    printf 'darcbench-core-layout/1 target=%s sections=%s sha256=%s\n' "$TARGET" "$count" "$layout"
 fi
 
 file -b -- "$BIN" | grep -q "statically linked" || {

@@ -77,6 +77,10 @@ release package for all hosts. Check the reviewed commit and both archive
 and executable SHA-256 against the trusted handoff. See the
 [release process](RELEASE-STRATEGY.md). Retain target, toolchain, version
 and artifact hashes. Never substitute a locally optimised build.
+Keep the `darcbench-core-layout/1` line from each static agent build log
+alongside the hashes. Compare its section count and digest only within
+one target. A change calls for a [placement review](experiments/2026-12-30-build-sensitivity.md#record-the-kernel-layout).
+Matching layouts still require the same trusted executable for all runs.
 
 - Confirm the intended PHP CLI and Node.js interpreters and record versions
   and configuration. Use dedicated benchmark installations only.

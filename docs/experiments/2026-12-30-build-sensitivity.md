@@ -133,3 +133,23 @@ It can show a placement effect without adaptive batch sizing, other kernels
 or the agent. Its linked code differs from the shipped executable. Neither
 control alone identifies a particular cache, branch predictor or processor
 event as the mechanism.
+
+## Record the kernel layout
+
+After checking the linked agent against its map, `scripts/build-static.sh`
+prints a single `darcbench-core-layout/1` line with the target, section
+count and SHA-256. Retain it with the executable digest. The separate
+JSON timing probe has a different link graph and omits this line.
+
+The digest input starts with the ASCII line `darcbench-core-layout/1`.
+For each nonempty `.text*` input section belonging to `darcbench_core`,
+in link order, append one line of three unsigned decimal integers separated
+by single spaces. They give the byte offset from the first such section,
+size in bytes and alignment in bytes. Terminate every line with LF.
+Paths, symbols, absolute addresses and instruction bytes are excluded.
+
+Compare only builds for the same target. A changed digest can locate a
+build that needs a closer look even when all crate boundaries remain
+aligned. A matching digest can miss instruction changes, different code
+in other crates and runtime placement effects. It cannot establish equal
+performance or justify pooling different executable hashes.

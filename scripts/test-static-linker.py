@@ -79,6 +79,39 @@ class LinkerTests(unittest.TestCase):
     def test_text_addresses_zero_length_markers_and_build_paths(self):
         check_layout(link_map(), prepare(command(), MARKER)[1], MARKER)
 
+    def test_core_digest_excludes_absolute_addresses_symbols_paths_and_other_crates(self):
+        inputs = prepare(command(), MARKER)[1]
+        original = check_layout(link_map(), inputs, MARKER)
+        self.assertEqual(original, (2, "4319b2e4eb79324354741cc11c5d30971f7ff5d0f42793bcb0a16051f5ae5d65"))
+        moved = []
+        for line in link_map():
+            if ":(.text" in line:
+                start, load, rest = line.split(None, 2)
+                line = f"{int(start, 16) + 8192:x} {int(load, 16) + 8192:x} {rest}"
+            moved.append(line.replace("target with spaces", "other root").replace("first", "renamed"))
+        moved[4] = moved[4].replace("3b", "1a")
+        self.assertEqual(check_layout(moved, inputs, MARKER), original)
+
+    def test_core_digest_tracks_internal_movement_size_and_alignment(self):
+        inputs = prepare(command(), MARKER)[1]
+        original = check_layout(link_map(), inputs, MARKER)
+        for before, after in [("2020", "2030"), ("3b", "3a"), (" 16 ", " 8 ")]:
+            lines = link_map()
+            lines[8] = lines[8].replace(before, after)
+            self.assertNotEqual(check_layout(lines, inputs, MARKER), original)
+
+    def test_misaligned_overlapping_or_reversed_sections_fail(self):
+        inputs = prepare(command(), MARKER)[1]
+        for before, after in [("2020", "2021"), ("2020", "2010"), (" 16 ", " 0 "), (" 16 ", " 3 ")]:
+            lines = link_map()
+            lines[8] = lines[8].replace(before, after)
+            with self.assertRaises(ValueError):
+                check_layout(lines, inputs, MARKER)
+        lines = link_map()
+        lines[7], lines[8] = lines[8], lines[7]
+        with self.assertRaises(ValueError):
+            check_layout(lines, inputs, MARKER)
+
     def test_missing_and_extra_boundaries_or_units_fail(self):
         lines = link_map()
         for bad in ([], lines[:-1], lines + lines[-1:], lines[:3] + lines[5:]):

@@ -50,6 +50,7 @@ def check_layout(lines, inputs, marker):
     # Split only the numeric columns. Build paths may contain spaces.
     boundaries = []
     ranges = {}
+    core = []
     for line in lines:
         if ":(.text" not in line:
             continue
@@ -67,12 +68,28 @@ def check_layout(lines, inputs, marker):
             end = start + int(size, 16)
             lo, hi = ranges.get(unit, (start, end))
             ranges[unit] = min(lo, start), max(hi, end)
+            if unit == "darcbench_core":
+                align = int(alignment)
+                if align <= 0 or align & (align - 1) or start % align:
+                    raise ValueError("invalid core text alignment")
+                if core and start < core[-1][0] + core[-1][1]:
+                    raise ValueError("overlapping or unordered core text")
+                core.append((start, end - start, align))
     if len(boundaries) != len(UNITS) or set(ranges) != set(UNITS):
         raise ValueError("incomplete static agent link map")
     for i, unit in enumerate(UNITS):
         lo, hi = ranges[unit]
         if lo < 0 or (i and lo != boundaries[i - 1]) or not 0 <= boundaries[i] - hi < ALIGNMENT:
             raise ValueError(f"unexpected code placement for {unit}")
+
+    # Compare the shape of the kernel code across builds of the same
+    # target. Exclude paths, mangled symbols and absolute link addresses.
+    # This does not fingerprint instructions or authorize comparisons.
+    base = core[0][0]
+    digest = hashlib.sha256(b"darcbench-core-layout/1\n")
+    for address, size, alignment in core:
+        digest.update(f"{address - base} {size} {alignment}\n".encode("ascii"))
+    return len(core), digest.hexdigest()
 
 
 def main():
@@ -88,9 +105,10 @@ def main():
         if result.returncode:
             raise SystemExit(result.returncode)
         link_map.seek(0)
-        check_layout(link_map, inputs, marker)
+        count, layout = check_layout(link_map, inputs, marker)
     output = Path(args[args.index("-o") + 1])
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
+    (directory / "core-layout").write_text(f"{count} {layout}\n", encoding="ascii")
     (directory / "checked.sha256").write_text(digest, encoding="ascii")
 
 
