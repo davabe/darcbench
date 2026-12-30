@@ -15,6 +15,7 @@ use crate::Bundle;
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PerformanceDiagnostics {
+    pub conditions: crate::RunConditions,
     pub across_cycles: bool,
     /// Per-kernel parallel speedup at the observed logical worker count.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -904,6 +905,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         });
     }
     PerformanceDiagnostics {
+        conditions: bundle.run.conditions(),
         across_cycles,
         cpu_scaling: coverage
             .as_ref()

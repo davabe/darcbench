@@ -930,12 +930,19 @@ assert review['schema'] == 'darcbench.review/1' and review['run_id'] == '$RUN_ID
 assert review['events'] == prefix + 2 and review['score_reproduced'] is True
 assert review['bundle_digest'] == events[0]['bundle_sha256']
 assert review.get('cpu_scaling') == json.load(open('$STATE/diagnostics.json'))['diagnostics'].get('cpu_scaling')
+assert review['conditions'] == json.load(open('$STATE/diagnostics.json'))['diagnostics']['conditions']
 assert 'environment' not in review and 'scores' not in review
 assert len(review['milestones']) <= 300 and len(review['telemetry']) <= 180
 assert all(e['type'] == 'module.telemetry' for e in review['telemetry'])
 assert all(set(e['result']) == {'module', 'status'} for e in review['milestones'] if e['type'] == 'module.completed')
 assert not any(e['type'] == 'module.sample' for e in review['milestones'])
 result = json.load(open('$RUN_DIR/bundle.json'))
+conditions = review['conditions']
+assert conditions['duration_ms'] == result['run']['duration_ms']
+assert conditions['workload_profile'] == 'quick' and conditions['cycle_target_minutes'] is None
+assert conditions['guard_messages'] == len(result['run'].get('guards_not_enforced', []))
+assert bool(conditions['guard_limits']) == bool(conditions['guard_messages'])
+assert conditions['stop_notice'] is None
 measured = [m for m in result['modules'] if m['status'] in ('completed', 'degraded')]
 assert len(measured) == len(review['results']) and measured
 for m, r in zip(measured, review['results']):
@@ -1196,6 +1203,13 @@ import json
 d=json.load(open('$STATE/within.json'))['diagnostics']
 s=open('$STATE/within.txt').read()
 assert 'workload endurance' in s and 'profile custom' in s and 'Within cycles' in s
+record=json.load(open('$STATE/endurance.json'))['run']
+timing=d['conditions']
+assert timing['cycle_target_minutes']==record['cycle_target_minutes']==2
+assert timing['duration_ms']==record['duration_ms'] and timing['workload_profile']=='endurance'
+delta=record['duration_ms']-120000
+assert '2 min requested' in s and ('matched to the millisecond' if not delta else
+    f'{abs(delta)/1000:.3f} s '+('below' if delta<0 else 'above')+' target') in s
 assert str(d['observed_cycles'])+' observed' in s
 value=d['aggregate_retention']
 line=next(x for x in s.splitlines() if x.startswith('Retention'))

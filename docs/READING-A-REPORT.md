@@ -26,6 +26,21 @@ summary. A consistent recording of an invalid run also returns 3 and shows
 the local verdict with the scores withheld. Exit 0 can include a Partial
 or Custom result. Neither is eligible for ranking.
 
+**Check what actually ran.** A Custom run can use the Endurance schedule.
+The time target helps the agent decide whether to start another whole
+cycle. For example, a three-minute request that records 168 seconds is
+12 seconds below target. That gap alone cannot tell you whether the
+run was interrupted. Check the final state, any stop notice and the
+number of completed cycles. A storage write budget can end a run early
+with a completed state.
+
+**Review guard limitations.** A smaller CPU set can leave the external
+load ceiling unavailable. Activity elsewhere on the machine is then
+hard to attribute. Treat these results cautiously, especially on shared
+servers. The terminal and saved dashboard show known categories. The
+HTML report includes each recorded message. A missing message does
+not establish that every check ran.
+
 **Read the coverage first.** Sample counts include repeated measurements
 in different cycles. Agent RSS is a sampled peak and can miss brief peaks
 between ticks or at finalisation. A missing critical margin is unknown.

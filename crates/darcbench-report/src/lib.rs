@@ -16,6 +16,7 @@
 
 pub mod bundle;
 pub mod canonical;
+pub mod conditions;
 pub mod diagnosis;
 pub mod event_log;
 mod evidence;
@@ -31,6 +32,7 @@ pub mod validate;
 
 pub use bundle::{Bundle, BundleMeta, RunRecord, TelemetrySummary};
 pub use canonical::{canonical_json, CANONICALIZATION};
+pub use conditions::{GuardLimit, RunConditions, StopNotice};
 pub use diagnosis::{diagnose, SustainedCause, SustainedDiagnosis};
 pub use evidence::{
     capacity_diagnostics as web_capacity_diagnostics, comparison_fields, cpu_scaling_diagnostics,

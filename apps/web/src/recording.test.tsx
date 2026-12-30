@@ -125,6 +125,66 @@ describe('saved recording', () => {
     expect(FakeEventSource.instances).toHaveLength(0);
   });
 
+  it('shows missing guards and separates the workload, request and elapsed time', async () => {
+    const data = saved();
+    data.profile = 'custom';
+    data.duration_ms = 168447;
+    data.conditions = {
+      workload_profile: 'endurance', cycle_target_minutes: 3, duration_ms: data.duration_ms,
+      guard_messages: 3, guard_limits: ['external_load', 'other'], stop_notice: null,
+    };
+    request.mockResolvedValue(response(data));
+    render(<App />);
+    const region = await screen.findByRole('region', { name: 'Recorded result' });
+    expect(region.textContent).toContain('Workloadendurance');
+    expect(region.textContent).toContain('3 min');
+    expect(region.textContent).toContain('11.553 s below target');
+    expect(region.textContent).toContain('external load ceiling was unavailable');
+    expect(region.textContent).toContain('another guard limitation');
+    expect(region.textContent).not.toContain('early stop');
+  });
+
+  it('reports a write budget stop separately from exceeding a short target', async () => {
+    const data = saved();
+    data.profile = 'custom';
+    data.duration_ms = 120001;
+    data.conditions = {
+      workload_profile: 'endurance', cycle_target_minutes: 2, duration_ms: data.duration_ms,
+      guard_messages: 0, guard_limits: [], stop_notice: 'write_allowance',
+    };
+    request.mockResolvedValue(response(data));
+    render(<App />);
+    const region = await screen.findByRole('region', { name: 'Recorded result' });
+    expect(region.textContent).toContain('0.001 s above target');
+    expect(region.textContent).toContain('stay within the write budget');
+    expect(region.textContent).not.toContain('Guard limitations');
+  });
+
+  it.each(['target', 'profile', 'duration', 'count', 'empty', 'duplicate', 'unknown', 'stop'] as const)(
+    'rejects inconsistent run conditions (%s)', async issue => {
+      const data = saved();
+      data.profile = 'custom';
+      data.conditions = {
+        workload_profile: 'endurance', cycle_target_minutes: 2, duration_ms: data.duration_ms,
+        guard_messages: 2, guard_limits: ['container_load', 'md_raid'], stop_notice: null,
+      };
+      switch (issue) {
+        case 'target': data.conditions.cycle_target_minutes = 1441; break;
+        case 'profile': data.conditions.workload_profile = 'quick'; break;
+        case 'duration': data.conditions.duration_ms++; break;
+        case 'count': data.conditions.guard_messages = 1; break;
+        case 'empty': data.conditions.guard_limits = []; break;
+        case 'duplicate': data.conditions.guard_limits = ['md_raid', 'md_raid']; break;
+        case 'unknown': Object.assign(data.conditions, { guard_limits: ['constructor'] }); break;
+        case 'stop': Object.assign(data.conditions, { stop_notice: 'PRIVATE' }); break;
+      }
+      request.mockResolvedValue(response(data));
+      render(<App />);
+      expect((await screen.findByRole('alert')).textContent).toMatch(/Recording unavailable/);
+      expect(screen.queryByText(/PRIVATE|Guard limitations/)).toBeNull();
+    },
+  );
+
   it('keeps the CPU speedup summary over all matched cycles when moving the window', async () => {
     const { data } = savedCpu();
     data.cpu_scaling!.affinity_topology = { allowed_cpus: 8, reported_cores: 4, includes_siblings: true };

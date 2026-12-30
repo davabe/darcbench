@@ -171,18 +171,30 @@ fn heading(
             "Comparison     gaps in the evidence. Check before comparing runs."
         )?;
     }
-    if !r.guards_not_enforced.is_empty() {
-        writeln!(
-            out,
-            "Guards         {} unavailable during this run",
-            r.guards_not_enforced.len()
-        )?;
+    let conditions = r.conditions();
+    if let Some(target) = conditions.target_summary() {
+        writeln!(out, "Time target    {target}")?;
     }
-    if r.stopped_because.is_some() {
+    if conditions.guard_messages > 0 {
         writeln!(
             out,
-            "Early stop     see the saved HTML report for the recorded reason"
+            "Guards         incomplete or unavailable checks ({})",
+            conditions.guard_messages
         )?;
+        for guard in &conditions.guard_limits {
+            writeln!(out, "               {}", guard.summary())?;
+        }
+    }
+    if let Some(stop) = conditions.stop_notice {
+        let reason = match stop {
+            darcbench_report::StopNotice::WriteAllowance => {
+                "next storage cycle would exceed the write budget"
+            }
+            darcbench_report::StopNotice::Other => {
+                "see the saved HTML report for the recorded reason"
+            }
+        };
+        writeln!(out, "Early stop     {reason}")?;
     }
     if !log.telemetry_recomputed {
         writeln!(
@@ -395,6 +407,8 @@ mod tests {
         let mut b = historical();
         b.run.guards_not_enforced = vec![bad.into()];
         b.run.stopped_because = Some(bad.into());
+        b.run.cycle_target_minutes = Some(3);
+        b.run.duration_ms = 168_447;
         b.meta.agent_build_hash = Some(bad.into());
         let log = VerifiedSummary {
             events: 99,
@@ -418,6 +432,8 @@ mod tests {
         for x in [
             "Invalid",
             "unavailable",
+            "Other guard limitation",
+            "3 min requested, 11.553 s below target",
             "99 events",
             "Reconstruction unavailable",
         ] {

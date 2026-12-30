@@ -32,6 +32,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Static Linux packages check the final code layout on x86-64 and arm64.
   The linker aligns the boundaries between the seven project crates to
   reduce shifts in unchanged code. Calibration still requires one build.
+- Show the Endurance time target alongside elapsed time and call out
+  unavailable guards in the terminal, saved dashboard and HTML report.
+  Distinguish a storage write budget stop from a timing difference.
 - Protect measurements from expensive dashboard history checks on the
   same state directory. CLI `compare` and `report` take a shared lock
   while reading managed bundles. The dashboard still follows live events

@@ -94,11 +94,19 @@ fn render_checked(bundle: &Bundle, checked: crate::ValidationOutcome) -> String 
   <div class="runmeta">
     <div><span class="k">Run</span> <code>{run}</code></div>
     <div><span class="k">Profile</span> {profile}</div>
+    <div><span class="k">Workload</span> {workload}</div>
+    <div><span class="k">Elapsed</span> {seconds}.{millis:03} s</div>
     <div><span class="k">Finished</span> {finished}</div>
   </div>
 </header>"#,
         run = escape(bundle.run.run_id.as_str()),
         profile = escape(bundle.run.profile.as_str()),
+        workload = bundle
+            .run
+            .workload_profile
+            .map_or("unrecorded", darcbench_protocol::Profile::as_str),
+        seconds = bundle.run.duration_ms / 1000,
+        millis = bundle.run.duration_ms % 1000,
         finished = escape(&bundle.run.finished_at.to_rfc3339()),
     ));
 
@@ -120,6 +128,36 @@ fn render_checked(bundle: &Bundle, checked: crate::ValidationOutcome) -> String 
             model = escape(&bundle.scores.scoring_model),
             reference = escape(&bundle.scores.reference_profile),
         ));
+    }
+
+    if let Some(target) = bundle.run.conditions().target_summary() {
+        html.push_str(&format!(
+            r#"<div class="banner"><strong>Endurance timing.</strong> {target}.
+            The target guides whether to start another whole cycle. Elapsed time includes setup
+            and shutdown. The difference alone does not explain why the run ended.</div>"#
+        ));
+    }
+
+    if let Some(reason) = &bundle.run.stopped_because {
+        html.push_str(&format!(
+            r#"<div class="banner warn-banner"><strong>This run was stopped early.</strong>
+            {}</div>"#,
+            escape(reason),
+        ));
+    }
+
+    if !bundle.run.guards_not_enforced.is_empty() {
+        // A guard that never fired and a guard that was never armed look
+        // identical in a bundle otherwise, and a reader weighing whether to
+        // trust a number needs to know which one they are looking at.
+        html.push_str(
+            r#"<div class="banner warn-banner"><strong>Not every guard could run here.</strong>
+            <ul>"#,
+        );
+        for guard in &bundle.run.guards_not_enforced {
+            html.push_str(&format!("<li>{}</li>", escape(guard)));
+        }
+        html.push_str("</ul></div>");
     }
 
     // --- score summary -----------------------------------------------------
@@ -297,28 +335,6 @@ fn render_checked(bundle: &Bundle, checked: crate::ValidationOutcome) -> String 
 
     if let Some(report) = diagnostics {
         render_diagnostics(&mut html, &report);
-    }
-
-    if let Some(reason) = &bundle.run.stopped_because {
-        html.push_str(&format!(
-            r#"<div class="banner warn-banner"><strong>This run was stopped early.</strong>
-            {}</div>"#,
-            escape(reason),
-        ));
-    }
-
-    if !bundle.run.guards_not_enforced.is_empty() {
-        // A guard that never fired and a guard that was never armed look
-        // identical in a bundle otherwise, and a reader weighing whether to
-        // trust a number needs to know which one they are looking at.
-        html.push_str(
-            r#"<div class="banner warn-banner"><strong>Not every guard could run here.</strong>
-            <ul>"#,
-        );
-        for guard in &bundle.run.guards_not_enforced {
-            html.push_str(&format!("<li>{}</li>", escape(guard)));
-        }
-        html.push_str("</ul></div>");
     }
 
     if bundle.scores.weak_link_applied {
@@ -1665,6 +1681,32 @@ mod tests {
         assert!(html.contains("100.0% of visible CPU capacity"));
         assert!(html.contains("benchmark containers"));
         assert!(!html.contains("CPU used by other work"));
+    }
+
+    #[test]
+    fn elapsed_budget_and_escaped_limits_precede_the_score() {
+        let mut b = bundle();
+        b.run.duration_ms = 168_447;
+        b.run.profile = darcbench_protocol::Profile::Custom;
+        b.run.workload_profile = Some(darcbench_protocol::Profile::Endurance);
+        b.run.cycle_target_minutes = Some(3);
+        b.run.guards_not_enforced = vec!["<script>disabled</script>".into()];
+        b.run.stopped_because = Some("A & B".into());
+        let html = render(&b);
+        let (before, after) = html.split_once("<section class=\"scores\">").unwrap();
+        for s in [
+            "Workload</span> endurance",
+            "Elapsed</span> 168.447 s",
+            "3 min requested, 11.553 s below target",
+            "&lt;script&gt;disabled&lt;/script&gt;",
+            "A &amp; B",
+        ] {
+            assert!(before.contains(s), "missing {s}");
+            assert!(!after.contains(s), "duplicate {s}");
+        }
+        assert!(!html.contains("<script>"));
+        b.run.cycle_target_minutes = None;
+        assert!(!render(&b).contains("Endurance timing."));
     }
 
     #[test]

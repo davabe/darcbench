@@ -278,6 +278,17 @@ recorded and locally recomputed verdicts, evidence counts, comparison
 coverage, and whether telemetry could be recomputed. Failed and cancelled
 runs can still be reviewed. No score is published by this endpoint.
 
+- `conditions` is also available in `report --diagnostics`. It carries
+  `workload_profile`, `cycle_target_minutes`, the recorded `duration_ms`,
+  `guard_messages`, the distinct `guard_limits` and a nullable `stop_notice`.
+  Clients should tolerate older responses without this object. An unknown
+  historical workload or an absent target is null. The request is a budget
+  for whole cycles, so elapsed time can be shorter or longer.
+  Guard categories are `external_load`, `container_load`, `interpreter_cpu`,
+  `md_raid` and `other`. The count includes duplicates. A stop notice can
+  be `write_allowance` or `other`. These fields never include the original
+  free text. No notice means no recorded reason. An empty list cannot
+  prove that all guards ran.
 - `results` contains each completed or degraded result by cycle. Each
   metric includes its key, direction, unit, median and `summary` fields
   `n`, `cv` and `ci95`. `settings` indicates whether the display settings

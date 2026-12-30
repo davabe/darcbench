@@ -3,6 +3,7 @@ import { api } from './api';
 import { Brand, EventLog, MetricTable, RiskPanel, Telemetry } from './components';
 import { CycleDriftPanel } from './cycleDrift';
 import { CpuScalingPanel } from './cpuScaling';
+import { RunNotices } from './runConditions';
 import { readReview, ReviewBusy, type Review } from './review';
 import { LOG_LIMIT, useMeasurements } from './useRunStream';
 
@@ -21,15 +22,22 @@ function Results({ view, data }: Review) {
         <h2 id="result-heading">Recorded result</h2>
         <dl className="kv">
           <div><dt>Profile</dt><dd>{data.profile}</dd></div>
+          {data.conditions?.workload_profile && (
+            <div><dt>Workload</dt><dd>{data.conditions.workload_profile}</dd></div>
+          )}
           <div><dt>Run state</dt><dd>{data.state}</dd></div>
           <div><dt>Recorded verdict</dt><dd>{data.recorded_verdict}</dd></div>
           <div><dt>Local recheck</dt><dd>{data.local_verdict}</dd></div>
           <div><dt>Elapsed</dt><dd>{(data.duration_ms / 1000).toLocaleString()} s</dd></div>
+          {data.conditions?.cycle_target_minutes != null && (
+            <div><dt>Time target</dt><dd>{data.conditions.cycle_target_minutes} min</dd></div>
+          )}
           <div><dt>Started</dt><dd><time dateTime={data.started_at} title={data.started_at}>{started} UTC</time></dd></div>
           <div><dt>Events</dt><dd>{data.events.toLocaleString()}</dd></div>
           <div><dt>Agent</dt><dd>{data.agent_version}</dd></div>
           <div><dt>Scoring model</dt><dd>{data.scoring_model}</dd></div>
         </dl>
+        {data.conditions && <RunNotices conditions={data.conditions} />}
         <p className="muted">
           The agent checked the signature and all events and reproduced the score card locally.
           Independent validation and calibration are separate checks.

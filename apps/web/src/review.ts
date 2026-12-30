@@ -1,5 +1,6 @@
 import { api } from './api';
 import { type CpuScaling, validScaling } from './cpuScaling';
+import { type RunConditions, validConditions } from './runConditions';
 import { validCapacity } from './webCapacity';
 import type { CycleResult, Measurement } from './measurements';
 import { PROTOCOL_VERSION, type DarcEvent, type PreflightCompleted, type ResultState } from './types';
@@ -19,6 +20,7 @@ export interface SavedReview {
   started_at: string;
   state: 'completed' | 'failed' | 'cancelled';
   duration_ms: number;
+  conditions?: RunConditions;
   recorded_verdict: ResultState;
   local_verdict: ResultState;
   evidence: {
@@ -77,6 +79,9 @@ function decode(data: SavedReview, runId: string): Review {
     && typeof data.agent_rss_missing === 'boolean'
     && (data.agent_rss_peak === null || (count(data.agent_rss_peak)
       && data.agent_rss_peak > 0 && data.agent_rss_peak % 1024 === 0)));
+  if (data.conditions !== undefined) {
+    check(validConditions(data.conditions, data.profile, data.state, data.duration_ms));
+  }
   const { milestones, telemetry, preflight, results } = data;
   check(milestones.length <= LOG_LIMIT && telemetry.length <= TELEMETRY_WINDOW && Array.isArray(results));
   for (const list of [milestones, telemetry]) {

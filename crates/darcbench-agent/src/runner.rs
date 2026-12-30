@@ -1078,16 +1078,10 @@ impl RunHandle {
             .map(|g| g.clone())
             .unwrap_or_default();
         if self.interpreter.incomplete() {
-            guards.push(
-                "Live interpreter CPU accounting was incomplete. Residual CPU is unavailable across affected intervals.".to_string(),
-            );
+            guards.push(darcbench_report::conditions::INTERPRETER_CPU.to_string());
         }
         if self.load_epoch() > 0 {
-            guards.push(
-                "The runtime load ceiling was suspended for container workloads. CPU intervals \
-                 overlapping those workloads cannot distinguish their cost from other activity."
-                    .to_string(),
-            );
+            guards.push(darcbench_report::conditions::CONTAINER_LOAD.to_string());
         }
         guards
     }
@@ -2350,7 +2344,7 @@ impl RunManager {
         if let Ok(mut guards) = handle.guards_not_enforced.write() {
             *guards = watchdog.disclosures();
             if storage.md_raid.is_some() && md.is_none() {
-                guards.push("The Linux software RAID guard requires idle arrays with complete visibility at preflight.".into());
+                guards.push(darcbench_report::conditions::MD_RAID.into());
             }
         }
         // Finish the first observation before queuing any module. Temperatures

@@ -78,10 +78,7 @@ impl LoadGuard {
                 "The external load ceiling remains active. CPU quota, affinity or counter scope is uncertain. \
                  System activity can include other workloads outside the available CPUs.",
             ),
-            Self::Unavailable => Some(
-                "The external load ceiling is unavailable. Container scope, CPU affinity or a \
-                 cgroup quota can make system activity an unreliable indicator of contention.",
-            ),
+            Self::Unavailable => Some(darcbench_report::conditions::EXTERNAL_LOAD),
         }
     }
 }
