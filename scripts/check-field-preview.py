@@ -48,6 +48,10 @@ def check(agent, commit):
                     detail = kit["refusal_summary"](attempt / "doctor.json")
                 raise SystemExit(f"Packaged field preview failed at {command}{detail}")
         doctor = json.loads((attempt / "doctor.json").read_bytes())
+        require(doctor["agent_build_hash"] == "sha256:" + digest
+                and doctor["build_target"] == report["target"]
+                and doctor["build_profile"] == "release",
+                "Field doctor did not identify the packaged release build")
         plan = doctor["preflight"]
         require(doctor["profile"] == "custom" and doctor["workload_profile"] == "standard"
                 and doctor["modules"] == ["cpu.mixed", "memory.bandwidth"]

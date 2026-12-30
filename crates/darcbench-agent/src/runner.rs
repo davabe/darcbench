@@ -605,6 +605,22 @@ pub(crate) struct RunPlan {
 
 impl RunPlan {
     pub(crate) fn from_cli(args: crate::cli::PlanArgs) -> Result<Self, RunError> {
+        if let Some(expected) = args.expect_agent_sha256 {
+            // Check the executing image, even if the path used for a preceding
+            // doctor invocation now refers to another build. This is distinct
+            // from the preflight findings that --force can acknowledge.
+            let actual = BundleMeta::new(AGENT_VERSION).agent_build_hash;
+            if actual.as_deref() != Some(&expected) {
+                return Err(RunError::InvalidPlan {
+                    code: "agent.executable",
+                    message: if actual.is_some() {
+                        "agent SHA-256 differs from --expect-agent-sha256".into()
+                    } else {
+                        "cannot read the agent executable to check --expect-agent-sha256".into()
+                    },
+                });
+            }
+        }
         let mut plan = Self::from_selection(
             &Registry::builtin(),
             args.profile,

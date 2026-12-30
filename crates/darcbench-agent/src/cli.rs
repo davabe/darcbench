@@ -171,6 +171,19 @@ pub(crate) enum ProxyCommand {
     Status,
 }
 
+/// Accept a checksum from sha256sum or a digest copied from bundle metadata.
+fn expected_agent_sha256(value: &str) -> Result<String, &'static str> {
+    let hex = value.strip_prefix("sha256:").unwrap_or(value);
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err("expected 64 lowercase hexadecimal digits with an optional sha256: prefix");
+    }
+    Ok(format!("sha256:{hex}"))
+}
+
 /// The same workload arguments are accepted by the planner and the executor.
 #[derive(Debug, clap::Args)]
 pub(crate) struct PlanArgs {
@@ -186,6 +199,12 @@ pub(crate) struct PlanArgs {
     /// Endurance cycle target in minutes. A duration override is custom.
     #[arg(long)]
     pub(crate) duration_minutes: Option<u32>,
+
+    /// Require this executable's SHA-256 before planning or starting work.
+    /// Use 64 lowercase hexadecimal digits, optionally prefixed with sha256:.
+    /// An unreadable or different executable stops even a forced run.
+    #[arg(long, value_name = "DIGEST", value_parser = expected_agent_sha256)]
+    pub(crate) expect_agent_sha256: Option<String>,
 
     /// Require an isolated host without TCP listeners (including SSH),
     /// database installations or production signals. Probe selected local
@@ -524,6 +543,46 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
         assert!(!error.to_string().contains(&secret));
+    }
+
+    #[test]
+    fn a_pinned_plan_checks_the_running_agent_before_loading_modules() {
+        let actual = darcbench_report::BundleMeta::new(crate::AGENT_VERSION)
+            .agent_build_hash
+            .unwrap();
+        let raw = actual.strip_prefix("sha256:").unwrap();
+        for action in ["doctor", "run"] {
+            let parse = |digest: &str| {
+                Cli::try_parse_from(["darcbench", action, "--expect-agent-sha256", digest])
+            };
+            for bad in [
+                "",
+                "sha256:",
+                &raw[..63],
+                &"A".repeat(64),
+                &format!("{raw}0"),
+                &format!("sha256:{actual}"),
+                &format!("{raw}\n"),
+            ] {
+                assert!(parse(bad).is_err(), "{bad:?}");
+            }
+            let plan = |digest: &str| {
+                let args = match parse(digest).unwrap().command {
+                    Some(Command::Doctor(args) | Command::Run { plan: args, .. }) => args,
+                    _ => unreachable!(),
+                };
+                crate::runner::RunPlan::from_cli(args)
+            };
+            assert!(plan(raw).is_ok());
+            assert!(plan(&actual).is_ok());
+            assert!(matches!(
+                plan(&"0".repeat(64)),
+                Err(crate::runner::RunError::InvalidPlan {
+                    code: "agent.executable",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]

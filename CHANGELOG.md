@@ -25,6 +25,11 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Local comparisons check the signed executable hash. CLI `compare`
   defaults to `--scope same-host`. Use `--scope cross-host` to permit
   differences in the performance inventory.
+- `doctor` and `run` support `--expect-agent-sha256`. The field kit pins
+  both invocations and checks the release target before starting work.
+  `verify`, `compare`, HTML reports and the dashboard show the signed executable digest.
+- Proxy snippets reach the documented 0644 mode even with a restrictive
+  umask. The private receipt stays at 0600.
 - Private history adds owner deletion, paged audit and principal records,
   and revalidation. **Upgrade required**. Stop the API and workers, back
   up PostgreSQL and the object store together, then run

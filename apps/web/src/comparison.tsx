@@ -265,6 +265,14 @@ function RunTile({ role, run }: { role: string; run: ComparedRun }) {
         {run.total_score !== null && !run.total_is_standard && ' · nonstandard total'}
       </div>
       <div className="muted">Offline verdict · {run.result_state}</div>
+      {run.agent_build_hash ? (
+        <details className="muted executable-digest">
+          <summary>Agent SHA-256 · {run.agent_build_hash.slice(7, 19)}…</summary>
+          <code>{run.agent_build_hash}</code>
+        </details>
+      ) : (
+        <div className="muted">Agent SHA-256 unavailable</div>
+      )}
       <div className="muted">
         <code>{run.run_id}</code>
       </div>

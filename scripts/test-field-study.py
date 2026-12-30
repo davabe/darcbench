@@ -38,6 +38,7 @@ def readiness():
     }}
     doctor = {
         "agent_version": kit["VERSION"], "ui_bundled": True, "scoring_model": kit["MODEL"],
+        "agent_build_hash": "sha256:" + HASH, "build_profile": "release", "build_target": TARGET,
         "scoring_calibrated": False, "profile": "custom", "workload_profile": "standard",
         "modules": list(VERSIONS), "module_versions": VERSIONS.copy(),
         "cpu_temp_c": 40, "cpu_critical_margin_c": 50,
@@ -792,7 +793,7 @@ class FieldStudy(unittest.TestCase):
                       cpu_critical_margin_partial=False)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            args = argparse.Namespace(output=root, binary=root / "agent", sha256=HASH, collect=True)
+            args = argparse.Namespace(output=root, binary=root / "agent", sha256=HASH, target=TARGET, collect=True)
             inputs = iter([inspect, doctor])
             observed = dict(max_c=42, min_critical_margin_c=54, sensors=11, critical_limits=11,
                             cpu_core_coverage=dict(channels=11, alarm=False, at_max=False))
@@ -808,6 +809,7 @@ class FieldStudy(unittest.TestCase):
         inspect, doctor = readiness()
         metric = observation()
         for case in ("preview", "complete", "drift", "refused", "cancelled", "missing domains",
+                     "different executable", "unknown executable", "debug", "wrong target",
                      "not cooled", "low margin", "replaced sensor"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 args = argparse.Namespace(binary=Path(tmp) / "agent", output=Path(tmp),
@@ -821,7 +823,15 @@ class FieldStudy(unittest.TestCase):
                     if action == "inspect":
                         return inspect
                     if action == "doctor":
-                        self.assertEqual(arguments, kit["PLAN"])
+                        self.assertEqual(arguments, [*kit["PLAN"], "--expect-agent-sha256", HASH])
+                        if case == "different executable":
+                            return dict(doctor, agent_build_hash="sha256:" + "a" * 64)
+                        if case == "unknown executable":
+                            return {k: v for k, v in doctor.items() if k != "agent_build_hash"}
+                        if case == "debug":
+                            return dict(doctor, build_profile="debug")
+                        if case == "wrong target":
+                            return dict(doctor, build_target="x86_64-unknown-linux-gnu")
                         if case == "refused":
                             raise Stop("refused")
                         if case == "missing domains":
@@ -830,7 +840,7 @@ class FieldStudy(unittest.TestCase):
                     if action == "verify":
                         self.assertTrue(all(p.is_file() for p in arguments[::2]))
                         return {}
-                    self.assertEqual((action, arguments), ("run", kit["PLAN"]))
+                    self.assertEqual((action, arguments), ("run", [*kit["PLAN"], "--expect-agent-sha256", HASH]))
                     name = f"run_{calls.count('run'):032x}"
                     directory = Path(tmp) / "state/runs" / name
                     directory.mkdir(parents=True)
@@ -862,6 +872,7 @@ class FieldStudy(unittest.TestCase):
                         self.assertRaises(Stop, kit["study"], args, report)
                         self.assertNotIn("summary", report)
                 n = {"preview": 0, "complete": 5, "drift": 2, "refused": 0,
+                     "different executable": 0, "unknown executable": 0, "debug": 0, "wrong target": 0,
                      "cancelled": 1, "missing domains": 0, "not cooled": 0, "low margin": 0,
                      "replaced sensor": 1}[case]
                 self.assertEqual(waits, [1800] * (1 if case == "replaced sensor" else max(n - 1, 0)))

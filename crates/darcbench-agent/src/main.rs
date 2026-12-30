@@ -35,7 +35,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use darcbench_inventory::{memory::format_bytes as human_bytes, Inventory, RedactionPolicy};
 use darcbench_protocol::RunState;
-use darcbench_report::{verify_offline, AgentKey};
+use darcbench_report::{verify_offline, AgentKey, BundleMeta};
 use tokio_util::sync::CancellationToken;
 
 use cli::{noteln, outln, Cli, Command, ProxyCommand, Style};
@@ -326,6 +326,7 @@ fn doctor(
     state_dir: &std::path::Path,
     plan: runner::RunPlan,
 ) -> Result<i32> {
+    let build = BundleMeta::new(AGENT_VERSION);
     let inventory = Inventory::collect();
     let registry = darcbench_modules::Registry::builtin();
     let thermals = darcbench_inventory::TelemetrySampler::new().cpu_thermals();
@@ -351,6 +352,9 @@ fn doctor(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "agent_version": AGENT_VERSION,
+                "agent_build_hash": build.agent_build_hash,
+                "build_target": build.build_target,
+                "build_profile": build.build_profile,
                 "state_dir": state_dir,
                 "ui_bundled": ui::has_bundled_ui(),
                 "scoring_model": darcbench_scoring::SCORING_MODEL_VERSION,
@@ -391,6 +395,12 @@ fn doctor(
 
     outln!("  {}", heading(style, "AGENT"));
     row("version", AGENT_VERSION);
+    row("build target", &build.build_target);
+    row("build profile", &build.build_profile);
+    row(
+        "executable",
+        build.agent_build_hash.as_deref().unwrap_or("unavailable"),
+    );
     row("state directory", &state_dir.display().to_string());
     row(
         "bundled web UI",
@@ -1241,6 +1251,12 @@ fn compare(
             run.scoring_model,
             run.result_state
         );
+        outln!(
+            "              {}",
+            run.agent_build_hash
+                .as_deref()
+                .unwrap_or("executable hash unavailable")
+        );
     }
     outln!();
 
@@ -1638,6 +1654,10 @@ fn verify(
         None
     };
     let signature_ok = outcome.signature_valid == Some(true);
+    let producer = bundle
+        .meta
+        .reported_executable_hash()
+        .filter(|_| signature_ok);
     let evidence = match outcome.evidence {
         Ok(counts) => {
             let mut fields = serde_json::to_value(counts)?;
@@ -1653,6 +1673,7 @@ fn verify(
             serde_json::to_string_pretty(&serde_json::json!({
                 "path": path,
                 "signature_valid": signature_ok,
+                "agent_build_hash": producer,
                 "evidence": evidence,
                 "event_log": log.as_ref().map(|result| match result {
                     Ok(log) => serde_json::json!({
@@ -1683,6 +1704,10 @@ fn verify(
             } else {
                 style.red("INVALID")
             }
+        );
+        outln!(
+            "  signed agent     {}",
+            producer.unwrap_or("hash unavailable")
         );
         outln!(
             "  score recompute  {}",

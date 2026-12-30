@@ -85,6 +85,27 @@ different inventories and reports both digests. Both modes require the
 same executable hash, comparable workload settings and adequate evidence.
 A signed hash identifies the reported build. Verify its provenance separately.
 
+Before a series, verify the package and set `AGENT_SHA256` to the trusted
+digest of its executable. The archive has a different digest. To detect
+accidental upgrades between preview and execution, use the same digest twice.
+
+```bash
+darcbench doctor --profile quick --expect-agent-sha256 "$AGENT_SHA256"
+# Review the plan on the dedicated test host before applying load.
+darcbench run --profile quick --expect-agent-sha256 "$AGENT_SHA256"
+```
+
+The option accepts 64 lowercase hexadecimal digits with an optional
+`sha256:` prefix. Both commands stop before planning when the running image
+cannot be read or differs, even with `--force`. A matching digest cannot
+establish trust in a file you have already executed.
+
+`doctor --json` reports `agent_build_hash`, `build_target` and `build_profile`.
+`verify --json` reports the producing agent's digest from the signed bundle.
+It returns `null` for an invalid signature, a malformed claim or missing data.
+The same field in each side of `compare` lets you locate a changed build.
+Expand **Agent SHA-256** in the dashboard to copy the full value.
+
 `comparable` means that both runs did the same work under known conditions.
 `incomparable` and `unknown` come with reasons, and no difference should be
 drawn from them. Even for a comparable pair, run each machine at least twice,

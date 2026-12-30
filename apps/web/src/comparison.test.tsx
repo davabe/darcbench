@@ -185,6 +185,27 @@ describe('a comparison', () => {
   it('asks for baseline then candidate', async () => {
     await compareWith(comparison());
     expect(compare).toHaveBeenCalledWith('run_old', 'run_new');
+    expect(screen.getAllByText('Agent SHA-256 unavailable')).toHaveLength(2);
+  });
+
+  it('shows complete executable claims even when their prefixes match', async () => {
+    const result = comparison({
+      comparable: false,
+      comparability_status: 'incomparable',
+      incomparable_reasons: ['The signed agent executable hashes differ.'],
+      metrics: [delta('cpu', 1.04)],
+    });
+    const common = 'sha256:' + 'a'.repeat(63);
+    result.baseline.agent_build_hash = common + '0';
+    result.candidate.agent_build_hash = common + '1';
+    await compareWith(result);
+    const labels = screen.getAllByText('Agent SHA-256 · aaaaaaaaaaaa…');
+    expect(labels).toHaveLength(2);
+    for (const [i, label] of labels.entries()) {
+      fireEvent.click(label);
+      expect(within(label.closest('details')!).getByText(common + i)).toBeTruthy();
+    }
+    expect(screen.queryByText('+4.0%')).toBeNull();
   });
 
   it('puts the largest regression first and counts each direction', async () => {

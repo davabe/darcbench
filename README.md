@@ -231,6 +231,11 @@ include failed modules. See [strict checks](docs/OPERATIONS.md#strict-cli-checks
 for exit codes and prerequisites. For a deliberate comparison across
 inventories use `darcbench compare --scope cross-host <a> <b>`.
 
+To keep a series on one executable, pass `--expect-agent-sha256 "$AGENT_SHA256"`
+to both `doctor` and `run`. Use the executable digest from your verified
+package. A mismatch or unreadable image stops before planning, including
+with `--force`. See [how to check a build](docs/READING-A-REPORT.md#5-is-server-a-better-than-server-b).
+
 ## Profiles
 
 | Profile | Nominal duration | Purpose | Status |

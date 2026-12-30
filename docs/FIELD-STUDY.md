@@ -103,7 +103,11 @@ python3 -I field-study.py "${opts[@]}" --collect --output ../measurements
 
 The helper invokes `inspect`, `doctor` and, only with `--collect`, `run`
 and `verify --events`. Doctor and run both use
-`--profile standard --modules cpu.mixed,memory.bandwidth`. The agent writes
+`--profile standard --modules cpu.mixed,memory.bandwidth` and
+`--expect-agent-sha256` with the trusted executable digest. The helper
+checks the file independently, then requires the expected digest, target
+and release profile in both the preview and the signed result. Keep the
+helper and executable from the same package. The agent writes
 private state, logs, HTML, keys and results. This plan uses no workload
 storage, external endpoints, container runtimes or databases. New sessions
 require new output directories. There is no retry loop for a rejected,

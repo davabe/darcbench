@@ -234,8 +234,11 @@ The agent rereads the two original bundles, verifies each independently
 and constructs a temporary index for the pair. The persistent history
 cache does not decide comparability. The API uses the same-host policy.
 A different inventory or executable hash blocks a match. Missing executable
-evidence leaves identity unknown. CLI `compare --scope cross-host` can
-permit a different inventory. The example omits some side metadata.
+evidence leaves identity unknown. Each side includes `agent_build_hash`,
+the canonical `sha256:` digest claimed in its signed bundle, or `null`
+for absent or malformed claims. This field is available on the authenticated
+comparison, never in public capability discovery. CLI `compare --scope cross-host`
+can permit a different inventory. The example omits some side metadata.
 
 ```json
 {

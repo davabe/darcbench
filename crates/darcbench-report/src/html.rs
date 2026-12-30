@@ -713,6 +713,7 @@ pub fn render(bundle: &Bundle) -> String {
         <tr><th>Bundle schema</th><td>{schema}</td></tr>
         <tr><th>Event protocol</th><td>{proto}</td></tr>
         <tr><th>Scoring model</th><td>{model} (reference {reference})</td></tr>
+        <tr><th>Signed agent digest</th><td><code>{agent}</code></td></tr>
         <tr><th>Environment digest</th><td><code>{envd}</code></td></tr>
         <tr><th>Event stream digest</th><td><code>{evd}</code> over {ev} event(s)</td></tr>
         <tr><th>Signature</th><td>{sig}</td></tr>
@@ -721,6 +722,13 @@ pub fn render(bundle: &Bundle) -> String {
         proto = escape(&bundle.meta.protocol),
         model = escape(&bundle.scores.scoring_model),
         reference = escape(&bundle.scores.reference_profile),
+        agent = escape(
+            bundle
+                .meta
+                .reported_executable_hash()
+                .filter(|_| checked.signature_valid == Some(true))
+                .unwrap_or("unavailable")
+        ),
         envd = escape(&bundle.run.environment_digest),
         evd = escape(&bundle.run.events_digest),
         ev = bundle.run.event_count,
@@ -1922,9 +1930,16 @@ mod tests {
     fn signed_bundle_shows_the_key_id() {
         let key = crate::signing::AgentKey::generate().expect("keygen");
         let mut b = bundle();
+        let digest = format!("sha256:{}", "a".repeat(64));
+        b.meta.agent_build_hash = Some(digest.clone());
+        assert!(!render(&b).contains(&digest));
         b.sign(&key).expect("sign");
         let html = render(&b);
         assert!(html.contains(&key.key_id()));
         assert!(!html.contains("unsigned"));
+        assert!(html.contains(&digest));
+        let changed = format!("sha256:{}", "b".repeat(64));
+        b.meta.agent_build_hash = Some(changed.clone());
+        assert!(!render(&b).contains(&changed));
     }
 }

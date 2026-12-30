@@ -107,6 +107,9 @@ pub(crate) struct IndexedRun {
     pub(crate) scoring_model: String,
     pub(crate) agent_version: String,
     pub(crate) build_target: String,
+    /// Populated only from a freshly signature-checked bundle during pair
+    /// comparison. The local history cache cannot supply this claim.
+    pub(crate) agent_build_hash: Option<String>,
     /// Digest of the machine's performance-relevant inventory. Two runs that
     /// share it were taken on what looks like the same machine, which is the
     /// precondition for comparing them at all.
@@ -128,6 +131,7 @@ impl IndexedRun {
             "total_score": self.total_score,
             "total_is_standard": self.total_is_standard,
             "scoring_model": self.scoring_model,
+            "agent_build_hash": self.agent_build_hash,
             "result_state": self.result_state,
         })
     }
@@ -193,14 +197,6 @@ impl WebLatencyPair {
 pub(crate) enum ComparisonScope {
     SameHost,
     CrossHost,
-}
-
-fn executable_hash(hash: Option<&str>) -> Option<&str> {
-    hash.and_then(|h| h.strip_prefix("sha256:")).filter(|h| {
-        h.len() == 64
-            && h.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
 }
 
 /// The result of comparing two runs.
@@ -808,6 +804,7 @@ impl RunIndex {
         let mut problems = Vec::new();
         let mut unknown = Vec::new();
         let mut baseline_executable = None;
+        let mut candidate_executable = None;
         let mut baseline_paths = std::collections::BTreeMap::new();
         let mut web_latency = WebLatencyPair::default();
         for (side, id) in [("baseline", baseline), ("candidate", candidate)] {
@@ -821,17 +818,14 @@ impl RunIndex {
                     std::io::Error::other(format!("the {side} signature is invalid")).into(),
                 );
             }
-            match executable_hash(bundle.meta.agent_build_hash.as_deref()) {
-                None => unknown.push(format!("The {side} lacks a valid agent executable hash.")),
-                Some(hash) if side == "baseline" => baseline_executable = Some(hash.to_owned()),
-                Some(hash)
-                    if baseline_executable
-                        .as_deref()
-                        .is_some_and(|first| first != hash) =>
-                {
-                    problems.push("The signed agent executable hashes differ.".into())
-                }
-                Some(_) => {}
+            let executable = bundle.meta.reported_executable_hash().map(str::to_owned);
+            if executable.is_none() {
+                unknown.push(format!("The {side} lacks a valid agent executable hash."));
+            }
+            if side == "baseline" {
+                baseline_executable = executable;
+            } else {
+                candidate_executable = executable;
             }
             if validation.evidence.is_err()
                 || validation.recomputation_matched != Some(true)
@@ -901,6 +895,12 @@ impl RunIndex {
         }
         let mut comparison = pair.compare_scoped(baseline.as_str(), candidate.as_str(), scope)?;
         if let Some(view) = &mut comparison {
+            if matches!((&baseline_executable, &candidate_executable), (Some(a), Some(b)) if a != b)
+            {
+                problems.push("The signed agent executable hashes differ.".into());
+            }
+            view.baseline.agent_build_hash = baseline_executable;
+            view.candidate.agent_build_hash = candidate_executable;
             view.web_latency = web_latency;
             if !unknown.is_empty() {
                 view.comparable = false;
@@ -1570,6 +1570,7 @@ fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedRun> {
         total_is_standard: row.get(6)?,
         scoring_model: row.get(7)?,
         agent_version: row.get(8)?,
+        agent_build_hash: None,
         build_target: row.get(9)?,
         environment_digest: row.get(10)?,
         bundle_digest: row.get(11)?,
@@ -2186,20 +2187,36 @@ mod tests {
         let different = save(&mut other);
         other.meta.agent_build_hash = None;
         let legacy = save(&mut other);
+        other.meta.agent_build_hash = Some("sha256:invalid\nprivate data".into());
+        let malformed = save(&mut other);
         for scope in [ComparisonScope::SameHost, ComparisonScope::CrossHost] {
             let pair = |id| {
                 RunIndex::compare_saved_with_scope(&runs, &baseline, id, scope)
                     .unwrap()
                     .unwrap()
             };
-            assert!(pair(&different)
+            let changed = pair(&different);
+            assert!(changed
                 .incomparable_reasons
                 .iter()
                 .any(|r| r.contains("executable hashes differ")));
-            assert!(pair(&legacy)
-                .comparability_unknown_reasons
-                .iter()
-                .any(|r| r.contains("executable hash")));
+            assert_eq!(
+                changed.baseline.comparison_summary()["agent_build_hash"],
+                format!("sha256:{}", "a".repeat(64))
+            );
+            assert_eq!(
+                changed.candidate.comparison_summary()["agent_build_hash"],
+                format!("sha256:{}", "b".repeat(64))
+            );
+            for id in [&legacy, &malformed] {
+                let unknown = pair(id);
+                assert!(unknown
+                    .comparability_unknown_reasons
+                    .iter()
+                    .any(|r| r.contains("executable hash")));
+                assert!(unknown.candidate.comparison_summary()["agent_build_hash"].is_null());
+                assert!(!unknown.comparable);
+            }
         }
         let mut measured = b.modules[0].context["download_attempts"]["download.single"].clone();
         measured[0]["streams"][0]["ipv6"] = true.into();

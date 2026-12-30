@@ -45,13 +45,11 @@ pub struct BundleMeta {
     /// `None` when the executable cannot be read, for example when access
     /// to `/proc/self/exe` is restricted.
     ///
-    /// **Not a comparability key, deliberately.** Comparability still turns on
-    /// `agent_version` and `build_target`. A hash changes on every rebuild, so
-    /// keying on it would make two runs from a contributor's own working tree
-    /// incomparable with each other - true in the strictest sense, useless in
-    /// practice, and noise that would bury the gaps that matter. Once released
-    /// binaries are the norm rather than the exception, the hash is the stronger
-    /// key and this should be revisited.
+    /// Saved-run comparisons require matching executable hashes in addition
+    /// to compatible version, target and workload settings. Even linking the
+    /// same workload object into two builds can change measured throughput.
+    /// Missing or malformed claims leave executable identity unknown. Keep
+    /// the original field intact for signature and legacy bundle verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_build_hash: Option<String>,
 }
@@ -85,6 +83,19 @@ fn agent_build_hash() -> Option<String> {
 }
 
 impl BundleMeta {
+    /// Accept only the canonical digest spelling emitted by the agent.
+    /// Displaying this claim does not authenticate a release or its signer.
+    pub fn reported_executable_hash(&self) -> Option<&str> {
+        self.agent_build_hash.as_deref().filter(|hash| {
+            hash.strip_prefix("sha256:").is_some_and(|hex| {
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+        })
+    }
+
     pub fn new(agent_version: &str) -> Self {
         Self {
             schema: BUNDLE_SCHEMA_VERSION.to_string(),
@@ -1524,6 +1535,7 @@ mod tests {
             .clone()
             .expect("the test binary is readable, so a hash must be produced");
         assert!(hash.starts_with("sha256:"), "{hash}");
+        assert_eq!(meta.reported_executable_hash(), Some(hash.as_str()));
 
         // It must be the hash of *this* executable, not an arbitrary constant.
         let path = std::env::current_exe().expect("current_exe");
@@ -1550,6 +1562,26 @@ mod tests {
             .remove("agent_build_hash");
         let restored: BundleMeta = serde_json::from_value(value).expect("older bundle must parse");
         assert_eq!(restored.agent_build_hash, None);
+        assert_eq!(restored.reported_executable_hash(), None);
+    }
+
+    #[test]
+    fn malformed_or_unprefixed_claims_are_preserved_but_never_displayed() {
+        let mut meta = BundleMeta::new("0.1.0-test");
+        for value in [
+            "0".repeat(64),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}", "g".repeat(64)),
+            format!("sha256:{}", "0".repeat(63)),
+            format!("sha256:{}\n", "a".repeat(64)),
+        ] {
+            meta.agent_build_hash = Some(value.clone());
+            assert_eq!(meta.reported_executable_hash(), None);
+            assert_eq!(
+                serde_json::to_value(&meta).unwrap()["agent_build_hash"],
+                value
+            );
+        }
     }
 
     #[test]

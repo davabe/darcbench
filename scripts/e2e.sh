@@ -166,7 +166,22 @@ echo
 echo "CLI"
 try "required runs preserve exit status and disclose only fixed diagnostic labels" check_required_run
 try "--version" "$BIN" --version
-if "$BIN" doctor --json > "$STATE/doctor.json"; then
+AGENT_DIGEST=$(sha256sum < "$BIN" | cut -d' ' -f1)
+wrong_digest=$(printf '%064d' 0)
+# The unknown module also prevents work if the executable guard regresses.
+for action in doctor run; do
+  args=("$action" --expect-agent-sha256 "$wrong_digest" --modules unregistered.module)
+  if [ "$action" = run ]; then args+=(--force); fi
+  status=0
+  "$BIN" "${args[@]}" > "$STATE/wrong.out" 2>"$STATE/wrong.err" || status=$?
+  if [ "$status" = 1 ] && [ ! -e "$DARCBENCH_HOME" ] && [ ! -s "$STATE/wrong.out" ] &&
+      grep -q 'agent SHA-256 differs from --expect-agent-sha256' "$STATE/wrong.err"; then
+    ok "$action rejects a different executable before plan resolution"
+  else
+    bad "$action ignored or misreported the executable check"
+  fi
+done
+if "$BIN" doctor --expect-agent-sha256 "sha256:$AGENT_DIGEST" --json > "$STATE/doctor.json"; then
   ok "doctor --json exits 0"
 else
   status=$?
@@ -249,7 +264,7 @@ else:
 # --- full run --------------------------------------------------------------
 echo
 echo "Benchmark run"
-required_run "$STATE/run.json" "$BIN" run --profile quick --output "$STATE/extra.json" --json
+required_run "$STATE/run.json" "$BIN" run --expect-agent-sha256 "$AGENT_DIGEST" --profile quick --output "$STATE/extra.json" --json
 pycheck "the separate export is private and reproduces the signed result" "
 import os,json
 with open('$STATE/extra.json') as extra:
@@ -525,6 +540,7 @@ try "honest bundle verifies" "$BIN" verify "$RUN_DIR/bundle.json"
 pycheck "Quick verification and HTML agree on agent RSS endpoints, range and coverage" "
 import json
 log=json.load(open('$STATE/audit.json'))['event_log']
+assert json.load(open('$STATE/audit.json'))['agent_build_hash']=='sha256:$AGENT_DIGEST'
 summary=json.load(open('$RUN_DIR/bundle.json'))['telemetry']
 assert log['consistent'] and log['telemetry_recomputed']
 assert log['telemetry_ticks']==summary['samples']
@@ -749,6 +765,8 @@ meta=result['meta']
 with urllib.request.urlopen('$B/api/v1/meta',timeout=10) as response:
     api=json.load(response)
 assert meta['agent_build_hash']=='sha256:'+hashlib.sha256(binary.read_bytes()).hexdigest()
+assert all(doctor[k]==meta[k] for k in ('agent_build_hash','build_target','build_profile'))
+assert not {'agent_build_hash','build_target','build_profile'}.intersection(api)
 version=meta['agent_version']
 assert subprocess.check_output([binary,'--version'],text=True).strip()=='darcbench '+version
 assert version==doctor['agent_version']==api['agent_version']
@@ -1305,6 +1323,7 @@ for key in ('incomparable_reasons','comparability_unknown_reasons'):
 for side in ('baseline','candidate'):
     info=api[side]
     assert info==cli[side+'_info'] and info['run_id']==cli[side]
+    assert info['agent_build_hash']=='sha256:$AGENT_DIGEST' and info['agent_build_hash'] in text
     assert info['scoring_model'] in text and info['uncalibrated']
     assert info['result_state'] in ('partial','self_reported','custom'), info
 assert api['candidate']['result_state']=='custom' and api['candidate']['cycle_target_minutes']==2

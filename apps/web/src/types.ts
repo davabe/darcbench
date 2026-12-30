@@ -299,6 +299,8 @@ export interface RunListEntry {
 /** The `baseline` / `candidate` side of a comparison, as the agent reports it. */
 export interface ComparedRun {
   run_id: string;
+  /** Signed producer claim. Older agents may omit it. */
+  agent_build_hash?: string | null;
   profile: string;
   workload_profile: string | null;
   cycle_target_minutes: number | null;

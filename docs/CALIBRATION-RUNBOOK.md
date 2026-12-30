@@ -99,7 +99,7 @@ mkdir -m 700 -- "$ATTEMPT"
 cd -- "$ATTEMPT"
 agent=("$AGENT" --home "$ATTEMPT/state" --json)
 "${agent[@]}" inspect >inspect.json 2>inspect.stderr
-"${agent[@]}" doctor --profile deep >doctor.json 2>doctor.stderr
+"${agent[@]}" doctor --expect-agent-sha256 "$AGENT_SHA256" --profile deep >doctor.json 2>doctor.stderr
 ```
 
 Check the exit status and read both reports. Require a successful preflight
@@ -120,7 +120,7 @@ without starting a subsequent run.
 
 ```bash
 run_status=0
-"${agent[@]}" run --profile deep >result.json 2>run.stderr || run_status=$?
+"${agent[@]}" run --expect-agent-sha256 "$AGENT_SHA256" --profile deep >result.json 2>run.stderr || run_status=$?
 printf '%s\n' "$run_status" >run.status
 shopt -s nullglob
 runs=(state/runs/run_*)

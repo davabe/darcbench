@@ -320,6 +320,18 @@ td.alert {
  * rule below and the table still reads correctly - which is the test.
  */
 
+.executable-digest {
+  overflow-wrap: anywhere;
+}
+
+.executable-digest summary {
+  cursor: pointer;
+}
+
+.executable-digest code {
+  user-select: all;
+}
+
 .delta {
   display: inline-flex;
   gap: 0.45rem;

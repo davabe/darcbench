@@ -495,11 +495,21 @@ def measure(metric, module, context):
     }
 
 
+def check_build(meta, expected_hash, target):
+    require(meta.get("agent_build_hash") == f"sha256:{expected_hash}" and
+            meta.get("agent_version") == VERSION and meta.get("build_profile") == "release" and
+            meta.get("build_target") == target, "Unexpected agent build")
+
+
+def pinned_plan(args):
+    # Check inside each executing process, including after a path replacement
+    # between the preview and collection. Keep the independent file digest.
+    return [*PLAN, "--expect-agent-sha256", args.sha256]
+
+
 def analyse(bundle, doctor, expected_hash, target):
-    meta, run, scores = bundle["meta"], bundle["run"], bundle["scores"]
-    require(meta["agent_build_hash"] == f"sha256:{expected_hash}" and
-            meta["agent_version"] == VERSION and meta["build_profile"] == "release" and
-            meta["build_target"] == target, "Unexpected agent build")
+    run, scores = bundle["run"], bundle["scores"]
+    check_build(bundle["meta"], expected_hash, target)
     require(run["profile"] == "custom" and run["workload_profile"] == "standard"
             and run["state"] == "completed", "Run incomplete or wrong plan")
     require(scores["scoring_model"] == MODEL and scores["uncalibrated"] is True
@@ -593,7 +603,7 @@ def collect(args, folder, doctor, sensors, scope):
     directory = folder.parent / "state/runs"
     before = set(directory.glob("run_*"))
     try:
-        output = invoke(args.binary, folder, "run", PLAN, sensors)
+        output = invoke(args.binary, folder, "run", pinned_plan(args), sensors)
     finally:
         # Retain and verify terminal evidence even on cancellation or refusal.
         new = set(directory.glob("run_*")) - before
@@ -631,7 +641,8 @@ def study(args, report):
         print(f"Checking readiness for attempt {number}.", flush=True)
         require(digest(args.binary) == args.sha256, "Binary digest mismatch")
         inspection = invoke(args.binary, folder, "inspect")
-        doctor = invoke(args.binary, folder, "doctor", PLAN)
+        doctor = invoke(args.binary, folder, "doctor", pinned_plan(args))
+        check_build(doctor, args.sha256, args.target)
         scope = admit(inspection, doctor, baseline)
         if baseline is None:
             baseline = doctor
