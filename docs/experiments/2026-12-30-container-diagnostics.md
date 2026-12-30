@@ -75,6 +75,20 @@ beyond the shared budget and cancel at each stage. Confirm that an
 expired budget starts no new probe and that cancellation still retires
 the owned service.
 
+Exercise the two WordPress startup steps in separate attempts. After
+the agent checks the service limits, stop the selected disposable
+container at the first in-service probe. Verify its owner and pinned
+image before each intervention. Both containers exited with status
+137 and a false memory-kill flag. The recording distinguished database
+startup from web startup.
+
+In a third attempt, constrain only the disposable MariaDB container
+to 16 MiB during initialization. Docker recorded a memory kill and
+reported exit 1. The agent preserved both facts. All three attempts
+produced zero metrics and consistent failure recordings. No service
+logs were requested. The positive memory flag in the controlled run
+cannot establish the cause of the earlier uninstrumented exit.
+
 ## Partial work
 
 - Stop Valkey after both GET phases, immediately before SET. The

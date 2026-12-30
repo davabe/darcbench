@@ -1296,7 +1296,8 @@ mod tests {
             });
             let text = error.to_string();
             assert!(matches!(error, ModuleError::Precondition(_)));
-            assert!(text.contains(step) && text.contains("exited (1) after 43s"));
+            assert!(text.contains(step) && text.contains("stopped after 43s"));
+            assert!(text.contains("Engine status exited (1)"));
             assert!(!text.contains("private-marker"));
             assert!(matches!(
                 setup_error(step)(ContainerError::Exec {

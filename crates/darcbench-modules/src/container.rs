@@ -661,7 +661,7 @@ pub enum ContainerError {
         log: String,
     },
     #[error(
-        "the container exited during startup with status {status} after {}s. Check the engine and resource limits locally",
+        "the container stopped after {}s before it was ready. Engine status {status}. Check local resource limits",
         .waited.as_secs()
     )]
     Exited {
@@ -1879,7 +1879,7 @@ impl<'a> Sandbox<'a> {
             if let Some(mut status) = self.exited_status(timeout) {
                 if let Some(time) = remaining(PROBE_TIMEOUT) {
                     if self.oom_killed(time) {
-                        status.push_str(", engine reported an out-of-memory kill");
+                        status.push_str(" with a confirmed out-of-memory kill");
                     }
                 }
                 self.runtime.admit_work()?;
