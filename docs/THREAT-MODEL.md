@@ -195,6 +195,9 @@ the exception for writing under a server configuration directory.
   The command checks for existing managed files, backups and references.
   It locks the state and configuration directories, writes a recovery
   receipt before moving any original aside and records the backup digest.
+  A gap in the reference scan prevents replacement of an existing file.
+  Status and rollback use the same file checks. Status reports changes
+  to either file without disclosing its contents or modifying the files.
 - The generated prefix is a normalised absolute path with a trailing slash
   and a restricted alphabet. For a non-root prefix the snippet redirects
   the directory URL without its slash using HTTP 308. The proxy removes the

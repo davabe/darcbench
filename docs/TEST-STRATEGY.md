@@ -156,6 +156,9 @@ fail.
 | Event streaming under pressure | Measure slow clients over longer disconnections |
 | Unit coverage includes test code | Measure release workflows separately before setting a coverage threshold |
 
+See the [isolated proxy rehearsal](experiments/2026-12-30-proxy.md)
+for the separate Nginx and Apache configuration checks.
+
 ## Rust unit coverage
 
 Use a Linux development environment with the pinned toolchain and the

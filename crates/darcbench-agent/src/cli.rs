@@ -173,7 +173,7 @@ pub(crate) enum ProxyCommand {
         server: String,
     },
 
-    /// Report whether a DARCBench proxy configuration is installed.
+    /// Check the staged snippet and backup against their receipt. Use verify for live syntax.
     Status,
 }
 

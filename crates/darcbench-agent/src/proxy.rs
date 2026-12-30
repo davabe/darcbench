@@ -111,6 +111,9 @@ use sha2::{Digest, Sha256};
 use crate::cli::{noteln, outln, Cli, Style};
 use crate::config::{self, StatePath};
 
+mod inspection;
+use inspection::{Backup, Files, Snippet};
+
 /// The receipt, under the state directory, that makes rollback possible.
 const RECEIPT_FILE: &str = "proxy.json";
 
@@ -610,15 +613,7 @@ pub(crate) fn apply(
     }
 
     let target = layout.target();
-    // An incomplete search is no reason to refuse here. The file is new, so
-    // staging it cannot break an include that works today.
-    if let Reference::Found(reference) = find_reference(&target) {
-        anyhow::bail!(
-            "{reference} already names {}. Remove the include before staging a snippet",
-            target.display()
-        );
-    }
-    let original = read_regular(&target, MAX_CONFIG_BYTES)?;
+    let original = original_to_stage(&target)?;
     anyhow::ensure!(
         !original
             .as_deref()
@@ -864,7 +859,7 @@ pub(crate) fn status(cli: &Cli, style: &Style, state_dir: &Path) -> Result<i32> 
                     serde_json::json!({ "kind": "proxy-status", "installed": false })
                 );
             } else {
-                outln!("No DARCBench proxy configuration is installed.");
+                outln!("No proxy receipt exists in this state directory.");
             }
             Ok(0)
         }
@@ -873,14 +868,33 @@ pub(crate) fn status(cli: &Cli, style: &Style, state_dir: &Path) -> Result<i32> 
             // it by hand should be told the receipt is stale, not told the
             // configuration is present.
             let layout = receipt.layout()?;
-            let present = read_regular(&layout.target(), MAX_CONFIG_BYTES)?.is_some();
+            let _state = lock_directory(state_dir)?;
+            anyhow::ensure!(
+                read_receipt(&receipt_file)?.as_ref() == Some(&receipt),
+                "proxy receipt changed during the status check"
+            );
+            let _config = if is_missing(layout.config_root())? {
+                None
+            } else {
+                Some(lock_directory(layout.config_root())?)
+            };
+            let body = render(
+                layout,
+                receipt.port,
+                &receipt.location,
+                receipt.agent_version.as_deref(),
+            );
+            let files = Files::read(&receipt, &layout.target(), &body)?;
             if cli.json {
                 outln!(
                     "{}",
                     serde_json::json!({
                         "kind": "proxy-status",
                         "installed": true,
-                        "file_present": present,
+                        "file_present": files.snippet != Snippet::Missing,
+                        "snippet_status": files.snippet,
+                        "backup_status": files.backup,
+                        "matches_receipt": files.matches_receipt(),
                         "receipt": receipt,
                     })
                 );
@@ -891,17 +905,20 @@ pub(crate) fn status(cli: &Cli, style: &Style, state_dir: &Path) -> Result<i32> 
                 outln!("  Prefix    {}", receipt.location);
                 outln!("  Agent     127.0.0.1:{}", receipt.port);
                 outln!("  Written   {}", receipt.written_at);
-                if !present {
+                outln!("  Snippet   {}", files.snippet_message());
+                outln!("  Backup    {}", files.backup_message());
+                if !files.matches_receipt() {
                     outln!(
                         "{}",
-                        style.yellow(
-                            "  The file is gone. Something removed it outside DARCBench; \
-                             `proxy rollback --confirm` will clear the receipt."
-                        )
+                        style.yellow("  Review the files and receipt before making changes.")
                     );
                 }
+                outln!(
+                    "  Check the live configuration separately with `proxy verify --server {}`.",
+                    receipt.server
+                );
             }
-            Ok(if present { 0 } else { 2 })
+            Ok(if files.matches_receipt() { 0 } else { 2 })
         }
     }
 }
@@ -1030,33 +1047,24 @@ fn undo_files(receipt_file: &Path, receipt: &Receipt, target: &Path, body: &str)
         read_receipt(receipt_file)?.as_ref() == Some(receipt),
         "proxy receipt changed before rollback"
     );
-    let current = read_regular(target, MAX_CONFIG_BYTES)?;
-    let backup = backup_path(target);
-    let saved = read_regular(&backup, MAX_CONFIG_BYTES)?;
-    // A crash can leave just the receipt, before the initial move or after
-    // restoration. The digest proves the original is already back in place.
-    let restored = saved.is_none()
-        && receipt.backup_sha256.is_some()
-        && current.as_deref().map(fingerprint) == receipt.backup_sha256;
-    if !restored {
+    let files = Files::read(receipt, target, body)?;
+    if files.snippet != Snippet::OriginalRestored {
+        let backup = backup_path(target);
         anyhow::ensure!(
-            current
-                .as_deref()
-                .is_none_or(|bytes| bytes == body.as_bytes()),
+            files.snippet != Snippet::Modified,
             "the snippet {} was modified. Preserve it and inspect the receipt before retrying",
             target.display()
         );
         anyhow::ensure!(
-            receipt.backup.is_some() == saved.is_some()
-                && saved.as_deref().map(fingerprint) == receipt.backup_sha256,
+            files.backup_ok(),
             "cannot verify the original backup at {}. Review it manually. The receipt was retained",
             backup.display()
         );
-        if current.is_some() {
+        if files.snippet == Snippet::Matches {
             std::fs::remove_file(target)
                 .with_context(|| format!("could not remove {}", target.display()))?;
         }
-        if saved.is_some() {
+        if files.backup == Backup::Verified {
             move_aside(&backup, target)?;
         }
     }
@@ -1072,6 +1080,24 @@ enum Reference {
     Absent,
     /// Something could not be read. That is not evidence of absence.
     Unknown(String),
+}
+
+fn original_to_stage(target: &Path) -> Result<Option<Vec<u8>>> {
+    let original = read_regular(target, MAX_CONFIG_BYTES)?;
+    match find_reference(target) {
+        Reference::Found(reference) => anyhow::bail!(
+            "{reference} already names {}. Remove the include before staging a snippet",
+            target.display()
+        ),
+        // An existing operator file could be in use. Never move it out
+        // of the way on the strength of a partial search.
+        Reference::Unknown(place) if original.is_some() => anyhow::bail!(
+            "Cannot rule out a reference to {}. The first gap was {place}. \
+             Review the configuration before replacing the existing file",
+            target.display()
+        ),
+        Reference::Absent | Reference::Unknown(_) => Ok(original),
+    }
 }
 
 /// Finds a configuration file that still names `snippet`, if one does.
@@ -1185,13 +1211,30 @@ fn find_reference(snippet: &Path) -> Reference {
                 continue;
             }
             // Bytes, not text. One Latin-1 comment must not hide a live include.
-            let body = match std::fs::read(&path) {
-                Ok(body) => body,
+            // Bound the actual read too. A file may grow after metadata
+            // collection. Unlike a managed file, a config can be a symlink.
+            let mut body = Vec::new();
+            match File::options()
+                .read(true)
+                .custom_flags(OFlags::NONBLOCK.bits() as i32)
+                .open(&path)
+                .and_then(|file| {
+                    let opened = file.metadata()?;
+                    if !opened.is_file() || identity(&opened) != identity(&meta) {
+                        return Err(std::io::Error::other("changed during scan"));
+                    }
+                    file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut body)
+                }) {
+                Ok(_) if body.len() as u64 > MAX_CONFIG_BYTES => {
+                    skip(&path, "too large");
+                    continue;
+                }
+                Ok(_) => {}
                 Err(error) => {
                     skip(&path, &error.to_string());
                     continue;
                 }
-            };
+            }
             for (index, line) in body.split(|byte| *byte == b'\n').enumerate() {
                 if line.windows(needle.len()).any(|part| part == needle) {
                     return Reference::Found(format!("{}:{}", path.display(), index + 1));
@@ -1661,6 +1704,139 @@ mod tests {
         undo_files(&path, &receipt, &target, "ours").unwrap();
         assert!(!target.exists());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn status_separates_snippet_changes_from_backup_problems() {
+        let original = "the operator's file";
+        for (existing, snippet, backup, expected_file, expected_backup, matches) in [
+            (
+                false,
+                Some("ours"),
+                None,
+                Snippet::Matches,
+                Backup::NotRequired,
+                true,
+            ),
+            (
+                false,
+                None,
+                None,
+                Snippet::Missing,
+                Backup::NotRequired,
+                false,
+            ),
+            (
+                false,
+                Some("ours"),
+                Some("other"),
+                Snippet::Matches,
+                Backup::Unexpected,
+                false,
+            ),
+            (
+                true,
+                Some("ours"),
+                Some(original),
+                Snippet::Matches,
+                Backup::Verified,
+                true,
+            ),
+            (
+                true,
+                Some("edited"),
+                Some(original),
+                Snippet::Modified,
+                Backup::Verified,
+                false,
+            ),
+            (
+                true,
+                None,
+                Some(original),
+                Snippet::Missing,
+                Backup::Verified,
+                false,
+            ),
+            (
+                true,
+                Some("ours"),
+                None,
+                Snippet::Matches,
+                Backup::Missing,
+                false,
+            ),
+            (
+                true,
+                Some("ours"),
+                Some("edited"),
+                Snippet::Matches,
+                Backup::Modified,
+                false,
+            ),
+            (
+                true,
+                Some(original),
+                None,
+                Snippet::OriginalRestored,
+                Backup::Restored,
+                false,
+            ),
+        ] {
+            let dir = tempdir();
+            let path = dir.join("snippet");
+            let copy = backup_path(&path);
+            if let Some(body) = snippet {
+                write_config(&path, body).unwrap();
+            }
+            if let Some(body) = backup {
+                write_config(&copy, body).unwrap();
+            }
+            let receipt = sample_receipt(existing);
+            let files = Files::read(&receipt, &path, "ours").unwrap();
+            assert_eq!(files.snippet, expected_file);
+            assert_eq!(files.backup, expected_backup);
+            assert_eq!(files.matches_receipt(), matches);
+            assert!(!files.snippet_message().is_empty());
+            assert!(!files.backup_message().is_empty());
+            assert_eq!(std::fs::read_to_string(path).ok().as_deref(), snippet);
+            assert_eq!(std::fs::read_to_string(copy).ok().as_deref(), backup);
+        }
+    }
+
+    #[test]
+    fn status_never_calls_a_legacy_backup_verified() {
+        let dir = tempdir();
+        let path = dir.join("snippet");
+        write_config(&path, "ours").unwrap();
+        write_config(&backup_path(&path), "the operator's file").unwrap();
+        let mut receipt = sample_receipt(true);
+        receipt.agent_version = None;
+        receipt.backup_sha256 = None;
+        let files = Files::read(&receipt, &path, "ours").unwrap();
+        assert_eq!(files.backup, Backup::Unverified);
+        assert!(!files.matches_receipt());
+    }
+
+    #[test]
+    fn do_not_displace_an_existing_file_after_a_partial_reference_search() {
+        let dir = tempdir();
+        let target = dir.join("snippet");
+        let other = dir.join("large.conf");
+        File::create(&other)
+            .unwrap()
+            .set_len(MAX_CONFIG_BYTES + 1)
+            .unwrap();
+        assert!(matches!(find_reference(&target), Reference::Unknown(_)));
+        assert_eq!(original_to_stage(&target).unwrap(), None);
+        write_config(&target, "original").unwrap();
+        assert!(original_to_stage(&target).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        assert!(!backup_path(&target).exists());
+        std::fs::write(&other, "include snippet;").unwrap();
+        assert!(original_to_stage(&target).is_err());
+        std::fs::remove_file(other).unwrap();
+        assert_eq!(original_to_stage(&target).unwrap().unwrap(), b"original");
     }
 
     #[test]
