@@ -7,7 +7,6 @@ make different executables comparable or establish a hardware result.
 """
 
 import argparse
-from datetime import datetime
 import json
 import math
 from pathlib import Path
@@ -17,8 +16,9 @@ import subprocess
 import sys
 
 SCRIPTS = Path(__file__).resolve().parent
-field = runpy.run_path(str(SCRIPTS / "field-study.py"))
 offline = runpy.run_path(str(SCRIPTS / "calibration.py"))
+replay = offline["replay"]
+field = replay["kit"]
 PROFILE = [{"id": "cpu.mixed", "version": "4.0.0"}]
 UNITS = {f"{kernel}.{shape}": unit for kernel, unit in (
     ("crypto_sha256", "MiB/s"), ("compress_deflate", "MiB/s"),
@@ -149,15 +149,15 @@ def study(folders, baseline, candidate, load):
             ids = {checked["digest"], run["events_digest"], run["run_id"]}
             require(all(ids) and len(ids) == 3 and seen.isdisjoint(ids), "Repeated run or evidence")
             seen.update(ids)
-            start, end = (datetime.fromisoformat(run[k]) for k in ("started_at", "finished_at"))
-            require(start.tzinfo and end.tzinfo and start < end and (previous is None or previous < start),
+            start, end = (replay["utc_ns"](run[k]) for k in ("started_at", "finished_at"))
+            require(start < end and (previous is None or previous < start),
                     "Run times overlap or are out of order")
             metrics.append(item)
             signals = {k: bundle["telemetry"].get(k) for k in (
                 "samples", "cpu_temp_c_max", "cpu_critical_margin_c_min", "cpu_steal_pct_max",
                 "cpu_external_busy_pct_max", "swap_used_bytes_max",
             )}
-            signals["gap_s"] = (start - previous).total_seconds() if previous else None
+            signals["gap_s"] = (start - previous) / replay["SECOND"] if previous is not None else None
             telemetry.append(signals)
             previous = end
         except Refusal as error:
@@ -204,9 +204,7 @@ def main():
 
         def load(folder):
             require(field["digest"](agent) == args.sha256, "Verifier SHA-256 mismatch")
-            require((folder / "bundle.json").stat().st_size <= 16 << 20 and
-                    (folder / "events.ndjson").stat().st_size <= 32 << 20, "Oversized study evidence")
-            return offline["verify"](agent, folder)
+            return offline["verify"](agent, folder, args.sha256, bundle_mib=16, events_mib=32)
 
         report = study(args.directories, args.baseline, args.candidate, load)
         report["verifier_sha256"] = args.sha256

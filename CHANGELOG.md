@@ -76,6 +76,10 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
   and checks the order, measurements and summary in the unsigned report.
   The [terminal review](docs/FIELD-STUDY.md#review-sensitivity-in-a-terminal)
   identifies medians sensitive to a single observation.
+- The packaged `check-reference.py` flags conflicts with DARC-REF-1 before
+  a Deep run. The [offline campaign review](docs/CALIBRATION-RUNBOOK.md)
+  checks recorded scratch and worker placement, preserves nanosecond rest
+  boundaries and shows sensitivity to individual runs and hosts.
 - A [standalone Linux experiment](docs/experiments/2026-12-28-json-timing.md)
   compares elapsed and thread CPU time for fixed batches of JSON work.
   It reports clock overruns in nanoseconds and parts per million while

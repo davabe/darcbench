@@ -19,6 +19,10 @@ total, calibrate the scoring model or qualify a public result. For official
 reference qualification see `docs/CALIBRATION-RUNBOOK.md` in the same source
 revision. The model remains `dbs/0.3.0-dev` and uncalibrated.
 
+The separate `check-reference.py` tool in the package screens a redacted
+inspection for the much narrower DARC-REF-1 campaign. A dedicated physical
+host outside that specification can still contribute to this field study.
+
 ## Candidate boundaries
 
 0.3.0-rc.1 requires package, die or CPU thermal-zone telemetry. 0.3.0-rc.2

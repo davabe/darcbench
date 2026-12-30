@@ -3,17 +3,23 @@
 
 import argparse
 import csv
-from datetime import datetime, timedelta
-import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
+import runpy
 from statistics import mean, median, stdev
 import subprocess
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+replay = runpy.run_path(str(Path(__file__).with_name("verify-field-study.py")))
+reference = runpy.run_path(str(Path(__file__).with_name("check-reference.py")))
+EVIDENCE_ERRORS = (
+    replay["kit"]["Stop"], ValueError, ArithmeticError, TypeError, AttributeError,
+    KeyError, IndexError, OSError, RuntimeError, subprocess.SubprocessError,
+)
+REST = 30 * 60 * replay["SECOND"]
 VERSION = "0.3.0-rc.3"
 MODEL = "dbs/0.3.0-dev"
 VALIDATOR = "dbv/0.4.0"
@@ -28,9 +34,19 @@ incomplete_modules unattempted_modules
 """.split()
 
 
+class Refusal(ValueError):
+    """Fixed diagnostics that can be shown without exposing private paths or data."""
+
+
 def require(condition, reason):
     if not condition:
-        raise ValueError(reason)
+        raise Refusal(reason)
+
+
+def eligibility(hosts, vendors):
+    require(hosts.keys() == vendors.keys() and len(hosts) >= 3 and len(set(vendors.values())) >= 2,
+            "need 3+ hosts and 2+ vendors")
+    require(all(len(runs) == REPEATS for runs in hosts.values()), "need exactly ten runs per host")
 
 
 def contracts():
@@ -64,23 +80,17 @@ def manifest(path):
                     and folder.is_dir() and folder not in seen, "invalid or duplicate directory")
             seen.add(folder)
             hosts.setdefault(host, []).append(folder)
-    require(len(hosts) >= 3 and len(set(vendors.values())) >= 2, "need 3+ hosts and 2+ vendors")
-    require(all(len(runs) == REPEATS for runs in hosts.values()), "need exactly ten runs per host")
+    eligibility(hosts, vendors)
     return hosts, vendors
 
 
-def verify(agent, folder):
-    # The bytes analysed below must be the same ones the agent verified.
-    source, events = folder / "bundle.json", folder / "events.ndjson"
-    for file in (source, events):
-        require(file.is_file() and not file.is_symlink(), "missing or linked run artifact")
-    raw = source.read_bytes()
-    with tempfile.TemporaryDirectory() as tmp:
-        snapshot = Path(tmp) / "bundle.json"
-        snapshot.write_bytes(raw)
-        command = [agent, "--json", "verify", snapshot, "--events", events]
-        result = subprocess.run(command, check=True, capture_output=True, timeout=120)
-    return json.loads(raw), json.loads(result.stdout)
+def verify(agent, folder, sha256, bundle_mib=64, events_mib=64):
+    files = {
+        "bundle.json": replay["read"](folder / "bundle.json", bundle_mib * replay["MIB"]),
+        "events.ndjson": replay["read"](folder / "events.ndjson", events_mib * replay["MIB"]),
+    }
+    result = replay["verify"](agent, sha256, files)
+    return replay["decode"](files["bundle.json"]), result
 
 
 def measurements(bundle, checked, sha256, versions, catalog, points):
@@ -97,7 +107,8 @@ def measurements(bundle, checked, sha256, versions, catalog, points):
     meta, run, scores = bundle["meta"], bundle["run"], bundle["scores"]
     require(meta["agent_version"] == VERSION and meta["build_profile"] == "release"
             and meta["build_target"] == "x86_64-unknown-linux-musl"
-            and meta["agent_build_hash"] == "sha256:" + sha256, "unexpected release build")
+            and meta["agent_build_hash"] == checked["agent_build_hash"] == "sha256:" + sha256,
+            "unexpected release build")
     require(bundle["environment"]["platform"]["scope"] == "bare_metal", "wrong execution scope")
     require(run["profile"] == run["workload_profile"] == "deep" and run["state"] == "completed"
             and not run.get("comparability_not_recorded") and not run.get("stopped_because")
@@ -107,6 +118,9 @@ def measurements(bundle, checked, sha256, versions, catalog, points):
     require(run["modules"] == [m["module"] for m in bundle["modules"]]
             and len(run["modules"]) == len(versions)
             and {m["id"]: m["version"] for m in run["modules"]} == versions, "wrong workloads")
+    screening = reference["screen"](bundle["environment"], bundle["modules"])
+    require(not screening["conflicts"],
+            "reference mismatch in " + ", ".join(screening["conflicts"]))
     fingerprints, values, units, measured = {}, {}, {}, set()
     for module in bundle["modules"]:
         name = module["module"]["id"]
@@ -127,34 +141,58 @@ def measurements(bundle, checked, sha256, versions, catalog, points):
     require(values.keys() == points.keys(), "missing reference metrics")
     require(evidence["sampled_metrics"] + evidence["summary_only_metrics"] == len(measured),
             "metric coverage mismatch")
-    return fingerprints, values, units, measured
+    return fingerprints, values, units, measured, screening
 
 
 def cv(values):
     return stdev(values) / mean(values)
 
 
+def sensitivity(series):
+    """Exact median bounds. Preserve all original readings for the primary estimate."""
+    centers = sorted(median(row) for row in series.values())
+    # With ten ordered values, deleting one leaves either the fifth or
+    # sixth as the median. The outer median is monotone in each input.
+    ordered = [sorted(row) for row in series.values()]
+    mid = REPEATS // 2
+    return {
+        "omit_one_run_per_host": [median(row[i] for row in ordered) for i in (mid - 1, mid)],
+        "omit_one_host": [median(centers[:-1]), median(centers[1:])],
+        "late_over_early": {host: median(row[mid:]) / median(row[:mid]) for host, row in series.items()},
+    }
+
+
 def analyse(hosts, vendors, sha256, load):
+    eligibility(hosts, vendors)
     versions, catalog, points = contracts()
+    review = {}
     seen, fingerprints, series, coverage, units = set(), {}, {}, {}, {}
     for host, folders in sorted(hosts.items()):
         series[host] = {key: [] for key in points}
         previous, environment = None, None
+        review[host] = counts = {"unconfirmed": {}, "runs_with_guard_gaps": 0,
+                                 "runs_reporting_md_mismatches": 0}
+        rests = []
         for index, folder in enumerate(folders, 1):
             try:
                 bundle, result = load(folder)
-                facts, values, labels, measured = measurements(
+                facts, values, labels, measured, screening = measurements(
                     bundle, result, sha256, versions, catalog, points)
                 run = bundle["run"]
                 ids = {result["digest"], run["run_id"], run["events_digest"]}
                 require(all(ids) and len(ids) == 3 and not seen.intersection(ids),
                         "duplicate run or digest")
                 seen.update(ids)
-                start, finish = (datetime.fromisoformat(run[k]) for k in ("started_at", "finished_at"))
-                require(start.tzinfo and finish.tzinfo and start < finish and
-                        (previous is None or start - previous >= timedelta(minutes=30)),
+                start, finish = (replay["utc_ns"](run[k]) for k in ("started_at", "finished_at"))
+                require(start < finish and (previous is None or start - previous >= REST),
                         "invalid timestamps, run order or idle gap")
+                if previous is not None:
+                    rests.append(start - previous)
                 previous = finish
+                counts["runs_with_guard_gaps"] += int(bool(run.get("guards_not_enforced")))
+                counts["runs_reporting_md_mismatches"] += int(screening["md_mismatch_reported"])
+                for key in screening["unconfirmed"]:
+                    counts["unconfirmed"][key] = counts["unconfirmed"].get(key, 0) + 1
                 require(run["environment_digest"]
                         and (environment is None or environment == run["environment_digest"]),
                         "environment changed on host")
@@ -167,8 +205,11 @@ def analyse(hosts, vendors, sha256, load):
                     series[host][key].append(value)
                 for key in measured:
                     coverage[key] = coverage.get(key, 0) + 1
-            except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
-                raise ValueError(f"{host}, run {index}: {error}") from error
+            except Refusal as error:
+                raise Refusal(f"{host}, run {index}: {error}") from None
+            except EVIDENCE_ERRORS:
+                raise Refusal(f"{host}, run {index}: malformed or unverified evidence") from None
+        counts["shortest_recorded_rest_seconds"] = min(rests) // replay["SECOND"]
 
     rows, rejected = {}, []
     for key in sorted(points):
@@ -180,11 +221,13 @@ def analyse(hosts, vendors, sha256, load):
             "unit": units[key], "host_medians": medians,
             "within_host_cv": {h: cv(data[key]) for h, data in series.items()},
             "between_host_cv": variation, "median_of_medians": median(medians.values()),
+            "sensitivity": sensitivity({h: data[key] for h, data in series.items()}),
             "passes_cv": variation <= LIMIT, "diagnostic": points[key]["category"] == "network",
         }
     return {
         "manual_review_required": True, "agent_sha256": sha256, "model": MODEL, "validator": VALIDATOR,
         "vendors_by_host": vendors, "runs": len(hosts) * REPEATS, "cv_limit": LIMIT,
+        "reference_review_by_host": review,
         "different_fingerprints_across_hosts": sorted(
             k for k in versions if len({facts[k] for facts in fingerprints.values()}) > 1),
         "coverage": {key: coverage.get(key, 0) for key in sorted(catalog)},
@@ -198,15 +241,18 @@ def main():
     parser.add_argument("--agent", type=Path, required=True)
     parser.add_argument("--sha256", required=True, help="trusted release executable digest")
     args = parser.parse_args()
+    os.umask(0o077)
     try:
         hosts, vendors = manifest(args.manifest)
         agent = args.agent.resolve(strict=True)
-        require(hashlib.sha256(agent.read_bytes()).hexdigest() == args.sha256, "agent hash mismatch")
-        report = analyse(hosts, vendors, args.sha256, lambda folder: verify(agent, folder))
+        require(replay["kit"]["digest"](agent) == args.sha256, "agent hash mismatch")
+        report = analyse(hosts, vendors, args.sha256, lambda folder: verify(agent, folder, args.sha256))
         print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
         return 1 if report["rejected_by_cv"] else 0
-    except (csv.Error, OSError, ValueError, TypeError, KeyError, ArithmeticError) as error:
+    except Refusal as error:
         parser.error(str(error))
+    except (csv.Error, *EVIDENCE_ERRORS):
+        parser.error("Cannot read the campaign or produce a finite report")
 
 
 if __name__ == "__main__":

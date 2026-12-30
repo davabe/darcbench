@@ -44,6 +44,30 @@ the evidence and its limits. A valid layout outside this subset can
 still be unresolved. Hold affected anchors for review. Do not replace
 the target with one disk or infer a binding from an inventory label.
 
+### Quick inventory check
+
+The packaged [check-reference.py](../scripts/check-reference.py) reads one
+redacted `--json inspect` result without starting a benchmark, contacting a
+measurement service or collecting extra data. Use a trusted kit. From its
+directory, run the following as a regular user.
+
+```bash
+set -eo pipefail
+./darcbench --json inspect | python3 -I check-reference.py
+```
+
+For an existing inspection, use `python3 -I check-reference.py --json inspect.json`.
+Both formats use fixed check labels. Exit 1 identifies observed mismatches.
+Exit 2 means the input could not be screened. Exit 0 means no recorded
+mismatch was found. **Every case still requires manual review.** Resolve
+all unconfirmed conditions before running Deep. Neither a redacted,
+unsigned inventory nor a machine name establishes eligibility. The screen
+checks the visible CPU allocation, the governor of one observed CPU,
+the system classification, OS and visible Linux MD activity. A positive
+MD mismatch count warrants a separate review. Only the signed storage
+observation can connect the workload's open file to a mount and its
+backing slots. Confirm the physical devices independently.
+
 ## 2. Provisioning review
 
 Only use a dedicated test environment, isolated from customer services.
@@ -201,9 +225,9 @@ Provide exactly ten rows per host for at least three hosts and at least
 two vendors. Predeclare any expansion beyond three hosts. Every included
 host has equal weight. Keep extra runs for a separately declared analysis.
 Use the same trusted executable and SHA-256 as in §3. The script checks
-the digest before invoking only `verify --events`. It takes a temporary
-private copy of each bundle for verification, so keep the temporary
-directory on approved storage.
+the digest before each invocation of `verify --events`. It uses private
+copies of both files, a fresh home and a 64 MiB screening limit per file.
+Keep the temporary directory on approved storage.
 
 ```bash
 umask 077
@@ -226,12 +250,35 @@ intervals below 30 minutes, within-host changes in environment digest
 or workload fingerprint, and missing, duplicate, nonpositive or
 inconsistently labelled anchor measurements.
 
+Each verified recording is screened again. A reported platform,
+service risk, CPU or OS conflict stops the batch. The two workloads must
+use 16 workers each. The storage observation must show ext4, `relatime`
+and a two-member RAID1 with metadata 1.2 on distinct NVMe slots matched
+to the inventory. A valid single-disk result cannot pass this check.
+`reference_review_by_host` counts unconfirmed conditions, runs reporting
+an MD mismatch and runs with guard limitations. The last count includes
+the expected suspension of load checks for container workloads. Inspect
+the original messages. The shortest observed rest is rounded down to
+seconds for display only. Admission compares all signed timestamp digits.
+
 The report counts coverage for all 91 catalogued metrics. It takes each
 verified run's `value` for the 80 current anchors, including two diagnostic
 downloads. It reports host medians, within-host sample CVs, the median of
 host medians and their sample CV as a fraction. Only the between-host CV
 is tested against `0.05`. An absent unanchored diagnostic remains visible
 in coverage. A median reported for a rejected anchor is for investigation.
+
+Every anchor also has three descriptive sensitivity checks. The primary
+estimate and CV use all ten observations per host regardless of these results.
+
+| Field inside `sensitivity` | Interpretation |
+| --- | --- |
+| `omit_one_run_per_host` | Minimum and maximum candidate median after dropping any one reading independently from each host. The remaining nine have the original fifth or sixth ordered reading as their median. |
+| `omit_one_host` | Range of candidate medians after leaving out each host in turn. A smaller campaign cannot replace the declared one. |
+| `late_over_early` | Median of the last five values divided by the median of the first five for each host. A ratio above one means higher raw values, including for latency. |
+
+These ranges describe the recorded data. They carry no confidence level
+and cannot justify removing an observation.
 
 **Manual review remains mandatory.** Confirm the host and vendor mapping,
 hardware, privileges, approved build provenance, working conditions,

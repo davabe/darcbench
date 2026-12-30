@@ -24,7 +24,7 @@ def check(agent, commit):
         package.mkdir(mode=0o700)
         digest = hashlib.sha256(agent.read_bytes()).hexdigest()
         shutil.copy(agent, package / "darcbench")
-        for name in ("field-study.py", "study-field-timing.py", "verify-field-study.py"):
+        for name in ("field-study.py", "study-field-timing.py", "verify-field-study.py", "check-reference.py"):
             shutil.copy(agent.with_name(name), package)
         result = subprocess.run(
             [sys.executable, "-I", "field-study.py", "--commit", commit, "--sha256", digest,
@@ -62,8 +62,19 @@ def check(agent, commit):
                 "Unexpected field plan or failed admission")
         inspection = json.loads((attempt / "inspect.json").read_bytes())
         require(inspection["redacted"] is True, "Expected redacted inspection")
+        screen = subprocess.run(
+            [sys.executable, "-I", "check-reference.py", "--json"],
+            input=(attempt / "inspect.json").read_bytes(), cwd=package, timeout=30, capture_output=True,
+        )
+        require(screen.returncode in (0, 1) and not screen.stderr, "Packaged reference check failed")
+        findings = json.loads(screen.stdout)
+        require(findings["manual_review_required"] is True and findings["inspection_signed"] is False
+                and findings["scratch_binding_checked"] is False
+                and screen.returncode == int(bool(findings["conflicts"])),
+                "The reference screen must distinguish inventory checks from qualification")
         scope = inspection["inventory"]["platform"]["scope"]
         if scope in ("virtual_machine", "container"):
+            require("bare_metal" in findings["conflicts"], "A guest cannot be a reference system")
             require(result.returncode == 2 and report["status"] == "incomplete"
                     and report.get("stop") == "This study excludes guests",
                     "The field preview must explicitly exclude guests")

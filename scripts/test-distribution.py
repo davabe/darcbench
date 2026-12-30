@@ -69,7 +69,7 @@ def exercise(target, version, dist, base):
     clean = verify("original", True)
     check_inventory(clean / name, version, target)
     for source in ("scripts/field-study.py", "scripts/verify-field-study.py",
-                   "scripts/study-field-timing.py", "docs/FIELD-STUDY.md"):
+                   "scripts/study-field-timing.py", "scripts/check-reference.py", "docs/FIELD-STUDY.md"):
         require((clean / name / Path(source).name).read_bytes() == (ROOT / source).read_bytes(),
                 f"Missing or changed field kit member {source}")
         if source.endswith(".py"):
@@ -113,6 +113,10 @@ def exercise(target, version, dist, base):
     repack()
     verify("missing-field-verifier")
     shutil.copyfile(clean / name / "verify-field-study.py", directory / "verify-field-study.py")
+    (directory / "check-reference.py").unlink()
+    repack()
+    verify("missing-reference-check")
+    shutil.copyfile(clean / name / "check-reference.py", directory / "check-reference.py")
     member = directory / "COMPONENTS.cdx.json"
     member.write_text(member.read_text().replace(target, next(t for t in TARGETS if t != target)))
     repack()
@@ -128,7 +132,7 @@ def exercise(target, version, dist, base):
     (directory / "THIRD-PARTY-NOTICES.txt").write_bytes(b"incomplete\n")
     repack()
     verify("modified-notices")
-    print(f"Verified {target} package, reproducibility, inventory and nine rejection cases")
+    print(f"Verified {target} package, reproducibility, inventory and ten rejection cases")
 
 
 if __name__ == "__main__":

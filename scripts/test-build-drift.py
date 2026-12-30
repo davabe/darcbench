@@ -149,6 +149,14 @@ class CrossOver(unittest.TestCase):
                 with self.subTest(field=key), patch.dict(part, {key: value}):
                     self.assertRaisesRegex(tool["Refusal"], "Run 3", study, rows)
 
+    def test_nanosecond_scale_gaps_retain_the_signed_order(self):
+        rows = data()
+        rows[0][0]["run"]["finished_at"] = "2026-12-30T00:00:30.000000003Z"
+        rows[1][0]["run"]["started_at"] = "2026-12-30T00:00:30.000000004Z"
+        self.assertEqual(study(rows)["telemetry"][1]["gap_s"], 1e-9)
+        rows[1][0]["run"]["started_at"] = "2026-12-30T00:00:30.000000003Z"
+        self.assertRaisesRegex(tool["Refusal"], "overlap", study, rows)
+
     def test_refusal_hides_private_file_names_and_does_not_invoke_an_unpinned_agent(self):
         with tempfile.TemporaryDirectory() as tmp:
             agent = Path(tmp) / "private"

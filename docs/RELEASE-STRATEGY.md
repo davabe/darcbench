@@ -161,7 +161,8 @@ source revision. With all four files in one directory, run
 digest with its entry in `AGENT-BUILD-HASHES`. A matching hash in a submitted
 bundle remains a claim by its signer. See [public results](PUBLIC-RESULTS.md).
 
-The Linux archives include `field-study.py`, `FIELD-STUDY.md`,
+The Linux archives include `field-study.py`, `verify-field-study.py`,
+`study-field-timing.py`, `check-reference.py`, `FIELD-STUDY.md`,
 `COMPONENTS.cdx.json`, `THIRD-PARTY-NOTICES.txt` and
 `RUST-COPYRIGHT.html`. The [inventory generator](../scripts/third-party.py)
 produces a [CycloneDX 1.6](https://cyclonedx.org/docs/1.6/json/) list of
