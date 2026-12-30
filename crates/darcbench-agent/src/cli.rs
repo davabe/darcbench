@@ -382,7 +382,7 @@ pub(crate) enum Command {
         confirm: bool,
     },
 
-    /// Print a stored result bundle or its HTML report.
+    /// Print a stored result, a checked terminal summary or an HTML report.
     Report {
         /// Run id. Defaults to the most recent completed run.
         run_id: Option<String>,
@@ -394,6 +394,10 @@ pub(crate) enum Command {
         /// Print derived performance diagnostics as JSON, separate from the signed bundle.
         #[arg(long, conflicts_with = "html")]
         diagnostics: bool,
+
+        /// Check the recording and display a compact terminal report. Requires events.ndjson.
+        #[arg(long, conflicts_with_all = ["html", "diagnostics", "json"])]
+        summary: bool,
     },
 
     /// Verify a stored bundle's signature and revalidate it.
@@ -491,6 +495,21 @@ pub(crate) fn pad(decorated: &str, plain: &str, width: usize) -> String {
     format!("{decorated}{}", " ".repeat(width.saturating_sub(visible)))
 }
 
+impl Cli {
+    // Clap propagates global options given before the subcommand after it
+    // has checked the subcommand's own conflicts. Cover both argument orders.
+    pub(crate) fn checked_output(self) -> Result<Self, clap::Error> {
+        use clap::CommandFactory;
+        if self.json && matches!(self.command, Some(Command::Report { summary: true, .. })) {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--summary cannot be used with --json",
+            ));
+        }
+        Ok(self)
+    }
+}
+
 #[cfg(test)]
 // In tests, `unwrap`/`expect` panicking *is* the failure signal.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
@@ -501,6 +520,33 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn a_report_summary_has_one_output_mode() {
+        for args in [
+            vec!["report", "--summary"],
+            vec!["report", "my-run", "--summary"],
+        ] {
+            let parsed = Cli::try_parse_from(std::iter::once("darcbench").chain(args))
+                .and_then(Cli::checked_output)
+                .unwrap();
+            assert!(matches!(
+                parsed.command,
+                Some(Command::Report { summary: true, .. })
+            ));
+        }
+        for args in [
+            ["report", "--summary", "--json"],
+            ["--json", "report", "--summary"],
+            ["report", "--diagnostics", "--summary"],
+            ["report", "--summary", "--html"],
+        ] {
+            let error = Cli::try_parse_from(std::iter::once("darcbench").chain(args))
+                .and_then(Cli::checked_output)
+                .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
 
     #[test]

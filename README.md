@@ -212,7 +212,8 @@ darcbench web-drive           drive load against a web-target, with its consent
 darcbench proxy ...           preview / apply / roll back a reverse-proxy config
 darcbench status              recent runs
 darcbench compare <a> <b>     two runs, metric by metric
-darcbench report [run_id]     stored bundle, or --html
+darcbench report [run_id]     stored bundle, or --html / --diagnostics
+darcbench report --summary    check the latest completed recording in a terminal
 darcbench verify <bundle>     signature + score recomputation
 darcbench connect identity    local public key for optional private enrolment
 darcbench connect enrol       redeem an invitation over a Unix socket

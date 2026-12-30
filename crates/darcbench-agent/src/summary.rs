@@ -1,0 +1,444 @@
+//! A terminal view of a checked local recording. The signed inputs may
+//! come from another machine. Never echo inventory, arbitrary free text or
+//! terminal control sequences, even from a correctly signed bundle.
+
+use crate::{artifacts, cli::noteln};
+use anyhow::{Context, Result};
+use darcbench_protocol::{ResultState, RunState};
+use darcbench_report::{
+    event_log::{verify_recording, VerifiedSummary},
+    performance_diagnostics, score_notes, Bundle, EvidenceCounts, PerformanceDiagnostics,
+};
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
+
+pub(crate) fn report(state_dir: &Path, run_id: Option<String>) -> Result<i32> {
+    let _state = artifacts::state_lock(state_dir, false)?;
+    let runs = state_dir.join("runs");
+    let bundle = match run_id {
+        // The joint check below verifies the selected bundle before
+        // consuming its log. Selecting by time also requires signed dates.
+        Some(raw) => artifacts::read_bundle(&runs, &raw.parse()?)?,
+        None => super::latest_bundle(&runs)?,
+    };
+    let events = artifacts::open_file(&runs, &bundle.run.run_id, "events.ndjson")
+        .context("a summary needs the run's own readable events.ndjson")?;
+    let mut text = Vec::new();
+    let code = review(&bundle, BufReader::new(events), &mut text)?;
+    if !text.is_empty() {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&text)?;
+        stdout.flush()?;
+    }
+    Ok(code)
+}
+
+fn review(b: &Bundle, events: impl BufRead, out: &mut impl Write) -> io::Result<i32> {
+    let (check, log) = verify_recording(b, events);
+    let verified = match log {
+        Ok(valid) => valid,
+        Err(reason) => {
+            noteln!("Summary unavailable. {reason}");
+            return Ok(3);
+        }
+    };
+    let Ok(counts) = check.evidence else {
+        noteln!("Summary unavailable. Inconsistent measurement evidence.");
+        return Ok(3);
+    };
+    if check.score_card != Some(Ok(())) || check.recomputation_matched != Some(true) {
+        noteln!("Summary unavailable. The score card could not be reproduced.");
+        return Ok(3);
+    }
+    let verdict = check.verdict.state;
+    heading(out, b, verdict, counts, &verified)?;
+    if verdict == ResultState::Invalid || b.run.state != RunState::Completed {
+        writeln!(out, "Scores withheld. Keep the recording for diagnosis.")?;
+        return Ok(3);
+    }
+    let card = &b.scores;
+    let label = if card.uncalibrated {
+        "uncalibrated"
+    } else {
+        "local"
+    };
+    writeln!(out, "Scores ({label})   {}", score_notes::coverage(card))?;
+    if let Some(total) = card.total {
+        let cap = if card.weak_link_applied {
+            "   weak-link cap applied"
+        } else {
+            ""
+        };
+        writeln!(out, "Total          {total:.1}{cap}")?;
+    } else {
+        writeln!(out, "Total          unavailable")?;
+    }
+    writeln!(out, "Stability      {}", score_notes::stability(card))?;
+    for group in card.categories.chunks(3) {
+        write!(out, "Categories   ")?;
+        for c in group {
+            write!(out, "  {} {:.0}", c.key.key(), c.score)?;
+        }
+        writeln!(out)?;
+    }
+    let details = performance_diagnostics(b);
+    observations(out, &details)?;
+    if verified.telemetry_recomputed {
+        telemetry(out, &b.telemetry)?;
+    }
+    writeln!(out, "Details        report {} --diagnostics", b.run.run_id)?;
+    Ok(0)
+}
+
+fn heading(
+    out: &mut impl Write,
+    b: &Bundle,
+    verdict: ResultState,
+    c: EvidenceCounts,
+    log: &VerifiedSummary,
+) -> io::Result<()> {
+    let r = &b.run;
+    writeln!(
+        out,
+        "DARCBench      {}   {:?}   {:.1} s",
+        r.run_id,
+        r.state,
+        r.duration_ms as f64 / 1000.
+    )?;
+    let workload = r
+        .workload_profile
+        .map(|p| p.as_str())
+        .unwrap_or("unrecorded");
+    writeln!(
+        out,
+        "Local verdict  {verdict:?}   profile {}   workload {workload}",
+        r.profile.as_str()
+    )?;
+    let hash = b
+        .meta
+        .reported_executable_hash()
+        .and_then(|h| h.strip_prefix("sha256:"));
+    writeln!(out, "Agent SHA256   {}", hash.unwrap_or("unavailable"))?;
+    writeln!(
+        out,
+        "Checks         signature OK   score card OK   {} events checked",
+        log.events
+    )?;
+    writeln!(
+        out,
+        "Evidence       {} sampled metrics   {} summary only",
+        c.sampled_metrics, c.summary_only_metrics
+    )?;
+    if !c.all_contracts_checked() {
+        writeln!(
+            out,
+            "Attempts       {} unknown contracts   {} incomplete   {} skipped",
+            c.unknown_contract_modules, c.incomplete_modules, c.unattempted_modules
+        )?;
+    }
+    let degraded = b
+        .modules
+        .iter()
+        .filter(|m| m.status == darcbench_protocol::metrics::ModuleStatus::Degraded)
+        .count();
+    if degraded > 0 {
+        writeln!(
+            out,
+            "Degraded       {degraded} module attempts. Review the reported warnings."
+        )?;
+    }
+    if c.changed_comparability_modules > 0 {
+        writeln!(
+            out,
+            "Settings       {} modules changed between cycles",
+            c.changed_comparability_modules
+        )?;
+    }
+    if !c.comparison_facts_checked() || hash.is_none() {
+        writeln!(
+            out,
+            "Comparison     gaps in the evidence. Check before comparing runs."
+        )?;
+    }
+    if !r.guards_not_enforced.is_empty() {
+        writeln!(
+            out,
+            "Guards         {} unavailable during this run",
+            r.guards_not_enforced.len()
+        )?;
+    }
+    if r.stopped_because.is_some() {
+        writeln!(
+            out,
+            "Early stop     see the saved HTML report for the recorded reason"
+        )?;
+    }
+    if !log.telemetry_recomputed {
+        writeln!(
+            out,
+            "Telemetry      historical coverage. Reconstruction unavailable."
+        )?;
+    }
+    Ok(())
+}
+
+fn observations(out: &mut impl Write, d: &PerformanceDiagnostics) -> io::Result<()> {
+    if d.across_cycles {
+        let complete = d.cycles.iter().filter(|c| c.complete_for_retention).count();
+        writeln!(
+            out,
+            "Cycles         {} observed   {complete} complete for retention",
+            d.observed_cycles
+        )?;
+        if let Some(retained) = d.aggregate_retention {
+            writeln!(
+                out,
+                "Retention      {:.2}%   closing vs opening windows",
+                retained * 100.
+            )?;
+            if let Some((value, key)) = d
+                .metrics
+                .iter()
+                .filter(|m| m.consistent_series)
+                .filter_map(|m| Some((m.retention?, m.key.as_str())))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+            {
+                writeln!(
+                    out,
+                    "Lowest         {:.2}%   {}",
+                    value * 100.,
+                    safe_key(key)
+                )?;
+            }
+        } else {
+            writeln!(out, "Retention      unavailable")?;
+        }
+    } else if let Some(cap) = d.cycles.first().and_then(|c| c.web_capacity.as_ref()) {
+        writeln!(
+            out,
+            "Web CPU        process time per response, client and server combined"
+        )?;
+        for shape in &cap.shapes {
+            let us = shape
+                .cpu_us_per_success
+                .map_or_else(|| "unavailable".into(), |n| format!("{n:.2} us"));
+            writeln!(out, "               {:<26} {us}", shape.key)?;
+        }
+    }
+    let mut screened = 0;
+    let mut signals = 0;
+    let mut inside = 0;
+    let mut checked = 0;
+    for metric in &d.metrics {
+        if let Some(spread) = metric.spread.as_ref().filter(|s| s.middle_ratio.is_some()) {
+            screened += 1;
+            signals += usize::from(spread.needs_review());
+        }
+        inside += metric.within_cycle_signals;
+        checked += metric.within_cycles_checked;
+    }
+    let sample = if d.across_cycles {
+        "cycle series"
+    } else {
+        "repetition series"
+    };
+    if screened == 0 {
+        writeln!(out, "Spread         no eligible {sample} to screen")?;
+    } else {
+        writeln!(
+            out,
+            "Spread         {signals}/{screened} {sample} flagged for review"
+        )?;
+    }
+    if d.across_cycles && checked > 0 {
+        writeln!(
+            out,
+            "Within cycles  {inside}/{checked} repetition series flagged for review"
+        )?;
+    }
+    Ok(())
+}
+
+fn safe_key(s: &str) -> &str {
+    if (1..=48).contains(&s.len())
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"./_-".contains(&c))
+    {
+        s
+    } else {
+        "metric name omitted"
+    }
+}
+
+fn telemetry(out: &mut impl Write, t: &darcbench_report::TelemetrySummary) -> io::Result<()> {
+    let n = t.samples;
+    let samples = |v: Option<usize>| v.map_or_else(|| "?".into(), |k| k.to_string());
+    writeln!(
+        out,
+        "Telemetry      {n} ticks   CPU {}/{}   external CPU {}/{}",
+        samples(t.cpu_samples),
+        n,
+        samples(t.cpu_external_samples),
+        n
+    )?;
+    let temp = |v: Option<f64>| v.map_or_else(|| "n/a".into(), |x| format!("{x:.1} C"));
+    let partial = if t.cpu_critical_margin_c_min.is_some()
+        && (t.cpu_critical_margin_partial || t.cpu_critical_margin_samples != Some(n))
+    {
+        " (partial)"
+    } else {
+        ""
+    };
+    writeln!(
+        out,
+        "CPU thermal    peak {}   min critical margin {}{partial}",
+        temp(t.cpu_temp_c_max),
+        temp(t.cpu_critical_margin_c_min)
+    )?;
+    if t.cpu_external_samples.is_some_and(|k| k > 0) {
+        writeln!(
+            out,
+            "External CPU   {:.2}% peak across the measured intervals",
+            t.cpu_external_busy_pct_max
+        )?;
+    }
+    if let Some(rss) = t.agent_rss {
+        writeln!(
+            out,
+            "Agent RSS      {:.2} MiB sampled peak   {}/{n} ticks",
+            rss.max_bytes as f64 / 1048576.,
+            rss.samples
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn historical() -> Bundle {
+        serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn no_numbers_before_signature_evidence_and_log_verification() {
+        let mut bundle = historical();
+        let mut out = vec![];
+        assert_eq!(review(&bundle, &b""[..], &mut out).unwrap(), 3);
+        assert!(out.is_empty());
+        bundle.signature = None;
+        let mut events = io::Cursor::new(b"data");
+        assert_eq!(review(&bundle, &mut events, &mut out).unwrap(), 3);
+        assert!(out.is_empty());
+        assert_eq!(events.position(), 0);
+    }
+
+    #[test]
+    fn omit_terminal_controls_and_unbounded_or_noncanonical_fields() {
+        let bad = "untrusted\x1b[0m\n";
+        let mut b = historical();
+        b.run.guards_not_enforced = vec![bad.into()];
+        b.run.stopped_because = Some(bad.into());
+        b.meta.agent_build_hash = Some(bad.into());
+        let log = VerifiedSummary {
+            events: 99,
+            telemetry_recomputed: false,
+            bundle_digest: bad.into(),
+            agent_rss_by_cycle: vec![],
+        };
+        let mut out = vec![];
+        heading(
+            &mut out,
+            &b,
+            ResultState::Invalid,
+            EvidenceCounts::default(),
+            &log,
+        )
+        .unwrap();
+        let s = String::from_utf8(out).unwrap();
+        for x in ["untrusted", "\x1b"] {
+            assert!(!s.contains(x));
+        }
+        for x in [
+            "Invalid",
+            "unavailable",
+            "99 events",
+            "Reconstruction unavailable",
+        ] {
+            assert!(s.contains(x));
+        }
+        for key in [bad, "", "a b", "ab\r", "\u{202e}spoof", &"x".repeat(49)] {
+            assert_eq!(safe_key(key), "metric name omitted");
+        }
+        assert_eq!(
+            safe_key("cpu.mixed/json_roundtrip.single"),
+            "cpu.mixed/json_roundtrip.single"
+        );
+    }
+
+    #[test]
+    fn missing_intervals_do_not_become_zero_external_load_or_full_thermal_coverage() {
+        let mut t = historical().telemetry;
+        t.samples = 5;
+        t.cpu_samples = None;
+        t.cpu_external_samples = Some(0);
+        t.cpu_temp_c_max = None;
+        t.cpu_critical_margin_c_min = None;
+        t.cpu_critical_margin_samples = Some(0);
+        t.agent_rss = None;
+        let mut out = vec![];
+        telemetry(&mut out, &t).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("CPU ?/5   external CPU 0/5") && text.contains("peak n/a"));
+        for x in ["External CPU", "Agent RSS", "(partial)"] {
+            assert!(!text.contains(x));
+        }
+        t.cpu_external_samples = Some(3);
+        t.cpu_external_busy_pct_max = 1.25;
+        t.cpu_critical_margin_c_min = Some(21.);
+        for (samples, sensor_partial, partial) in [
+            (None, false, true),
+            (Some(1), false, true),
+            (Some(5), true, true),
+            (Some(5), false, false),
+        ] {
+            t.cpu_critical_margin_samples = samples;
+            t.cpu_critical_margin_partial = sensor_partial;
+            let mut out = vec![];
+            telemetry(&mut out, &t).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("1.25% peak") && text.contains("21.0 C"));
+            assert_eq!(text.contains("(partial)"), partial);
+        }
+    }
+
+    #[test]
+    fn short_series_do_not_count_as_a_negative_spread_screen() {
+        let mut d = performance_diagnostics(&historical());
+        assert!(!d.metrics.is_empty());
+        d.metrics.truncate(1);
+        let mut series = darcbench_report::SeriesSpread {
+            full_ratio: 2.,
+            middle_ratio: None,
+            adjacent_ratio: Some(1.5),
+            separation: None,
+        };
+        for (middle, needle) in [(None, "no eligible"), (Some(1.), "0/1"), (Some(2.), "1/1")] {
+            series.middle_ratio = middle;
+            d.metrics[0].spread = Some(series.clone());
+            let mut out = vec![];
+            observations(&mut out, &d).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(
+                text.lines()
+                    .any(|l| l.starts_with("Spread") && l.contains(needle)),
+                "{text}"
+            );
+        }
+    }
+}

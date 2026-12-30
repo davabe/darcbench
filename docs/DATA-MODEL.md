@@ -237,6 +237,13 @@ also allows inspection of a cancelled or failed run and never falls back
 to a different run. Signature verification alone does not establish
 measurement validity or the accuracy of the machine clock.
 
+`--summary` uses the same selection and checks the local
+`events.ndjson` as well. It verifies the signed prefix and cross-checks the
+two final notifications. A damaged or missing log for the selected run
+stops the check. It never substitutes a different log or falls back to
+another run after selection. The [terminal guide](READING-A-REPORT.md#terminal-check)
+explains output and exit statuses.
+
 `--html` renders the report. `--diagnostics` prints derived JSON separate
 from signed evidence. Diagnostics require a verified signature, consistent
 measurement evidence and a matching score card under a supported model.

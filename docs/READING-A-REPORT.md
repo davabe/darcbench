@@ -4,6 +4,37 @@ A guide to `report.html` for somebody who has to decide something about a
 server and has not read the methodology. Work from top to bottom. Most
 mistakes come from starting with the largest number on the page.
 
+## Terminal check
+
+To review a local run over SSH, use the same state directory as the agent.
+
+```bash
+darcbench report --summary
+darcbench report "$RUN_ID" --summary
+```
+
+With no ID the agent selects the latest signed completed run, by recorded
+finish time. It warns about unreadable or unverified runs it skips. Supply
+an ID to check exactly that run, including a cancellation. Both files must
+be available in the local run directory. To check two exported files, use
+`verify` with `--events`.
+
+The summary checks the signature, measurement evidence, score card and log
+before showing results. An unreadable file or malformed bundle returns 1.
+Conflicting formats return 2. A failed integrity check returns 3 with no
+summary. A consistent recording of an invalid run also returns 3 and shows
+the local verdict with the scores withheld. Exit 0 can include a Partial
+or Custom result. Neither is eligible for ranking.
+
+**Read the coverage first.** Sample counts include repeated measurements
+in different cycles. Agent RSS is a sampled peak and can miss brief peaks
+between ticks or at finalisation. A missing critical margin is unknown.
+The spread check only counts eligible series. A flag warrants a closer
+look at the measurements. For cycling runs, the two spread lines separate
+changes between cycles from changes within each cycle. Web CPU time per
+successful response includes both ends of the local connection. Use
+`report "$RUN_ID" --diagnostics` for the underlying breakdown.
+
 ## 1. Can the report be trusted?
 
 Go to **Local verification** first. The state is one of these.

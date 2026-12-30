@@ -600,6 +600,42 @@ assert evidence['sampled_metrics']==33
 assert evidence['undersampled_storage_tails']==evidence['unresolved_storage_tails']==0
 "
 "$BIN" report --diagnostics > "$STATE/diagnostics.json"
+pycheck "the terminal report checks the selected log before printing any measurements" "
+import json, os, pathlib, subprocess
+root=pathlib.Path('$RUN_DIR')
+exe=os.path.abspath(os.environ['DARCBENCH_BIN'])
+def call(args,code):
+    p=subprocess.run([exe,*args],capture_output=True,timeout=60)
+    assert p.returncode==code,p.returncode
+    if code: assert not p.stdout
+    return p.stdout.decode()
+chosen=['report',root.name,'--summary']
+text=call(chosen,0)
+assert call(['report','--summary'],0)==text
+summary=json.load(open('$STATE/audit.json'))
+log=summary['event_log']
+assert root.name in text and '$AGENT_DIGEST' in text
+assert str(log['events'])+' events checked' in text
+assert 'signature OK' in text and 'score card OK' in text and 'uncalibrated' in text
+assert 'Agent RSS' in text and 'Cycles ' not in text and chr(27) not in text
+for flag in ['--json','--html','--diagnostics']:
+    call(chosen+[flag],2)
+call(['--json',*chosen],2)
+events=root/'events.ndjson'
+saved=events.with_suffix('.saved')
+events.rename(saved)
+try:
+    call(chosen,1)
+    events.symlink_to(saved.name)
+    call(chosen,1)
+    events.unlink()
+    events.write_bytes(b'{}\n')
+    call(chosen,3)
+    call(['report','--summary'],3)
+finally:
+    saved.replace(events)
+assert call(chosen,0)==text
+"
 pycheck "the signed memory plan appears in the offline diagnostics" "
 import json
 b=json.load(open('$RUN_DIR/bundle.json'))
@@ -1074,6 +1110,17 @@ assert d['explanation']
 assert d['evidence']['samples'] > 0, 'a diagnosis must rest on telemetry actually taken'
 "
 "$BIN" report "$CYCLING_ID" --diagnostics > "$STATE/within.json"
+"$BIN" report "$CYCLING_ID" --summary > "$STATE/within.txt"
+pycheck "terminal cycle counts and retention match the independent diagnosis" "
+import json
+d=json.load(open('$STATE/within.json'))['diagnostics']
+s=open('$STATE/within.txt').read()
+assert 'workload endurance' in s and 'profile custom' in s and 'Within cycles' in s
+assert str(d['observed_cycles'])+' observed' in s
+value=d['aggregate_retention']
+line=next(x for x in s.splitlines() if x.startswith('Retention'))
+assert ('unavailable' if value is None else f'{100*value:.2f}%') in line
+"
 pycheck "Endurance distinguishes within-cycle drift from changes in the cycle medians" "
 import json,math,statistics
 b=json.load(open('$STATE/endurance.json'))
@@ -1421,6 +1468,15 @@ c=json.load(open('$STATE/cancel-check.json'))
 assert c['signature_valid'] and c['event_log']['consistent'] and c['event_log']['telemetry_recomputed']
 "
 fi
+
+pycheck "an interrupted recording keeps its verdict and withholds all scores" "
+import os,subprocess
+p=subprocess.run([os.environ['DARCBENCH_BIN'],'report','$RID','--summary'],capture_output=True,timeout=60)
+assert p.returncode==3
+t=p.stdout.decode()
+assert 'Cancelled' in t and 'Invalid' in t and 'Scores withheld' in t and 'signature OK' in t
+assert 'Total' not in t and 'Categories' not in t and 'Stability' not in t
+"
 
 # Wait for a real module start so a fast failure at preflight cannot pass.
 # Only the child we created receives a signal. Each case has its own state.

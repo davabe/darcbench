@@ -23,6 +23,7 @@ mod proxy;
 mod runner;
 mod server;
 mod strict;
+mod summary;
 mod tui;
 mod ui;
 
@@ -43,7 +44,9 @@ use config::{AccessToken, AgentConfig};
 use runner::{RunManager, AGENT_VERSION};
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse()
+        .and_then(Cli::checked_output)
+        .unwrap_or_else(|e| e.exit());
     init_logging(&cli);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -193,7 +196,14 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             run_id,
             html,
             diagnostics,
-        }) => report(&cli, &state_dir, run_id, html, diagnostics),
+            summary,
+        }) => {
+            if summary {
+                summary::report(&state_dir, run_id)
+            } else {
+                report(&cli, &state_dir, run_id, html, diagnostics)
+            }
+        }
         Some(Command::Verify { path, events }) => verify(&cli, &style, &path, events.as_deref()),
         Some(Command::Uninstall { confirm }) => uninstall(&cli, &style, &state_dir, confirm),
     }
@@ -1602,11 +1612,16 @@ fn load_bundle(
         return Ok(artifacts::read_signed_bundle(&runs_dir, &raw.parse()?)?);
     }
 
+    latest_bundle(&runs_dir)
+}
+
+// Caller holds the state lock for the entire search.
+fn latest_bundle(runs_dir: &std::path::Path) -> Result<darcbench_report::Bundle> {
     // Restoring or copying a run changes filesystem timestamps. The signed
     // finish time is independent of the cache and retains nanosecond precision.
-    config::validate_directory(&runs_dir, true)?;
+    config::validate_directory(runs_dir, true)?;
     let mut newest: Option<darcbench_report::Bundle> = None;
-    for entry in std::fs::read_dir(&runs_dir)? {
+    for entry in std::fs::read_dir(runs_dir)? {
         let Ok(id) = entry?
             .file_name()
             .to_string_lossy()
@@ -1614,7 +1629,7 @@ fn load_bundle(
         else {
             continue;
         };
-        let Ok(bundle) = artifacts::read_signed_bundle(&runs_dir, &id) else {
+        let Ok(bundle) = artifacts::read_signed_bundle(runs_dir, &id) else {
             noteln!("warning: skipping unreadable or unverified run {id}");
             continue;
         };
