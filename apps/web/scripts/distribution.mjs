@@ -7,6 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+// This first-party source also ships in the Rust-only console via
+// include_str!. No other module outside the web tree is expected.
+const sharedReader = resolve(root, '../../crates/darcbench-agent/ui/live.mjs');
 const lock = readFileSync(join(root, 'pnpm-lock.yaml'), 'utf8').split('\n');
 const packages = new Map();
 
@@ -55,7 +58,7 @@ for (const file of output) {
       const name = path.slice(base.length).split('/')[0];
       record(resolve(base, name));
     } else {
-      assert.ok(path === join(root, 'index.html') || path.startsWith(join(root, 'src/')),
+      assert.ok(id === sharedReader || path === join(root, 'index.html') || path.startsWith(join(root, 'src/')),
         'Review the origin of ' + id);
     }
   }
