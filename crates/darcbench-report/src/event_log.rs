@@ -14,7 +14,7 @@ use darcbench_protocol::{Profile, RunState};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, Read};
 
-use crate::evidence::stream;
+use crate::evidence::{stream, KernelContract};
 use crate::{bundle::COMPARABILITY_CONTEXT_KEY, Bundle};
 
 mod replay;
@@ -787,10 +787,7 @@ fn check_disclosed_resources(
     crate::evidence::check_reservation(bundle, Some(preflight)).map_err(|_| LogError::Preflight)?;
     for m in &bundle.modules {
         if m.module.id.as_str() == "memory.bandwidth"
-            && matches!(
-                m.module.version.as_str(),
-                "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0"
-            )
+            && KernelContract::of(&m.module).is_some()
             && matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
         {
             let peak = m
@@ -872,10 +869,8 @@ fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Resu
         let seconds = match (m.id.as_str(), m.version.as_str()) {
             // Each shape budgets eight 200 ms phases. Memory adds a
             // second per shape, storage adds fixture fill at 600 MiB/s.
-            ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0" | "4.0.0") => {
-                16
-            }
-            ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => 34,
+            ("cpu.mixed", _) if KernelContract::of(m).is_some() => 16,
+            ("memory.bandwidth", _) if KernelContract::of(m).is_some() => 34,
             ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {
                 13 + (fixture >> 20).div_ceil(600)
             }

@@ -17,6 +17,8 @@ pub use io_validation::web::{
     WebWindow,
 };
 mod deployment;
+mod kernel_contract;
+pub(crate) use kernel_contract::KernelContract;
 mod kernel_stream;
 mod memory;
 pub(crate) use memory::check_reservation;
@@ -528,21 +530,7 @@ impl RuntimeContract {
 /// Older and unrecognised versions have no complete comparison contract.
 pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'static str]> {
     let keys: &[&str] = match (id, version) {
-        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0" | "4.0.0") => {
-            const KEYS: &[&str] = &[
-                "module.version",
-                "platform.architecture",
-                "agent.build_target",
-                "threads",
-                "calibration_policy",
-                "isa_dispatch",
-            ];
-            match version {
-                "1.2.1" | "2.0.0" | "3.0.0" | "4.0.0" => KEYS,
-                "1.2.0" => &KEYS[..5],
-                _ => &KEYS[..4],
-            }
-        }
+        ("cpu.mixed", _) => KernelContract::lookup(id, version)?.cpu_keys(),
         ("database.cache", "2.0.0" | "2.1.0" | "2.2.0") => {
             const KEYS: &[&str] = &[
                 "valkey_image",
@@ -581,29 +569,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 &KEYS[..5]
             }
         }
-        ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => {
-            const KEYS: &[&str] = &[
-                "module.version",
-                "platform.architecture",
-                "agent.build_target",
-                "threads",
-                "plan.single_bytes",
-                "plan.multi_bytes_per_thread",
-                "plan.llc_bytes",
-                "plan.cache_bytes",
-                "plan.llc_assumed",
-                "plan.l2_assumed",
-                "plan.l2_bytes",
-                "calibration_policy",
-                "cache_domains",
-            ];
-            match version {
-                "3.0.0" => &KEYS[..10],
-                "3.0.1" => &KEYS[..11],
-                "3.1.0" | "3.1.1" => &KEYS[..12],
-                _ => KEYS,
-            }
-        }
+        ("memory.bandwidth", _) => KernelContract::lookup(id, version)?.memory_keys(),
         ("network.transfer", "3.0.0" | "4.0.0" | "4.0.1") => &[
             "module.version",
             "agent.build_target",
@@ -1050,15 +1016,14 @@ fn check(
             });
         }
         let io_evidence = match (id, version) {
-            (
-                "cpu.mixed",
-                "1.1.0" | "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0" | "4.0.0",
-            ) => {
+            ("cpu.mixed", _)
+                if version == "1.1.0" || KernelContract::of(&module.module).is_some() =>
+            {
                 check_sampling(module, module_index, profile, workload_profile)?;
                 check_cpu_work(module, module_index)?;
                 Ok(())
             }
-            ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => {
+            ("memory.bandwidth", _) if KernelContract::of(&module.module).is_some() => {
                 check_sampling(module, module_index, profile, workload_profile)?;
                 memory::check(module, module_index, inventory, workload)?;
                 Ok(())
@@ -1852,21 +1817,8 @@ fn check_sampling(
     {
         return Err(mismatch("context.sampling"));
     }
-    if matches!(
-        module.module.version.as_str(),
-        "1.1.1"
-            | "1.1.2"
-            | "1.2.0"
-            | "1.2.1"
-            | "2.0.0"
-            | "3.0.0"
-            | "3.0.1"
-            | "3.1.0"
-            | "3.1.1"
-            | "3.1.2"
-            | "4.0.0"
-    ) && module.context.get("target_rep_ms").and_then(Value::as_u64) != Some(target_ms)
-    {
+    let timed = KernelContract::of(&module.module).is_some();
+    if timed && module.context.get("target_rep_ms").and_then(Value::as_u64) != Some(target_ms) {
         return Err(mismatch("context.target_rep_ms"));
     }
     let extended = policy
@@ -1925,20 +1877,7 @@ fn check_sampling(
         if metric.outliers != metric_outlier_indices(indexed, 3.5) {
             return Err(mismatch("outliers"));
         }
-        if matches!(
-            module.module.version.as_str(),
-            "1.1.1"
-                | "1.1.2"
-                | "1.2.0"
-                | "1.2.1"
-                | "2.0.0"
-                | "3.0.0"
-                | "3.0.1"
-                | "3.1.0"
-                | "3.1.1"
-                | "3.1.2"
-                | "4.0.0"
-        ) {
+        if timed {
             use darcbench_protocol::metrics::WarningCode;
             let warned = |code| {
                 module.status == ModuleStatus::Degraded
@@ -2025,11 +1964,9 @@ fn check_cpu_work(module: &ModuleResult, module_index: usize) -> Result<(), Inco
         return Err(mismatch("metrics"));
     }
 
-    if matches!(
-        module.module.version.as_str(),
-        "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0" | "4.0.0"
-    ) && context.get("timing").and_then(|v| v.as_str())
-        != Some("wall_clock_including_worker_launch_and_join")
+    if KernelContract::of(&module.module).is_some()
+        && context.get("timing").and_then(|v| v.as_str())
+            != Some("wall_clock_including_worker_launch_and_join")
     {
         return Err(mismatch("context.timing"));
     }

@@ -1,21 +1,12 @@
 //! Validate the fixed worker contract against the inventory from this run.
 //! An earlier agent could resolve parallelism again between Endurance cycles.
 
-use super::InconsistentMetric;
+use super::{InconsistentMetric, KernelContract};
 use darcbench_protocol::{metrics::ModuleStatus, ModuleResult};
 use serde_json::Value;
 
 pub(super) fn fixed(m: &ModuleResult) -> bool {
-    matches!(
-        (m.module.id.as_str(), m.module.version.as_str()),
-        (
-            "cpu.mixed",
-            "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0" | "4.0.0"
-        ) | (
-            "memory.bandwidth",
-            "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0"
-        )
-    )
+    KernelContract::of(&m.module).is_some_and(KernelContract::fixed)
 }
 
 pub(super) fn check(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
@@ -95,10 +86,7 @@ pub(super) fn check(bundle: &crate::Bundle) -> Result<(), InconsistentMetric> {
             return Err(mismatch("context.build_target"));
         }
         if m.module.id.as_str() == "cpu.mixed" {
-            let valid = if matches!(
-                m.module.version.as_str(),
-                "1.2.1" | "2.0.0" | "3.0.0" | "4.0.0"
-            ) {
+            let valid = if KernelContract::of(&m.module) == Some(KernelContract::CpuDispatch) {
                 complete_dispatch(m, arch)
             } else {
                 dispatch(m, arch)

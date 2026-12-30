@@ -102,7 +102,8 @@ impl MemoryPlan {
     fn recorded(module: &ModuleResult) -> Option<Self> {
         let context = &module.context;
         let p = context.get("plan")?;
-        let domain_check_supported = matches!(module.module.version.as_str(), "3.1.2" | "4.0.0");
+        let domain_check_supported = crate::evidence::KernelContract::of(&module.module)
+            .is_some_and(crate::evidence::KernelContract::domains);
         // Never fill gaps in an older result with the reader's local caches.
         let cache_review = context
             .get("cache_review")

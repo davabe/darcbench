@@ -12,7 +12,7 @@ use super::{
     contracts,
     io_validation::{storage, web::SHAPES},
     kernel_stream::Kernel,
-    schedule, workers,
+    schedule, workers, KernelContract,
 };
 
 #[derive(Clone, Copy)]
@@ -26,10 +26,8 @@ enum Source {
 
 fn source(m: &ModuleResult) -> Option<Source> {
     Some(match (m.module.id.as_str(), m.module.version.as_str()) {
-        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1" | "2.0.0" | "3.0.0" | "4.0.0") => {
-            Source::Kernel(Kernel::Cpu)
-        }
-        ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => {
+        ("cpu.mixed", _) if KernelContract::of(&m.module).is_some() => Source::Kernel(Kernel::Cpu),
+        ("memory.bandwidth", _) if KernelContract::of(&m.module).is_some() => {
             Source::Kernel(Kernel::Memory)
         }
         ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {

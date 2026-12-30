@@ -272,7 +272,7 @@ exposes the following subset of fields.
 }
 ```
 
-The signed `module.version` fact is 2. CPU instruction dispatch,
+The signed `module.version` fact records the major version, 4. CPU instruction dispatch,
 thread placement and background activity still require interpretation. See
 the [CPU evidence study](experiments/2026-12-15-cpu-evidence.md).
 
