@@ -52,6 +52,9 @@ function agent({ sessionStatus = 200, active = false, activeProfile = 'quick', i
           return startStatus === 202 ? json({ run_id: runCreated(0).run_id }, startStatus)
             : json({ message: 'Already running' }, startStatus);
         }
+        if (new URL(String(input), window.location.href).searchParams.get('view') === 'saved') {
+          return json({ runs: [], next: null, skipped: 0 });
+        }
         return json({ runs: active ? [{ run_id: runCreated(0).run_id, state: 'running', profile: activeProfile }] : [] });
       default:
         return json({ code: 'not_found', message: path }, 404);

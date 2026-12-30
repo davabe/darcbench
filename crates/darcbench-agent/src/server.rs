@@ -36,6 +36,7 @@ use crate::runner::{
 };
 use crate::ui;
 
+mod history;
 mod replay;
 mod review;
 
@@ -99,7 +100,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/v1/profiles", get(profiles))
         .route("/api/v1/modules", get(modules))
         .route("/api/v1/preflight", post(preview_run))
-        .route("/api/v1/runs", get(list_runs).post(create_run))
+        .route("/api/v1/runs", get(history::list).post(create_run))
         .route("/api/v1/runs/{run_id}", get(get_run))
         .route("/api/v1/runs/{run_id}/cancel", post(cancel_run))
         .route("/api/v1/runs/{run_id}/events", get(stream_events))
@@ -616,6 +617,10 @@ async fn list_runs(
     Query(query): Query<TokenQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require(&headers, &query, &state, false)?;
+    blocking(move || merged_runs(&state)).await
+}
+
+fn merged_runs(state: &AppState) -> Result<Json<serde_json::Value>, ApiError> {
     // Live runs first, then the index. The two answer different questions and
     // both belong in one list: the manager knows about the run happening right
     // now, which has no bundle yet and therefore no index row, and the index
@@ -633,7 +638,7 @@ async fn list_runs(
     for indexed in state
         .manager
         .index()
-        .list(RUN_LIST_LIMIT)
+        .list(crate::index::HISTORY_PAGE_LIMIT)
         .unwrap_or_default()
     {
         // The in-memory fallback index may outlive a prune by a different
@@ -650,14 +655,6 @@ async fn list_runs(
     }
     Ok(Json(serde_json::json!({ "runs": runs })))
 }
-
-/// How many historical runs the list endpoint returns.
-///
-/// Bounded because this is rendered in a browser on the machine under test: an
-/// agent that has run nightly for a year would otherwise serialise thousands of
-/// rows into a page nobody scrolls. Pagination belongs with the fleet views in
-/// Phase 7.
-const RUN_LIST_LIMIT: usize = 200;
 
 /// `GET /api/v1/runs/{baseline}/compare/{candidate}`.
 ///
@@ -1639,6 +1636,55 @@ mod tests {
             .unwrap();
         assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
         assert!(list_runs(request(), auth(), query()).await.is_ok());
+        let active_list = history::list(
+            request(),
+            auth(),
+            Query::try_from_uri(&"/?view=active".parse().unwrap()).unwrap(),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(active_list["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(active_list["runs"][0]["run_id"], active.id.as_str());
+        let saved = history::list(
+            request(),
+            auth(),
+            Query::try_from_uri(&"/?view=saved".parse().unwrap()).unwrap(),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(saved["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["runs"][0]["run_id"], id.as_str());
+        for args in [
+            "view=saved&limit=0",
+            "view=saved&limit=201",
+            "view=saved&limit=01",
+            "view=saved&limit=%2B1",
+            "view=saved&after=invalid",
+            "view=active&limit=4",
+            "after=invalid",
+            "limit=100",
+            "view=unknown",
+        ] {
+            let input = || Query::try_from_uri(&format!("/?{args}").parse().unwrap()).unwrap();
+            assert_eq!(
+                history::list(request(), auth(), input())
+                    .await
+                    .err()
+                    .unwrap()
+                    .code,
+                "invalid_page"
+            );
+            assert_eq!(
+                history::list(request(), HeaderMap::new(), input())
+                    .await
+                    .err()
+                    .unwrap()
+                    .status,
+                StatusCode::UNAUTHORIZED
+            );
+        }
         assert!(get_run(request(), auth(), live(), query()).await.is_ok());
         assert!(stream_events(request(), auth(), live(), query())
             .await
@@ -1707,6 +1753,18 @@ mod tests {
         ]
         .map(|e| e.map(|e| e.status));
         let list = list_runs(request(), auth(), query()).await.unwrap().0;
+        let saved = history::list(
+            request(),
+            auth(),
+            Query::try_from_uri(&"/?view=saved".parse().unwrap()).unwrap(),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(saved["skipped"], 1);
+        assert_eq!(saved["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["runs"][0]["run_id"], newest.as_str());
+        assert!(saved["next"].is_null());
         assert!(manager.get(&newest).is_some());
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(statuses, [Some(StatusCode::NOT_FOUND); 5]);

@@ -39,6 +39,10 @@ use darcbench_protocol::{ResultState, RunId};
 use darcbench_report::{effective_comparability_record, Bundle};
 use rusqlite::{Connection, OptionalExtension};
 
+mod history;
+pub(crate) use history::HistoryCursor;
+pub(crate) const HISTORY_PAGE_LIMIT: usize = 200;
+
 /// Schema version, stored in SQLite's own `user_version` pragma.
 ///
 /// A database written by a newer agent is not opened by an older one: the
@@ -55,6 +59,8 @@ pub(crate) const INDEX_FILE: &str = "index.db";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum IndexError {
+    #[error("the saved history is unavailable")]
+    HistoryUnavailable,
     #[error("run index: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("run index: {0}")]
@@ -555,7 +561,7 @@ impl RunIndex {
                  -- NULL means the source needs to be read on the next scan.
                  bundle_identity    TEXT
              );
-             CREATE INDEX IF NOT EXISTS runs_by_finish ON runs (finished_at DESC);
+             CREATE INDEX IF NOT EXISTS runs_by_finish ON runs (finished_at DESC, run_id ASC);
              CREATE INDEX IF NOT EXISTS runs_by_machine ON runs (environment_digest);
              CREATE TABLE IF NOT EXISTS metrics (
                  run_id     TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
@@ -1996,6 +2002,120 @@ mod tests {
         bundle
             .sign(&AgentKey::generate().expect("key generation"))
             .expect("bundle signing");
+    }
+
+    #[test]
+    fn history_paging_preserves_exact_order_after_insert_and_prune() {
+        let index = RunIndex::in_memory().unwrap();
+        let mut b = bundle(None, ResultState::Partial, Vec::new());
+        let key = |n: usize| format!("run_{n:032x}");
+        for n in (1..=205).rev() {
+            b.run.run_id = key(n).parse().unwrap();
+            b.run.finished_at = match n {
+                1 => "2026-01-02T00:00:00.123000001Z",
+                2 => "2026-01-02T00:00:00.123001Z",
+                3 => "2026-01-02T00:00:00.123Z",
+                _ => "2026-01-02T00:00:00Z",
+            }
+            .parse()
+            .unwrap();
+            index.record_with_source(&b, None).unwrap();
+        }
+        let expected: Vec<_> = index
+            .list(300)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.run_id)
+            .collect();
+        assert_eq!(expected.len(), 205);
+        assert_eq!(expected[0..4], [key(2), key(1), key(3), key(4)]);
+        let first = index.history_page(None, 200).unwrap();
+        let cursor = first.next.unwrap();
+        assert_eq!(
+            cursor.encode(),
+            format!("2026-01-02T00:00:00Z~{}", key(200))
+        );
+        assert_eq!(first.skipped, 0);
+        assert_eq!(first.runs.len(), 200);
+        for width in [1, 2, 5, 49, 200] {
+            let mut seen = Vec::new();
+            let mut after = None;
+            loop {
+                let page = index.history_page(after.as_ref(), width).unwrap();
+                assert!(page.runs.len() <= width);
+                seen.extend(page.runs.into_iter().map(|r| r.run_id));
+                assert!(seen.len() <= expected.len());
+                let Some(next) = page.next else { break };
+                assert!(!seen.is_empty());
+                after = HistoryCursor::parse(&next.encode());
+                assert_eq!(after.as_ref(), Some(&next));
+            }
+            assert_eq!(seen, expected);
+        }
+        index
+            .connection()
+            .unwrap()
+            .execute("DELETE FROM runs WHERE run_id = ?1", [key(200)])
+            .unwrap();
+        b.run.run_id = key(206).parse().unwrap();
+        b.run.finished_at = "2026-01-02T00:00:02Z".parse().unwrap();
+        index.record_with_source(&b, None).unwrap();
+        let rest = index.history_page(Some(&cursor), 5).unwrap();
+        assert_eq!(
+            rest.runs.into_iter().map(|r| r.run_id).collect::<Vec<_>>(),
+            expected[200..]
+        );
+        assert!(rest.next.is_none());
+    }
+
+    #[test]
+    fn saved_pages_report_skipped_rows_and_refuse_an_unusable_sort_key() {
+        let index = RunIndex::in_memory().unwrap();
+        let mut b = bundle(None, ResultState::Partial, Vec::new());
+        for n in [1, 2] {
+            b.run.run_id = format!("run_{n:032x}").parse().unwrap();
+            index.record_with_source(&b, None).unwrap();
+        }
+        index
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE runs SET started_at='not a timestamp' WHERE run_id < ?1",
+                [b.run.run_id.as_str()],
+            )
+            .unwrap();
+        let page = index.history_page(None, 1).unwrap();
+        assert_eq!(page.skipped, 1);
+        assert!(page.runs.is_empty());
+        let cursor = page.next.unwrap();
+        assert_eq!(
+            index.history_page(Some(&cursor), 1).unwrap().runs[0].run_id,
+            b.run.run_id.as_str()
+        );
+        index
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE runs SET finished_at='untrusted text' WHERE run_id < ?1",
+                [b.run.run_id.as_str()],
+            )
+            .unwrap();
+        assert!(index.history_page(None, 1).is_err());
+        assert!(RunIndex::unavailable().history_page(None, 5).is_err());
+        for n in [0, 201, usize::MAX] {
+            assert!(index.history_page(None, n).is_err());
+        }
+        let valid = cursor.encode();
+        for s in [
+            "".to_owned(),
+            format!("{valid} "),
+            valid.replace('~', "/"),
+            valid.replace("run_", "RUN_"),
+            valid.replace('Z', "+00:00"),
+            "a".repeat(81),
+        ] {
+            assert!(HistoryCursor::parse(&s).is_none());
+        }
     }
 
     #[test]

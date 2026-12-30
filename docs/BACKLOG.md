@@ -180,8 +180,8 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 
 - [x] ~~SQLite run index replacing the directory scan; retention and pruning.~~
       Bundles remain the source of truth; the index is rebuilt from them at
-      startup by `reconcile`. **Still open:** pagination for the run list, which
-      is bounded at 200 rows today, and the fleet-scale queries Phase 7 wants.
+      startup by `reconcile`. The [saved view](API.md) pages by exact finish
+      time and run ID. Fleet-scale queries remain open for Phase 7.
 - [x] ~~**A fresh `serve` lists runs it cannot open.**~~ `get_run`, `get_bundle`,
       `get_report` and `stream_events` resolved only through `RunManager::get`,
       which searches the in-memory `runs` vector - populated solely by runs
@@ -241,8 +241,8 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       duplication.
 - [x] ~~Run-to-run comparison view~~ — over `darcbench compare` and
       `GET /api/v1/runs/{a}/compare/{b}`. **Still open:** *server-to-server*
-      comparison, which needs a second machine's bundle to be importable, and
-      pagination of the run list, bounded at 200 rows today.
+      comparison, which needs a second machine's bundle to be importable.
+      The local picker can compare across pages.
 - [x] [Inspect individual repetitions](DATA-MODEL.md#individual-repetitions)
       by cycle in a saved recording or from the terminal. Recheck each
       series against the signed recording on demand.

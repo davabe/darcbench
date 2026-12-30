@@ -1712,6 +1712,13 @@ impl RunManager {
             .cloned()
     }
 
+    /// Reconnect a dashboard without opening the index or probing old files.
+    pub(crate) fn active_summary(&self) -> Option<RunSummary> {
+        let current = self.runs.read().ok()?.active()?.clone();
+        let summary = current.summary();
+        (!summary.state.is_terminal()).then_some(summary)
+    }
+
     pub(crate) fn list(&self) -> Vec<RunSummary> {
         self.runs
             .read()

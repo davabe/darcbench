@@ -13,6 +13,8 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Changed
 
+- Browse saved history beyond 200 runs and compare across pages. Reconnecting
+  to a live dashboard no longer requires reading the historical index.
 - `dbs/0.3.0-dev` excludes network diagnostics from Total, its stability
   factor and its weakest-category cap. Application scores require direct
   workload evidence. Both prior models remain available for verification.

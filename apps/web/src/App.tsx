@@ -77,7 +77,7 @@ function Dashboard() {
           api.meta(),
           api.profiles(),
           api.inventory(),
-          api.runs(),
+          api.activeRuns(),
         ]);
         if (cancelled) return;
         setMeta(agentMeta);

@@ -294,6 +294,7 @@ export interface RunListEntry {
   progress: number;
   total_score?: number | null;
   result_state?: ResultState | null;
+  durability_unconfirmed?: boolean;
 }
 
 /** The `baseline` / `candidate` side of a comparison, as the agent reports it. */

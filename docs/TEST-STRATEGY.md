@@ -17,7 +17,7 @@ cluster. Check CI on the exact revision for current counts and results.
 | End-to-end | `scripts/e2e.sh` | The real binary: doctor → run → verify → tamper detection |
 | Reference | `scripts/check-links.sh` | Every path named in a document or a doc comment still exists |
 | Dashboard | `apps/web/src/*.test.ts(x)` — Vitest, jsdom | The event fold, the API client, and what each panel says |
-| Browser | Playwright (manual) | The dashboard renders, streams and completes a run |
+| Browser | Playwright in GNU CI and manual live checks | Saved results, session isolation and keyboard inspection in CI. Live streaming and run controls during a manual check. |
 
 ## What is covered today
 

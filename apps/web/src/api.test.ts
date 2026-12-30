@@ -122,7 +122,30 @@ describe('requests', () => {
     const { api } = await freshApi();
     fetchMock.mockResolvedValueOnce(json({ runs: [{ run_id: 'run_a' }] }));
 
-    await expect(api.runs()).resolves.toEqual([{ run_id: 'run_a' }]);
+    await expect(api.activeRuns()).resolves.toEqual([{ run_id: 'run_a' }]);
+    expect(fetchMock.mock.calls[0]![0]).toBe('./api/v1/runs?view=active');
+  });
+
+  it('preserves the full history cursor within the dashboard prefix', async () => {
+    const { api } = await freshApi();
+    const id = 'run_' + '0'.repeat(32);
+    const time = '2026-12-02T00:00:00.120000001Z';
+    const cursor = time + '~' + id;
+    const page = { runs: [{ run_id: id, state: 'failed', finished_at: time }], next: cursor, skipped: 0 };
+    fetchMock.mockResolvedValueOnce(json(page)).mockResolvedValueOnce(json({ runs: [], skipped: 1, next: null }));
+    await expect(api.savedRuns()).resolves.toEqual(page);
+    await expect(api.savedRuns(cursor)).resolves.toEqual({ runs: [], skipped: 1, next: null });
+    const url = new URL(String(fetchMock.mock.calls[1]![0]), 'http://localhost/prefix/');
+    expect(url.pathname).toBe('/prefix/api/v1/runs');
+    expect(Object.fromEntries(url.searchParams)).toEqual({ view: 'saved', limit: '50', after: cursor });
+    fetchMock.mockResolvedValueOnce(json(page));
+    await expect(api.savedRuns(cursor)).rejects.toThrow(/invalid history/);
+    for (const broken of [{ ...page, skipped: -1 }, { ...page, skipped: 50 },
+      { ...page, runs: [...page.runs, ...page.runs] }, { ...page, next: 'private' },
+      { ...page, runs: [{ ...page.runs[0], run_id: 'wrong' }] }]) {
+      fetchMock.mockResolvedValueOnce(json(broken));
+      await expect(api.savedRuns()).rejects.toThrow(/invalid history/);
+    }
   });
 });
 

@@ -212,13 +212,32 @@ publishing the artifacts, its live summary includes
 before a restart. This process-local warning is absent from index-only
 summaries. Absence gives no guarantee of crash recovery.
 
-The list merges two sources and de-duplicates by run id: the runs this process
-is executing or has executed, and the run index. The first is the only place a
-run *in flight* appears, because it has no bundle yet; the second is the only
-place runs from a previous process appear. Listing only the first was the
-Phase 1 behaviour, and it meant a freshly started agent reported no runs next to
-a directory full of them. Bounded at 200 historical runs — pagination arrives
-with the fleet views in Phase 7.
+The default list keeps the original response. It merges this process's
+recent runs with up to 200 index rows, de-duplicates by run ID and excludes
+stale file references. Two read-only views address separate needs.
+
+| Request | Response |
+|---|---|
+| `GET /api/v1/runs?view=active` | `runs` contains zero or one nonterminal summary. No index reads or historical file checks. |
+| `GET /api/v1/runs?view=saved&limit=50` | `runs` contains saved summaries in finish order, `skipped` counts unavailable rows on this page and `next` is a continuation or `null`. |
+
+For saved history, pass the returned `next` unchanged as the URL-encoded
+`after` query parameter. Stop at `null`, even if an earlier page had no
+visible rows. The limit is a decimal integer from 1 through 200, default
+50. It bounds index rows considered for display. The reader looks ahead
+one row to detect the end. It never parses full bundles to list a page.
+Missing artifacts and unreadable summaries consume a slot. A malformed
+sort key at a required page boundary or an unavailable index returns
+`503 history_unavailable`. Invalid view combinations, continuations or
+limits return `400 invalid_page`.
+
+The saved view uses decreasing finish time at full recorded precision,
+then increasing run ID for ties. A new result above the cursor or removal
+of the anchor leaves the next position intact. This is a live index.
+Refresh from the first page to see new runs, moved rows or deletions.
+The dashboard keeps the current page and up to two selected summaries so
+the two runs can come from different pages. Opening a recording or
+comparing results rechecks the underlying evidence.
 
 ### `POST /api/v1/runs/{run_id}/cancel` — mutating
 

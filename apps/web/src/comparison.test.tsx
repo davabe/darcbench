@@ -7,10 +7,11 @@ import type { MetricDelta, RunComparison, RunListEntry } from './types';
 
 vi.mock('./api', async (importOriginal) => {
   const original = await importOriginal<typeof import('./api')>();
-  return { ...original, api: { ...original.api, runs: vi.fn(), compare: vi.fn() } };
+  return { ...original, api: { ...original.api, savedRuns: vi.fn(), compare: vi.fn() } };
 });
 
-const runs = vi.mocked(api.runs);
+const runs = vi.mocked(api.savedRuns);
+const page = (runs: RunListEntry[], next: string | null = null, skipped = 0) => ({ runs, next, skipped });
 const compare = vi.mocked(api.compare);
 
 function run(id: string, finishedAt: string, overrides: Partial<RunListEntry> = {}): RunListEntry {
@@ -67,7 +68,7 @@ function select(label: string) {
 }
 
 async function renderWithHistory(history: RunListEntry[] = HISTORY) {
-  runs.mockResolvedValue(history);
+  runs.mockResolvedValue(page(history));
   render(<RunComparisonPanel completedRunId={null} />);
   await waitFor(() => expect(screen.queryByText(/Reading the run history/)).toBeNull());
   // The history arriving starts a chain: default selection, then the effect
@@ -124,7 +125,7 @@ describe('the run picker', () => {
   });
 
   it('shows the history failure and lets the operator retry', async () => {
-    runs.mockRejectedValueOnce(new ApiError('boom', 'internal', 500)).mockResolvedValueOnce(HISTORY);
+    runs.mockRejectedValueOnce(new ApiError('boom', 'internal', 500)).mockResolvedValueOnce(page(HISTORY));
     render(<RunComparisonPanel completedRunId={null} />);
 
     await screen.findByText(/could not be read/);
@@ -135,7 +136,7 @@ describe('the run picker', () => {
   });
 
   it('refetches the history when a run completes, and not otherwise', async () => {
-    runs.mockResolvedValue(HISTORY);
+    runs.mockResolvedValue(page(HISTORY));
     const { rerender } = render(<RunComparisonPanel completedRunId={null} />);
     await waitFor(() => expect(runs).toHaveBeenCalledTimes(1));
 
@@ -146,18 +147,114 @@ describe('the run picker', () => {
   });
 });
 
+describe('saved history pages', () => {
+  const latest = [run('run_5', '2026-10-05T00:00:00Z'), run('run_4', '2026-10-04T00:00:00Z')];
+  const middle = [run('run_3', '2026-10-03T00:00:00Z'), run('run_2', '2026-10-02T00:00:00Z')];
+  const oldest = [run('run_1', '2026-10-01T00:00:00Z')];
+
+  it('distinguishes IDs even when both ends and all other labels coincide', async () => {
+    const ids = ['1' + '0'.repeat(15) + '2', '2' + '0'.repeat(15) + '2', '3' + '0'.repeat(15) + '3']
+      .map(s => 'run_' + '0'.repeat(15) + s);
+    await renderWithHistory(ids.map(id => run(id, '2026-10-01T00:00:00Z')));
+    const options = Array.from(select('Baseline').options);
+    expect(options.map(o => o.title)).toEqual(ids);
+    expect(options[0]?.textContent).toMatch(/^#1 · run_/);
+    expect(options[1]?.textContent).toMatch(/^#2 · run_/);
+    expect(options[2]?.textContent).toMatch(/^…00000003/);
+    fireEvent.change(select('Candidate'), { target: { value: ids[2] } });
+    expect(screen.getByText('Selected run IDs').parentElement?.textContent).toContain(ids[2]);
+    expect(screen.getByRole('link', { name: 'Review candidate' }).getAttribute('href')).toBe('./#recording=' + ids[2]);
+  });
+
+  it('keeps a pair across pages with only the two extra choices and can drop both', async () => {
+    runs.mockResolvedValueOnce(page(latest, 'first')).mockResolvedValueOnce(page(middle, 'second'))
+      .mockResolvedValueOnce(page(oldest)).mockResolvedValueOnce(page(middle, 'second'));
+    render(<RunComparisonPanel completedRunId={null} />);
+    const next = await screen.findByRole('button', { name: 'Older runs' });
+    const previous = screen.getByRole<HTMLButtonElement>('button', { name: 'Newer runs' });
+    expect(previous.disabled).toBe(true);
+    fireEvent.click(next);
+    await screen.findByText(/Page 2 · 2/);
+    expect(runs).toHaveBeenLastCalledWith('first');
+    expect(select('Candidate').value).toBe('run_5');
+    expect(select('Baseline').value).toBe('run_4');
+    expect(select('Baseline').options).toHaveLength(4);
+    fireEvent.change(select('Baseline'), { target: { value: 'run_2' } });
+    fireEvent.click(next);
+    await screen.findByText(/Page 3 · 1/);
+    expect(runs).toHaveBeenLastCalledWith('second');
+    expect(select('Baseline').options).toHaveLength(3);
+    expect(select('Baseline').value).toBe('run_2');
+    expect(select('Candidate').value).toBe('run_5');
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Older runs' }).disabled).toBe(true);
+    fireEvent.change(select('Baseline'), { target: { value: 'run_1' } });
+    expect(screen.getByRole('link', { name: 'Review baseline' }).getAttribute('href')).toBe('./#recording=run_1');
+    compare.mockResolvedValue(comparison());
+    fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
+    await waitFor(() => expect(compare).toHaveBeenCalledWith('run_1', 'run_5'));
+    fireEvent.click(previous);
+    await screen.findByText(/Page 2 · 2/);
+    expect(runs).toHaveBeenLastCalledWith('first');
+    fireEvent.click(screen.getByRole('button', { name: 'Use this page only' }));
+    await waitFor(() => expect(select('Baseline').value).toBe('run_2'));
+    expect(select('Candidate').value).toBe('run_3');
+    expect(select('Baseline').options).toHaveLength(2);
+  });
+
+  it('allows an empty page and a single selection to lead to a usable pair', async () => {
+    runs.mockResolvedValueOnce(page([], 'one', 3)).mockResolvedValueOnce(page(oldest, 'two'))
+      .mockResolvedValueOnce(page([run('run_0', '2026-09-30T00:00:00Z', { durability_unconfirmed: true })]));
+    render(<RunComparisonPanel completedRunId={null} />);
+    await screen.findByText(/Skipped 3 unavailable entries/);
+    expect(screen.queryByText(/No finished runs recorded yet/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Older runs' }));
+    await screen.findByText(/One run available here/);
+    fireEvent.click(screen.getByRole('button', { name: 'Older runs' }));
+    await waitFor(() => expect(select('Candidate').value).toBe('run_1'));
+    expect(select('Baseline').value).toBe('run_0');
+    expect(screen.getByRole('alert').textContent).toContain('storage sync');
+    expect(select('Baseline').selectedOptions[0]!.textContent).toContain('storage sync unconfirmed');
+  });
+
+  it('retains the last good page on failure and ignores a stale response after refresh', async () => {
+    let resolve!: (result: ReturnType<typeof page>) => void;
+    runs.mockResolvedValueOnce(page(latest, 'first')).mockRejectedValueOnce(new Error('Page unavailable'))
+      .mockReturnValueOnce(new Promise(done => { resolve = done; })).mockResolvedValueOnce(page(oldest));
+    render(<RunComparisonPanel completedRunId={null} />);
+    const next = await screen.findByRole('button', { name: 'Older runs' });
+    fireEvent.click(next);
+    expect((await screen.findByRole('alert')).textContent).toContain('Page unavailable');
+    expect(select('Candidate').value).toBe('run_5');
+    fireEvent.click(next);
+    expect(select('Candidate').disabled).toBe(true);
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
+    await screen.findByText(/One finished run recorded/);
+    await act(async () => { resolve(page(middle)); });
+    expect(screen.getByRole('link', { name: 'Review recording' }).getAttribute('href')).toBe('./#recording=run_1');
+    expect(screen.queryByRole('navigation')).toBeNull();
+  });
+
+  it('refuses a repeated cursor without discarding the current selection', async () => {
+    runs.mockResolvedValueOnce(page(latest, 'first')).mockResolvedValueOnce(page(middle, 'first'));
+    render(<RunComparisonPanel completedRunId={null} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Older runs' }));
+    await screen.findByText(/restart navigation/);
+    expect(select('Candidate').value).toBe('run_5');
+  });
+});
+
 describe('defaults after another run finishes', () => {
   const first = run('run_1', '2026-10-01T00:00:00Z');
   const second = run('run_2', '2026-10-02T00:00:00Z');
   const third = run('run_3', '2026-10-03T00:00:00Z');
 
   async function finish(before: RunListEntry[], after: RunListEntry[], choose?: () => void) {
-    runs.mockResolvedValue(before);
+    runs.mockResolvedValue(page(before));
     const { rerender } = render(<RunComparisonPanel completedRunId={null} />);
     await waitFor(() => expect(screen.queryByText(/Reading the run history/)).toBeNull());
     await act(async () => {});
     choose?.();
-    runs.mockResolvedValue(after);
+    runs.mockResolvedValue(page(after));
     rerender(<RunComparisonPanel completedRunId={after.at(-1)!.run_id} />);
     await waitFor(() => expect(select('Candidate').options).toHaveLength(after.length));
     await act(async () => {});
@@ -406,7 +503,7 @@ describe('a comparison', () => {
       expect(screen.getByRole('table')).toBeTruthy();
     }
 
-    runs.mockResolvedValueOnce(HISTORY.map((r) => ({ ...r, result_state: 'invalid', total_score: null })));
+    runs.mockResolvedValueOnce(page(HISTORY.map((r) => ({ ...r, result_state: 'invalid', total_score: null }))));
     fireEvent.click(screen.getByRole('button', { name: 'Refresh history' }));
     await screen.findByRole('button', { name: 'Compare' });
     if (stage === 'pending') await act(async () => answer(result));

@@ -1465,6 +1465,38 @@ assert quick in ids and endurance in ids, (quick, endurance, ids)
 open('$STATE/ids.txt','w').write(quick + chr(10) + endurance)
 "
 try "the index is a file under the state directory" test -f "$DARCBENCH_HOME/index.db"
+pycheck "the read-only session pages saved runs in exact CLI order without listing an active run" "
+from contextlib import closing
+import http.client, json
+from urllib.parse import urlencode
+row, = [s.split() for s in open('$STATE/cookies') if s.startswith('#HttpOnly_')]
+cookie = row[5] + '=' + row[6]
+def fetch(params, authenticated=True):
+    with closing(http.client.HTTPConnection('127.0.0.1', int('$PORT'), timeout=15)) as conn:
+        headers = {'Cookie': cookie} if authenticated else {}
+        conn.request('GET', '/api/v1/runs?' + urlencode(params), headers=headers)
+        with conn.getresponse() as response:
+            return response.status, json.loads(response.read())
+assert fetch(dict(view='saved'), False)[0] == 401
+assert fetch(dict(view='active')) == (200, {'runs': []})
+for invalid in [dict(view='saved', limit=0), dict(view='saved', limit=201),
+                dict(view='saved', after='invalid'), dict(view='active', limit=1)]:
+    code, error = fetch(invalid)
+    assert code == 400 and error['code'] == 'invalid_page'
+ids = [r['run_id'] for r in json.load(open('$STATE/status.json'))['runs']]
+for width in (1, 2, 200):
+    seen = []
+    params = dict(view='saved', limit=width)
+    for _ in range(len(ids)):
+        status, page = fetch(params)
+        assert status == 200 and page['skipped'] == 0
+        assert 0 < len(page['runs']) <= width
+        seen.extend(r['run_id'] for r in page['runs'])
+        if page['next'] is None:
+            break
+        params['after'] = page['next']
+    assert seen == ids and page['next'] is None
+"
 pycheck "a status poll during an exclusive operation skips missing history and never rebuilds it" "
 import fcntl, json, os, pathlib, shutil, subprocess
 source=pathlib.Path('$DARCBENCH_HOME')
