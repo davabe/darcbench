@@ -85,6 +85,11 @@ cluster. Check CI on the exact revision for current counts and results.
   subdirectory with the documented sibling output path. Inspection and
   preflight must succeed. A recognised VM must then be excluded from the
   physical study. Preview must leave the agent state directory absent.
+  Both jobs require the packaged offline verifier to reject this preview
+  without producing results. The field tests also exercise a five-attempt
+  fixture with a stub for the Rust verifier, including a reordered report,
+  a changed observation with an internally consistent new summary, clock
+  and identity changes, missing files and observer failures.
 - Required Quick and Endurance integration runs propagate a nonzero exit
   without a retry. Before temporary state is removed, the harness tries
   to report the run state, last module, its status and a stop category.

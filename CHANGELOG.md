@@ -69,6 +69,8 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - The CPU and memory field kit checks signed package temperature peaks
   and critical margins after each run. It records warm-up durations and
   separates within-run variability from shifts across five runs.
+  The packaged `verify-field-study.py` replays all five signed recordings
+  and checks the order, measurements and summary in the unsigned report.
   The [terminal review](docs/FIELD-STUDY.md#review-sensitivity-in-a-terminal)
   identifies medians sensitive to a single observation.
 - A [standalone Linux experiment](docs/experiments/2026-12-28-json-timing.md)

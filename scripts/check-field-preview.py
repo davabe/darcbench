@@ -24,7 +24,8 @@ def check(agent, commit):
         package.mkdir(mode=0o700)
         digest = hashlib.sha256(agent.read_bytes()).hexdigest()
         shutil.copy(agent, package / "darcbench")
-        shutil.copy(agent.with_name("field-study.py"), package)
+        for name in ("field-study.py", "study-field-timing.py", "verify-field-study.py"):
+            shutil.copy(agent.with_name(name), package)
         result = subprocess.run(
             [sys.executable, "-I", "field-study.py", "--commit", commit, "--sha256", digest,
              "--label", "H01", "--output", "../preview"],
@@ -77,6 +78,15 @@ def check(agent, commit):
                         and domains is None
                         and report.get("stop") == "Cache domain coverage is incomplete")
             require(ready or missing or no_cache, "Unexpected field preview outcome")
+        refused = subprocess.run(
+            [sys.executable, "-I", "verify-field-study.py", "--commit", commit, "--sha256", digest,
+             "--label", "H01", "--json", "../preview"],
+            cwd=package, timeout=30, capture_output=True,
+        )
+        require(refused.returncode == 2 and not refused.stdout
+                and b"Need a complete current study" in refused.stderr
+                and not (preview / "state").exists(),
+                "The packaged verifier must reject a preview without emitting results")
         print("Packaged field preview checked without collecting measurements")
 
 

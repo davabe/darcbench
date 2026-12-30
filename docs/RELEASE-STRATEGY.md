@@ -99,7 +99,8 @@ checkout gives no evidence that a particular revision passed them.
    Linux runners respectively.
 5. Native checks [reconstruct each archive](../scripts/package-static.sh)
    from its binary, pinned inventory, notices and the checked-out documents
-   and field helper. They compare the archive bytes and binary digests, check the
+   and field tools for collection, verification and analysis.
+   They compare the archive bytes and binary digests, check the
    version, bundled UI and calibration flag, then run the manifest and
    end-to-end checks against the extracted executable. Deterministic archive
    packaging covers member names, modes, ordering, ownership and timestamps.

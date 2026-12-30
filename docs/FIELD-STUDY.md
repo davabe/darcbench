@@ -188,6 +188,45 @@ directory or the signing key.** The summary in `report.json` is unsigned,
 can disclose hardware or performance information and requires manual review
 before any sharing. No files are transmitted by the helper.
 
+## Verify a complete study
+
+From the trusted package directory on the original Linux architecture,
+use the same `opts` and private directory after collection. Keep the
+measurements separate from the trusted scripts and executable.
+
+```bash
+python3 -I verify-field-study.py "${opts[@]}" ../measurements
+python3 -I verify-field-study.py "${opts[@]}" --drift ../measurements
+python3 -I verify-field-study.py "${opts[@]}" --review ../measurements
+```
+
+All three commands repeat verification. Use `--json` for aggregate counts
+instead of a table. The verifier checks the executable against the supplied
+SHA-256 before each call. It runs only `verify` on temporary private copies
+of the bundle and event log. The study tree stays unchanged. It checks
+the recorded checksums, command outcomes, inspection, preflight, observed
+temperatures and signed thermal limits. It requires one signing key,
+performance inventory and set of comparison fingerprints across five
+distinct recordings. The recorded gap from one signed finish time to the
+next signed start time must be at least 30 minutes.
+
+The verifier recomputes each analysis, including all 23 metrics per
+attempt, then checks the five rows in order and the summary. A missing
+attempt, inconsistent reading or symbolic link stops review. Moving the
+whole directory without changing its contents is fine. This check is
+for the current CPU and memory plan only. It accepts regular files up
+to 16 MiB each for the bundle, event log and run output, 4 MiB each for
+the report, inspection and doctor, and 1 MiB each for smaller records.
+Keep any refusal and the original files for investigation.
+
+The agent signs the run and commits to the event stream. The operator
+label, commit, observer logs and report remain unsigned. A consistent
+series cannot establish ownership of the key, the physical host, clock
+accuracy, actual idle time or absence of missed sensor peaks. A clock
+adjustment can produce a timing refusal even after a full wait. Check
+the reported scope, degraded modules and guard gaps separately. The
+executable digest needs an independent trusted handoff.
+
 ## Analysis plan
 
 1. Check all attempts and warnings, including degraded results. The helper
@@ -231,7 +270,10 @@ changes adaptive sampling, outlier handling or scoring.
 
 ### Review changes in run order
 
-From the matching source checkout, after verifying a complete series, run
+The packaged verifier can show this table directly with `--drift`.
+For a saved report without its recordings, use the matching source
+checkout for the following commands or remove the `scripts/` prefix
+when running them from a trusted package directory.
 
 ```bash
 python3 -I scripts/study-field-timing.py --drift /private/path/measurements/report.json
@@ -297,7 +339,7 @@ bounds still support the timing simulation if they include warm-up times.
 ### Simulate a change to batch size
 
 After checking all five local bundles and their event logs, use the
-matching **source checkout** to run this optional offline simulation.
+matching checkout or package to run this optional offline simulation.
 It needs a complete report that includes the warm-up durations.
 
 ```bash

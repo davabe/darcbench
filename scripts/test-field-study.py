@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 kit = runpy.run_path(str(Path(__file__).with_name("field-study.py")))
 timing = runpy.run_path(str(Path(__file__).with_name("study-field-timing.py")))
+replay = runpy.run_path(str(Path(__file__).with_name("verify-field-study.py")))
 Stop = kit["Stop"]
 TARGET = "x86_64-unknown-linux-musl"
 HASH = "f" * 64
@@ -67,6 +68,34 @@ def observation(n=14):
     context = {"calibration": {"metric.passes": 3},
                "sampling": {"extended": {"metric": {"additional_reps": 7}} if n == 14 else {}}}
     return kit["measure"](measured(n), "memory.bandwidth", context)
+
+
+def analysis_input(doctor):
+    modules = []
+    for name, (version, count) in kit["WORKLOADS"].items():
+        suffix = "iterations" if name == "cpu.mixed" else "passes"
+        keys = [f"metric{i}" for i in range(count)]
+        context = {
+            "plan": dict(doctor["memory_plan"]), "threads": 8, "target_rep_ms": 300,
+            "sampling": {"base_reps": 7, "max_reps": 14, "stability_bound": 0.15,
+                         "extended": {}},
+            "calibration": {f"{key}.{suffix}": 2 for key in keys},
+            "darcbench.comparability": {"fingerprint": name},
+        }
+        if name == "memory.bandwidth":
+            context["cache_domains"] = doctor["memory_plan"]["cache_domains"]
+        modules.append({"module": {"id": name, "version": version}, "status": "completed",
+                        "warnings": [], "context": context,
+                        "metrics": [dict(measured(7), key=key) for key in keys]})
+    return {
+        "meta": {"agent_build_hash": "sha256:" + HASH, "agent_version": kit["VERSION"],
+                 "build_target": TARGET, "build_profile": "release"},
+        "run": {"profile": "custom", "workload_profile": "standard", "state": "completed",
+                "duration_ms": 42000, "modules": [m["module"] for m in modules]},
+        "scores": {"scoring_model": kit["MODEL"], "uncalibrated": True,
+                   "total_is_standard": False},
+        "modules": modules,
+    }
 
 
 class FieldStudy(unittest.TestCase):
@@ -796,31 +825,8 @@ class FieldStudy(unittest.TestCase):
 
     def test_analysis_binds_results_to_the_build_and_preflight(self):
         _, doctor = readiness()
-        modules = []
-        for name, (version, count) in kit["WORKLOADS"].items():
-            suffix = "iterations" if name == "cpu.mixed" else "passes"
-            keys = [f"metric{i}" for i in range(count)]
-            context = {
-                "plan": dict(doctor["memory_plan"]), "threads": 8, "target_rep_ms": 300,
-                "sampling": {"base_reps": 7, "max_reps": 14, "stability_bound": 0.15,
-                             "extended": {}},
-                "calibration": {f"{key}.{suffix}": 2 for key in keys},
-                "darcbench.comparability": {"fingerprint": name},
-            }
-            if name == "memory.bandwidth":
-                context["cache_domains"] = doctor["memory_plan"]["cache_domains"]
-            modules.append({"module": {"id": name, "version": version}, "status": "completed",
-                            "warnings": [], "context": context,
-                            "metrics": [dict(measured(7), key=key) for key in keys]})
-        bundle = {
-            "meta": {"agent_build_hash": "sha256:" + HASH, "agent_version": kit["VERSION"],
-                     "build_target": TARGET, "build_profile": "release"},
-            "run": {"profile": "custom", "workload_profile": "standard", "state": "completed",
-                    "duration_ms": 42000, "modules": [m["module"] for m in modules]},
-            "scores": {"scoring_model": kit["MODEL"], "uncalibrated": True,
-                       "total_is_standard": False},
-            "modules": modules,
-        }
+        bundle = analysis_input(doctor)
+        modules = bundle["modules"]
         result, _ = kit["analyse"](bundle, doctor, HASH, TARGET)
         self.assertEqual(len(result["metrics"]), 23)
         self.assertEqual(result["module_versions"], VERSIONS)
@@ -981,6 +987,215 @@ class FieldStudy(unittest.TestCase):
                 if not isinstance(value, dict):
                     with self.subTest(key=key), patch.dict(part, {key: not value}):
                         self.assertRaises(Stop, kit["verified"], result)
+
+
+class FieldReplay(unittest.TestCase):
+    """Build a private five-attempt fixture. Stub only the Rust verifier."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.args = argparse.Namespace(directory=self.root, binary=self.root / "agent",
+                                       commit="c" * 40, sha256=HASH, label="H01")
+        self.attempt = self.root / "attempt-02"
+        self.agent_output = {
+            "signature_valid": True, "scores_recomputed_match": True, "score_card_matched": True,
+            "agent_build_hash": "sha256:" + HASH, "path": "bundle.json",
+            "event_log": dict(consistent=True, telemetry_recomputed=True, events=3, telemetry_ticks=2),
+            "evidence": dict(contract_checked_modules=2, sampled_metrics=23, summary_only_metrics=0,
+                             unknown_contract_modules=0, incomplete_modules=0, unattempted_modules=0,
+                             changed_comparability_modules=0, missing_comparability_records=0,
+                             cpu_allocation_gaps=0, consistent=True),
+        }
+        self.report = dict(schema=kit["SCHEMA"], version=kit["VERSION"], target=TARGET, label="H01",
+                           module_versions=VERSIONS, agent_sha256=HASH, commit=self.args.commit,
+                           mode="collect", status="complete", scope="bare_metal", workers=8, runs=[])
+        inspect, doctor = readiness()
+        self.bundles = []
+        for number in range(1, 6):
+            folder = self.root / f"attempt-{number:02d}"
+            folder.mkdir()
+            name = f"run_{number:032x}"
+            dest = self.root / "state/runs" / name
+            dest.mkdir(parents=True)
+            bundle = analysis_input(doctor)
+            bundle.update(environment=inspect["inventory"], signature={"public_key": "private-fixture"},
+                          telemetry=dict(samples=2, cpu_temp_c_max=55, cpu_critical_margin_samples=2,
+                                         cpu_critical_margin_c_min=40))
+            bundle["run"].update(
+                run_id=name, started_at=f"2026-04-21T0{number}:00:00Z",
+                finished_at=f"2026-04-21T0{number}:00:42.125000001Z", duration_ms=42000 + number,
+                environment_digest="same", events_digest=f"digest{number}", event_count=1)
+            self.bundles.append(bundle)
+            row, _ = kit["analyse"](bundle, doctor, HASH, TARGET)
+            self.report["runs"].append(row)
+            initial = dict(max_c=43, min_critical_margin_c=31, sensors=1, critical_limits=1)
+            tick = dict(initial, seconds=1.0)
+            signed = dict(doctor["preflight"], type="run.preflight.completed")
+            kit["document"](folder / "inspect.json", inspect)
+            kit["document"](folder / "doctor.json", doctor)
+            kit["document"](folder / "analysis.json", row)
+            kit["document"](folder / "starting-temperatures.json", initial)
+            kit["document"](folder / "verify.json", dict(self.agent_output, path="/private/original"))
+            (folder / "temperatures.ndjson").write_text(json.dumps(tick) + "\n")
+            for action in ("inspect", "doctor", "run", "verify"):
+                kit["document"](folder / f"{action}.status.json",
+                                dict(exit=0, started_unix=99, seconds=45 if action == "run" else 0.25))
+            records = [signed, {"type": "report.ready"}, {"type": "run.completed"}]
+            (dest / "events.ndjson").write_text("".join(json.dumps(r) + "\n" for r in records))
+            self.store(number)
+        self.report["summary"] = kit["summarise"](self.report["runs"])
+        kit["document"](self.root / "report.json", self.report)
+        self.enterContext(patch.dict(replay["review"].__globals__, {
+            "verify": lambda *args: copy.deepcopy(self.agent_output),
+        }))
+        self.enterContext(patch.object(replay["platform"], "machine", return_value="x86_64"))
+
+    def store(self, number=2):
+        folder = self.root / f"attempt-{number:02d}"
+        bundle = self.bundles[number - 1]
+        name = bundle["run"]["run_id"]
+        dest = self.root / "state/runs" / name
+        for path in (folder / "run.json", dest / "bundle.json"):
+            path.write_text(json.dumps(bundle))
+        meta = {"run": name, "files": {path.name: kit["digest"](path) for path in dest.iterdir()}}
+        (folder / "evidence.json").write_text(json.dumps(meta))
+
+    def rejected(self, reason):
+        with self.assertRaisesRegex(replay["kit"]["Stop"], reason):
+            replay["review"](self.args)
+
+    def test_reconstruct_uses_signed_data_in_order_without_modifying_files(self):
+        def tree():
+            return {p: kit["digest"](p) for p in self.root.rglob("*") if p.is_file()}
+        before = tree()
+        report, counts = replay["review"](self.args)
+        self.assertEqual(report, self.report)
+        self.assertEqual(tree(), before)
+        self.assertEqual((counts["runs"], counts["metric_series"], counts["measured"],
+                          counts["warmups"], counts["shortest_recorded_rest_seconds"]),
+                         (5, 115, 805, 230, 3557))
+        self.assertFalse(counts["report_signed"])
+        self.assertNotIn("private", json.dumps(counts))
+        self.assertNotIn("run_", json.dumps(counts))
+        self.assertNotIn(self.args.label, json.dumps(counts))
+        self.assertNotIn(HASH, json.dumps(counts))
+        self.assertEqual(len(timing["drift"](report).splitlines()), 31)
+
+    def test_summary_cannot_authorise_a_changed_order_or_fabricated_measurements(self):
+        report = self.root / "report.json"
+        self.report["runs"].reverse()
+        report.write_text(json.dumps(self.report))
+        self.rejected("order")
+        self.report["runs"].reverse()
+        self.report["runs"][2]["metrics"]["cpu.mixed.metric0"]["median"] = 999
+        self.report["summary"] = kit["summarise"](self.report["runs"])
+        report.write_text(json.dumps(self.report))
+        self.rejected("Report rows")
+
+    def test_signer_inventory_fingerprints_reuse_and_recorded_rest(self):
+        b = self.bundles[1]
+        for part, key, value, reason in [
+            ("signature", "public_key", "other", "Signer"),
+            ("run", "environment_digest", "other", "inventory"),
+            ("run", "events_digest", "digest1", "Repeated"),
+            ("run", "started_at", "2026-04-21T01:30:42.125Z", "required rest"),
+            ("run", "finished_at", "2026-04-21T02:00:00Z", "out of order"),
+        ]:
+            with self.subTest(key=key), patch.dict(b[part], {key: value}):
+                self.store()
+                self.rejected(reason)
+        b["run"]["started_at"] = "2026-04-21T01:30:42.125000001Z"
+        self.store()
+        _, result = replay["review"](self.args)
+        self.assertEqual(result["shortest_recorded_rest_seconds"], 1800)
+        b["modules"][0]["context"]["darcbench.comparability"]["fingerprint"] = "other"
+        self.store()
+        self.rejected("comparison")
+
+    def test_extra_missing_or_repeated_runs_and_links_are_rejected(self):
+        extra = self.root / "state/runs/run_extra"
+        extra.mkdir()
+        self.rejected("Unaccounted")
+        extra.rmdir()
+        first = self.root / "attempt-01/evidence.json"
+        second = self.attempt / "evidence.json"
+        second.write_bytes(first.read_bytes())
+        self.rejected("repeated")
+        second.unlink()
+        second.symlink_to(first)
+        self.rejected("regular")
+        self.attempt.rename(self.root / "missing")
+        self.rejected("five attempts")
+
+
+    def test_recheck_refuses_edited_documents_and_fresh_verification_failures(self):
+        with patch.dict(self.agent_output, signature_valid=False):
+            self.rejected("Signature")
+        with patch.dict(self.agent_output, digest="different"):
+            self.rejected("Saved verification")
+        for name, text, reason in (
+            ("run.json", "{}", "Run output"),
+            ("analysis.json", "{}", "Analysis"),
+            ("run.status.json", '{"exit":false,"seconds":45,"started_unix":99}', "unsuccessful"),
+            ("temperatures.ndjson", '{"seconds":0,"sensors":true,"critical_limits":1}', "coverage"),
+        ):
+            path = self.attempt / name
+            original = path.read_bytes()
+            with self.subTest(file=name):
+                path.write_text(text)
+                self.rejected(reason)
+                path.write_bytes(original)
+        events = next((self.root / "state/runs").glob("*2/events.ndjson"))
+        events.write_bytes(events.read_bytes() + b"\n")
+        self.rejected("checksums")
+
+    def test_read_boundaries_and_strict_json(self):
+        self.assertFalse(replay["same"]([False, True], [0, 1]))
+        self.assertFalse(replay["same"](0.0, -0.0))
+        for bad in (b'{"a":1,"a":2}', b'NaN', b'1e999', b'\xff'):
+            with self.subTest(bad=bad), self.assertRaises((ValueError, replay["kit"]["Stop"])):
+                replay["decode"](bad)
+        path = self.attempt / "doctor.json"
+        with self.assertRaisesRegex(replay["kit"]["Stop"], "review limit"):
+            replay["read"](path, path.stat().st_size - 1)
+        link = self.root / "link"
+        link.symlink_to(self.root)
+        with self.assertRaisesRegex(replay["kit"]["Stop"], "links"):
+            replay["study_root"](link / ".." / self.root.name)
+
+    def test_verifier_is_pinned_and_receives_only_the_two_snapshots(self):
+        binary = self.args.binary
+        binary.write_text("placeholder")
+        files = {"bundle.json": b"{}", "events.ndjson": b"{}\n"}
+
+        def inspect(cmd, cwd, env, **options):
+            self.assertEqual(cmd, [binary, "--home", cwd / "state", "--json", "verify",
+                                   "bundle.json", "--events", "events.ndjson"])
+            self.assertEqual(set(env), {"HOME", "PATH", "LC_ALL"})
+            self.assertEqual({p.name: p.read_bytes() for p in cwd.iterdir()}, files)
+            self.assertEqual(options["stderr"], subprocess.DEVNULL)
+            self.assertTrue(options["check"])
+            return subprocess.CompletedProcess(cmd, 0, stdout=b'{"replayed":true}')
+
+        with patch.object(subprocess, "run", side_effect=inspect) as launch:
+            with self.assertRaisesRegex(replay["kit"]["Stop"], "digest"):
+                replay["verify"](binary, HASH, files)
+            launch.assert_not_called()
+            self.assertEqual(replay["verify"](binary, kit["digest"](binary), files), {"replayed": True})
+            self.assertFalse(launch.call_args.kwargs["cwd"].exists())
+
+    def test_cli_keeps_private_data_and_tracebacks_out_of_errors(self):
+        (self.root / "report.json").write_bytes(b'{"SECRET":1,"SECRET":2}')
+        result = subprocess.run(
+            [sys.executable, "-I", replay["__file__"], "--binary", self.args.binary,
+             "--sha256", HASH, "--commit", self.args.commit, "--json", self.root],
+            capture_output=True, check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(result.stdout)
+        self.assertNotIn(b"SECRET", result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
 
 
 if __name__ == "__main__":

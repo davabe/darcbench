@@ -80,6 +80,8 @@ include the dashboard. See [how to verify a field build](docs/RELEASE-STRATEGY.m
 and the [offline CPU and memory study](docs/FIELD-STUDY.md). That study
 requires Python 3.11 or newer. It uses an explicit subset with Standard
 sampling, returns a Custom result and never contacts a measurement service.
+Use the packaged [study verifier](docs/FIELD-STUDY.md#verify-a-complete-study)
+to check all five local recordings before interpreting the summary.
 
 For a source build, install Rust through rustup. Node.js and pnpm are
 optional if you only need the built-in console. Release builds use the
