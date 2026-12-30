@@ -21,6 +21,21 @@ secret. In a trusted browser append `#token=` followed by the URL-encoded
 value. The bearer remains valid after the read-only cookie exchange.
 Starting the server never starts a benchmark.
 
+### Process and thread limits
+
+`run` and `serve` check that Linux can start a scheduler, the blocking
+workload task and the watchdog together. They use a second scheduler
+when there is capacity and more than one CPU. The agent sets that count
+directly, independently of `TOKIO_WORKER_THREADS`. The workload still
+chooses its own parallelism from the machine's CPU allocation.
+
+If startup reports a worker shortage, check the account's process limit,
+the service's task limit and available memory. `doctor` and saved-result
+commands can still run without the scheduler pool. The startup check
+cannot reserve resources for later use. Starting an interpreter, sending
+its input and reading both output streams can still fail during a run.
+See the [process-limit trials](experiments/2026-12-30-worker-limits.md).
+
 ### Remote access
 
 **Use an SSH tunnel** to reach the default loopback address.

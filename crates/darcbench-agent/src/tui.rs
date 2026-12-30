@@ -729,7 +729,7 @@ pub(crate) async fn drive(handle: Arc<RunHandle>) -> Result<Outcome> {
     let mut terminal = ManuallyDrop::new(Terminal::new(CrosstermBackend::new(std::io::stdout()))?);
     terminal.clear()?;
 
-    let mut keys = key_reader();
+    let mut keys = key_reader()?;
     let mut ticker = tokio::time::interval(FRAME);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -845,28 +845,30 @@ fn is_quit(key: &KeyEvent) -> bool {
 /// `event::read` blocks, so it cannot run on a runtime worker. The thread ends
 /// when the receiver is dropped: the send fails and the loop breaks, which
 /// happens within one poll interval of the dashboard exiting.
-fn key_reader() -> tokio::sync::mpsc::UnboundedReceiver<KeyEvent> {
+fn key_reader() -> std::io::Result<tokio::sync::mpsc::UnboundedReceiver<KeyEvent>> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    std::thread::spawn(move || loop {
-        match event::poll(Duration::from_millis(100)) {
-            Ok(true) => match event::read() {
-                Ok(TermEvent::Key(key)) => {
-                    if tx.send(key).is_err() {
+    std::thread::Builder::new()
+        .name("darcbench-keys".into())
+        .spawn(move || loop {
+            match event::poll(Duration::from_millis(100)) {
+                Ok(true) => match event::read() {
+                    Ok(TermEvent::Key(key)) => {
+                        if tx.send(key).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                },
+                Ok(false) => {
+                    if tx.is_closed() {
                         break;
                     }
                 }
-                Ok(_) => {}
                 Err(_) => break,
-            },
-            Ok(false) => {
-                if tx.is_closed() {
-                    break;
-                }
             }
-            Err(_) => break,
-        }
-    });
-    rx
+        })?;
+    Ok(rx)
 }
 
 // --- rendering -------------------------------------------------------------

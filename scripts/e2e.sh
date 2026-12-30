@@ -167,6 +167,30 @@ echo
 echo "CLI"
 try "required runs preserve exit status and disclose only fixed diagnostic labels" check_required_run
 try "--version" "$BIN" --version
+pycheck "diagnostics work without new threads and a worker shortage leaves no state" "
+import json,os,pathlib,resource,subprocess
+binary=os.environ['DARCBENCH_BIN']
+home=pathlib.Path(os.environ['DARCBENCH_HOME']).with_name('worker-check')
+env=dict(os.environ,DARCBENCH_HOME=str(home),TOKIO_WORKER_THREADS='0')
+def isolated_limit():
+    # Only this child inherits the limits. A privileged job may be exempt.
+    resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+    resource.setrlimit(resource.RLIMIT_NPROC,(0,0))
+def call(*args):
+    return subprocess.run([binary,'--json',*args],capture_output=True,env=env,
+                          timeout=60,preexec_fn=isolated_limit)
+preview=call('doctor','--profile','quick','--modules','cpu.mixed')
+plan=json.loads(preview.stdout)
+assert plan['modules']==['cpu.mixed']
+assert preview.returncode==(0 if plan['preflight']['passed'] else 2)
+for args in [('run','--expect-agent-sha256','0'*64,'--modules','unregistered.module'),
+             ('serve','--port','0')]:
+    refused=call(*args)
+    assert refused.returncode==1 and not refused.stdout and not home.exists()
+    # With an exempt account, the invalid request itself prevents work.
+    assert any(msg in refused.stderr for msg in
+               (b'cannot start the agent workers',b'agent SHA-256 differs',b'port 0 would bind'))
+"
 AGENT_DIGEST=$(sha256sum < "$BIN" | cut -d' ' -f1)
 wrong_digest=$(printf '%064d' 0)
 # The unknown module also prevents work if the executable guard regresses.

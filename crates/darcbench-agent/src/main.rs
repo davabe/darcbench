@@ -53,11 +53,17 @@ fn main() -> Result<()> {
 
     let mut builder = if matches!(
         cli.command,
-        Some(Command::Status { .. } | Command::Cancel { .. })
+        Some(Command::Run { .. } | Command::Serve { .. })
     ) {
-        tokio::runtime::Builder::new_current_thread()
+        // Module parallelism is chosen separately, from the measured CPU
+        // allocation. The scheduler handles control and monitoring only.
+        let workers = scheduler_workers()
+            .context("cannot start the agent workers. Check process, thread and memory limits")?;
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(workers);
+        builder
     } else {
-        tokio::runtime::Builder::new_multi_thread()
+        tokio::runtime::Builder::new_current_thread()
     };
     let runtime = builder
         .enable_all()
@@ -72,6 +78,27 @@ fn main() -> Result<()> {
             std::process::exit(1);
         }
     }
+}
+
+/// Tokio can panic when starting a worker or the first blocking task.
+/// Probe the scheduler, workload and watchdog slots together before
+/// opening state. Capacity may still change after the check.
+fn scheduler_workers() -> io::Result<usize> {
+    let parallel = std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+    let gate = std::sync::Mutex::new(());
+    std::thread::scope(|scope| {
+        // Dropping the lock releases all probes, including on early return.
+        let _held = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let probe = || std::thread::Builder::new().spawn_scoped(scope, || drop(gate.lock()));
+        // One scheduler and two blocking tasks can run concurrently.
+        // A second scheduler is useful when there is room for it.
+        for _ in 0..3 {
+            probe()?;
+        }
+        Ok(if parallel && probe().is_ok() { 2 } else { 1 })
+    })
 }
 
 fn init_logging(cli: &Cli) {

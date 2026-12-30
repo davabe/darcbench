@@ -763,7 +763,7 @@ pub enum ExecError {
     },
     #[error("`{path}` did not finish within {seconds}s and was killed")]
     Timeout { path: String, seconds: u64 },
-    #[error("could not read the output of `{path}`: {source}")]
+    #[error("could not complete child I/O for `{path}`: {source}")]
     Read {
         path: String,
         #[source]
@@ -992,29 +992,28 @@ fn execute(
         }
     });
 
-    // Before the readers, because a child that fills its output pipe while
-    // waiting for input would otherwise deadlock against a writer that has not
-    // started. Detached rather than joined: if the child never reads, the
-    // thread dies with the pipe when the child is killed, and the timeout below
-    // is what bounds this function either way.
-    if let Some(bytes) = input {
-        if let Some(mut pipe) = child.stdin.take() {
-            let owned = bytes.to_vec();
-            std::thread::spawn(move || {
-                use std::io::Write;
-                // Both errors are expected and neither is actionable: a child
-                // that exited early gives `EPIPE`, and one that never read
-                // gives nothing. The failure surfaces as the command's own
-                // non-zero status, which the caller already checks.
-                let _ = pipe.write_all(&owned);
-                let _ = pipe.flush();
-                // Dropped here, which is the EOF the child is waiting for.
-            });
+    let pipes = match ChildPipes::start(&mut child, input) {
+        Ok(pipes) => pipes,
+        Err(source) => {
+            // A missing worker must never look like an empty pipe. Use the
+            // same ownership checks and bounded teardown as an expired child.
+            if isolated {
+                let _ = wait_for_group(
+                    &mut child,
+                    reporter,
+                    started,
+                    Duration::ZERO,
+                    &path,
+                    startup_waits,
+                    observation,
+                );
+            } else {
+                let _ = child.kill();
+                reap(&mut child);
+            }
+            return Err(ExecError::Read { path, source });
         }
-    }
-
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
+    };
 
     if isolated {
         let status = wait_for_group(
@@ -1026,12 +1025,9 @@ fn execute(
             startup_waits,
             observation,
         )?;
-        return Ok(Output {
-            status,
-            stdout: collect(stdout, "stdout"),
-            stderr: collect(stderr, "stderr"),
-            elapsed: started.elapsed(),
-        });
+        return pipes
+            .finish(status, started)
+            .map_err(|source| ExecError::Read { path, source });
     }
 
     // Polled rather than waited on, because `wait` has no timeout and a
@@ -1058,8 +1054,6 @@ fn execute(
         }
     }
 
-    let stdout = collect(stdout, "stdout");
-    let stderr = collect(stderr, "stderr");
     if timed_out {
         return Err(ExecError::Timeout {
             path,
@@ -1067,12 +1061,9 @@ fn execute(
         });
     }
     let status = child.try_wait().ok().flatten().and_then(|s| s.code());
-    Ok(Output {
-        stdout,
-        stderr,
-        status,
-        elapsed: started.elapsed(),
-    })
+    pipes
+        .finish(status, started)
+        .map_err(|source| ExecError::Read { path, source })
 }
 
 const PIDFD_POLL: u8 = 1;
@@ -1218,50 +1209,101 @@ impl CapturedOutput {
     }
 }
 
-/// Starts a thread reading one stream to end, so the child never blocks on a
-/// full pipe.
-///
-/// Memory remains bounded even if the child writes indefinitely. Once the
-/// retained prefix is full, the thread keeps draining into a fixed-size buffer
-/// and discards each chunk. This preserves child liveness without letting a
-/// verbose interpreter or container exhaust the host's memory.
-fn drain<R: std::io::Read + Send + 'static>(
-    stream: Option<R>,
-) -> Option<std::sync::mpsc::Receiver<CapturedOutput>> {
-    let mut stream = stream?;
+type PipeResult<T> = std::sync::mpsc::Receiver<std::io::Result<T>>;
+
+/// Every configured pipe needs its own worker. Running a writer or a
+/// reader inline could block the supervisor before it checks its deadline.
+struct ChildPipes {
+    input: Option<PipeResult<()>>,
+    stdout: PipeResult<CapturedOutput>,
+    stderr: PipeResult<CapturedOutput>,
+}
+
+impl ChildPipes {
+    fn start(child: &mut std::process::Child, input: Option<&[u8]>) -> std::io::Result<Self> {
+        let missing = || std::io::Error::other("missing child pipe");
+        let input = if let Some(bytes) = input {
+            let mut pipe = child.stdin.take().ok_or_else(missing)?;
+            let owned = bytes.to_vec();
+            Some(pipe_worker(move || {
+                use std::io::Write;
+                pipe.write_all(&owned)?;
+                pipe.flush()
+            })?)
+        } else {
+            None
+        };
+        let stdout = child.stdout.take().ok_or_else(missing)?;
+        let stderr = child.stderr.take().ok_or_else(missing)?;
+        Ok(Self {
+            input,
+            stdout: pipe_worker(move || drain(stdout))?,
+            stderr: pipe_worker(move || drain(stderr))?,
+        })
+    }
+
+    fn finish(self, status: Option<i32>, started: Instant) -> std::io::Result<Output> {
+        // A failed command can close stdin immediately. Preserve that exit
+        // status and its diagnostics. For a successful exit require the
+        // entire input to have reached the pipe and both readers to see EOF.
+        if let (Some(0), Some(input)) = (status, self.input) {
+            receive_pipe(input)?;
+        }
+        Ok(Output {
+            stdout: receive_pipe(self.stdout)?.render("stdout"),
+            stderr: receive_pipe(self.stderr)?.render("stderr"),
+            status,
+            elapsed: started.elapsed(),
+        })
+    }
+}
+
+fn pipe_worker<T: Send + 'static>(
+    task: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<PipeResult<T>> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("darcbench-child-io".into())
         .spawn(move || {
-            let mut prefix = Vec::with_capacity(MAX_CAPTURED_OUTPUT_BYTES);
-            let mut total_bytes = 0u64;
-            let mut chunk = [0u8; 16 * 1024];
-            loop {
-                let read = match std::io::Read::read(&mut stream, &mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => read,
-                };
-                total_bytes = total_bytes.saturating_add(read as u64);
-                let retained = (MAX_CAPTURED_OUTPUT_BYTES - prefix.len()).min(read);
-                prefix.extend_from_slice(&chunk[..retained]);
-            }
-            // A send failure means the receiver gave up waiting, which is the
-            // abandoned-reader case and needs nothing further.
-            let _ = sender.send(CapturedOutput {
-                prefix,
-                total_bytes,
-            });
-        })
-        .ok()?;
-    Some(receiver)
+            // The supervisor may already have killed the child or given up.
+            let _ = sender.send(task());
+        })?;
+    Ok(receiver)
 }
 
-/// Takes whatever a reader produced, waiting only briefly.
-fn collect(receiver: Option<std::sync::mpsc::Receiver<CapturedOutput>>, stream: &str) -> String {
+fn receive_pipe<T>(receiver: PipeResult<T>) -> std::io::Result<T> {
+    use std::sync::mpsc::RecvTimeoutError;
     receiver
-        .and_then(|receiver| receiver.recv_timeout(DRAIN_GRACE).ok())
-        .map(|captured| captured.render(stream))
-        .unwrap_or_default()
+        .recv_timeout(DRAIN_GRACE)
+        .map_err(|error| match error {
+            RecvTimeoutError::Timeout => {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "child pipe did not close")
+            }
+            RecvTimeoutError::Disconnected => std::io::Error::other("child I/O worker stopped"),
+        })?
+}
+
+/// Keep consuming once the prefix is full so the child cannot deadlock on
+/// a full pipe. Small replies need only the first chunk of storage.
+fn drain(mut stream: impl std::io::Read) -> std::io::Result<CapturedOutput> {
+    let mut chunk = [0u8; 16 * 1024];
+    let mut prefix = Vec::with_capacity(chunk.len());
+    let mut total_bytes = 0u64;
+    loop {
+        let read = match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+            Ok(read) => read,
+        };
+        total_bytes = total_bytes.saturating_add(read as u64);
+        let retained = (MAX_CAPTURED_OUTPUT_BYTES - prefix.len()).min(read);
+        prefix.extend_from_slice(&chunk[..retained]);
+    }
+    Ok(CapturedOutput {
+        prefix,
+        total_bytes,
+    })
 }
 
 /// Waits for a killed child, but not forever.
@@ -1879,6 +1921,57 @@ mod tests {
         assert_large_stream_is_bounded("2", "stderr");
     }
 
+    #[test]
+    fn interrupted_reads_resume_but_a_read_error_never_becomes_eof() {
+        use std::io::{Error, ErrorKind, Read};
+        struct Reader(u8);
+        impl Read for Reader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(ErrorKind::Interrupted.into()),
+                    2 => {
+                        buf[0] = b'x';
+                        Ok(1)
+                    }
+                    _ => Err(Error::other("incomplete pipe")),
+                }
+            }
+        }
+
+        assert!(matches!(drain(Reader(0)), Err(e) if e.kind() == ErrorKind::Other));
+        let empty = drain(std::io::empty()).unwrap();
+        assert_eq!(empty.total_bytes, 0);
+        assert!(empty.render("stdout").is_empty());
+        let (send, recv) = std::sync::mpsc::channel::<std::io::Result<()>>();
+        drop(send);
+        assert!(receive_pipe(recv).is_err());
+    }
+
+    #[test]
+    fn incomplete_input_prevents_success_but_preserves_a_failed_command() {
+        let (shell, _) = runtime_fixture();
+        let input = vec![b'x'; 2 * 1024 * 1024];
+        let invoke = |script: &str| {
+            run_with_stdin(
+                &shell,
+                &["-c", script],
+                Some(&input),
+                Duration::from_secs(10),
+            )
+        };
+        let complete = invoke("wc -c").unwrap();
+        assert!(complete.succeeded());
+        assert_eq!(complete.stdout.trim(), input.len().to_string());
+        assert!(matches!(
+            invoke("exec 0<&-; echo ok"),
+            Err(ExecError::Read { source, .. }) if source.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+        let failed = invoke("exec 0<&-; echo failure >&2; exit 37").unwrap();
+        assert_eq!(failed.status, Some(37));
+        assert_eq!(failed.stderr.trim(), "failure");
+    }
+
     /// A pipe reaches EOF when every write end closes, including one a
     /// grandchild inherited - so "the child exited" does not bound the read.
     #[test]
@@ -1899,9 +1992,10 @@ mod tests {
             "an orphan held the agent for {:?}",
             started.elapsed()
         );
-        // Whatever it returns, it must return promptly. The output may be lost,
-        // which is the accepted trade.
-        let _ = output;
+        assert!(matches!(
+            output,
+            Err(ExecError::Read { source, .. }) if source.kind() == std::io::ErrorKind::TimedOut
+        ));
     }
 
     /// The rejection list is a security advisory, so it must not stop at the
