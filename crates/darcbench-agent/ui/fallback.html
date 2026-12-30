@@ -88,6 +88,12 @@ a{color:var(--cyan)}
   <strong>Provisional scoring.</strong> <span id="calibration-text"></span>
 </div>
 
+<div class="banner" id="unsaved" role="alert" aria-label="Unsaved results" hidden>
+  <strong>Results in memory only.</strong> The agent could not save these failed runs.
+  Download the diagnostic JSON before stopping the agent. The full event log is unavailable.
+  <div id="unsaved-links" style="overflow-wrap:anywhere"></div>
+</div>
+
 <div class="row">
   <label for="profile" class="sub" style="margin:0">Profile</label>
   <select id="profile" aria-label="Benchmark profile" disabled></select>

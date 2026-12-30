@@ -21,6 +21,7 @@
   var incomplete = false;
   var finalLabel = null;
   var calibrated = false;
+  var unsaved = [];
   var metrics = new Map();
   var metricsTimer = null;
   var preview = null;
@@ -132,6 +133,7 @@
       })
       .then(function (data) {
         $("readonly").hidden = Boolean(token);
+        unsaved = unsavedRunIds(data);
         var active = data.runs.find(function (run) {
           return ["created", "preflight", "running", "finalizing"].includes(run.state);
         });
@@ -162,6 +164,7 @@
   // --- run control ---------------------------------------------------------
 
   function controls() {
+    renderUnsaved();
     var option = $("profile").selectedOptions[0];
     var locked = !token || busy || Boolean(runId);
     $("profile").disabled = locked;
@@ -169,6 +172,23 @@
     $("cancel").disabled = !token || !runId || busy;
     $("start").disabled = $("check").disabled || !preview || preview.profile !== $("profile").value ||
       !(preview.passed || (preview.canOverride && $("ack").checked));
+  }
+
+  function renderUnsaved() {
+    var links = $("unsaved-links");
+    $("unsaved").hidden = !unsaved.length;
+    links.replaceChildren();
+    if (!unsaved.length) { return; }
+    if (runId) { links.textContent = "Downloads resume after the current run."; return; }
+    unsaved.forEach(function (id) {
+      var row = document.createElement("p");
+      var link = document.createElement("a");
+      link.href = apiRoot + "/runs/" + encodeURIComponent(id) + "/bundle";
+      link.download = id + ".json";
+      link.textContent = "Download JSON · " + id;
+      row.appendChild(link);
+      links.appendChild(row);
+    });
   }
 
   function resetPreview() {
@@ -414,6 +434,14 @@
           log("  verdict", typeof reason === "string" ? reason : JSON.stringify(reason));
         });
         finish();
+        if (event.state === "failed") {
+          api(apiRoot + "/runs?view=active").then(function (data) {
+            unsaved = unsavedRunIds(data);
+            renderUnsaved();
+          }).catch(function () {
+            log("error", "Could not check for unsaved results. Reload before stopping the agent.");
+          });
+        }
         break;
 
       case "run.invalidated":

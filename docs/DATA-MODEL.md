@@ -187,6 +187,16 @@ diagnostics use aggregate figures. Raw I/O errors stay out of the bundle.
 This result has no committed directory. A partial staging directory
 may still exist and is reported by `status`.
 
+In server mode, reopen either dashboard while that agent process is still
+running. Its [active view](API.md#get-apiv1runs-get-apiv1runsrun_id)
+also returns `unsaved_run_ids` when a signed result exists only in memory.
+Download the JSON after any active measurement ends and before stopping
+the agent. It records a failed run for diagnosis. There is no complete
+saved event log, history entry or score eligible for comparison. Reloading
+the page preserves access. Restarting the agent loses it. For this file,
+`darcbench verify --json <file>` can return exit status 3 alongside
+`"signature_valid": true`. The signature authenticates a failed attempt.
+
 ## Local filesystem paths in CLI JSON
 
 `doctor.state_dir`, `verify.path` and `status.interrupted[].paths[]`

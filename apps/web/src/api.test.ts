@@ -122,7 +122,7 @@ describe('requests', () => {
     const { api } = await freshApi();
     fetchMock.mockResolvedValueOnce(json({ runs: [{ run_id: 'run_a' }] }));
 
-    await expect(api.activeRuns()).resolves.toEqual([{ run_id: 'run_a' }]);
+    await expect(api.liveOverview()).resolves.toEqual({ runs: [{ run_id: 'run_a' }], unsaved: [] });
     expect(fetchMock.mock.calls[0]![0]).toBe('./api/v1/runs?view=active');
   });
 

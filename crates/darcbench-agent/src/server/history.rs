@@ -56,8 +56,12 @@ pub(super) async fn list(
     require(&headers, &auth, &state, false)?;
     match query.view.as_deref() {
         Some("active") if !paging => {
-            let active = state.manager.active_summary();
-            Ok(Json(json!({ "runs": active.as_slice() })))
+            let (active, unsaved) = state.manager.live_overview();
+            let mut result = json!({ "runs": active.as_slice() });
+            if !unsaved.is_empty() {
+                result["unsaved_run_ids"] = json!(unsaved);
+            }
+            Ok(Json(result))
         }
         Some("saved") => {
             let limit = query.limit()?;

@@ -5,7 +5,7 @@ import type { AgentMeta, DarcEvent, PreflightCompleted, ProfileInfo } from './ty
 import { category, metric, moduleCompleted, preflightCompleted, runCompleted, runCreated, sample, score, telemetry } from './test/events';
 import fallbackHtml from '../../../crates/darcbench-agent/ui/fallback.html?raw';
 import fallbackJs from '../../../crates/darcbench-agent/ui/fallback.js?raw';
-import { liveReader } from '../../../crates/darcbench-agent/ui/live.mjs';
+import { liveReader, unsavedRunIds } from '../../../crates/darcbench-agent/ui/live.mjs';
 
 const META: AgentMeta = {
   product: 'DARCBench',
@@ -30,6 +30,7 @@ function json(body: unknown, status = 200) {
 
 /** The agent, as far as the dashboard's startup can see it. */
 function agent({ sessionStatus = 200, active = false, activeProfile = 'quick', inventory = null as object | null,
+  unsaved = undefined as unknown,
   capacity = undefined as object | undefined,
   preview = preflightCompleted(0) as PreflightCompleted,
   startStatus = 202, previewStatus = 200 } = {}) {
@@ -56,7 +57,10 @@ function agent({ sessionStatus = 200, active = false, activeProfile = 'quick', i
         if (new URL(String(input), window.location.href).searchParams.get('view') === 'saved') {
           return json({ runs: [], next: null, skipped: 0 });
         }
-        return json({ runs: active ? [{ run_id: runCreated(0).run_id, state: 'running', profile: activeProfile }] : [] });
+        return json({
+          runs: active ? [{ run_id: runCreated(0).run_id, state: 'running', profile: activeProfile }] : [],
+          unsaved_run_ids: unsaved,
+        });
       default:
         return json({ code: 'not_found', message: path }, 404);
     }
@@ -217,7 +221,7 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
       onTestFinished(() => frame.remove());
       doc = frame.contentDocument!;
       doc.body.innerHTML = new DOMParser().parseFromString(fallbackHtml, 'text/html').body.innerHTML;
-      new Function('document', 'liveReader', fallbackJs)(doc, liveReader);
+      new Function('document', 'liveReader', 'unsavedRunIds', fallbackJs)(doc, liveReader, unsavedRunIds);
       doc.dispatchEvent(new Event('DOMContentLoaded'));
       expect(doc.querySelector('script')?.getAttribute('src')).toBe('./__darcbench/fallback.js');
     }
@@ -227,6 +231,43 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
     ).map(([, init]) => JSON.parse(String(init?.body)));
     return plans;
   }
+
+  it('recovers failed results after reload with no bearer token or history entry', async () => {
+    const one = runCreated(0).run_id;
+    const two = 'run_' + 'c'.repeat(32);
+    await setup({ unsaved: [one, null, '../elsewhere', two, one, [two]] }, false);
+    await waitFor(() => expect(doc.querySelectorAll('a[download]')).toHaveLength(2));
+    const links = Array.from(doc.querySelectorAll<HTMLAnchorElement>('a[download]'));
+    expect(links.map(a => a.download)).toEqual([one + '.json', two + '.json']);
+    expect(links.map(a => a.getAttribute('href'))).toEqual([one, two].map(id => `./api/v1/runs/${id}/bundle`));
+    expect(doc.querySelector('[aria-label="Unsaved results"]:not([hidden])')).not.toBeNull();
+    expect(start().disabled).toBe(true);
+    expect(streams).toEqual([]);
+  });
+
+  it.each([true, false])('refreshes unsaved results when a run fails (save failure %s)', async lost => {
+    const ids: string[] = [];
+    await setup({ active: true, unsaved: ids });
+    await waitFor(() => expect(streams.length).toBe(1));
+    const event = runCompleted(0);
+    event.state = 'failed';
+    event.verdict.state = 'invalid';
+    if (lost) ids.push(event.run_id);
+    act(() => { stream.dispatchEvent(new MessageEvent(event.type, { data: JSON.stringify(event) })); });
+    await waitFor(() => expect(doc.body.textContent).toContain('Scores withheld.'));
+    await waitFor(() => expect(doc.querySelectorAll('a[download]')).toHaveLength(lost ? 1 : 0));
+    expect(Boolean(doc.querySelector('[aria-label="Unsaved results"]:not([hidden])'))).toBe(lost);
+  });
+
+  it('keeps unsaved downloads out of the way while a measurement runs', async () => {
+    await setup({ active: true, unsaved: ['run_' + 'd'.repeat(32)] });
+    await waitFor(() => expect(streams.length).toBe(1));
+    await waitFor(() => expect(doc.body.textContent).toContain('Downloads resume after the current run.'));
+    expect(doc.querySelector('a[download]')).toBeNull();
+    const event = runCompleted(0);
+    act(() => { stream.dispatchEvent(new MessageEvent(event.type, { data: JSON.stringify(event) })); });
+    await waitFor(() => expect(doc.querySelectorAll('a[download]')).toHaveLength(1));
+  });
 
   it.each(['provisional', 'gap before final', 'gap after final', 'complete'] as const)(
     'requires a continuous final score and a terminal verdict (%s)', async scenario => {

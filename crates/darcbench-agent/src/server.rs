@@ -1764,6 +1764,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconnect_finds_unsaved_bundles_without_mixing_them_into_history() {
+        let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&dir).unwrap();
+        let key =
+            Arc::new(darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap());
+        crate::config::mark_state_dir(&dir).unwrap();
+        let manager = Arc::new(RunManager::new(dir.clone(), key.clone()));
+        let runs = dir.join("runs");
+        if runs.is_dir() {
+            std::fs::remove_dir(&runs).unwrap();
+        }
+        crate::artifacts::write_new(&runs, b"sentinel").unwrap();
+        let first = manager.publish_short_window().await;
+        let second = manager.publish_short_window().await;
+        assert_eq!(std::fs::read(&runs).unwrap(), b"sentinel");
+        std::fs::remove_file(&runs).unwrap();
+        let saved = manager.publish_short_window().await;
+        manager.trim_test_cache(0);
+        let state = AppState {
+            manager: manager.clone(),
+            token: token(),
+            session: session(),
+            loopback_only: true,
+        };
+        let list = |view: &str, headers| {
+            let query = Query::try_from_uri(&format!("/?view={view}").parse().unwrap()).unwrap();
+            history::list(State(state.clone()), headers, query)
+        };
+        let auth = || {
+            headers_with(
+                header::AUTHORIZATION,
+                &format!("Bearer {}", token().expose()),
+            )
+        };
+        assert_eq!(
+            list("active", HeaderMap::new()).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+        let idle = list("active", auth()).await.unwrap().0;
+        assert_eq!(idle["runs"], serde_json::json!([]));
+        assert_eq!(idle["unsaved_run_ids"], serde_json::json!([second, first]));
+        let history = list("saved", auth()).await.unwrap().0;
+        assert_eq!(history["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(history["runs"][0]["run_id"], saved.as_str());
+        assert!(history.get("unsaved_run_ids").is_none());
+        for id in [&first, &second] {
+            let bytes = bundle_bytes(&state, id).unwrap();
+            let bundle: darcbench_report::Bundle = serde_json::from_slice(&bytes).unwrap();
+            bundle.verify_signature().unwrap();
+            assert_eq!(bundle.run.state, darcbench_protocol::RunState::Failed);
+            assert!(!bundle.source_allows_scores());
+            assert!(!manager.run_dir(id).exists());
+        }
+        let active = manager.open_test_run();
+        let lease = crate::artifacts::operation_lock(&dir).unwrap();
+        let busy = list("active", auth()).await.unwrap().0;
+        assert_eq!(busy["runs"][0]["run_id"], active.id.as_str());
+        assert_eq!(busy["unsaved_run_ids"], idle["unsaved_run_ids"]);
+        assert_eq!(bundle_bytes(&state, &first).unwrap_err().code, "state_busy");
+        drop(lease);
+        let restarted = RunManager::new(dir.clone(), key);
+        assert!(restarted.live_overview().1.is_empty());
+        assert!(restarted.stored_bundle(&first).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn history_work_yields_to_measurements_without_disabling_live_controls() {
         let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
         crate::config::prepare_state_dir(&dir).unwrap();

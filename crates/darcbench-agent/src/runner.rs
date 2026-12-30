@@ -1783,11 +1783,33 @@ impl RunManager {
             .cloned()
     }
 
-    /// Reconnect a dashboard without opening the index or probing old files.
-    pub(crate) fn active_summary(&self) -> Option<RunSummary> {
-        let current = self.runs.read().ok()?.active()?.clone();
-        let summary = current.summary();
-        (!summary.state.is_terminal()).then_some(summary)
+    /// Reconnect without opening the index or probing old files. Also
+    /// identify signed failures which have no second copy on disk.
+    pub(crate) fn live_overview(&self) -> (Option<RunSummary>, Vec<RunId>) {
+        let runs = self
+            .runs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = runs
+            .active()
+            .map(|run| run.summary())
+            .filter(|run| !run.state.is_terminal());
+        // The signed failure is available immediately before run.completed.
+        // A reader can see that event before the terminal state notification.
+        // Test the bundle first. Successful publication sets the file stamp
+        // before installing it, including on a directory sync warning.
+        let unsaved = runs
+            .handles
+            .iter()
+            .rev()
+            .filter(|run| {
+                run.bundle()
+                    .is_some_and(|b| b.run.state == RunState::Failed)
+                    && run.published.get().is_none()
+            })
+            .map(|run| run.id.clone())
+            .collect();
+        (active, unsaved)
     }
 
     pub(crate) fn list(&self) -> Vec<RunSummary> {

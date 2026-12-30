@@ -225,13 +225,20 @@ After eviction a detail request can return `"last_seq": null` even in
 the original process. Resume from the last contiguous SSE event ID.
 The agent can read the signed recording from disk on reconnect.
 
+If publication failed before the rename, a running agent can still hold
+a signed diagnostic bundle. Read `unsaved_run_ids` from the active view,
+then use `GET /api/v1/runs/{run_id}/bundle` for each ID while the agent
+is idle. These downloads use the normal authentication and redaction
+checks. They disappear on process exit. A saved refusal or a sync warning
+after publication does not add an ID to this list.
+
 The default list keeps the original response. It merges this process's
 recent runs with up to 200 index rows, de-duplicates by run ID and excludes
 stale file references. Two read-only views address separate needs.
 
 | Request | Response |
 |---|---|
-| `GET /api/v1/runs?view=active` | `runs` contains zero or one nonterminal summary. No index reads or historical file checks. |
+| `GET /api/v1/runs?view=active` | `runs` contains zero or one nonterminal summary. The optional `unsaved_run_ids` lists signed failures held in memory, newest first. No index reads or historical file checks. |
 | `GET /api/v1/runs?view=saved&limit=50` | `runs` contains saved summaries in finish order, `skipped` counts unavailable rows on this page and `next` is a continuation or `null`. |
 
 For saved history, pass the returned `next` unchanged as the URL-encoded

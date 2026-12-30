@@ -58,6 +58,7 @@ function Dashboard() {
   const [preview, setPreview] = useState<PreflightCompleted | null>(null);
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [unsaved, setUnsaved] = useState<string[]>([]);
 
   const { view, metrics, cycleWindow, connect } = useRunStream();
 
@@ -73,18 +74,19 @@ function Dashboard() {
           // otherwise a failed exchange would leave no way back in.
           scrubUrl();
         }
-        const [agentMeta, profileList, inv, runs] = await Promise.all([
+        const [agentMeta, profileList, inv, overview] = await Promise.all([
           api.meta(),
           api.profiles(),
           api.inventory(),
-          api.activeRuns(),
+          api.liveOverview(),
         ]);
         if (cancelled) return;
         setMeta(agentMeta);
         setProfiles(profileList);
         setInventory(inv.inventory);
         setCapacity(inv.memory_capacity);
-        const active = runs.find((run) => ['created', 'preflight', 'running', 'finalizing'].includes(run.state));
+        setUnsaved(overview.unsaved);
+        const active = overview.runs.find((run) => ['created', 'preflight', 'running', 'finalizing'].includes(run.state));
         const firstAvailable = profileList.find((p) => p.available);
         setCanControl(Boolean(token));
         if (active) connect(active.run_id);
@@ -109,6 +111,18 @@ function Dashboard() {
   }, [connect]);
 
   const running = ['created', 'preflight', 'running', 'finalizing'].includes(view.state);
+
+  // A failed measurement may still be saved. Only the agent knows which
+  // signed bundles will disappear on shutdown.
+  useEffect(() => {
+    if (view.state !== 'failed') return;
+    let stale = false;
+    api.liveOverview().then(
+      overview => { if (!stale) setUnsaved(overview.unsaved); },
+      () => { if (!stale) setError('Could not check for unsaved results. Reload before stopping the agent.'); },
+    );
+    return () => { stale = true; };
+  }, [view.state, view.runId]);
 
   // Joining a live run can select a plan the picker never offers, such as
   // `custom`. Once it ends, a select showing one profile while the state holds
@@ -188,6 +202,18 @@ function Dashboard() {
       <Brand meta={meta} />
 
       {meta && !meta.scoring_calibrated && <CalibrationBanner model={meta.scoring_model} />}
+
+      {unsaved.length > 0 && (
+        <section className="banner" role="alert" aria-label="Unsaved results">
+          <strong>Results in memory only.</strong> The agent could not save these failed runs.
+          {' '}Download the diagnostic JSON before stopping the agent. The full event log is unavailable.
+          {running ? <p>Downloads resume after the current run.</p> : unsaved.map(id => (
+            <p className="artifacts" key={id}>
+              <a href={api.bundleUrl(id)} download={`${id}.json`}>Download JSON · {id}</a>
+            </p>
+          ))}
+        </section>
+      )}
 
       {error && (
         <div className="banner banner-error" role="alert">

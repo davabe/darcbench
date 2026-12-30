@@ -15,6 +15,7 @@
  */
 
 import type { AgentMeta, Inventory, MemoryCapacity, PreflightCompleted, ProfileInfo, RunComparison, RunListEntry } from './types';
+import { unsavedRunIds } from '../../../crates/darcbench-agent/ui/live.mjs';
 
 // The proxy strips its mount path upstream. Resolve every endpoint, including
 // SSE and downloads, relative to the page so it stays inside that mount.
@@ -107,9 +108,9 @@ export const api = {
   },
 
   /** Reconnecting to live telemetry should not depend on a working run index. */
-  async activeRuns(): Promise<RunListEntry[]> {
+  async liveOverview(): Promise<{ runs: RunListEntry[]; unsaved: string[] }> {
     const data = await request<{ runs: RunListEntry[] }>(`${API}/runs?view=active`);
-    return data.runs;
+    return { runs: data.runs, unsaved: unsavedRunIds(data) };
   },
 
   /** Pass the exact continuation back. Date.parse would lose nanoseconds. */

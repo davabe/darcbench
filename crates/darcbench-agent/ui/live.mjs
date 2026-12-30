@@ -9,6 +9,13 @@ const maybe = value => value == null || finite(value);
 const moduleRef = ref => text(ref?.id) && text(ref.version);
 const verdicts = new Set(['local', 'custom', 'partial', 'invalid', 'self_reported', 'validated', 'verified', 'official']);
 
+// Older agents omit this field. Only form download links for exact run IDs.
+export function unsavedRunIds(reply) {
+  const ids = reply?.unsaved_run_ids;
+  if (!Array.isArray(ids)) return [];
+  return [...new Set(ids.filter(id => text(id) && /^run_[0-9a-f]{32}$/.test(id)))];
+}
+
 function estimate(metric) {
   const summary = metric?.summary;
   return text(metric?.key) && text(metric.unit) && finite(metric.value)
