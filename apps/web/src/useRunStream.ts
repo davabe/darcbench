@@ -270,6 +270,8 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
     lastSeq: event.seq,
     incomplete: state.incomplete || gap,
     liveMetrics: gap ? new Map<string, MetricRow>() : state.liveMetrics,
+    // A missing frame could replace or withdraw the previous score.
+    ...(gap && { total: null, categories: [] }),
   };
 
   switch (event.type) {
@@ -369,8 +371,8 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
     case 'score.final':
       return {
         ...base,
-        total: event.total,
-        categories: event.categories,
+        total: base.incomplete ? null : event.total,
+        categories: base.incomplete ? [] : event.categories,
         uncalibrated: event.uncalibrated,
         scoresFinal: event.type === 'score.final',
       };
@@ -385,7 +387,8 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
     case 'run.completed': {
       // A score.final event describes the arithmetic. The subsequent
       // publication or validity decision can still fail.
-      const withhold = event.state !== 'completed' || event.verdict.state === 'invalid';
+      const withhold = base.incomplete || !state.scoresFinal
+        || event.state !== 'completed' || event.verdict.state === 'invalid';
       return {
         ...base,
         ...(withhold && { total: null, categories: [] }),

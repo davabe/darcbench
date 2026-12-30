@@ -140,6 +140,18 @@ describe('the event fold', () => {
     expect(view.uncalibrated).toBe(true);
   });
 
+  it('clears provisional scores when the final card is absent or the stream skips a frame', () => {
+    const points = [category('compute', 850)];
+    const provisional = fold([score(0, false, points, 800)]);
+    const missing = fold([runCompleted(1)], provisional);
+    expect(missing).toMatchObject({ total: null, categories: [], scoresFinal: false });
+    const gap = fold([sample(2)], provisional);
+    expect(gap).toMatchObject({ total: null, categories: [], incomplete: true });
+    const final = fold([score(3, true, points, 950), runCompleted(4)], gap);
+    expect(final).toMatchObject({ total: null, categories: [], incomplete: true, scoresFinal: true });
+    expect(provisional.total).toBe(800);
+  });
+
   it('keeps gaps in the visible memory and load series independent', () => {
     const missing = { load1: false, memory: false, swap: true };
     const view = fold([

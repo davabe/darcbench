@@ -18,6 +18,9 @@
   var runId = null;
   var source = null;
   var lastSeq = -1;
+  var incomplete = false;
+  var finalLabel = null;
+  var calibrated = false;
   var metrics = new Map();
   var preview = null;
   var busy = false;
@@ -96,7 +99,8 @@
     return ready
       .then(function () { return api(apiRoot + "/meta"); })
       .then(function (meta) {
-        if (!meta.scoring_calibrated) {
+        calibrated = meta.scoring_calibrated === true;
+        if (!calibrated) {
           var banner = $("calibration");
           if (banner) { banner.hidden = false; }
           setText(
@@ -255,7 +259,12 @@
 
   function listen(id, retry = true) {
     if (source) { source.close(); }
-    if (retry) { lastSeq = -1; }
+    if (retry) {
+      lastSeq = -1;
+      incomplete = false;
+      finalLabel = null;
+      setText("s-label", "Total (provisional)");
+    }
     // EventSource cannot set headers, so the session cookie authenticates the
     // stream. Streaming is read-only, so cookie auth carries no CSRF risk.
     source = new EventSource(apiRoot + "/runs/" + encodeURIComponent(id) + "/events");
@@ -289,6 +298,8 @@
     if (event.run_id !== runId || event.protocol !== "darcbench.events/1") { return; }
     if (!Number.isSafeInteger(event.seq) || event.seq <= lastSeq) { return; }
     if (event.seq !== lastSeq + 1) {
+      incomplete = true;
+      missingScores();
       retireLive();
       renderMetrics();
       log("stream", "Some events are missing. Use the final report for complete results.");
@@ -356,7 +367,9 @@
 
       case "score.provisional":
       case "score.final":
-        renderScores(event);
+        finalLabel = event.type === "score.final"
+          ? (calibrated && !event.uncalibrated ? "Total" : "Total (uncalibrated)") : null;
+        if (!incomplete) { renderScores(event); }
         break;
 
       case "report.generated":
@@ -370,6 +383,8 @@
           withholdScores();
           setState(event.state, "bad");
         } else {
+          if (incomplete || !finalLabel) { missingScores(); }
+          else { setText("s-label", finalLabel); }
           setState(event.state, "ok");
         }
         log("run.completed",
@@ -464,7 +479,14 @@
       });
   }
 
+  function missingScores() {
+    setText("s-total", "—");
+    setText("s-label", "Total");
+    setText("s-categories", "Live scores unavailable. Check the saved report for the final result.");
+  }
+
   function withholdScores() {
+    setText("s-label", "Total");
     setText("s-total", "—");
     setText("s-categories", "Scores withheld. Measurements are for diagnosis only.");
   }

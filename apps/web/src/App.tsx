@@ -355,7 +355,7 @@ function Dashboard() {
         </div>
 
         {view.incomplete && (
-          <p className="banner" role="alert">Some events are missing. Use the final report for complete results.</p>
+          <p className="banner" role="alert">Some events are missing. The measurements below may be incomplete.</p>
         )}
         <progress value={view.progress} max={1} aria-label="Module progress" />
         {view.currentModule && (
@@ -388,11 +388,16 @@ function Dashboard() {
         <p className="banner banner-error" role="status">
           Scores withheld. Measurements are for diagnosis only.
         </p>
+      ) : view.incomplete || (finished && !view.scoresFinal) ? (
+        <p className="banner" role="status">
+          Live scores unavailable. Check the saved report for the final result.
+        </p>
       ) : (
         <ScoreBoard
           total={view.total}
           categories={view.categories}
-          provisional={!view.scoresFinal}
+          provisional={!finished}
+          uncalibrated={view.uncalibrated || meta?.scoring_calibrated !== true}
           verdict={view.verdict}
           runActive={running}
         />

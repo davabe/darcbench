@@ -203,12 +203,14 @@ export function ScoreBoard({
   total,
   categories,
   provisional,
+  uncalibrated = false,
   verdict,
   runActive = false,
 }: {
   total: number | null;
   categories: CategoryScore[];
   provisional: boolean;
+  uncalibrated?: boolean;
   verdict: string | null;
   runActive?: boolean;
 }) {
@@ -224,7 +226,7 @@ export function ScoreBoard({
       <h2 id="scores-heading">Scores</h2>
       <div className={`total-card${motion && total !== null ? ' is-revealed' : ''}`}>
         <div className="tile-label">
-          DARCBench Total {provisional ? '(provisional)' : ''}
+          DARCBench Total {provisional ? '(provisional)' : uncalibrated ? '(uncalibrated)' : ''}
         </div>
         {/*
           The animated value is hidden from assistive technology and a plain,

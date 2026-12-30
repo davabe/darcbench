@@ -176,6 +176,14 @@ recovering every sample. `GET /api/v1/runs/{run_id}` returns the summary and
 `last_seq`, which is null for an index-only response. For a complete local
 record, retain `events.ndjson` with the matching bundle.
 
+Both live consoles label even `score.final` provisional until a
+successful `run.completed` verdict arrives. A missing sequence number
+withdraws the total and category scores for the rest of that view.
+Completion without a final score also clears any provisional figures.
+Open the saved report to check the full recording. Completion and
+calibration are independent. The development model still carries
+the uncalibrated label.
+
 The [saved recording view](../apps/web/src/recording.tsx) opens separately
 using the existing session cookie and the [review endpoint](API.md).
 The agent checks every event on disk and reproduces the score card before

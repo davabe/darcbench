@@ -227,6 +227,39 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
     return plans;
   }
 
+  it.each(['provisional', 'gap before final', 'gap after final', 'complete'] as const)(
+    'requires a continuous final score and a terminal verdict (%s)', async scenario => {
+      await setup({ active: true });
+      await waitFor(() => expect(streams.length).toBeGreaterThan(0));
+      const send = (event: { type: string }) => {
+        act(() => { stream.dispatchEvent(new MessageEvent(event.type, { data: JSON.stringify(event) })); });
+      };
+      const points = [category('compute', 7531)];
+      send(score(0, false, points, 8642));
+      await waitFor(() => expect(doc.body.textContent).toContain('8642'));
+      if (scenario !== 'provisional') {
+        send(score(scenario === 'gap before final' ? 2 : 1, true, points, 9167));
+        if (scenario === 'gap before final') {
+          await waitFor(() => expect(doc.body.textContent).toContain('Live scores unavailable'));
+          expect(doc.body.textContent).not.toContain('9167');
+        } else {
+          await waitFor(() => expect(doc.body.textContent).toContain('9167'));
+          expect(doc.body.textContent).toContain('Total (provisional)');
+        }
+      }
+      send(runCompleted(scenario === 'provisional' ? 1 : scenario === 'complete' ? 2 : 3));
+      if (scenario === 'complete') {
+        await waitFor(() => expect(doc.body.textContent).toContain('Total (uncalibrated)'));
+        expect(doc.body.textContent).not.toContain('Total (provisional)');
+        expect(doc.body.textContent).toContain('9167');
+        expect(doc.body.textContent).toContain('7531');
+      } else {
+        await waitFor(() => expect(doc.body.textContent).toContain('Live scores unavailable'));
+        for (const value of ['8642', '9167', '7531']) expect(doc.body.textContent).not.toContain(value);
+      }
+    },
+  );
+
   it.each(['cancelled', 'invalid', 'invalidated'] as const)('withdraws visible scores after %s', async (reason) => {
     await setup({ active: true });
     await waitFor(() => expect(streams.length).toBeGreaterThan(0));
