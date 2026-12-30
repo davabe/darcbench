@@ -274,7 +274,10 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 - [x] Slow-SSE-client test with a consumer that stops reading.
 - [x] Tampered bundles. Rather than stored fixtures, a test edits every
       kind of value in the published corpus and requires each edit to be
-      rejected. `DARCBENCH_HOSTILE_STRIDE=1` tries all 146,517.
+      rejected. The sorted corpus makes every 97th selection reproducible.
+      `DARCBENCH_HOSTILE_STRIDE=1` selects all 146,517 candidates. In the
+      six-file corpus, 144,931 change an input and 1,586 have no effect.
+      Run with `-- --nocapture` to see both counts.
 - [ ] Coverage measurement (`cargo-llvm-cov`).
 - [ ] Collect [repeated CPU and memory measurements](FIELD-STUDY.md)
       from at least five distinct physical machines, separating the
