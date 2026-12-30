@@ -8,6 +8,12 @@ darcbench serve --port 9000              # alternative port
 darcbench serve --json                   # machine-readable startup info
 ```
 
+The agent checks for existing listeners and binds the requested address
+before creating state or rebuilding the history index. A port conflict
+leaves the existing service and agent state untouched. Choose a different
+port with `--port`. Wait for the startup line before opening the dashboard.
+The socket can be bound while the agent is still checking old results.
+
 By default the startup URL contains a bearer valid for the lifetime of
 the process. Protect that URL and any captured startup output. When a
 fixed token is configured, the agent prints the base URL and omits the

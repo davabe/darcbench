@@ -870,6 +870,28 @@ else bad "external TLS consent and report reconciliation"; fi
 # --- server -----------------------------------------------------------------
 echo
 echo "Agent API"
+pycheck "a reserved or listening port leaves the owner and agent state untouched" "
+import os,pathlib,secrets,socket,subprocess
+home=pathlib.Path(os.environ['DARCBENCH_HOME']).with_name('port-conflict')
+secret=secrets.token_hex(32)
+with socket.socket() as owner:
+    owner.bind(('127.0.0.1',0))
+    port=str(owner.getsockname()[1])
+    for listening in (False,True):
+        if listening:
+            owner.listen(1)
+        attempt=subprocess.run([os.environ['DARCBENCH_BIN'],'serve','--port',port,'--json'],
+            env=dict(os.environ,DARCBENCH_HOME=str(home),DARCBENCH_TOKEN=secret),
+            capture_output=True,timeout=45)
+        assert attempt.returncode==1 and not attempt.stdout
+        assert b'could not bind' in attempt.stderr or (listening and b'already has a listener' in attempt.stderr)
+        assert secret.encode() not in attempt.stderr and not home.exists()
+    owner.settimeout(5)
+    with socket.create_connection(owner.getsockname(),timeout=5) as client:
+        with owner.accept()[0] as peer:
+            peer.sendall(b'x')
+            assert client.recv(1)==b'x'
+"
 pycheck "supervised startup keeps fixed credentials private and accepts the bearer" "
 import json,os,secrets,select,subprocess,urllib.request
 secret=secrets.token_hex(32)
@@ -891,6 +913,14 @@ for options,env in [(['--json'],dict(os.environ,DARCBENCH_TOKEN=secret)),(['--to
             req=urllib.request.Request(base+'api/v1/runs',headers={'Authorization':'Bearer '+secret})
             with urllib.request.urlopen(req,timeout=30) as response:
                 assert response.status==200
+            if '--json' in options:
+                other=os.path.join(os.path.dirname(os.environ['DARCBENCH_HOME']),'second-agent')
+                attempt=subprocess.run([os.environ['DARCBENCH_BIN'],'serve','--port','$PORT','--json'],
+                    env=dict(env,DARCBENCH_HOME=other),capture_output=True,timeout=45)
+                assert attempt.returncode==1 and not attempt.stdout
+                assert secret.encode() not in attempt.stderr and not os.path.exists(other)
+                with urllib.request.urlopen(req,timeout=30) as response:
+                    assert response.status==200
         finally:
             service.terminate()
             rest,err=service.communicate(timeout=45)

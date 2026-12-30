@@ -262,9 +262,11 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       in a disposable guest, including exhaustion after measurement starts.
 - [x] Exercise [offline network and missing runtime prerequisites](experiments/2026-12-30-network-readiness.md)
       with both ordinary and strict admission, as root and an ordinary user.
-- [ ] Extend end-to-end failure coverage across occupied ports, failed
-      container or database startup and invalid WordPress provisioning.
-      Include post-failure cleanup and retention of partial evidence.
+- [x] Exercise bound and listening ports in [the packaged CLI tests](../scripts/e2e.sh).
+      Check both the incumbent and the absence of new agent state.
+      The [service failure trials](experiments/2026-12-30-container-diagnostics.md)
+      cover failed cache and database startup, invalid WordPress
+      provisioning, cleanup and retention of partial evidence.
 - [x] ~~`scripts/e2e.sh` never fetches a per-run endpoint for a run it did not
       start inside the serving process~~ - which is why the `serve` defect above
       survived 45 green checks. It now asserts that `serve` returns the summary,

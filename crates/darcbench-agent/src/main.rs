@@ -712,6 +712,13 @@ async fn serve(
         );
     }
 
+    // The inventory is a snapshot and omits sockets bound before listen().
+    // Win the actual bind before creating a key or reconciling old results.
+    // No request is accepted or URL printed until startup succeeds.
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .with_context(|| format!("could not bind {address}"))?;
+
     config::prepare_state_dir(&state_dir).context("refusing unsafe agent state directory")?;
     let _state = artifacts::state_lock(&state_dir, false)?;
     let key = Arc::new(
@@ -761,9 +768,6 @@ async fn serve(
     });
 
     let signal = shutdown_signal().context("could not register dashboard shutdown signals")?;
-    let listener = tokio::net::TcpListener::bind(address)
-        .await
-        .with_context(|| format!("could not bind {address}"))?;
 
     let mut out = io::stdout();
     if cli.json {
