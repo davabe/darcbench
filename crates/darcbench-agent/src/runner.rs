@@ -1649,6 +1649,11 @@ impl RunManager {
     pub(crate) fn stored_replay(&self, id: &RunId, after: Option<u64>) -> Option<StoredReplay> {
         let runs = self.state_dir.join("runs");
         let bundle = crate::artifacts::read_bundle(&runs, id).ok()?;
+        // Rewriting a module.failed envelope would change the signed prefix.
+        // Withhold the entire replay, including requests after the failure.
+        if bundle.has_private_diagnostic() {
+            return None;
+        }
         let file = self.stored_log(id).ok()?;
         match darcbench_report::event_log::prepare_replay(&bundle, file, after) {
             Ok(log) => Some(log),

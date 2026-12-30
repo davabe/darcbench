@@ -87,7 +87,7 @@ use darcbench_protocol::metrics::{Metric, MetricSample, Warning, WarningCode};
 use darcbench_protocol::stats::{outlier_indices, summarize, Summary};
 use darcbench_protocol::ModuleId;
 
-use crate::container::{ContainerError, Ephemeral, Image, Launch, Runtime, Sandbox};
+use crate::container::{disclosure, ContainerError, Ephemeral, Image, Launch, Runtime, Sandbox};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
     RepetitionPolicy, SafetyClass,
@@ -665,11 +665,9 @@ impl WordpressSite {
             ));
         }
         let reported = parse_import(&output.stdout).ok_or_else(|| {
-            ModuleError::Precondition(format!(
-                "the fixture was not imported, so the site is not the one this module \
-                     measures: {}",
-                first_line(&format!("{}{}", output.stderr, output.stdout))
-            ))
+            ModuleError::Precondition(
+                "WP-CLI did not return a unique valid fixture receipt. Import could not be verified.".into(),
+            )
         })?;
 
         let expected_posts = fixture.posts.len();
@@ -680,17 +678,9 @@ impl WordpressSite {
         {
             // A partial import is a different site, and its numbers would be a
             // measurement of that site rather than of this machine.
-            return Err(ModuleError::Precondition(format!(
-                "the import inserted {} post(s) and {} comment(s) against an expected {} and {}, \
-                 or reported checksum {} against {}. The site is not the fixture, so nothing is \
-                 measured.",
-                reported.posts,
-                reported.comments,
-                expected_posts,
-                expected_comments,
-                reported.checksum,
-                fixture.checksum()
-            )));
+            return Err(ModuleError::Precondition(
+                "WP-CLI reported a different post count, comment count or checksum. The site was not measured.".into(),
+            ));
         }
         Ok(reported)
     }
@@ -998,15 +988,15 @@ impl WordpressSite {
         //
         // Both are comparability keys. A comparison layer refusing or allowing
         // a comparison on a false fact is worse than one with no fact at all.
-        let ask_web = |argv: &[&str]| -> String {
+        type Parser = fn(&crate::runtime_exec::Output) -> Option<&str>;
+        let ask_web = |parse: Parser, argv: &[&str]| -> String {
             web.exec(argv, SETUP_TIMEOUT)
                 .ok()
-                .filter(|output| output.succeeded())
-                .map(|output| first_line(&output.stdout))
+                .and_then(|output| parse(&output).map(str::to_owned))
                 .unwrap_or_else(|| "unknown".to_string())
         };
 
-        let ask = |argv: &[&str]| -> String {
+        let ask = |parse: Parser, argv: &[&str]| -> String {
             runtime
                 .run_ephemeral_with(
                     images.cli,
@@ -1021,8 +1011,7 @@ impl WordpressSite {
                     SETUP_TIMEOUT,
                 )
                 .ok()
-                .filter(|output| output.succeeded())
-                .map(|output| first_line(&output.stdout))
+                .and_then(|output| parse(&output).map(str::to_owned))
                 .unwrap_or_else(|| "unknown".to_string())
         };
 
@@ -1036,21 +1025,33 @@ impl WordpressSite {
                 "mariadb_image",
                 images.database.reference().unwrap_or("unknown").to_string(),
             ),
-            ("wordpress_version", ask(&["wp", "core", "version"])),
-            ("php_version", ask_web(&["php", "-r", "echo PHP_VERSION;"])),
+            (
+                "wordpress_version",
+                ask(disclosure::version, &["wp", "core", "version"]),
+            ),
+            (
+                "php_version",
+                ask_web(disclosure::version, &["php", "-r", "echo PHP_VERSION;"]),
+            ),
             (
                 "mariadb_version",
-                ask(&[
-                    "wp",
-                    "db",
-                    "query",
-                    "SELECT VERSION();",
-                    "--skip-column-names",
-                ]),
+                ask(
+                    disclosure::version,
+                    &[
+                        "wp",
+                        "db",
+                        "query",
+                        "SELECT VERSION();",
+                        "--skip-column-names",
+                    ],
+                ),
             ),
             (
                 "theme",
-                ask(&["wp", "theme", "list", "--status=active", "--field=name"]),
+                ask(
+                    disclosure::theme,
+                    &["wp", "theme", "list", "--status=active", "--field=name"],
+                ),
             ),
             (
                 "opcache",
@@ -1058,7 +1059,12 @@ impl WordpressSite {
                 // call reports the SAPI it is asked in, and asking from a
                 // command line says nothing about Apache - `opcache.enable_cli`
                 // is 0 in this image while `opcache.enable` is 1.
-                match ask_web(&["php", "-r", "echo ini_get('opcache.enable') ?: '0';"]).as_str() {
+                match ask_web(
+                    disclosure::opcache,
+                    &["php", "-r", "echo ini_get('opcache.enable') ?: '0';"],
+                )
+                .as_str()
+                {
                     "1" | "On" | "on" => "enabled for the web SAPI (opcache.enable=1), which is \
                                           the one that served every measured request"
                         .to_string(),
@@ -1227,37 +1233,31 @@ pub(crate) struct Imported {
 /// has to compare what WordPress says it inserted against what the fixture
 /// contains, and "it seemed to work" is not a comparison.
 pub(crate) fn parse_import(output: &str) -> Option<Imported> {
-    let line = output
-        .lines()
-        .rev()
-        .find(|line| line.trim_start().starts_with("DARCBENCH_IMPORT"))?;
-    let mut posts = None;
-    let mut comments = None;
-    let mut checksum = None;
-    for field in line.split_whitespace() {
-        if let Some(value) = field.strip_prefix("posts=") {
-            posts = value.parse().ok();
-        } else if let Some(value) = field.strip_prefix("comments=") {
-            comments = value.parse().ok();
-        } else if let Some(value) = field.strip_prefix("checksum=") {
-            checksum = Some(value.to_string());
-        }
+    // PHP may print a notice before the receipt. Only the final nonempty
+    // line can be a receipt, and a second marker makes it ambiguous.
+    let mut lines = output.lines().rev().filter(|line| !line.is_empty());
+    let receipt = lines.next()?.strip_prefix("DARCBENCH_IMPORT posts=")?;
+    if lines.any(|line| line.contains("DARCBENCH_IMPORT")) {
+        return None;
     }
+    let (posts, receipt) = receipt.split_once(" comments=")?;
+    let (comments, checksum) = receipt.split_once(" checksum=")?;
+    if checksum.len() != 64
+        || !checksum
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let count = |field: &str| {
+        let value = field.parse::<usize>().ok()?;
+        (field == value.to_string()).then_some(value)
+    };
     Some(Imported {
-        posts: posts?,
-        comments: comments?,
-        checksum: checksum?,
+        posts: count(posts)?,
+        comments: count(comments)?,
+        checksum: checksum.to_owned(),
     })
-}
-
-fn first_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("no output")
-        .chars()
-        .take(300)
-        .collect()
 }
 
 fn not_measured(error: ContainerError) -> ModuleError {
@@ -1350,11 +1350,31 @@ mod tests {
         // trusted. Every field has to arrive or the whole line is refused: a
         // parse that found two of three and defaulted the last would silently
         // accept an import of the wrong corpus.
-        let good = parse_import("noise\nDARCBENCH_IMPORT posts=312 comments=772 checksum=abc\n")
-            .expect("parses");
+        let checksum = "af82".repeat(16);
+        let receipt = format!("DARCBENCH_IMPORT posts=312 comments=772 checksum={checksum}");
+        let good = parse_import(&format!("noise\n{receipt}\r\n")).expect("parses");
         assert_eq!(good.posts, 312);
         assert_eq!(good.comments, 772);
-        assert_eq!(good.checksum, "abc");
+        assert_eq!(good.checksum, checksum);
+        for invalid in [
+            format!("{receipt}\n{receipt}"),
+            format!("DARCBENCH_IMPORT?\n{receipt}"),
+            format!("{receipt}\ntrailing text"),
+            format!("{receipt} extra_field=1"),
+            format!("{receipt} posts=312"),
+            receipt.replace("IMPORT ", "IMPORT_2 "),
+            receipt.replace("312", "312 posts=312"),
+            receipt.replace("312", "+312"),
+            receipt.replace("312", "0312"),
+            receipt.replace("312", "123456789012345678901234567890"),
+            receipt.replace("772", "7.0"),
+            receipt.replace(&checksum, "abc"),
+            receipt.replace(&checksum, &checksum.to_uppercase()),
+            receipt.replace(&checksum, &"x".repeat(64)),
+            receipt.replace(&checksum, &"a".repeat(65)),
+        ] {
+            assert!(parse_import(&invalid).is_none());
+        }
 
         assert!(parse_import("DARCBENCH_IMPORT posts=1 comments=2\n").is_none());
         assert!(parse_import("DARCBENCH_IMPORT comments=2 checksum=a\n").is_none());

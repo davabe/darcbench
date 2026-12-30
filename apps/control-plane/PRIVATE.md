@@ -214,9 +214,12 @@ The invitation expires after 15 minutes and works once. The proof signs
 the domain-separated ticket digest with the registered Ed25519 key. The
 agent checks that no fields are lost during parsing, verifies its signature
 and serialises the bundle with redaction enabled. A historical signature
-covering private mount details can still be
-verified locally. The agent refuses to upload that bundle, since changing
-the signed fields would invalidate it. Cancellation can still address an
+covering private mount details or a recognised
+[historical container diagnostic](../../docs/PRIVACY.md#container-diagnostics)
+can still be verified locally. The agent refuses to upload that bundle,
+since changing the signed fields would invalidate it. The service also
+rejects known diagnostic templates at final admission. Update the client
+first to keep those bytes off the server. Cancellation can still address an
 old transfer by its hash. Review free-form warnings and context before
 uploading. Redaction cannot identify sensitive prose. Each upload requires
 an explicit action for one file.

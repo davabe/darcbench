@@ -69,6 +69,7 @@ use std::time::{Duration, Instant};
 use crate::runtime_exec::{self, ContainerClient, ExecError, Interpreter};
 
 mod credentials;
+pub(crate) mod disclosure;
 mod limits;
 mod podman;
 pub(crate) mod space;
@@ -173,12 +174,6 @@ const LIVENESS_POLL: Duration = Duration::from_secs(1);
 /// probe that hung for the full control timeout would stall the readiness loop
 /// it is supposed to drive.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How much of a failed container's log may reach an error message.
-///
-/// A bundle is an artifact somebody reads and stores. A service that failed by
-/// repeating one line does not get to put all of it in there.
-const LOG_EXCERPT_BYTES: usize = 1024;
 
 // ---------------------------------------------------------------------------
 // Images
@@ -620,10 +615,7 @@ pub enum ContainerError {
         candidates: String,
         rejections: String,
     },
-    #[error(
-        "{runtime} is installed but its daemon did not answer: {detail}. The module is reported \
-         as not measured; nothing on this host was used instead."
-    )]
+    #[error("{runtime} could not establish a usable local session. {detail}.")]
     RuntimeUnavailable { runtime: String, detail: String },
     #[error("`{key}` is not on the image allow-list, so it will not be run")]
     ImageNotAllowed { key: String },
@@ -638,7 +630,7 @@ pub enum ContainerError {
         resolve_from: &'static str,
         blocked_by: &'static str,
     },
-    #[error("{runtime} failed to start the container: {detail}")]
+    #[error("{runtime} could not launch the container. {detail}")]
     Start { runtime: String, detail: String },
     #[error("{0}")]
     Cleanup(String),
@@ -660,18 +652,22 @@ pub enum ContainerError {
     #[error("the container started but published no loopback port for {port}/tcp")]
     NoPort { port: u16 },
     #[error(
-        "the container was still not serving after {}s, so nothing was measured. It said: {log}",
+        "the container did not pass the readiness probe within {}s. Check the engine and resource limits locally",
         .waited.as_secs()
     )]
-    NotReady { waited: Duration, log: String },
+    NotReady {
+        waited: Duration,
+        /// Retained for API compatibility. Service logs are never collected.
+        log: String,
+    },
     #[error(
-        "the container started and then exited with status {status} after {}s, so nothing was \
-         measured. It said: {log}",
+        "the container exited during startup with status {status} after {}s. Check the engine and resource limits locally",
         .waited.as_secs()
     )]
     Exited {
         status: String,
         waited: Duration,
+        /// Retained for API compatibility. Service logs are never collected.
         log: String,
     },
     #[error("could not run {runtime}: {source}")]
@@ -754,18 +750,15 @@ impl<'a> Runtime<'a> {
             session: Arc::new(session),
             reporter,
         };
-        // `info` rather than `version`: the client answers `version` from its
-        // own binary whether or not a daemon exists, so a machine with the CLI
-        // and no daemon would pass. This host is exactly that machine, which
-        // is how the distinction got noticed.
+        // Require an actual daemon response. The CLI can print its own
+        // version without talking to a server.
         let output = runtime.control(&["info", "--format", runtime.version_template()])?;
-        if !output.succeeded() || output.stdout.trim().is_empty() {
-            return Err(ContainerError::RuntimeUnavailable {
+        runtime.server_version = disclosure::version(&output)
+            .ok_or_else(|| ContainerError::RuntimeUnavailable {
                 runtime: runtime.name(),
-                detail: first_line(&format!("{}{}", output.stderr, output.stdout)),
-            });
-        }
-        runtime.server_version = output.stdout.trim().to_owned();
+                detail: command_failure("engine version query", &output),
+            })?
+            .to_owned();
         Ok(runtime)
     }
 
@@ -868,7 +861,7 @@ impl<'a> Runtime<'a> {
             runtime: self.name(),
             source,
         })?;
-        // A service can repeat a password during startup or in later logs.
+        // The engine can repeat a password even in control output.
         self.session.credentials.redact(&mut output.stdout);
         self.session.credentials.redact(&mut output.stderr);
         Ok(output)
@@ -1040,10 +1033,7 @@ impl<'a> Runtime<'a> {
         if !context.is_absolute() {
             return Err(ContainerError::Start {
                 runtime: self.name(),
-                detail: format!(
-                    "build context {} is not an absolute path",
-                    context.display()
-                ),
+                detail: "the build context is not an absolute path".into(),
             });
         }
         let context = context.display().to_string();
@@ -1225,11 +1215,7 @@ impl<'a> Runtime<'a> {
                     Err(error) => error,
                     Ok(output) => ContainerError::Start {
                         runtime: self.name(),
-                        detail: if options.stdin.is_some() {
-                            "command with private input failed".into()
-                        } else {
-                            first_line(&output.stderr)
-                        },
+                        detail: command_failure("foreground command", &output),
                     },
                 }));
             }
@@ -1276,10 +1262,7 @@ impl<'a> Runtime<'a> {
                 Err(error) => error,
                 Ok(output) => ContainerError::Start {
                     runtime: self.name(),
-                    detail: format!(
-                        "could not create the run's private network ({})",
-                        first_line(&output.stderr)
-                    ),
+                    detail: command_failure("private network creation", &output),
                 },
             }));
         }
@@ -1299,22 +1282,23 @@ impl<'a> Runtime<'a> {
     /// Both fall back to `unknown` rather than to a guess. An absent fact stops
     /// a comparison; a wrong one lets it proceed.
     pub fn identity(&self) -> (String, String) {
-        let ask = |format: &str| -> String {
-            self.control(&["info", "--format", format])
-                .ok()
-                .filter(|output| output.succeeded())
-                .map(|output| output.stdout.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "unknown".to_string())
+        let unchanged = self
+            .control(&["info", "--format", self.version_template()])
+            .is_ok_and(|out| disclosure::version(&out) == Some(&self.server_version));
+        if !unchanged {
+            return ("unknown".to_owned(), "unknown".to_owned());
+        }
+        let query = if self.podman() {
+            "{{.Store.GraphDriverName}}"
+        } else {
+            "{{.Driver}}"
         };
-        (
-            ask(self.version_template()),
-            ask(if self.podman() {
-                "{{.Store.GraphDriverName}}"
-            } else {
-                "{{.Driver}}"
-            }),
-        )
+        let driver = self
+            .control(&["info", "--format", query])
+            .ok()
+            .and_then(|out| disclosure::driver(&out).map(str::to_owned))
+            .unwrap_or_else(|| "unknown".to_owned());
+        (self.server_version.clone(), driver)
     }
 
     pub fn remove_network(&self, name: &str) {
@@ -1439,13 +1423,9 @@ fn common_args(image: &Image, owner: &str, name: &str, mode: Mode) -> Vec<String
 /// rather than `0750`: the service account is the only account that has any
 /// business in there.
 ///
-/// **`--rm` is gone**, and it was actively harmful. A container that dies
-/// during startup is the case that most needs explaining, and `--rm` deletes
-/// it — along with its logs — before anything can read them. That is not
-/// hypothetical: the failure above was invisible on the first attempt for
-/// exactly this reason, and appeared the moment the flag came off.
-/// [`Sandbox::wait_ready`] now watches for the exit and puts the log in the
-/// error. Drop removes the container by ID.
+/// Detached services stay inspectable through readiness checks. The
+/// immutable ID identifies the service for exit checks and cleanup. Never
+/// copy startup logs into a signed error, even when a probe fails.
 fn run_args(
     podman: bool,
     image: &Image,
@@ -1774,7 +1754,7 @@ impl<'a> Sandbox<'a> {
                 Err(error) => error,
                 Ok(output) => ContainerError::Start {
                     runtime: runtime.name(),
-                    detail: first_line(&format!("{}{}", output.stderr, output.stdout)),
+                    detail: command_failure("detached launch", &output),
                 },
             }));
         }
@@ -1883,18 +1863,17 @@ impl<'a> Sandbox<'a> {
                 return Ok(());
             }
             if let Some(status) = self.exited_status() {
-                let log = self.last_log_lines();
                 return Err(ContainerError::Exited {
                     status,
                     waited: started.elapsed(),
-                    log,
+                    log: String::new(),
                 });
             }
             std::thread::sleep(LIVENESS_POLL);
         }
         Err(ContainerError::NotReady {
             waited: READY_TIMEOUT,
-            log: self.last_log_lines(),
+            log: String::new(),
         })
     }
 
@@ -1928,49 +1907,7 @@ impl<'a> Sandbox<'a> {
                 CONTROL_TIMEOUT,
             )
             .ok()?;
-        let reported = output.stdout.trim();
-        let (state, code) = reported.split_once(' ')?;
-        match state {
-            "running" | "created" | "restarting" => None,
-            _ => Some(format!("{state} ({code})")),
-        }
-    }
-
-    /// The tail of the container's own log, for an error message.
-    ///
-    /// Bounded, and both bounds matter. This text goes into a benchmark
-    /// bundle: a service that failed by printing a megabyte of the same line
-    /// would otherwise put a megabyte of it in the artifact, and a database's
-    /// startup log is one of the places a connection string can appear.
-    fn last_log_lines(&self) -> String {
-        let Ok(output) = self
-            .runtime
-            .control_with(&["logs", "--tail", "12", &self.id], CONTROL_TIMEOUT)
-        else {
-            return "the runtime would not return the container's log".into();
-        };
-        // Startup failures reach stderr far more often than stdout, and the
-        // interesting line is the last one either way.
-        let mut text: String =
-            format!("{}\n{}", output.stdout.trim_end(), output.stderr.trim_end())
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join(" | ");
-        if text.len() > LOG_EXCERPT_BYTES {
-            let cut = text
-                .char_indices()
-                .map(|(at, _)| at)
-                .take_while(|at| *at <= LOG_EXCERPT_BYTES)
-                .last()
-                .unwrap_or(0);
-            text.truncate(cut);
-            text.push_str(" [...]");
-        }
-        if text.is_empty() {
-            return "the container printed nothing before it exited".into();
-        }
-        text
+        terminal_status(&output)
     }
 }
 
@@ -2026,12 +1963,24 @@ fn parse_published_port(text: &str) -> Option<SocketAddr> {
     (address.port() != 0 && address == loopback(address.port())).then_some(address)
 }
 
-fn first_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("no output")
-        .to_string()
+// Both live events and the signed bundle can carry these messages. Publish
+// operation names and exit codes only. Even short CLI output can include
+// registry details, host paths, credentials or a service log.
+fn command_failure(operation: &'static str, output: &runtime_exec::Output) -> String {
+    match output.status {
+        Some(0) => format!("{operation} returned an invalid response"),
+        Some(code) => format!("{operation} failed with exit code {code}"),
+        None => format!("{operation} terminated without an exit code"),
+    }
+}
+
+fn terminal_status(output: &runtime_exec::Output) -> Option<String> {
+    let (state, code) = disclosure::line(output)?.split_once(' ')?;
+    if !matches!(state, "exited" | "dead" | "stopped") {
+        return None;
+    }
+    let status = code.parse::<u8>().ok()?;
+    (code == status.to_string()).then(|| format!("{state} ({status})"))
 }
 
 /// The loopback address a sandbox is reachable on, for a module's own use.
@@ -2169,18 +2118,9 @@ mod tests {
     }
 
     #[test]
-    fn a_container_that_dies_at_startup_is_not_deleted_before_it_can_be_read() {
-        // `--rm` deletes a container the instant it exits, taking its log with
-        // it - and a container that exits during startup is precisely the one
-        // whose log is the whole diagnosis. The first real launch this module
-        // ever made reported nothing at all for this reason.
-        //
-        // Detached services keep logs until the sandbox is dropped.
+    fn a_container_that_dies_at_startup_remains_inspectable() {
         let args = args();
-        assert!(
-            !args.iter().any(|arg| arg == "--rm"),
-            "--rm is back, and a failed container's log will be deleted before it is read"
-        );
+        assert!(!args.iter().any(|arg| arg == "--rm"));
         assert!(
             args.windows(2)
                 .any(|w| w[0] == "--label" && w[1] == format!("{OWNER_KEY}=test-owner")),
@@ -2624,71 +2564,13 @@ mod tests {
         engine: &str,
         reporter: &'a dyn ModuleReporter,
     ) -> (Session, Runtime<'a>) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = Session::create().unwrap();
         let path = dir.home.join(engine);
-        std::fs::write(
-            &path,
-            r#"#!/bin/sh
-set -eu
-test "$HOME" = "$DOCKER_CONFIG"
-test "$HOME" = "$XDG_CONFIG_HOME"
-printf '%s\n' "$*" >> "$HOME/commands"
-shift
-if test -e "$HOME/echo-env"; then
-    if test "$1" = run; then
-        printf '%s/%s/%s/%s/%s\n' "${PGPASSWORD-}" "${POSTGRES_PASSWORD-}" "${MARIADB_PASSWORD-}" "${MARIADB_ROOT_PASSWORD-}" "${WORDPRESS_DB_PASSWORD-}"
-        printf '%s%s%s\n' "${PGPASSWORD-}" "${MARIADB_ROOT_PASSWORD-}" "${WORDPRESS_DB_PASSWORD-}" >&2
-        exit 0
-    fi
-    test -z "${PGPASSWORD-}${POSTGRES_PASSWORD-}${MARIADB_PASSWORD-}${MARIADB_ROOT_PASSWORD-}${WORDPRESS_DB_PASSWORD-}"
-fi
-id=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-owner=${HOME##*-}
-if test -e "$HOME/foreign"; then owner=other; fi
-if test "$2" = inspect; then
-    if test -e "$HOME/malformed"; then echo "bad-id $owner"; exit 0; fi
-    if test -e "$HOME/wrong-id"; then id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; fi
-    if test -e "$HOME/inspect-error"; then
-        if test "$1" = image; then echo "$owner"; else echo "$id $owner"; fi
-        exit 1
-    fi
-fi
-case "$1" in
-    info) echo "29.1.3" ;;
-    image)
-        test "$2" = inspect
-        case "$*" in
-            *Labels*) echo "$owner" ;;
-            *) test ! -e "$HOME/missing"; echo "sha256:$id" ;;
-        esac ;;
-    run)
-        case "$*" in *--pull=never*) ;; *) exit 3 ;; esac
-        if test -e "$HOME/failed"; then echo "simulated launch failure" >&2; exit 125; fi
-        if test -e "$HOME/exit-one"; then echo "command failed" >&2; exit 1; fi
-        echo "$id" ;;
-    ps)
-        test "$2" = --all && test "$3" = --quiet && test "$4" = --filter
-        test "$5" = "name=darcbench-${HOME##*-}-testsvc"
-        test ! -e "$HOME/list-error"
-        if test -e "$HOME/list-warning"; then echo "incomplete" >&2; fi
-        if test ! -e "$HOME/gone"; then echo "$id"; fi ;;
-    container) test "$2" = inspect; test ! -e "$HOME/gone"; echo "$id $owner" ;;
-    network)
-        case "$2" in
-            inspect) echo "$id $owner" ;;
-            create|rm) echo "$id" ;;
-            *) exit 3 ;;
-        esac ;;
-    port) echo "127.0.0.1:40123"; echo "0.0.0.0:40123" ;;
-    rm|rmi) test ! -e "$HOME/remove-error" ;;
-    build|exec) test ! -e "$HOME/failed" ;;
-    *) exit 3 ;;
-esac
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Concurrent forks can temporarily inherit a writable descriptor
+        // to a freshly emitted executable (ETXTBSY). Share the read-only
+        // fixture. Each simulation still has a private name, flags and log.
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/container-cli.sh");
+        std::os::unix::fs::symlink(fixture, &path).unwrap();
         (
             dir,
             Runtime::connect(Interpreter { path }, reporter, Vec::new()).unwrap(),
@@ -3233,9 +3115,66 @@ esac
                 .unwrap()
             };
             assert!(reporter.is_cancelled());
-            assert!(error.to_string().contains("simulated launch failure"));
+            let operation = if ephemeral {
+                "foreground command"
+            } else {
+                "detached launch"
+            };
+            assert!(error
+                .to_string()
+                .contains(&format!("{operation} failed with exit code 125")));
+            assert!(!error.to_string().contains("simulated launch failure"));
             assert!(error.to_string().contains(runtime.id()));
             assert!(!commands(&runtime).contains(" rm "));
+        }
+    }
+
+    #[test]
+    fn service_exit_reports_a_verified_status_without_requesting_any_logs() {
+        for engine in ["docker", "podman"] {
+            let reporter = StopReporter::default();
+            let (_dir, runtime) = simulated(engine, &reporter);
+            let image = Image::from_allow_list("valkey").unwrap();
+            let sandbox =
+                Sandbox::launch_without_waiting(&runtime, image, runtime.id(), &Launch::default())
+                    .unwrap();
+            flag(&runtime, "early-exit");
+            let error = sandbox.wait_ready().unwrap_err();
+            assert!(matches!(&error, ContainerError::Exited { status, log, .. }
+                if status == "exited (17)" && log.is_empty()));
+            assert!(!error.to_string().contains("private-marker"));
+            drop(sandbox);
+            let issued = commands(&runtime);
+            assert!(issued.contains(" inspect --format "));
+            assert!(issued.contains(" rm -f -v "));
+            assert!(!issued.contains(" logs "));
+        }
+    }
+
+    #[test]
+    fn private_network_and_identity_failures_do_not_publish_daemon_text() {
+        let reporter = StopReporter::default();
+        let (_dir, runtime) = simulated("docker", &reporter);
+        assert_eq!(runtime.identity(), ("29.1.3".into(), "overlay2".into()));
+        flag(&runtime, "bad-info");
+        assert_eq!(runtime.identity(), ("unknown".into(), "unknown".into()));
+        flag(&runtime, "bad-network");
+        let error = runtime.create_network().unwrap_err().to_string();
+        assert!(error.contains("network creation failed with exit code 23"));
+        assert!(!error.contains("private-marker"));
+        assert!(commands(&runtime).contains(" network rm "));
+        for error in [
+            ContainerError::NotReady {
+                waited: READY_TIMEOUT,
+                log: "private-marker".into(),
+            },
+            ContainerError::Exited {
+                waited: READY_TIMEOUT,
+                status: "dead (1)".into(),
+                log: "private-marker".into(),
+            },
+        ] {
+            assert!(!error.to_string().contains("private-marker"));
         }
     }
 

@@ -170,6 +170,13 @@ module status. A degrading warning can leave useful metrics and exclude a run
 from direct comparison. Keep raw stderr, credentials, private paths and
 identifying host data out of these fields.
 
+The same rules apply to errors, as the runner writes them to both
+`module.failed` and the signed result. Report a fixed operation and a
+checked exit code. Never attach service logs or an arbitrary first line.
+Parse each successful external response against the requested fact.
+Missing or ambiguous facts must remain unknown. For an example see
+[container disclosures](../crates/darcbench-modules/src/container/disclosure.rs).
+
 Workloads own their temporary resources on success, error and cancellation.
 Use exclusive private paths, bounded subprocess lifetimes, vetted binaries
 and fixed arguments. Never build a shell command from operator input. Report

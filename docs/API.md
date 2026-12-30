@@ -57,6 +57,7 @@ Clients branch on `code`, never on `message`.
 | `run_finished` | 409 | Cancellation of a run that has already finished |
 | `state_busy` | 409 | The operation cannot share the agent state with a run, history check or cleanup |
 | `legacy_private_inventory` | 409 | A historical signature covers private mount data or a hardware address, so the bundle is not served |
+| `legacy_private_diagnostic` | 409 | A historical container error can contain private output. Use the review or HTML summary |
 | `replay_unavailable` | 410 | Requested SSE position evicted |
 | `unreadable_comparison` | 422 | A bundle to compare is unreadable or not validly signed |
 | `internal` | 500 | Agent could not complete the request |
@@ -282,6 +283,11 @@ readable signed bundle with a missing or inconsistent log returns
 delivery. Require a contiguous sequence through `run.completed` before
 using the review. Retain the original files for offline verification.
 
+Saved runs with a [recognised historical container error](PRIVACY.md#container-diagnostics)
+return `409 legacy_private_diagnostic` on `/bundle`, `/recording` and
+replay from disk via `/events`, including cursors past the error. The
+server cannot edit those bytes while preserving the signed evidence.
+
 ### `GET /api/v1/runs/{run_id}/review`
 
 Authenticated read-only JSON for the history tab. The agent opens the
@@ -296,6 +302,9 @@ bundle digest, event count, profile, timing, versions, preflight,
 recorded and locally recomputed verdicts, evidence counts, comparison
 coverage, and whether telemetry could be recomputed. Failed and cancelled
 runs can still be reviewed. No score is published by this endpoint.
+The projection replaces recognised historical service output in
+`module.failed` milestones with a fixed notice. The sequence, module,
+time and fatal flag are preserved.
 
 - `conditions` is also available in `report --diagnostics`. It carries
   `workload_profile`, `cycle_target_minutes`, the recorded `duration_ms`,

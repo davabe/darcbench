@@ -106,7 +106,7 @@ use darcbench_protocol::metrics::{Metric, Warning, WarningCode};
 use darcbench_protocol::stats::Summary;
 use darcbench_protocol::ModuleId;
 
-use crate::container::{ContainerError, Image, Runtime, Sandbox, POSTGRES_DATA_DIR};
+use crate::container::{disclosure, ContainerError, Image, Runtime, Sandbox, POSTGRES_DATA_DIR};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
     RepetitionPolicy, SafetyClass,
@@ -985,27 +985,28 @@ impl DatabaseOltp {
     /// scale factors or PostgreSQL versions are not comparable, and the
     /// comparison layer can only refuse if it is told.
     fn disclosure(&self, sandbox: &Sandbox<'_>) -> serde_json::Map<String, serde_json::Value> {
-        let ask = |argv: &[&str]| -> String {
+        let ask = |key: &str, argv: &[&str]| -> String {
             sandbox
                 .exec(argv, Duration::from_secs(30))
                 .ok()
-                .filter(|output| output.succeeded())
-                .map(|output| output.stdout.trim().to_string())
-                .filter(|value| !value.is_empty())
+                .and_then(|output| disclosure::postgres(key, &output).map(str::to_owned))
                 .unwrap_or_else(|| "unknown".to_string())
         };
         let setting = |name: &str| -> String {
             let sql = format!("SHOW {name};");
-            ask(&[
-                "psql",
-                "-U",
-                DB_USER,
-                "-h",
-                "127.0.0.1",
-                "-tAc",
-                &sql,
-                DB_NAME,
-            ])
+            ask(
+                name,
+                &[
+                    "psql",
+                    "-U",
+                    DB_USER,
+                    "-h",
+                    "127.0.0.1",
+                    "-tAc",
+                    &sql,
+                    DB_NAME,
+                ],
+            )
         };
 
         let mut context = serde_json::Map::new();
@@ -1013,7 +1014,7 @@ impl DatabaseOltp {
             ("postgres_version".to_string(), setting("server_version")),
             (
                 "pgbench_version".to_string(),
-                ask(&["pgbench", "--version"]),
+                ask("pgbench", &["pgbench", "--version"]),
             ),
             // The three settings that decide whether a commit survives a power
             // cut. Recorded, never changed.

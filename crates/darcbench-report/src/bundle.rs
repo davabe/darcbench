@@ -817,6 +817,44 @@ impl Serialize for CanonicalModules<'_> {
     }
 }
 
+/// Older producers copied service logs or CLI output into these messages.
+/// Match the source of the text, including errors wrapped by cleanup. A
+/// signature authenticates the original string but cannot make it public.
+/// This recognises specific historical templates, not arbitrary secrets.
+pub fn legacy_container_diagnostic(id: &str, message: &str) -> bool {
+    if !matches!(
+        id,
+        "database.cache" | "database.oltp" | "deployment.container" | "wordpress.site"
+    ) {
+        return false;
+    }
+    if message.contains("nothing was measured. It said: ")
+        || message.contains("is installed but its daemon did not answer: ")
+        || message.contains(
+            "the fixture was not imported, so the site is not the one this module measures: ",
+        )
+        || message.contains("or reported checksum ")
+    {
+        return true;
+    }
+    // The old Start variant also carried the static missing-image hint.
+    // It contains a pinned catalogue reference, with no child output.
+    let Some((_, detail)) = message.split_once(" failed to start the container: ") else {
+        return false;
+    };
+    let pinned = detail
+        .strip_prefix("preload ")
+        .and_then(|s| s.strip_suffix(" on the local runtime before running this module. Automatic downloads are disabled"))
+        .and_then(|s| s.split_once("@sha256:"));
+    !pinned.is_some_and(|(name, digest)| {
+        matches!(
+            name,
+            "postgres" | "valkey/valkey" | "busybox" | "mariadb" | "wordpress"
+        ) && digest.len() == 64
+            && digest.bytes().all(|c| c.is_ascii_hexdigit())
+    })
+}
+
 impl Bundle {
     /// Measure the exact formatted JSON without allocating a second bundle.
     pub fn pretty_json_len(&self) -> std::io::Result<u64> {
@@ -961,12 +999,22 @@ impl Bundle {
         Ok(bytes)
     }
 
+    /// Keep recognised historical service diagnostics local. Module failures
+    /// are repeated in the signed prefix of the corresponding event log.
+    pub fn has_private_diagnostic(&self) -> bool {
+        self.modules.iter().any(|m| {
+            m.error
+                .as_deref()
+                .is_some_and(|message| legacy_container_diagnostic(m.module.id.as_str(), message))
+        })
+    }
+
     /// Encode a complete local API response in DCJ/1 order, one module at
-    /// a time. A legacy inventory that requires redaction cannot be served
-    /// under its original signature. This encoding does not verify that
-    /// signature or grant permission to publish a result.
+    /// a time. A bundle requiring redaction cannot be served under its
+    /// original signature. This encoding does not verify that signature
+    /// or grant permission to publish a result.
     pub fn redacted_json(&self) -> Result<Option<Vec<u8>>, crate::canonical::CanonicalError> {
-        if self.environment.has_private_mount_data() {
+        if self.environment.has_private_mount_data() || self.has_private_diagnostic() {
             return Ok(None);
         }
         darcbench_inventory::redact::with_policy(
@@ -1913,6 +1961,64 @@ mod tests {
             .verify_signature()
             .expect("a bundle must verify after being written and read back");
         assert_eq!(reloaded.digest().expect("d"), bundle.digest().expect("d"));
+    }
+
+    #[test]
+    fn historical_service_output_can_be_verified_but_not_reexported() {
+        let mut bundle = sample_bundle();
+        let key = AgentKey::generate().unwrap();
+        let error = "precondition not met: the container started and then exited with status exited (0) after 1s, so nothing was measured. It said: private-marker";
+        bundle.modules.push(
+            serde_json::from_value(serde_json::json!({
+                "module": {"id": "database.cache", "version": "2.2.0"},
+                "status": "failed", "duration_ms": 1,
+                "started_at": bundle.run.started_at, "finished_at": bundle.run.finished_at,
+                "metrics": [], "error": error
+            }))
+            .unwrap(),
+        );
+        bundle.sign(&key).unwrap();
+        let digest = bundle.digest().unwrap();
+        assert!(bundle.has_private_diagnostic());
+        assert!(bundle.redacted_json().unwrap().is_none());
+        assert_eq!(bundle.modules[0].error.as_deref(), Some(error));
+        assert_eq!(bundle.digest().unwrap(), digest);
+        bundle.verify_signature().unwrap();
+        bundle.modules[0].error = Some("engine version query failed with exit code 1".into());
+        assert!(!bundle.has_private_diagnostic());
+        assert!(bundle.verify_signature().is_err());
+    }
+
+    #[test]
+    fn recognises_historical_failure_templates_inside_cleanup_errors() {
+        for (module, message) in [
+            ("database.oltp", "so nothing was measured. It said: private-marker"),
+            ("database.cache", "docker is installed but its daemon did not answer: private-marker"),
+            ("deployment.container", "docker failed to start the container: private-marker"),
+            ("wordpress.site", "the fixture was not imported, so the site is not the one this module measures: private-marker"),
+            ("wordpress.site", "2 and 5, or reported checksum private-marker against abc"),
+        ] {
+            let wrapped = format!("workload failed: {message}. Cleanup was not confirmed.");
+            assert!(legacy_container_diagnostic(module, &wrapped));
+            assert!(!legacy_container_diagnostic("cpu.mixed", &wrapped));
+        }
+        let preload = format!(
+            "docker failed to start the container: preload wordpress@sha256:{} on the local runtime before running this module. Automatic downloads are disabled",
+            "a".repeat(64)
+        );
+        for unsafe_name in ["private-marker", "wordpress/private", "wordpress extra"] {
+            assert!(legacy_container_diagnostic(
+                "wordpress.site",
+                &preload.replace("wordpress", unsafe_name)
+            ));
+        }
+        for safe in [
+            preload.as_str(),
+            "docker could not launch the container. detached launch failed with exit code 125",
+            "WP-CLI did not return a unique valid fixture receipt.",
+        ] {
+            assert!(!legacy_container_diagnostic("wordpress.site", safe));
+        }
     }
 
     #[test]

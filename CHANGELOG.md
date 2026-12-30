@@ -13,6 +13,10 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Changed
 
+- Keep engine output and service logs out of new container errors.
+  Validate reported settings and require one exact WordPress import
+  receipt. For known legacy error formats, keep the original evidence
+  available for local verification and withhold raw export and upload.
 - Browse saved history beyond 200 runs and compare across pages. Reconnecting
   to a live dashboard no longer requires reading the historical index.
 - `dbs/0.3.0-dev` excludes network diagnostics from Total, its stability

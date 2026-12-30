@@ -942,7 +942,9 @@ fn execute(
     if reporter.is_some_and(ModuleReporter::is_cancelled) {
         return Err(ExecError::Cancelled);
     }
-    let path = interpreter.path.display().to_string();
+    // Errors can outlive a session in the signed evidence. Keep the
+    // resolved target private just as we do for successful invocations.
+    let path = interpreter.reported_path().to_owned();
     let started = Instant::now();
 
     let mut command = Command::new(&interpreter.path);
@@ -1591,11 +1593,11 @@ mod tests {
     fn runtime_contract_stops_before_spawn_and_uses_only_private_container_configuration() {
         let reporter = Supervision::default();
         let missing = Interpreter {
-            path: "/nonexistent".into(),
+            path: "/nonexistent/private-marker".into(),
         };
         assert!(matches!(
             run_cancellable(&missing, &[], Duration::from_secs(1), &reporter, None),
-            Err(ExecError::Spawn { .. })
+            Err(ExecError::Spawn { path, .. }) if path == "[redacted]"
         ));
         reporter.cancel.cancel();
         assert!(matches!(

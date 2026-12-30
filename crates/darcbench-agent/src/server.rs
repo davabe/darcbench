@@ -815,19 +815,37 @@ fn with_bundle<T>(
     Ok(stored(&bundle))
 }
 
+fn private_diagnostic() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "legacy_private_diagnostic",
+        "This recording may include private container output. Open the summary or verify the original locally.",
+    )
+}
+
 fn bundle_bytes(state: &AppState, id: &RunId) -> Result<Vec<u8>, ApiError> {
     with_bundle(
         state,
         id,
         "The run has not finished, so there is no result bundle yet.",
-        darcbench_report::Bundle::redacted_json,
-        |bundle| bundle.redacted_json(),
+        public_bytes,
+        |bundle| public_bytes(bundle),
     )?
-    .map_err(|e| {
-        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "bundle encoding failed")
-            .with_detail(e.to_string())
-    })?
-    .ok_or_else(|| {
+}
+
+fn public_bytes(bundle: &darcbench_report::Bundle) -> Result<Vec<u8>, ApiError> {
+    let bytes = bundle.redacted_json().map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "bundle encoding failed",
+        )
+        .with_detail(e.to_string())
+    })?;
+    bytes.ok_or_else(|| {
+        if bundle.has_private_diagnostic() {
+            return private_diagnostic();
+        }
         ApiError::new(
             StatusCode::CONFLICT,
             "legacy_private_inventory",
@@ -917,7 +935,10 @@ async fn recorded_events(
     let replay = blocking(move || {
         let _read = state.history_lock()?;
         state.manager.stored_replay(&id, last_seen).ok_or_else(|| {
-            if state.manager.stored_bundle(&id).is_some() {
+            if let Some(bundle) = state.manager.stored_bundle(&id) {
+                if bundle.has_private_diagnostic() {
+                    return private_diagnostic();
+                }
                 // The result survived and its log did not. Say which, rather
                 // than reporting the run as absent when it plainly is not.
                 ApiError::new(
@@ -1239,6 +1260,44 @@ mod tests {
         assert!(answer.contains("replay_unavailable"));
 
         server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stored_service_diagnostics_block_raw_download_and_all_replay_cursors() {
+        let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&dir).unwrap();
+        let key =
+            Arc::new(darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap());
+        crate::config::mark_state_dir(&dir).unwrap();
+        let current = RunManager::new(dir.clone(), key.clone());
+        let id = current.publish_test_run(0);
+        let mut bundle = current.get(&id).unwrap().bundle().unwrap().clone();
+        let module = &mut bundle.modules[0];
+        module.module.id = darcbench_protocol::ModuleId::new("database.cache").unwrap();
+        module.error = Some("the container was still not serving after 60s, so nothing was measured. It said: private-marker".into());
+        bundle.sign(&key).unwrap();
+        let file = current.run_dir(&id).join("bundle.json");
+        let original = serde_json::to_vec(&bundle).unwrap();
+        std::fs::write(&file, &original).unwrap();
+        drop(current);
+        let state = AppState {
+            manager: Arc::new(RunManager::new(dir.clone(), key)),
+            token: token(),
+            session: session(),
+            loopback_only: true,
+        };
+        for error in [
+            bundle_bytes(&state, &id).err(),
+            recorded_events(state.clone(), id.clone(), None).await.err(),
+            recorded_events(state, id, Some(u64::MAX)).await.err(),
+        ] {
+            let error = error.unwrap();
+            assert_eq!(error.status, StatusCode::CONFLICT);
+            assert_eq!(error.code, "legacy_private_diagnostic");
+            assert!(!error.message.contains("private-marker"));
+        }
+        assert_eq!(std::fs::read(file).unwrap(), original);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

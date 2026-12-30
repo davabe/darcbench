@@ -154,6 +154,10 @@ pub(crate) async fn run(action: Action, home: &Path) -> Result<Value> {
                 return request(&socket, &token, req).await;
             }
             ensure!(
+                !bundle.has_private_diagnostic(),
+                "this historical bundle may include private container output and cannot be uploaded"
+            );
+            ensure!(
                 !bundle.environment.has_private_mount_data(),
                 "this historical bundle signs private mount data or a hardware address and cannot be uploaded"
             );

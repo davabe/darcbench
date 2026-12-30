@@ -212,6 +212,18 @@ struct Milestone<'a>(&'a Envelope);
 impl Serialize for Milestone<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let e = self.0;
+        if let Event::ModuleFailed(m) = &e.event {
+            if darcbench_report::bundle::legacy_container_diagnostic(m.module.id.as_str(), &m.error)
+            {
+                let mut projected = e.clone();
+                if let Event::ModuleFailed(failure) = &mut projected.event {
+                    failure.error =
+                        "Private container diagnostic withheld. Verify the original locally."
+                            .into();
+                }
+                return projected.serialize(s);
+            }
+        }
         if let Event::ModuleCompleted(m) = &e.event {
             return serde_json::json!({
                 "run_id": e.run_id, "protocol": e.protocol, "seq": e.seq, "type": e.kind(), "result": {
@@ -332,6 +344,27 @@ impl Serialize for Results<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn review_projects_legacy_failure_without_modifying_the_source() {
+        let mut original = json!({
+            "protocol":darcbench_protocol::PROTOCOL_VERSION,
+            "run_id":RunId::try_new().unwrap(), "seq":8, "type":"module.failed",
+            "module":{"id":"database.cache","version":"2.2.0"},
+            "ts":Timestamp::now(),"mono_ms":7,"fatal":true,
+            "error":"precondition not met: nothing was measured. It said: private-marker"
+        });
+        let event: Envelope = serde_json::from_value(original.clone()).unwrap();
+        let mut visible = serde_json::to_value(Milestone(&event)).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), original);
+        assert!(visible["error"].as_str().unwrap().contains("withheld"));
+        assert!(!visible.to_string().contains("private-marker"));
+        visible["error"] = original["error"].clone();
+        assert_eq!(visible, original);
+        original["error"] = json!("detached launch failed with exit code 125");
+        let current: Envelope = serde_json::from_value(original.clone()).unwrap();
+        assert_eq!(serde_json::to_value(Milestone(&current)).unwrap(), original);
+    }
 
     #[test]
     fn web_projection_reports_costs_without_the_attempt_log() {

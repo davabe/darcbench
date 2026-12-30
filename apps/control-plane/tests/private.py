@@ -224,6 +224,32 @@ try:
     request(key, "storage", status=403)
     empty = {"limit_bytes": limit, "reserved_bytes": 0, "committed_bytes": 0,
              "available_bytes": limit}
+    # The client must reject before opening a socket. A legacy client
+    # sending the same signed test bytes must still fail final admission.
+    old = root / "private-diagnostic"
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.bind(str(root / "no-contact.sock"))
+        probe.listen(1)
+        denied = subprocess.run(
+            [agent, "--home", root / "agent", "connect", "upload",
+             "--socket", probe.getsockname(), old],
+            input=key.encode(), capture_output=True, timeout=10,
+        )
+        assert denied.returncode and b"private container output" in denied.stderr
+        assert b"private-marker" not in denied.stdout + denied.stderr
+        probe.setblocking(False)
+        try:
+            connection, _ = probe.accept()
+        except BlockingIOError:
+            pass
+        else:
+            connection.close()
+            raise AssertionError("client attempted a private transfer")
+    diagnostic = old.read_bytes()
+    assert len(diagnostic) <= 256 * 1024
+    chunk(key, diagnostic, len(diagnostic), status=422)
+    assert request(reader["token"], "storage") == empty
+    print("OK private diagnostic withheld before connect and refused at admission")
     # A field lost in typed deserialization must never reach an upload or a
     # rescore. Keep the following original in the batch to check its ordinal.
     extra = json.loads((root / "small").read_bytes())

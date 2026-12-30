@@ -1683,6 +1683,8 @@ fn report(
     } else if diagnostics {
         let report = diagnostic_report(&bundle)?;
         cli::finish_output(write_json_line(io::stdout().lock(), &report, true));
+    } else if bundle.has_private_diagnostic() {
+        anyhow::bail!("the signed result may include private container output. Use --html or --diagnostics for a summary. Verify the original file locally.");
     } else if bundle.environment.has_private_mount_data() {
         anyhow::bail!("the signed legacy bundle includes private mount data or a hardware address. Use --html or --diagnostics for a redacted report. The original file is unchanged.");
     } else {

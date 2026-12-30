@@ -28,6 +28,30 @@ The redaction scope is thread-local. Explicit exposure and a Reveal scope
 are available to local inventory consumers. Arbitrary strings and nested
 workload data have no automatic privacy classification.
 
+### Container diagnostics
+
+The local engine can report private paths, command lines and service
+messages. The agent no longer requests container logs for failed readiness
+checks. For failed launches and commands it reports the operation and
+exit status. It accepts only the expected response shapes for engine
+and service versions, settings and WordPress import receipts. A malformed
+response cannot become a version or a configuration fact by default.
+
+Older recordings may include excerpts in a signed module failure. The
+reader recognises the error formats used for failed engine queries,
+launches, readiness and WordPress import checks. For those recordings
+it withholds raw JSON export, recorded SSE and private upload. Offline
+verification still uses the original files. The dashboard replaces the
+message in its summary. No original bytes change. An older client might
+send data before a new history service rejects it, so upgrade the client
+before using private upload.
+
+This check covers known message formats. It cannot identify arbitrary
+secrets in historical settings, custom modules, version suffixes or free
+text. Review the files locally before sharing any result. See the
+[service failure experiment](experiments/2026-12-30-container-diagnostics.md)
+for the checks on new and historical recordings.
+
 ### Historical files
 
 All six [August 2026 originals](../corpus/2026-08/README.md) contain

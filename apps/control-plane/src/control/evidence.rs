@@ -255,6 +255,7 @@ fn check(
     if bundle.meta.schema != darcbench_protocol::BUNDLE_SCHEMA_VERSION
         || bundle.meta.protocol != darcbench_protocol::PROTOCOL_VERSION
         || Some(bundle.signature.as_ref()?.public_key.as_str()) != public_key
+        || bundle.has_private_diagnostic()
         || bundle.modules.len() > 2048
         || bundle
             .modules
@@ -355,6 +356,28 @@ mod tests {
     use super::*;
     use crate::local::TestDir;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn matching_agent_and_signature_do_not_make_old_service_output_a_public_fact(
+    ) -> anyhow::Result<()> {
+        let key = darcbench_report::AgentKey::generate()?;
+        let mut bundle: Bundle = serde_json::from_str(include_str!(
+            "../../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))?;
+        let public_key = key.public_key_b64();
+        let accepted = |bundle: &mut Bundle| -> anyhow::Result<bool> {
+            bundle.sign(&key)?;
+            bundle.verify_signature()?;
+            let data = serde_json::to_vec(bundle)?;
+            let id = transfer_id(&data);
+            Ok(check(data, &id, Some(&public_key)).is_some())
+        };
+        assert!(accepted(&mut bundle)?);
+        bundle.modules[0].module.id = darcbench_protocol::ModuleId::new("database.cache")?;
+        bundle.modules[0].error = Some("nothing was measured. It said: private-marker".into());
+        assert!(!accepted(&mut bundle)?);
+        Ok(())
+    }
 
     #[test]
     fn distinguish_escaped_nul_from_text_describing_an_escape() -> serde_json::Result<()> {
