@@ -3,7 +3,10 @@
 
 use super::{check_cpu_work, close_positive, kernel_stream::CPU, ComparisonCoverage};
 use crate::Bundle;
-use darcbench_protocol::{metrics::ModuleStatus, Metric, ModuleResult, Profile};
+use darcbench_protocol::{
+    metrics::{ModuleStatus, WarningCode},
+    Metric, ModuleResult, Profile,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
@@ -13,7 +16,11 @@ const ID: &str = "cpu.mixed";
 pub struct CpuScaling {
     /// Logical workers requested by the multi-worker shape.
     pub workers: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub affinity_topology: Option<darcbench_inventory::cpu::AffinityTopology>,
     pub cycles: usize,
+    /// Includes all degraded CPU results contributing to this description.
+    pub degraded_cycles: usize,
     pub kernels: Vec<KernelScaling>,
 }
 
@@ -150,6 +157,10 @@ pub(crate) fn scaling(bundle: &Bundle, coverage: &ComparisonCoverage<'_>) -> Opt
         if n < 2
             || n != *workers.get_or_insert(n)
             || module.module != *target
+            || module
+                .warnings
+                .iter()
+                .any(|w| w.code == WarningCode::ValidationFailed)
             || !matches!(
                 module.status,
                 ModuleStatus::Completed | ModuleStatus::Degraded
@@ -187,7 +198,16 @@ pub(crate) fn scaling(bundle: &Bundle, coverage: &ComparisonCoverage<'_>) -> Opt
         .collect::<Option<_>>()?;
     Some(CpuScaling {
         workers,
+        affinity_topology: bundle
+            .environment
+            .cpu
+            .affinity_topology()
+            .filter(|_| workers == bundle.environment.cpu.logical_cpus as u64),
         cycles: cycles.len(),
+        degraded_cycles: cycles
+            .values()
+            .filter(|m| m.status == ModuleStatus::Degraded)
+            .count(),
         kernels,
     })
 }
@@ -291,6 +311,37 @@ mod tests {
             .context
             .remove(crate::bundle::COMPARABILITY_CONTEXT_KEY);
         assert!(cpu_scaling_diagnostics(&b).is_none());
+    }
+
+    #[test]
+    fn retain_noisy_pairs_with_a_count_but_withhold_on_failed_validation() {
+        let mut b = quick_bundle(cpu_fixture("4.0.0"));
+        b.environment.cpu.logical_cpus = 8;
+        b.environment.cpu.affinity_cpu_ids = Some((0..8).collect());
+        b.environment.cpu.affinity_cpu_count = Some(8);
+        b.environment.cpu.physical_cores = Some(4);
+        b.environment.cpu.smt_enabled = Some(true);
+        b.modules[0].status = ModuleStatus::Degraded;
+        b.modules[0]
+            .warnings
+            .push(darcbench_protocol::metrics::Warning {
+                code: WarningCode::HighVariance,
+                metric_key: Some("integer_sort.multi".into()),
+                message: "test".into(),
+            });
+        let report = cpu_scaling_diagnostics(&b).unwrap();
+        assert_eq!(report.degraded_cycles, 1);
+        assert_eq!(report.affinity_topology.unwrap().reported_cores, 4);
+        b.environment.cpu.smt_enabled = None;
+        assert!(cpu_scaling_diagnostics(&b)
+            .unwrap()
+            .affinity_topology
+            .is_none());
+        let w = b.modules[0].warnings.last_mut().unwrap();
+        w.code = WarningCode::ValidationFailed;
+        w.metric_key = None;
+        assert!(cpu_scaling_diagnostics(&b).is_none());
+        assert!(crate::performance_diagnostics(&b).cpu_scaling.is_none());
     }
 
     #[test]

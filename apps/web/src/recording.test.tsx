@@ -127,10 +127,16 @@ describe('saved recording', () => {
 
   it('keeps the CPU speedup summary over all matched cycles when moving the window', async () => {
     const { data } = savedCpu();
+    data.cpu_scaling!.affinity_topology = { allowed_cpus: 8, reported_cores: 4, includes_siblings: true };
+    data.cpu_scaling!.degraded_cycles = 1;
+    data.results[0]!.status = 'degraded';
     request.mockResolvedValue(response(data));
     render(<App />);
     const section = await screen.findByRole('region', { name: 'CPU parallel scaling' });
     expect(section.textContent).toContain('8 logical workers versus one · 4 matched cycles');
+    expect(section.textContent).toContain('8 logical CPUs on 4 reported cores');
+    expect(section.textContent).toContain('Some allowed logical CPUs share a core.');
+    expect(section.textContent).toContain('Includes 1 degraded CPU cycle.');
     const table = screen.getByRole('region', { name: 'Speedup by CPU kernel' });
     expect(table.textContent).toContain('Integer sort');
     expect(table.textContent).toContain('6.000×');
@@ -143,7 +149,29 @@ describe('saved recording', () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['workers', 'efficiency', 'count', 'cycle', 'version', 'duplicate', 'unknown', 'range', 'bounds'] as const)(
+  it('distinguishes one logical CPU per core from an unknown topology', async () => {
+    const { data } = savedCpu();
+    data.cpu_scaling!.affinity_topology = { allowed_cpus: 8, reported_cores: 8, includes_siblings: false };
+    request.mockResolvedValue(response(data));
+    render(<App />);
+    const section = await screen.findByRole('region', { name: 'CPU parallel scaling' });
+    expect(section.textContent).toContain('The set allows one logical CPU per core.');
+    expect(section.textContent).toContain('Actual worker placement is unknown.');
+    expect(section.textContent).not.toContain('degraded CPU');
+  });
+
+  it('keeps warnings on older CPU reviews without guessing the topology', async () => {
+    const { data } = savedCpu();
+    data.results[1]!.status = data.results[2]!.status = 'degraded';
+    request.mockResolvedValue(response(data));
+    render(<App />);
+    const section = await screen.findByRole('region', { name: 'CPU parallel scaling' });
+    expect(section.textContent).toContain('Includes 2 degraded CPU cycles.');
+    expect(section.textContent).not.toContain('CPU affinity');
+  });
+
+  it.each(['workers', 'efficiency', 'count', 'cycle', 'version', 'duplicate', 'unknown', 'range', 'bounds',
+    'degraded', 'affinity', 'cores', 'siblings'] as const)(
     'rejects inconsistent CPU scaling (%s)', async issue => {
       const { data, cpu } = savedCpu();
       const first = cpu.kernels[0]!;
@@ -157,6 +185,13 @@ describe('saved recording', () => {
         case 'unknown': Object.assign(first, { key: 'unlisted' }); break;
         case 'range': first.min_speedup = 10; break;
         case 'bounds': first.speedup_after_one_replacement[1] = 4; break;
+        case 'degraded': data.cpu_scaling!.degraded_cycles = 3; break;
+        case 'affinity': case 'cores': case 'siblings':
+          data.cpu_scaling!.affinity_topology = {
+            allowed_cpus: issue === 'affinity' ? 6 : 8,
+            reported_cores: issue === 'cores' ? 9 : 4, includes_siblings: issue !== 'siblings',
+          };
+          break;
       }
       request.mockResolvedValue(response(data));
       render(<App />);

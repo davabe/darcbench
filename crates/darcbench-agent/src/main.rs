@@ -378,6 +378,7 @@ fn doctor(
                 "effective_cpus": inventory.cpu.logical_cpus,
                 "worker_limit": inventory.cpu.logical_cpus,
                 "affinity_cpus": inventory.cpu.affinity_cpu_count,
+                "affinity_topology": inventory.cpu.affinity_topology(),
                 "proc_stat_cpus": inventory.cpu.proc_stat_cpu_count,
                 "cgroup_cpu_quota": inventory.platform.cgroup_cpu_limit,
                 "cgroup_cpu_budgets": inventory.platform.cgroup_cpu_budgets,
@@ -441,6 +442,23 @@ fn doctor(
     row("worker limit", &inventory.cpu.logical_cpus.to_string());
     let count = |n: Option<usize>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
     row("affinity cpus", &count(inventory.cpu.affinity_cpu_count));
+    row(
+        "affinity cores",
+        &inventory.cpu.affinity_topology().map_or_else(
+            || "unknown".into(),
+            |t| {
+                format!(
+                    "{} ({})",
+                    t.reported_cores,
+                    if t.includes_siblings {
+                        "includes siblings"
+                    } else {
+                        "one logical CPU per core"
+                    }
+                )
+            },
+        ),
+    );
     row("counter cpus", &count(inventory.cpu.proc_stat_cpu_count));
     row("cpu quota", &inventory.cpu_quota_description());
     row(

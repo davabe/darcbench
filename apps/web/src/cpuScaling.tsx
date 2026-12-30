@@ -22,6 +22,12 @@ interface Kernel {
 export interface CpuScaling {
   workers: number;
   cycles: number;
+  degraded_cycles?: number;
+  affinity_topology?: {
+    allowed_cpus: number;
+    reported_cores: number;
+    includes_siblings: boolean;
+  };
   kernels: Kernel[];
 }
 
@@ -31,14 +37,21 @@ export function validScaling(cpu: CpuScaling, results: CycleResult[]) {
   if (!cpu || !Number.isSafeInteger(cpu.workers) || cpu.workers < 2
     || !Number.isSafeInteger(cpu.cycles) || cpu.cycles < 1
     || !Array.isArray(cpu.kernels) || cpu.kernels.length !== Object.keys(labels).length) return false;
+  const topology = cpu.affinity_topology;
+  if (topology !== undefined && (!topology || !Number.isSafeInteger(topology.allowed_cpus)
+    || topology.allowed_cpus < cpu.workers || !Number.isSafeInteger(topology.reported_cores)
+    || topology.reported_cores < 1 || topology.reported_cores > topology.allowed_cpus
+    || topology.includes_siblings !== (topology.allowed_cpus > topology.reported_cores))) return false;
   const cycles = new Set<number>();
-  for (const { module, cycle, metrics } of results) {
+  let degraded = 0;
+  for (const { module, cycle, metrics, status } of results) {
     if (cycle === undefined || cycle >= cpu.cycles) return false;
     if (module.id !== 'cpu.mixed') continue;
     if (module.version !== '4.0.0' || cycles.has(cycle) || metrics.length !== 10) return false;
+    if (status === 'degraded') degraded++;
     cycles.add(cycle);
   }
-  if (cycles.size !== cpu.cycles) return false;
+  if (cycles.size !== cpu.cycles || (cpu.degraded_cycles !== undefined && cpu.degraded_cycles !== degraded)) return false;
   const seen = new Set<string>();
   return cpu.kernels.every(k => {
     if (!k || typeof k.key !== 'string' || !Object.hasOwn(labels, k.key) || seen.has(k.key)) return false;
@@ -74,9 +87,24 @@ const columns: Column<ReturnType<typeof display>>[] = [
 ];
 
 export function CpuScalingPanel({ cpu }: { cpu: CpuScaling }) {
+  const topology = cpu.affinity_topology;
   return (
     <section className="panel" aria-labelledby="cpu-scaling">
       <h2 id="cpu-scaling">CPU parallel scaling</h2>
+      {!!cpu.degraded_cycles && (
+        <p><strong>Includes {cpu.degraded_cycles} degraded CPU {cpu.degraded_cycles === 1 ? 'cycle' : 'cycles'}.</strong>{' '}
+          Review the warnings in the HTML report before interpreting these ratios.</p>
+      )}
+      {topology && (
+        <p className="muted">
+          CPU affinity allowed {topology.allowed_cpus} logical CPUs on {topology.reported_cores}{' '}
+          reported {topology.reported_cores === 1 ? 'core' : 'cores'}.{' '}
+          {topology.includes_siblings
+            ? 'Some allowed logical CPUs share a core.'
+            : 'The set allows one logical CPU per core.'}{' '}
+          Actual worker placement is unknown.
+        </p>
+      )}
       <p className="muted">
         {cpu.workers} logical workers versus one · {cpu.cycles} matched {cpu.cycles === 1 ? 'cycle' : 'cycles'}.
         Each cycle compares the two median rates. Speedup is the median of those ratios.

@@ -108,7 +108,14 @@ function decode(data: SavedReview, runId: string): Review {
     metrics += result.metrics.length;
   }
   check(metrics === data.metrics);
-  if (data.cpu_scaling !== undefined) check(validScaling(data.cpu_scaling, results));
+  if (data.cpu_scaling !== undefined) {
+    check(validScaling(data.cpu_scaling, results));
+    // Older review responses can omit the count. Keep their warnings visible.
+    if (data.cpu_scaling.degraded_cycles === undefined) {
+      data.cpu_scaling.degraded_cycles = results.reduce((n, r) =>
+        r.module.id === 'cpu.mixed' && r.status === 'degraded' ? n + 1 : n, 0);
+    }
+  }
   const history = telemetry.map(item => {
     check(item.type === 'module.telemetry' && item.seq < report.seq);
     return telemetryPoint(item);

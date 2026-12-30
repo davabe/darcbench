@@ -255,6 +255,11 @@ c=i['inventory']['cpu']
 p=i['inventory']['platform']
 assert d['worker_limit']==d['effective_cpus']==c['logical_cpus']
 assert d['affinity_cpus']==c.get('affinity_cpu_count')
+if c.get('affinity_cpu_ids') and c.get('physical_cores'):
+    assert d['affinity_topology']==dict(allowed_cpus=len(c['affinity_cpu_ids']),
+        reported_cores=c['physical_cores'], includes_siblings=c['smt_enabled'])
+else:
+    assert d['affinity_topology'] is None
 assert d['proc_stat_cpus']==c.get('proc_stat_cpu_count')
 assert d['cgroup_cpu_budgets']==p.get('cgroup_cpu_budgets')
 assert d['cgroup_cpu_quota']==p['cgroup_cpu_limit']
@@ -653,11 +658,14 @@ m=next(m for m in b['modules'] if m['module']['id']=='cpu.mixed')
 workers=m['context']['threads']
 cpu=json.load(open('$STATE/diagnostics.json'))['diagnostics'].get('cpu_scaling')
 html=open('$RUN_DIR/report.html').read()
-assert ('CPU parallel scaling' in html)==(workers>1)
-if workers==1:
+eligible=workers>1 and not any(w['code']=='validation_failed' for w in m['warnings'])
+assert ('CPU parallel scaling' in html)==eligible
+if not eligible:
     assert cpu is None
 else:
     assert (cpu['cycles'],cpu['workers'])==(1,workers)
+    assert cpu['degraded_cycles']==int(m['status']=='degraded')
+    assert cpu.get('affinity_topology')==json.load(open('$STATE/doctor.json'))['affinity_topology']
     values={x['key']:[s['value'] for s in x['samples'] if not s['warmup']] for x in m['metrics']}
     assert len(cpu['kernels'])==5 and {k['key']+'.single' for k in cpu['kernels']}=={k for k in values if k.endswith('.single')}
     def changes(v):

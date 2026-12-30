@@ -284,7 +284,11 @@ runs can still be reviewed. No score is published by this endpoint.
   match the first observation of this module. A change suppresses its
   descriptive drift. Full comparison eligibility is checked separately.
 - Optional top-level `cpu_scaling` covers all matched CPU cycles. It
-  contains `workers`, `cycles` and five `kernels`. Each row has `key`,
+  contains `workers`, `cycles`, `degraded_cycles` and five `kernels`.
+  When the recorded allocation is complete and consistent,
+  `affinity_topology` adds `allowed_cpus`, `reported_cores` and
+  `includes_siblings`. These describe the visible set, without CPU IDs
+  or any assertion about actual worker placement. Each row has `key`,
   `speedup`, `min_speedup`, `max_speedup`, `efficiency` (fraction) and
   `speedup_after_one_replacement` (lower and upper ratios). For eligibility
   and the [sensitivity calculation](BENCHMARK-METHODOLOGY.md), see the CPU

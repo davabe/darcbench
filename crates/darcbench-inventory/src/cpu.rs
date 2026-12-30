@@ -87,7 +87,36 @@ pub struct CacheLevel {
     pub shared_by: Option<usize>,
 }
 
+/// Visible topology of the permitted CPU set. No individual CPU IDs or
+/// claims about which CPUs the scheduler actually used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct AffinityTopology {
+    pub allowed_cpus: usize,
+    pub reported_cores: usize,
+    pub includes_siblings: bool,
+}
+
 impl CpuInfo {
+    /// Keep unknown and historical topology separate from a measured set
+    /// containing a single logical CPU per core. Quotas limit time, so the
+    /// worker plan can be smaller than either of the two counts.
+    pub fn affinity_topology(&self) -> Option<AffinityTopology> {
+        let ids = self.affinity_cpu_ids.as_ref()?;
+        let allowed_cpus = self.affinity_cpu_count?;
+        let reported_cores = self.physical_cores?;
+        let includes_siblings = self.smt_enabled?;
+        (allowed_cpus == ids.len()
+            && ids.windows(2).all(|pair| pair[0] < pair[1])
+            && (1..=allowed_cpus).contains(&self.logical_cpus)
+            && (1..=allowed_cpus).contains(&reported_cores)
+            && includes_siblings == (allowed_cpus > reported_cores))
+            .then_some(AffinityTopology {
+                allowed_cpus,
+                reported_cores,
+                includes_siblings,
+            })
+    }
+
     pub fn collect(gaps: &mut Vec<Gap>) -> Self {
         let affinity_cpu_ids = affinity();
         if affinity_cpu_ids.is_none() {
@@ -546,6 +575,45 @@ mod tests {
                 "physical cores cannot exceed the number of CPUs in the affinity set"
             );
             assert!(cores >= 1);
+        }
+    }
+
+    #[test]
+    fn affinity_topology_separates_reported_cores_from_the_worker_budget() {
+        let mut cpu = CpuInfo::collect(&mut Vec::new());
+        cpu.logical_cpus = 1;
+        cpu.affinity_cpu_ids = Some(vec![1, 3, 9, 11]);
+        cpu.affinity_cpu_count = Some(4);
+        cpu.physical_cores = Some(2);
+        cpu.smt_enabled = Some(true);
+        let full = cpu.affinity_topology().unwrap();
+        assert_eq!(
+            (
+                full.allowed_cpus,
+                full.reported_cores,
+                full.includes_siblings
+            ),
+            (4, 2, true)
+        );
+        cpu.logical_cpus = 4;
+        assert_eq!(cpu.affinity_topology(), Some(full));
+        cpu.physical_cores = Some(4);
+        assert!(cpu.affinity_topology().is_none());
+        cpu.smt_enabled = Some(false);
+        assert!(!cpu.affinity_topology().unwrap().includes_siblings);
+        for bad in [None, Some(0), Some(5)] {
+            cpu.physical_cores = bad;
+            assert!(cpu.affinity_topology().is_none());
+        }
+        cpu.physical_cores = Some(4);
+        for bad in [
+            None,
+            Some(vec![1, 3]),
+            Some(vec![3, 3, 9, 11]),
+            Some(vec![3, 1, 9, 11]),
+        ] {
+            cpu.affinity_cpu_ids = bad;
+            assert!(cpu.affinity_topology().is_none());
         }
     }
 

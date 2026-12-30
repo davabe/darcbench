@@ -65,7 +65,10 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 - Saved CPU 4.0.0 reports show per-kernel parallel speedup, efficiency
   and the effect of changing one timed observation per series per cycle.
-  The terminal summary shows the range across kernels.
+  The terminal summary shows the range across kernels. The report and
+  doctor distinguish eligible logical CPUs from the cores they span.
+  CPU validation failures withhold speedup and other degraded CPU
+  cycles remain visible.
 - The standalone JSON diagnostic compares monotonic, raw and thread
   clocks, keeps the original timing gate and stops if monitored Linux MD
   arrays change state. Its analyser continues to read earlier traces.

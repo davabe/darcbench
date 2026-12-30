@@ -256,6 +256,25 @@ fn observations(out: &mut impl Write, d: &PerformanceDiagnostics) -> io::Result<
                 writeln!(out, "Lowest speedup {first}")?;
                 writeln!(out, "Highest        {last}")?;
             }
+            if let Some(t) = cpu.affinity_topology {
+                let shape = if t.includes_siblings {
+                    "siblings allowed"
+                } else {
+                    "one per core"
+                };
+                writeln!(
+                    out,
+                    "Affinity       {} logical CPUs, {} cores, {shape}",
+                    t.allowed_cpus, t.reported_cores
+                )?;
+            }
+            if cpu.degraded_cycles > 0 {
+                writeln!(
+                    out,
+                    "CPU caution    {} of {} cycles degraded",
+                    cpu.degraded_cycles, cpu.cycles
+                )?;
+            }
         }
     }
     let mut screened = 0;
@@ -446,6 +465,47 @@ mod tests {
             let text = String::from_utf8(out).unwrap();
             assert!(text.contains("1.25% peak") && text.contains("21.0 C"));
             assert_eq!(text.contains("(partial)"), partial);
+        }
+    }
+
+    #[test]
+    fn cpu_summary_separates_allowed_threads_from_workers_and_quality() {
+        use darcbench_inventory::cpu::AffinityTopology;
+        use darcbench_report::{CpuScaling, KernelScaling};
+        let mut d = performance_diagnostics(&historical());
+        for (cores, label) in [
+            (None, ""),
+            (Some(4), "siblings allowed"),
+            (Some(8), "one per core"),
+        ] {
+            d.cpu_scaling = Some(CpuScaling {
+                workers: 4,
+                cycles: 3,
+                degraded_cycles: 1,
+                affinity_topology: cores.map(|n| AffinityTopology {
+                    allowed_cpus: 8,
+                    reported_cores: n,
+                    includes_siblings: n < 8,
+                }),
+                kernels: vec![KernelScaling {
+                    key: "integer_sort",
+                    speedup: 2.,
+                    efficiency: 0.5,
+                    min_speedup: 1.5,
+                    max_speedup: 2.5,
+                    speedup_after_one_replacement: [1.7, 2.3],
+                }],
+            });
+            let mut out = vec![];
+            observations(&mut out, &d).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.contains("4 logical workers vs 1"));
+            assert!(text.contains("1 of 3 cycles degraded"));
+            if let Some(n) = cores {
+                assert!(text.contains(&format!("8 logical CPUs, {n} cores, {label}")));
+            } else {
+                assert!(!text.contains("Affinity"));
+            }
         }
     }
 

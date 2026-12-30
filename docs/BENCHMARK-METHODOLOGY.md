@@ -372,11 +372,23 @@ by the logical worker count. A 2× speedup at four workers gives 50%
 efficiency. This quantity has no upper cap. It does not measure utilization
 or predict performance at other worker counts.
 
+The optional affinity topology gives the number of permitted logical CPUs
+and distinct cores in the reported topology. The same four workers can
+run with four cores available or with two cores and their hardware
+siblings. A quota can further restrict the CPU time available to those
+workers. Keep the allocation with the results. These counts describe
+the scheduler's choices. They cannot establish actual placement, physical
+ownership or hardware topology behind a virtual machine.
+
 Both series need at least three positive timed samples. The review
 requires one result for every observed cycle starting at zero, the same
 worker count above one and consistent CPU settings. Cycling reviews also
-require complete comparison facts for this module. For each sorted
-series, replace up to one reading with any positive value at fixed sample
+require complete comparison facts for this module. A CPU
+`validation_failed` warning, including a detected allocation change,
+withholds the scaling table. Other degraded CPU cycles stay in the
+description and the review counts them explicitly.
+
+For each sorted series, replace up to one reading with any positive value at fixed sample
 count. Each central rank can move by one place in either direction.
 The lowest possible median equals the median after excluding the two
 largest values from the original series. Excluding the two smallest

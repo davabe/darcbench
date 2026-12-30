@@ -897,9 +897,26 @@ fn render_cpu_scaling(html: &mut String, report: &crate::PerformanceDiagnostics)
     let Some(cpu) = &report.cpu_scaling else {
         return;
     };
+    html.push_str("<h3>CPU parallel scaling</h3>");
+    if cpu.degraded_cycles > 0 {
+        html.push_str(&format!(
+            "<p class=\"note\">Includes {} degraded CPU cycle(s) out of {}. Review their warnings before interpreting these ratios.</p>",
+            cpu.degraded_cycles, cpu.cycles
+        ));
+    }
+    if let Some(t) = cpu.affinity_topology {
+        let shape = if t.includes_siblings {
+            "Some allowed logical CPUs share a core."
+        } else {
+            "The set allows one logical CPU per core."
+        };
+        html.push_str(&format!(
+            "<p>CPU affinity allowed {} logical CPUs on {} reported cores. {shape} Actual worker placement is unknown.</p>",
+            t.allowed_cpus, t.reported_cores
+        ));
+    }
     html.push_str(&format!(
-        r#"<h3>CPU parallel scaling</h3>
-        <p>{} logical workers versus one. Each cycle pairs the median rate with multiple
+        r#"<p>{} logical workers versus one. Each cycle pairs the median rate with multiple
         workers and the median with one. Speedup is the median of these ratios across
         {} matched cycle(s). Efficiency divides speedup by the worker count.
         It can exceed 100% and does not measure CPU utilization.</p>
@@ -1826,6 +1843,24 @@ mod tests {
         let mut narrow = String::new();
         render_cpu_scaling(&mut narrow, &d);
         assert!(narrow.contains("<td>1.00002×</td><td>0.99999–1.00003×</td>"));
+        for (cores, message) in [(4, "share a core"), (8, "one logical CPU per core")] {
+            let cpu = d.cpu_scaling.as_mut().unwrap();
+            cpu.degraded_cycles = 1;
+            cpu.affinity_topology = Some(darcbench_inventory::cpu::AffinityTopology {
+                allowed_cpus: 8,
+                reported_cores: cores,
+                includes_siblings: cores < 8,
+            });
+            let mut out = String::new();
+            render_cpu_scaling(&mut out, &d);
+            assert!(out.contains("Includes 1 degraded CPU"));
+            assert!(out.contains("Actual worker placement is unknown."));
+            assert!(out.contains(message));
+        }
+        d.cpu_scaling.as_mut().unwrap().affinity_topology = None;
+        let mut unknown = String::new();
+        render_cpu_scaling(&mut unknown, &d);
+        assert!(!unknown.contains("CPU affinity"));
     }
 
     #[test]

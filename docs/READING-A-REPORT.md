@@ -45,6 +45,13 @@ how much one changed reading in each series could move the estimate.
 If those bounds cross 1×, that change alone could reverse or erase
 the measured advantage. The bounds have no confidence level.
 
+Compare the **affinity** line too. For example, an allowance of eight
+logical CPUs on four reported cores includes siblings that share cores.
+The number of workers can be lower when a CPU quota applies. Check
+`doctor --json` for `affinity_topology` (null if unknown) and the quota.
+If any CPU cycle is degraded, inspect its warnings. A failed CPU
+validation check suppresses the speedup comparison.
+
 ## 1. Can the report be trusted?
 
 Go to **Local verification** first. The state is one of these.
