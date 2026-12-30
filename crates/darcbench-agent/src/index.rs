@@ -41,6 +41,10 @@ use rusqlite::{Connection, OptionalExtension};
 
 mod history;
 pub(crate) use history::HistoryCursor;
+
+// Changing this prefix invalidates older projections lazily. The schema
+// remains usable across upgrades and downgrades.
+const CHECKED_IDENTITY: &str = "sig1:";
 pub(crate) const HISTORY_PAGE_LIMIT: usize = 200;
 
 /// Schema version, stored in SQLite's own `user_version` pragma.
@@ -121,10 +125,17 @@ pub(crate) struct IndexedRun {
     /// precondition for comparing them at all.
     pub(crate) environment_digest: String,
     pub(crate) bundle_digest: String,
+    bundle_identity: Option<String>,
     pub(crate) modules: Vec<String>,
 }
 
 impl IndexedRun {
+    /// A cheap freshness check for list readers. Never authorizes an
+    /// operation on the underlying evidence.
+    pub(crate) fn matches_file(&self, metadata: &std::fs::Metadata) -> bool {
+        self.bundle_identity.is_some() && self.bundle_identity == metadata_identity(metadata)
+    }
+
     /// Shared CLI and API projection of a freshly verified comparison side.
     pub(crate) fn comparison_summary(&self) -> serde_json::Value {
         serde_json::json!({
@@ -375,11 +386,24 @@ impl RunIndex {
         if Self::inspect_schema(&connection, &path, false)? != SCHEMA_VERSION {
             return Ok(Vec::new());
         }
-        Self {
+        let mut rows = Self {
             connection: Some(Mutex::new(connection)),
             path,
         }
-        .list(limit)
+        .list(limit)?;
+        // Do not open bundles during a measurement. Scores from earlier
+        // caches must wait for the first idle signature check.
+        for row in &mut rows {
+            if !row
+                .bundle_identity
+                .as_deref()
+                .is_some_and(|id| id.starts_with(CHECKED_IDENTITY))
+            {
+                row.total_score = None;
+                row.total_is_standard = false;
+            }
+        }
+        Ok(rows)
     }
 
     /// An index that exists only for the life of the process.
@@ -610,25 +634,33 @@ impl RunIndex {
     /// Replacing rather than refusing, because a rescore under a new model
     /// produces a new bundle for a run that already exists, and the index has
     /// to follow the file rather than argue with it.
-    pub(crate) fn record(&self, bundle: &Bundle, source: &Path) -> Result<(), IndexError> {
-        self.record_with_source(bundle, file_identity(source).as_deref())
-    }
-
-    /// [`Self::record`], additionally stamping the row with the identity of the
-    /// file it came from so [`Self::reconcile`] can detect it going stale.
-    fn record_with_source(&self, bundle: &Bundle, source: Option<&str>) -> Result<(), IndexError> {
-        self.record_as(bundle, source, bundle.verdict.state)
+    pub(crate) fn record(
+        &self,
+        bundle: &Bundle,
+        published: Option<&std::fs::Metadata>,
+    ) -> Result<(), IndexError> {
+        let identity = published.and_then(metadata_identity);
+        self.project(
+            bundle,
+            identity.as_deref(),
+            bundle.verdict.state,
+            bundle.verify_signature().is_ok(),
+        )
     }
 
     // The persistent history mirrors the file for reconciliation and
     // retention. The temporary comparison index uses the independent
     // verdict while keeping the original bytes, signature and digest.
-    fn record_as(
+    fn project(
         &self,
         bundle: &Bundle,
         source: Option<&str>,
         result_state: ResultState,
+        signature_verified: bool,
     ) -> Result<(), IndexError> {
+        if source.is_some() && !signature_verified {
+            return Err(std::io::Error::other("cannot index an unverified bundle").into());
+        }
         // A missing or poisoned index is not a failed run: the bundle is
         // already on disk, and `reconcile` picks it up on the next start.
         let Some(mut connection) = self.connection() else {
@@ -638,7 +670,6 @@ impl RunIndex {
         let model = darcbench_scoring::ScoringModel::current();
         let run_id = bundle.run.run_id.as_str();
         let digest = bundle.digest().unwrap_or_default();
-        let signature_verified = bundle.verify_signature().is_ok();
         let environment = bundle.comparison_environment();
         let modules: Vec<String> = bundle
             .run
@@ -926,7 +957,12 @@ impl RunIndex {
                     }
                 }
             }
-            pair.record_as(&bundle, None, validation.verdict.state)?;
+            pair.project(
+                &bundle,
+                None,
+                validation.verdict.state,
+                validation.signature_valid == Some(true),
+            )?;
         }
         let mut comparison = pair.compare_scoped(baseline.as_str(), candidate.as_str(), scope)?;
         if let Some(view) = &mut comparison {
@@ -1272,6 +1308,7 @@ impl RunIndex {
     pub(crate) fn reconcile(&self, runs_dir: &Path) -> Result<ReconcileOutcome, IndexError> {
         let mut outcome = ReconcileOutcome::default();
 
+        let mut unreadable = BTreeSet::new();
         let mut on_disk = BTreeSet::new();
         if runs_dir.try_exists()? {
             crate::config::validate_directory(runs_dir, true).map_err(std::io::Error::other)?;
@@ -1285,7 +1322,7 @@ impl RunIndex {
                     continue;
                 }
                 if crate::config::validate_directory(&entry.path(), true).is_err() {
-                    outcome.unreadable.push(name);
+                    unreadable.insert(name);
                     continue;
                 }
                 let path = entry.path().join("bundle.json");
@@ -1298,13 +1335,14 @@ impl RunIndex {
                     continue;
                 }
                 if crate::config::validate_regular_file(&path).is_err() {
-                    outcome.unreadable.push(name);
+                    unreadable.insert(name);
                     continue;
                 }
                 on_disk.insert(name);
             }
         }
 
+        let mut rejected = BTreeMap::new();
         for run_id in &on_disk {
             let path = runs_dir.join(run_id).join("bundle.json");
             // Known is not the same as still true. A row is refreshed when the
@@ -1314,33 +1352,25 @@ impl RunIndex {
             // reads `result_state` from the row, so a stale row is not merely
             // cosmetic: it decides what gets deleted.
             let Some(identity) = file_identity(&path) else {
-                outcome.unreadable.push(run_id.clone());
+                unreadable.insert(run_id.clone());
                 continue;
             };
             if self.is_current(run_id, &identity)? {
                 continue;
             }
-            match std::fs::File::open(&path)
-                .ok()
-                .and_then(|file| Bundle::from_json_file(file).ok())
-            {
-                Some(bundle)
-                    if bundle.run.run_id.as_str() == run_id
-                        && file_identity(&path).as_ref() == Some(&identity) =>
-                {
-                    self.record_with_source(&bundle, Some(&identity))?;
-                    outcome.indexed.push(run_id.clone());
-                }
-                // A bundle this build cannot parse is left alone rather than
-                // deleted: it is still the operator's evidence, and a newer or
-                // older agent may well read it.
-                _ => outcome.unreadable.push(run_id.clone()),
+            if self.refresh(runs_dir, run_id, &identity)? {
+                outcome.indexed.push(run_id.clone());
+            } else {
+                // Keep the original evidence intact. Remember the rejected
+                // file so a large invalid bundle is parsed only once.
+                rejected.insert(run_id.clone(), identity);
+                unreadable.insert(run_id.clone());
             }
         }
 
         // A prior projection of an unreadable bundle is stale. Re-check it
         // along with missing files before discarding only the cached row.
-        for id in &outcome.unreadable {
+        for id in &unreadable {
             on_disk.remove(id);
         }
         let known: Vec<String> = self
@@ -1358,17 +1388,40 @@ impl RunIndex {
             // finishing a run in that window would otherwise have its row
             // deleted by this one.
             let id = run_id.parse::<RunId>().map_err(std::io::Error::other)?;
-            if let Ok(bundle) = crate::artifacts::read_bundle(runs_dir, &id) {
-                // The source appeared or changed during the scan. Refresh the
-                // projection now, then require a stable read on the next pass.
-                self.record_with_source(&bundle, None)?;
-                outcome.indexed.push(run_id);
-                continue;
+            if let Some(identity) = crate::artifacts::bundle_metadata(runs_dir, &id)
+                .as_ref()
+                .and_then(metadata_identity)
+            {
+                if rejected.get(&run_id) != Some(&identity)
+                    && self.refresh(runs_dir, &run_id, &identity)?
+                {
+                    unreadable.remove(&run_id);
+                    outcome.indexed.push(run_id);
+                    continue;
+                }
+                unreadable.insert(run_id.clone());
             }
             self.forget(&run_id)?;
             outcome.forgotten.push(run_id);
         }
+        outcome.unreadable = unreadable.into_iter().collect();
         Ok(outcome)
+    }
+
+    /// Apply the same identity and signature checks on both passes. A
+    /// successful read authenticates the stored claims. Only verification
+    /// or comparison independently recomputes the measurements.
+    fn refresh(&self, runs_dir: &Path, run_id: &str, identity: &str) -> Result<bool, IndexError> {
+        let id = run_id.parse::<RunId>().map_err(std::io::Error::other)?;
+        let Ok(bundle) = crate::artifacts::read_signed_bundle(runs_dir, &id) else {
+            return Ok(false);
+        };
+        let path = runs_dir.join(run_id).join("bundle.json");
+        if file_identity(&path).as_deref() != Some(identity) {
+            return Ok(false);
+        }
+        self.project(&bundle, Some(identity), bundle.verdict.state, true)?;
+        Ok(true)
     }
 
     /// A quick cache check. Readers of signed evidence verify the file itself.
@@ -1568,7 +1621,7 @@ const COLUMNS: &str = "run_id, profile, result_state, finished_at, duration_ms, 
                        total_is_standard, scoring_model, agent_version, build_target, \
                        environment_digest, bundle_digest, modules, run_state, stopped_because, \
                        workload_profile, cycle_target_minutes, build_profile, uncalibrated, \
-                       started_at, progress";
+                       started_at, progress, bundle_identity";
 
 fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedRun> {
     let run_id: String = row.get(0)?;
@@ -1614,6 +1667,7 @@ fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedRun> {
         build_target: row.get(9)?,
         environment_digest: row.get(10)?,
         bundle_digest: row.get(11)?,
+        bundle_identity: row.get(21)?,
         modules: serde_json::from_str(&modules).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
                 12,
@@ -1830,12 +1884,15 @@ fn comparability_gaps(
 /// by another inode. Coarse timestamps can still collide. This is only a cache
 /// hint, never an authority for verification, comparison or removal.
 fn file_identity(path: &Path) -> Option<String> {
+    metadata_identity(&crate::config::regular_file_metadata(path).ok()?)
+}
+
+fn metadata_identity(meta: &std::fs::Metadata) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
 
-    let meta = std::fs::symlink_metadata(path).ok()?;
     meta.is_file().then(|| {
         format!(
-            "{}:{}:{}:{}:{}:{}:{}",
+            "{CHECKED_IDENTITY}{}:{}:{}:{}:{}:{}:{}",
             meta.dev(),
             meta.ino(),
             meta.len(),
@@ -2025,7 +2082,7 @@ mod tests {
             }
             .parse()
             .unwrap();
-            index.record_with_source(&b, None).unwrap();
+            index.record(&b, None).unwrap();
         }
         let expected: Vec<_> = index
             .list(300)
@@ -2065,7 +2122,7 @@ mod tests {
             .unwrap();
         b.run.run_id = key(206).parse().unwrap();
         b.run.finished_at = "2026-01-02T00:00:02Z".parse().unwrap();
-        index.record_with_source(&b, None).unwrap();
+        index.record(&b, None).unwrap();
         let rest = index.history_page(Some(&cursor), 5).unwrap();
         assert_eq!(
             rest.runs.into_iter().map(|r| r.run_id).collect::<Vec<_>>(),
@@ -2080,7 +2137,7 @@ mod tests {
         let mut b = bundle(None, ResultState::Partial, Vec::new());
         for n in [1, 2] {
             b.run.run_id = format!("run_{n:032x}").parse().unwrap();
-            index.record_with_source(&b, None).unwrap();
+            index.record(&b, None).unwrap();
         }
         index
             .connection()
@@ -2130,7 +2187,7 @@ mod tests {
         let mut b = bundle(None, ResultState::Partial, Vec::new());
         for n in [3, 2, 1] {
             b.run.run_id = format!("run_{n:032x}").parse().unwrap();
-            index.record_with_source(&b, None).unwrap();
+            index.record(&b, None).unwrap();
         }
         assert_eq!(index.list(1).unwrap()[0].run_id, b.run.run_id.as_str());
     }
@@ -2143,9 +2200,7 @@ mod tests {
             ResultState::Partial,
             vec![metric("single", 100.0, Direction::HigherIsBetter)],
         );
-        index
-            .record(&bundle, std::path::Path::new("/nonexistent/bundle.json"))
-            .unwrap();
+        index.record(&bundle, None).unwrap();
 
         let listed = index.list(10).unwrap();
         assert_eq!(listed.len(), 1);
@@ -2170,7 +2225,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
         let index = RunIndex::open(path.clone()).unwrap();
         let b = bundle(None, ResultState::Partial, Vec::new());
-        index.record_with_source(&b, None).unwrap();
+        index.record(&b, None).unwrap();
         assert_eq!(cached(10).unwrap(), index.list(10).unwrap());
         assert_eq!(cached(1).unwrap()[0].run_id, b.run.run_id.as_str());
         assert!(cached(0).unwrap().is_empty());
@@ -2203,15 +2258,11 @@ mod tests {
                 metric("b", 2.0, Direction::HigherIsBetter),
             ],
         );
-        index
-            .record(&bundle, std::path::Path::new("/nonexistent/bundle.json"))
-            .unwrap();
+        index.record(&bundle, None).unwrap();
 
         bundle.scores.total = Some(200.0);
         bundle.modules[0].metrics.pop();
-        index
-            .record(&bundle, std::path::Path::new("/nonexistent/bundle.json"))
-            .unwrap();
+        index.record(&bundle, None).unwrap();
 
         assert_eq!(index.count().unwrap(), 1);
         assert_eq!(index.list(10).unwrap()[0].total_score, Some(200.0));
@@ -2227,7 +2278,7 @@ mod tests {
         b.run.run_id = RunId::try_new().unwrap();
         for run in [&mut a, &mut b] {
             fingerprint(run);
-            index.record_with_source(run, None).unwrap();
+            index.record(run, None).unwrap();
         }
         index
             .compare(a.run.run_id.as_str(), b.run.run_id.as_str())
@@ -2274,7 +2325,9 @@ mod tests {
             let index = RunIndex::in_memory().unwrap();
             b.verdict.state = recorded;
             b.run.state = lifecycle;
-            index.record_as(&b, None, checked).unwrap();
+            index
+                .project(&b, None, checked, b.verify_signature().is_ok())
+                .unwrap();
             let row = index.get(b.run.run_id.as_str()).unwrap().unwrap();
             assert_eq!(row.total_score, shown.then_some(123.0));
             assert_eq!(row.total_is_standard, shown);
@@ -2309,7 +2362,7 @@ mod tests {
         interrupted.module = b.run.modules[1].clone();
         interrupted.status = ModuleStatus::Cancelled;
         b.modules.extend([measured, interrupted]);
-        index.record_with_source(&b, None).unwrap();
+        index.record(&b, None).unwrap();
         let row = index.get(b.run.run_id.as_str()).unwrap().unwrap();
         assert_eq!(row.started_at, b.run.started_at);
         assert_eq!(row.finished_at, b.run.finished_at);
@@ -2549,7 +2602,7 @@ mod tests {
                 keys.push("isa_dispatch");
             }
             fingerprint_with(&mut b, &keys);
-            index.record_with_source(&b, None).unwrap();
+            index.record(&b, None).unwrap();
             b.verify_signature().unwrap();
             let original = darcbench_report::bundle::verified_comparability_record(&b.modules[0])
                 .unwrap()
@@ -2785,12 +2838,8 @@ mod tests {
         candidate.run.environment_digest = baseline.run.environment_digest.clone();
         fingerprint(&mut baseline);
         fingerprint(&mut candidate);
-        index
-            .record(&baseline, std::path::Path::new("/nonexistent/bundle.json"))
-            .unwrap();
-        index
-            .record(&candidate, std::path::Path::new("/nonexistent/bundle.json"))
-            .unwrap();
+        index.record(&baseline, None).unwrap();
+        index.record(&candidate, None).unwrap();
 
         let comparison = index
             .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
@@ -2832,9 +2881,7 @@ mod tests {
         );
         candidate.run.environment_digest = baseline.run.environment_digest.clone();
         for bundle in [&baseline, &candidate] {
-            index
-                .record(bundle, std::path::Path::new("/nonexistent/bundle.json"))
-                .unwrap();
+            index.record(bundle, None).unwrap();
         }
 
         let comparison = index
@@ -2867,9 +2914,7 @@ mod tests {
         candidate.run.modules[0].version = "2.0.0".into();
         candidate.modules[0].module.version = "2.0.0".into();
         for bundle in [&baseline, &candidate] {
-            index
-                .record(bundle, std::path::Path::new("/nonexistent/bundle.json"))
-                .unwrap();
+            index.record(bundle, None).unwrap();
         }
 
         let comparison = index
@@ -2914,7 +2959,7 @@ mod tests {
             .clone()
             .into();
             fingerprint_with(&mut b, &keys);
-            index.record_with_source(&b, None).unwrap();
+            index.record(&b, None).unwrap();
             b
         };
         let baseline = build(0.25, 4000.);
@@ -2974,7 +3019,7 @@ mod tests {
             .context
             .insert("latency_load_share".into(), json!(0.25));
         stale.sign(&AgentKey::generate().unwrap()).unwrap();
-        index.record_with_source(&stale, None).unwrap();
+        index.record(&stale, None).unwrap();
         assert_eq!(
             compare(&stale).comparability_status,
             ComparabilityStatus::Unknown
@@ -3085,7 +3130,7 @@ mod tests {
                 keys.push("scratch_mount");
             }
             fingerprint_with(&mut b, &keys);
-            index.record_with_source(&b, None).unwrap();
+            index.record(&b, None).unwrap();
             b.run.run_id
         };
         let a = record("relatime", Some("vda"), true, false);
@@ -3149,9 +3194,7 @@ mod tests {
         fingerprint_with(&mut baseline, &["threads"]);
         fingerprint_with(&mut candidate, &["threads"]);
         for bundle in [&baseline, &candidate] {
-            index
-                .record(bundle, std::path::Path::new("/nonexistent/bundle.json"))
-                .unwrap();
+            index.record(bundle, None).unwrap();
         }
 
         let comparison = index
@@ -3185,9 +3228,7 @@ mod tests {
         candidate.scores.total = Some(501.0);
         assert!(candidate.verify_signature().is_err());
         for bundle in [&baseline, &candidate] {
-            index
-                .record(bundle, std::path::Path::new("/nonexistent/bundle.json"))
-                .unwrap();
+            index.record(bundle, None).unwrap();
         }
 
         let comparison = index
@@ -3228,9 +3269,7 @@ mod tests {
             let dir = runs_dir.join(b.run.run_id.as_str());
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("bundle.json"), b"{}").unwrap();
-            index
-                .record(&b, std::path::Path::new("/nonexistent/bundle.json"))
-                .unwrap();
+            index.record(&b, None).unwrap();
             ids.push(b.run.run_id.as_str().to_string());
         }
 
@@ -3313,9 +3352,7 @@ mod tests {
 
         let index = RunIndex::in_memory().unwrap();
         for b in [&baseline, &candidate] {
-            index
-                .record(b, std::path::Path::new("/nonexistent/bundle.json"))
-                .unwrap();
+            index.record(b, None).unwrap();
         }
 
         let comparison = index
@@ -3384,9 +3421,7 @@ mod tests {
 
         let index = RunIndex::in_memory().unwrap();
         for b in [&baseline, &candidate] {
-            index
-                .record(b, std::path::Path::new("/nonexistent/bundle.json"))
-                .unwrap();
+            index.record(b, None).unwrap();
         }
         let comparison = index
             .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
@@ -3433,9 +3468,7 @@ mod tests {
 
         let index = RunIndex::in_memory().unwrap();
         for b in [&baseline, &candidate] {
-            index
-                .record(b, std::path::Path::new("/nonexistent/bundle.json"))
-                .unwrap();
+            index.record(b, None).unwrap();
         }
         let comparison = index
             .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
@@ -3472,12 +3505,8 @@ mod tests {
             ],
         );
         candidate.run.environment_digest = baseline.run.environment_digest.clone();
-        index
-            .record(&baseline, std::path::Path::new("/nonexistent/bundle.json"))
-            .unwrap();
-        index
-            .record(&candidate, std::path::Path::new("/nonexistent/bundle.json"))
-            .unwrap();
+        index.record(&baseline, None).unwrap();
+        index.record(&candidate, None).unwrap();
 
         let comparison = index
             .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
@@ -3515,12 +3544,8 @@ mod tests {
             vec![metric("shared", 20.0, Direction::HigherIsBetter)],
         );
         candidate.run.environment_digest = "sha256:a-different-machine".into();
-        index
-            .record(&baseline, std::path::Path::new("/nonexistent/bundle.json"))
-            .unwrap();
-        index
-            .record(&candidate, std::path::Path::new("/nonexistent/bundle.json"))
-            .unwrap();
+        index.record(&baseline, None).unwrap();
+        index.record(&candidate, None).unwrap();
 
         let comparison = index
             .compare(baseline.run.run_id.as_str(), candidate.run.run_id.as_str())
@@ -3574,11 +3599,12 @@ mod tests {
         let runs = root.join("runs");
         crate::config::prepare_state_dir(&root).unwrap();
         crate::config::ensure_private_directory(&runs).unwrap();
-        let bundle = bundle(
+        let mut bundle = bundle(
             Some(321.0),
             ResultState::Local,
             vec![metric("single", 5.0, Direction::HigherIsBetter)],
         );
+        bundle.sign(&AgentKey::generate().unwrap()).unwrap();
         let dir = runs.join(bundle.run.run_id.as_str());
         crate::config::create_private_directory(&dir).unwrap();
         crate::artifacts::write_new(
@@ -3648,7 +3674,9 @@ mod tests {
         // Recorded the way a finished run is: straight from memory, with the
         // path of the file just written.
         let index = RunIndex::in_memory().unwrap();
-        index.record(&first, &path).unwrap();
+        index
+            .record(&first, Some(&path.metadata().unwrap()))
+            .unwrap();
         assert_eq!(index.list(10).unwrap()[0].total_score, Some(100.0));
 
         // Nothing changed on disk, so reconciliation must not re-read it.
@@ -3688,12 +3716,71 @@ mod tests {
     }
 
     #[test]
+    fn older_cache_waits_for_signature_check_even_when_the_file_identity_matches() {
+        let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&root).unwrap();
+        let runs = root.join("runs");
+        crate::config::ensure_private_directory(&runs).unwrap();
+        let key = AgentKey::generate().unwrap();
+        let mut b = bundle(Some(123.0), ResultState::Local, Vec::new());
+        b.sign(&key).unwrap();
+        let id = b.run.run_id.as_str();
+        let dir = runs.join(id);
+        crate::config::create_private_directory(&dir).unwrap();
+        let path = dir.join("bundle.json");
+        let signed = serde_json::to_vec(&b).unwrap();
+        crate::artifacts::write_new(&path, &signed).unwrap();
+        let db = root.join(INDEX_FILE);
+        let index = RunIndex::open(db.clone()).unwrap();
+        index.reconcile(&runs).unwrap();
+        let score = || RunIndex::cached_runs(db.clone(), 1).unwrap()[0].total_score;
+        let legacy = || {
+            let identity = file_identity(&path).unwrap();
+            let previous = identity.strip_prefix(CHECKED_IDENTITY).unwrap();
+            index
+                .connection()
+                .unwrap()
+                .execute(
+                    "UPDATE runs SET bundle_identity=?1, total_score=999, total_is_standard=1",
+                    [previous],
+                )
+                .unwrap();
+            let row = RunIndex::cached_runs(db.clone(), 1).unwrap().remove(0);
+            assert_eq!(row.run_id, id);
+            assert!(row.total_score.is_none() && !row.total_is_standard);
+        };
+        assert_eq!(score(), Some(123.0));
+        legacy();
+        assert_eq!(index.reconcile(&runs).unwrap().indexed, [id]);
+        assert_eq!(score(), Some(123.0));
+        assert!(index.reconcile(&runs).unwrap().is_noop());
+
+        // A previous writer could also have indexed a readable edit.
+        b.scores.total = Some(999.0);
+        let edited = serde_json::to_vec(&b).unwrap();
+        std::fs::write(&path, &edited).unwrap();
+        legacy();
+        let outcome = index.reconcile(&runs).unwrap();
+        assert_eq!(outcome.unreadable, [id]);
+        assert_eq!(outcome.forgotten, [id]);
+        assert!(index.get(id).unwrap().is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), edited);
+        std::fs::write(&path, &signed).unwrap();
+        assert_eq!(index.reconcile(&runs).unwrap().indexed, [id]);
+        assert_eq!(score(), Some(123.0));
+        drop(index);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn restored_timestamps_and_unreadable_files_do_not_resurrect_old_scores() {
         let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
         crate::config::prepare_state_dir(&root).unwrap();
         let runs = root.join("runs");
         crate::config::ensure_private_directory(&runs).unwrap();
+        let key = AgentKey::generate().unwrap();
         let mut original = bundle(Some(321.0), ResultState::Local, Vec::new());
+        original.sign(&key).unwrap();
         let id = original.run.run_id.to_string();
         let dir = runs.join(&id);
         crate::config::create_private_directory(&dir).unwrap();
@@ -3706,6 +3793,7 @@ mod tests {
 
         // Restoring a file can preserve its exact size and modification time.
         original.scores.total = Some(123.0);
+        original.sign(&key).unwrap();
         let replacement = serde_json::to_vec(&original).unwrap();
         assert_eq!(bytes.len(), replacement.len());
         let incoming = dir.join("replacement");
@@ -3725,6 +3813,14 @@ mod tests {
         for broken in [
             bytes[..100].to_vec(),
             serde_json::to_vec(&extended).unwrap(),
+            {
+                original.scores.total = Some(999.0);
+                serde_json::to_vec(&original).unwrap()
+            },
+            {
+                original.signature = None;
+                serde_json::to_vec(&original).unwrap()
+            },
         ] {
             std::fs::write(&path, &broken).unwrap();
             let outcome = index.reconcile(&runs).unwrap();
@@ -3830,9 +3926,7 @@ mod tests {
             b.sign(&key).unwrap();
             crate::artifacts::write_new(&dir.join("bundle.json"), &serde_json::to_vec(&b).unwrap())
                 .unwrap();
-            index
-                .record(&b, std::path::Path::new("/nonexistent/bundle.json"))
-                .unwrap();
+            index.record(&b, None).unwrap();
             ids.push(b.run.run_id.to_string());
         }
 

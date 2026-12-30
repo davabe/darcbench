@@ -1144,7 +1144,7 @@ fn open_reconciled_index(
                 noteln!(
                     "{}",
                     style.yellow(&format!(
-                        "{} run(s) could not be read during the index scan. Affected IDs include {}",
+                        "{} run(s) could not be read or authenticated during the index scan. Affected IDs include {}",
                         outcome.unreadable.len(),
                         outcome.unreadable.join(", ")
                     ))
@@ -1205,7 +1205,19 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
                     history_checked = checked;
                     interrupted = artifacts::interrupted(state_dir)
                         .context("could not check for interrupted runs")?;
-                    index.list(limit)?
+                    let runs_dir = state_dir.join("runs");
+                    let mut rows = index.list(limit)?;
+                    // A partial scan or concurrent restore must not bring
+                    // back an older projection of the affected file.
+                    rows.retain(|row| {
+                        let current = row.run_id.parse().is_ok_and(|id| {
+                            artifacts::bundle_metadata(&runs_dir, &id)
+                                .is_some_and(|meta| row.matches_file(&meta))
+                        });
+                        history_checked &= current;
+                        current
+                    });
+                    rows
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     state_busy = true;
@@ -1268,6 +1280,16 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
         );
         if runs.is_empty() {
             outln!("No cached rows available. Retry when the operation has finished.");
+            return Ok(0);
+        }
+    }
+
+    if !history_checked && !state_busy {
+        outln!(
+            "{}",
+            style.yellow("History is incomplete. Check the saved files and retry when idle.")
+        );
+        if runs.is_empty() {
             return Ok(0);
         }
     }

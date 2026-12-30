@@ -644,12 +644,14 @@ fn merged_runs(state: &AppState) -> Result<Json<serde_json::Value>, ApiError> {
         .unwrap_or_default()
     {
         // The in-memory fallback index may outlive a prune by a different
-        // process. A stale row cannot make a missing artifact visible.
+        // process. A stale row cannot make a missing or replaced artifact visible.
         if known.contains(&indexed.run_id)
-            || !indexed
-                .run_id
-                .parse::<RunId>()
-                .is_ok_and(|id| state.manager.bundle_metadata(&id).is_some())
+            || !indexed.run_id.parse::<RunId>().is_ok_and(|id| {
+                state
+                    .manager
+                    .bundle_metadata(&id)
+                    .is_some_and(|meta| indexed.matches_file(&meta))
+            })
         {
             continue;
         }
@@ -745,7 +747,12 @@ async fn get_run(
         .get(id.as_str())
         .ok()
         .flatten()
-        .filter(|_| state.manager.bundle_metadata(&id).is_some())
+        .filter(|row| {
+            state
+                .manager
+                .bundle_metadata(&id)
+                .is_some_and(|meta| row.matches_file(&meta))
+        })
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?;
     Ok(Json(serde_json::json!({
         "summary": indexed_summary(&indexed),
@@ -1799,6 +1806,72 @@ mod tests {
         assert!(review::get_review(request(), auth(), path(), query())
             .await
             .is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn replacing_a_bundle_hides_both_live_and_indexed_summaries_until_reconciliation() {
+        let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&dir).unwrap();
+        let key = darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap();
+        crate::config::mark_state_dir(&dir).unwrap();
+        let manager = Arc::new(RunManager::new(dir.clone(), Arc::new(key)));
+        let id = manager.publish_test_run(0);
+        let state = AppState {
+            manager: manager.clone(),
+            token: token(),
+            session: session(),
+            loopback_only: true,
+        };
+        let auth = || {
+            headers_with(
+                header::AUTHORIZATION,
+                &format!("Bearer {}", token().expose()),
+            )
+        };
+        let query = || Query(TokenQuery::default());
+        let path = manager.run_dir(&id).join("bundle.json");
+        let original = std::fs::read(&path).unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let pending = path.with_file_name("pending");
+        // Same content, size and mtime, different inode. Never infer a
+        // verified result for a replacement from a cached summary.
+        crate::artifacts::write_new(&pending, &original).unwrap();
+        std::fs::File::open(&pending)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(manager.get(&id).is_some());
+        std::fs::rename(&pending, &path).unwrap();
+        assert!(manager.get(&id).is_none());
+        for visible in [false, true] {
+            if visible {
+                manager.reconcile_index();
+            }
+            let all = list_runs(State(state.clone()), auth(), query())
+                .await
+                .unwrap()
+                .0;
+            let page = history::list(
+                State(state.clone()),
+                auth(),
+                Query::try_from_uri(&"/?view=saved".parse().unwrap()).unwrap(),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(all["runs"].as_array().unwrap().len(), usize::from(visible));
+            assert_eq!(page["runs"], all["runs"]);
+            assert_eq!(page["skipped"], usize::from(!visible));
+            assert!(page["next"].is_null());
+            let detail = get_run(State(state.clone()), auth(), Path(id.to_string()), query()).await;
+            if visible {
+                assert_eq!(detail.unwrap().0["summary"], page["runs"][0]);
+            } else {
+                assert_eq!(detail.err().unwrap().status, StatusCode::NOT_FOUND);
+            }
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), original);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

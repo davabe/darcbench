@@ -197,9 +197,11 @@ fails, the run manager can fall back to an in-memory index. A missing history ro
 alone does not establish that a bundle was lost.
 
 At dashboard startup, idle status and pruning, reconciliation considers run directories
-with valid IDs. It records new or changed bundles, checks directory IDs against
-bundle IDs and forgets missing runs. A file that stays unreadable during
-reconciliation loses its cached row. Its contents remain untouched. Restoring
+with valid IDs. For a new or changed bundle it checks the directory ID,
+the signature under the embedded key and the file identity across the read.
+The first check also refreshes older cached entries that predate this
+signature requirement. Missing, unreadable or unauthenticated files lose
+their cached rows. The agent leaves the files untouched. Restoring
 the original makes it eligible for indexing again. The cache compares device,
 inode, size, change time and modification time. A restore that preserves size
 and modification time on another inode now triggers a refresh. Timestamps
@@ -210,7 +212,8 @@ The command-line runner writes its own row after publication and leaves
 older files for the next history check. While a run or prune holds managed
 state, `status --json` returns `state_busy: true`, `history_checked: false`
 and `interrupted: null`. It reads only existing rows from a compatible
-index. The list can be stale or empty. A history check refreshes the
+index. The list can be stale or empty. Older cache entries with no recorded
+signature check have no visible total until reconciliation. A history check refreshes the
 index against files. It does not independently validate the measurements.
 
 | Operation | Behaviour |

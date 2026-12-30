@@ -164,6 +164,14 @@ impl<'a> Export<'a> {
     }
 }
 
+/// Check the path without reading potentially large evidence files.
+pub(crate) fn bundle_metadata(runs: &Path, id: &RunId) -> Option<fs::Metadata> {
+    config::validate_directory(runs, true).ok()?;
+    let dir = runs.join(id.as_str());
+    config::validate_directory(&dir, true).ok()?;
+    config::regular_file_metadata(&dir.join("bundle.json")).ok()
+}
+
 /// Pin the checked file so a replay can read it incrementally.
 pub(crate) fn open_file(runs: &Path, id: &RunId, name: &str) -> io::Result<File> {
     use rustix::fs::{open, Mode, OFlags};

@@ -92,12 +92,16 @@ fn saved(
     let mut runs = Vec::with_capacity(page.runs.len());
     for row in &page.runs {
         // A second process can prune while a server keeps its in-memory
-        // fallback index. Never show the cached row for a missing bundle.
+        // fallback index. Also skip a changed bundle until reconciliation.
         let Ok(id) = row.run_id.parse() else {
             skipped += 1;
             continue;
         };
-        if state.manager.bundle_metadata(&id).is_none() {
+        if state
+            .manager
+            .bundle_metadata(&id)
+            .is_none_or(|meta| !row.matches_file(&meta))
+        {
             skipped += 1;
             continue;
         }

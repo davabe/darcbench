@@ -1618,11 +1618,7 @@ impl RunManager {
     }
 
     pub(crate) fn bundle_metadata(&self, id: &RunId) -> Option<std::fs::Metadata> {
-        let root = self.state_dir.join("runs");
-        crate::config::validate_directory(&root, true).ok()?;
-        let dir = root.join(id.as_str());
-        crate::config::validate_directory(&dir, true).ok()?;
-        crate::config::regular_file_metadata(&dir.join("bundle.json")).ok()
+        crate::artifacts::bundle_metadata(&self.state_dir.join("runs"), id)
     }
 
     /// Drop stale handles first, then keep a bounded set for fast replay.
@@ -2716,7 +2712,9 @@ impl RunManager {
         let _ = handle.published.set(published);
         let sync_error = self.sync_runs(&runs).err();
         // The SQLite index is a recoverable cache of the committed bundle.
-        if let Err(error) = self.index.record(bundle, &final_dir.join("bundle.json")) {
+        // Bind the projection to the file we wrote, even if another
+        // process has already replaced the path since publication.
+        if let Err(error) = self.index.record(bundle, handle.published.get()) {
             tracing::warn!(%error, "the next reconciliation will retry indexing this run");
         }
         Ok(PublishedRun { tail, sync_error })

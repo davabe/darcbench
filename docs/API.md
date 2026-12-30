@@ -227,8 +227,14 @@ For saved history, pass the returned `next` unchanged as the URL-encoded
 visible rows. The limit is a decimal integer from 1 through 200, default
 50. It bounds index rows considered for display. The reader looks ahead
 one row to detect the end. It never parses full bundles to list a page.
-Missing artifacts and unreadable summaries consume a slot. A malformed
-sort key at a required page boundary or an unavailable index returns
+Missing or changed artifacts and unreadable summaries consume a slot.
+The list and single-run summary check file metadata against the indexed
+copy. A changed file drops out of the list and its summary returns
+`404 unknown_run` until the index is refreshed. Run `darcbench status`
+when idle or restart the dashboard to reconcile a restored file.
+Reopen the recording to verify the underlying evidence.
+
+A malformed sort key at a required page boundary or an unavailable index returns
 `503 history_unavailable`. Invalid view combinations, continuations or
 limits return `400 invalid_page`.
 

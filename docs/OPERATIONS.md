@@ -247,7 +247,13 @@ It can show cached rows, including stale ones. An empty cache says nothing
 about which files exist. Check `state_busy` and `history_checked` in
 `status --json` and repeat the command when idle. The dashboard startup
 also needs an idle state to reconcile the index. An already running
-dashboard can stay open.
+dashboard can stay open. Replacing a bundle while the dashboard is open
+hides its old summary. After restoring an original file run `darcbench status`
+when idle, then reload the history. If it stays hidden, check the directory
+ID and run `darcbench verify` on the file. A signature failure leaves the
+original file untouched and blocks confirmed pruning. A valid signature
+alone does not establish the identity of the signer or the accuracy of the
+measurements.
 
 This protection is local to the state directory. A separate copy, a
 standalone `verify` on file paths or a different application can still

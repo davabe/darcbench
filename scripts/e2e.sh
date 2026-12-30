@@ -1607,6 +1607,22 @@ for populated in [False,True]:
     restored=status()
     assert db.exists() and restored['history_checked'] and not restored['state_busy']
     assert restored['interrupted']==[] and restored['runs'][0]['run_id']==run.name
+path=run/'bundle.json'
+original=path.read_bytes()
+edited=json.loads(original)
+edited['run']['duration_ms']+=1
+content=json.dumps(edited).encode()
+path.write_bytes(content)
+view=status()
+assert not view['history_checked'] and not view['runs']
+text=call('status','--no-color')
+assert b'History is incomplete' in text and b'No completed runs' not in text
+prune=subprocess.run([os.environ['DARCBENCH_BIN'],'--home',copy,'prune','--confirm','--keep-last','1'],
+                     capture_output=True,timeout=15)
+assert prune.returncode==2 and b'refusing to delete' in prune.stderr
+assert path.read_bytes()==content
+path.write_bytes(original)
+assert status()==restored
 "
 pycheck "report uses signed completion order even after a restore" "
 import json,os,pathlib,subprocess
