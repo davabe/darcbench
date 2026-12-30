@@ -176,6 +176,14 @@ finding even if neither flag is set. Only the live group and the end-to-end scri
 start full agent workloads. The other crates still run kernel and
 memory smoke tests, so use a development host for the full workspace.
 
+The Rust job, GNU end-to-end job and native archive tests use the Ubuntu
+24.04 image family. A [GNU job on the rolling image](https://github.com/davabe/darcbench/actions/runs/52709861848/job/163129448775)
+stopped before measurement when the agent detected a service listener.
+The log cannot identify the service or establish why it was present.
+Keeping the runner family consistent removes one variable. It does
+not guarantee an idle host. A listener that triggers the same warning
+on a pinned image must still fail the job.
+
 On Linux CI, compile the test executables first. Before starting the suite
 or an end-to-end job, [check the one-minute load](../scripts/check-ci-load.py)
 per CPU in the affinity mask. Allow up to 180 seconds to reach 0.70 or
