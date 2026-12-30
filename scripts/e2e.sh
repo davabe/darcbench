@@ -1872,11 +1872,35 @@ if [ -n "$RID" ]; then ok "run accepted ($RID)"; else bad "the API did not retur
 
 check "concurrent run refused" "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -H "@$STATE/auth" -H 'Content-Type: application/json' -d '{"profile":"quick"}' "$B/api/v1/runs")" "409"
 
-timeout 8 curl -q -sN -H "@$STATE/auth" "$B/api/v1/runs/$RID/events" > "$STATE/sse.txt" 2>/dev/null || true
-try "SSE stream delivers events" test "$(grep -c '^data:' "$STATE/sse.txt")" -gt 5
-try "SSE events carry replay ids" grep -q '^id: ' "$STATE/sse.txt"
-
-curl -q -s -X POST -H "@$STATE/auth" "$B/api/v1/runs/$RID/cancel" >/dev/null
+# Keep all three unbuffered clients connected through the terminal event.
+# A timeout, an early EOF or a lost tail used to pass a six-line smoke test.
+stream="$B/api/v1/runs/$RID/events"
+readers=()
+subscribe() {
+  local name=$1
+  shift
+  curl -q -fsSN --max-time 70 -H "@$STATE/auth" "$@" >"$STATE/sse-$name" &
+  readers+=("$!")
+}
+subscribe full "$stream"
+subscribe header -H 'Last-Event-ID: 0' "$stream"
+subscribe query "$stream?last_event_id=1"
+ready=false
+for _ in $(seq 1 120); do
+  if grep -q '^event: module\.started$' "$STATE/sse-full" 2>/dev/null &&
+     grep -q '^event: module\.started$' "$STATE/sse-header" 2>/dev/null &&
+     grep -q '^event: module\.started$' "$STATE/sse-query" 2>/dev/null &&
+     grep -q '^event: module\.telemetry$' "$STATE/sse-full"; then
+    ready=true
+    break
+  fi
+  sleep 0.1
+done
+check "SSE clients see a live attempt before cancellation" "$ready" true
+curl -q -fsS --max-time 15 -X POST -H "@$STATE/auth" "$B/api/v1/runs/$RID/cancel" >/dev/null
+for reader in "${readers[@]}"; do
+  wait "$reader" || bad "a live SSE transfer failed"
+done
 for _ in $(seq 1 200); do
   STATE_NOW=$(curl -q -s -H "@$STATE/auth" "$B/api/v1/runs/$RID" \
     | python3 -c "import json,sys; print(json.load(sys.stdin)['summary']['state'])")
@@ -1885,6 +1909,24 @@ for _ in $(seq 1 200); do
 done
 check "cancellation reaches a terminal state" "$STATE_NOW" "cancelled"
 curl -q -fsS -H "@$STATE/auth" "$B/api/v1/runs/$RID" > "$STATE/after-cancel.json"
+pycheck "full and resumed live streams match the complete signed cancellation" "
+import json
+lines=open('$DARCBENCH_HOME/runs/$RID/events.ndjson','rb').read().splitlines()
+assert len(lines)>5 and json.loads(lines[-1])['type']=='run.completed'
+for name,start in [('full',0),('header',1),('query',2)]:
+    wire=open('$STATE/sse-'+name,'rb').read()
+    assert wire.endswith(b'\\n\\n'),name
+    frames=[block for block in wire[:-2].split(b'\\n\\n') if not block.startswith(b':')]
+    assert len(frames)==len(lines)-start,name
+    for i,raw in enumerate(lines[start:]):
+        event=json.loads(raw)
+        assert event['seq']==i+start and event['run_id']=='$RID'
+        assert frames[i].split(b'\\n')==[
+            b'id: '+str(event['seq']).encode(),
+            b'event: '+event['type'].encode(),
+            b'data: '+raw,
+        ],(name,i+start)
+"
 pycheck "the signed cancellation preserves every started attempt" "
 import json
 base='$DARCBENCH_HOME/runs/$RID/'
