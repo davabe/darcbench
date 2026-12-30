@@ -388,7 +388,7 @@ pub(crate) enum Command {
         confirm: bool,
     },
 
-    /// Print a stored result, a checked terminal summary or an HTML report.
+    /// Read a stored result, checked summary, telemetry timeline or HTML report.
     Report {
         /// Run id. Defaults to the most recent completed run.
         run_id: Option<String>,
@@ -404,6 +404,10 @@ pub(crate) enum Command {
         /// Check the recording and display a compact terminal report. Requires events.ndjson.
         #[arg(long, conflicts_with_all = ["html", "diagnostics", "json"])]
         summary: bool,
+
+        /// Check the full recording and show time windows. Add --json for all ranges.
+        #[arg(long, conflicts_with_all = ["summary", "html", "diagnostics"])]
+        timeline: bool,
     },
 
     /// Verify a stored bundle's signature and revalidate it.
@@ -526,6 +530,29 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn timeline_has_its_own_terminal_and_json_modes() {
+        for args in [
+            vec!["report", "--timeline"],
+            vec!["report", "my-run", "--timeline", "--json"],
+            vec!["--json", "report", "--timeline"],
+        ] {
+            let parsed = Cli::try_parse_from(std::iter::once("darcbench").chain(args.clone()))
+                .and_then(Cli::checked_output)
+                .unwrap();
+            assert_eq!(parsed.json, args.contains(&"--json"));
+            assert!(matches!(
+                parsed.command,
+                Some(Command::Report { timeline: true, .. })
+            ));
+        }
+        for flag in ["--summary", "--html", "--diagnostics"] {
+            let error =
+                Cli::try_parse_from(["darcbench", "report", "--timeline", flag]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
 
     #[test]

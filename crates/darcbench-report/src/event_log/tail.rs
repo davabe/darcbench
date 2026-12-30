@@ -1,7 +1,7 @@
 //! Keep only the recent observations needed for a saved-run display.
 //! No part of the view leaves this module before the complete log passes.
 
-use super::{check_stream, Authenticated, Envelope, Event, LogError, VerifiedSummary};
+use super::{Envelope, Event, LogError, TelemetryTimeline, VerifiedSummary};
 use crate::AuthenticatedBundle;
 use darcbench_protocol::events::PreflightCompleted;
 use std::collections::VecDeque;
@@ -11,6 +11,7 @@ use std::io::BufRead;
 /// The preflight and the sampled agent peak cover the whole recording.
 pub struct RecordingTail {
     pub summary: VerifiedSummary,
+    pub timeline: Option<TelemetryTimeline>,
     pub preflight: Option<PreflightCompleted>,
     pub telemetry: VecDeque<Envelope>,
     pub milestones: VecDeque<Envelope>,
@@ -52,7 +53,7 @@ impl AuthenticatedBundle {
         let mut preflight = None;
         let mut agent_rss_peak = None;
         let mut agent_rss_missing = false;
-        let summary = check_stream(Authenticated(self), reader, |entry, line| {
+        let (summary, timeline) = self.timeline_and_events(reader, |entry, line| {
             match &entry.event {
                 Event::ModuleTelemetry(tick) => {
                     match tick.agent_rss_bytes {
@@ -77,6 +78,7 @@ impl AuthenticatedBundle {
         })?;
         Ok(RecordingTail {
             summary,
+            timeline,
             preflight,
             telemetry: telemetry.events(),
             milestones: milestones.events(),

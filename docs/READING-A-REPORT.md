@@ -11,6 +11,8 @@ To review a local run over SSH, use the same state directory as the agent.
 ```bash
 darcbench report --summary
 darcbench report "$RUN_ID" --summary
+darcbench report "$RUN_ID" --timeline
+darcbench report "$RUN_ID" --timeline --json
 ```
 
 With no ID the agent selects the latest signed completed run, by recorded
@@ -49,6 +51,25 @@ look at the measurements. For cycling runs, the two spread lines separate
 changes between cycles from changes within each cycle. Web CPU time per
 successful response includes both ends of the local connection. Use
 `report "$RUN_ID" --diagnostics` for the underlying breakdown.
+
+**Locate a change in a long run.** Use `--timeline` with the same files
+and exit statuses as `--summary`. Each row starts at the indicated number
+of seconds after the run began. The three CPU columns show peak busy,
+residual and stolen time as percentages of host capacity. Residual CPU
+can include work anywhere on the machine. The table shows the lowest
+frequency and critical temperature margin, highest temperature and peak
+agent RSS in each window. These extremes can occur on different ticks.
+An asterisk marks incomplete coverage. A dash means there was no
+reading. Zero is a measurement. Check the tick count and the longest
+interval between ticks before drawing conclusions about a quiet period.
+
+In a saved recording, choose a signal under **Whole recording timeline**.
+Jump to the first minimum or maximum, then inspect nearby windows.
+The recent telemetry chart below it still shows individual ticks.
+CPU percentages describe counter deltas that can span several intervals.
+A temperature dip and a throughput change in one window do not establish
+a cause. The [JSON view](DATA-MODEL.md#recording-timeline) gives counts,
+unrounded ranges and the cycles containing observations where available.
 
 **Read CPU speedup per task.** A speedup of 3× with eight workers means
 three times the measured throughput of one worker, or 37.5% scaling

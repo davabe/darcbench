@@ -1,0 +1,70 @@
+"""Independent end-to-end check for report --timeline on a test recording.
+
+Use the original event timestamps and signed cycle membership directly.
+This test reads the whole set of telemetry ticks for transparent comparisons.
+Production reads the log incrementally. Run only on fixtures or local runs.
+"""
+from bisect import bisect_left
+import json
+from pathlib import Path
+import sys
+
+
+def check_timeline(directory: Path, view: dict) -> None:
+    if not __debug__:
+        raise RuntimeError("assertions required")
+    bundle = json.loads((directory / "bundle.json").read_bytes())
+    duration = bundle["run"]["duration_ms"]
+    with (directory / "events.ndjson").open("rb") as events:
+        ticks = [e for e in map(json.loads, events) if e["type"] == "module.telemetry"]
+    assert len(ticks) == bundle["telemetry"]["samples"]
+    if not ticks or not view["telemetry_recomputed"]:
+        assert view.get("timeline") is None
+        return
+
+    actual = view["timeline"]
+    width = max(5, (duration + 95_999) // 96_000) * 1000
+    times = [t["mono_ms"] for t in ticks]
+    assert 0 <= times[0] <= times[-1] <= duration
+    assert (actual["ticks"], actual["duration_ms"], actual["window_ms"]) == (len(ticks), duration, width)
+    gap = max(zip(times, times[1:]), key=lambda ab: ab[1] - ab[0], default=None)
+    assert actual["longest_gap"] == (None if gap is None else dict(start_ms=gap[0], end_ms=gap[1]))
+    assigned = {
+        index: cycle["cycle"]
+        for cycle in bundle["telemetry"].get("cycle_windows", [])
+        for index in range(cycle["start"], cycle["end"])
+    }
+    starts = [bisect_left(times, start) for start in range(0, max(1, duration), width)]
+    ends = [*starts[1:], len(times)]
+    assert len(actual["windows"]) == len(starts) <= 96
+
+    for first, end, w in zip(starts, ends, actual["windows"]):
+        batch = ticks[first:end]
+        assert w["ticks"] == len(batch)
+        assert w["first_ms"] == (times[first] if batch else None)
+        assert w["last_ms"] == (times[end - 1] if batch else None)
+        cycles = [assigned[i] for i in range(first, end) if i in assigned]
+        assert w["cycle_ticks"] == len(cycles)
+        assert w["first_cycle"] == min(cycles, default=None)
+        assert w["last_cycle"] == max(cycles, default=None)
+        assert w["partial_margin_ticks"] == sum(t.get("cpu_critical_margin_partial", False) for t in batch)
+
+        def observed(key, values):
+            expected = dict(n=len(values), min=min(values), max=max(values)) if values else None
+            assert w[key] == expected, (key, first, end)
+
+        cpu = [t for t in batch if not t.get("cpu_unavailable")]
+        for key in ("cpu_busy_pct", "cpu_steal_pct"):
+            observed(key, [t[key] for t in cpu])
+        observed("cpu_external_busy_pct", [
+            t.get("cpu_external_busy_pct", 0.0) for t in cpu if not t.get("cpu_external_unavailable")
+        ])
+        for key in ("cpu_freq_mhz", "cpu_temp_c", "cpu_critical_margin_c"):
+            observed(key, [t[key] for t in batch if t.get(key) is not None])
+        observed("agent_rss_mib", [
+            t["agent_rss_bytes"] / (1024 * 1024) for t in batch if t.get("agent_rss_bytes") is not None
+        ])
+
+
+if __name__ == "__main__":
+    check_timeline(Path(sys.argv[1]), json.loads(Path(sys.argv[2]).read_bytes()))

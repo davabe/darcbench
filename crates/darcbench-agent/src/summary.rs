@@ -12,7 +12,24 @@ use darcbench_report::{
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 
-pub(crate) fn report(state_dir: &Path, run_id: Option<String>) -> Result<i32> {
+mod timeline;
+
+#[derive(Clone, Copy)]
+pub(crate) enum View {
+    Summary,
+    Timeline { json: bool },
+}
+
+impl View {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Summary => "Summary",
+            Self::Timeline { .. } => "Timeline",
+        }
+    }
+}
+
+pub(crate) fn report(state_dir: &Path, run_id: Option<String>, view: View) -> Result<i32> {
     let _state = artifacts::state_lock(state_dir, false)?;
     let read = artifacts::archive_lock(state_dir)?;
     let runs = state_dir.join("runs");
@@ -21,7 +38,8 @@ pub(crate) fn report(state_dir: &Path, run_id: Option<String>) -> Result<i32> {
             let bundle = artifacts::read_bundle(&runs, &raw.parse()?)?;
             let Ok(checked) = AuthenticatedBundle::try_from(bundle) else {
                 noteln!(
-                    "Summary unavailable. {}",
+                    "{} unavailable. {}",
+                    view.name(),
                     darcbench_report::event_log::LogError::Signature
                 );
                 return Ok(3);
@@ -31,9 +49,9 @@ pub(crate) fn report(state_dir: &Path, run_id: Option<String>) -> Result<i32> {
         None => super::latest_bundle(&runs)?,
     };
     let events = artifacts::open_file(&runs, &bundle.run.run_id, "events.ndjson")
-        .context("a summary needs the run's own readable events.ndjson")?;
+        .with_context(|| format!("{} needs the run's own readable events.ndjson", view.name()))?;
     let mut text = Vec::new();
-    let code = review(&bundle, BufReader::new(events), &mut text)?;
+    let code = review(&bundle, BufReader::new(events), &mut text, view)?;
     // A pipe to a slow reader must never keep a measurement from starting.
     drop(read);
     if !text.is_empty() {
@@ -44,26 +62,68 @@ pub(crate) fn report(state_dir: &Path, run_id: Option<String>) -> Result<i32> {
     Ok(code)
 }
 
-fn review(b: &AuthenticatedBundle, events: impl BufRead, out: &mut impl Write) -> io::Result<i32> {
-    let (check, log) = b.verify_recording(events);
-    let verified = match log {
+fn review(
+    b: &AuthenticatedBundle,
+    events: impl BufRead,
+    out: &mut impl Write,
+    view: View,
+) -> io::Result<i32> {
+    let label = view.name();
+    let (check, log) = match view {
+        View::Summary => {
+            let (check, log) = b.verify_recording(events);
+            (check, log.map(|summary| (summary, None)))
+        }
+        View::Timeline { .. } => (b.verify_offline(), b.recording_timeline(events)),
+    };
+    let (verified, series) = match log {
         Ok(valid) => valid,
         Err(reason) => {
-            noteln!("Summary unavailable. {reason}");
+            noteln!("{label} unavailable. {reason}");
             return Ok(3);
         }
     };
     let Ok(counts) = check.evidence else {
-        noteln!("Summary unavailable. Inconsistent measurement evidence.");
+        noteln!("{label} unavailable. Inconsistent measurement evidence.");
         return Ok(3);
     };
     if check.score_card != Some(Ok(())) || check.recomputation_matched != Some(true) {
-        noteln!("Summary unavailable. The score card could not be reproduced.");
+        noteln!("{label} unavailable. The score card could not be reproduced.");
         return Ok(3);
     }
     let verdict = check.verdict.state;
+    let invalid = verdict == ResultState::Invalid || b.run.state != RunState::Completed;
+    if matches!(view, View::Timeline { json: true }) {
+        crate::write_json_line(
+            out,
+            &serde_json::json!({
+                "schema": "darcbench.timeline/1",
+                "run_id": b.run.run_id,
+                "state": b.run.state,
+                "profile": b.run.profile,
+                "local_verdict": verdict,
+                "bundle_digest": verified.bundle_digest,
+                "events": verified.events,
+                "conditions": b.run.conditions(),
+                "telemetry_recomputed": verified.telemetry_recomputed,
+                "timeline": series,
+            }),
+            false,
+        )?;
+        return Ok(if invalid { 3 } else { 0 });
+    }
     heading(out, b, verdict, counts, &verified)?;
-    if verdict == ResultState::Invalid || b.run.state != RunState::Completed {
+    if matches!(view, View::Timeline { .. }) {
+        if invalid {
+            writeln!(
+                out,
+                "Interrupted or invalid run. Readings are for diagnosis only."
+            )?;
+        }
+        timeline::print(out, series.as_ref())?;
+        return Ok(if invalid { 3 } else { 0 });
+    }
+    if invalid {
         writeln!(out, "Scores withheld. Keep the recording for diagnosis.")?;
         return Ok(3);
     }
@@ -394,8 +454,14 @@ mod tests {
         let mut bundle = historical();
         let mut out = vec![];
         let checked = AuthenticatedBundle::try_from(bundle.clone()).unwrap();
-        assert_eq!(review(&checked, &b""[..], &mut out).unwrap(), 3);
-        assert!(out.is_empty());
+        for view in [
+            View::Summary,
+            View::Timeline { json: false },
+            View::Timeline { json: true },
+        ] {
+            assert_eq!(review(&checked, &b""[..], &mut out, view).unwrap(), 3);
+            assert!(out.is_empty());
+        }
         bundle.signature = None;
         assert!(AuthenticatedBundle::try_from(bundle).is_err());
         assert!(out.is_empty());

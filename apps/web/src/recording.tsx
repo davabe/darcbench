@@ -4,6 +4,7 @@ import { Brand, EventLog, MetricTable, RiskPanel, Telemetry } from './components
 import { CycleDriftPanel } from './cycleDrift';
 import { CpuScalingPanel } from './cpuScaling';
 import { RunNotices } from './runConditions';
+import { TimelinePanel } from './TimelinePanel';
 import { readReview, ReviewBusy, type Review } from './review';
 import { LOG_LIMIT, useMeasurements } from './useRunStream';
 
@@ -59,6 +60,7 @@ function Results({ view, data }: Review) {
       <CycleDriftPanel results={view.results} incomplete={false} />
       {data.cpu_scaling && <CpuScalingPanel cpu={data.cpu_scaling} />}
       <MetricTable metrics={metrics} cycleWindow={cycleWindow} webCapacity={webCapacity} recorded />
+      {data.timeline && <TimelinePanel timeline={data.timeline} />}
       {view.latest && (
         <Telemetry latest={view.latest} history={view.telemetry} recorded
           agentRssPeakBytes={view.agentRssPeakBytes} agentRssPartial={view.agentRssMissing} />

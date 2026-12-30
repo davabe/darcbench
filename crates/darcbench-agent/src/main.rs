@@ -197,9 +197,16 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             html,
             diagnostics,
             summary,
+            timeline,
         }) => {
-            if summary {
-                summary::report(&state_dir, run_id)
+            if timeline {
+                summary::report(
+                    &state_dir,
+                    run_id,
+                    summary::View::Timeline { json: cli.json },
+                )
+            } else if summary {
+                summary::report(&state_dir, run_id, summary::View::Summary)
             } else {
                 report(&cli, &state_dir, run_id, html, diagnostics)
             }

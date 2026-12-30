@@ -1,0 +1,155 @@
+//! Compact terminal table. The JSON view retains unrounded ranges and counts.
+use darcbench_report::event_log::{ObservedRange, TelemetryTimeline};
+use std::io::{self, Write};
+
+fn extreme(value: Option<ObservedRange>, ticks: usize, minimum: bool) -> String {
+    let Some(range) = value else {
+        return "-".into();
+    };
+    let n = if minimum { range.min } else { range.max };
+    let suffix = if range.n < ticks { "*" } else { "" };
+    if n == 0. {
+        return format!("0{suffix}");
+    }
+    let v = if (0.01..100.).contains(&n.abs()) {
+        format!("{n:.2}")
+    } else if (100.0..10000.).contains(&n.abs()) {
+        format!("{n:.1}")
+    } else {
+        format!("{n:.0e}")
+    };
+    format!("{v}{suffix}")
+}
+
+pub(super) fn print(out: &mut impl Write, timeline: Option<&TelemetryTimeline>) -> io::Result<()> {
+    let Some(t) = timeline else {
+        return writeln!(out, "No verifiable telemetry readings for this recording.");
+    };
+    writeln!(
+        out,
+        "Timeline       {} readings in {} windows of up to {} s",
+        t.ticks,
+        t.windows.len(),
+        t.window_ms / 1000
+    )?;
+    if let Some(gap) = t.longest_gap {
+        writeln!(
+            out,
+            "Longest gap    {:.3} s between readings at {:.3} s and {:.3} s",
+            (gap.end_ms - gap.start_ms) as f64 / 1000.,
+            gap.start_ms as f64 / 1000.,
+            gap.end_ms as f64 / 1000.
+        )?;
+    }
+    writeln!(
+        out,
+        "Window starts in seconds. CPU columns show peak percentages."
+    )?;
+    writeln!(
+        out,
+        "Minimum clock and critical margin. Peak temperature and agent RSS."
+    )?;
+    writeln!(
+        out,
+        "Residual CPU can include other work anywhere on the host."
+    )?;
+    writeln!(
+        out,
+        "A dash means no reading. * marks incomplete field or margin coverage."
+    )?;
+    writeln!(
+        out,
+        "Intervals use event times. Gaps can hide peaks between readings."
+    )?;
+    writeln!(
+        out,
+        "{:>7} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "From s", "Ticks", "Busy", "Residual", "Steal", "MHz", "Temp C", "Gap C", "RSS MiB"
+    )?;
+    for (i, w) in t.windows.iter().enumerate() {
+        let from = i as u64 * (t.window_ms / 1000);
+        let mut margin = extreme(w.cpu_critical_margin_c, w.ticks, true);
+        if w.partial_margin_ticks > 0 && margin != "-" && !margin.ends_with('*') {
+            margin.push('*');
+        }
+        writeln!(
+            out,
+            "{from:>7} {:>5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+            w.ticks,
+            extreme(w.cpu_busy_pct, w.ticks, false),
+            extreme(w.cpu_external_busy_pct, w.ticks, false),
+            extreme(w.cpu_steal_pct, w.ticks, false),
+            extreme(w.cpu_freq_mhz, w.ticks, true),
+            extreme(w.cpu_temp_c, w.ticks, false),
+            margin,
+            extreme(w.agent_rss_mib, w.ticks, false)
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use darcbench_report::event_log::{TickGap, TimeWindow};
+
+    #[test]
+    fn tiny_and_missing_do_not_become_zero() {
+        assert_eq!(extreme(None, 1, false), "-");
+        let q = Some(ObservedRange {
+            n: 1,
+            min: 0.,
+            max: 1e-6,
+        });
+        assert_eq!(extreme(q, 2, true), "0*");
+        assert_eq!(extreme(q, 1, false), "1e-6");
+    }
+
+    #[test]
+    fn time_coverage_and_extremes_remain_distinct() {
+        let mut bytes = Vec::new();
+        let t = TelemetryTimeline {
+            ticks: 2,
+            duration_ms: 10_000,
+            window_ms: 5000,
+            longest_gap: Some(TickGap {
+                start_ms: 1200,
+                end_ms: 4200,
+            }),
+            windows: vec![
+                TimeWindow {
+                    ticks: 2,
+                    cpu_busy_pct: Some(ObservedRange {
+                        n: 1,
+                        min: 80.,
+                        max: 80.,
+                    }),
+                    cpu_critical_margin_c: Some(ObservedRange {
+                        n: 2,
+                        min: -0.1,
+                        max: 2.,
+                    }),
+                    partial_margin_ticks: 1,
+                    ..Default::default()
+                },
+                TimeWindow::default(),
+            ],
+        };
+        print(&mut bytes, Some(&t)).unwrap();
+        let s = String::from_utf8(bytes).unwrap();
+        assert!(s.contains("3.000 s between readings at 1.200 s and 4.200 s"));
+        assert!(s.lines().all(|l| l.len() <= 80));
+        let rows: Vec<Vec<_>> = s
+            .lines()
+            .rev()
+            .take(2)
+            .map(|s| s.split_whitespace().collect())
+            .collect();
+        assert_eq!(rows[0], ["5", "0", "-", "-", "-", "-", "-", "-", "-"]);
+        assert_eq!(
+            rows[1],
+            ["0", "2", "80.00*", "-", "-", "-", "-", "-0.10*", "-"]
+        );
+    }
+}

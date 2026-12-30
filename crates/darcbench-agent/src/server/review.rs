@@ -79,6 +79,8 @@ struct Review<'a> {
     agent_rss_peak: Option<u64>,
     agent_rss_missing: bool,
     telemetry: &'a std::collections::VecDeque<Envelope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeline: &'a Option<darcbench_report::event_log::TelemetryTimeline>,
     milestones: Vec<Milestone<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cpu_scaling: Option<darcbench_report::CpuScaling>,
@@ -120,6 +122,7 @@ fn encode(b: &AuthenticatedBundle, tail: &RecordingTail) -> Result<Vec<u8>, ApiE
         agent_rss_peak: tail.agent_rss_peak,
         agent_rss_missing: tail.agent_rss_missing,
         telemetry: &tail.telemetry,
+        timeline: &tail.timeline,
         milestones: tail.milestones.iter().map(Milestone).collect(),
         cpu_scaling: darcbench_report::cpu_scaling_diagnostics(b),
         results: Results(&b.modules),

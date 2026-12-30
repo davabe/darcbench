@@ -214,6 +214,7 @@ darcbench status              recent runs
 darcbench compare <a> <b>     two runs, metric by metric
 darcbench report [run_id]     stored bundle, or --html / --diagnostics
 darcbench report --summary    check the latest completed recording in a terminal
+darcbench report --timeline   inspect telemetry across the whole recording (add --json for ranges)
 darcbench verify <bundle>     signature + score recomputation
 darcbench connect identity    local public key for optional private enrolment
 darcbench connect enrol       redeem an invitation over a Unix socket

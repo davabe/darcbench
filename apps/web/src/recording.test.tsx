@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { cycleResult } from './measurements';
 import type { SavedReview } from './review';
+import type { Timeline, TimeWindow } from './timeline';
 import type { WebCapacity } from './webCapacity';
 import { FakeEventSource } from './test/eventSource';
 import { moduleCompleted, runCompleted, runCreated, telemetry } from './test/events';
@@ -40,6 +41,35 @@ function saved(state: SavedReview['state'] = 'completed'): SavedReview {
 
 const response = (data: SavedReview) => new Response(JSON.stringify(data));
 const request = vi.fn<typeof fetch>();
+
+function withTimeline(): SavedReview & { timeline: Timeline } {
+  const empty: TimeWindow = {
+    ticks: 0, first_ms: null, last_ms: null, cycle_ticks: 0, first_cycle: null, last_cycle: null,
+    partial_margin_ticks: 0, cpu_busy_pct: null, cpu_steal_pct: null, cpu_external_busy_pct: null,
+    cpu_freq_mhz: null, cpu_temp_c: null, cpu_critical_margin_c: null, agent_rss_mib: null,
+  };
+  const zero = { n: 1, min: 0, max: 0 };
+  return {
+    ...saved(), duration_ms: 15_000,
+    telemetry: [
+      { ...telemetry(10, 0), mono_ms: 1000, agent_rss_bytes: 32 * 1_048_576 },
+      { ...telemetry(20, 65), mono_ms: 10_000, cpu_temp_c: 50, cpu_critical_margin_c: -1, cpu_critical_margin_partial: true },
+      { ...telemetry(30, 80), mono_ms: 15_000, cpu_temp_c: 60, cpu_critical_margin_c: 2 },
+    ],
+    timeline: {
+      ticks: 3, duration_ms: 15_000, window_ms: 5000, longest_gap: { start_ms: 1000, end_ms: 10_000 },
+      windows: [
+        { ...empty, ticks: 1, first_ms: 1000, last_ms: 1000, cpu_busy_pct: zero, cpu_steal_pct: zero,
+          cpu_external_busy_pct: zero, agent_rss_mib: { n: 1, min: 32, max: 32 } },
+        empty,
+        { ...empty, ticks: 2, first_ms: 10_000, last_ms: 15_000, first_cycle: 1, last_cycle: 3, cycle_ticks: 2,
+          cpu_busy_pct: { n: 2, min: 65, max: 80 }, cpu_steal_pct: { ...zero, n: 2 },
+          cpu_external_busy_pct: { ...zero, n: 2 }, cpu_temp_c: { n: 2, min: 50, max: 60 },
+          cpu_critical_margin_c: { n: 2, min: -1, max: 2 }, partial_margin_ticks: 1 },
+      ],
+    },
+  };
+}
 
 beforeEach(() => {
   FakeEventSource.instances = [];
@@ -308,6 +338,64 @@ describe('saved recording', () => {
     expect((await screen.findByText('Run state')).nextElementSibling?.textContent).toBe(state);
     expect(screen.getByText('No measurements recorded.')).toBeTruthy();
     expect(screen.queryByText('Recorded telemetry')).toBeNull();
+  });
+
+  it('explores the full recording and distinguishes gaps, measured zeros and missing sensors', async () => {
+    request.mockResolvedValue(response(withTimeline()));
+    render(<App />);
+    expect(await screen.findByText('Whole recording timeline')).toBeTruthy();
+    expect(screen.getByText(/Longest interval between ticks was 9 s/)).toBeTruthy();
+    const panel = screen.getByRole('region', { name: 'Whole recording timeline' });
+    const selected = () => panel.querySelector('[aria-live]')?.textContent;
+    expect(selected()).toContain('0 % · 1 of 1 tick');
+    expect(selected()).toContain('No recorded cycle assignment');
+    fireEvent.click(screen.getByRole('button', { name: 'Next window' }));
+    expect(selected()).toContain('No telemetry in this window');
+    fireEvent.click(screen.getByRole('button', { name: 'First maximum' }));
+    expect(selected()).toContain('65.00–80.00 %');
+    expect(selected()).toContain('cycles 1 through 3');
+    const choose = (value: string) => fireEvent.change(screen.getByLabelText('Signal'), { target: { value } });
+    choose('cpu_critical_margin_c');
+    expect(selected()).toContain('-1.000–2.000 °C · 2 of 2 ticks · Partial coverage');
+    choose('cpu_freq_mhz');
+    expect(selected()).toContain('No reading for this field');
+    expect(panel.querySelector('svg')).toBeNull();
+    choose('agent_rss_mib');
+    fireEvent.click(screen.getByRole('button', { name: 'First minimum' }));
+    expect(selected()).toContain('32 MiB');
+    fireEvent.change(screen.getByLabelText('Time window'), { target: { value: '2' } });
+    expect(selected()).toContain('10–15 s');
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(FakeEventSource.instances).toHaveLength(0);
+  });
+
+  const timelineChanges: [string, (t: Timeline, data: SavedReview) => void][] = [
+    ['retained-only telemetry', (_, data) => { data.telemetry_recomputed = false; }],
+    ['incorrect duration', t => { t.duration_ms++; }],
+    ['incorrect interval', t => { t.window_ms--; }],
+    ['omitted window', t => { t.windows.splice(1, 1); }],
+    ['lost tick', t => { t.ticks++; }],
+    ['gap outside the recording', t => { t.longest_gap!.end_ms = 20_000; }],
+    ['hidden gap', t => { t.longest_gap!.end_ms--; }],
+    ['invented gap endpoint', t => { t.longest_gap!.start_ms = 0; }],
+    ['tick in the wrong window', t => { t.windows[2]!.first_ms = 9999; }],
+    ['absent cycle', t => { t.windows[2]!.cycle_ticks = 0; }],
+    ['reversed cycles', t => { t.windows[2]!.first_cycle = 4; }],
+    ['invented minimum', t => { t.windows[0]!.cpu_freq_mhz = { n: 1, min: 0, max: 1 }; }],
+    ['outside CPU capacity', t => { t.windows[2]!.cpu_busy_pct!.max = 101; }],
+    ['too many readings', t => { t.windows[2]!.cpu_temp_c!.n = 3; }],
+    ['mismatched agent peak', (_, data) => { data.agent_rss_peak = 1024; }],
+    ['missing RSS flag', (_, data) => { data.agent_rss_missing = false; }],
+  ];
+
+  it.each(timelineChanges)('rejects a timeline with %s', async (_, change) => {
+    const data = withTimeline();
+    change(data.timeline, data);
+    request.mockResolvedValue(response(data));
+    render(<App />);
+    expect((await screen.findByRole('alert')).textContent).toMatch(/Recording unavailable/);
+    expect(screen.queryByText('Whole recording timeline')).toBeNull();
+    expect(screen.queryByText('Raw measurements')).toBeNull();
   });
 
   const changes: [string, (data: SavedReview) => void][] = [

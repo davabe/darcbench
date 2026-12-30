@@ -239,8 +239,8 @@ also allows inspection of a cancelled or failed run and never falls back
 to a different run. Signature verification alone does not establish
 measurement validity or the accuracy of the machine clock.
 
-`--summary` uses the same selection and checks the local
-`events.ndjson` as well. It verifies the signed prefix and cross-checks the
+`--summary` and `--timeline` use the same selection and check the local
+`events.ndjson` as well. Both verify the signed prefix and cross-check the
 two final notifications. A damaged or missing log for the selected run
 stops the check. It never substitutes a different log or falls back to
 another run after selection. The [terminal guide](READING-A-REPORT.md#terminal-check)
@@ -372,6 +372,40 @@ The optional log check reports `event_log.consistent` and, on success,
 the event count, signed prefix length and whether telemetry was recomputed.
 A consistent log can document a cancelled or invalid result. The signature
 associates the evidence with a key. A key holder can still fabricate evidence.
+
+### Recording timeline
+
+`report [run_id] --timeline --json` emits one `darcbench.timeline/1`
+object after checking the recording. It includes `run_id`, `profile`,
+`state`, `local_verdict`, `conditions`, `events`, `bundle_digest`,
+`telemetry_recomputed` and `timeline`. The last field is null for zero
+ticks or when historical telemetry cannot be recomputed. A checked
+interruption can have observations and still return exit status 3.
+An integrity failure yields no view. This derived output is unsigned.
+
+The timeline has `ticks`, `duration_ms`, `window_ms`, `longest_gap` and
+`windows`. The window width in seconds is the larger of five and
+`ceil(duration_ms / 96000)`. Window zero starts at zero. Each subsequent
+window starts at its index times the width. An event at a boundary
+belongs to the window beginning there, except that the last window
+includes the run endpoint. Keep every window, including empty ones.
+The first longest interval between adjacent emissions has `start_ms`
+and `end_ms`. It is null for a single tick. Setup and shutdown gaps
+are excluded.
+
+Each window gives `ticks`, nullable `first_ms` and `last_ms`,
+`partial_margin_ticks` and `cycle_ticks`. The signed cycle ranges
+use tick indices. `first_cycle` and `last_cycle` are the zero-based
+extremes of observed cycle membership, both null if none. Intervening
+cycles may have no observations. Non-cycling runs have no cycle ranges.
+
+Each of `cpu_busy_pct`, `cpu_external_busy_pct`, `cpu_steal_pct`,
+`cpu_freq_mhz`, `cpu_temp_c`, `cpu_critical_margin_c` and `agent_rss_mib`
+has its own count `n`, `min` and `max`. A field with no readings is null.
+Unavailable CPU deltas do not contribute zeros. Partial sensor coverage
+can limit a margin even when its count matches the window tick count.
+Event times are monotonic milliseconds since the run began. A counter
+delta is assigned at emission even if it spans a window boundary.
 
 ## Result states
 

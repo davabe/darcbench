@@ -20,12 +20,14 @@ use crate::{bundle::COMPARABILITY_CONTEXT_KEY, Bundle};
 mod replay;
 mod tail;
 mod telemetry;
+mod timeline;
 #[cfg(test)]
 use crate::TelemetrySummary;
 pub use replay::{prepare_replay, PreparedReplay};
 pub use tail::RecordingTail;
 #[cfg(test)]
 use telemetry::{thermal_stop_consistent, valid_counter_intervals};
+pub use timeline::{ObservedRange, TelemetryTimeline, TickGap, TimeWindow};
 
 // A corrupt stream without a newline must not consume the entire log in
 // one allocation. This applies per envelope, independently of run duration.
@@ -1093,6 +1095,20 @@ mod tests {
         assert_eq!(tail.telemetry.len(), 180);
         assert_eq!(tail.agent_rss_peak, Some(8192));
         assert!(tail.agent_rss_missing);
+        let (verified, series) = bundle.recording_timeline(raw.as_bytes()).unwrap();
+        assert_eq!(verified, tail.summary);
+        assert_eq!(series, tail.timeline);
+        let series = series.unwrap();
+        assert_eq!(series.ticks, total);
+        let first = series.windows.iter().find(|w| w.ticks > 0).unwrap();
+        assert_eq!(first.ticks, total);
+        let rss = first.agent_rss_mib.unwrap();
+        assert_eq!(rss.n, total - 1);
+        assert_eq!(rss.max, 8. / 1024.);
+        assert_eq!(rss.min, 1. / 1024.);
+        assert_eq!(first.first_cycle, Some(0));
+        assert_eq!(first.last_cycle, Some(0));
+        assert_eq!(first.cycle_ticks, total);
         assert_eq!(tail.preflight, Some(preflight()));
         assert!(tail
             .milestones
@@ -1100,6 +1116,10 @@ mod tests {
             .all(|m| !matches!(m.event, Event::ModuleTelemetry(_) | Event::ModuleSample(_))));
         let altered = raw.replacen(r#""agent_rss_bytes":8192"#, r#""agent_rss_bytes":4096"#, 1);
         assert_ne!(altered, raw);
+        assert!(matches!(
+            bundle.recording_timeline(altered.as_bytes()),
+            Err(LogError::Digest)
+        ));
         assert!(matches!(
             bundle.recording_tail(altered.as_bytes()),
             Err(LogError::Digest)

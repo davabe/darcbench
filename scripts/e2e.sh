@@ -636,21 +636,42 @@ assert ('CPU speedup' in text)==('cpu_scaling' in json.load(open('$STATE/diagnos
 for flag in ['--json','--html','--diagnostics']:
     call(chosen+[flag],2)
 call(['--json',*chosen],2)
+timeline=['report',root.name,'--timeline']
+series=call(timeline,0)
+assert series==call(['report','--timeline'],0) and 'Longest gap' in series
+raw=call(timeline+['--json'],0)
+assert raw==call(['--json','report','--timeline'],0)
+assert 'From s' in series and 'Residual' in series and 'RSS MiB' in series and chr(27) not in series
+for flag in ['--summary','--html','--diagnostics']:
+    call(timeline+[flag],2)
+view=json.loads(raw)
+assert view['schema']=='darcbench.timeline/1' and view['telemetry_recomputed']
+assert view['conditions']==json.load(open('$STATE/diagnostics.json'))['diagnostics']['conditions']
+assert view['run_id']==root.name and view['events']==log['events']
+assert view['timeline']['ticks']==log['telemetry_ticks']
+pathlib.Path('$STATE/timeline.json').write_text(raw)
 events=root/'events.ndjson'
 saved=events.with_suffix('.saved')
 events.rename(saved)
 try:
     call(chosen,1)
+    call(timeline,1)
     events.symlink_to(saved.name)
     call(chosen,1)
+    call(timeline+['--json'],1)
     events.unlink()
     events.write_bytes(b'{}\n')
     call(chosen,3)
+    call(timeline,3)
+    call(timeline+['--json'],3)
     call(['report','--summary'],3)
 finally:
     saved.replace(events)
 assert call(chosen,0)==text
+assert call(timeline,0)==series
 "
+try "timeline agrees with all recorded ticks and signed cycle offsets" \
+  python3 -I "$ROOT/scripts/check-timeline.py" "$RUN_DIR" "$STATE/timeline.json"
 pycheck "CPU speedup and sensitivity agree with independent changes to each timed series" "
 import json, math, statistics
 b=json.load(open('$RUN_DIR/bundle.json'))
@@ -931,6 +952,8 @@ assert review['events'] == prefix + 2 and review['score_reproduced'] is True
 assert review['bundle_digest'] == events[0]['bundle_sha256']
 assert review.get('cpu_scaling') == json.load(open('$STATE/diagnostics.json'))['diagnostics'].get('cpu_scaling')
 assert review['conditions'] == json.load(open('$STATE/diagnostics.json'))['diagnostics']['conditions']
+cli = json.load(open('$STATE/timeline.json'))
+assert all(review[k] == cli[k] for k in cli if k != 'schema')
 assert 'environment' not in review and 'scores' not in review
 assert len(review['milestones']) <= 300 and len(review['telemetry']) <= 180
 assert all(e['type'] == 'module.telemetry' for e in review['telemetry'])
@@ -1198,6 +1221,9 @@ assert d['evidence']['samples'] > 0, 'a diagnosis must rest on telemetry actuall
 "
 "$BIN" report "$CYCLING_ID" --diagnostics > "$STATE/within.json"
 "$BIN" report "$CYCLING_ID" --summary > "$STATE/within.txt"
+"$BIN" report "$CYCLING_ID" --timeline --json > "$STATE/cycling-timeline.json"
+try "each Endurance timeline window matches its recorded ticks" \
+  python3 -I "$ROOT/scripts/check-timeline.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" "$STATE/cycling-timeline.json"
 pycheck "terminal cycle counts and retention match the independent diagnosis" "
 import json
 d=json.load(open('$STATE/within.json'))['diagnostics']
@@ -1564,12 +1590,19 @@ assert c['signature_valid'] and c['event_log']['consistent'] and c['event_log'][
 fi
 
 pycheck "an interrupted recording keeps its verdict and withholds all scores" "
-import os,subprocess
+import json,os,subprocess
 p=subprocess.run([os.environ['DARCBENCH_BIN'],'report','$RID','--summary'],capture_output=True,timeout=60)
 assert p.returncode==3
 t=p.stdout.decode()
 assert 'Cancelled' in t and 'Invalid' in t and 'Scores withheld' in t and 'signature OK' in t
 assert 'Total' not in t and 'Categories' not in t and 'Stability' not in t
+cmd=[os.environ['DARCBENCH_BIN'],'report','$RID','--timeline']
+text,raw=[subprocess.run(cmd+args,capture_output=True,timeout=60) for args in ([],['--json'])]
+assert text.returncode==raw.returncode==3
+assert b'for diagnosis only' in text.stdout and b'Total' not in text.stdout
+v=json.loads(raw.stdout)
+assert v['state']=='cancelled' and v['local_verdict']=='invalid' and 'scores' not in v
+assert v['timeline'] is None or v['timeline']['ticks']>0
 "
 
 # Wait for a real module start so a fast failure at preflight cannot pass.

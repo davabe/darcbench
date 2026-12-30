@@ -35,6 +35,10 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Show the Endurance time target alongside elapsed time and call out
   unavailable guards in the terminal, saved dashboard and HTML report.
   Distinguish a storage write budget stop from a timing difference.
+- Review telemetry over the whole recording with `report --timeline`
+  or the saved dashboard. Up to 96 windows retain observed extremes,
+  missing readings, coverage and the first longest interval between ticks.
+  Add `--json` for exact ranges and cycle boundaries.
 - Protect measurements from expensive dashboard history checks on the
   same state directory. CLI `compare` and `report` take a shared lock
   while reading managed bundles. The dashboard still follows live events
