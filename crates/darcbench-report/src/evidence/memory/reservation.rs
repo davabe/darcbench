@@ -38,7 +38,7 @@ impl Forecast {
                     ([16, 54, 135, 33], adaptive, [40, 48, 80])
                 }
                 ("memory.bandwidth", "4.0.0") => ([34, 84, 189, 56], adaptive, [62, 74, 113]),
-                ("storage.mixed", "3.1.3") => {
+                ("storage.mixed", "3.1.3" | "4.0.0") => {
                     plan.storage = true;
                     ([13, 27, 64, 27], regular, [72, 40, 96])
                 }

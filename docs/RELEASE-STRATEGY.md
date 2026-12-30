@@ -8,7 +8,7 @@
 | Event protocol | `darcbench.events/1` | A breaking event contract change |
 | Bundle schema | `darcbench.bundle/1` | A breaking result format change |
 | Scoring model | `dbs/0.3.0-dev` | A change to score computation |
-| Validator | `dbv/0.4.0` | New evidence checks or verdict rules |
+| Validator | `dbv/0.5.0` | New evidence checks or verdict rules |
 
 Module versions are recorded separately. A changed workload can break
 comparability even when the scoring model stays fixed. For example,

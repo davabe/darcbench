@@ -300,7 +300,7 @@ timing despite successful responses in a measured window. The field
 An all-error window is a request failure. A warm-up is outside the count.
 Neither case establishes a zero response time.
 
-For `storage.mixed` 3.0.0 through 3.1.3, each diagnostic cycle includes
+For `storage.mixed` 3.0.0 through 4.0.0, each diagnostic cycle includes
 `storage_write_windows` for writes with five measured repetitions.
 `workload_ratio` comes from the verified online check. `diagnostic_ratio`
 uses two observations per end. `workload_width` and `diagnostic_width`
@@ -308,6 +308,24 @@ count observations per end. Both ratios invert sync cost.
 `opposite_directions` means one ratio is above 1 and the other below 1.
 `threshold_disagreement` means exactly one ratio is below 0.70. This view
 adds no scoring inputs. No rows are needed when window widths agree.
+
+In 4.0.0, `context.plan.calibration_policy` is `median_of_three_v1`.
+Each primary key in `context.io_counts` stores `ramp_elapsed_ns`,
+`probe_elapsed_ns` in the same order as `probe_batches`, and
+`repetition_selection`. The verifier charges the full time including
+discarded extremes. A step can be limited by the remaining quota even
+when it leaves some operations unused.
+
+Each diagnostic cycle with replayable v4 storage adds
+`storage_calibration` in workload order. Each row includes the target,
+number of probes, last three durations in acquisition order, operations
+per final probe, total setup time (ramp and probes, excluding the initial
+sync), projected and selected operations, budget flag and selection.
+`target` uses the rounded projection. `phase_limit` means the projection
+reached the operation ceiling. `tail_floor` chooses 100 real operations
+before warm-up. `slow_tail` keeps a shorter projection and withholds p99.
+Earlier versions omit this array. See the
+[calibration replay](experiments/2026-12-30-storage-calibration.md).
 
 Starting in storage 3.1.2, `scratch_mount.device` can describe the disk
 and optional partition that back the open fixture. Version 3.1.3 also

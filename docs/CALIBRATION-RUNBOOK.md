@@ -35,7 +35,7 @@ active scratch mount and available space. Never write a raw device, change
 RAID, clear caches or disable thermal, security or host maintenance controls.
 A virtual machine or a container cannot qualify.
 
-**Storage qualification.** Storage 3.1.3 can bind a whole Linux MD
+**Storage qualification.** Storage 4.0.0 can bind a whole Linux MD
 RAID1 volume with metadata 1.2, two in-sync visible members on distinct
 disks and supported bitmap policy. Verify the signed member extents and
 independently confirm the physical drives, interface, health and topology.
@@ -243,7 +243,7 @@ python3 scripts/calibration.py "$CAMPAIGN/manifest.csv" \
 | 2 | A prerequisite, artifact or evidence check failed. Inspect stderr and the attempt log. Discard any empty or partial output file. |
 
 The script requires a complete Deep plan, the RC3 x86-64 musl release,
-bare-metal scope, local and offline verdicts from `dbv/0.4.0`, and
+bare-metal scope, local and offline verdicts from `dbv/0.5.0`, and
 verification of the signature, event stream, telemetry, original card and workload
 contracts. It rejects duplicate run IDs and bundle or event digests,
 intervals below 30 minutes, within-host changes in environment digest

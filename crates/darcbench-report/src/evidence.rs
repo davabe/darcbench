@@ -10,6 +10,7 @@ mod interrupted;
 pub use interrupted::{
     interrupted_attempts, InterruptedAttempt, InterruptedDetail, PgbenchPhase, PgbenchStop,
 };
+pub(crate) use io_validation::storage::storage_calibration;
 pub(crate) use io_validation::web::unresolved_web_latencies;
 pub use io_validation::web::{
     capacity_diagnostics, latency_diagnostics, WebCapacity, WebCapacityShape, WebLatency, WebTail,
@@ -250,7 +251,7 @@ pub(crate) fn storage_tail_rows(
     module: &ModuleResult,
 ) -> impl Iterator<Item = (&'static str, &serde_json::Value)> {
     let counts = match (module.module.id.as_str(), module.module.version.as_str()) {
-        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {
             module.context.get("io_counts")
         }
         _ => None,
@@ -574,7 +575,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "endpoints",
             "ipv6_available",
         ],
-        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {
             const KEYS: &[&str] = &[
                 "module.version",
                 "agent.build_target",
@@ -583,7 +584,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 "plan.direct_io",
                 "scratch_mount",
             ];
-            if matches!(version, "3.1.2" | "3.1.3") {
+            if matches!(version, "3.1.2" | "3.1.3" | "4.0.0") {
                 KEYS
             } else {
                 &KEYS[..5]
@@ -1029,7 +1030,7 @@ fn check(
                 Ok(())
             }
             ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2" | "2.2.0")
-            | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
+            | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {
                 io_validation::check(module, profile, workload_profile)
             }
             _ => {
@@ -2423,7 +2424,7 @@ pub(crate) mod contract_tests {
                 return m;
             }
             "web.static" => return io_tests::capacity_web_fixture(),
-            "storage.mixed" => return io_tests::bound_storage_at(100, "3.1.3"),
+            "storage.mixed" => return io_tests::storage_v4(),
             _ => {}
         }
         let mut module = result(
@@ -3991,6 +3992,9 @@ pub(crate) mod io_tests {
         bind_cycles(&mut b);
         b
     }
+
+    mod storage_v4;
+    pub(crate) use storage_v4::storage_v4;
 
     fn storage_counts(read: u64, write: u64, version: &str) -> ModuleResult {
         // Keep the write budget intact. Replace only the read shape.

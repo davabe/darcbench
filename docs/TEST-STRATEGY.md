@@ -81,6 +81,11 @@ cluster. Check CI on the exact revision for current counts and results.
   A [short series](experiments/2026-12-15-storage-evidence.md#quick-release-coverage)
   fails that gate. Check the ranks, warnings, evidence counters, score
   card and event stream independently even in that case.
+- [Replay all eight storage calibration decisions](../scripts/check-storage.py)
+  with rational arithmetic and check the actual write payload from the
+  seeded mixed-access sequence. The [adverse conditions](experiments/2026-12-30-storage-calibration.md)
+  include a single stalled probe, sustained slow I/O and insufficient
+  budget for another full group.
 - Both native Linux jobs exercise the packaged field helper from a private
   subdirectory with the documented sibling output path. Inspection and
   preflight must succeed. A recognised VM must then be excluded from the

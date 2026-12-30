@@ -20,8 +20,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
   workload evidence. Both prior models remain available for verification.
 - Use `doctor --require-all` and `run --require-all` in isolated automation.
   The normal completion code still allows partial results.
-- Validator `dbv/0.4.0` checks optional diagnostics from interrupted pgbench
-  phases. Completed phase summaries from a later failure remain unscored.
+- Validator `dbv/0.5.0` replays storage calibration. It retains the checks
+  for interrupted pgbench phases introduced in `dbv/0.4.0`. Completed
+  phases from a later failure remain unscored.
 - Treat conventional database and cache ports as production signals.
   Record recovery labels before launching container workloads.
 - Report Linux software RAID maintenance and degraded arrays before a
@@ -169,7 +170,12 @@ the reference. Both buffers live on the worker stack. These changes affect
 timed work. Start a new baseline for runs containing CPU. Historical 1.x,
 2.x and 3.x results still verify. The field kit checks versions before load.
 
-- `cpu.mixed@4.0.0`, `memory.bandwidth@4.0.0`, `storage.mixed@3.1.3`
+Start a new baseline for storage as well. Each calibration step now uses
+three equal probes and signs all timings. Random QD1 can request 100 real
+operations within a bounded projection. Slow projections can still withhold
+p99. Phase limits, scoring and release coverage requirements are unchanged.
+
+- `cpu.mixed@4.0.0`, `memory.bandwidth@4.0.0`, `storage.mixed@4.0.0`
 - `network.transfer@4.0.1`, `web.static@2.2.0`, `php.runtime@2.0.1`
 - `node.runtime@4.0.0`, `database.oltp@2.1.0`, `database.cache@2.2.0`
 - `wordpress.site@2.0.1`, `deployment.container@3.1.0`

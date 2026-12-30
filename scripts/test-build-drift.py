@@ -23,7 +23,7 @@ def fixture(index, arm, center):
                 build_target="x86_64-unknown-linux-musl", agent_build_hash="sha256:" + arm)
     reasons = ["custom_profile"] + [{"required_module_missing": {"module": module}} for module in
         ("memory.bandwidth", "storage.mixed", "network.transfer", "web.static")]
-    verdict = dict(state="custom", validator_version="dbv/0.4.0", reasons=reasons)
+    verdict = dict(state="custom", validator_version="dbv/0.5.0", reasons=reasons)
     metrics = []
     for key, unit in tool["UNITS"].items():
         values = [999, 999] + list(range(center-3, center+4))

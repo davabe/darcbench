@@ -32,7 +32,9 @@ fn source(m: &ModuleResult) -> Option<Source> {
         ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => {
             Source::Kernel(Kernel::Memory)
         }
-        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => Source::Storage,
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {
+            Source::Storage
+        }
         ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2" | "2.2.0") => Source::Web,
         ("network.transfer", "3.0.0" | "4.0.0" | "4.0.1") => Source::Network,
         (id, version) => Source::Services(contracts::rules(id, version)?),
@@ -102,7 +104,9 @@ pub(crate) fn matches_attempt(
         // Unknown versions have no frozen stream contract.
         return true;
     };
-    if matches!(source, Source::Storage) && !storage::matches_prefix(samples, profile) {
+    if matches!(source, Source::Storage)
+        && !storage::matches_prefix(samples, profile, &result.module.version)
+    {
         return false;
     }
     if let Source::Kernel(kernel) = source {
@@ -395,6 +399,32 @@ mod tests {
         let mut extra = events.clone();
         extra.push(events[0].clone());
         assert!(!accepts(&extra));
+    }
+
+    #[test]
+    fn interrupted_storage_obeys_the_original_sizing_policy() {
+        let mut m = crate::evidence::io_tests::storage_v4();
+        let mut events = direct_events(&m);
+        assert!(matches_attempt(&m, Profile::Quick, 1, &events));
+        m.status = ModuleStatus::Cancelled;
+        m.metrics.clear();
+        m.context.clear();
+        // The guard switches at a projection of 25 requests. A
+        // slightly smaller projection can still round up to 25.
+        for i in [12, 24] {
+            let original = events[i].value;
+            for n in [1, 2, 24, 25, 26, 95, 99, 100, 101] {
+                events[i].value = f64::from(n) * 10.0;
+                m.module.version = "3.1.3".into();
+                assert!(matches_attempt(&m, Profile::Quick, 1, &events[..=i]));
+                m.module.version = "4.0.0".into();
+                assert_eq!(
+                    matches_attempt(&m, Profile::Quick, 1, &events[..=i]),
+                    n <= 25 || n >= 100
+                );
+            }
+            events[i].value = original;
+        }
     }
 
     #[test]

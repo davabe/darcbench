@@ -528,7 +528,7 @@ for one kernel. The normal agent exposes no such override.
 
 ### Storage
 
-[`storage.mixed` 3.1.3](../benchmarks/storage/storage.mixed.json) uses
+[`storage.mixed` 4.0.0](../benchmarks/storage/storage.mixed.json) uses
 a private regular file sized from 292 MiB to 2 GiB on admitted runs.
 The planner clamps the proposed size to at least 64 MiB. A fixture of
 `k` whole MiB must leave at least 2,048 MiB and fit in one eighth of the
@@ -611,6 +611,21 @@ setup and joins. The [Linux synchronization contract](https://man7.org/linux/man
 allows data synchronization to omit some metadata. A write plus data sync
 cannot isolate barrier cost or prove power-loss durability. Ordinary QD1
 write p99 has no per-write sync.
+
+**Repetition sizing in 4.0.0.** Each step times three equal probes and uses
+their median. All probes share one allowance. Stop when the median reaches
+one quarter of the target or the allowance cannot fund three doubled
+probes. Scale to the target in whole synchronous batches. The
+[calibration experiment](experiments/2026-12-30-storage-calibration.md)
+gives the exact steps, rounding and stop conditions.
+
+Before starting warm-ups, request at least 100 operations for a QD1
+random read or write when the last median predicts 100 operations will
+fit within four target windows. Quick can therefore spend more than
+200 ms on a repetition. This is a projection, never a wall-time guarantee.
+A slower projection keeps the shorter count and omits the p99. All
+repetitions use the chosen count. There is no extension or retry after
+observing the measured data. Start a new storage baseline for version 4.
 
 Each measured repetition needs at least 100 observations for a published
 tail. Select one-based rank `ceil(0.99 × N)` in each and report the median
@@ -1289,7 +1304,7 @@ performance.
 ## 6. Invalidation rules
 
 The [validator](../crates/darcbench-report/src/validate.rs) applies
-`dbv/0.4.0`. For a saved result, offline verification checks the signature,
+`dbv/0.5.0`. For a saved result, offline verification checks the signature,
 [metric evidence](../crates/darcbench-report/src/evidence.rs) and score
 card against the original model. The local verdict produced during a run
 has a different scope. It cannot replace verification of the saved file.

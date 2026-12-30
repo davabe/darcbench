@@ -407,7 +407,7 @@ pycheck "QD1 latency ranks match observed counts and any withheld p99" "
 import json,math
 b=json.load(open('$RUN_DIR/bundle.json'))
 storage=next(m for m in b['modules'] if m['module']['id']=='storage.mixed')
-assert storage['module']['version']=='3.1.3'
+assert storage['module']['version']=='4.0.0'
 c=storage['context']
 mount=c['scratch_mount']
 if mount is not None:
@@ -606,7 +606,8 @@ storage=next(m for m in modules if m['module']['id']=='storage.mixed')
 rows=storage['context']['io_counts']
 counts={op:rows[f'random_{op}_4k.qd1']['operations_per_repetition'] for op in ('read','write')}
 assert all(type(n) is int and 0<n<=131072 for n in counts.values())
-assert min(counts.values())>=100, ('QD1 operations per repetition',counts)
+probes={op:{k:rows[f'random_{op}_4k.qd1'][k] for k in ('probe_batches','probe_elapsed_ns','repetition_selection')} for op in counts}
+assert min(counts.values())>=100, ('QD1 operations per repetition',counts,probes)
 keys={m['key'] for m in storage['metrics']}
 assert all(f'latency_{op}_4k.p99' in keys for op in counts), ('unresolved QD1 p99',counts)
 assert {m['module']['id']:len(m['metrics']) for m in modules}=={'cpu.mixed':10,'memory.bandwidth':13,'storage.mixed':10}
@@ -615,6 +616,8 @@ assert evidence['sampled_metrics']==33
 assert evidence['undersampled_storage_tails']==evidence['unresolved_storage_tails']==0
 "
 "$BIN" report --diagnostics > "$STATE/diagnostics.json"
+try "all eight storage decisions, signed clocks and write counts replay independently" \
+  python3 -I "$ROOT/scripts/check-storage.py" "$RUN_DIR" "$STATE/diagnostics.json"
 pycheck "the terminal report checks the selected log before printing any measurements" "
 import json, os, pathlib, subprocess
 root=pathlib.Path('$RUN_DIR')

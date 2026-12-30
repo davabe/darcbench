@@ -1085,6 +1085,49 @@ fn render_write_windows(html: &mut String, report: &crate::PerformanceDiagnostic
     html.push_str("</tbody></table>");
 }
 
+fn render_storage_calibration(html: &mut String, report: &crate::PerformanceDiagnostics) {
+    if report
+        .cycles
+        .iter()
+        .all(|row| row.storage_calibration.is_empty())
+    {
+        return;
+    }
+    html.push_str(
+        r#"<details><summary>Storage calibration</summary>
+        <p>The final three probes each ran the same number of operations. Their
+        median time sets the projection. Setup includes every probe and the ramp.
+        A budget limit can shorten the search or cap the repetition.</p>
+        <p>Random QD1 repetitions run at least 100 operations when the projection
+        puts that amount of work within four target windows. Slower projections
+        keep the shorter repetition and withhold p99.</p>
+        <div class="scroll"><table class="metrics"><thead><tr><th>Cycle</th>
+        <th>Operation</th><th>Target (ms)</th><th>Probes</th>
+        <th>Operations per final probe</th><th>Final three (ms)</th>
+        <th>Setup (ms)</th><th>Projected</th><th>Used</th><th>Decision</th>
+        <th>Budget limited</th></tr></thead><tbody>"#,
+    );
+    for cycle in &report.cycles {
+        for row in &cycle.storage_calibration {
+            let [a, b, c] = row.final_probe_elapsed_ns.map(|t| t as f64 / 1_000_000.0);
+            let reason = match row.selection {
+                "target" => "Target duration",
+                "phase_limit" => "Phase limit",
+                "tail_floor" => "100 for p99",
+                "slow_tail" => "Too slow for p99",
+                _ => "Unknown",
+            };
+            html.push_str(&format!(
+                "<tr><th>{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{a:.6} / {b:.6} / {c:.6}</td><td>{:.6}</td><td>{}</td><td>{}</td><td>{reason}</td><td>{}</td></tr>",
+                cycle.cycle, escape(row.key), row.target_ms, row.probe_count, row.final_probe_operations,
+                row.setup_ns as f64 / 1_000_000.0, row.projected_operations, row.operations_per_repetition,
+                if row.budget_limited { "Yes" } else { "No" },
+            ));
+        }
+    }
+    html.push_str("</tbody></table></div></details>");
+}
+
 fn render_tail_depth(html: &mut String, report: &crate::PerformanceDiagnostics) {
     let mut sizes = std::collections::BTreeMap::new();
     let mut changed = false;
@@ -1290,6 +1333,7 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
     render_memory_plan(html, report);
     render_write_windows(html, report);
     render_tail_depth(html, report);
+    render_storage_calibration(html, report);
     render_web_capacity(html, report);
     render_web_latency(html, report);
     for module in &report.missing_modules {
@@ -1881,6 +1925,34 @@ mod tests {
     }
 
     #[test]
+    fn calibration_shows_the_last_group_and_retains_the_projection_before_the_floor() {
+        use crate::evidence::io_tests::{bound_storage, quick_bundle, storage_v4};
+        let mut m = storage_v4();
+        m.context["io_counts"]["random_write_4k.qd1"]["probe_elapsed_ns"][0] =
+            serde_json::json!(1_600_000_000);
+        let report = crate::performance_diagnostics(&quick_bundle(m));
+        let rows = &report.cycles[0].storage_calibration;
+        assert_eq!(rows.len(), 8);
+        let write = &rows[4];
+        assert_eq!(write.key, "random_write_4k.qd1");
+        assert_eq!(write.setup_ns, 1_729_000_000);
+        assert_eq!(write.projected_operations, 50);
+        assert_eq!(write.operations_per_repetition, 100);
+        let mut html = String::new();
+        render_storage_calibration(&mut html, &report);
+        assert!(html.contains("1600.000000 / 64.000000 / 64.000000"));
+        assert!(html.contains("<td>50</td><td>100</td><td>100 for p99</td>"));
+        html.clear();
+        let old = crate::performance_diagnostics(&quick_bundle(bound_storage(100)));
+        render_storage_calibration(&mut html, &old);
+        assert!(html.is_empty());
+        assert!(serde_json::to_value(&old.cycles[0])
+            .unwrap()
+            .get("storage_calibration")
+            .is_none());
+    }
+
+    #[test]
     fn quick_storage_uses_separate_labels_and_preserves_threshold_crossings() {
         use crate::evidence::io_tests::{bound_storage, quick_bundle};
         let mut report = crate::performance_diagnostics(&quick_bundle(bound_storage(100)));
@@ -2060,6 +2132,7 @@ mod tests {
             failed_modules: Vec::new(),
             external_load_modules: vec!["<test>".into()],
             storage_tails: Vec::new(),
+            storage_calibration: Vec::new(),
             storage_write_windows: Vec::new(),
             memory_plan: None,
             web_capacity: None,

@@ -58,6 +58,9 @@ pub struct CycleDiagnostics {
     pub external_load_modules: Vec<String>,
     /// The nearest-rank sample sizes, including shapes below the reporting floor.
     pub storage_tails: Vec<StorageTail>,
+    /// Full search decisions from storage 4.0. Missing clocks stay missing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub storage_calibration: Vec<StorageCalibration>,
     /// Both estimates when the storage screen and report use different widths.
     pub storage_write_windows: Vec<StorageWriteWindows>,
     /// Sizes apply to one stream. A copy uses two and a triad uses three.
@@ -127,6 +130,22 @@ pub struct StorageWriteWindows {
     pub opposite_directions: bool,
     /// Whether the two estimates disagree on being strictly below 70%.
     pub threshold_disagreement: bool,
+}
+
+/// The replayed sizing decision for one primary storage shape.
+/// Setup time includes the ramp and every probe, excluding the initial sync.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StorageCalibration {
+    pub key: &'static str,
+    pub target_ms: u64,
+    pub probe_count: usize,
+    pub final_probe_operations: u64,
+    pub final_probe_elapsed_ns: [u64; 3],
+    pub projected_operations: u64,
+    pub operations_per_repetition: u64,
+    pub selection: &'static str,
+    pub budget_limited: bool,
+    pub setup_ns: u64,
 }
 
 /// Ranks refer to positions in the sorted sample. Ties can make the number
@@ -447,7 +466,7 @@ fn storage_write_windows(module: &ModuleResult) -> impl Iterator<Item = StorageW
     // the signed screening ratio. Wider windows are an unscored sensitivity
     // check. Keep the same direction and original measurement order.
     let ratios = match (module.module.id.as_str(), module.module.version.as_str()) {
-        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {
             module.context.get("short_run_retention_ratio")
         }
         _ => None,
@@ -512,7 +531,7 @@ fn storage_tails(module: &ModuleResult) -> impl Iterator<Item = StorageTail> + '
         let diagnostic = |level: u64, minimum| {
             if !matches!(
                 module.module.version.as_str(),
-                "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3"
+                "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0"
             ) || operations_per_repetition < minimum
             {
                 return None;
@@ -552,12 +571,14 @@ fn cycle_diagnostics(
     modules: &[&ModuleResult],
     planned: &BTreeSet<&str>,
     complete_for_retention: bool,
+    profile: Profile,
 ) -> CycleDiagnostics {
     let mut missing = planned.clone();
     let mut cancelled = BTreeSet::new();
     let mut failed = BTreeSet::new();
     let mut load = BTreeSet::new();
     let mut tails = Vec::new();
+    let mut calibration = Vec::new();
     let mut write_windows = Vec::new();
     let mut memory_plan = None;
     let mut web_capacity = None;
@@ -568,6 +589,7 @@ fn cycle_diagnostics(
             ModuleStatus::Completed | ModuleStatus::Degraded => {
                 missing.remove(id);
                 tails.extend(storage_tails(module));
+                calibration.extend(crate::evidence::storage_calibration(module, profile));
                 write_windows.extend(storage_write_windows(module));
                 if id == "memory.bandwidth" {
                     memory_plan = MemoryPlan::recorded(module);
@@ -601,6 +623,7 @@ fn cycle_diagnostics(
         failed_modules: failed.into_iter().collect(),
         external_load_modules: load.into_iter().collect(),
         storage_tails: tails,
+        storage_calibration: calibration,
         storage_write_windows: write_windows,
         memory_plan,
         web_capacity,
@@ -941,6 +964,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                     &modules,
                     &planned,
                     complete.binary_search(&index).is_ok(),
+                    bundle.run.workload_profile.unwrap_or(bundle.run.profile),
                 )
             })
             .collect(),

@@ -167,10 +167,13 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       pressure cannot establish a throughput threshold. A larger tmpfs
       affects the declared budget and a different checkpoint policy would
       require a new workload version. Keep both fixed pending measurements.
-- [ ] The last calibration probe of `storage.mixed` can be cut to a few
-      operations when it meets the write limit. The repetition length is then
-      extrapolated from a very short interval. Set a minimum probe size with
-      the next change that already needs a new workload version.
+- [x] **Avoid extrapolating from a tiny final storage probe.** Version
+      4.0.0 reserves three equal probes per step. Stop before the remaining
+      phase allowance would prevent doubling the previous probe size.
+      [Replay the recorded decisions](experiments/2026-12-30-storage-calibration.md).
+- [ ] Characterize the frequency and wall-time cost of the QD1 floor on
+      rotational, flash and remote storage. Include short projections and
+      incomplete runs. Keep the first attempts in the analysis.
 - [ ] `storage.mixed` reaches queue depth with one thread per outstanding
       operation. `io_uring` would be cheaper and would let depths above ~32 be
       measured without the scheduler dominating, but needs either `unsafe` or a

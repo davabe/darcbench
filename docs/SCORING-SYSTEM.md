@@ -560,7 +560,7 @@ is better, with the operands reversed when lower is better.
 ## 7. Validation, versioning and rescoring
 
 The agent writes `darcbench.bundle/1` with protocol `darcbench.events/1`.
-The current validator is `dbv/0.4.0`. Model, validator, workload, schema
+The current validator is `dbv/0.5.0`. Model, validator, workload, schema
 and agent versions have [separate roles](BENCHMARK-MODULE-SPEC.md#version-boundaries).
 
 - Both local and strict checks examine the plan, metric consistency and

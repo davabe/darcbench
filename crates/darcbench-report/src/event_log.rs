@@ -838,7 +838,7 @@ fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Resu
         m.id.as_str() == "storage.mixed"
             && matches!(
                 m.version.as_str(),
-                "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3"
+                "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0"
             )
     }) else {
         return Ok(());
@@ -876,7 +876,7 @@ fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Resu
                 16
             }
             ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => 34,
-            ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
+            ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {
                 13 + (fixture >> 20).div_ceil(600)
             }
             _ => return None,

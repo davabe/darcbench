@@ -17,7 +17,7 @@ cannot install or replace code.
 | Signed evidence | `darcbench.bundle/1` | Stored run, modules, environment and scores |
 | Workload conditions | `darcbench.comparability/1` | Canonical per-module fingerprint |
 | Scoring | `dbs/0.3.0-dev` | Current provisional reference values, weights and aggregation |
-| Validation | `dbv/0.4.0` | Evidence checks and verdict rules |
+| Validation | `dbv/0.5.0` | Evidence checks and verdict rules |
 
 The Rust trait has no stable binary plug-in ABI. Changing a workload does
 not automatically change the bundle schema or the scoring model. Preserve
@@ -65,7 +65,7 @@ PostgreSQL also retains the underlying scheduled transactions in context.
 |---|---|---|---|---:|---:|---:|
 | [`cpu.mixed`](../benchmarks/cpu/cpu.mixed.json) | 4.0.0 | Adaptive | `compute_intensive` | 0 | 10 | 0.15 |
 | [`memory.bandwidth`](../benchmarks/memory/memory.bandwidth.json) | 4.0.0 | Adaptive | `compute_intensive` | 0 | 13 | 0.15 |
-| [`storage.mixed`](../benchmarks/storage/storage.mixed.json) | 3.1.3 | Profiled | `writes_temporary_files` | 2 GiB | 10 | 0.20 |
+| [`storage.mixed`](../benchmarks/storage/storage.mixed.json) | 4.0.0 | Profiled | `writes_temporary_files` | 2 GiB | 10 | 0.20 |
 | [`network.transfer`](../benchmarks/network/network.transfer.json) | 4.0.1 | Profiled | `uses_network` | 0 | 7 | 0.30 |
 | [`web.static`](../benchmarks/web/web.static.json) | 2.2.0 | Profiled | `provisions_services` | 0 | 7 | 0.20 |
 | [`php.runtime`](../benchmarks/web/php.runtime.json) | 2.0.1 | Profiled | `provisions_services` | 64 KiB | 7 | 0.20 |

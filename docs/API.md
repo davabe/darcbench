@@ -199,7 +199,7 @@ at full load for a week.
 { "run_id": "run_...", "profile": "quick",
   "modules": [{"id": "cpu.mixed", "version": "4.0.0"},
               {"id": "memory.bandwidth", "version": "4.0.0"},
-              {"id": "storage.mixed", "version": "3.1.3"}],
+              {"id": "storage.mixed", "version": "4.0.0"}],
   "events_url": "/api/v1/runs/run_.../events" }
 ```
 

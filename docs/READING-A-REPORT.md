@@ -170,8 +170,16 @@ observation or an estimate derived from a summary.
   have separate treatment.
 - **p99** estimates the 99th percentile. Its resolution depends on sample
   count, timer and estimator. Check how many observations support it.
-- **fsync latency** measures the wait for the storage stack to acknowledge
-  a flush. Durability through power loss needs separate verification.
+- **Storage calibration** explains the count chosen before warm-up in
+  version 4. Expand it in the HTML report or inspect
+  `diagnostics.cycles[].storage_calibration`. Compare the last three probe
+  times and the projected and used counts. A QD1 decision of `tail_floor`
+  means 100 requests actually ran in each repetition. With `slow_tail`
+  the device would have needed more than four target windows at the
+  observed rate, so the report omits p99. [See the sizing rules](experiments/2026-12-30-storage-calibration.md).
+- **Write plus sync** includes the 4 KiB write, data-only sync and
+  repetition overhead. Ordinary random write p99 does not include a sync
+  per write. Durability through power loss needs separate verification.
 
 ## 4. What is the score for?
 

@@ -44,8 +44,8 @@ pub use evidence::{
 };
 pub use reliability::{
     performance_diagnostics, CacheReview, CategoryDiagnostics, CycleDiagnostics, MemoryPlan,
-    MetricDiagnostics, PerformanceDiagnostics, Separation, SeriesSpread, StorageTail,
-    StorageWriteWindows,
+    MetricDiagnostics, PerformanceDiagnostics, Separation, SeriesSpread, StorageCalibration,
+    StorageTail, StorageWriteWindows,
 };
 pub use signing::{AgentKey, Signature, SigningError};
 pub use validate::{validate_bundle, verify_offline, AuthenticatedBundle, ValidationOutcome};

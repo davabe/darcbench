@@ -19,7 +19,7 @@ use crate::bundle::Bundle;
 use crate::{evidence, EvidenceCounts, InconsistentMetric};
 
 /// Version of this ruleset. Bundles record which validator judged them.
-pub const VALIDATOR_VERSION: &str = "dbv/0.4.0";
+pub const VALIDATOR_VERSION: &str = "dbv/0.5.0";
 
 /// Maximum coefficient of variation tolerated before a module's contribution
 /// is considered too noisy for a comparable score.
