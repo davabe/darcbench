@@ -60,6 +60,12 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Stored SSE resumes buffer only the requested events and still check
   the complete signed log. In the dashboard, browse two measured cycles
   at a time alongside incoming samples.
+- CPU and memory calibration batches use compact storage while Endurance
+  is running. The agent restores the full traces before final scoring and
+  reserves headroom for that step before admitting another cycle.
+- The agent updates the telemetry summary once per tick, retaining only
+  the observations needed for diagnosis. The saved log still carries
+  every reading for independent verification.
 
 ### Workloads
 

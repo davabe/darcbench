@@ -194,6 +194,21 @@ writing the ordinary NDJSON file and aborts publication on a decoding
 error. The digest still covers the canonical events. A crash before
 commit can lose the log.
 
+During a repeated run, the agent keeps CPU and memory calibration batches
+in typed arrays alongside the scoring inputs. The `module.completed` event
+still carries the full context. Before final scoring, including after an
+interruption, the agent restores the original arrays of JSON objects. Failed
+attempts and unfamiliar formats keep their complete context throughout.
+The live memory check includes an allowance for restoring earlier batches.
+
+Each `module.telemetry` event carries the complete observation. The agent
+accumulates the summary in tick order. It retains frequency, temperature,
+steal time, interval length and throttling evidence until scoring identifies
+the comparison windows. Unavailable readings still occupy their scheduled
+positions. The verifier recomputes the summary directly from recorded
+observations. Memory use during a run still grows with the number of
+results and ticks. Finalisation requires space for the complete bundle.
+
 For a committed run, let `N` equal `bundle.run.event_count`.
 
 1. For each event with `seq` from zero through `N - 1`, hash the canonical JSON

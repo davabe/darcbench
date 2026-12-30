@@ -25,6 +25,7 @@ pub mod measurement;
 pub mod reliability;
 pub mod score_notes;
 pub mod signing;
+pub mod telemetry_series;
 pub mod transfer;
 pub mod validate;
 

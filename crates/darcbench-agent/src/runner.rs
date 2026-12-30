@@ -38,7 +38,8 @@ use darcbench_protocol::{
     ModuleId, ModuleRef, Profile, ResultState, RunId, RunState, RunSummary, ENDURANCE_MAX_MINUTES,
     ENDURANCE_MIN_MINUTES, PROTOCOL_VERSION,
 };
-use darcbench_report::bundle::{Bundle, BundleMeta, CycleWindow, RunRecord, TelemetrySummary};
+use darcbench_report::bundle::{Bundle, BundleMeta, CycleWindow, RunRecord};
+use darcbench_report::telemetry_series::TelemetrySeries;
 use darcbench_report::{validate_bundle, AgentKey};
 use darcbench_scoring::{ProvisionalScores, ScoringModel};
 use tokio::sync::{broadcast, watch};
@@ -905,9 +906,9 @@ pub(crate) struct RunHandle {
     /// async waiters or child tokens on a run. The separate server shutdown
     /// token still wakes async waiters.
     cancelled: AtomicBool,
-    results: Mutex<Vec<ModuleResult>>,
+    results: Mutex<crate::attempts::Attempts>,
     completed_in_cycle: AtomicU32,
-    telemetry: Mutex<Vec<TelemetrySnapshot>>,
+    telemetry: Mutex<TelemetrySeries>,
     /// Published exactly once. Readers borrow the immutable result, including
     /// all retained samples, for the lifetime of this handle.
     bundle: OnceLock<Bundle>,
@@ -976,9 +977,9 @@ impl RunHandle {
             published: std::sync::OnceLock::new(),
             durability_unconfirmed: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
-            results: Mutex::new(Vec::new()),
+            results: Mutex::default(),
             completed_in_cycle: AtomicU32::new(0),
-            telemetry: Mutex::new(Vec::new()),
+            telemetry: Mutex::default(),
             bundle: OnceLock::new(),
             current_module: RwLock::new(None),
             stopped_because: RwLock::new(None),
@@ -1067,7 +1068,7 @@ impl RunHandle {
         self.telemetry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(snapshot.clone());
+            .record(&snapshot);
         self.emit(Event::ModuleTelemetry(Box::new(TelemetryEvent {
             module,
             cpu_busy_pct: snapshot.cpu_busy_pct,
@@ -1910,10 +1911,18 @@ impl RunManager {
                     .ndjson
                     .len();
                 let results = self.state_dir.join("runs");
+                let restore_bytes = handle
+                    .results
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .restore_bytes();
                 if let Err(reason) = evidence.check_next(
                     cycle,
                     started.elapsed(),
-                    logged,
+                    crate::evidence_cost::Retained {
+                        logged,
+                        restore_bytes,
+                    },
                     initial_memory,
                     darcbench_inventory::platform::available_memory_now(),
                     crate::evidence_cost::ResultsSpace::at(&results),
@@ -1975,6 +1984,7 @@ impl RunManager {
             if let Some(budget) = &mut write_budget {
                 if let Ok(results) = handle.results.lock() {
                     if let Some(result) = results
+                        .scoring_view()
                         .iter()
                         .rev()
                         .take_while(|r| r.cycle == cycle)
@@ -2138,7 +2148,7 @@ impl RunManager {
                     .results
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                results.push(ModuleResult {
+                results.push_incomplete(ModuleResult {
                     module: module_ref.clone(),
                     status,
                     cycle,
@@ -2183,11 +2193,11 @@ impl RunManager {
                         error: None,
                         context: output.context,
                     };
-                    handle
+                    let result = handle
                         .results
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(result.clone());
+                        .completed(result, handle.cycle_target.is_some());
                     handle.completed_in_cycle.fetch_add(1, Ordering::Relaxed);
                     handle.emit(Event::ModuleCompleted(Box::new(ModuleCompletedEvent {
                         result,
@@ -2316,12 +2326,13 @@ impl RunManager {
                 .results
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let attempts = results.scoring_view();
             provisional
-                .event(&self.model, handle.profile, &results)
+                .event(&self.model, handle.profile, attempts)
                 .unwrap_or_else(|| {
                     tracing::error!("unexpected result order during live scoring");
                     self.model
-                        .score_run(handle.profile, &results)
+                        .score_run(handle.profile, attempts)
                         .to_event(true)
                 })
         };
@@ -2344,7 +2355,8 @@ impl RunManager {
                 .results
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        )
+        .into_results();
         let card = self.model.score_run(handle.profile, &results);
 
         // The sampler has joined. Release its working series before signing.
@@ -2356,15 +2368,7 @@ impl RunManager {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
-            let mut summary = TelemetrySummary::from_samples(&t);
-            summary.cycle_windows = cycle_windows;
-            let diagnosis = darcbench_report::diagnosis::diagnose_cycles(
-                card.sustained.as_ref(),
-                &results,
-                &t,
-                &summary.cycle_windows,
-            );
-            (summary, diagnosis)
+            t.finish(card.sustained.as_ref(), &results, cycle_windows)
         };
 
         handle.emit(Event::ScoreFinal(card.to_event(false)));
@@ -3913,8 +3917,11 @@ mod tests {
             .count();
         assert_eq!(ticks, bundle.telemetry.samples);
         assert_eq!(handle.summary().progress, 1.0);
-        assert_eq!(handle.telemetry.lock().unwrap().capacity(), 0);
-        assert_eq!(handle.results.lock().unwrap().capacity(), 0);
+        assert!(handle.telemetry.lock().unwrap().is_empty());
+        let attempts = handle.results.lock().unwrap();
+        assert!(attempts.scoring_view().is_empty());
+        assert_eq!(attempts.restore_bytes(), 0);
+        drop(attempts);
         assert_eq!(handle.record.lock().unwrap().ndjson.retained_bytes(), 0);
         assert_eq!(&manager.stored_bundle(&handle.id).unwrap(), bundle);
 

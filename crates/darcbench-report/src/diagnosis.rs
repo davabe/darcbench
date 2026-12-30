@@ -85,19 +85,54 @@ pub struct SustainedDiagnosis {
     pub evidence: SustainedEvidence,
 }
 
+/// Only the inputs used after the set of complete cycles is known.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DiagnosisTick {
+    frequency: Option<f64>,
+    temperature: Option<f64>,
+    steal: Option<f64>,
+    span: u32,
+    throttled: bool,
+}
+
+/// The verifier already holds the full snapshots for counter checks. Use
+/// the same window calculations without allocating a second series there.
+pub(crate) trait Observation {
+    fn diagnosis_tick(&self) -> DiagnosisTick;
+}
+
+impl Observation for TelemetrySnapshot {
+    fn diagnosis_tick(&self) -> DiagnosisTick {
+        DiagnosisTick {
+            frequency: self.cpu_freq_mhz.filter(|v| *v > 0.0),
+            temperature: self.cpu_temp_c.filter(|v| *v > 0.0 && *v <= 150.0),
+            steal: (!self.cpu_unavailable && (0.0..=100.0).contains(&self.cpu_steal_pct))
+                .then_some(self.cpu_steal_pct),
+            span: self.cpu_interval_ticks.unwrap_or(1).max(1),
+            throttled: self.cgroup_cpu.is_some_and(|delta| {
+                delta.elapsed_usec > 0
+                    && (delta.throttled_periods.is_some_and(|n| n > 0)
+                        || delta.throttled_usec.is_some_and(|n| n > 0))
+            }),
+        }
+    }
+}
+
+impl Observation for DiagnosisTick {
+    fn diagnosis_tick(&self) -> DiagnosisTick {
+        *self
+    }
+}
+
 /// One slice per required cycle, including empty slices when a cycle was
 /// too short to be sampled. The compatibility API uses one slice per third.
-struct Window<'a> {
-    slices: Vec<&'a [TelemetrySnapshot]>,
+struct Window<'a, T> {
+    slices: Vec<&'a [T]>,
     by_cycle: bool,
 }
 
-impl Window<'_> {
-    fn mean(
-        &self,
-        interval: bool,
-        project: impl Fn(&TelemetrySnapshot) -> Option<f64>,
-    ) -> Option<f64> {
+impl<T: Observation> Window<'_, T> {
+    fn mean(&self, interval: bool, project: impl Fn(DiagnosisTick) -> Option<f64>) -> Option<f64> {
         let mut total = 0.0;
         let mut n = 0usize;
         for slice in &self.slices {
@@ -107,12 +142,9 @@ impl Window<'_> {
             // Older records use the original one-tick convention.
             for value in slice
                 .iter()
+                .map(Observation::diagnosis_tick)
                 .enumerate()
-                .filter(|(i, tick)| {
-                    !self.by_cycle
-                        || !interval
-                        || *i >= tick.cpu_interval_ticks.unwrap_or(1).max(1) as usize
-                })
+                .filter(|(i, tick)| !self.by_cycle || !interval || *i >= tick.span as usize)
                 .filter_map(|(_, tick)| project(tick))
                 .filter(|v| v.is_finite())
             {
@@ -132,32 +164,28 @@ impl Window<'_> {
     }
 }
 
-fn stddev<F>(samples: &[TelemetrySnapshot], project: F) -> Option<f64>
-where
-    F: Fn(&TelemetrySnapshot) -> Option<f64> + Copy,
-{
-    let values: Vec<f64> = samples
-        .iter()
-        .filter_map(project)
-        .filter(|v| v.is_finite())
-        .collect();
-    if values.len() < 2 {
+fn steal_stddev(samples: &[impl Observation]) -> Option<f64> {
+    let values = samples.iter().filter_map(|s| s.diagnosis_tick().steal);
+    // Preserve the two passes and their summation order without collecting
+    // another vector of observations at finalisation.
+    let mut n = 0usize;
+    let total = values.clone().inspect(|_| n += 1).sum::<f64>();
+    if n < 2 {
         return None;
     }
-    let mean = values.iter().sum::<f64>() / values.len() as f64;
-    let variance =
-        values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (values.len() as f64 - 1.0);
+    let mean = total / n as f64;
+    let variance = values.map(|v| (v - mean).powi(2)).sum::<f64>() / (n as f64 - 1.0);
     Some(variance.sqrt())
 }
 
 /// Compare the endpoint windows, keeping whole-run signals independent.
-fn gather(
-    samples: &[TelemetrySnapshot],
-    opening: &Window<'_>,
-    closing: &Window<'_>,
+fn gather<T: Observation>(
+    samples: &[T],
+    opening: &Window<'_, T>,
+    closing: &Window<'_, T>,
 ) -> SustainedEvidence {
-    let freq = |s: &TelemetrySnapshot| s.cpu_freq_mhz.filter(|v| *v > 0.0);
-    let temp = |s: &TelemetrySnapshot| s.cpu_temp_c.filter(|v| *v > 0.0 && *v <= 150.0);
+    let freq = |s: DiagnosisTick| s.frequency;
+    let temp = |s: DiagnosisTick| s.temperature;
     let frequency_drop = opening
         .mean(false, freq)
         .zip(closing.mean(false, freq))
@@ -168,12 +196,10 @@ fn gather(
         .zip(closing.mean(false, temp))
         .map(|(first, last)| last - first);
 
-    let steal = |s: &TelemetrySnapshot| {
-        (!s.cpu_unavailable && (0.0..=100.0).contains(&s.cpu_steal_pct)).then_some(s.cpu_steal_pct)
-    };
+    let steal = |s: DiagnosisTick| s.steal;
     let initial = opening.mean(true, steal);
     let final_steal = closing.mean(true, steal);
-    let variation = stddev(samples, steal);
+    let variation = steal_stddev(samples);
     let mut signals = Vec::new();
     if frequency_drop.is_some_and(|drop| drop >= FREQUENCY_DROP) {
         signals.push(SustainedSignal::FrequencyFell);
@@ -193,11 +219,7 @@ fn gather(
     if final_steal.is_some_and(|last| last >= STEAL_HIGH_PCT) {
         signals.push(SustainedSignal::StealHigh);
     }
-    if samples.iter().filter_map(|s| s.cgroup_cpu).any(|delta| {
-        delta.elapsed_usec > 0
-            && (delta.throttled_periods.is_some_and(|n| n > 0)
-                || delta.throttled_usec.is_some_and(|n| n > 0))
-    }) {
+    if samples.iter().any(|s| s.diagnosis_tick().throttled) {
         signals.push(SustainedSignal::CgroupThrottled);
     }
     SustainedEvidence {
@@ -239,6 +261,15 @@ pub fn diagnose_cycles(
     sustained: Option<&darcbench_scoring::SustainedOutcome>,
     modules: &[darcbench_protocol::ModuleResult],
     samples: &[TelemetrySnapshot],
+    cycle_ranges: &[crate::bundle::CycleWindow],
+) -> Option<SustainedDiagnosis> {
+    diagnose_series(sustained, modules, samples, cycle_ranges)
+}
+
+pub(crate) fn diagnose_series<T: Observation>(
+    sustained: Option<&darcbench_scoring::SustainedOutcome>,
+    modules: &[darcbench_protocol::ModuleResult],
+    samples: &[T],
     cycle_ranges: &[crate::bundle::CycleWindow],
 ) -> Option<SustainedDiagnosis> {
     use darcbench_scoring::sustained::{
@@ -287,7 +318,7 @@ pub fn diagnose_cycles(
         };
         let opening = window(left);
         let closing = window(right);
-        let ticks = |w: &Window<'_>| w.slices.iter().map(|slice| slice.len()).sum::<usize>();
+        let ticks = |w: &Window<'_, T>| w.slices.iter().map(|slice| slice.len()).sum::<usize>();
         let mut text = format!(
             "Telemetry windows use complete cycles {} and {} (zero-based), with {} and {} recorded ticks respectively. The first CPU interval in each cycle is excluded from steal means.",
             describe(left), describe(right), ticks(&opening), ticks(&closing)

@@ -101,6 +101,13 @@ impl ResultsSpace {
     }
 }
 
+/// Observed stream size and extra working space deferred until finalisation.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Retained {
+    pub(crate) logged: u64,
+    pub(crate) restore_bytes: u64,
+}
+
 impl EvidencePlan {
     pub(crate) fn new(ids: &[ModuleId], registry: &Registry, params: &ModuleParams) -> Self {
         let mut plan = Self::default();
@@ -220,7 +227,7 @@ impl EvidencePlan {
         self,
         completed: u32,
         elapsed: Duration,
-        logged_bytes: u64,
+        retained: Retained,
         initial_memory: u64,
         live_memory: u64,
         results: ResultsSpace,
@@ -231,7 +238,7 @@ impl EvidencePlan {
             completed + 1,
             elapsed.as_secs().saturating_add(self.pass_seconds),
         );
-        let overflow = logged_bytes.saturating_sub(current.stream);
+        let overflow = retained.logged.saturating_sub(current.stream);
         next.output = next.output.saturating_add(overflow);
         let total = self
             .peak(next, results)
@@ -253,8 +260,12 @@ impl EvidencePlan {
         {
             return Err("Another cycle would exceed the 25% memory workload budget after allowing for evidence growth.");
         }
+        // Previous phases retained typed batches. Their expanded objects
+        // will coexist with the report at commit. Budget for that headroom
+        // even though the live reading does not yet include the objects.
         let commit = next
             .local_json
+            .saturating_add(retained.restore_bytes)
             .saturating_add(results.resident_bytes(next.output));
         let additional = growth.saturating_add(self.working_bytes.max(commit));
         if exceeds(additional, live_memory) {
@@ -347,7 +358,10 @@ mod tests {
             plan.check_next(
                 cycles,
                 Duration::from_secs(32),
-                logged,
+                Retained {
+                    logged,
+                    restore_bytes: 0,
+                },
                 64 * MIB,
                 now,
                 results,
@@ -417,7 +431,10 @@ mod tests {
             plan.check_next(
                 511,
                 Duration::from_secs(30_000),
-                40 * MIB,
+                Retained {
+                    logged: 40 * MIB,
+                    restore_bytes: 0,
+                },
                 1024 * MIB,
                 live,
                 results,
@@ -426,6 +443,31 @@ mod tests {
         assert!(check(disk, 34 * MIB).is_ok());
         assert!(check(ram, 34 * MIB).is_err_and(|why| why.contains("live memory")));
         assert!(check(ram, 256 * MIB).is_ok());
+    }
+
+    #[test]
+    fn deferred_results_are_reserved_against_live_memory() {
+        let plan = EvidencePlan::default();
+        let disk = ResultsSpace {
+            free: Some(8 * 1024 * MIB),
+            memory_backed: false,
+        };
+        let check = |restore_bytes| {
+            plan.check_next(
+                30,
+                Duration::from_secs(300),
+                Retained {
+                    logged: 0,
+                    restore_bytes,
+                },
+                1024 * MIB,
+                64 * MIB,
+                disk,
+            )
+        };
+        assert!(check(0).is_ok());
+        assert!(check(64 * MIB).is_err_and(|reason| reason.contains("live memory")));
+        assert!(check(u64::MAX).is_err());
     }
 
     #[test]
@@ -442,7 +484,16 @@ mod tests {
             free: Some(16 << 30),
             memory_backed: false,
         };
-        let check = |live| plan.check_next(0, Duration::ZERO, 0, 512 * MIB, live, disk);
+        let check = |live| {
+            plan.check_next(
+                0,
+                Duration::ZERO,
+                Retained::default(),
+                512 * MIB,
+                live,
+                disk,
+            )
+        };
         assert!(check(256 * MIB).is_err_and(|why| why.contains("25%")));
         let growth = plan.cost(1, 48).memory - plan.cost(0, 0).memory;
         assert!(check(480 * MIB + growth).is_ok());
