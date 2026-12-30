@@ -22,7 +22,8 @@ import { api } from './api';
 import { cycleResult, type CycleResult, type Measurement } from './measurements';
 import type { CycleCapacity } from './webCapacity';
 import type { CycleTiming } from './pgbench';
-import { EVENT_KINDS, PROTOCOL_VERSION } from './types';
+import { EVENT_KINDS } from './types';
+import { liveReader } from '../../../crates/darcbench-agent/ui/live.mjs';
 import type {
   CategoryScore,
   CoreCoverage,
@@ -250,7 +251,10 @@ function reduce(state: RunView, action: Action): RunView {
     return { ...initial, runId: action.runId, liveMetrics: new Map(), state: 'created' };
   }
   if (action.type === 'connection') {
-    return { ...state, connected: action.connected, streamClosed: action.closed ?? false };
+    return {
+      ...state, connected: action.connected, streamClosed: action.closed ?? false,
+      ...(action.closed && { total: null, categories: [], liveMetrics: new Map<string, MetricRow>() }),
+    };
   }
 
   // A batch is folded into one new state, which is the whole point of
@@ -458,18 +462,12 @@ export function useRunStream() {
 
       const source = new EventSource(api.eventsUrl(runId));
       sourceRef.current = source;
+      const reader = liveReader(runId);
 
       const handle = (raw: MessageEvent<string>) => {
         if (sourceRef.current !== source) return;
-        let event: DarcEvent;
-        try {
-          event = JSON.parse(raw.data) as DarcEvent;
-        } catch {
-          // A malformed frame must not take down the dashboard; the sequence
-          // gap will be visible and a reconnect can recover it.
-          return;
-        }
-        if (event?.run_id !== runId || event.protocol !== PROTOCOL_VERSION || !Number.isSafeInteger(event.seq)) return;
+        const event = reader.read(raw);
+        if (!event) return;
         pendingRef.current.push(event);
 
         // A terminal event ends the stream, so there is no later flush to wait
@@ -491,6 +489,7 @@ export function useRunStream() {
       };
 
       source.onopen = () => {
+        reader.opened();
         if (sourceRef.current === source) dispatch({ type: 'connection', connected: true });
       };
       source.onmessage = handle;
@@ -507,7 +506,9 @@ export function useRunStream() {
         // browser does not say which. Renew the session, then retry once
         // without a cursor. The fold discards any replay overlap and flags
         // gaps. Never loop: a second refusal is final until the operator asks.
-        const closed = source.readyState === EventSource.CLOSED;
+        const closed = reader.needsFreshReplay() || source.readyState === EventSource.CLOSED;
+        if (closed) source.close();
+        if (closed) flush();
         dispatch({ type: 'connection', connected: false, closed: closed && !retry });
         if (closed && retry) {
           void api.renewSession().then(() => {

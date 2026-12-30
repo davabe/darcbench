@@ -279,19 +279,32 @@
     // EventSource cannot set headers, so the session cookie authenticates the
     // stream. Streaming is read-only, so cookie auth carries no CSRF risk.
     source = new EventSource(apiRoot + "/runs/" + encodeURIComponent(id) + "/events");
-    source.onmessage = function (event) { handle(JSON.parse(event.data)); };
     var current = source;
+    var reader = liveReader(id);
+    current.onopen = reader.opened;
+    function receive(message) {
+      if (current !== source) { return; }
+      var event = reader.read(message);
+      if (event) { handle(event); }
+    }
+    source.onmessage = receive;
     source.onerror = function () {
       if (source !== current) { return; }
-      if (current.readyState !== EventSource.CLOSED) {
+      if (!reader.needsFreshReplay() && current.readyState !== EventSource.CLOSED) {
         log("stream", "Disconnected. The browser will retry.");
-      } else if (retry) {
+        return;
+      }
+      current.close();
+      if (retry) {
         // An expired cookie and an evicted cursor look the same from here.
         // Renew the session with the token still in memory, then try once.
         (token ? api(apiRoot + "/session", { method: "POST" }) : Promise.resolve())
           .catch(function () {})
           .then(function () { if (source === current) { listen(id, false); } });
       } else {
+        missingScores();
+        retireLive();
+        renderMetrics();
         setState("disconnected", "bad");
         log("stream", "Reopen the agent URL to reconnect.");
       }
@@ -301,13 +314,12 @@
      "module.warning", "module.completed", "module.failed", "module.cancelled",
      "score.provisional", "score.final", "report.generated", "run.completed",
      "run.invalidated", "stream.heartbeat"].forEach(function (kind) {
-      source.addEventListener(kind, function (event) { handle(JSON.parse(event.data)); });
+      source.addEventListener(kind, receive);
     });
   }
 
   function handle(event) {
-    if (event.run_id !== runId || event.protocol !== "darcbench.events/1") { return; }
-    if (!Number.isSafeInteger(event.seq) || event.seq <= lastSeq) { return; }
+    if (event.seq <= lastSeq) { return; }
     if (event.seq !== lastSeq + 1) {
       incomplete = true;
       missingScores();

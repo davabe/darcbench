@@ -388,7 +388,7 @@ function Dashboard() {
         <p className="banner banner-error" role="status">
           Scores withheld. Measurements are for diagnosis only.
         </p>
-      ) : view.incomplete || (finished && !view.scoresFinal) ? (
+      ) : view.streamClosed || view.incomplete || (finished && !view.scoresFinal) ? (
         <p className="banner" role="status">
           Live scores unavailable. Check the saved report for the final result.
         </p>

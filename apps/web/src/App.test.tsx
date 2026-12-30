@@ -1,10 +1,11 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
-import type { AgentMeta, PreflightCompleted, ProfileInfo } from './types';
+import type { AgentMeta, DarcEvent, PreflightCompleted, ProfileInfo } from './types';
 import { category, metric, moduleCompleted, preflightCompleted, runCompleted, runCreated, sample, score, telemetry } from './test/events';
 import fallbackHtml from '../../../crates/darcbench-agent/ui/fallback.html?raw';
 import fallbackJs from '../../../crates/darcbench-agent/ui/fallback.js?raw';
+import { liveReader } from '../../../crates/darcbench-agent/ui/live.mjs';
 
 const META: AgentMeta = {
   product: 'DARCBench',
@@ -216,7 +217,7 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
       onTestFinished(() => frame.remove());
       doc = frame.contentDocument!;
       doc.body.innerHTML = new DOMParser().parseFromString(fallbackHtml, 'text/html').body.innerHTML;
-      new Function('document', fallbackJs)(doc);
+      new Function('document', 'liveReader', fallbackJs)(doc, liveReader);
       doc.dispatchEvent(new Event('DOMContentLoaded'));
       expect(doc.querySelector('script')?.getAttribute('src')).toBe('./__darcbench/fallback.js');
     }
@@ -409,6 +410,41 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
     await waitFor(() => expect(profile().value).toBe('standard'));
     expect(profile().querySelector('option[value="custom"]')).toBeNull();
     expect(check().disabled).toBe(false);
+  });
+
+  it.each([false, true])('limits fresh replay after a malformed tail, recovered %s', async recovered => {
+    await setup({ active: true });
+    await waitFor(() => expect(streams).toHaveLength(1));
+    const send = (event: DarcEvent) => {
+      stream.dispatchEvent(new MessageEvent(event.type, { data: JSON.stringify(event) }));
+    };
+    const card = score(0, true, [category('compute', 7531)], 8642);
+    const badEnd = () => {
+      send({ ...runCompleted(1), final_seq: 2 });
+      // A normal EOF would make the browser reconnect past this frame.
+      const source = stream as EventTarget & { readyState: number; onerror: () => void };
+      source.readyState = 0;
+      source.onerror();
+    };
+    act(() => send(card));
+    await waitFor(() => expect(doc.body.textContent).toContain('8642'));
+    await act(async () => badEnd());
+    await waitFor(() => expect(streams).toHaveLength(2));
+    await act(async () => {
+      send(card);
+      if (recovered) send(runCompleted(1));
+      else badEnd();
+    });
+    if (recovered) {
+      await waitFor(() => expect(doc.body.textContent).toContain('Total (uncalibrated)'));
+      expect(doc.body.textContent).toContain('8642');
+    } else {
+      await waitFor(() => expect(doc.body.textContent).toContain('disconnected'));
+      expect(doc.body.textContent).toContain('Live scores unavailable');
+      expect(doc.body.textContent).not.toContain('8642');
+      expect(doc.body.textContent).not.toContain('7531');
+    }
+    expect(streams).toHaveLength(2);
   });
 
   it('renews an expired session once before replaying a closed stream', async () => {

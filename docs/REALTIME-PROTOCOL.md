@@ -161,18 +161,30 @@ stateDiagram-v2
   Streaming --> Streaming: next event
   Streaming --> Reconnecting: transport error
   Reconnecting --> Streaming: resume from Last-Event-ID
-  Reconnecting --> Retry: closed stream
+  Reconnecting --> Retry: closed, unreadable tail or two empty opens
   Retry --> Streaming: retry once without cursor
   Retry --> Disconnected: closed again
   Streaming --> Done: run.completed or run.invalidated
   Done --> [*]
 ```
 
-The [dashboard reducer](../apps/web/src/useRunStream.ts) discards duplicates
-and flags gaps. The browser retries transient disconnects automatically.
-After a permanent close, for example an evicted cursor, the dashboard tries
-one fresh subscription. A fresh tail can establish current activity without
-recovering every sample. `GET /api/v1/runs/{run_id}` returns the summary and
+Both consoles use the [live frame reader](../crates/darcbench-agent/ui/live.mjs).
+It checks the envelope, the fields used for display and the terminal
+sequence number. Named events must agree with the payload type. When
+present, the SSE ID must be the decimal sequence number. Extra payload
+fields are allowed. The [dashboard reducer](../apps/web/src/useRunStream.ts)
+discards duplicates and flags gaps.
+
+The browser retries ordinary disconnects with the last event ID. That ID
+can advance even when the client cannot decode the payload. A permanent
+close, a disconnect after an unreadable frame or two consecutive opens
+without a new readable sequence number trigger one fresh subscription
+without a cursor. A client with a bearer can renew its session first.
+If the same recovery is needed again, the console stops, clears live
+scores and shows the disconnection. The operator can reconnect explicitly.
+
+A fresh tail can establish current activity without recovering every
+sample. `GET /api/v1/runs/{run_id}` returns the summary and
 `last_seq`, which is null for an index-only response. For a complete local
 record, retain `events.ndjson` with the matching bundle.
 

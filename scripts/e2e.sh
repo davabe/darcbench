@@ -1285,7 +1285,7 @@ if bundled:
     fetch('/assets/app.js', 'text/javascript')
     fetch('/assets/index.css', 'text/css')
 else:
-    assert entry.scripts == [(None, './__darcbench/fallback.js')], entry.scripts
+    assert entry.scripts == [('module', './__darcbench/fallback.js')], entry.scripts
     fetch('/__darcbench/fallback.js', 'text/javascript')
 PY
 then ok "the embedded UI serves its linked assets with the correct media types"

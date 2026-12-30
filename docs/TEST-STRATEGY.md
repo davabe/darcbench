@@ -122,6 +122,10 @@ cluster. Check CI on the exact revision for current counts and results.
 - In both consoles, replay a continuous result, a gap before or after
   the final score and a terminal verdict with only a provisional score.
   Check the total and category values as well as the calibration label.
+- For every known live event, check the displayed fields and accept
+  additive fields. Replay a damaged terminal frame and a pair of empty
+  successful connections. Confirm normal resume preserves the ID and
+  that only one new subscription can start over without a cursor.
 
 ### Reports
 - Cancel after one module finishes. The stored JSON keeps the original
