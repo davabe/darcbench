@@ -62,10 +62,12 @@ fn marker_lock(root: &Path, exclusive: bool) -> io::Result<File> {
     } else {
         file.try_lock_shared()
     };
-    result.map_err(|e| {
-        io::Error::other(format!(
-            "a run, history read or pruning operation owns this state: {e}"
-        ))
+    result.map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "a run, history read or pruning operation owns this state",
+        ),
+        std::fs::TryLockError::Error(error) => error,
     })?;
     Ok(file)
 }
@@ -321,15 +323,20 @@ fn leftovers(root: &Path, inspect_markers: bool) -> io::Result<Vec<Interrupted>>
 /// Runs that stopped without a result. `None` when another process owns the
 /// operation lock, because its live run looks exactly like an abandoned one.
 ///
-/// The lock is only probed when something was found, so a status poll on a
-/// clean state directory can never make a starting run see it as busy.
+/// A shared history reader already excludes all changes to these markers.
+/// The second read must coexist with a status or dashboard startup lease.
 pub(crate) fn interrupted(root: &Path) -> io::Result<Option<Vec<Interrupted>>> {
     let before = leftovers(root, false)?;
     if before.is_empty() {
         return Ok(Some(before));
     }
-    let Ok(_operation) = operation_lock(root) else {
-        return Ok(None);
+    let _read = match history_lock(root) {
+        Ok(guard) => guard,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        // An old state directory with no operation marker cannot attest
+        // whether a leftover still belongs to an active process.
+        Err(_) if !root.join(config::STATE_MARKER).try_exists()? => return Ok(None),
+        Err(e) => return Err(e),
     };
     // Inspect marker files only while holding the lock. A run listed
     // above may have completed and retired its scratch directory.
@@ -553,7 +560,10 @@ mod tests {
         assert!(uninstall(&root, true).is_err());
         let operation = operation_lock(&root).unwrap();
         assert!(operation_lock(&root).is_err());
-        assert!(history_lock(&root).is_err());
+        assert_eq!(
+            history_lock(&root).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
         assert!(archive_lock(&root).is_err());
         drop(operation);
         let first = history_lock(&root).unwrap();
@@ -596,7 +606,9 @@ mod tests {
         let label = "com.getdarc.darcbench.run=0123456789abcdef0123456789abcdef";
         let marker = scratch.join(ids[0].as_str()).join(label);
         write_new(&marker, &[]).unwrap();
+        let reader = history_lock(&root).unwrap();
         let found = interrupted(&root).unwrap().unwrap();
+        drop(reader);
         let first = found.iter().find(|r| r.run_id == ids[0].as_str()).unwrap();
         assert_eq!(first.container_labels, [label]);
         fs::remove_file(marker).unwrap();

@@ -162,9 +162,16 @@ completed run with a cleanup error, use the label in the module result.
 
 Open large recordings between measurements. `report` and `compare` take
 a shared lock while reading bundles in a managed directory. The terminal
-summary also holds it through event verification. The dashboard coordinates
+summary and timeline also hold it through event verification. The dashboard coordinates
 [saved results](API.md#reading-history-during-a-measurement) with the same
 lock. A busy state requires a new request. No command queues a workload.
+
+While a run or cleanup holds the state, `status` skips the archive scan.
+It can show cached rows, including stale ones. An empty cache says nothing
+about which files exist. Check `state_busy` and `history_checked` in
+`status --json` and repeat the command when idle. The dashboard startup
+also needs an idle state to reconcile the index. An already running
+dashboard can stay open.
 
 This protection is local to the state directory. A separate copy, a
 standalone `verify` on file paths or a different application can still

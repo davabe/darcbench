@@ -348,6 +348,34 @@ impl RunIndex {
         })
     }
 
+    /// A status poll during a run must never create or migrate an index,
+    /// start a checkpoint, or inspect bundle contents. A missing cache is
+    /// allowed. Read only the version this binary understands fully.
+    pub(crate) fn cached_runs(path: PathBuf, limit: usize) -> Result<Vec<IndexedRun>, IndexError> {
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        crate::config::validate_regular_file(&path).map_err(std::io::Error::other)?;
+        if metadata.len() == 0 {
+            return Ok(Vec::new());
+        }
+        let connection = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        connection.busy_timeout(std::time::Duration::ZERO)?;
+        if Self::inspect_schema(&connection, &path, false)? != SCHEMA_VERSION {
+            return Ok(Vec::new());
+        }
+        Self {
+            connection: Some(Mutex::new(connection)),
+            path,
+        }
+        .list(limit)
+    }
+
     /// An index that exists only for the life of the process.
     ///
     /// Used by the tests, and as the fallback when the on-disk index cannot be
@@ -2001,6 +2029,39 @@ mod tests {
         assert_eq!(run.result_state, ResultState::Partial);
         assert_eq!(run.modules, vec!["cpu.mixed@1.0.0".to_string()]);
         assert_eq!(index.get(run.run_id.as_str()).unwrap().as_ref(), Some(run));
+    }
+
+    #[test]
+    fn cached_history_neither_creates_nor_migrates_and_observes_committed_rows() {
+        let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&root).unwrap();
+        let path = root.join(INDEX_FILE);
+        let cached = |limit| RunIndex::cached_runs(path.clone(), limit);
+        assert!(cached(10).unwrap().is_empty());
+        assert!(!path.exists());
+        crate::artifacts::write_new(&path, b"").unwrap();
+        assert!(cached(10).unwrap().is_empty());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        let index = RunIndex::open(path.clone()).unwrap();
+        let b = bundle(None, ResultState::Partial, Vec::new());
+        index.record_with_source(&b, None).unwrap();
+        assert_eq!(cached(10).unwrap(), index.list(10).unwrap());
+        assert_eq!(cached(1).unwrap()[0].run_id, b.run.run_id.as_str());
+        assert!(cached(0).unwrap().is_empty());
+        let db = index.connection().unwrap();
+        db.pragma_update(None, "user_version", SCHEMA_VERSION - 1)
+            .unwrap();
+        assert!(cached(1).unwrap().is_empty());
+        assert_eq!(
+            RunIndex::inspect_schema(&db, &path, false).unwrap(),
+            SCHEMA_VERSION - 1
+        );
+        db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        assert!(matches!(cached(1), Err(IndexError::FutureSchema { .. })));
+        drop(db);
+        drop(index);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Re-recording a run must replace it, not accumulate it. A rescore under a

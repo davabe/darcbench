@@ -187,7 +187,7 @@ from the bundles and refuses foreign or newer schemas. If opening the index
 fails, the run manager can fall back to an in-memory index. A missing history row
 alone does not establish that a bundle was lost.
 
-At startup and for history commands, reconciliation considers run directories
+At dashboard startup, idle status and pruning, reconciliation considers run directories
 with valid IDs. It records new or changed bundles, checks directory IDs against
 bundle IDs and forgets missing runs. A file that stays unreadable during
 reconciliation loses its cached row. Its contents remain untouched. Restoring
@@ -196,6 +196,13 @@ inode, size, change time and modification time. A restore that preserves size
 and modification time on another inode now triggers a refresh. Timestamps
 can collide. A listing is a cache view. Verify the actual evidence before
 trusting a result.
+
+The command-line runner writes its own row after publication and leaves
+older files for the next history check. While a run or prune holds managed
+state, `status --json` returns `state_busy: true`, `history_checked: false`
+and `interrupted: null`. It reads only existing rows from a compatible
+index. The list can be stale or empty. A history check refreshes the
+index against files. It does not independently validate the measurements.
 
 | Operation | Behaviour |
 |---|---|

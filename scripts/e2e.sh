@@ -1404,7 +1404,9 @@ echo "Run index"
 "$BIN" status --no-color > "$STATE/status.txt"
 pycheck "the index lists runs written by processes that have exited" "
 import json
-runs=json.load(open('$STATE/status.json'))['runs']
+status=json.load(open('$STATE/status.json'))
+assert status['history_checked'] and not status['state_busy']
+runs=status['runs']
 text=open('$STATE/status.txt').read()
 assert 'MODEL' in text and 'SAVED STATE' in text and '█' not in text
 assert all(r['scoring_model'] in text for r in runs)
@@ -1430,6 +1432,34 @@ assert quick in ids and endurance in ids, (quick, endurance, ids)
 open('$STATE/ids.txt','w').write(quick + chr(10) + endurance)
 "
 try "the index is a file under the state directory" test -f "$DARCBENCH_HOME/index.db"
+pycheck "a status poll during an exclusive operation skips missing history and never rebuilds it" "
+import fcntl, json, os, pathlib, shutil, subprocess
+source=pathlib.Path('$DARCBENCH_HOME')
+copy=pathlib.Path('$STATE')/'status-poll'
+copy.mkdir(mode=0o700)
+for entry in ('agent.key','.darcbench-state-v1'):
+    shutil.copyfile(source/entry,copy/entry)
+run=copy/'runs'/'$CYCLING_ID'
+run.mkdir(mode=0o700,parents=True)
+shutil.copyfile(source/'runs'/run.name/'bundle.json',run/'bundle.json')
+db=copy/'index.db'
+def call(*args):
+    return subprocess.run([os.environ['DARCBENCH_BIN'],'--home',copy,*args],capture_output=True,timeout=15,check=True).stdout
+def status():
+    return json.loads(call('status','--json'))
+for populated in [False,True]:
+    with (copy/'.darcbench-state-v1').open() as marker:
+        fcntl.flock(marker,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        view=status()
+        assert view['state_busy'] and not view['history_checked'] and view['interrupted'] is None
+        assert len(view['runs'])==int(populated)
+        text=call('status','--no-color')
+        assert b'cached' in text and b'No completed runs' not in text
+        assert db.exists()==populated
+    restored=status()
+    assert db.exists() and restored['history_checked'] and not restored['state_busy']
+    assert restored['interrupted']==[] and restored['runs'][0]['run_id']==run.name
+"
 pycheck "report uses signed completion order even after a restore" "
 import json,os,pathlib,subprocess
 runs=json.load(open('$STATE/status.json'))['runs']

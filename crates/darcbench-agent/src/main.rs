@@ -702,6 +702,11 @@ async fn serve(
         "agent configured"
     );
 
+    // Rebuilding a stale index can parse every old bundle in the archive.
+    // Exclude active measurements, then release before serving any clients.
+    let startup = artifacts::history_lock(&state_dir).context(
+        "state busy or unavailable during dashboard startup. Retry after the active operation",
+    )?;
     let manager = Arc::new(RunManager::new(state_dir, key));
     // Once, at startup, before anything can ask for a run list. This is what
     // lets a fresh `serve` show the runs a previous process executed, and what
@@ -711,6 +716,7 @@ async fn serve(
         Ok(found) => warn_interrupted(style, found.as_deref()),
         Err(error) => tracing::warn!(%error, "could not check for interrupted runs"),
     }
+    drop(startup);
     let app = server::router(server::AppState {
         manager: manager.clone(),
         token: access_token,
@@ -950,8 +956,12 @@ async fn run(
     let _state = artifacts::state_lock(&state_dir, false)?;
     let key = Arc::new(AgentKey::load_or_create(&state_dir.join("agent.key"))?);
     config::mark_state_dir(&state_dir).context("could not mark the agent state directory")?;
+    // The CLI writes this run's row after publication. Reading older
+    // bundles here would warm the machine just before measurement.
+    let startup = artifacts::history_lock(&state_dir)
+        .context("state busy or unavailable before starting the benchmark")?;
     let manager = Arc::new(RunManager::new(state_dir.clone(), key));
-    manager.reconcile_index();
+    drop(startup);
 
     let dashboard = !cli.json && tui::should_render(style.is_enabled(), cli.no_tui);
 
@@ -1032,11 +1042,9 @@ async fn run(
 
 /// Opens the run index and brings it into agreement with the bundles on disk.
 ///
-/// Every read-only command does this rather than trusting whatever the index
-/// happened to contain: an operator may have run a benchmark from a different
-/// process, deleted a directory by hand, or be using a machine where the index
-/// was never written. Reconciling first costs one directory listing and makes
-/// the answer describe the disk rather than the database.
+/// Idle status and pruning refresh stale rows. This can require reading
+/// every bundle after a restore. Call only while holding the corresponding
+/// history or operation lease on managed state.
 fn open_reconciled_index(
     style: &Style,
     state_dir: &std::path::Path,
@@ -1116,13 +1124,34 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
     // it replaces opened a complete inventory, every metric and every
     // per-repetition sample to read four fields, once per run.
     let mut interrupted = Some(Vec::new());
+    let mut state_busy = false;
+    let mut history_checked = true;
     let runs = if state_dir.try_exists()? {
         let _state = artifacts::state_lock(state_dir, false)?;
         if state_dir.join("agent.key").try_exists()? {
-            let (index, _) = open_reconciled_index(style, state_dir);
-            interrupted = artifacts::interrupted(state_dir)
-                .context("could not check for interrupted runs")?;
-            index.list(limit)?
+            match artifacts::archive_lock(state_dir) {
+                Ok(_read) => {
+                    let (index, checked) = open_reconciled_index(style, state_dir);
+                    history_checked = checked;
+                    interrupted = artifacts::interrupted(state_dir)
+                        .context("could not check for interrupted runs")?;
+                    index.list(limit)?
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    state_busy = true;
+                    history_checked = false;
+                    interrupted = None;
+                    crate::index::RunIndex::cached_runs(
+                        state_dir.join(crate::index::INDEX_FILE),
+                        limit,
+                    )
+                    .unwrap_or_else(|_| {
+                        noteln!("Cached run list unavailable while the agent is busy.");
+                        Vec::new()
+                    })
+                }
+                Err(e) => return Err(e.into()),
+            }
         } else {
             Vec::new()
         }
@@ -1152,6 +1181,8 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
                     "bundle_digest": run.bundle_digest,
                     "modules": run.modules,
                 })).collect::<Vec<_>>(),
+                "state_busy": state_busy,
+                "history_checked": history_checked,
                 // Null means undecidable while another process holds a run.
                 "interrupted": interrupted,
             }))?
@@ -1159,6 +1190,17 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
         return Ok(0);
     }
     warn_interrupted(style, interrupted.as_deref());
+
+    if state_busy {
+        outln!(
+            "{}",
+            style.yellow("State busy. Only cached results are shown and they may be stale.")
+        );
+        if runs.is_empty() {
+            outln!("No cached rows available. Retry when the operation has finished.");
+            return Ok(0);
+        }
+    }
 
     if runs.is_empty() {
         outln!(

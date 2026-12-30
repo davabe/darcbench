@@ -43,6 +43,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
   same state directory. CLI `compare` and `report` take a shared lock
   while reading managed bundles. The dashboard still follows live events
   and accepts cancellation. A busy reader can retry after the run.
+- Skip history rebuilds before a CLI measurement. While the state is
+  busy, `status` labels cached results and defers archive checks until
+  the next idle request. Dashboard startup also respects the run lock.
 - Saved Web recordings show response counts, body volume, errors, idle
   windows and CPU work per successful response. The dashboard identifies
   loopback results in both measurements and comparisons.
