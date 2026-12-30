@@ -6,8 +6,8 @@ use crate::{artifacts, cli::noteln};
 use anyhow::{Context, Result};
 use darcbench_protocol::{ResultState, RunState};
 use darcbench_report::{
-    event_log::{verify_recording, VerifiedSummary},
-    performance_diagnostics, score_notes, Bundle, EvidenceCounts, PerformanceDiagnostics,
+    event_log::VerifiedSummary, performance_diagnostics, score_notes, AuthenticatedBundle, Bundle,
+    EvidenceCounts, PerformanceDiagnostics,
 };
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
@@ -16,9 +16,17 @@ pub(crate) fn report(state_dir: &Path, run_id: Option<String>) -> Result<i32> {
     let _state = artifacts::state_lock(state_dir, false)?;
     let runs = state_dir.join("runs");
     let bundle = match run_id {
-        // The joint check below verifies the selected bundle before
-        // consuming its log. Selecting by time also requires signed dates.
-        Some(raw) => artifacts::read_bundle(&runs, &raw.parse()?)?,
+        Some(raw) => {
+            let bundle = artifacts::read_bundle(&runs, &raw.parse()?)?;
+            let Ok(checked) = AuthenticatedBundle::try_from(bundle) else {
+                noteln!(
+                    "Summary unavailable. {}",
+                    darcbench_report::event_log::LogError::Signature
+                );
+                return Ok(3);
+            };
+            checked
+        }
         None => super::latest_bundle(&runs)?,
     };
     let events = artifacts::open_file(&runs, &bundle.run.run_id, "events.ndjson")
@@ -33,8 +41,8 @@ pub(crate) fn report(state_dir: &Path, run_id: Option<String>) -> Result<i32> {
     Ok(code)
 }
 
-fn review(b: &Bundle, events: impl BufRead, out: &mut impl Write) -> io::Result<i32> {
-    let (check, log) = verify_recording(b, events);
+fn review(b: &AuthenticatedBundle, events: impl BufRead, out: &mut impl Write) -> io::Result<i32> {
+    let (check, log) = b.verify_recording(events);
     let verified = match log {
         Ok(valid) => valid,
         Err(reason) => {
@@ -329,13 +337,12 @@ mod tests {
     fn no_numbers_before_signature_evidence_and_log_verification() {
         let mut bundle = historical();
         let mut out = vec![];
-        assert_eq!(review(&bundle, &b""[..], &mut out).unwrap(), 3);
+        let checked = AuthenticatedBundle::try_from(bundle.clone()).unwrap();
+        assert_eq!(review(&checked, &b""[..], &mut out).unwrap(), 3);
         assert!(out.is_empty());
         bundle.signature = None;
-        let mut events = io::Cursor::new(b"data");
-        assert_eq!(review(&bundle, &mut events, &mut out).unwrap(), 3);
+        assert!(AuthenticatedBundle::try_from(bundle).is_err());
         assert!(out.is_empty());
-        assert_eq!(events.position(), 0);
     }
 
     #[test]

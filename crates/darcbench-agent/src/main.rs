@@ -36,7 +36,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use darcbench_inventory::{memory::format_bytes as human_bytes, Inventory, RedactionPolicy};
 use darcbench_protocol::RunState;
-use darcbench_report::{verify_offline, AgentKey, BundleMeta};
+use darcbench_report::{verify_offline, AgentKey, AuthenticatedBundle, BundleMeta};
 use tokio_util::sync::CancellationToken;
 
 use cli::{noteln, outln, Cli, Command, ProxyCommand, Style};
@@ -885,9 +885,17 @@ fn write_score_summary(
     }
 }
 
-fn write_json_line(writer: impl Write, value: &impl serde::Serialize) -> io::Result<()> {
+fn write_json_line(
+    writer: impl Write,
+    value: &impl serde::Serialize,
+    pretty: bool,
+) -> io::Result<()> {
     let mut out = io::BufWriter::new(writer);
-    serde_json::to_writer(&mut out, value).map_err(io::Error::other)?;
+    if pretty {
+        serde_json::to_writer_pretty(&mut out, value)?;
+    } else {
+        serde_json::to_writer(&mut out, value)?;
+    }
     out.write_all(b"\n")?;
     out.flush()
 }
@@ -958,7 +966,7 @@ async fn run(
 
     let mut out = io::stdout();
     if cli.json {
-        write_json_line(out.lock(), bundle)?;
+        write_json_line(out.lock(), bundle, false)?;
     } else {
         writeln!(out)?;
         writeln!(out, "  run          {}", handle.id)?;
@@ -1562,28 +1570,20 @@ fn report(
 ) -> Result<i32> {
     let bundle = load_bundle(state_dir, run_id)?;
     if html {
-        outln!("{}", darcbench_report::html::render(&bundle));
+        outln!("{}", darcbench_report::html::render_authenticated(&bundle));
     } else if diagnostics {
-        outln!(
-            "{}",
-            serde_json::to_string_pretty(&diagnostic_report(&bundle)?)?
-        );
+        let report = diagnostic_report(&bundle)?;
+        cli::finish_output(write_json_line(io::stdout().lock(), &report, true));
     } else if bundle.environment.has_private_mount_data() {
         anyhow::bail!("the signed legacy bundle includes private mount data or a hardware address. Use --html or --diagnostics for a redacted report. The original file is unchanged.");
-    } else if cli.json {
-        outln!("{}", serde_json::to_string(&bundle)?);
     } else {
-        outln!("{}", serde_json::to_string_pretty(&bundle)?);
+        cli::finish_output(write_json_line(io::stdout().lock(), &*bundle, !cli.json));
     }
     Ok(0)
 }
 
-fn diagnostic_report(bundle: &darcbench_report::Bundle) -> Result<serde_json::Value> {
-    let checked = verify_offline(bundle);
-    anyhow::ensure!(
-        checked.signature_valid == Some(true),
-        "invalid bundle signature"
-    );
+fn diagnostic_report(bundle: &AuthenticatedBundle) -> Result<serde_json::Value> {
+    let checked = bundle.verify_offline();
     checked
         .evidence
         .context("inconsistent measurement evidence")?;
@@ -1602,10 +1602,7 @@ fn diagnostic_report(bundle: &darcbench_report::Bundle) -> Result<serde_json::Va
     }))
 }
 
-fn load_bundle(
-    state_dir: &std::path::Path,
-    run_id: Option<String>,
-) -> Result<darcbench_report::Bundle> {
+fn load_bundle(state_dir: &std::path::Path, run_id: Option<String>) -> Result<AuthenticatedBundle> {
     let _state = artifacts::state_lock(state_dir, false)?;
     let runs_dir = state_dir.join("runs");
     if let Some(raw) = run_id {
@@ -1616,11 +1613,11 @@ fn load_bundle(
 }
 
 // Caller holds the state lock for the entire search.
-fn latest_bundle(runs_dir: &std::path::Path) -> Result<darcbench_report::Bundle> {
+fn latest_bundle(runs_dir: &std::path::Path) -> Result<AuthenticatedBundle> {
     // Restoring or copying a run changes filesystem timestamps. The signed
     // finish time is independent of the cache and retains nanosecond precision.
     config::validate_directory(runs_dir, true)?;
-    let mut newest: Option<darcbench_report::Bundle> = None;
+    let mut newest: Option<AuthenticatedBundle> = None;
     for entry in std::fs::read_dir(runs_dir)? {
         let Ok(id) = entry?
             .file_name()
@@ -1896,26 +1893,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn json_line_matches_compact_output_across_buffer_boundaries_and_reports_flush_errors() {
+    fn json_line_matches_both_formats_and_preserves_write_and_flush_failures() {
         let value = serde_json::json!({"data":"ñ\n".repeat(32_768),"completed":true});
-        let mut bytes = Vec::new();
-        write_json_line(&mut bytes, &value).unwrap();
-        let mut expected = serde_json::to_vec(&value).unwrap();
-        expected.push(b'\n');
-        assert_eq!(bytes, expected);
-        struct FailsOnFlush;
-        impl std::io::Write for FailsOnFlush {
+        struct Broken {
+            on_write: bool,
+        }
+        impl std::io::Write for Broken {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                Ok(bytes.len())
+                if self.on_write {
+                    Err(std::io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(bytes.len())
+                }
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Err(std::io::ErrorKind::BrokenPipe.into())
             }
         }
-        assert_eq!(
-            write_json_line(FailsOnFlush, &value).unwrap_err().kind(),
-            std::io::ErrorKind::BrokenPipe
-        );
+        for (pretty, mut expected) in [
+            (false, serde_json::to_vec(&value).unwrap()),
+            (true, serde_json::to_vec_pretty(&value).unwrap()),
+        ] {
+            let mut bytes = Vec::new();
+            write_json_line(&mut bytes, &value, pretty).unwrap();
+            expected.push(b'\n');
+            assert_eq!(bytes, expected);
+            for on_write in [false, true] {
+                assert_eq!(
+                    write_json_line(Broken { on_write }, &value, pretty)
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::BrokenPipe
+                );
+            }
+        }
     }
 
     #[test]
@@ -1936,12 +1947,14 @@ mod tests {
         ))
         .unwrap();
         let key = AgentKey::generate().unwrap();
-        assert!(diagnostic_report(&original).is_ok());
+        assert!(
+            diagnostic_report(&AuthenticatedBundle::try_from(original.clone()).unwrap()).is_ok()
+        );
         let mut b = original.clone();
         b.run.state = RunState::Cancelled;
-        assert!(diagnostic_report(&b).is_err());
+        assert!(AuthenticatedBundle::try_from(b.clone()).is_err());
         b.sign(&key).unwrap();
-        let report = diagnostic_report(&b).unwrap();
+        let report = diagnostic_report(&AuthenticatedBundle::try_from(b).unwrap()).unwrap();
         assert_eq!(report["verdict"]["state"], "invalid");
         assert!(report["diagnostics"]["cycles"].is_array());
         for change in ["telemetry", "score", "unknown"] {
@@ -1952,7 +1965,10 @@ mod tests {
                 _ => b.scores.scoring_model = "dbs/unknown".into(),
             }
             b.sign(&key).unwrap();
-            assert!(diagnostic_report(&b).is_err(), "{change}");
+            assert!(
+                diagnostic_report(&AuthenticatedBundle::try_from(b).unwrap()).is_err(),
+                "{change}"
+            );
         }
     }
 

@@ -9,7 +9,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use darcbench_protocol::RunId;
-use darcbench_report::{AgentKey, Bundle};
+use darcbench_report::{AgentKey, AuthenticatedBundle, Bundle};
 
 use crate::config;
 use crate::index::INDEX_FILE;
@@ -167,12 +167,9 @@ pub(crate) fn read_bundle(runs: &Path, id: &RunId) -> io::Result<Bundle> {
     Ok(bundle)
 }
 
-pub(crate) fn read_signed_bundle(runs: &Path, id: &RunId) -> io::Result<Bundle> {
-    let bundle = read_bundle(runs, id)?;
-    bundle
-        .verify_signature()
-        .map_err(|_| invalid("the stored result has an invalid signature"))?;
-    Ok(bundle)
+pub(crate) fn read_signed_bundle(runs: &Path, id: &RunId) -> io::Result<AuthenticatedBundle> {
+    AuthenticatedBundle::try_from(read_bundle(runs, id)?)
+        .map_err(|_| invalid("the stored result has an invalid signature"))
 }
 
 pub(crate) struct RunFiles {
@@ -205,7 +202,7 @@ impl RunFiles {
         }
         // If a write fails mid-removal, keep the signed evidence until last.
         files.sort_by_key(|file| file.ends_with("bundle.json"));
-        Ok((Self { dir, files, bytes }, bundle))
+        Ok((Self { dir, files, bytes }, bundle.into_inner()))
     }
 
     pub(crate) fn remove(self) -> io::Result<()> {

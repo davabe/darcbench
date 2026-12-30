@@ -39,7 +39,13 @@ pub(crate) use noteln;
 
 pub(crate) fn print_line(line: std::fmt::Arguments<'_>) {
     use std::io::Write;
-    if let Err(error) = writeln!(std::io::stdout(), "{line}") {
+    finish_output(writeln!(std::io::stdout(), "{line}"));
+}
+
+/// Use the same exit status and quiet pipe handling for streamed reports.
+pub(crate) fn finish_output(result: std::io::Result<()>) {
+    use std::io::Write;
+    if let Err(error) = result {
         if error.kind() != std::io::ErrorKind::BrokenPipe {
             let _ = writeln!(std::io::stderr(), "darcbench: could not print: {error}");
         }

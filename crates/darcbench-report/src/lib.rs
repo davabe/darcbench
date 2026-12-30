@@ -43,4 +43,4 @@ pub use reliability::{
     StorageWriteWindows,
 };
 pub use signing::{AgentKey, Signature, SigningError};
-pub use validate::{validate_bundle, verify_offline, ValidationOutcome};
+pub use validate::{validate_bundle, verify_offline, AuthenticatedBundle, ValidationOutcome};

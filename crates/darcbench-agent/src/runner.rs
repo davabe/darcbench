@@ -1586,7 +1586,11 @@ impl RunManager {
     /// it is the hierarchy ADR-0005 sets: the bundles are the source of truth,
     /// the index is a cache over them, and memory is a cache over that.
     pub(crate) fn stored_bundle(&self, id: &RunId) -> Option<Bundle> {
-        crate::artifacts::read_signed_bundle(&self.state_dir.join("runs"), id).ok()
+        Some(
+            crate::artifacts::read_signed_bundle(&self.state_dir.join("runs"), id)
+                .ok()?
+                .into_inner(),
+        )
     }
 
     /// A reconnect needs only the unseen events. A gap or corruption anywhere

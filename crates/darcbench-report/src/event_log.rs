@@ -136,6 +136,19 @@ pub fn verify_recording(
     (outcome, log)
 }
 
+impl crate::AuthenticatedBundle {
+    /// Check a log against this exact immutable bundle. The signed prefix,
+    /// terminal digest, telemetry and score checks still run on every call.
+    pub fn verify_recording(
+        &self,
+        reader: impl BufRead,
+    ) -> (crate::ValidationOutcome, Result<VerifiedSummary, LogError>) {
+        let outcome = self.verify_offline();
+        let log = check_stream(Authenticated(self), reader, drop);
+        (outcome, log)
+    }
+}
+
 /// The immutable borrow binds the signature check to the exact content
 /// that the reader will use. Callers cannot supply a verdict or a digest.
 struct Authenticated<'a>(&'a Bundle);
@@ -2062,6 +2075,10 @@ mod tests {
         let (mut b, raw) = signed_stream(endurance_bundle(2), &[preflight()], |_| {});
         let digest = b.digest().unwrap();
         let (expected, event) = verify_recording(&b, raw.as_bytes());
+        let owned = crate::AuthenticatedBundle::try_from(b.clone()).unwrap();
+        let (rechecked, replay) = owned.verify_recording(raw.as_bytes());
+        assert_eq!(rechecked, expected);
+        assert_eq!(replay, event);
         assert_eq!(expected, crate::verify_offline(&b));
         assert_eq!(event, verify_reader(&b, raw.as_bytes()));
         assert_eq!(event.unwrap().bundle_digest, digest);
@@ -2074,6 +2091,9 @@ mod tests {
         ] {
             let (checked, log) = verify_recording(&b, data);
             assert_eq!(checked, expected);
+            let (rechecked, replay) = owned.verify_recording(data);
+            assert_eq!(rechecked, expected);
+            assert_eq!(replay, log);
             assert_eq!(log, Err(reason));
         }
 
@@ -2082,6 +2102,7 @@ mod tests {
             if unsigned {
                 b.signature = None;
             }
+            assert!(crate::AuthenticatedBundle::try_from(b.clone()).is_err());
             let mut unread = std::io::Cursor::new(raw.as_bytes());
             let (checked, events) = verify_recording(&b, &mut unread);
             assert_eq!(checked.signature_valid, Some(false));

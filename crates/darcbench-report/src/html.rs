@@ -72,11 +72,19 @@ fn size(bytes: u64) -> String {
 
 /// Renders a complete, printable HTML report.
 pub fn render(bundle: &Bundle) -> String {
-    let mut html = String::with_capacity(16 * 1024);
-    html.push_str(HEAD);
     // A report can be regenerated from a file long after the run. A recorded
     // verdict or the presence of a signature alone does not verify that file.
-    let checked = crate::verify_offline(bundle);
+    render_checked(bundle, crate::verify_offline(bundle))
+}
+
+/// Generate the same report for a bundle already authenticated in memory.
+pub fn render_authenticated(bundle: &crate::AuthenticatedBundle) -> String {
+    render_checked(bundle, bundle.verify_offline())
+}
+
+fn render_checked(bundle: &Bundle, checked: crate::ValidationOutcome) -> String {
+    let mut html = String::with_capacity(16 * 1024);
+    html.push_str(HEAD);
 
     // --- header -----------------------------------------------------------
     html.push_str(&format!(

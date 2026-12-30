@@ -53,6 +53,8 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - `report --summary` checks a saved recording and shows its local verdict,
   evidence coverage, spread, retention and telemetry in a terminal.
   Invalid runs keep their verdict with scores withheld.
+- Stored reports reuse signature verification for the same immutable
+  bundle. JSON output streams to the terminal in compact or indented form.
 - The dashboard compares the first and last complete cycles and shows
   the agent's sampled resident memory independently of system memory.
   Signed reports and event verification retain the observed RSS range,
