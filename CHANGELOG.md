@@ -20,7 +20,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Browse saved history beyond 200 runs and compare across pages. Reconnecting
   to a live dashboard no longer requires reading the historical index.
 - Inspect a checked recording with `report --score`. Add `--json` for the
-  ratios and weights behind each score. The independent Python checker
+  ratios and weights behind each score. In a saved dashboard recording,
+  **Explain score** links each input to the selected cycle's repetitions.
+  The independent Python checker
   can verify that breakdown. Report modes that cannot select a cycle
   now reject `--cycle`.
 - `dbs/0.3.0-dev` excludes network diagnostics from Total, its stability

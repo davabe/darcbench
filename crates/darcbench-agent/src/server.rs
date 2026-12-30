@@ -106,6 +106,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{run_id}/events", get(stream_events))
         .route("/api/v1/runs/{run_id}/recording", get(stream_recording))
         .route("/api/v1/runs/{run_id}/review", get(review::get_review))
+        .route("/api/v1/runs/{run_id}/score", get(review::get_score))
         .route("/api/v1/runs/{run_id}/samples", get(review::get_samples))
         .route("/api/v1/runs/{run_id}/bundle", get(get_bundle))
         .route("/api/v1/runs/{run_id}/report", get(get_report))
@@ -1329,6 +1330,14 @@ mod tests {
             })
         };
         let path = || Path(id.to_string());
+        let score_query = || {
+            Query(
+                serde_json::from_value(serde_json::json!({
+                    "digest":bundle.digest().unwrap()
+                }))
+                .unwrap(),
+            )
+        };
         for manager in [current, restarted.clone()] {
             let state = AppState {
                 manager,
@@ -1348,6 +1357,22 @@ mod tests {
                 .unwrap()
                 .verify_signature()
                 .unwrap();
+            // This fixture has a signed bundle but no terminal events.
+            // The HTML is still available. A score projection needs both.
+            for (headers, selection, status) in [
+                (HeaderMap::new(), score_query(), StatusCode::UNAUTHORIZED),
+                (
+                    auth(),
+                    Query(review::ScoreQuery::default()),
+                    StatusCode::BAD_REQUEST,
+                ),
+                (auth(), score_query(), StatusCode::CONFLICT),
+            ] {
+                let error = review::get_score(State(state.clone()), headers, path(), selection)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.status, status);
+            }
             let response = get_report(State(state), auth(), path(), query())
                 .await
                 .unwrap();
@@ -1375,6 +1400,9 @@ mod tests {
         };
         for error in [
             get_bundle(State(state.clone()), auth(), path(), query())
+                .await
+                .err(),
+            review::get_score(State(state.clone()), auth(), path(), score_query())
                 .await
                 .err(),
             get_report(State(state), auth(), path(), query())

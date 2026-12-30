@@ -16,10 +16,12 @@ async function check(browser, origin, id, cookie, width) {
     const path = '/api/v1/runs/' + id;
     const review = path + '/review';
     const samples = path + '/samples';
+    const score = path + '/score';
     const calls = [];
     let violation = false;
     // Restrict even an accidental request before sending it to the server.
     let selection;
+    let digest;
     await context.route('**/*', async route => {
       const req = route.request();
       const url = new URL(req.url());
@@ -28,7 +30,9 @@ async function check(browser, origin, id, cookie, width) {
       const permitted = pathname === samples
         ? selection && url.searchParams.size === 4
           && Object.entries(selection).every(([key, value]) => url.searchParams.get(key) === value)
-        : (asset || pathname === review) && !url.search;
+        : pathname === score
+          ? digest && url.searchParams.size === 1 && url.searchParams.get('digest') === digest
+          : (asset || pathname === review) && !url.search;
       if (!permitted || url.origin !== origin || req.method() !== 'GET' || 'authorization' in req.headers()) {
         violation = true;
         return route.abort();
@@ -90,11 +94,44 @@ async function check(browser, origin, id, cookie, width) {
       await page.keyboard.press('Escape');
       await dialog.waitFor({ state: 'hidden' });
       assert.ok(await trigger.evaluate(el => el === document.activeElement));
+      stage = 'score breakdown';
+      digest = data.bundle_digest;
+      const explain = page.getByRole('button', { name: 'Explain score', exact: true });
+      const [checked] = await Promise.all([response(score), explain.press('Enter')]);
+      assert.equal(checked.status(), 200);
+      const detail = await checked.json();
+      assert.equal(detail.bundle_digest, digest);
+      assert.equal(detail.run_id, id);
+      assert.equal(detail.breakdown.scored_cycle, data.variation.scored_cycle);
+      assert.equal(detail.breakdown.uncalibrated, true);
+      const compute = detail.breakdown.categories.find(g => g.category === 'compute');
+      const summary = page.locator('.score-group summary').filter({ hasText: 'Compute' });
+      await summary.press('Enter');
+      const inputs = page.getByRole('region', { name: 'Compute score inputs' });
+      assert.equal(await inputs.locator('tbody tr').count(), compute.metrics.length);
+      assert.ok(await inputs.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+      const chosen = compute.metrics.find(m => !m.summary_only);
+      const indexed = detail.breakdown.scored_cycle;
+      const button = inputs.getByRole('button', {
+        name: 'Inspect score input ' + chosen.key + ' cycle ' + indexed, exact: true,
+      });
+      const pair = chosen.key.split('/');
+      selection = { module: pair[0], metric: pair[1], cycle: String(indexed), digest };
+      const [source] = await Promise.all([response(samples), button.press('Enter')]);
+      assert.equal(source.status(), 200);
+      const series = await source.json();
+      assert.equal(series.median, chosen.value);
+      assert.equal(series.cycle, indexed);
+      assert.equal(series.bundle_digest, digest);
+      await table.waitFor();
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'hidden' });
+      assert.ok(await button.evaluate(el => el === document.activeElement));
       assert.ok(!(await page.innerText('body')).includes(cookie.value));
     }
     stage = 'page width and request inventory';
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    assert.deepEqual(calls, cookie ? [review, samples] : [review]);
+    assert.deepEqual(calls, cookie ? [review, samples, score, samples] : [review]);
     assert.equal(violation, false);
   } finally {
     await context.close();

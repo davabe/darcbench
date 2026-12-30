@@ -380,6 +380,23 @@ bundle returns `404 unknown_run`. Missing events, inconsistent evidence
 or an unreproducible score card return `409 review_unavailable`. Cursors
 are ignored. Use `/recording` for contiguous SSE replay.
 
+### `GET /api/v1/runs/{run_id}/score`
+
+Send a bearer header or a read-only dashboard session cookie. The only
+query field is `digest`, the complete `bundle_digest` from the open review.
+Encode it as a query parameter, including the `sha256:` prefix. The route
+shares the history lock and the single concurrent read limit with
+`/review` and `/samples`. It rechecks the signature, measurements, source
+score and entire event log on demand. The compact review remains unchanged.
+
+The response is the same [score breakdown](DATA-MODEL.md#score-breakdown)
+as `report RUN_ID --score --json`. A valid response may have a null Total
+or withheld application scores. Malformed or additional fields return
+400. A changed digest returns `409 recording_changed`. Reopen the recording
+to review the current result. An inconsistent recording returns
+`409 review_unavailable`. A cancelled or invalid result has no score
+breakdown and returns `409 score_unavailable`.
+
 ### `GET /api/v1/runs/{run_id}/samples`
 
 Send a bearer header or the dashboard session cookie. This route accepts

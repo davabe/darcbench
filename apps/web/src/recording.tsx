@@ -7,6 +7,7 @@ import { RunNotices } from './runConditions';
 import { InterruptedPanel } from './interrupted';
 import { TimelinePanel } from './TimelinePanel';
 import { VariationPanel } from './VariationPanel';
+import { ScorePanel } from './ScorePanel';
 import { readReview, ReviewBusy, type Review } from './review';
 import { LOG_LIMIT, useMeasurements } from './useRunStream';
 
@@ -55,6 +56,7 @@ function Results({ view, data }: Review) {
           <summary>Bundle digest</summary>
           <code>{view.bundleDigest}</code>
         </details>
+        <ScorePanel review={data} />
       </section>
       {view.preflight && !view.preflight.passed && (
         <RiskPanel check={view.preflight} heading="Recorded preflight" />

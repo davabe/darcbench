@@ -32,6 +32,11 @@ or Custom result. Neither is eligible for ranking.
 
 ### Follow a score
 
+In the dashboard, open a saved recording and choose **Explain score**.
+Expand a category to see exact measurement names and select one to read
+its repetitions. The agent rechecks the saved files each time you open
+the explanation. A change to the recording requires reopening it.
+
 `report --score` starts with the same checks. An interrupted or invalid
 recording produces no score output and exits 3. Use `--summary` for the
 diagnosis. A completed, reproducible run can still have no Total. In

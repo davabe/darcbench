@@ -6,7 +6,7 @@ interface Props<T> {
   title: string;
   heading: string;
   rows: T[];
-  label: (row: T) => string;
+  label: (row: T) => ReactNode;
   columns: Column<T>[];
 }
 

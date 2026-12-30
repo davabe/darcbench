@@ -214,6 +214,7 @@ index against files. It does not independently validate the measurements.
 | `GET /api/v1/runs/{id}/events` | Stream live events or replay a verified stored log. |
 | `GET /api/v1/runs/{id}/recording` | Verify the published bundle and log and replay saved events over SSE. |
 | `GET /api/v1/runs/{id}/review` | Reproduce the score card and return a compact local view of a fully checked recording. |
+| `GET /api/v1/runs/{id}/score` | Recheck the open recording by digest and return the score breakdown for its selected cycle. |
 | `GET /api/v1/runs/{id}/samples` | Check the recording again and return one series for a specific bundle digest, module, metric and cycle. |
 | `GET /api/v1/runs/{baseline}/compare/{candidate}` | Load the two saved bundles and validate the pair independently of the cached listing. |
 

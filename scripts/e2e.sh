@@ -1020,6 +1020,20 @@ endpoint = 'samples?' + urlencode(query)
 status, raw = resume(prefix, endpoint)
 assert status == 200 and json.loads(raw) == samples
 other = query['digest'][:-1] + ('1' if query['digest'][-1] == '0' else '0')
+score_endpoint = 'score?' + urlencode({'digest':query['digest']})
+status, raw = resume(prefix, score_endpoint)
+assert status == 200 and json.loads(raw) == json.load(open('$STATE/score.json'))
+for digest, code, err in [
+    (other, 409, 'recording_changed'),
+    ('', 400, 'invalid_digest'),
+    (query['digest'][:-1], 400, 'invalid_digest'),
+    ('sha256:'+'A'*64, 400, 'invalid_digest'),
+]:
+    status, raw = resume(prefix, 'score?' + urlencode({'digest':digest}))
+    assert status == code and json.loads(raw)['code'] == err
+    assert 'breakdown' not in json.loads(raw)
+for extra in ['&token=unused', '&other=field', '&digest=again']:
+    assert resume(prefix, score_endpoint + extra)[0] == 400
 for change, code, err in [
     ({'digest':other}, 409, 'recording_changed'),
     ({'digest':''}, 400, 'invalid_series'),
@@ -1045,6 +1059,7 @@ try:
     status, body = resume(prefix, 'review')
     assert status == 409 and json.loads(body)['code'] == 'review_unavailable'
     assert resume(prefix, endpoint) == (status, body)
+    assert resume(prefix, score_endpoint) == (status, body)
 finally:
     saved.replace(log)
 "
@@ -1057,6 +1072,7 @@ check "inventory requires a token"      "$(curl -q -s -o /dev/null -w '%{http_co
 check "recording requires a token" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/recording")" "401"
 check "review requires a token" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/review")" "401"
 check "the samples endpoint requires authentication" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/samples")" "401"
+check "the score endpoint requires authentication" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/score")" "401"
 curl -q -fsS -o /dev/null -c "$STATE/cookies" -X POST -H "@$STATE/auth" "$B/api/v1/session"
 SESSION=$(awk '$6 ~ /^darcbench_session_[0-9a-f]+$/ {print $7}' "$STATE/cookies")
 if [[ -n "$SESSION" && "$SESSION" != "$TOKEN" ]]; then ok "session is a separate credential"; else bad "session separation"; fi
@@ -1064,6 +1080,9 @@ printf 'Authorization: Bearer %s\n' "$SESSION" > "$STATE/session-as-bearer"
 check "cookie auth reads inventory" "$(curl -q -s -o /dev/null -w '%{http_code}' -b "$STATE/cookies" "$B/api/v1/inventory")" "200"
 check "cookie auth reads the entire recording" "$(curl -q -s --max-time 30 -o /dev/null -w '%{http_code}' -b "$STATE/cookies" "$B/api/v1/runs/$RUN_ID/recording")" "200"
 check "cookie auth reads the checked review" "$(curl -q -s --max-time 30 -o /dev/null -w '%{http_code}' -b "$STATE/cookies" "$B/api/v1/runs/$RUN_ID/review")" "200"
+SCORE_DIGEST=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["bundle_digest"])' "$STATE/score.json")
+check "a session reads the same checked score as the CLI" "$(curl -q -s --max-time 30 -o "$STATE/session-score.json" -w '%{http_code}' -b "$STATE/cookies" --get --data-urlencode "digest=$SCORE_DIGEST" "$B/api/v1/runs/$RUN_ID/score")" "200"
+pycheck "CLI and session score projections agree" "import json; assert json.load(open('$STATE/score.json'))==json.load(open('$STATE/session-score.json'))"
 check "cookie cannot reveal identifying fields" "$(curl -q -fsS -b "$STATE/cookies" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "True"
 check "loopback bearer can request identifying fields" "$(curl -q -fsS -H "@$STATE/auth" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "False"
 check "cookie auth cannot start a run" "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -b "$STATE/cookies" -H 'Content-Type: application/json' -d '{}' "$B/api/v1/runs")" "403"
@@ -1635,7 +1654,7 @@ else ok "a malformed run id is rejected"; fi
 if [[ ${2:-} == --browser ]]; then
   if timeout 180 node "$ROOT/apps/web/scripts/check-recording.mjs" \
       "$PORT" "$RUN_ID" "$CYCLING_ID" < "$STATE/cookies"; then
-    ok "Chrome reads Quick and Endurance recordings and checks the selected peak repetitions"
+    ok "Chrome checks Quick and Endurance score inputs, peak variation and repetitions"
   else
     bad "Chrome could not review the recordings"
   fi

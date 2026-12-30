@@ -76,3 +76,18 @@ with the [limits of that check](../PRIVACY.md#container-diagnostics).
 The tests cover Docker under emulation. The command double exercises
 Docker and Podman response formats. It does not establish runtime or
 performance parity on physical hosts.
+
+## Strict exit policy and score inputs
+
+On a separate boot, apply the same size limit to the image export
+process and run with `--require-all`. The command exits 1. The consistent
+recording still verifies with exit 0. Exactly five inputs in
+`report --score --json` carry the degraded marker. The build application
+has no score and lists the affected module as degraded.
+
+With PostgreSQL, a scheduled phase can fall behind under emulation.
+The strict run kept all twelve measurements and the saturation warning.
+It exited 1 and verification exited 0. Every input in the Database
+category carried the degraded marker. The database application withheld
+its score. An integrity check and a complete workload plan answer
+different questions.

@@ -3,6 +3,7 @@
 
 use super::{blocking, parse_run_id, require, ApiError, AppState, TokenQuery};
 use crate::samples::{self, Selection};
+use crate::summary::score;
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -25,7 +26,45 @@ pub(super) async fn get_review(
 ) -> Result<Response, ApiError> {
     require(&headers, &query, &state, false)?;
     let id = parse_run_id(&run_id)?;
-    read(state, id, None).await
+    read(state, id, View::Review).await
+}
+
+enum View {
+    Review,
+    Score(String),
+    Samples(Selection, u32, String),
+}
+
+fn valid_digest(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    })
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct ScoreQuery {
+    digest: String,
+}
+
+pub(super) async fn get_score(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    Query(query): Query<ScoreQuery>,
+) -> Result<Response, ApiError> {
+    require(&headers, &TokenQuery::default(), &state, false)?;
+    let id = parse_run_id(&run_id)?;
+    if !valid_digest(&query.digest) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_digest",
+            "Supply the bundle digest from the saved review.",
+        ));
+    }
+    read(state, id, View::Score(query.digest)).await
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -55,21 +94,13 @@ pub(super) async fn get_samples(
     };
     let selection = Selection::new(&query.module, &query.metric).ok_or_else(invalid)?;
     let cycle = query.cycle.ok_or_else(invalid)?;
-    if !query.digest.strip_prefix("sha256:").is_some_and(|s| {
-        s.len() == 64
-            && s.bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    }) {
+    if !valid_digest(&query.digest) {
         return Err(invalid());
     }
-    read(state, id, Some((selection, cycle, query.digest))).await
+    read(state, id, View::Samples(selection, cycle, query.digest)).await
 }
 
-async fn read(
-    state: AppState,
-    id: RunId,
-    series: Option<(Selection, u32, String)>,
-) -> Result<Response, ApiError> {
+async fn read(state: AppState, id: RunId, view: View) -> Result<Response, ApiError> {
     // Concurrent tabs must not multiply the memory cost of checking large
     // bundles. Keep the permit until the blocking operation itself ends,
     // even if the browser disconnected while the agent was reading.
@@ -83,7 +114,26 @@ async fn read(
             .stored_bundle(&id)
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?;
         let file = state.manager.stored_log(&id).map_err(|_| unavailable())?;
-        if let Some((selection, cycle, digest)) = series {
+        if let View::Score(digest) = &view {
+            let result =
+                score::read(&bundle, BufReader::new(file), Some(digest)).map_err(|error| {
+                    match error {
+                        score::Error::Recording => unavailable(),
+                        score::Error::Changed => ApiError::new(
+                            StatusCode::CONFLICT,
+                            "recording_changed",
+                            error.message(),
+                        ),
+                        score::Error::Invalid | score::Error::Unsupported => ApiError::new(
+                            StatusCode::CONFLICT,
+                            "score_unavailable",
+                            error.message(),
+                        ),
+                    }
+                })?;
+            return serde_json::to_vec(&result).map_err(|_| unavailable());
+        }
+        if let View::Samples(selection, cycle, digest) = view {
             let rows = samples::read(
                 &bundle,
                 BufReader::new(file),

@@ -1,4 +1,5 @@
 import { api } from './api';
+import { readProjection, type Projection } from './projection';
 import type { SavedReview } from './review';
 import type { MetricRow } from './useRunStream';
 
@@ -30,7 +31,7 @@ export interface Series {
   samples: Observation[];
 }
 
-export type Result = { state: 'ready'; data: Series } | { state: 'busy' | 'changed' | 'failed' };
+export type Result = Projection<Series>;
 
 function positiveOrZero(n: number) {
   return Number.isFinite(n) && n >= 0;
@@ -71,19 +72,6 @@ export async function readSamples(
   review: SavedReview, row: MetricRow, signal: AbortSignal,
 ): Promise<Result> {
   if (row.cycle === null || !row.summary) return { state: 'failed' };
-  try {
-    const response = await fetch(api.samplesUrl(review.run_id, row.module, row.key, row.cycle, review.bundle_digest), {
-      credentials: 'same-origin', mode: 'same-origin', cache: 'no-store', redirect: 'error', signal,
-    });
-    if (response.status === 409) {
-      const code = (await response.json()).code;
-      if (code === 'state_busy') return { state: 'busy' };
-      if (code === 'recording_changed') return { state: 'changed' };
-    }
-    if (response.ok) {
-      const data: Series = await response.json();
-      if (matches(data, review, row)) return { state: 'ready', data };
-    }
-  } catch { /* Show a local error without echoing response or exception text. */ }
-  return { state: 'failed' };
+  const url = api.samplesUrl(review.run_id, row.module, row.key, row.cycle, review.bundle_digest);
+  return readProjection<Series>(url, signal, data => matches(data, review, row));
 }

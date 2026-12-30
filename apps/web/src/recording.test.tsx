@@ -5,6 +5,7 @@ import App from './App';
 import { cycleResult } from './measurements';
 import type { SavedReview } from './review';
 import type { Series } from './samples';
+import { readScore, type Breakdown } from './score';
 import type { Timeline, TimeWindow } from './timeline';
 import type { Variation } from './variation';
 import type { WebCapacity } from './webCapacity';
@@ -166,6 +167,172 @@ function withVariation(): SavedReview & { variation: Variation } {
     },
   };
 }
+
+function scoreDocument() {
+  const data = withVariation();
+  const { run_id, local_verdict, profile, state, bundle_digest, events, evidence, telemetry_recomputed } = data;
+  const breakdown: Breakdown = {
+    scoring_model: data.scoring_model, uncalibrated: true, reference_anchor: 1000,
+    reference_profile: 'DARC-REF-1', scored_cycle: 0, total_is_standard: false,
+    missing_required_categories: ['memory', 'storage', 'web'], unreferenced: 0,
+    categories: data.variation.categories.map((g, i) => ({
+      category: g.category, score: 1200, nominal_weight: i ? 0 : 0.26, mean_weight: i ? 0 : 1,
+      metrics: [{
+        key: g.keys[0]!, value: 120, reference: 100, ratio: 1.2, direction: 'higher_is_better',
+        unit: null, weight: 1, category_share: 1, mean_weight: i ? 0 : 1, cv: g.median_cv,
+        degraded: false, summary_only: i === 1,
+      }],
+    })),
+    stability: { cv_count: 1, median_cv: 0.01, stability_only: [], index: 0.95, multiplier: 0.995,
+      cv_ceiling: 0.2, penalty_span: 0.1 },
+    before_stability: 1200, uncapped_total: 1194, total: 1194,
+    cap: { category: 'compute', score: 1200, factor: 4, limit: 4800, applied: false },
+    applications: (['wordpress_hosting', 'database_server', 'static_media_server', 'build_server',
+      'general_purpose_vps'] as const).map(key => ({
+      key, direct_modules: true, score: null,
+      inputs: [{ source: 'storage.mixed', availability: 'missing', weight: 1, ratio: null, mean_weight: null }],
+    })),
+  };
+  return { schema: 'darcbench.score-breakdown/1', run_id, local_verdict, profile, state, bundle_digest,
+    events, evidence, telemetry_recomputed, breakdown };
+}
+
+describe('checked score inputs', () => {
+  const explain = () => screen.getByRole('button', { name: 'Explain score' });
+  const reply = (body: unknown) => new Response(JSON.stringify(body));
+  const ready = () => screen.findByText(/Uncalibrated · DARC-REF-1/);
+
+  it('checks only on demand, keeps the scored cycle and opens the exact series', async () => {
+    request.mockResolvedValueOnce(response(withVariation())).mockResolvedValueOnce(reply(scoreDocument()))
+      .mockResolvedValueOnce(reply(series(0)));
+    render(<App />);
+    await screen.findByText('Raw measurements');
+    expect(request).toHaveBeenCalledTimes(1);
+    fireEvent.click(explain());
+    expect(await ready()).toBeTruthy();
+    const [url, init] = request.mock.calls[1]!;
+    expect(url).toBe(`./api/v1/runs/${id}/score?digest=${encodeURIComponent(digest)}`);
+    expect(init).toMatchObject({ credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store' });
+    expect(init!.headers).toBeUndefined();
+    expect(screen.getByText('Diagnostic only')).toBeTruthy();
+    expect(screen.getAllByText('1194.0')).toHaveLength(2);
+    expect(screen.getByText(/WordPress Hosting · Withheld/)).toBeTruthy();
+    fireEvent.click(screen.getByText('Compute', { selector: '.score-bar > span' }));
+    const input = screen.getByRole('button', { name: 'Inspect score input cpu.mixed/hash.single cycle 0' });
+    input.focus();
+    fireEvent.click(input);
+    expect(await screen.findByRole('table', { name: 'Recorded repetitions' })).toBeTruthy();
+    expect(request.mock.calls[2]![0]).toContain('metric=hash.single&cycle=0&digest=');
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(document.activeElement).toBe(input);
+    fireEvent.click(screen.getByRole('button', { name: 'Hide score breakdown' }));
+    expect(screen.queryByText(/Uncalibrated · DARC-REF-1/)).toBeNull();
+  });
+
+  it('hides the action on a recording with an invalid verdict', async () => {
+    request.mockResolvedValueOnce(response({ ...saved(), local_verdict: 'invalid' }));
+    render(<App />);
+    await screen.findByText('Raw measurements');
+    expect(screen.queryByRole('button', { name: 'Explain score' })).toBeNull();
+  });
+
+  it('rechecks after a busy response and discards a changed recording', async () => {
+    const conflict = (code: string) => new Response(JSON.stringify({ code, detail: 'private' }), { status: 409 });
+    request.mockResolvedValueOnce(response(withVariation())).mockResolvedValueOnce(conflict('state_busy'))
+      .mockResolvedValueOnce(reply(scoreDocument())).mockResolvedValueOnce(conflict('recording_changed'));
+    render(<App />);
+    await screen.findByText('Raw measurements');
+    fireEvent.click(explain());
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+    await ready();
+    fireEvent.click(screen.getByRole('button', { name: 'Hide score breakdown' }));
+    fireEvent.click(explain());
+    expect(await screen.findByText(/This recording changed/)).toBeTruthy();
+    expect(screen.queryByText('1194.0')).toBeNull();
+    expect(screen.queryByText('private')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
+  it('cancels a pending check when closed and ignores late data', async () => {
+    let done!: (value: Response) => void;
+    request.mockResolvedValueOnce(response(withVariation())).mockReturnValueOnce(new Promise(r => { done = r; }));
+    render(<App />);
+    await screen.findByText('Raw measurements');
+    fireEvent.click(explain());
+    const signal = request.mock.calls[1]![1]!.signal;
+    fireEvent.click(screen.getByRole('button', { name: 'Hide score breakdown' }));
+    expect(signal?.aborted).toBe(true);
+    await act(async () => { done(reply(scoreDocument())); });
+    expect(screen.queryByText('1194.0')).toBeNull();
+  });
+
+  it('keeps a diagnostic-only network result without suggesting a Total', async () => {
+    const data = withVariation();
+    data.results = [data.results[1]!];
+    data.variation.categories = [data.variation.categories[1]!];
+    data.variation.median_cv = null;
+    const response = scoreDocument();
+    const d = response.breakdown;
+    d.categories.shift();
+    d.missing_required_categories.unshift('compute');
+    d.total = d.uncapped_total = d.before_stability = d.cap = null;
+    d.stability = { ...d.stability, cv_count: 0, median_cv: null, index: 0.5, multiplier: 0.95 };
+    const check = async () => {
+      request.mockResolvedValueOnce(reply(response));
+      return (await readScore(data, new AbortController().signal)).state;
+    };
+    expect(await check()).toBe('ready');
+    d.total = 1200;
+    expect(await check()).toBe('failed');
+  });
+
+  it('calls out a degraded input before opening its category and keeps measurements available', async () => {
+    const data = withVariation();
+    data.results[0]!.status = 'degraded';
+    const score = scoreDocument();
+    score.breakdown.categories[0]!.metrics[0]!.degraded = true;
+    request.mockResolvedValueOnce(response(data)).mockResolvedValueOnce(reply(score));
+    render(<App />);
+    await screen.findByText('Raw measurements');
+    fireEvent.click(explain());
+    expect(await screen.findByText(/Degraded measurements included from cpu.mixed/)).toBeTruthy();
+    expect(screen.getAllByText('1194.0')).toHaveLength(2);
+  });
+
+  it('rejects changed identity, observations, weights and adjustments', async () => {
+    type Doc = ReturnType<typeof scoreDocument>;
+    const bad: ((d: Doc) => void)[] = [
+      d => { d.schema = 'different'; },
+      d => { d.events++; },
+      d => { d.run_id += '-different'; },
+      d => { d.bundle_digest += '0'; },
+      d => { d.state = 'failed'; },
+      d => { d.local_verdict = 'invalid'; },
+      d => { d.breakdown.uncalibrated = false; },
+      d => { d.breakdown.scored_cycle = 2; },
+      d => { d.breakdown.total_is_standard = true; },
+      d => { d.breakdown.categories[0]!.metrics[0]!.value++; },
+      d => { d.breakdown.categories[0]!.metrics[0]!.reference++; },
+      d => { d.breakdown.categories[0]!.metrics[0]!.unit = 'private'; },
+      d => { d.breakdown.categories[0]!.metrics[0]!.key = 'unknown/metric'; },
+      d => { d.breakdown.categories[0]!.metrics.push(d.breakdown.categories[0]!.metrics[0]!); },
+      d => { d.breakdown.categories[1]!.metrics[0]!.mean_weight = 0.1; },
+      d => { d.breakdown.stability.median_cv = null; },
+      d => { d.breakdown.stability.multiplier = 1; },
+      d => { d.breakdown.total = null; },
+      d => { d.breakdown.cap!.category = 'network'; },
+      d => { d.breakdown.applications[0]!.score = 900; },
+      d => { d.breakdown.applications[0]!.inputs[0]!.source = 'private'; },
+      d => { d.breakdown.applications.length = 0; },
+    ];
+    for (const edit of bad) {
+      const d = scoreDocument();
+      edit(d);
+      request.mockResolvedValueOnce(reply(d));
+      expect(await readScore(withVariation(), new AbortController().signal)).toEqual({ state: 'failed' });
+    }
+  });
+});
 
 describe('recorded variation', () => {
   it('opens the first peak cycle even after an incomplete pass, without selecting a different score', async () => {
