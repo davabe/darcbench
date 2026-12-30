@@ -277,7 +277,8 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       `DARCBENCH_HOSTILE_STRIDE=1` selects all 146,517 candidates. In the
       six-file corpus, 144,931 change an input and 1,586 have no effect.
       Run with `-- --nocapture` to see both counts.
-- [ ] Coverage measurement (`cargo-llvm-cov`).
+- [x] [Measure Rust unit coverage](TEST-STRATEGY.md#rust-unit-coverage)
+      with the pinned toolchain. Keep full workload checks separate.
 - [ ] Collect [repeated CPU and memory measurements](FIELD-STUDY.md)
       from at least five distinct physical machines, separating the
       diverse survey from the reference calibration.

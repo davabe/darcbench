@@ -154,7 +154,37 @@ fail.
 | Crash recovery | Exercise power loss at additional persistence boundaries |
 | Six historical runs on three hosts | Collect repeated physical series on current builds using the [field protocol](FIELD-STUDY.md) |
 | Event streaming under pressure | Measure slow clients over longer disconnections |
-| Coverage is not measured | Add `cargo-llvm-cov` in CI |
+| Unit coverage includes test code | Measure release workflows separately before setting a coverage threshold |
+
+## Rust unit coverage
+
+Use a Linux development environment with the pinned toolchain and the
+locked dependencies cached. The optional measurement uses Rust's LLVM
+component directly. Profiles, test binaries and the compiler wrapper
+live in a fresh temporary directory for this invocation. Allow space
+for a second test build. Local state tests require a trusted temporary
+directory. Leave the state checks in place.
+
+```bash
+rustup component add llvm-tools-preview
+python3 -IB scripts/unit-coverage.py --html target/unit-review
+```
+
+Choose a new output directory on each run. If the LLVM component was
+extracted separately, set `DARCBENCH_LLVM_TOOLS` to its bin directory.
+Both tools must match the LLVM version of the active Rust compiler.
+Cargo runs offline. A failed build, test or export stops the measurement.
+
+`summary.json` reports covered and mapped lines per file and package.
+The workspace percentage uses the combined counts. Review uncovered
+regions in `html/index.html` locally. The listings contain source code
+and may include absolute paths. Omit `--html` for counts alone.
+
+The measurement includes test functions in workspace library and binary
+sources, including the control plane. It excludes dependencies, build
+scripts, doctests and separate integration targets. Ignored tests and
+tests matching `full_run` do not run. Use the release suite and the
+isolated end-to-end jobs for evidence about actual workloads.
 
 ## Deterministic fixtures
 
@@ -237,6 +267,7 @@ a failed measurement to select a better outcome.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 python3 -I scripts/test-ci-load.py
+python3 -IB scripts/test-unit-coverage.py
 python3 -I scripts/test-static-linker.py
 cargo test --workspace --release --locked --no-run
 python3 -I scripts/check-ci-load.py
