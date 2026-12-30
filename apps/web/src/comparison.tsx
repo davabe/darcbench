@@ -452,6 +452,14 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
 /** The selected pair, and which half of it the operator picked by hand. */
 const EMPTY_PAIR = { baselineId: '', candidateId: '', baselineChosen: false, candidateChosen: false };
 
+function ReviewLink({ id, label }: { id: string; label: string }) {
+  return (
+    <a href={`./#recording=${encodeURIComponent(id)}`} target="_blank" rel="noreferrer">
+      {label}
+    </a>
+  );
+}
+
 export interface RunComparisonPanelProps {
   /**
    * The id of a run that has just reached a terminal state, or `null`.
@@ -613,11 +621,13 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
       {runs.status === 'ready' && selectable.length === 1 && (
         <>
           <p className="muted">
-            One finished run recorded, <code>{selectable[0]?.run_id}</code>, and a comparison needs
-            two. Run the same profile again — after a change worth measuring — and this panel will
-            line the two up metric by metric.
+            One finished run recorded, <code>{selectable[0]?.run_id}</code>. You can review it now.
+            Finish a second run to compare measurements.
           </p>
-          <button onClick={reload}>Refresh history</button>
+          <div className="controls">
+            <ReviewLink id={selectable[0]!.run_id} label="Review recording" />
+            <button onClick={reload}>Refresh history</button>
+          </div>
         </>
       )}
 
@@ -676,6 +686,13 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
                     : 'not compared yet'}
             </span>
           </div>
+
+          {baselineId && candidateId && (
+            <p className="artifacts">
+              <ReviewLink id={baselineId} label={sameRunSelected ? 'Review recording' : 'Review baseline'} />
+              {!sameRunSelected && <> · <ReviewLink id={candidateId} label="Review candidate" /></>}
+            </p>
+          )}
 
           {sameRunSelected && (
             <p className="muted">

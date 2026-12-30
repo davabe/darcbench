@@ -490,6 +490,15 @@ export function useRunStream() {
     }
   }, [view.state, disconnect]);
 
+  const measurements = useMeasurements(view, pinnedCycle, setPinnedCycle);
+  return { view, ...measurements, connect, disconnect };
+}
+
+export function useMeasurements(
+  view: RunView,
+  pinnedCycle: number | null,
+  setPinnedCycle: (cycle: number | null) => void,
+) {
   const { byCycle, cycles } = useMemo(() => indexMeasurements(view.results), [view.results]);
   const { finished, cycleWindow } = useMemo(() => {
     const latestIndex = Math.max(0, cycles.length - 2);
@@ -509,7 +518,7 @@ export function useRunStream() {
       select: next => setPinnedCycle(next === latestIndex ? null : cycles[next] ?? null),
     } : undefined;
     return { finished: [...rows.values()], cycleWindow };
-  }, [byCycle, cycles, pinnedCycle]);
+  }, [byCycle, cycles, pinnedCycle, setPinnedCycle]);
 
   // Samples have no cycle on the wire. Keep them visible while browsing,
   // and never visit the run's full history on a sample or telemetry tick.
@@ -518,5 +527,5 @@ export function useRunStream() {
       a.module.localeCompare(b.module) || a.key.localeCompare(b.key) || (a.cycle ?? Infinity) - (b.cycle ?? Infinity),
     ), [view.liveMetrics, finished]);
 
-  return { view, metrics, cycleWindow, connect, disconnect };
+  return { metrics, cycleWindow };
 }

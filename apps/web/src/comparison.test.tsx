@@ -85,11 +85,16 @@ describe('the run picker', () => {
   it('explains that a comparison needs two finished runs', async () => {
     await renderWithHistory([]);
     expect(screen.getByText(/No finished runs recorded yet/)).toBeTruthy();
+    expect(screen.queryByRole('link', { name: /Review/ })).toBeNull();
   });
 
   it('names the one run there is', async () => {
     await renderWithHistory([run('run_only', '2026-10-01T00:00:00Z')]);
     expect(screen.getByText(/One finished run recorded/).textContent).toContain('run_only');
+    const link = screen.getByRole('link', { name: 'Review recording' });
+    expect(link.getAttribute('href')).toBe('./#recording=run_only');
+    expect(link.getAttribute('target')).toBe('_blank');
+    expect(link.getAttribute('rel')).toBe('noreferrer');
   });
 
   it('defaults to the newest run as candidate and the one before as baseline', async () => {
@@ -97,6 +102,8 @@ describe('the run picker', () => {
 
     expect(select('Candidate').value).toBe('run_new');
     expect(select('Baseline').value).toBe('run_old');
+    expect(screen.getByRole('link', { name: 'Review baseline' }).getAttribute('href')).toBe('./#recording=run_old');
+    expect(screen.getByRole('link', { name: 'Review candidate' }).getAttribute('href')).toBe('./#recording=run_new');
   });
 
   it('offers only runs that have finished', async () => {
@@ -113,6 +120,7 @@ describe('the run picker', () => {
 
     expect((screen.getByRole('button', { name: 'Compare' }) as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText(/the same run/)).toBeTruthy();
+    expect(screen.getByRole('link', { name: /Review/ }).getAttribute('href')).toBe('./#recording=run_new');
   });
 
   it('shows the history failure and lets the operator retry', async () => {

@@ -224,6 +224,18 @@ including one from an earlier process.
 
 SSE. See [REALTIME-PROTOCOL.md](REALTIME-PROTOCOL.md). Honours `Last-Event-ID`.
 
+### `GET /api/v1/runs/{run_id}/recording`
+
+Authenticated SSE for a saved run. The agent checks the signed bundle and
+the entire event log on disk before sending any event, even while it has
+a live handle. The stream ends at the last saved event. The same exclusive
+`Last-Event-ID` or `?last_event_id=` cursor applies as on `/events`.
+A run without a readable published bundle returns `404 unknown_run`. A
+readable signed bundle with a missing or inconsistent log returns
+`500 event_log_unreadable`. A later I/O or integrity failure interrupts
+delivery. Require a contiguous sequence through `run.completed` before
+using the review. Retain the original files for offline verification.
+
 ### `GET /api/v1/runs/{run_id}/bundle`, `GET /api/v1/runs/{run_id}/report`
 
 The signed JSON bundle, and the self-contained HTML report.

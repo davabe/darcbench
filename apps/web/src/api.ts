@@ -159,4 +159,8 @@ export const api = {
   eventsUrl(runId: string): string {
     return `${API}/runs/${encodeURIComponent(runId)}/events`;
   },
+
+  recordingUrl(runId: string): string {
+    return `${API}/runs/${encodeURIComponent(runId)}/recording`;
+  },
 };

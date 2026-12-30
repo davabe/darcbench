@@ -324,15 +324,23 @@ export function Telemetry({
   history,
   agentRssPeakBytes,
   agentRssPartial,
+  recorded = false,
 }: {
   latest: TelemetryPoint | null;
   history: TelemetryPoint[];
   agentRssPeakBytes?: number | null;
   agentRssPartial?: boolean;
+  recorded?: boolean;
 }) {
   return (
     <section className="panel" aria-labelledby="telemetry-heading" aria-live="off">
-      <h2 id="telemetry-heading">Live telemetry</h2>
+      <h2 id="telemetry-heading">{recorded ? 'Recorded' : 'Live'} telemetry</h2>
+      {recorded && (
+        <p className="muted">
+          Charts show the last {history.length} {history.length === 1 ? 'reading' : 'readings'}.
+          The sampled agent peak uses all available readings.
+        </p>
+      )}
       <div className="tile-grid">
         <div className="tile">
           <div className="tile-label">CPU busy</div>
@@ -423,13 +431,13 @@ export function Telemetry({
   );
 }
 
-function CycleBrowser({ first, second, index, latestIndex, select }: CycleWindow) {
+function CycleBrowser({ first, second, index, latestIndex, select, recorded }: CycleWindow & { recorded: boolean }) {
   const label = `Cycles ${first} and ${second}`;
   const latest = index === latestIndex;
   return (
     <div className="controls cycle-browser" role="group" aria-label="Finished measurements">
       <span aria-live="polite" aria-atomic="true">
-        {label} · {latest ? 'following latest' : 'browsing history'}
+        {label} · {latest ? (recorded ? 'latest pair' : 'following latest') : 'browsing history'}
       </span>
       <input
         type="range" min={0} max={latestIndex} value={index}
@@ -466,18 +474,18 @@ const MeasurementRow = memo(function MeasurementRow({ metric }: { metric: Metric
 });
 
 export const MetricTable = memo(function MetricTable({
-  metrics, cycleWindow,
-}: { metrics: MetricRow[]; cycleWindow?: CycleWindow }) {
+  metrics, cycleWindow, recorded = false,
+}: { metrics: MetricRow[]; cycleWindow?: CycleWindow; recorded?: boolean }) {
   return (
     <section className="panel" aria-labelledby="metrics-heading">
       <h2 id="metrics-heading">Raw measurements</h2>
       <p className="muted">
-        Live values show the latest sample. Finished rows show the median. Median intervals assume
+        {!recorded && 'Live values show the latest sample. '}Finished rows show the median. Median intervals assume
         independent observations and are descriptive for adaptive sampling. Serial dependence
         can reduce coverage substantially.
         Cycle numbers start at zero.
       </p>
-      {cycleWindow && <CycleBrowser {...cycleWindow} />}
+      {cycleWindow && <CycleBrowser {...cycleWindow} recorded={recorded} />}
       <div className="table-scroll">
         <table>
           <thead>
@@ -496,7 +504,7 @@ export const MetricTable = memo(function MetricTable({
             {metrics.length === 0 && (
               <tr>
                 <td colSpan={8} className="muted">
-                  No measurements yet.
+                  {recorded ? 'No measurements recorded.' : 'No measurements yet.'}
                 </td>
               </tr>
             )}
@@ -508,11 +516,12 @@ export const MetricTable = memo(function MetricTable({
   );
 });
 
-export function EventLog({ lines }: { lines: LogLine[] }) {
+export function EventLog({ lines, recordedLimit }: { lines: LogLine[]; recordedLimit?: number }) {
   return (
     <section className="panel" aria-labelledby="log-heading">
       <h2 id="log-heading">Event log</h2>
-      <div className="log" role="log" aria-live="polite">
+      {recordedLimit && <p className="muted">Up to {recordedLimit} recent milestones and warnings.</p>}
+      <div className="log" role="log" aria-live={recordedLimit ? 'off' : 'polite'}>
         {lines.length === 0 && <p className="muted">Nothing yet.</p>}
         {lines.map((line) => (
           <div key={line.seq} className={`log-line log-${line.severity}`}>

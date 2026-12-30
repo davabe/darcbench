@@ -176,6 +176,14 @@ recovering every sample. `GET /api/v1/runs/{run_id}` returns the summary and
 `last_seq`, which is null for an index-only response. For a complete local
 record, retain `events.ndjson` with the matching bundle.
 
+The [saved recording view](../apps/web/src/recording.tsx) opens separately
+using the existing session cookie and `GET /api/v1/runs/{run_id}/recording`.
+It always starts at zero and never attaches to a live handle. The agent
+validates the disk evidence before streaming. The browser checks the run ID,
+protocol, SSE name and cursor, contiguous sequence and terminal frames.
+Until completion it shows only reading progress. A gap or disconnect closes
+the stream and discards the unfinished review. A manual retry starts over.
+
 ## 5. Integrity
 
 The live replay queue and the complete run record have different lifetimes.

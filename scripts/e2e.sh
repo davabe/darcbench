@@ -865,15 +865,16 @@ import http.client, json, shutil
 from contextlib import closing
 from pathlib import Path
 prefix = json.load(open('$RUN_DIR/bundle.json'))['run']['event_count']
-def resume(after):
+def resume(after, endpoint='events'):
     headers = {'Authorization': 'Bearer $TOKEN', 'Last-Event-ID': str(after)}
     with closing(http.client.HTTPConnection('127.0.0.1', int('$PORT'), timeout=30)) as conn:
-        conn.request('GET', '/api/v1/runs/$RUN_ID/events', headers=headers)
+        conn.request('GET', '/api/v1/runs/$RUN_ID/' + endpoint, headers=headers)
         with conn.getresponse() as response:
             return response.status, response.read()
 
 status, body = resume(prefix - 1)
 assert status == 200
+assert resume(prefix - 1, 'recording') == (status, body)
 assert [int(l[3:]) for l in body.splitlines() if l.startswith(b'id:')] == [prefix, prefix + 1]
 events = [json.loads(l[5:]) for l in body.splitlines() if l.startswith(b'data:')]
 assert [(e['seq'], e['type']) for e in events] == [(prefix, 'report.generated'), (prefix + 1, 'run.completed')]
@@ -890,6 +891,7 @@ try:
         shutil.copyfileobj(src, dst)
     status, body = resume(prefix - 1)
     assert status == 500 and json.loads(body)['code'] == 'event_log_unreadable'
+    assert resume(prefix - 1, 'recording') == (status, body)
 finally:
     saved.replace(log)
 "
@@ -899,11 +901,13 @@ check "an unknown run id is still 404"  "$(curl -q -s -o /dev/null -w '%{http_co
 
 check "healthz is unauthenticated"      "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/healthz")" "200"
 check "inventory requires a token"      "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/inventory")" "401"
+check "recording requires a token" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/recording")" "401"
 curl -q -fsS -o /dev/null -c "$STATE/cookies" -X POST -H "@$STATE/auth" "$B/api/v1/session"
 SESSION=$(awk '$6 ~ /^darcbench_session_[0-9a-f]+$/ {print $7}' "$STATE/cookies")
 if [[ -n "$SESSION" && "$SESSION" != "$TOKEN" ]]; then ok "session is a separate credential"; else bad "session separation"; fi
 printf 'Authorization: Bearer %s\n' "$SESSION" > "$STATE/session-as-bearer"
 check "cookie auth reads inventory" "$(curl -q -s -o /dev/null -w '%{http_code}' -b "$STATE/cookies" "$B/api/v1/inventory")" "200"
+check "cookie auth reads the entire recording" "$(curl -q -s --max-time 30 -o /dev/null -w '%{http_code}' -b "$STATE/cookies" "$B/api/v1/runs/$RUN_ID/recording")" "200"
 check "cookie cannot reveal identifying fields" "$(curl -q -fsS -b "$STATE/cookies" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "True"
 check "loopback bearer can request identifying fields" "$(curl -q -fsS -H "@$STATE/auth" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "False"
 check "cookie auth cannot start a run" "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -b "$STATE/cookies" -H 'Content-Type: application/json' -d '{}' "$B/api/v1/runs")" "403"

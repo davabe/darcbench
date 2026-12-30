@@ -1,3 +1,4 @@
+import { FakeEventSource } from './test/eventSource';
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -202,40 +203,6 @@ describe('the event fold', () => {
     expect(next.liveMetrics).not.toBe(initialRunView.liveMetrics);
   });
 });
-
-/** Enough of `EventSource` to drive the hook: named listeners, open, error, close. */
-class FakeEventSource {
-  static CLOSED = 2;
-  readyState = 0;
-  static instances: FakeEventSource[] = [];
-  readonly listeners = new Map<string, ((event: MessageEvent<string>) => void)[]>();
-  onopen: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  onmessage: ((event: MessageEvent<string>) => void) | null = null;
-  closed = false;
-
-  constructor(readonly url: string) {
-    FakeEventSource.instances.push(this);
-  }
-
-  addEventListener(kind: string, listener: (event: MessageEvent<string>) => void) {
-    this.listeners.set(kind, [...(this.listeners.get(kind) ?? []), listener]);
-  }
-
-  close() {
-    this.closed = true;
-  }
-
-  emit(event: DarcEvent) {
-    this.emitRaw(event.type, JSON.stringify(event));
-  }
-
-  emitRaw(kind: string, data: string) {
-    for (const listener of this.listeners.get(kind) ?? []) {
-      listener(new MessageEvent(kind, { data }));
-    }
-  }
-}
 
 describe('useRunStream', () => {
   beforeEach(() => {

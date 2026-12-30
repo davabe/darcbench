@@ -88,6 +88,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{run_id}", get(get_run))
         .route("/api/v1/runs/{run_id}/cancel", post(cancel_run))
         .route("/api/v1/runs/{run_id}/events", get(stream_events))
+        .route("/api/v1/runs/{run_id}/recording", get(stream_recording))
         .route("/api/v1/runs/{run_id}/bundle", get(get_bundle))
         .route("/api/v1/runs/{run_id}/report", get(get_report))
         .route(
@@ -873,6 +874,54 @@ fn contiguous<T: Clone + Send + 'static>(
         .filter_map(Result::ok)
 }
 
+fn replay_cursor(headers: &HeaderMap, query: &TokenQuery) -> Option<u64> {
+    headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .or(query.last_event_id)
+}
+
+/// A saved review must validate disk evidence even if the entire run is
+/// still buffered. Never fall back to live events or subscribe to updates.
+async fn stream_recording(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    Query(query): Query<TokenQuery>,
+) -> Result<Response, ApiError> {
+    require(&headers, &query, &state, false)?;
+    let id = parse_run_id(&run_id)?;
+    recorded_events(state, id, replay_cursor(&headers, &query)).await
+}
+
+async fn recorded_events(
+    state: AppState,
+    id: RunId,
+    last_seen: Option<u64>,
+) -> Result<Response, ApiError> {
+    let replay = blocking(move || {
+        state.manager.stored_replay(&id, last_seen).ok_or_else(|| {
+            if state.manager.stored_bundle(&id).is_some() {
+                // The result survived and its log did not. Say which, rather
+                // than reporting the run as absent when it plainly is not.
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "event_log_unreadable",
+                    "The run exists and its bundle is readable, but `events.ndjson` is \
+                         missing or contains a record that could not be decoded.",
+                )
+            } else {
+                ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run.")
+            }
+        })
+    })
+    .await?;
+    let stream = replay::StoredEvents::new(replay);
+    // No keep-alive: this stream ends on its own once the log is drained.
+    Ok(Sse::new(Box::pin(stream) as EventStream).into_response())
+}
+
 /// Server-Sent Events stream for a run.
 ///
 /// Replay: a reconnecting client sends `Last-Event-ID` (or `?last_event_id=`)
@@ -888,11 +937,7 @@ async fn stream_events(
     require(&headers, &query, &state, false)?;
     let id = parse_run_id(&run_id)?;
 
-    let last_seen = headers
-        .get("last-event-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .or(query.last_event_id);
+    let last_seen = replay_cursor(&headers, &query);
 
     // Restarted and evicted runs have no live stream. A published run still
     // in memory can also have an older prefix available only on disk.
@@ -901,26 +946,7 @@ async fn stream_events(
         .get(&id)
         .filter(|run| !run.needs_recording(last_seen))
     else {
-        let replay = blocking(move || {
-            state.manager.stored_replay(&id, last_seen).ok_or_else(|| {
-                if state.manager.stored_bundle(&id).is_some() {
-                    // The result survived and its log did not. Say which, rather
-                    // than reporting the run as absent when it plainly is not.
-                    ApiError::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "event_log_unreadable",
-                        "The run exists and its bundle is readable, but `events.ndjson` is \
-                         missing or contains a record that could not be decoded.",
-                    )
-                } else {
-                    ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run.")
-                }
-            })
-        })
-        .await?;
-        let stream = replay::StoredEvents::new(replay);
-        // No keep-alive: this stream ends on its own once the log is drained.
-        return Ok(Sse::new(Box::pin(stream) as EventStream).into_response());
+        return recorded_events(state, id, last_seen).await;
     };
 
     // Subscribe *before* snapshotting the backlog. In the other order, an event
@@ -1338,6 +1364,78 @@ mod tests {
                 .into_iter()
                 .eq((0..=last).filter(|i| after.is_none_or(|n| *i > n))));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recording_checks_disk_even_for_a_buffered_tail_and_never_joins_a_live_run() {
+        let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&dir).unwrap();
+        let key = darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap();
+        let manager = Arc::new(RunManager::new(dir.clone(), Arc::new(key)));
+        let id = manager.publish_short_window().await;
+        let active = manager.open_test_run();
+        let handle = manager.get(&id).unwrap();
+        let last = handle.events_since(None).unwrap().last().unwrap().seq;
+        let state = AppState {
+            manager: manager.clone(),
+            token: token(),
+            session: session(),
+            loopback_only: true,
+        };
+        let fetch = |id: &RunId, headers, after| {
+            stream_recording(
+                State(state.clone()),
+                headers,
+                Path(id.to_string()),
+                Query(TokenQuery {
+                    token: None,
+                    last_event_id: after,
+                }),
+            )
+        };
+        let cookie = || {
+            headers_with(
+                header::COOKIE,
+                &format!(
+                    "{}={}",
+                    session_cookie_name(&state.session),
+                    state.session.expose()
+                ),
+            )
+        };
+        assert_eq!(
+            fetch(&id, HeaderMap::new(), None)
+                .await
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            fetch(&active.id, cookie(), None)
+                .await
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::NOT_FOUND
+        );
+        for after in [None, Some(last - 2), Some(last)] {
+            let response = fetch(&id, cookie(), after).await.unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let seq = std::str::from_utf8(&body)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("id: ")?.parse::<u64>().ok());
+            assert!(seq.eq((0..=last).filter(|i| after.is_none_or(|n| *i > n))));
+        }
+        std::fs::write(manager.run_dir(&id).join("events.ndjson"), b"partial").unwrap();
+        assert!(!handle.needs_recording(Some(last - 2)));
+        let error = fetch(&id, cookie(), Some(last - 2)).await.err().unwrap();
+        assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.code, "event_log_unreadable");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

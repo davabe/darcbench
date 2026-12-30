@@ -12,6 +12,7 @@ import {
 import { RunComparisonPanel } from './comparison';
 import { CycleDriftPanel } from './cycleDrift';
 import { CategoryBalancePanel } from './radar';
+import { Recording } from './recording';
 import type { AgentMeta, Inventory, MemoryCapacity, PreflightCompleted, ProfileInfo } from './types';
 import { useRunStream } from './useRunStream';
 
@@ -41,6 +42,11 @@ function memoryLimit(capacity?: MemoryCapacity): string {
 }
 
 export default function App() {
+  const runId = new URLSearchParams(window.location.hash.slice(1)).get('recording');
+  return runId === null ? <Dashboard /> : <Recording key={runId} runId={runId} />;
+}
+
+function Dashboard() {
   const [phase, setPhase] = useState<Phase>('connecting');
   const [error, setError] = useState<string | null>(null);
   const [meta, setMeta] = useState<AgentMeta | null>(null);

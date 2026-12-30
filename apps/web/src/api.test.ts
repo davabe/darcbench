@@ -94,6 +94,7 @@ describe('requests', () => {
     expect(lastCall().path).toBe('/api/v1/runs/run%2F..%2Fa/compare/b%3Fc');
 
     expect(api.eventsUrl('a/b')).toBe('./api/v1/runs/a%2Fb/events');
+    expect(api.recordingUrl('a/b')).toBe('./api/v1/runs/a%2Fb/recording');
     expect(api.reportUrl('a/b')).toBe('./api/v1/runs/a%2Fb/report');
     expect(api.bundleUrl('a/b')).toBe('./api/v1/runs/a%2Fb/bundle');
   });
@@ -110,7 +111,7 @@ describe('requests', () => {
     expect(lastCall().headers.get('Content-Type')).toBe('application/json');
     expect(lastCall().init.method).toBe('POST');
     expect(JSON.parse(String(lastCall().init.body))).toEqual({ profile: 'quick', force: false });
-    for (const url of [api.eventsUrl('r'), api.reportUrl('r'), api.bundleUrl('r')]) {
+    for (const url of [api.eventsUrl('r'), api.recordingUrl('r'), api.reportUrl('r'), api.bundleUrl('r')]) {
       expect(new URL(url, window.location.href).pathname).toMatch(/^\/team\/lab\/api\/v1\/runs\/r\//);
     }
     await api.cancelRun('r');
