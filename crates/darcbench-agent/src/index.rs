@@ -1285,9 +1285,9 @@ impl RunIndex {
             if self.is_current(run_id, &identity)? {
                 continue;
             }
-            match std::fs::read(&path)
+            match std::fs::File::open(&path)
                 .ok()
-                .and_then(|raw| Bundle::from_json(&raw).ok())
+                .and_then(|file| Bundle::from_json_file(file).ok())
             {
                 Some(bundle)
                     if bundle.run.run_id.as_str() == run_id

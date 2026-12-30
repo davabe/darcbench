@@ -205,6 +205,8 @@ trusting a result.
 | `GET /api/v1/runs/{id}/bundle` | Return the signed JSON for a finished run, subject to legacy privacy checks. |
 | `GET /api/v1/runs/{id}/report` | Render HTML from the bundle. |
 | `GET /api/v1/runs/{id}/events` | Stream live events or replay a verified stored log. |
+| `GET /api/v1/runs/{id}/recording` | Verify the published bundle and log and replay saved events over SSE. |
+| `GET /api/v1/runs/{id}/review` | Reproduce the score card and return a compact local view of a fully checked recording. |
 | `GET /api/v1/runs/{baseline}/compare/{candidate}` | Load the two saved bundles and validate the pair independently of the cached listing. |
 
 These endpoints require [authenticated access](INSTALLER-AND-DISCOVERY.md#dashboard-access).
@@ -319,6 +321,17 @@ and rewritten timestamps make an input malformed. A newer schema may
 require a newer reader. Keep the original file. The typed
 `verify_signature` method cannot detect fields discarded by another parser.
 The private server additionally requires the exact compact redacted encoding.
+
+The local agent reads large regular files with `Bundle::from_json_file`.
+For files of at least 4 MiB it can decode the agent's indented output a
+module at a time, keeping the typed results in memory. It accepts this
+shortcut only if serialising the entire candidate reproduces **every
+byte** on a second pass over the same open file. The reader keeps the
+normal JSON nesting limit. An unusual layout, a module or envelope at
+the 2 MiB working limit, or a byte mismatch triggers the ordinary
+`Bundle::from_json` checks. These thresholds limit the optimisation.
+Other encodings can still use more memory. Both readers require a
+separate signature check.
 
 In Rust, `ModuleResult.context` uses `ModuleContext`. Convert a
 `serde_json::Map<String, Value>` with `.into()` in either direction.

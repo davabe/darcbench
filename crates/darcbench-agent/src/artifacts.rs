@@ -5,7 +5,7 @@
 //! files actually inspected. A late arrival makes remove_dir fail safely.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use darcbench_protocol::RunId;
@@ -158,9 +158,7 @@ pub(crate) fn open_file(runs: &Path, id: &RunId, name: &str) -> io::Result<File>
 }
 
 pub(crate) fn read_bundle(runs: &Path, id: &RunId) -> io::Result<Bundle> {
-    let mut raw = Vec::new();
-    open_file(runs, id, "bundle.json")?.read_to_end(&mut raw)?;
-    let bundle = Bundle::from_json(&raw)?;
+    let bundle = Bundle::from_json_file(open_file(runs, id, "bundle.json")?)?;
     if &bundle.run.run_id != id {
         return Err(invalid(format!("run id does not match directory {id}")));
     }

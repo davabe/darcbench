@@ -85,6 +85,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
   comparisons. The tab shows both the original and local verdicts and
   keeps the whole-run sampled memory peak. The bundle keeps all raw
   observations. Authenticated full SSE replay remains available.
+- Read large local result files a module at a time when the complete
+  serialised bundle matches the open file exactly. Other JSON layouts
+  retain the ordinary compatibility and ambiguity checks.
 - CPU and memory calibration batches stay compact during Endurance, final
   scoring and offline verification. The agent still reserves headroom for
   expanding all traces. Signed JSON is unchanged. In Rust, convert existing

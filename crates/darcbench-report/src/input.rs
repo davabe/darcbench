@@ -14,6 +14,8 @@ use serde_json::{Map, Number, Value};
 
 use crate::Bundle;
 
+mod file;
+
 impl Bundle {
     /// Read a complete bundle with no fields discarded or silently rewritten.
     /// Accept DCJ/1-equivalent spacing, escaping, decimal spelling and key order.

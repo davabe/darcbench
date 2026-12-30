@@ -1654,11 +1654,11 @@ fn verify(
     path: &std::path::Path,
     events: Option<&std::path::Path>,
 ) -> Result<i32> {
-    let raw = std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
-    let bundle = darcbench_report::Bundle::from_json(&raw)
+    let file =
+        std::fs::File::open(path).with_context(|| format!("could not read {}", path.display()))?;
+    let bundle = darcbench_report::Bundle::from_json_file(file)
         .with_context(|| format!("{} is not a valid bundle", path.display()))?;
 
-    drop(raw);
     let (outcome, log) = if let Some(events) = events {
         let file = std::fs::File::open(events)
             .with_context(|| format!("could not read {}", events.display()))?;
