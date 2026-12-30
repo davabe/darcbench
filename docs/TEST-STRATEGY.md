@@ -116,6 +116,10 @@ cluster. Check CI on the exact revision for current counts and results.
 - SSE replay returns exactly the events after a given sequence number.
 
 ### Reports
+- Cancel after one module finishes. The stored JSON keeps the original
+  score card for audit. History, terminal and HTML must suppress unusable
+  scores, including when an older index still holds a number.
+  Exercise recorded invalidation and a failed local recheck separately.
 - HTML escaping neutralises injection from hostile inventory strings.
 - Reports are self-contained — no `http://`, `https://` or `<script` anywhere.
 - The uncalibrated banner is present.

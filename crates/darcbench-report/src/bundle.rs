@@ -1069,6 +1069,13 @@ impl Bundle {
         Ok(format!("sha256:{}", hex::encode(hasher.finish())))
     }
 
+    /// A recorded interruption or invalidation rules out displaying scores,
+    /// even if their arithmetic is reproducible. Readers of saved files also
+    /// need to check the signature, evidence, score card and local verdict.
+    pub fn source_allows_scores(&self) -> bool {
+        self.run.state == RunState::Completed && self.verdict.state != ResultState::Invalid
+    }
+
     /// Result state a purely local bundle is entitled to claim.
     ///
     /// Never better than [`ResultState::SelfReported`], and only that once

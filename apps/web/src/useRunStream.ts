@@ -138,6 +138,7 @@ export interface RunView {
   agentRssMissing: boolean;
   total: number | null;
   categories: CategoryScore[];
+  /** A score.final event arrived, even if the verdict later withheld its figures. */
   scoresFinal: boolean;
   verdict: ResultState | null;
   bundleDigest: string | null;
@@ -381,9 +382,13 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
         log: log(state, event),
       };
 
-    case 'run.completed':
+    case 'run.completed': {
+      // A score.final event describes the arithmetic. The subsequent
+      // publication or validity decision can still fail.
+      const withhold = event.state !== 'completed' || event.verdict.state === 'invalid';
       return {
         ...base,
+        ...(withhold && { total: null, categories: [] }),
         state: event.state,
         verdict: event.verdict.state,
         liveMetrics: new Map(),
@@ -391,9 +396,13 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
         progress: 1,
         log: log(state, event),
       };
+    }
 
     case 'run.invalidated':
-      return { ...base, state: 'failed', verdict: event.verdict.state, liveMetrics: new Map(), currentModule: null };
+      return {
+        ...base, state: 'failed', verdict: event.verdict.state, liveMetrics: new Map(), currentModule: null,
+        total: null, categories: [],
+      };
 
     default:
       return base;

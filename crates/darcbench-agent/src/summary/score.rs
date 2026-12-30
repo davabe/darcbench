@@ -67,7 +67,7 @@ pub(crate) fn read<'a>(
     if expected_digest.is_some_and(|d| d != log.bundle_digest) {
         return Err(Error::Changed);
     }
-    if check.verdict.state == ResultState::Invalid || b.run.state != RunState::Completed {
+    if check.verdict.state == ResultState::Invalid || !b.source_allows_scores() {
         return Err(Error::Invalid);
     }
     let breakdown = ScoringModel::for_version(&b.scores.scoring_model)

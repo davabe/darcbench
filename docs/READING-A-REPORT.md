@@ -41,6 +41,19 @@ summary. A consistent recording of an invalid run also returns 3 and shows
 the local verdict with the scores withheld. Exit 0 can include a Partial
 or Custom result. Neither is eligible for ranking.
 
+### Why a score can disappear
+
+The agent can finish calculating a score before a cancellation, a failed
+save or the final validity decision. The dashboard removes those figures
+on an interrupted or invalid outcome. History, comparisons and newly
+generated HTML withhold them too. For older HTML, regenerate the report
+from the signed bundle. The original files stay unchanged.
+
+A signed JSON bundle or event log can therefore contain a numeric total
+even when no score should be used. Check the lifecycle state, recorded
+verdict and independent verification. Measurements from completed work
+can still help diagnose an interruption.
+
 ### Follow a score
 
 In the dashboard, open a saved recording and choose **Explain score**.

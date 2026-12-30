@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import type { AgentMeta, PreflightCompleted, ProfileInfo } from './types';
-import { metric, moduleCompleted, preflightCompleted, runCompleted, runCreated, sample, telemetry } from './test/events';
+import { category, metric, moduleCompleted, preflightCompleted, runCompleted, runCreated, sample, score, telemetry } from './test/events';
 import fallbackHtml from '../../../crates/darcbench-agent/ui/fallback.html?raw';
 import fallbackJs from '../../../crates/darcbench-agent/ui/fallback.js?raw';
 
@@ -226,6 +226,24 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
     ).map(([, init]) => JSON.parse(String(init?.body)));
     return plans;
   }
+
+  it.each(['cancelled', 'invalid', 'invalidated'] as const)('withdraws visible scores after %s', async (reason) => {
+    await setup({ active: true });
+    await waitFor(() => expect(streams.length).toBeGreaterThan(0));
+    const send = (event: { type: string }) => {
+      act(() => { stream.dispatchEvent(new MessageEvent(event.type, { data: JSON.stringify(event) })); });
+    };
+    send(score(0, true, [category('compute', 7531)], 8642));
+    await waitFor(() => expect(doc.body.textContent).toContain('8642'));
+    expect(doc.body.textContent).toContain('7531');
+    const event = runCompleted(1);
+    if (reason === 'cancelled') event.state = 'cancelled';
+    else event.verdict.state = 'invalid';
+    send(reason === 'invalidated' ? { ...event, type: 'run.invalidated' } : event);
+    await waitFor(() => expect(doc.body.textContent).toContain('Scores withheld.'));
+    expect(doc.body.textContent).not.toContain('8642');
+    expect(doc.body.textContent).not.toContain('7531');
+  });
 
   it('keeps missing CPU, memory and load separate from real zeroes', async () => {
     await setup({ active: true });

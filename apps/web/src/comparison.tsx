@@ -118,7 +118,7 @@ function pickerNames(runs: RunListEntry[]) {
 function pickerLabel(run: RunListEntry, name: string): string {
   const when = formatTimestamp(run.finished_at ?? run.created_at);
   const score =
-    run.total_score === null || run.total_score === undefined
+    run.state !== 'completed' || run.result_state === 'invalid' || run.total_score == null
       ? 'no score'
       : `${Math.round(run.total_score)}`;
   const state = (run.result_state ?? run.state).replace(/_/g, ' ');
@@ -213,10 +213,14 @@ function tally(metrics: MetricDelta[], comparable: boolean): ComparisonTally {
   };
 }
 
+function displayedTotal(run: ComparedRun) {
+  return run.result_state === 'invalid' ? null : run.total_score;
+}
+
 /** The tile describing the total score, when there is one to describe. */
 function TotalChangeTile({ comparison }: { comparison: RunComparison }) {
-  const baseline = comparison.baseline.total_score;
-  const candidate = comparison.candidate.total_score;
+  const baseline = displayedTotal(comparison.baseline);
+  const candidate = displayedTotal(comparison.candidate);
 
   // A total is missing whenever a run produced no score - an invalid run, or one
   // whose modules all failed. Saying so is the finding; printing a change
@@ -257,11 +261,12 @@ function TotalChangeTile({ comparison }: { comparison: RunComparison }) {
 }
 
 function RunTile({ role, run }: { role: string; run: ComparedRun }) {
+  const total = displayedTotal(run);
   const workload = run.workload_profile && run.workload_profile !== run.profile;
   return (
     <div className="tile">
       <div className="tile-label">{role}</div>
-      <div className="tile-value">{run.total_score === null ? '—' : Math.round(run.total_score)}</div>
+      <div className="tile-value">{total === null ? '—' : Math.round(total)}</div>
       <div className="muted">
         {run.profile}{workload && ` · ${run.workload_profile}`}
         {run.cycle_target_minutes != null && ` · ${run.cycle_target_minutes} min target`}
@@ -269,7 +274,7 @@ function RunTile({ role, run }: { role: string; run: ComparedRun }) {
       </div>
       <div className="muted">
         {run.scoring_model}{run.uncalibrated && ' · provisional'}
-        {run.total_score !== null && !run.total_is_standard && ' · nonstandard total'}
+        {total !== null && !run.total_is_standard && ' · nonstandard total'}
       </div>
       <div className="muted">Offline verdict · {run.result_state}</div>
       {run.agent_build_hash ? (

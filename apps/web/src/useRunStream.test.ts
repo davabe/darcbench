@@ -79,6 +79,25 @@ describe('the event fold', () => {
     expect(view.lastSeq).toBe(6);
   });
 
+  it('keeps readings but withdraws final arithmetic on interruption or invalidation', () => {
+    const state = fold([runCreated(0), moduleCompleted(1), score(2, true, [category('compute', 927)], 927)]);
+    const done = runCompleted(3);
+    const verdict = { ...done.verdict, state: 'invalid' as const };
+    for (const last of [
+      { ...done, state: 'cancelled' as const },
+      { ...done, state: 'failed' as const },
+      { ...done, verdict },
+      { ...done, type: 'run.invalidated' as const, verdict },
+    ]) {
+      const final = fold([last], state);
+      expect(final.total).toBeNull();
+      expect(final.categories).toEqual([]);
+      expect(final.scoresFinal).toBe(true);
+      expect(final.results).toBe(state.results);
+      expect(state.total).toBe(927);
+    }
+  });
+
   // The reconnect guarantee: EventSource resends from Last-Event-ID, and a
   // tail delivered twice must not count twice.
   it('ignores events it has already folded', () => {

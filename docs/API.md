@@ -240,6 +240,14 @@ The dashboard keeps the current page and up to two selected summaries so
 the two runs can come from different pages. Opening a recording or
 comparing results rechecks the underlying evidence.
 
+Treat `score.final` as the arithmetic step. Wait for the terminal state
+and verdict before displaying the result. A later cancellation, failed
+publication or invalidation can withdraw those figures. The active and
+saved summaries and each comparison side withhold `total_score` for an
+interrupted or invalid run. Treat a missing value or `null` as unavailable.
+The original signed score card and stream remain available for audit
+when their files were successfully published.
+
 ### `POST /api/v1/runs/{run_id}/cancel` — mutating
 
 Cooperative. The run reaches `cancelled` and still produces a bundle, marked

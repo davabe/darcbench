@@ -1341,7 +1341,7 @@ impl RunHandle {
             .map(|b| {
                 (
                     Some(b.run.finished_at),
-                    b.scores.total,
+                    b.scores.total.filter(|_| b.source_allows_scores()),
                     Some(b.verdict.state),
                 )
             })

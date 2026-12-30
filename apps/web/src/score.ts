@@ -213,13 +213,18 @@ function validGroups(d: Breakdown, data: SavedReview) {
     && d.total === Math.min(d.uncapped_total, cap.limit) && cap.applied === (d.total < d.uncapped_total - 1e-9);
 }
 
+export function canShowScore(data: SavedReview) {
+  return data.state === 'completed' && data.recorded_verdict !== 'invalid'
+    && data.local_verdict !== 'invalid' && data.score_reproduced;
+}
+
 function matches(doc: Response, data: SavedReview) {
   const d = doc.breakdown;
   const direct = data.scoring_model === 'dbs/0.3.0-dev';
   return doc.schema === 'darcbench.score-breakdown/1' && doc.run_id === data.run_id
     && doc.events === data.events && doc.bundle_digest === data.bundle_digest
-    && doc.state === 'completed' && data.state === 'completed' && doc.profile === data.profile
-    && doc.local_verdict !== 'invalid' && doc.local_verdict === data.local_verdict && data.score_reproduced
+    && doc.state === 'completed' && canShowScore(data) && doc.profile === data.profile
+    && doc.local_verdict === data.local_verdict
     && doc.telemetry_recomputed === data.telemetry_recomputed
     && doc.evidence.sampled_metrics === data.evidence.sampled_metrics
     && doc.evidence.summary_only_metrics === data.evidence.summary_only_metrics

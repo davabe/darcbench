@@ -475,6 +475,17 @@ describe('a comparison', () => {
     expect(screen.getByText('storage.mixed/fsync.p99')).toBeTruthy();
   });
 
+  it('hides cached invalid totals from the picker, comparison and total change', async () => {
+    await renderWithHistory(HISTORY.map(row => ({ ...row, result_state: 'invalid', total_score: 12345 })));
+    expect(screen.queryAllByRole('option').some(o => o.textContent?.includes('12345'))).toBe(false);
+    compare.mockResolvedValueOnce(comparison({
+      baseline: { ...comparison().baseline, total_score: 12345, result_state: 'invalid' },
+    }));
+    fireEvent.click(screen.getByRole('button', { name: 'Compare' }));
+    await screen.findByText(/no positive total score/);
+    expect(screen.queryByText('12345')).toBeNull();
+  });
+
   it('gives no total change when a run has no score', async () => {
     await compareWith(
       comparison({ baseline: { ...comparison().baseline, total_score: null } }),

@@ -4,7 +4,7 @@ import { DiagnosticTable } from './DiagnosticTable';
 import { formatMeasurements } from './format';
 import { SamplesDialog } from './SamplesDialog';
 import type { SavedReview } from './review';
-import { applications, readScore, type Breakdown, type ScoreGroup, type ScoreMetric } from './score';
+import { applications, canShowScore, readScore, type Breakdown, type ScoreGroup, type ScoreMetric } from './score';
 import type { MetricRow } from './useRunStream';
 
 function pct(value: number) {
@@ -195,7 +195,9 @@ function LoadScore({ review }: { review: SavedReview }) {
 export function ScorePanel({ review }: { review: SavedReview }) {
   const [open, show] = useState(false);
   const id = useId();
-  if (review.state !== 'completed' || review.local_verdict === 'invalid') return null;
+  if (!canShowScore(review)) {
+    return <p className="banner banner-error">Scores withheld. Measurements are for diagnosis only.</p>;
+  }
   return (
     <div className="saved-score">
       <button type="button" aria-controls={id} aria-expanded={open} onClick={() => show(!open)}>

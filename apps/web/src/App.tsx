@@ -384,16 +384,19 @@ function Dashboard() {
         <RiskPanel check={view.preflight} heading={`Run preflight · ${view.profile ?? view.runId}`} />
       )}
 
-      <ScoreBoard
-        total={view.total}
-        categories={view.categories}
-        provisional={!view.scoresFinal}
-        verdict={view.verdict}
-        // While this is true the scoreboard animates nothing: the machine
-        // under the page is being measured, and the reveal is saved for the
-        // moment it goes idle again.
-        runActive={running}
-      />
+      {finished && (view.state !== 'completed' || view.verdict === 'invalid') ? (
+        <p className="banner banner-error" role="status">
+          Scores withheld. Measurements are for diagnosis only.
+        </p>
+      ) : (
+        <ScoreBoard
+          total={view.total}
+          categories={view.categories}
+          provisional={!view.scoresFinal}
+          verdict={view.verdict}
+          runActive={running}
+        />
+      )}
 
       {/* Immediately under the scores it decomposes, and above the live
           telemetry: the shape of the machine is a conclusion about the run,

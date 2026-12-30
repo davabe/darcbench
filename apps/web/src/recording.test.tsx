@@ -257,10 +257,15 @@ describe('checked score inputs', () => {
     expect(screen.queryByText(/Uncalibrated · DARC-REF-1/)).toBeNull();
   });
 
-  it('hides the action on a recording with an invalid verdict', async () => {
-    request.mockResolvedValueOnce(response({ ...saved(), local_verdict: 'invalid' }));
+  it.each(['local_verdict', 'recorded_verdict'] as const)('withholds scores on an invalid %s', async field => {
+    const data = saved();
+    data[field] = 'invalid';
+    const last = data.milestones.at(-1);
+    if (last?.type === 'run.completed') last.verdict = { ...last.verdict, state: data.recorded_verdict };
+    request.mockResolvedValueOnce(response(data));
     render(<App />);
     await screen.findByText('Raw measurements');
+    expect(screen.getByText(/Scores withheld/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Explain score' })).toBeNull();
     expect(screen.queryByRole('link', { name: 'Printable score sheet' })).toBeNull();
   });

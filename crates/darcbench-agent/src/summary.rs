@@ -4,7 +4,7 @@
 
 use crate::{artifacts, cli::noteln};
 use anyhow::{Context, Result};
-use darcbench_protocol::{ResultState, RunState};
+use darcbench_protocol::ResultState;
 use darcbench_report::{
     event_log::VerifiedSummary, performance_diagnostics, score_notes, AuthenticatedBundle, Bundle,
     EvidenceCounts, PerformanceDiagnostics,
@@ -136,7 +136,7 @@ fn review(
         return Ok(3);
     }
     let verdict = check.verdict.state;
-    let invalid = verdict == ResultState::Invalid || b.run.state != RunState::Completed;
+    let invalid = verdict == ResultState::Invalid || !b.source_allows_scores();
     if matches!(view, View::Timeline { json: true }) {
         crate::write_json_line(
             out,

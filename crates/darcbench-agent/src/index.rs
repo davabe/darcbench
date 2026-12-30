@@ -652,6 +652,7 @@ impl RunIndex {
             |window| window.cycle,
         );
         let progress = crate::runner::cycle_progress(&bundle.modules, modules.len(), cycle);
+        let display_scores = bundle.source_allows_scores() && result_state != ResultState::Invalid;
         transaction.execute(
             "INSERT OR REPLACE INTO runs (
                  run_id, profile, run_state, result_state, started_at, finished_at, duration_ms,
@@ -669,8 +670,8 @@ impl RunIndex {
                 bundle.run.started_at.to_rfc3339(),
                 bundle.run.finished_at.to_rfc3339(),
                 bundle.run.duration_ms,
-                bundle.scores.total,
-                bundle.scores.total_is_standard,
+                bundle.scores.total.filter(|_| display_scores),
+                display_scores && bundle.scores.total_is_standard,
                 bundle.scores.scoring_model,
                 bundle.scores.uncalibrated,
                 bundle.meta.agent_version,
@@ -1586,6 +1587,11 @@ fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedRun> {
             })
     };
     let modules: String = row.get(12)?;
+    // Existing v7 caches may contain arithmetically correct totals from
+    // interrupted runs. Apply the same rule when reading those rows.
+    let run_state: String = row.get(13)?;
+    let result_state = result_state_from_key(&row.get::<_, String>(2)?);
+    let display_scores = run_state == "Completed" && result_state != ResultState::Invalid;
     Ok(IndexedRun {
         run_id,
         profile: row.get(1)?,
@@ -1593,15 +1599,15 @@ fn row_to_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<IndexedRun> {
         cycle_target_minutes: row.get(16)?,
         build_profile: row.get(17)?,
         uncalibrated: row.get(18)?,
-        run_state: row.get(13)?,
+        run_state,
         stopped_because: row.get(14)?,
-        result_state: result_state_from_key(&row.get::<_, String>(2)?),
+        result_state,
         started_at: timestamp(19)?,
         finished_at: timestamp(3)?,
         progress: row.get(20)?,
         duration_ms: row.get::<_, i64>(4)?.max(0) as u64,
-        total_score: row.get(5)?,
-        total_is_standard: row.get(6)?,
+        total_score: row.get::<_, Option<f64>>(5)?.filter(|_| display_scores),
+        total_is_standard: display_scores && row.get(6)?,
         scoring_model: row.get(7)?,
         agent_version: row.get(8)?,
         agent_build_hash: None,
@@ -2227,6 +2233,62 @@ mod tests {
             .compare(a.run.run_id.as_str(), b.run.run_id.as_str())
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn invalid_totals_are_hidden_on_insert_and_when_reading_existing_history() {
+        let mut b = bundle(Some(123.0), ResultState::Partial, vec![]);
+        b.scores.total_is_standard = true;
+        for (lifecycle, recorded, checked, shown) in [
+            (
+                RunState::Completed,
+                ResultState::Partial,
+                ResultState::Partial,
+                true,
+            ),
+            (
+                RunState::Cancelled,
+                ResultState::Partial,
+                ResultState::Partial,
+                false,
+            ),
+            (
+                RunState::Failed,
+                ResultState::Invalid,
+                ResultState::Invalid,
+                false,
+            ),
+            (
+                RunState::Completed,
+                ResultState::Invalid,
+                ResultState::Partial,
+                false,
+            ),
+            (
+                RunState::Completed,
+                ResultState::Partial,
+                ResultState::Invalid,
+                false,
+            ),
+        ] {
+            let index = RunIndex::in_memory().unwrap();
+            b.verdict.state = recorded;
+            b.run.state = lifecycle;
+            index.record_as(&b, None, checked).unwrap();
+            let row = index.get(b.run.run_id.as_str()).unwrap().unwrap();
+            assert_eq!(row.total_score, shown.then_some(123.0));
+            assert_eq!(row.total_is_standard, shown);
+            if checked == recorded {
+                index
+                    .connection()
+                    .unwrap()
+                    .execute("UPDATE runs SET total_score=456, total_is_standard=1", [])
+                    .unwrap();
+                let cached = index.list(1).unwrap().remove(0);
+                assert_eq!(cached.total_score, shown.then_some(456.0));
+                assert_eq!(cached.total_is_standard, shown);
+            }
+        }
     }
 
     #[test]
@@ -3571,11 +3633,13 @@ mod tests {
         crate::config::prepare_state_dir(&root).unwrap();
         crate::config::ensure_private_directory(&runs).unwrap();
 
-        let first = bundle(
+        let key = AgentKey::generate().unwrap();
+        let mut first = bundle(
             Some(100.0),
             ResultState::Local,
             vec![metric("single", 1.0, Direction::HigherIsBetter)],
         );
+        first.sign(&key).unwrap();
         let dir = runs.join(first.run.run_id.as_str());
         crate::config::create_private_directory(&dir).unwrap();
         let path = dir.join("bundle.json");
@@ -3600,6 +3664,7 @@ mod tests {
             vec![metric("single", 2.0, Direction::HigherIsBetter)],
         );
         replaced.run.run_id = first.run.run_id.clone();
+        replaced.sign(&key).unwrap();
         // Written until its identity actually differs. Size alone would do
         // here, but a same-size edit within one mtime tick is exactly the case
         // a naive check misses, so the test does not rely on the timing.
@@ -3611,7 +3676,13 @@ mod tests {
             "the replaced bundle was not noticed: the row still claims to be current"
         );
         let row = &index.list(10).unwrap()[0];
-        assert_eq!(row.total_score, Some(999.0), "the stale score survived");
+        assert_eq!(row.result_state, ResultState::Invalid);
+        assert_eq!(row.bundle_digest, replaced.digest().unwrap());
+        assert!(
+            row.total_score.is_none(),
+            "an invalid total remained visible"
+        );
+        assert!(!row.total_is_standard);
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -366,7 +366,12 @@
         break;
 
       case "run.completed":
-        setState(event.state, event.state === "completed" ? "ok" : "bad");
+        if (event.state !== "completed" || event.verdict.state === "invalid") {
+          withholdScores();
+          setState(event.state, "bad");
+        } else {
+          setState(event.state, "ok");
+        }
         log("run.completed",
           event.state + " · verdict " + event.verdict.state +
           " · " + event.modules_completed + " completed, " + event.modules_failed + " failed");
@@ -377,6 +382,7 @@
         break;
 
       case "run.invalidated":
+        withholdScores();
         setState("invalidated", "bad");
         finish();
         break;
@@ -456,6 +462,11 @@
           });
         body.appendChild(row);
       });
+  }
+
+  function withholdScores() {
+    setText("s-total", "—");
+    setText("s-categories", "Scores withheld. Measurements are for diagnosis only.");
   }
 
   function renderScores(event) {

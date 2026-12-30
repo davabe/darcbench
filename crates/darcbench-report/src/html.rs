@@ -120,14 +120,17 @@ fn render_checked(bundle: &Bundle, checked: crate::ValidationOutcome) -> String 
         finished = escape(&bundle.run.finished_at.to_rfc3339()),
     ));
 
-    // --- calibration banner ------------------------------------------------
-    if checked.verdict.state == ResultState::Invalid {
+    let show_scores = bundle.source_allows_scores()
+        && checked.verdict.state != ResultState::Invalid
+        && checked.signature_valid == Some(true)
+        && checked.recomputation_matched == Some(true);
+    if !show_scores {
         html.push_str(
-            r#"<div class="banner warn-banner"><strong>Invalid result.</strong>
-            The figures below are retained for inspection only. See the local verification findings.</div>"#,
+            r#"<div class="banner warn-banner"><strong>Invalid result. Scores withheld.</strong>
+            Retain the measurements for diagnosis only. Check both verdicts and the local verification findings.</div>"#,
         );
     }
-    if bundle.scores.uncalibrated {
+    if show_scores && bundle.scores.uncalibrated {
         html.push_str(&format!(
             r#"<div class="banner">
   <strong>Provisional scores.</strong> The DARCBench scoring model
@@ -170,95 +173,18 @@ fn render_checked(bundle: &Bundle, checked: crate::ValidationOutcome) -> String 
         html.push_str("</ul></div>");
     }
 
-    // --- score summary -----------------------------------------------------
-    html.push_str(&format!(
-        r#"<section class="scores">
-  <div class="total {tclass}">
-    <div class="label">DARCBench Total Score</div>
-    <div class="value">{total}</div>
-    <div class="note">{tnote}</div>
-  </div>
-  <div class="grid">"#,
-        tclass = state_class(checked.verdict.state),
-        total = fmt_score(bundle.scores.total),
-        tnote = score_notes::coverage(&bundle.scores),
-    ));
-
-    for category in &bundle.scores.categories {
-        // The basket, not just the count. Two runs can compute the same-named
-        // category from different workloads - Web with and without PHP is the
-        // live case - and a reader comparing two reports needs to see which
-        // ones, or the comparison is between two different questions.
-        let basket = if category.modules.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "<div class=\"note\">from {}</div>",
-                escape(&category.modules.join(", "))
-            )
-        };
-        html.push_str(&format!(
-            r#"<div class="card"><div class="label">{label}</div><div class="value">{score}</div>
-               <div class="note">{n} metric(s) &middot; {weights}</div>{basket}</div>"#,
-            label = escape(&category.label),
-            score = fmt_score(Some(category.score)),
-            n = category.metric_count,
-            weights = score_notes::weight(&bundle.scores, category),
-        ));
-    }
-    for (key, value) in &bundle.scores.facets {
-        html.push_str(&format!(
-            r#"<div class="card"><div class="label">{label}</div><div class="value">{score}</div>
-               <div class="note">derived facet</div></div>"#,
-            label = escape(&key.replace('_', " ")),
-            score = fmt_score(Some(*value)),
-        ));
-    }
-    html.push_str(&format!(
-        r#"<div class="card"><div class="label">Stability Score</div><div class="value">{stab}</div>
-           <div class="note">{note}</div></div>"#,
-        stab = fmt_score(
-            bundle
-                .scores
-                .median_cv
-                .map(|_| bundle.scores.stability_score)
-        ),
-        note = score_notes::stability(&bundle.scores),
-    ));
     let diagnostics = (checked.evidence.is_ok()
         && (!bundle.modules.is_empty() || !bundle.run.modules.is_empty()))
     .then(|| crate::performance_diagnostics(bundle));
     let sustained = bundle.scores.sustained.as_ref().filter(|_| {
-        checked.recomputation_matched == Some(true)
+        show_scores
             && diagnostics
                 .as_ref()
                 .is_some_and(|d| d.aggregate_retention.is_some())
     });
-    if let Some(sustained) = sustained {
-        html.push_str(&format!(
-            r#"<div class="card"><div class="label">Sustained Performance Score</div>
-               <div class="value">{score}</div>
-               <div class="note">Window retention {kept:.0}% across {cycles} complete cycles</div></div>"#,
-            score = fmt_score(Some(sustained.score)),
-            kept = sustained.retention * 100.0,
-            cycles = sustained.cycles,
-        ));
+    if show_scores {
+        render_score_cards(&mut html, bundle, checked.verdict.state, sustained);
     }
-    html.push_str("</div>");
-    if let Some(note) = score_notes::withheld(&bundle.scores) {
-        html.push_str(&format!(r#"<p class="note">{}</p>"#, escape(&note)));
-    }
-    if bundle.scores.total.is_some() {
-        html.push_str(
-            "<p class=\"note\">Mean weights describe the geometric mean before stability and
-             the weak-link cap. Facets carry no extra weight. Category coverage does not
-             establish that every planned module completed.</p>",
-        );
-        if !bundle.scores.weak_link_applied {
-            html.push_str("<p class=\"note\">No weak-link reduction recorded.</p>");
-        }
-    }
-    html.push_str("</section>");
 
     if let Some(report) = diagnostics
         .as_ref()
@@ -354,7 +280,7 @@ fn render_checked(bundle: &Bundle, checked: crate::ValidationOutcome) -> String 
         render_diagnostics(&mut html, &report);
     }
 
-    if bundle.scores.weak_link_applied {
+    if show_scores && bundle.scores.weak_link_applied {
         html.push_str(&format!(
             r#"<div class="banner warn-banner"><strong>Weak-link cap applied.</strong>
             The aggregate after stability was {uncapped}. The model limited it to {capped},
@@ -790,6 +716,94 @@ fn render_checked(bundle: &Bundle, checked: crate::ValidationOutcome) -> String 
 
     html.push_str(FOOT);
     html
+}
+
+fn render_score_cards(
+    html: &mut String,
+    bundle: &Bundle,
+    state: ResultState,
+    sustained: Option<&darcbench_scoring::SustainedOutcome>,
+) {
+    // --- score summary -----------------------------------------------------
+    html.push_str(&format!(
+        r#"<section class="scores">
+  <div class="total {tclass}">
+    <div class="label">DARCBench Total Score</div>
+    <div class="value">{total}</div>
+    <div class="note">{tnote}</div>
+  </div>
+  <div class="grid">"#,
+        tclass = state_class(state),
+        total = fmt_score(bundle.scores.total),
+        tnote = score_notes::coverage(&bundle.scores),
+    ));
+
+    for category in &bundle.scores.categories {
+        // The basket, not just the count. Two runs can compute the same-named
+        // category from different workloads - Web with and without PHP is the
+        // live case - and a reader comparing two reports needs to see which
+        // ones, or the comparison is between two different questions.
+        let basket = if category.modules.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<div class=\"note\">from {}</div>",
+                escape(&category.modules.join(", "))
+            )
+        };
+        html.push_str(&format!(
+            r#"<div class="card"><div class="label">{label}</div><div class="value">{score}</div>
+               <div class="note">{n} metric(s) &middot; {weights}</div>{basket}</div>"#,
+            label = escape(&category.label),
+            score = fmt_score(Some(category.score)),
+            n = category.metric_count,
+            weights = score_notes::weight(&bundle.scores, category),
+        ));
+    }
+    for (key, value) in &bundle.scores.facets {
+        html.push_str(&format!(
+            r#"<div class="card"><div class="label">{label}</div><div class="value">{score}</div>
+               <div class="note">derived facet</div></div>"#,
+            label = escape(&key.replace('_', " ")),
+            score = fmt_score(Some(*value)),
+        ));
+    }
+    html.push_str(&format!(
+        r#"<div class="card"><div class="label">Stability Score</div><div class="value">{stab}</div>
+           <div class="note">{note}</div></div>"#,
+        stab = fmt_score(
+            bundle
+                .scores
+                .median_cv
+                .map(|_| bundle.scores.stability_score)
+        ),
+        note = score_notes::stability(&bundle.scores),
+    ));
+    if let Some(sustained) = sustained {
+        html.push_str(&format!(
+            r#"<div class="card"><div class="label">Sustained Performance Score</div>
+               <div class="value">{score}</div>
+               <div class="note">Window retention {kept:.0}% across {cycles} complete cycles</div></div>"#,
+            score = fmt_score(Some(sustained.score)),
+            kept = sustained.retention * 100.0,
+            cycles = sustained.cycles,
+        ));
+    }
+    html.push_str("</div>");
+    if let Some(note) = score_notes::withheld(&bundle.scores) {
+        html.push_str(&format!(r#"<p class="note">{}</p>"#, escape(&note)));
+    }
+    if bundle.scores.total.is_some() {
+        html.push_str(
+            "<p class=\"note\">Mean weights describe the geometric mean before stability and
+             the weak-link cap. Facets carry no extra weight. Category coverage does not
+             establish that every planned module completed.</p>",
+        );
+        if !bundle.scores.weak_link_applied {
+            html.push_str("<p class=\"note\">No weak-link reduction recorded.</p>");
+        }
+    }
+    html.push_str("</section>");
 }
 
 fn render_web_capacity(html: &mut String, report: &crate::PerformanceDiagnostics) {
@@ -1815,7 +1829,7 @@ mod tests {
     }
 
     #[test]
-    fn elapsed_budget_and_escaped_limits_precede_the_score() {
+    fn elapsed_budget_and_escaped_limits_precede_verification_even_without_scores() {
         let mut b = bundle();
         b.run.duration_ms = 168_447;
         b.run.profile = darcbench_protocol::Profile::Custom;
@@ -1824,7 +1838,8 @@ mod tests {
         b.run.guards_not_enforced = vec!["<script>disabled</script>".into()];
         b.run.stopped_because = Some("A & B".into());
         let html = render(&b);
-        let (before, after) = html.split_once("<section class=\"scores\">").unwrap();
+        let (before, after) = html.split_once("<h2>Local verification").unwrap();
+        assert!(before.contains("Scores withheld"));
         for s in [
             "Workload</span> endurance",
             "Elapsed</span> 168.447 s",
@@ -1856,7 +1871,7 @@ mod tests {
 
     #[test]
     fn uncalibrated_status_is_stated_prominently() {
-        let html = render(&bundle());
+        let html = render(&historical());
         assert!(html.contains("Provisional scores"));
         assert!(html.contains("has not yet been calibrated"));
     }
@@ -1920,7 +1935,8 @@ mod tests {
         assert!(!render(&bundle).contains("Insufficient evidence to score"));
         bundle.scores = darcbench_scoring::ScoringModel::current()
             .score_run(bundle.run.profile, &bundle.modules);
-        let html = render(&bundle);
+        let mut html = String::new();
+        render_score_cards(&mut html, &bundle, ResultState::Partial, None);
         assert!(html.contains("Insufficient evidence to score WordPress Hosting"));
         assert!(html.contains("non-standard total"));
         assert!(html.contains("Diagnostic only · excluded from Total"));
@@ -1950,6 +1966,11 @@ mod tests {
 
     #[test]
     fn missing_variance_is_distinct_from_a_real_cv_at_the_midpoint() {
+        let render = |bundle: &Bundle| {
+            let mut html = String::new();
+            render_score_cards(&mut html, bundle, ResultState::Partial, None);
+            html
+        };
         let mut b = bundle();
         let empty = render(&b);
         assert!(empty.contains("No stability estimate"));
@@ -2263,6 +2284,41 @@ mod tests {
         assert!(html.contains("modules[0].metrics[0].samples"));
         assert!(html.contains("&middot; invalid &middot;"));
         assert!(html.contains("The bundle records Partial"));
+        assert!(html.contains("Scores withheld"));
+        assert!(!html.contains("DARCBench Total Score"));
+    }
+
+    #[test]
+    fn even_reproducible_scores_are_withheld_on_cancelled_or_invalid_recordings() {
+        let key = crate::AgentKey::generate().unwrap();
+        for (state, verdict) in [
+            (RunState::Cancelled, ResultState::Partial),
+            (RunState::Failed, ResultState::Invalid),
+            (RunState::Completed, ResultState::Invalid),
+        ] {
+            let mut b = historical();
+            b.run.state = state;
+            b.verdict.state = verdict;
+            b.sign(&key).unwrap();
+            let check = crate::verify_offline(&b);
+            assert_eq!(check.signature_valid, Some(true));
+            assert_eq!(check.recomputation_matched, Some(true));
+            assert!(b.scores.total.is_some());
+            let html = render(&b);
+            for keep in ["Scores withheld", "Raw measurements", "Local verification"] {
+                assert!(html.contains(keep), "{state:?} missing {keep}");
+            }
+            for hidden in [
+                "DARCBench Total Score",
+                "Stability Score",
+                "Sustained Performance Score",
+                "Provisional scores.",
+                "Weak-link cap applied.",
+                "derived facet",
+            ] {
+                assert!(!html.contains(hidden), "{state:?} showed {hidden}");
+            }
+        }
     }
 
     #[test]
@@ -2336,6 +2392,7 @@ mod tests {
                 ..Default::default()
             },
         });
+        b.sign(&crate::AgentKey::generate().unwrap()).unwrap();
         let html = render(&b);
 
         assert!(

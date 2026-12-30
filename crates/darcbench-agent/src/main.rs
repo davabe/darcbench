@@ -930,9 +930,7 @@ fn write_run_outcome(out: &mut impl Write, bundle: &darcbench_report::Bundle) ->
             reason.replace(char::is_control, " ")
         )?;
     }
-    if bundle.run.state != RunState::Completed
-        || bundle.verdict.state == darcbench_protocol::ResultState::Invalid
-    {
+    if !bundle.source_allows_scores() {
         return writeln!(out, "  Scores withheld for an incomplete or invalid run.");
     }
     write_score_summary(out, &bundle.scores)

@@ -1752,10 +1752,13 @@ for _ in $(seq 1 200); do
   sleep 0.25
 done
 check "cancellation reaches a terminal state" "$STATE_NOW" "cancelled"
+curl -q -fsS -H "@$STATE/auth" "$B/api/v1/runs/$RID" > "$STATE/after-cancel.json"
 pycheck "the signed cancellation preserves every started attempt" "
 import json
 base='$DARCBENCH_HOME/runs/$RID/'
 b=json.load(open(base+'bundle.json'))
+live=json.load(open('$STATE/after-cancel.json'))['summary']
+assert live['state']=='cancelled' and live['result_state']=='invalid' and live.get('total_score') is None
 events=[json.loads(line) for line in open(base+'events.ndjson')]
 assert b['run']['state']=='cancelled' and b['verdict']['state']=='invalid'
 assert b['signature']['algorithm']=='ed25519'
@@ -1785,6 +1788,10 @@ assert p.returncode==3
 t=p.stdout.decode()
 assert 'Cancelled' in t and 'Invalid' in t and 'Scores withheld' in t and 'signature OK' in t
 assert 'Total' not in t and 'Categories' not in t and 'Stability' not in t
+html=subprocess.check_output([os.environ['DARCBENCH_BIN'],'report','$RID','--html'],timeout=60)
+assert html.rstrip()==open('$DARCBENCH_HOME/runs/$RID/report.html','rb').read().rstrip()
+assert b'Scores withheld' in html and b'Local verification' in html
+assert all(key not in html for key in [b'DARCBench Total Score',b'Stability Score',b'Weak-link cap applied'])
 cmd=[os.environ['DARCBENCH_BIN'],'report','$RID','--timeline']
 text,raw=[subprocess.run(cmd+args,capture_output=True,timeout=60) for args in ([],['--json'])]
 assert text.returncode==raw.returncode==3
