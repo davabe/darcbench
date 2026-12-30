@@ -2,6 +2,7 @@ import { render, screen, within } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 
 import { CycleDriftPanel } from './cycleDrift';
+import { cycleResult } from './measurements';
 import { metric, moduleCompleted } from './test/events';
 import type { Metric, ModuleResult } from './types';
 
@@ -24,7 +25,7 @@ describe('CycleDriftPanel', () => {
       cpu(2, 100), { ...memory(2, 100), status: 'degraded' as const },
       cpu(11, 200), { ...memory(11, 1), status: 'cancelled' as const },
     ];
-    render(<CycleDriftPanel results={results} incomplete={false} />);
+    render(<CycleDriftPanel results={results.map(cycleResult)} incomplete={false} />);
 
     const panel = screen.getByRole('region', { name: 'Cycle drift' });
     expect(panel.textContent).toContain('2 to 10');
@@ -42,7 +43,7 @@ describe('CycleDriftPanel', () => {
       pass(0, [metric('near', 100), metric('gain', 120), latency(10)]),
       pass(1, [metric('near', 100.001), metric('gain', 150), last]),
     ];
-    render(<CycleDriftPanel results={results} incomplete={false} />);
+    render(<CycleDriftPanel results={results.map(cycleResult)} incomplete={false} />);
 
     const terms = screen.getAllByRole('term');
     expect(terms.map(t => t.querySelector('code')?.textContent)).toEqual([
@@ -73,7 +74,7 @@ describe('CycleDriftPanel', () => {
     const results = [
       pass(0, measurements()), pass(1, middle), pass(2, last.filter(m => m.key !== 'absent')),
     ];
-    render(<CycleDriftPanel results={results} incomplete={false} />);
+    render(<CycleDriftPanel results={results.map(cycleResult)} incomplete={false} />);
 
     expect(screen.getByRole('term').textContent).toContain('cpu.mixed/steady');
     expect(screen.getByText('8 unavailable')).toBeTruthy();
@@ -81,12 +82,15 @@ describe('CycleDriftPanel', () => {
     expect(screen.queryByText(/NaN|Infinity/)).toBeNull();
   });
 
-  it.each(['version', 'settings', 'duplicate'])('rejects a module with a conflicting %s in any cycle', (conflict) => {
+  it.each(['version', 'settings', 'memory plan', 'cache', 'storage', 'duplicate'])('rejects a module with a conflicting %s in any cycle', (conflict) => {
     const results = [0, 1, 2].map(c => pass(c, [metric('rate', 100)]));
     if (conflict === 'version') results[1]!.module.version = '2.0.0';
     if (conflict === 'settings') results[1]!.context = { threads: 4 };
+    if (conflict === 'memory plan') results[1]!.context = { plan: { cache_bytes: 8192 } };
+    if (conflict === 'cache') results[1]!.context = { cache_domains: [{ shared_by: 2 }] };
+    if (conflict === 'storage') results[1]!.context = { plan: { direct_io: false } };
     if (conflict === 'duplicate') results.push(pass(1, [metric('rate', 100)]));
-    render(<CycleDriftPanel results={results} incomplete={false} />);
+    render(<CycleDriftPanel results={results.map(cycleResult)} incomplete={false} />);
     expect(screen.getByText('1 unavailable')).toBeTruthy();
     expect(screen.queryByText('no change')).toBeNull();
   });
@@ -94,11 +98,11 @@ describe('CycleDriftPanel', () => {
   it('omits comparisons for a single pass, an incomplete second cycle or a stream gap', () => {
     const early = pass(0, [metric('rate', 100)]);
     const late = pass(1, [metric('rate', 90)]);
-    const { container, rerender } = render(<CycleDriftPanel results={[early]} incomplete={false} />);
+    const { container, rerender } = render(<CycleDriftPanel results={[early].map(cycleResult)} incomplete={false} />);
     expect(container.childElementCount).toBe(0);
-    rerender(<CycleDriftPanel results={[early, pass(0, [], 'memory.bandwidth'), late]} incomplete={false} />);
+    rerender(<CycleDriftPanel results={[early, pass(0, [], 'memory.bandwidth'), late].map(cycleResult)} incomplete={false} />);
     expect(container.childElementCount).toBe(0);
-    rerender(<CycleDriftPanel results={[early, late]} incomplete />);
+    rerender(<CycleDriftPanel results={[early, late].map(cycleResult)} incomplete />);
     expect(container.childElementCount).toBe(0);
   });
 });

@@ -13,10 +13,8 @@ describe('MetricTable', () => {
 
   it('preserves the ordering of a narrow median interval across a scale change', () => {
     const m = metric('probe', 1.00001);
-    render(<MetricTable metrics={[{
-      ...m, module: 'clock', cycle: 0,
-      summary: { ...m.summary, min: 0.99999, max: 1.00002, ci95: [0.99999, 1.00002] },
-    }]} />);
+    m.summary = { ...m.summary, min: 0.99999, max: 1.00002, ci95: [0.99999, 1.00002] };
+    render(<MetricTable metrics={[{ ...m, module: 'clock', cycle: 0 }]} />);
     expect(screen.getByText('1.00001')).toBeTruthy();
     expect(screen.getByText('0.99999 – 1.00002')).toBeTruthy();
   });

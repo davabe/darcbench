@@ -32,6 +32,29 @@ function fold(events: DarcEvent[], from: RunView = reduceRunView(initialRunView,
 }
 
 describe('the event fold', () => {
+  it('retains the measured estimates and comparison settings without keeping raw traces', () => {
+    const wire = moduleCompleted(0);
+    const metric = wire.result.metrics[0]!;
+    const estimate = { ...metric.summary, ci95: [81, 103] as [number, number] };
+    const reading = { ...metric, summary: estimate, samples: [{ value: 123 }], detail: 'raw measurements' };
+    wire.result.metrics = [reading];
+    wire.result.context = {
+      threads: 8, plan: { l2_bytes: 123456, scratch: 'fixture data' },
+      calibration_probes: { iterations: [123] },
+    };
+    const view = fold([wire]);
+    const result = view.results[0]!;
+    expect(result.metrics).toEqual([{
+      key: metric.key, direction: metric.direction, unit: metric.unit, value: metric.value,
+      summary: { n: estimate.n, cv: estimate.cv, ci95: estimate.ci95 },
+    }]);
+    expect(result.settings).toContain('123456');
+    expect(result).not.toHaveProperty('context');
+    expect(result.settings).not.toContain('fixture data');
+    expect(wire.result.metrics[0]).toBe(reading);
+    expect(wire.result.context).toHaveProperty('calibration_probes');
+  });
+
   it('follows a run from creation to its verdict', () => {
     const view = fold([
       runCreated(0),

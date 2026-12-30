@@ -19,13 +19,12 @@
 
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { api } from './api';
+import { cycleResult, type CycleResult, type Measurement } from './measurements';
 import { EVENT_KINDS, PROTOCOL_VERSION } from './types';
 import type {
   CategoryScore,
   CoreCoverage,
   DarcEvent,
-  Metric,
-  ModuleResult,
   PreflightCompleted,
   ResultState,
   RunState,
@@ -81,7 +80,7 @@ export interface MetricRow {
   key: string;
   value: number;
   unit: string;
-  summary?: Metric['summary'];
+  summary?: Measurement['summary'];
 }
 
 export function metricId(row: MetricRow): string {
@@ -98,8 +97,8 @@ export interface CycleWindow {
 
 // Retain all results for drift and review, but only expand two measured
 // cycles into table rows. A missing cycle or an empty result takes no slot.
-function indexMeasurements(results: ModuleResult[]) {
-  const byCycle = new Map<number, ModuleResult[]>();
+function indexMeasurements(results: CycleResult[]) {
+  const byCycle = new Map<number, CycleResult[]>();
   for (const result of results) {
     if (!result.metrics.length) continue;
     const cycle = result.cycle ?? 0;
@@ -130,7 +129,7 @@ export interface RunView {
   moduleTotal: number;
   progress: number;
   liveMetrics: Map<string, MetricRow>;
-  results: ModuleResult[];
+  results: CycleResult[];
   telemetry: TelemetryPoint[];
   latest: TelemetryPoint | null;
   agentRssPeakBytes: number | null;
@@ -318,7 +317,7 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
         // A module can withhold a sample from the result. Retire all of its
         // live rows, including keys that did not make it into the result.
         liveMetrics: withoutModule(base.liveMetrics, event.result.module.id),
-        results: [...state.results, event.result],
+        results: [...state.results, cycleResult(event.result)],
         log: log(state, event.type, `${event.result.module.id} · ${event.result.status}`, 'info', event.seq),
       };
 

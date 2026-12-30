@@ -1,66 +1,47 @@
 import { memo } from 'react';
 import { ChangeCell, readChange } from './comparison';
 import { formatMeasurements } from './format';
-import type { Metric, ModuleResult } from './types';
+import type { CycleResult, Measurement } from './measurements';
 
 interface Series {
   id: string;
   name: string;
   unit: string;
-  direction: Metric['direction'];
-  observations: Map<number, Metric>;
+  direction: Measurement['direction'];
+  start?: Measurement;
+  end?: Measurement;
+  seen: number;
   consistent: boolean;
 }
 
-// Only compare settings exposed by the cycling modules. The final report
-// also checks the signed environment, which is unavailable on the live stream.
-function settings({ module, context }: ModuleResult) {
-  const plan = context.plan as Record<string, unknown> | undefined;
-  return JSON.stringify([
-    module.version, context.threads, context.calibration_policy, context.isa_dispatch,
-    context.cache_domains, plan?.single_bytes, plan?.multi_bytes_per_thread, plan?.cache_bytes,
-    plan?.llc_bytes, plan?.llc_assumed, plan?.l2_bytes, plan?.l2_assumed,
-    context.filesystem, context.scratch_mount, plan?.fixture_bytes, plan?.direct_io,
-  ]);
+function comparable(result: CycleResult) {
+  const cycle = result.cycle ?? 0;
+  return (result.status === 'completed' || result.status === 'degraded')
+    && Number.isSafeInteger(cycle) && cycle >= 0;
 }
 
-function usable(metric: Metric | undefined): metric is Metric {
+function usable(metric: Measurement | undefined): metric is Measurement {
   return !!metric && Number.isFinite(metric.value) && metric.value > 0
     && Number.isSafeInteger(metric.summary?.n) && metric.summary.n > 0;
 }
 
-function cycleDrift(results: readonly ModuleResult[]) {
+function cycleDrift(results: readonly CycleResult[]) {
   if (results.every(r => (r.cycle ?? 0) === 0)) return null;
 
   // Match sustained::complete_cycles. A module that recovers later counts
   // towards completeness even if it was missing from the opening cycle.
   const modules = new Map<string, string | null>();
   const cycles = new Map<number, Set<string>>();
-  const series = new Map<string, Series>();
   for (const result of results) {
-    if (result.status !== 'completed' && result.status !== 'degraded') continue;
+    if (!comparable(result)) continue;
     const { id, version } = result.module;
     const cycle = result.cycle ?? 0;
-    if (!Number.isSafeInteger(cycle) || cycle < 0) continue;
     const present = cycles.get(cycle) ?? new Set<string>();
-    const current = settings(result);
+    const current = result.settings;
     const changed = modules.has(id) && modules.get(id) !== current;
     modules.set(id, !version || present.has(id) || changed ? null : current);
     present.add(id);
     cycles.set(cycle, present);
-
-    for (const metric of result.metrics) {
-      const key = JSON.stringify([id, metric.key]);
-      const row = series.get(key) ?? {
-        id, name: `${id}/${metric.key}`, unit: metric.unit, direction: metric.direction,
-        observations: new Map<number, Metric>(), consistent: true,
-      };
-      if (row.observations.has(cycle) || row.unit !== metric.unit || row.direction !== metric.direction) {
-        row.consistent = false;
-      }
-      row.observations.set(cycle, metric);
-      series.set(key, row);
-    }
   }
   let first = Infinity;
   let last = -Infinity;
@@ -72,13 +53,45 @@ function cycleDrift(results: readonly ModuleResult[]) {
   }
   if (first >= last) return null;
 
+  // Keep only the two endpoints. Still check every middle observation
+  // for changed units, direction or duplicate keys. A repeated module in
+  // the same cycle already invalidated its settings in the first pass.
+  const series: Series[] = [];
+  const byModule = new Map<string, Map<string, Series>>();
+  for (const [i, result] of results.entries()) {
+    if (!comparable(result)) continue;
+    const id = result.module.id;
+    const cycle = result.cycle ?? 0;
+    let metrics = byModule.get(id);
+    if (!metrics) {
+      metrics = new Map();
+      byModule.set(id, metrics);
+    }
+    for (const metric of result.metrics) {
+      let row = metrics.get(metric.key);
+      if (!row) {
+        row = {
+          id, name: `${id}/${metric.key}`, unit: metric.unit, direction: metric.direction,
+          seen: -1, consistent: true,
+        };
+        metrics.set(metric.key, row);
+        series.push(row);
+      }
+      if (row.seen === i || row.unit !== metric.unit || row.direction !== metric.direction) {
+        row.consistent = false;
+      }
+      row.seen = i;
+      if (cycle === first) row.start = metric;
+      if (cycle === last) row.end = metric;
+    }
+  }
+
   const skipped: string[] = [];
   const rows = [];
-  for (const row of series.values()) {
+  for (const row of series) {
     // A missing endpoint must stay missing, even if the metric appears
     // in two or more other cycles.
-    const start = row.observations.get(first);
-    const end = row.observations.get(last);
+    const { start, end } = row;
     const lower = row.direction === 'lower_is_better';
     if (!row.consistent || !modules.get(row.id)
       || (!lower && row.direction !== 'higher_is_better') || !row.unit
@@ -106,7 +119,7 @@ function cycleDrift(results: readonly ModuleResult[]) {
 export const CycleDriftPanel = memo(function CycleDriftPanel({
   results, incomplete,
 }: {
-  results: readonly ModuleResult[];
+  results: readonly CycleResult[];
   incomplete: boolean;
 }) {
   if (incomplete) return null;
