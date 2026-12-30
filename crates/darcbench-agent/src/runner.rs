@@ -133,6 +133,11 @@ impl EventRecord {
 /// not a correctness requirement.
 const RETAINED_RUNS_IN_MEMORY: usize = 8;
 
+/// A few long recordings dwarf eight ordinary runs. Charge the size of
+/// the published JSON as a cheap proxy, without serializing the graph
+/// again. This bounds the cache weight, not process RSS.
+const RETAINED_BUNDLE_BYTES: u64 = 16 << 20;
+
 pub(crate) type StoredReplay = darcbench_report::event_log::PreparedReplay<std::fs::File>;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -989,6 +994,8 @@ pub(crate) struct RunHandle {
     /// Set only when the bundle has reached its final path. A later prune
     /// and a write that failed before publication have different semantics.
     published: std::sync::OnceLock<std::fs::Metadata>,
+    /// An unindexed result would lose its dashboard summary on eviction.
+    indexed: AtomicBool,
     /// A sync error after publication cannot change a signed outcome.
     durability_unconfirmed: AtomicBool,
     /// Workers poll this one-way flag inside measured loops. There are no
@@ -1064,6 +1071,7 @@ impl RunHandle {
             events: RwLock::new(live),
             record: Mutex::new(EventRecord::new()),
             published: std::sync::OnceLock::new(),
+            indexed: AtomicBool::new(false),
             durability_unconfirmed: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             results: Mutex::default(),
@@ -1516,6 +1524,29 @@ impl RunRegistry {
     fn active(&self) -> Option<&Arc<RunHandle>> {
         self.handles.iter().find(|run| !run.state().is_terminal())
     }
+
+    /// Keep the newest published results that fit. Only the registry's
+    /// reference is released. An existing caller can still finish its read.
+    fn limit_published(&mut self, mut bytes: u64) {
+        let handles = &mut self.handles;
+        let mut slots = RETAINED_RUNS_IN_MEMORY;
+        handles.reverse();
+        handles.retain(|run| {
+            let Some(file) = run.published.get().filter(|_| run.state().is_terminal()) else {
+                return true;
+            };
+            // Preserve the original count policy for warnings or summaries
+            // which the index cannot reproduce. They still consume slots.
+            let can_reload = run.indexed.load(Ordering::Acquire) && !run.durability_unconfirmed();
+            if slots == 0 || (can_reload && file.len() > bytes) {
+                return false;
+            }
+            slots -= 1;
+            bytes = bytes.saturating_sub(file.len());
+            true
+        });
+        handles.reverse();
+    }
 }
 
 /// The rename made this identity visible. Only failures *before* that
@@ -1636,23 +1667,10 @@ impl RunManager {
 
     /// Drop stale handles first, then keep a bounded set for fast replay.
     /// Active work and unpublished failures still depend on the registry.
-    fn evict_replayable(&self, runs: &mut Vec<Arc<RunHandle>>) {
-        runs.retain(|run| !run.state().is_terminal() || self.visible(run));
-        let replayable =
-            |run: &Arc<RunHandle>| run.state().is_terminal() && run.published.get().is_some();
-        let mut evictable = runs.iter().filter(|r| replayable(r)).count();
-        if evictable <= RETAINED_RUNS_IN_MEMORY {
-            return;
-        }
-        // `retain` visits in insertion order, so the oldest go first.
-        runs.retain(|run| {
-            if evictable > RETAINED_RUNS_IN_MEMORY && replayable(run) {
-                evictable -= 1;
-                false
-            } else {
-                true
-            }
-        });
+    fn evict_replayable(&self, runs: &mut RunRegistry) {
+        runs.handles
+            .retain(|run| !run.state().is_terminal() || self.visible(run));
+        runs.limit_published(RETAINED_BUNDLE_BYTES);
     }
 
     /// Where a run's artifacts were written.
@@ -1855,7 +1873,7 @@ impl RunManager {
             let lease = crate::artifacts::operation_lock(&self.state_dir)
                 .map_err(|error| RunError::Busy(error.to_string()))?;
             runs.handles.push(handle.clone());
-            self.evict_replayable(&mut runs.handles);
+            self.evict_replayable(&mut runs);
             lease
         };
 
@@ -1863,7 +1881,15 @@ impl RunManager {
         let task_handle = handle.clone();
         tokio::spawn(async move {
             let _lease = lease;
-            manager.execute(task_handle, plan, force).await;
+            manager.execute(task_handle.clone(), plan, force).await;
+            // A long run may be the last request for hours. Trim now,
+            // keeping our own reference until the registry is unlocked.
+            manager
+                .runs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .limit_published(RETAINED_BUNDLE_BYTES);
+            drop(task_handle);
         });
 
         Ok(handle)
@@ -2749,8 +2775,11 @@ impl RunManager {
         // The SQLite index is a recoverable cache of the committed bundle.
         // Bind the projection to the file we wrote, even if another
         // process has already replaced the path since publication.
-        if let Err(error) = self.index.record(bundle, handle.published.get()) {
-            tracing::warn!(%error, "the next reconciliation will retry indexing this run");
+        match self.index.record(bundle, handle.published.get()) {
+            Ok(indexed) => handle.indexed.store(indexed, Ordering::Release),
+            Err(error) => {
+                tracing::warn!(%error, "the next reconciliation will retry indexing this run")
+            }
         }
         Ok(PublishedRun { tail, sync_error })
     }
@@ -3027,6 +3056,10 @@ mod tests {
     }
 
     impl RunManager {
+        pub(crate) fn trim_test_cache(&self, bytes: u64) {
+            self.runs.write().unwrap().limit_published(bytes);
+        }
+
         /// A run in progress that nothing drives, for tests of its observers.
         pub(crate) fn open_test_run(&self) -> Arc<RunHandle> {
             let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Quick, vec![], None);
@@ -5082,18 +5115,17 @@ mod tests {
         let manager = manager();
         crate::config::ensure_private_directory(&manager.state_dir.join("runs")).unwrap();
 
-        let push = |state: RunState, with_bundle: bool| {
+        let push = |state: RunState, bytes: Option<u64>| {
             let handle =
                 RunHandle::new(RunId::try_new().expect("id"), Profile::Quick, vec![], None);
             handle.set_state(state);
-            if with_bundle {
+            if let Some(bytes) = bytes {
                 let dir = manager.run_dir(&handle.id);
                 crate::config::create_private_directory(&dir).expect("run dir");
-                crate::artifacts::write_new(&dir.join("bundle.json"), b"{}").expect("bundle");
-                handle
-                    .published
-                    .set(std::fs::metadata(dir.join("bundle.json")).unwrap())
-                    .unwrap();
+                let file = crate::config::new_private_file(&dir.join("bundle.json")).unwrap();
+                file.set_len(bytes).unwrap();
+                handle.published.set(file.metadata().unwrap()).unwrap();
+                handle.indexed.store(true, Ordering::Release);
             }
             manager
                 .runs
@@ -5107,22 +5139,24 @@ mod tests {
         // Old, finished, and readable from disk: the only kind that may go.
         let mut evictable = Vec::new();
         for _ in 0..(RETAINED_RUNS_IN_MEMORY * 2) {
-            evictable.push(push(RunState::Completed, true));
+            evictable.push(push(RunState::Completed, Some(2)));
         }
+        let oversized = push(RunState::Completed, Some(RETAINED_BUNDLE_BYTES + 1));
         // Finished but wrote no bundle - a failure whose detail lives only here.
-        let bundleless = push(RunState::Failed, false);
+        let bundleless = push(RunState::Failed, None);
         // Still running: memory is authoritative for it.
-        let live = push(RunState::Running, false);
+        let live = push(RunState::Running, None);
 
         {
             let mut runs = manager.runs.write().expect("registry");
-            manager.evict_replayable(&mut runs.handles);
+            manager.evict_replayable(&mut runs);
         }
 
         assert!(
             manager.get(&live).is_some(),
             "a run in flight must never be evicted"
         );
+        assert!(manager.get(&oversized).is_none());
         assert!(
             manager.get(&bundleless).is_some(),
             "a finished run with no bundle on disk has nothing to fall back to"
@@ -5150,6 +5184,67 @@ mod tests {
     }
 
     #[test]
+    fn replay_budget_includes_the_exact_boundary_and_preserves_order() {
+        let manager = manager();
+        let oldest = manager.publish_test_run(60);
+        let middle = manager.publish_test_run(30);
+        let newest = manager.publish_test_run(0);
+        let reader = manager.get(&oldest).unwrap();
+        let newest_size = manager.bundle_metadata(&newest).unwrap().len();
+        let sum = newest_size + manager.bundle_metadata(&middle).unwrap().len();
+        let cached = || {
+            manager
+                .list()
+                .into_iter()
+                .map(|row| row.run_id)
+                .collect::<Vec<_>>()
+        };
+        manager.trim_test_cache(sum);
+        assert_eq!(cached(), [newest.clone(), middle]);
+        assert!(manager.get(&oldest).is_none());
+        assert_eq!(
+            reader.bundle().unwrap().digest().unwrap(),
+            manager.stored_bundle(&oldest).unwrap().digest().unwrap()
+        );
+        manager.trim_test_cache(sum - 1);
+        assert_eq!(cached(), [newest]);
+        manager.trim_test_cache(newest_size - 1);
+        assert!(cached().is_empty());
+        assert_eq!(manager.index().count().unwrap(), 3);
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn replay_budget_preserves_summaries_an_index_cannot_recover() {
+        let mut manager = manager();
+        manager.fail_runs_sync.store(true, Ordering::Relaxed);
+        let warning = manager.publish_short_window().await;
+        assert!(manager.get(&warning).unwrap().durability_unconfirmed());
+        manager.fail_runs_sync.store(false, Ordering::Relaxed);
+        let normal = manager.publish_short_window().await;
+        manager.trim_test_cache(0);
+        assert!(manager.get(&normal).is_none());
+        assert!(manager.index().get(normal.as_str()).unwrap().is_some());
+        Arc::get_mut(&mut manager).unwrap().index = RunIndex::unavailable();
+        let fallback = manager.publish_short_window().await;
+        let live = manager.open_test_run();
+        let lost = manager.open_test_run();
+        lost.set_state(RunState::Failed);
+        manager.trim_test_cache(0);
+        assert!(
+            manager
+                .get(&warning)
+                .unwrap()
+                .summary()
+                .durability_unconfirmed
+        );
+        assert!(manager.get(&fallback).unwrap().bundle().is_some());
+        assert!(manager.get(&live.id).is_some());
+        assert!(manager.get(&lost.id).is_some());
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[test]
     fn admission_discards_stale_runs_even_below_the_replay_limit() {
         let manager = manager();
         let deleted = manager.publish_test_run(60);
@@ -5157,7 +5252,7 @@ mod tests {
         std::fs::remove_dir_all(manager.run_dir(&deleted)).unwrap();
         {
             let mut runs = manager.runs.write().unwrap();
-            manager.evict_replayable(&mut runs.handles);
+            manager.evict_replayable(&mut runs);
             assert_eq!(runs.handles.len(), 1);
             assert_eq!(runs.handles[0].id, kept);
         }

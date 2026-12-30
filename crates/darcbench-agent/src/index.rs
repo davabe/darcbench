@@ -629,7 +629,8 @@ impl RunIndex {
         Ok(())
     }
 
-    /// Indexes one bundle, replacing any previous row for the same run.
+    /// Indexes a bundle, replacing any previous row for this run. Returns
+    /// false if the cache was unavailable and no row could be committed.
     ///
     /// Replacing rather than refusing, because a rescore under a new model
     /// produces a new bundle for a run that already exists, and the index has
@@ -638,7 +639,7 @@ impl RunIndex {
         &self,
         bundle: &Bundle,
         published: Option<&std::fs::Metadata>,
-    ) -> Result<(), IndexError> {
+    ) -> Result<bool, IndexError> {
         let identity = published.and_then(metadata_identity);
         self.project(
             bundle,
@@ -657,14 +658,14 @@ impl RunIndex {
         source: Option<&str>,
         result_state: ResultState,
         signature_verified: bool,
-    ) -> Result<(), IndexError> {
+    ) -> Result<bool, IndexError> {
         if source.is_some() && !signature_verified {
             return Err(std::io::Error::other("cannot index an unverified bundle").into());
         }
         // A missing or poisoned index is not a failed run: the bundle is
         // already on disk, and `reconcile` picks it up on the next start.
         let Some(mut connection) = self.connection() else {
-            return Ok(());
+            return Ok(false);
         };
         let transaction = connection.transaction()?;
         let model = darcbench_scoring::ScoringModel::current();
@@ -789,7 +790,7 @@ impl RunIndex {
             )?;
         }
         transaction.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// The most recent runs, newest first.
@@ -1398,8 +1399,7 @@ impl RunIndex {
         if file_identity(&path).as_deref() != Some(identity) {
             return Ok(false);
         }
-        self.project(&bundle, Some(identity), bundle.verdict.state, true)?;
-        Ok(true)
+        self.project(&bundle, Some(identity), bundle.verdict.state, true)
     }
 
     /// A matching file stamp is useful only if the saved row can still

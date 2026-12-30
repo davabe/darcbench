@@ -357,15 +357,10 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       on hosts without `cpufreq`, re-read all of `/proc/cpuinfo` — whose cost
       the kernel scales with core count~~ — both sources resolved once; per-tick
       cost down ~40%.
-- [x] ~~`RunManager::runs` grows without bound: every run this agent has executed
-      keeps its bundle, replay buffer and telemetry series in memory for the
-      lifetime of the process.~~ Unblocked by the per-run endpoints gaining a
-      disk fallback: a finished run is now fully answerable from its run
-      directory, so the registry can shed it. `evict_replayable` keeps the
-      newest eight and drops the rest, under two rules that make it safe rather
-      than merely cheap - never a run in flight, and never a run whose bundle is
-      not on disk, since a failure that wrote no bundle has nothing to fall back
-      to and is exactly the run an operator most wants the detail of.
+- [x] Bound the cache of published runs by count and by bundle size.
+      [History](API.md) describes the disk fallback, exceptions for
+      warnings and unavailable indexes and the separate lifetime of
+      active runs and unpublished failures.
 - [x] Avoid formatting an owned reference key for each shipped metric.
       Long custom keys remain supported. The [score comparison](experiments/2026-12-30-sustained-scoring.md)
       also covers complete-cycle selection and retention windows.

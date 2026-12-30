@@ -213,6 +213,18 @@ publishing the artifacts, its live summary includes
 before a restart. This process-local warning is absent from index-only
 summaries. Absence gives no guarantee of crash recovery.
 
+The agent caches up to eight published runs, newest first. It counts
+the size of each signed `bundle.json` against a 16 MiB budget and skips
+entries that do not fit. A summary without a working index entry or
+with a durability warning can exceed the byte budget within the eight
+slots. Active runs and unpublished failures stay available independently.
+This [cache budget](experiments/2026-12-30-history.md#completed-runs)
+does not limit total process memory or remove any files.
+
+After eviction a detail request can return `"last_seq": null` even in
+the original process. Resume from the last contiguous SSE event ID.
+The agent can read the signed recording from disk on reconnect.
+
 The default list keeps the original response. It merges this process's
 recent runs with up to 200 index rows, de-duplicates by run ID and excludes
 stale file references. Two read-only views address separate needs.

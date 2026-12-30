@@ -1358,7 +1358,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bundle_and_report_responses_match_before_and_after_restarting() {
+    async fn bundle_and_report_responses_survive_eviction_and_restart() {
         let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
         crate::config::prepare_state_dir(&dir).unwrap();
         let key =
@@ -1393,13 +1393,33 @@ mod tests {
                 .unwrap(),
             )
         };
-        for manager in [current, restarted.clone()] {
+        for (manager, cached) in [
+            (current.clone(), true),
+            (current, false),
+            (restarted.clone(), false),
+        ] {
+            if !cached {
+                manager.trim_test_cache(0);
+            }
+            assert_eq!(manager.get(&id).is_some(), cached);
             let state = AppState {
                 manager,
                 token: token(),
                 session: session(),
                 loopback_only: true,
             };
+            let Json(detail) = get_run(State(state.clone()), auth(), path(), query())
+                .await
+                .unwrap();
+            assert_eq!(detail["summary"]["run_id"], id.as_str());
+            assert_eq!(detail["last_seq"].is_null(), !cached);
+            let Json(list) = merged_runs(&state).unwrap();
+            assert_eq!(list["runs"].as_array().unwrap().len(), 1);
+            assert_eq!(list["runs"][0], detail["summary"]);
+            let finished = cancel_run(State(state.clone()), auth(), path(), query())
+                .await
+                .unwrap_err();
+            assert_eq!(finished.status, StatusCode::CONFLICT);
             let response = get_bundle(State(state.clone()), auth(), path(), query())
                 .await
                 .unwrap();
@@ -1499,41 +1519,47 @@ mod tests {
             session: session(),
             loopback_only: true,
         };
-        for after in [
-            None,
-            Some(0),
-            Some(last - 3),
-            Some(last - 2),
-            Some(last),
-            Some(u64::MAX),
-        ] {
-            let headers = headers_with(
-                header::AUTHORIZATION,
-                &format!("Bearer {}", token().expose()),
-            );
-            let query = TokenQuery {
-                token: None,
-                last_event_id: after,
-            };
-            let response = stream_events(
-                State(state.clone()),
-                headers,
-                Path(id.to_string()),
-                Query(query),
-            )
-            .await
-            .unwrap();
-            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        for cached in [true, false] {
+            if !cached {
+                state.manager.trim_test_cache(0);
+                assert!(state.manager.get(&id).is_none());
+            }
+            for after in [
+                None,
+                Some(0),
+                Some(last - 3),
+                Some(last - 2),
+                Some(last),
+                Some(u64::MAX),
+            ] {
+                let headers = headers_with(
+                    header::AUTHORIZATION,
+                    &format!("Bearer {}", token().expose()),
+                );
+                let query = TokenQuery {
+                    token: None,
+                    last_event_id: after,
+                };
+                let response = stream_events(
+                    State(state.clone()),
+                    headers,
+                    Path(id.to_string()),
+                    Query(query),
+                )
                 .await
                 .unwrap();
-            let seq: Vec<_> = std::str::from_utf8(&body)
-                .unwrap()
-                .lines()
-                .filter_map(|line| line.strip_prefix("id: ")?.parse::<u64>().ok())
-                .collect();
-            assert!(seq
-                .into_iter()
-                .eq((0..=last).filter(|i| after.is_none_or(|n| *i > n))));
+                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let seq: Vec<_> = std::str::from_utf8(&body)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("id: ")?.parse::<u64>().ok())
+                    .collect();
+                assert!(seq
+                    .into_iter()
+                    .eq((0..=last).filter(|i| after.is_none_or(|n| *i > n))));
+            }
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
