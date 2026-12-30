@@ -361,9 +361,9 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       than merely cheap - never a run in flight, and never a run whose bundle is
       not on disk, since a failure that wrote no bundle has nothing to fall back
       to and is exactly the run an operator most wants the detail of.
-- [ ] `ReferenceProfile::get` formats a `"<module>/<metric>"` key per lookup.
-      Negligible at the current metric count; revisit if a profile ever carries
-      hundreds of anchors.
+- [x] Avoid formatting an owned reference key for each shipped metric.
+      Long custom keys remain supported. The [score comparison](experiments/2026-12-30-sustained-scoring.md)
+      also covers complete-cycle selection and retention windows.
 - [ ] `memory.bandwidth` builds its permutation with two full-size arrays (the
       visit order, then the next-pointers). Peak construction memory is twice
       the chase working set, which the 3-buffer budget already covers, but a

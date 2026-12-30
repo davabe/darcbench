@@ -325,7 +325,7 @@ impl ScoringModel {
         // Which workloads actually backed each category. A `BTreeSet` so the
         // published list is sorted and deduplicated without a second pass, and
         // so a module contributing eleven metrics counts once.
-        let mut modules_by_category: BTreeMap<CategoryKey, std::collections::BTreeSet<String>> =
+        let mut modules_by_category: BTreeMap<CategoryKey, std::collections::BTreeSet<&str>> =
             BTreeMap::new();
         let mut by_facet: BTreeMap<Facet, Vec<(f64, f64)>> = BTreeMap::new();
         let mut unreferenced: Vec<String> = Vec::new();
@@ -342,8 +342,8 @@ impl ScoringModel {
         // operator has to live with is the second. For every other profile
         // there is exactly one cycle and this selects all of it, which is why
         // nothing below had to change.
-        let sustained = crate::sustained::analyse(modules);
-        let scored_cycle = crate::sustained::scoring_cycle(modules);
+        let (complete, sustained) = crate::sustained::analyse_with_cycles(modules);
+        let scored_cycle = complete.last().copied().unwrap_or(0);
 
         for module in modules {
             // A failed or cancelled module contributes nothing. Its metrics are
@@ -394,7 +394,7 @@ impl ScoringModel {
                 modules_by_category
                     .entry(reference.category)
                     .or_default()
-                    .insert(module_id.to_string());
+                    .insert(module_id);
                 if let Some(facet) = reference.facet {
                     by_facet
                         .entry(facet)
@@ -454,7 +454,7 @@ impl ScoringModel {
                     metric_count: pairs.len(),
                     modules: modules_by_category
                         .get(&key)
-                        .map(|ids| ids.iter().cloned().collect())
+                        .map(|ids| ids.iter().copied().map(str::to_owned).collect())
                         .unwrap_or_default(),
                 });
             }

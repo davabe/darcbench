@@ -672,7 +672,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         || cycles.keys().any(|cycle| *cycle != 0);
     // Reuse the scorer's exact complete-cycle windows for retention. Spread
     // also shows measured points in cycles that missed a different module.
-    let sustained = sustained::analyse(&bundle.modules);
+    let (complete, sustained) = sustained::analyse_with_cycles(&bundle.modules);
     let coverage = crate::evidence::comparison_coverage(bundle);
     let aggregate_comparable = coverage.as_ref().is_ok_and(|c| {
         c.changed.is_empty()
@@ -684,7 +684,6 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             && c.idle_web.is_empty()
             && c.unresolved_web.is_empty()
     });
-    let complete = sustained::complete_cycles(&bundle.modules);
     let mut metrics = Vec::new();
     for (key, mut entries) in groups {
         entries.sort_by_key(|(module, _)| module.cycle);
