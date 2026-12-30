@@ -74,7 +74,7 @@ jobs:
         run: python3 -I scripts/test-ci-load.py
       - name: Test
         env:
-          # Several agent tests saturate all visible CPUs. Run them serially.
+          # Kernel and memory smoke tests compete for shared resources.
           RUST_TEST_THREADS: "1"
         run: |
           # A preliminary --no-run can still be followed by a rebuild when
@@ -90,6 +90,19 @@ jobs:
           chmod 0700 "$runner"
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$runner"
           cargo test --workspace --release --locked
+
+      - name: Require the live agent tests on the isolated runner
+        shell: bash
+        run: |
+          # Run only this group of opt-in tests. The other ignored tests
+          # require specific host hardware, services or database fixtures.
+          set -euo pipefail
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/run-after-build"
+          cargo test --locked --release -p darcbench-agent --bin darcbench -- \
+            --ignored --test-threads=1 --color never --format pretty runner::tests::live:: \
+            | tee "$RUNNER_TEMP/live-results"
+          # A stale filter succeeds with zero tests. Require every live case.
+          [[ "$(grep -c '^test runner::tests::live::.* \.\.\. ok$' "$RUNNER_TEMP/live-results")" -ge 11 ]]
 
   # The cross-platform ratchet (ADR-0015).
   #

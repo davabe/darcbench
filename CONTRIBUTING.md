@@ -68,11 +68,15 @@ python3 -I scripts/test-json-timing.py
 python3 -I scripts/test-release-notes.py
 cargo build --locked --release -p darcbench-agent
 ./scripts/check-manifests.sh
+# Isolated Linux host only
+cargo test --locked --release -p darcbench-agent --bin darcbench -- --ignored --test-threads=1 runner::tests::live::
 ./scripts/e2e.sh --require-dashboard
 ```
 
-`--release` matters: `cpu.mixed` calibration in a debug build wastes minutes, and
-debug builds are not comparable anyway.
+Use a dedicated machine for the [live group and end-to-end tests](docs/TEST-STRATEGY.md#running).
+They run real workloads with preflight enabled. For a quick check of the
+agent and report logic without these runs, use
+`cargo test --locked -p darcbench-agent -p darcbench-report`.
 
 ## Code standards
 

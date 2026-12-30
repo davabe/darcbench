@@ -292,6 +292,8 @@ isolated guest for end-to-end workloads. Build the agent first and set
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+# Isolated Linux host only
+cargo test --locked --release -p darcbench-agent --bin darcbench -- --ignored --test-threads=1 runner::tests::live::
 ./scripts/e2e.sh
 ./scripts/check-manifests.sh
 cargo deny check licenses bans sources

@@ -158,7 +158,20 @@ The [Linux test job](https://github.com/davabe/darcbench/actions/runs/4965593513
 recorded five lifecycle failures without a module attempt. Its log cannot
 establish whether preflight or private scratch preparation prevented work.
 Test builds now report the risk class and check codes or the scratch error
-kind on those paths. They omit messages and inventory values.
+kind on those paths. They omit messages and inventory values. A
+[later CI run](https://github.com/davabe/darcbench/actions/runs/52689313385/job/163061989410)
+confirmed a production warning before those five tests reached a module.
+The diagnostic did not distinguish a panel from a listener.
+
+Tests that can start a live agent workload are now in
+[`runner::tests::live`](../crates/darcbench-agent/src/runner/tests/live.rs).
+Run them serially on an isolated Linux machine. CI requires the group
+separately in the Rust job and checks the count to catch an empty filter.
+The normal preflight still applies. A refusal fails the job. A production
+warning now also reports whether a panel contributed, without logging
+ports or panel names. Only the live group and the end-to-end script
+start full agent workloads. The other crates still run kernel and
+memory smoke tests, so use a development host for the full workspace.
 
 On Linux CI, compile the test executables first. Before starting the suite
 or an end-to-end job, [check the one-minute load](../scripts/check-ci-load.py)
@@ -176,6 +189,7 @@ python3 -I scripts/test-ci-load.py
 cargo test --workspace --release --locked --no-run
 python3 -I scripts/check-ci-load.py
 RUST_TEST_THREADS=1 cargo test --workspace --release --locked
+cargo test --locked --release -p darcbench-agent --bin darcbench -- --ignored --test-threads=1 runner::tests::live::
 (cd apps/web && pnpm install --frozen-lockfile && pnpm test && pnpm build)
 python3 -I scripts/test-field-study.py
 python3 -I scripts/test-json-timing.py

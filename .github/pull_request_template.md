@@ -18,6 +18,8 @@ cargo fmt --all --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --workspace --release
 (cd apps/web && pnpm test && pnpm build)
+# Isolated Linux host only
+cargo test --locked --release -p darcbench-agent --bin darcbench -- --ignored --test-threads=1 runner::tests::live::
 ./scripts/e2e.sh
 ```
 

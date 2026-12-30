@@ -343,6 +343,8 @@ measurement or scoring is a test that would fail without it.
 cargo fmt --all && cargo clippy --all-targets -- -D warnings && cargo test --workspace --release
 (cd apps/web && pnpm test && pnpm build)
 cargo build --locked --release -p darcbench-agent   # e2e runs this binary, with the dashboard just built
+# Isolated Linux host only
+cargo test --locked --release -p darcbench-agent --bin darcbench -- --ignored --test-threads=1 runner::tests::live::
 ./scripts/e2e.sh
 ```
 
