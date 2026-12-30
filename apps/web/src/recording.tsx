@@ -2,87 +2,16 @@ import { useEffect, useState } from 'react';
 import { api } from './api';
 import { Brand, EventLog, MetricTable, RiskPanel, Telemetry } from './components';
 import { CycleDriftPanel } from './cycleDrift';
-import { EVENT_KINDS, PROTOCOL_VERSION, type DarcEvent } from './types';
-import {
-  initialRunView, LOG_LIMIT, MAX_PENDING, reduceRunView, type RunView, useMeasurements,
-} from './useRunStream';
-
-interface Review {
-  view: RunView;
-  start: Extract<DarcEvent, { type: 'run.created' }>;
-  end: Extract<DarcEvent, { type: 'run.completed' }>;
-}
+import { readReview, type Review } from './review';
+import { LOG_LIMIT, useMeasurements } from './useRunStream';
 
 type Status =
-  | { phase: 'reading'; count: number }
+  | { phase: 'reading' }
   | { phase: 'failed' }
   | { phase: 'ready'; review: Review };
 
-// A recording has a known beginning and end. A lost connection, cursor gap or
-// wrong stream must never turn a partial history into an apparent result.
-function readRecording(runId: string, update: (status: Status) => void) {
-  let view = reduceRunView(initialRunView, { type: 'reset', runId });
-  let start: Review['start'] | undefined;
-  let previous: DarcEvent['type'] | undefined;
-  let next = 0;
-  let pending: DarcEvent[] = [];
-  let lastUpdate = performance.now();
-  let closed = false;
-  const source = new EventSource(api.recordingUrl(runId));
-  function close() {
-    if (closed) return;
-    closed = true;
-    source.close();
-    pending = [];
-    view = initialRunView;
-    start = undefined;
-  }
-  function fail() {
-    if (closed) return;
-    close();
-    update({ phase: 'failed' });
-  }
-  function receive(raw: MessageEvent<string>) {
-    if (closed) return;
-    try {
-      const event = JSON.parse(raw.data) as DarcEvent;
-      if (event.run_id !== runId || event.protocol !== PROTOCOL_VERSION ||
-          !Number.isSafeInteger(event.seq) || event.seq !== next ||
-          event.type !== raw.type || raw.lastEventId !== String(next) ||
-          (next === 0) !== (event.type === 'run.created') ||
-          (previous === 'report.generated') !== (event.type === 'run.completed') ||
-          (event.type === 'report.generated' && previous !== 'score.final')) return fail();
-      if (event.type === 'run.created') start = event;
-      next++;
-      previous = event.type;
-      pending.push(event);
-      if (pending.length < MAX_PENDING && event.type !== 'run.completed') return;
-      view = reduceRunView(view, { type: 'events', events: pending });
-      pending = [];
-      if (event.type === 'run.completed') {
-        if (!start || view.incomplete || event.final_seq !== event.seq ||
-            !['completed', 'failed', 'cancelled'].includes(event.state) ||
-            !view.scoresFinal || !view.bundleDigest || !/^sha256:[0-9a-f]{64}$/.test(view.bundleDigest)) {
-          return fail();
-        }
-        const review = { view, start, end: event };
-        close();
-        update({ phase: 'ready', review });
-      } else if (performance.now() - lastUpdate >= 500) {
-        lastUpdate = performance.now();
-        update({ phase: 'reading', count: next });
-      }
-    } catch {
-      fail();
-    }
-  }
-  source.onmessage = fail;
-  source.onerror = fail;
-  for (const kind of EVENT_KINDS) source.addEventListener(kind, receive as EventListener);
-  return close;
-}
-
-function Results({ view, start, end }: Review) {
+function Results({ view, data }: Review) {
+  const started = new Date(data.started_at).toISOString().slice(0, 19).replace('T', ' ');
   const [cycle, setCycle] = useState<number | null>(null);
   const { metrics, cycleWindow } = useMeasurements(view, cycle, setCycle);
   return (
@@ -90,18 +19,25 @@ function Results({ view, start, end }: Review) {
       <section className="panel" aria-labelledby="result-heading">
         <h2 id="result-heading">Recorded result</h2>
         <dl className="kv">
-          <div><dt>Profile</dt><dd>{start.profile}</dd></div>
-          <div><dt>Run state</dt><dd>{end.state}</dd></div>
-          <div><dt>Recorded verdict</dt><dd>{end.verdict.state}</dd></div>
-          <div><dt>Elapsed</dt><dd>{(end.duration_ms / 1000).toLocaleString()} s</dd></div>
-          <div><dt>Started</dt><dd><time dateTime={start.ts}>{start.ts}</time></dd></div>
-          <div><dt>Events</dt><dd>{(end.final_seq + 1).toLocaleString()}</dd></div>
-          <div><dt>Agent</dt><dd>{start.agent_version}</dd></div>
-          <div><dt>Scoring model</dt><dd>{start.scoring_model}</dd></div>
+          <div><dt>Profile</dt><dd>{data.profile}</dd></div>
+          <div><dt>Run state</dt><dd>{data.state}</dd></div>
+          <div><dt>Recorded verdict</dt><dd>{data.recorded_verdict}</dd></div>
+          <div><dt>Local recheck</dt><dd>{data.local_verdict}</dd></div>
+          <div><dt>Elapsed</dt><dd>{(data.duration_ms / 1000).toLocaleString()} s</dd></div>
+          <div><dt>Started</dt><dd><time dateTime={data.started_at} title={data.started_at}>{started} UTC</time></dd></div>
+          <div><dt>Events</dt><dd>{data.events.toLocaleString()}</dd></div>
+          <div><dt>Agent</dt><dd>{data.agent_version}</dd></div>
+          <div><dt>Scoring model</dt><dd>{data.scoring_model}</dd></div>
         </dl>
         <p className="muted">
-          The agent checked the local signature and event log. The recorded verdict comes from
-          the original agent. Independent validation and calibration are separate checks.
+          The agent checked the signature and all events and reproduced the score card locally.
+          Independent validation and calibration are separate checks.
+        </p>
+        <p className="muted">
+          {data.evidence.sampled_metrics.toLocaleString()} metrics checked against repetitions
+          {' · '}{data.evidence.summary_only_metrics.toLocaleString()} summary only
+          {' · '}{data.telemetry_recomputed ? 'Telemetry recomputed' : 'Telemetry retained as recorded'}
+          {' · '}{data.comparison_facts_checked ? 'Comparison checks passed' : 'Limited comparison coverage'}
         </p>
         <details>
           <summary>Bundle digest</summary>
@@ -127,14 +63,16 @@ function Results({ view, start, end }: Review) {
 export function Recording({ runId }: { runId: string }) {
   const valid = /^run_[0-9a-f]{32}$/.test(runId);
   const [attempt, setAttempt] = useState(0);
-  const [status, setStatus] = useState<Status>({ phase: 'reading', count: 0 });
+  const [status, setStatus] = useState<Status>({ phase: 'reading' });
   useEffect(() => {
     if (!valid) return;
-    try {
-      return readRecording(runId, setStatus);
-    } catch {
-      setStatus({ phase: 'failed' });
-    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    void readReview(runId, signal).then(
+      review => { if (!signal.aborted) setStatus({ phase: 'ready', review }); },
+      () => { if (!signal.aborted) setStatus({ phase: 'failed' }); },
+    );
+    return () => controller.abort();
   }, [runId, valid, attempt]);
 
   return (
@@ -142,7 +80,7 @@ export function Recording({ runId }: { runId: string }) {
       <Brand meta={null} />
       <section className="panel" aria-labelledby="recording-heading">
         <h2 id="recording-heading">Saved recording</h2>
-        {valid ? <p>Read only · <code>{runId}</code></p> : <p role="alert">Invalid run ID.</p>}
+        {valid ? <p className="recording-id">Read only <code>{runId}</code></p> : <p role="alert">Invalid run ID.</p>}
         <p className="artifacts">
           <a href="./">Dashboard</a>
           {valid && (
@@ -153,9 +91,7 @@ export function Recording({ runId }: { runId: string }) {
           )}
         </p>
         {valid && status.phase === 'reading' && (
-          <p role="status">{status.count
-            ? `Reading recording… ${status.count.toLocaleString()} events`
-            : 'Checking the saved bundle and event log…'}</p>
+          <p role="status">Checking the saved bundle and event log…</p>
         )}
         {valid && status.phase === 'failed' && (
           <>
@@ -164,7 +100,7 @@ export function Recording({ runId }: { runId: string }) {
               The HTML report may still be available.
             </p>
             <button onClick={() => {
-              setStatus({ phase: 'reading', count: 0 });
+              setStatus({ phase: 'reading' });
               setAttempt(n => n + 1);
             }}>Retry recording</button>
           </>

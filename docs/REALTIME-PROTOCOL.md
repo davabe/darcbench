@@ -177,12 +177,13 @@ recovering every sample. `GET /api/v1/runs/{run_id}` returns the summary and
 record, retain `events.ndjson` with the matching bundle.
 
 The [saved recording view](../apps/web/src/recording.tsx) opens separately
-using the existing session cookie and `GET /api/v1/runs/{run_id}/recording`.
-It always starts at zero and never attaches to a live handle. The agent
-validates the disk evidence before streaming. The browser checks the run ID,
-protocol, SSE name and cursor, contiguous sequence and terminal frames.
-Until completion it shows only reading progress. A gap or disconnect closes
-the stream and discards the unfinished review. A manual retry starts over.
+using the existing session cookie and the [review endpoint](API.md).
+The agent checks every event on disk and reproduces the score card before
+returning a compact projection. The browser checks the requested run,
+schema, result counts, chart and log windows and terminal metadata before
+display. A failed check or interrupted response discards the view. A
+manual retry starts over. Clients that need every event can still request
+the authenticated `GET /api/v1/runs/{run_id}/recording` SSE stream.
 
 ## 5. Integrity
 

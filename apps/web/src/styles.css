@@ -525,6 +525,18 @@ progress {
   border-color: var(--bad);
 }
 
+.recording-id {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.75rem;
+}
+
+.recording-id code {
+  min-width: 0;
+  font-size: clamp(0.66rem, 3.2vw, 0.86rem);
+}
+
 .artifacts {
   margin: 0.75rem 0 0;
   font-size: 0.85rem;

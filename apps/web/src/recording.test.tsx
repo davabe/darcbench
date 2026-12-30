@@ -2,23 +2,48 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
+import { cycleResult } from './measurements';
+import type { SavedReview } from './review';
 import { FakeEventSource } from './test/eventSource';
-import { moduleCompleted, runCompleted, runCreated, sample, score, telemetry } from './test/events';
-import type { DarcEvent } from './types';
-import { MAX_PENDING } from './useRunStream';
+import { moduleCompleted, runCompleted, runCreated, telemetry } from './test/events';
 
-const id = runCreated(0).run_id;
+const start = runCreated(0);
+const id = start.run_id;
 const digest = `sha256:${'8'.repeat(64)}`;
-function report(seq: number): DarcEvent {
-  return { ...runCreated(seq), type: 'report.generated', formats: ['json', 'html'], bytes: 10, bundle_sha256: digest };
+
+function saved(state: SavedReview['state'] = 'completed'): SavedReview {
+  const done = state === 'completed';
+  const n = done ? 4 : 0;
+  const terminal = { ...runCompleted(599), state, modules_completed: n };
+  return {
+    schema: 'darcbench.review/1', protocol: start.protocol, run_id: id,
+    agent_version: start.agent_version, scoring_model: start.scoring_model, profile: start.profile,
+    duration_ms: 60000, started_at: start.ts, state,
+    local_verdict: done ? 'custom' : 'invalid', recorded_verdict: terminal.verdict.state,
+    events: 600, score_reproduced: true, telemetry_recomputed: true, comparison_facts_checked: false,
+    metrics: n, evidence: { sampled_metrics: n, summary_only_metrics: 0 },
+    bundle_digest: digest, agent_rss_peak: done ? 32 * 1024 * 1024 : null, agent_rss_missing: done,
+    preflight: null,
+    results: Array.from({ length: n }, (_, cycle) => ({
+      ...cycleResult(moduleCompleted(30).result), cycle, settings: 'initial',
+    })),
+    telemetry: done ? [{ ...telemetry(57), agent_rss_bytes: 1024 }] : [],
+    milestones: [
+      start,
+      { ...moduleCompleted(82), result: { module: moduleCompleted(82).result.module, status: 'completed' } },
+      { ...runCreated(598), type: 'report.generated', formats: ['json', 'html'], bytes: 10, bundle_sha256: digest },
+      terminal,
+    ],
+  };
 }
 
-const source = () => FakeEventSource.instances.at(-1)!;
+const response = (data: SavedReview) => new Response(JSON.stringify(data));
+const request = vi.fn<typeof fetch>();
 
 beforeEach(() => {
   FakeEventSource.instances = [];
   vi.stubGlobal('EventSource', FakeEventSource);
-  vi.stubGlobal('fetch', vi.fn());
+  vi.stubGlobal('fetch', request.mockReset());
   window.history.replaceState({}, '', `/team/lab/#recording=${id}`);
 });
 
@@ -27,105 +52,86 @@ afterEach(() => {
 });
 
 describe('saved recording', () => {
-  it('keeps the review separate from live controls and publishes the entire run at once', () => {
+  it('uses only the cookie and publishes the checked projection at once', async () => {
+    let finish!: (v: Response) => void;
+    request.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
     render(<StrictMode><App /></StrictMode>);
-    expect(fetch).not.toHaveBeenCalled();
     expect(screen.queryByText('Start benchmark')).toBeNull();
-    expect(FakeEventSource.instances[0]?.closed).toBe(true);
-    const stream = source();
-    expect(new URL(stream.url, location.href).pathname).toBe(`/team/lab/api/v1/runs/${id}/recording`);
-    expect(stream.url).not.toContain('?');
-    let n = 0;
-    act(() => {
-      stream.emit(runCreated(n++));
-      stream.emit(telemetry(n++));
-      for (let cycle = 0; cycle < 4; cycle++) {
-        const done = moduleCompleted(n++);
-        done.result.cycle = cycle;
-        stream.emit(done);
-      }
-      for (let i = 0; i < MAX_PENDING; ++i) stream.emit(sample(n++));
-      stream.emit(score(n++, true, [], null));
-      stream.emit(report(n++));
-    });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls[0]![1]!.signal!.aborted).toBe(true);
+    const [url, init] = request.mock.calls[1]!;
+    expect(url).toBe(`./api/v1/runs/${id}/review`);
+    expect(init).toMatchObject({ cache: 'no-store', credentials: 'same-origin', mode: 'same-origin', redirect: 'error' });
+    expect(init!.headers).toBeUndefined();
     expect(screen.queryByText('Raw measurements')).toBeNull();
     expect(screen.queryByText('Recorded telemetry')).toBeNull();
-    act(() => stream.emit(runCompleted(n++)));
-    expect(stream.closed).toBe(true);
-    expect(screen.getByText('Events').nextElementSibling?.textContent).toBe(String(n));
+    await act(async () => finish(response(saved())));
+    expect(screen.getByText('Events').nextElementSibling?.textContent).toBe('600');
+    expect(screen.getByText('Recorded verdict').nextElementSibling?.textContent).toBe('local');
+    expect(screen.getByText('Local recheck').nextElementSibling?.textContent).toBe('custom');
+    expect(screen.getByText('2026-10-13 12:00:00 UTC')).toBeTruthy();
     expect(screen.getByText(digest)).toBeTruthy();
+    expect(screen.getByText(/Limited comparison coverage/)).toBeTruthy();
     expect(screen.getByText('Recorded telemetry')).toBeTruthy();
     expect(screen.getByText('Cycle drift')).toBeTruthy();
     expect(screen.queryByText(/Live values/)).toBeNull();
     expect(screen.getByRole('slider').getAttribute('aria-valuetext')).toBe('Cycles 2 and 3');
     fireEvent.click(screen.getByText('Older'));
     expect(screen.getByRole('slider').getAttribute('aria-valuetext')).toBe('Cycles 1 and 2');
-    expect(fetch).not.toHaveBeenCalled();
-    expect(FakeEventSource.instances).toHaveLength(2);
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(FakeEventSource.instances).toHaveLength(0);
   });
 
-  it.each(['failed', 'cancelled'] as const)('shows %s as recorded even without measurements', state => {
+  it.each(['failed', 'cancelled'] as const)('shows %s without manufacturing measurements', async state => {
+    request.mockResolvedValue(response(saved(state)));
     render(<App />);
-    act(() => {
-      source().emit(runCreated(0));
-      source().emit(score(1, true, [], null));
-      source().emit(report(2));
-      source().emit({ ...runCompleted(3), state });
-    });
-    expect(screen.getByText('Run state').nextElementSibling?.textContent).toBe(state);
+    expect((await screen.findByText('Run state')).nextElementSibling?.textContent).toBe(state);
     expect(screen.getByText('No measurements recorded.')).toBeTruthy();
     expect(screen.queryByText('Recorded telemetry')).toBeNull();
   });
 
-  it.each([
-    ['gap', () => source().emit(sample(2))],
-    ['duplicate', () => source().emit(runCreated(0))],
-    ['second start', () => source().emit(runCreated(1))],
-    ['unknown protocol', () => source().emit({ ...sample(1), protocol: 'next' })],
-    ['different run', () => source().emit({ ...sample(1), run_id: id + 'a' })],
-    ['bad id', () => source().emitRaw('module.sample', JSON.stringify(sample(1)), '2')],
-    ['bad kind', () => source().emitRaw('module.completed', JSON.stringify(sample(1)), '1')],
-    ['invalid JSON', () => source().emitRaw('module.completed', '{', '1')],
-    ['missing report', () => source().emit(runCompleted(1))],
-    ['missing score', () => source().emit(report(1))],
-    ['incorrect final sequence', () => {
-      source().emit(score(1, true, [], null));
-      source().emit(report(2));
-      source().emit({ ...runCompleted(3), final_seq: 5 });
-    }],
-    ['disconnected', () => source().onerror!()],
-  ] as const)('stops on %s and does not automatically subscribe again', (_, induce) => {
+  const changes: [string, (data: SavedReview) => void][] = [
+    ['wrong run', d => { d.run_id += 'a'; }],
+    ['unknown version', d => { d.schema = 'next' as SavedReview['schema']; }],
+    ['missing events', d => { d.events--; }],
+    ['unknown protocol', d => { d.protocol = 'other'; }],
+    ['incomplete results', d => { d.results.pop(); }],
+    ['incomplete metrics', d => { d.results[0]!.metrics.pop(); }],
+    ['score mismatch', d => { d.score_reproduced = false; }],
+    ['different run in chart', d => { d.telemetry[0]!.run_id += 'a'; }],
+    ['missing report', d => { d.milestones.splice(-2, 1); }],
+    ['bad digest', d => { d.bundle_digest = 'other'; }],
+    ['duplicate sequence', d => { d.milestones[1]!.seq = 0; }],
+    ['invalid kind', d => { Object.assign(d.milestones[1]!, { type: 'stream.heartbeat' }); }],
+    ['incorrect final sequence', d => { Object.assign(d.milestones.at(-1)!, { final_seq: 12 }); }],
+    ['missing peak', d => { d.agent_rss_peak = 0; }],
+    ['bad estimate', d => { d.results[0]!.metrics[0]!.summary.n = 0; }],
+    ['invalid risk', d => { Object.assign(d, { preflight: { risk: 'other' } }); }],
+  ];
+
+  it.each(changes)('rejects %s without a partial result or a stream fallback', async (_, induce) => {
+    const data = saved();
+    induce(data);
+    request.mockResolvedValue(response(data));
     render(<App />);
-    act(() => {
-      source().emit(runCreated(0));
-      induce();
-    });
-    expect(screen.getByRole('alert').textContent).toMatch(/Recording unavailable/);
+    expect((await screen.findByRole('alert')).textContent).toMatch(/Recording unavailable/);
     expect(screen.queryByText('Raw measurements')).toBeNull();
-    expect(source().closed).toBe(true);
-    expect(FakeEventSource.instances).toHaveLength(1);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(FakeEventSource.instances).toHaveLength(0);
     expect(screen.getByRole('link', { name: 'Open HTML report' }).getAttribute('href')).toBe(`./api/v1/runs/${id}/report`);
   });
 
-  it('resets on manual retry and ignores late messages on the previous stream', () => {
+  it('does not accept a response after unmount and retries only by hand', async () => {
+    request.mockResolvedValueOnce(new Response('invalid', { status: 409 }))
+      .mockResolvedValueOnce(new Response('{')).mockResolvedValueOnce(response(saved()));
     const app = render(<App />);
-    const stale = source();
-    act(() => {
-      stale.emit(runCreated(0));
-      stale.onerror!();
-    });
-    fireEvent.click(screen.getByText('Retry recording'));
-    act(() => {
-      stale.emit(runCompleted(3));
-      stale.onerror!();
-      source().emit(runCreated(0));
-    });
-    expect(source().closed).toBe(false);
-    expect(screen.queryByRole('alert')).toBeNull();
-    expect(screen.queryByText('Recorded result')).toBeNull();
+    fireEvent.click(await screen.findByText('Retry recording'));
+    expect(request.mock.calls[0]![1]!.signal!.aborted).toBe(true);
+    fireEvent.click(await screen.findByText('Retry recording'));
+    expect(await screen.findByText('Recorded result')).toBeTruthy();
     app.unmount();
-    expect(source().closed).toBe(true);
-    expect(fetch).not.toHaveBeenCalled();
+    expect(request.mock.calls[2]![1]!.signal!.aborted).toBe(true);
+    expect(FakeEventSource.instances).toHaveLength(0);
   });
 
   it.each(['', id.toUpperCase(), id + 'f', '../runs', 'run_123%0A'])('rejects an invalid id %s before any request', value => {
@@ -133,6 +139,6 @@ describe('saved recording', () => {
     render(<App />);
     expect(screen.getByRole('alert').textContent).toContain('Invalid run ID');
     expect(FakeEventSource.instances).toHaveLength(0);
-    expect(fetch).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
   });
 });

@@ -80,9 +80,11 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
   recover events evicted from the live buffer without restarting the server.
   Browse two measured cycles at a time alongside incoming samples.
 - The history panel opens a read-only recording in a separate tab, even
-  with a single saved run. The review checks the saved evidence before it
-  shows measurements. The dashboard keeps compact estimates for browsing
-  and cycle comparisons. The bundle keeps all raw observations.
+  with a single saved run. The agent checks every event and reproduces the
+  score card before returning compact estimates for browsing and cycle
+  comparisons. The tab shows both the original and local verdicts and
+  keeps the whole-run sampled memory peak. The bundle keeps all raw
+  observations. Authenticated full SSE replay remains available.
 - CPU and memory calibration batches stay compact during Endurance, final
   scoring and offline verification. The agent still reserves headroom for
   expanding all traces. Signed JSON is unchanged. In Rust, convert existing

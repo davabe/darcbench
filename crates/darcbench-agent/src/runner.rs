@@ -1621,12 +1621,18 @@ impl RunManager {
         crate::artifacts::read_signed_bundle(&self.state_dir.join("runs"), id).ok()
     }
 
+    /// Open the private, checked regular file for this run, even if its tail
+    /// is still buffered in the live agent.
+    pub(crate) fn stored_log(&self, id: &RunId) -> std::io::Result<std::fs::File> {
+        crate::artifacts::open_file(&self.state_dir.join("runs"), id, "events.ndjson")
+    }
+
     /// A reconnect needs only the unseen events. A gap or corruption anywhere
     /// in the recorded log still makes the entire replay unavailable.
     pub(crate) fn stored_replay(&self, id: &RunId, after: Option<u64>) -> Option<StoredReplay> {
         let runs = self.state_dir.join("runs");
         let bundle = crate::artifacts::read_bundle(&runs, id).ok()?;
-        let file = crate::artifacts::open_file(&runs, id, "events.ndjson").ok()?;
+        let file = self.stored_log(id).ok()?;
         match darcbench_report::event_log::prepare_replay(&bundle, file, after) {
             Ok(log) => Some(log),
             Err(error) => {
@@ -3355,6 +3361,8 @@ mod tests {
         manager: &RunManager,
         delivery: EventDelivery,
     ) -> Arc<RunHandle> {
+        let inventory = Inventory::collect();
+        let environment_digest = inventory.performance_digest();
         let handle = RunHandle::with_delivery(
             RunId::try_new().unwrap(),
             Profile::Custom,
@@ -3367,7 +3375,7 @@ mod tests {
             modules: handle.modules.clone(),
             agent_version: AGENT_VERSION.into(),
             scoring_model: manager.model.version.clone(),
-            environment_digest: "test".into(),
+            environment_digest: environment_digest.clone(),
         }));
         // Exercise both successful publication and failed persistence with
         // multiple sealed blocks, a partial line and an uncompressed suffix.
@@ -3400,8 +3408,8 @@ mod tests {
             .finalise(
                 &handle,
                 Profile::Deep,
-                Inventory::collect(),
-                "test".into(),
+                inventory,
+                environment_digest,
                 RunState::Failed,
                 Vec::new(),
             )

@@ -242,6 +242,40 @@ readable signed bundle with a missing or inconsistent log returns
 delivery. Require a contiguous sequence through `run.completed` before
 using the review. Retain the original files for offline verification.
 
+### `GET /api/v1/runs/{run_id}/review`
+
+Authenticated read-only JSON for the history tab. The agent opens the
+published files even for a run still in memory. It checks the bundle
+signature, reads the entire event log, checks measurement evidence and
+reproduces the score card with the declared model. It returns the view
+only after all those checks succeed. The agent serializes concurrent
+reviews to limit peak memory. A fresh request starts the checks again.
+
+The `darcbench.review/1` projection carries the run ID, event protocol,
+bundle digest, event count, profile, timing, versions, preflight,
+recorded and locally recomputed verdicts, evidence counts, comparison
+coverage, and whether telemetry could be recomputed. Failed and cancelled
+runs can still be reviewed. No score is published by this endpoint.
+
+- `results` contains each completed or degraded result by cycle. Each
+  metric includes its key, direction, unit, median and `summary` fields
+  `n`, `cv` and `ci95`. `settings` indicates whether the display settings
+  match the first observation of this module. A change suppresses its
+  descriptive drift. Full comparison eligibility is checked separately.
+- `telemetry` contains up to 180 recent readings. `agent_rss_peak` and
+  `agent_rss_missing` apply to all ticks, including earlier ones.
+- `milestones` retains up to 300 recent log entries. A module completion
+  includes only the envelope identifiers, module and status. The chart
+  and log windows are independent. Their respective source byte budgets
+  are 1 and 8 MiB, with room for a single larger event within the normal
+  event size limit. Neither window is a replay stream.
+
+This view omits raw samples, module context and inventory. The original
+files are needed for independent checks. A missing or unauthenticated
+bundle returns `404 unknown_run`. Missing events, inconsistent evidence
+or an unreproducible score card return `409 review_unavailable`. Cursors
+are ignored. Use `/recording` for contiguous SSE replay.
+
 ### `GET /api/v1/runs/{run_id}/bundle`, `GET /api/v1/runs/{run_id}/report`
 
 The signed JSON bundle, and the self-contained HTML report.

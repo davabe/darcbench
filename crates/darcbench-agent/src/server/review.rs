@@ -1,0 +1,299 @@
+//! Compact, read-only history. All information comes from one authenticated
+//! bundle and its entire checked log. The projection is not signed evidence.
+
+use super::{blocking, parse_run_id, require, ApiError, AppState, TokenQuery};
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use darcbench_protocol::{
+    events::PreflightCompleted, metrics::ModuleStatus, Direction, Envelope, Event, Metric,
+    ModuleRef, ModuleResult, Profile, ResultState, RunId, RunState, Timestamp,
+};
+use darcbench_report::{event_log::RecordingTail, AuthenticatedBundle, EvidenceCounts};
+use serde::{Serialize, Serializer};
+use serde_json::Value;
+use std::{collections::HashMap, io::BufReader};
+
+pub(super) async fn get_review(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    Query(query): Query<TokenQuery>,
+) -> Result<Response, ApiError> {
+    require(&headers, &query, &state, false)?;
+    let id = parse_run_id(&run_id)?;
+    // Concurrent tabs must not multiply the memory cost of checking large
+    // bundles. Keep the permit until the blocking operation itself ends,
+    // even if the browser disconnected while the agent was reading.
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let slot = SLOT.acquire().await.map_err(|_| unavailable())?;
+    let bytes = blocking(move || {
+        let _slot = slot;
+        let bundle = state
+            .manager
+            .stored_bundle(&id)
+            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?;
+        let file = state.manager.stored_log(&id).map_err(|_| unavailable())?;
+        let tail = bundle
+            .recording_tail(BufReader::new(file))
+            .map_err(|_| unavailable())?;
+        encode(&bundle, &tail)
+    })
+    .await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+}
+
+fn unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "review_unavailable",
+        "Cannot reproduce this saved recording. Check the files locally.",
+    )
+}
+
+#[derive(Serialize)]
+struct Review<'a> {
+    schema: &'static str,
+    protocol: &'a str,
+    run_id: &'a RunId,
+    profile: Profile,
+    agent_version: &'a str,
+    scoring_model: &'a str,
+    started_at: &'a Timestamp,
+    state: RunState,
+    duration_ms: u64,
+    recorded_verdict: ResultState,
+    local_verdict: ResultState,
+    evidence: EvidenceCounts,
+    comparison_facts_checked: bool,
+    score_reproduced: bool,
+    telemetry_recomputed: bool,
+    metrics: usize,
+    events: usize,
+    bundle_digest: &'a str,
+    preflight: &'a Option<PreflightCompleted>,
+    agent_rss_peak: Option<u64>,
+    agent_rss_missing: bool,
+    telemetry: &'a std::collections::VecDeque<Envelope>,
+    milestones: Vec<Milestone<'a>>,
+    results: Results<'a>,
+}
+
+fn encode(b: &AuthenticatedBundle, tail: &RecordingTail) -> Result<Vec<u8>, ApiError> {
+    let check = b.verify_offline();
+    let evidence = check.evidence.map_err(|_| unavailable())?;
+    if check.score_card != Some(Ok(())) || check.recomputation_matched != Some(true) {
+        return Err(unavailable());
+    }
+    let view = Review {
+        schema: "darcbench.review/1",
+        protocol: &b.meta.protocol,
+        run_id: &b.run.run_id,
+        profile: b.run.profile,
+        agent_version: &b.meta.agent_version,
+        scoring_model: &b.scores.scoring_model,
+        started_at: &b.run.started_at,
+        state: b.run.state,
+        duration_ms: b.run.duration_ms,
+        recorded_verdict: b.verdict.state,
+        local_verdict: check.verdict.state,
+        evidence,
+        comparison_facts_checked: evidence.comparison_facts_checked(),
+        score_reproduced: true,
+        telemetry_recomputed: tail.summary.telemetry_recomputed,
+        metrics: b
+            .modules
+            .iter()
+            .filter(|m| matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded))
+            .map(|m| m.metrics.len())
+            .sum(),
+        events: tail.summary.events,
+        bundle_digest: &tail.summary.bundle_digest,
+        preflight: &tail.preflight,
+        agent_rss_peak: tail.agent_rss_peak,
+        agent_rss_missing: tail.agent_rss_missing,
+        telemetry: &tail.telemetry,
+        milestones: tail.milestones.iter().map(Milestone).collect(),
+        results: Results(&b.modules),
+    };
+    serde_json::to_vec(&view).map_err(|_| unavailable())
+}
+
+/// A module log line needs only its name and status. Never duplicate all
+/// observations and calibration traces in the recent event list.
+struct Milestone<'a>(&'a Envelope);
+
+impl Serialize for Milestone<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let e = self.0;
+        if let Event::ModuleCompleted(m) = &e.event {
+            return serde_json::json!({
+                "run_id": e.run_id, "protocol": e.protocol, "seq": e.seq, "type": e.kind(), "result": {
+                    "module": m.result.module, "status": m.result.status,
+                },
+            })
+            .serialize(s);
+        }
+        e.serialize(s)
+    }
+}
+
+#[derive(Serialize)]
+struct Estimate<'a> {
+    key: &'a str,
+    direction: Direction,
+    unit: &'a str,
+    value: f64,
+    summary: Summary,
+}
+
+#[derive(Serialize)]
+struct Summary {
+    n: usize,
+    cv: Option<f64>,
+    ci95: Option<(f64, f64)>,
+}
+
+impl<'a> From<&'a Metric> for Estimate<'a> {
+    fn from(m: &'a Metric) -> Self {
+        Self {
+            key: &m.key,
+            direction: m.direction,
+            unit: &m.unit,
+            value: m.value,
+            summary: Summary {
+                n: m.summary.n,
+                cv: m.summary.cv,
+                ci95: m.summary.ci95,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Cycle<'a> {
+    module: &'a ModuleRef,
+    cycle: u32,
+    status: ModuleStatus,
+    settings: &'static str,
+    metrics: Vec<Estimate<'a>>,
+}
+
+// Keep in sync with measurements.ts. Compare the values here to avoid
+// returning any module context, including filesystem and mount details.
+// A single change anywhere excludes this module from descriptive drift.
+// Full comparison coverage is a separate, stronger signed-evidence check.
+#[derive(PartialEq)]
+struct Settings<'a>(&'a str, [Option<&'a Value>; 15]);
+
+fn settings(m: &ModuleResult) -> Settings<'_> {
+    let ctx = |k: &str| m.context.get(k).filter(|v| !v.is_null());
+    let plan = |k: &str| ctx("plan")?.get(k).filter(|v| !v.is_null());
+    Settings(
+        &m.module.version,
+        [
+            ctx("threads"),
+            ctx("calibration_policy"),
+            ctx("isa_dispatch"),
+            ctx("cache_domains"),
+            plan("single_bytes"),
+            plan("multi_bytes_per_thread"),
+            plan("cache_bytes"),
+            plan("llc_bytes"),
+            plan("llc_assumed"),
+            plan("l2_bytes"),
+            plan("l2_assumed"),
+            ctx("filesystem"),
+            ctx("scratch_mount"),
+            plan("fixture_bytes"),
+            plan("direct_io"),
+        ],
+    )
+}
+
+struct Results<'a>(&'a [ModuleResult]);
+
+impl Serialize for Results<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut first = HashMap::new();
+        s.collect_seq(self.0.iter().filter_map(|m| {
+            if !matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded) {
+                return None;
+            }
+            let baseline = first
+                .entry(m.module.id.as_str())
+                .or_insert_with(|| settings(m));
+            Some(Cycle {
+                module: &m.module,
+                cycle: m.cycle,
+                status: m.status,
+                settings: if settings(m) == *baseline {
+                    "initial"
+                } else {
+                    "changed"
+                },
+                metrics: m.metrics.iter().map(Estimate::from).collect(),
+            })
+        }))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn changes_are_detected_without_returning_private_module_context() {
+        let module: ModuleResult = serde_json::from_value(json!({
+            "module":{"id":"storage.mixed","version":"3.0.0"},
+            "status":"completed","cycle":0,
+            "started_at":"2026-11-08T12:00:00Z","finished_at":"2026-11-08T12:00:01Z",
+            "duration_ms":1000,"metrics":[],
+            "context":{"scratch_mount":{"name":"private-path"},"plan":{"fixture_bytes":4096}}
+        }))
+        .unwrap();
+        let mut different = module.clone();
+        different.status = ModuleStatus::Degraded;
+        different.context["plan"]["fixture_bytes"] = json!(8192);
+        let mut other = module.clone();
+        other.context["scratch_mount"]["name"] = json!("other-path");
+        let mut failed = module.clone();
+        failed.status = ModuleStatus::Failed;
+        let mut later = module.clone();
+        later
+            .context
+            .insert("ignored".into(), json!("unused-detail"));
+        let mut updated = module.clone();
+        updated.module.version = "3.0.1".into();
+        let mut list = [module, different, failed, other, later, updated];
+        for (i, item) in list.iter_mut().enumerate() {
+            item.cycle = i as u32;
+        }
+        let bytes = serde_json::to_string(&Results(&list)).unwrap();
+        for hidden in [
+            "path",
+            "context",
+            "ignored",
+            "unused-detail",
+            "fixture_bytes",
+        ] {
+            assert!(!bytes.contains(hidden));
+        }
+        let rows: Vec<Value> = serde_json::from_str(&bytes).unwrap();
+        assert_eq!(rows.len(), 5);
+        for (row, (cycle, expected)) in rows.iter().zip([
+            (0, "initial"),
+            (1, "changed"),
+            (3, "changed"),
+            (4, "initial"),
+            (5, "changed"),
+        ]) {
+            assert_eq!(row["settings"], expected);
+            assert_eq!(row["cycle"], cycle);
+        }
+    }
+}

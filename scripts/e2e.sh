@@ -885,6 +885,32 @@ events = [json.loads(l[5:]) for l in body.splitlines() if l.startswith(b'data:')
 assert [(e['seq'], e['type']) for e in events] == [(prefix, 'report.generated'), (prefix + 1, 'run.completed')]
 assert resume(prefix + 1) == (200, b'')
 
+# The history tab reads every estimate from the signed result. It always
+# checks the full recording, even with an SSE cursor on the request.
+status, raw = resume(prefix, 'review')
+assert status == 200
+review = json.loads(raw)
+assert review['schema'] == 'darcbench.review/1' and review['run_id'] == '$RUN_ID'
+assert review['events'] == prefix + 2 and review['score_reproduced'] is True
+assert review['bundle_digest'] == events[0]['bundle_sha256']
+assert 'environment' not in review and 'scores' not in review
+assert len(review['milestones']) <= 300 and len(review['telemetry']) <= 180
+assert all(e['type'] == 'module.telemetry' for e in review['telemetry'])
+assert all(set(e['result']) == {'module', 'status'} for e in review['milestones'] if e['type'] == 'module.completed')
+assert not any(e['type'] == 'module.sample' for e in review['milestones'])
+result = json.load(open('$RUN_DIR/bundle.json'))
+measured = [m for m in result['modules'] if m['status'] in ('completed', 'degraded')]
+assert len(measured) == len(review['results']) and measured
+for m, r in zip(measured, review['results']):
+    assert set(r) == {'module', 'cycle', 'status', 'settings', 'metrics'}
+    assert all(r[k] == m[k] for k in ('module', 'cycle', 'status'))
+    expected = []
+    for metric in m['metrics']:
+        short = {k:metric[k] for k in ('key', 'unit', 'direction', 'value')}
+        short['summary'] = {k:metric['summary'][k] for k in ('n', 'cv', 'ci95')}
+        expected.append(short)
+    assert expected == r['metrics']
+
 # Keep every ID and the requested tail intact. Only the signed first record changes.
 log = Path('$RUN_DIR/events.ndjson')
 saved = log.replace('$STATE/original.ndjson')
@@ -897,6 +923,8 @@ try:
     status, body = resume(prefix - 1)
     assert status == 500 and json.loads(body)['code'] == 'event_log_unreadable'
     assert resume(prefix - 1, 'recording') == (status, body)
+    status, body = resume(prefix, 'review')
+    assert status == 409 and json.loads(body)['code'] == 'review_unavailable'
 finally:
     saved.replace(log)
 "
@@ -907,12 +935,14 @@ check "an unknown run id is still 404"  "$(curl -q -s -o /dev/null -w '%{http_co
 check "healthz is unauthenticated"      "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/healthz")" "200"
 check "inventory requires a token"      "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/inventory")" "401"
 check "recording requires a token" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/recording")" "401"
+check "review requires a token" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/review")" "401"
 curl -q -fsS -o /dev/null -c "$STATE/cookies" -X POST -H "@$STATE/auth" "$B/api/v1/session"
 SESSION=$(awk '$6 ~ /^darcbench_session_[0-9a-f]+$/ {print $7}' "$STATE/cookies")
 if [[ -n "$SESSION" && "$SESSION" != "$TOKEN" ]]; then ok "session is a separate credential"; else bad "session separation"; fi
 printf 'Authorization: Bearer %s\n' "$SESSION" > "$STATE/session-as-bearer"
 check "cookie auth reads inventory" "$(curl -q -s -o /dev/null -w '%{http_code}' -b "$STATE/cookies" "$B/api/v1/inventory")" "200"
 check "cookie auth reads the entire recording" "$(curl -q -s --max-time 30 -o /dev/null -w '%{http_code}' -b "$STATE/cookies" "$B/api/v1/runs/$RUN_ID/recording")" "200"
+check "cookie auth reads the checked review" "$(curl -q -s --max-time 30 -o /dev/null -w '%{http_code}' -b "$STATE/cookies" "$B/api/v1/runs/$RUN_ID/review")" "200"
 check "cookie cannot reveal identifying fields" "$(curl -q -fsS -b "$STATE/cookies" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "True"
 check "loopback bearer can request identifying fields" "$(curl -q -fsS -H "@$STATE/auth" "$B/api/v1/inventory?include_sensitive=true" | python3 -c 'import json,sys; print(json.load(sys.stdin)["redacted"])')" "False"
 check "cookie auth cannot start a run" "$(curl -q -s -o /dev/null -w '%{http_code}' -X POST -b "$STATE/cookies" -H 'Content-Type: application/json' -d '{}' "$B/api/v1/runs")" "403"

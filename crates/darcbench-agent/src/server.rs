@@ -37,6 +37,7 @@ use crate::runner::{
 use crate::ui;
 
 mod replay;
+mod review;
 
 /// Prefix of the session cookie the UI exchanges its bootstrap token for.
 const SESSION_COOKIE: &str = "darcbench_session";
@@ -89,6 +90,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{run_id}/cancel", post(cancel_run))
         .route("/api/v1/runs/{run_id}/events", get(stream_events))
         .route("/api/v1/runs/{run_id}/recording", get(stream_recording))
+        .route("/api/v1/runs/{run_id}/review", get(review::get_review))
         .route("/api/v1/runs/{run_id}/bundle", get(get_bundle))
         .route("/api/v1/runs/{run_id}/report", get(get_report))
         .route(
@@ -1394,6 +1396,14 @@ mod tests {
                 }),
             )
         };
+        let review = |id: &RunId, headers| {
+            review::get_review(
+                State(state.clone()),
+                headers,
+                Path(id.to_string()),
+                Query(TokenQuery::default()),
+            )
+        };
         let cookie = || {
             headers_with(
                 header::COOKIE,
@@ -1404,6 +1414,29 @@ mod tests {
                 ),
             )
         };
+        assert_eq!(
+            review(&id, HeaderMap::new()).await.err().unwrap().status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            review(&active.id, cookie()).await.err().unwrap().status,
+            StatusCode::NOT_FOUND
+        );
+        let response = review(&id, cookie()).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let projection: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(projection["schema"], "darcbench.review/1");
+        assert_eq!(projection["run_id"], id.as_str());
+        assert_eq!(projection["events"], last + 1);
+        assert_eq!(projection["local_verdict"], "invalid");
+        assert_eq!(projection["preflight"]["passed"], false);
+        assert_eq!(projection["metrics"], 0);
+        assert_eq!(projection["results"], serde_json::json!([]));
+        assert_eq!(projection["score_reproduced"], true);
+        assert!(projection.get("environment").is_none());
+        assert!(projection.get("scores").is_none());
         assert_eq!(
             fetch(&id, HeaderMap::new(), None)
                 .await
@@ -1436,6 +1469,9 @@ mod tests {
         let error = fetch(&id, cookie(), Some(last - 2)).await.err().unwrap();
         assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(error.code, "event_log_unreadable");
+        let failure = review(&id, cookie()).await.err().unwrap();
+        assert_eq!(failure.status, StatusCode::CONFLICT);
+        assert_eq!(failure.code, "review_unavailable");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

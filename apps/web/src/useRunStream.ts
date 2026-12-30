@@ -178,8 +178,67 @@ type Action =
   | { type: 'connection'; connected: boolean; closed?: boolean }
   | { type: 'events'; events: DarcEvent[] };
 
-function log(state: RunView, kind: string, text: string, severity: LogLine['severity'], seq: number): LogLine[] {
-  const next = [...state.log, { seq, kind, text, severity }];
+export type Milestone =
+  | Extract<DarcEvent, { type: 'run.created' | 'run.preflight.completed' | 'module.warning'
+    | 'module.failed' | 'report.generated' | 'run.completed' }>
+  | { type: 'module.completed'; seq: number; protocol: string; run_id: string; result: Pick<CycleResult, 'module' | 'status'> };
+
+// Live events and the saved projection use the same display rules. A
+// completed module needs no samples or context to identify its log line.
+export function logLine(event: Milestone): LogLine {
+  const line = (text: string, severity: LogLine['severity'] = 'info'): LogLine =>
+    ({ seq: event.seq, kind: event.type, text, severity });
+  switch (event.type) {
+    case 'run.created':
+      return line(`${event.profile} · ${event.modules.length} module(s) · agent ${event.agent_version}`);
+    case 'run.preflight.completed':
+      return line(`${event.risk} · ${event.passed ? 'passed' : 'BLOCKED'} · ~${event.estimated_duration_s}s estimated`,
+        event.passed ? 'info' : 'error');
+    case 'module.warning':
+      return line(`${event.code}: ${event.message}`, 'warning');
+    case 'module.failed':
+      return line(`${event.module.id}: ${event.error}`, 'error');
+    case 'module.completed':
+      return line(`${event.result.module.id} · ${event.result.status}`);
+    case 'report.generated':
+      return line(`${event.formats.join(', ')} · ${event.bytes} bytes`);
+    case 'run.completed':
+      return line(
+        `${event.state} · verdict ${event.verdict.state} · ${event.modules_completed} completed, ${event.modules_failed} failed`,
+        event.state === 'completed' ? 'info' : 'warning',
+      );
+  }
+}
+
+export function telemetryPoint(event: Extract<DarcEvent, { type: 'module.telemetry' }>): TelemetryPoint {
+  const rss = event.agent_rss_bytes;
+  const agentRssBytes = rss != null && Number.isSafeInteger(rss) && rss > 0 && rss % 1024 === 0
+    ? rss : null;
+  return {
+    monoMs: event.mono_ms,
+    cpuBusy: event.cpu_unavailable ? null : event.cpu_busy_pct,
+    cpuExternal: event.cpu_unavailable || event.cpu_external_unavailable ? null : event.cpu_external_busy_pct,
+    cpuSteal: event.cpu_unavailable ? null : event.cpu_steal_pct,
+    ...(event.cgroup_cpu && event.cgroup_cpu.elapsed_usec > 0
+      ? {
+          cgroupCpus: event.cgroup_cpu.usage_usec / event.cgroup_cpu.elapsed_usec,
+          throttledPeriods: event.cgroup_cpu.throttled_periods,
+        }
+      : {}),
+    load1: event.procfs?.load1 === false ? null : event.load1,
+    memUsed: event.procfs?.memory === false || !event.mem_total_bytes ? null : event.mem_used_bytes,
+    memTotal: event.procfs?.memory === false || !event.mem_total_bytes ? null : event.mem_total_bytes,
+    agentRssBytes,
+    freqMhz: event.cpu_freq_mhz ?? null,
+    tempC: event.cpu_temp_c ?? null,
+    criticalMarginC: event.cpu_critical_margin_c,
+    partialThermals: event.cpu_critical_margin_partial,
+    coreCoverage: event.cpu_core_coverage,
+  };
+}
+
+function log(state: RunView, event: Milestone): LogLine[] {
+  const next = [...state.log, logLine(event)];
   return next.length > LOG_LIMIT ? next.slice(next.length - LOG_LIMIT) : next;
 }
 
@@ -218,7 +277,7 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
         scoringModel: event.scoring_model,
         moduleTotal: event.modules.length,
         state: 'preflight',
-        log: log(state, event.type, `${event.profile} · ${event.modules.length} module(s) · agent ${event.agent_version}`, 'info', event.seq),
+        log: log(state, event),
       };
 
     case 'run.preflight.completed':
@@ -227,13 +286,7 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
         preflight: event,
         // Even blocked runs still publish a report and a terminal verdict.
         state: event.passed ? 'running' : 'finalizing',
-        log: log(
-          state,
-          event.type,
-          `${event.risk} · ${event.passed ? 'passed' : 'BLOCKED'} · ~${event.estimated_duration_s}s estimated`,
-          event.passed ? 'info' : 'error',
-          event.seq,
-        ),
+        log: log(state, event),
       };
 
     case 'module.queued':
@@ -269,30 +322,8 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
     }
 
     case 'module.telemetry': {
-      const rss = event.agent_rss_bytes;
-      const agentRssBytes = rss != null && Number.isSafeInteger(rss) && rss > 0 && rss % 1024 === 0
-        ? rss : null;
-      const point: TelemetryPoint = {
-        monoMs: event.mono_ms,
-        cpuBusy: event.cpu_unavailable ? null : event.cpu_busy_pct,
-        cpuExternal: event.cpu_unavailable || event.cpu_external_unavailable ? null : event.cpu_external_busy_pct,
-        cpuSteal: event.cpu_unavailable ? null : event.cpu_steal_pct,
-        ...(event.cgroup_cpu && event.cgroup_cpu.elapsed_usec > 0
-          ? {
-              cgroupCpus: event.cgroup_cpu.usage_usec / event.cgroup_cpu.elapsed_usec,
-              throttledPeriods: event.cgroup_cpu.throttled_periods,
-            }
-          : {}),
-        load1: event.procfs?.load1 === false ? null : event.load1,
-        memUsed: event.procfs?.memory === false || !event.mem_total_bytes ? null : event.mem_used_bytes,
-        memTotal: event.procfs?.memory === false || !event.mem_total_bytes ? null : event.mem_total_bytes,
-        agentRssBytes,
-        freqMhz: event.cpu_freq_mhz ?? null,
-        tempC: event.cpu_temp_c ?? null,
-        criticalMarginC: event.cpu_critical_margin_c,
-        partialThermals: event.cpu_critical_margin_partial,
-        coreCoverage: event.cpu_core_coverage,
-      };
+      const point = telemetryPoint(event);
+      const agentRssBytes = point.agentRssBytes ?? null;
       const telemetry = [...state.telemetry, point];
       return {
         ...base,
@@ -308,7 +339,7 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
     case 'module.warning':
       return {
         ...base,
-        log: log(state, event.type, `${event.code}: ${event.message}`, 'warning', event.seq),
+        log: log(state, event),
       };
 
     case 'module.completed':
@@ -318,7 +349,7 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
         // live rows, including keys that did not make it into the result.
         liveMetrics: withoutModule(base.liveMetrics, event.result.module.id),
         results: [...state.results, cycleResult(event.result)],
-        log: log(state, event.type, `${event.result.module.id} · ${event.result.status}`, 'info', event.seq),
+        log: log(state, event),
       };
 
     case 'module.cancelled':
@@ -328,7 +359,7 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
       return {
         ...base,
         liveMetrics: withoutModule(base.liveMetrics, event.module.id),
-        log: log(state, event.type, `${event.module.id}: ${event.error}`, 'error', event.seq),
+        log: log(state, event),
       };
 
     case 'score.provisional':
@@ -345,7 +376,7 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
       return {
         ...base,
         bundleDigest: event.bundle_sha256,
-        log: log(state, event.type, `${event.formats.join(', ')} · ${event.bytes} bytes`, 'info', event.seq),
+        log: log(state, event),
       };
 
     case 'run.completed':
@@ -356,13 +387,7 @@ function foldEvent(state: RunView, event: DarcEvent): RunView {
         liveMetrics: new Map(),
         currentModule: null,
         progress: 1,
-        log: log(
-          state,
-          event.type,
-          `${event.state} · verdict ${event.verdict.state} · ${event.modules_completed} completed, ${event.modules_failed} failed`,
-          event.state === 'completed' ? 'info' : 'warning',
-          event.seq,
-        ),
+        log: log(state, event),
       };
 
     case 'run.invalidated':

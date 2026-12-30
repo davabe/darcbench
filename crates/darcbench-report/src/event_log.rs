@@ -18,10 +18,12 @@ use crate::evidence::stream;
 use crate::{bundle::COMPARABILITY_CONTEXT_KEY, Bundle};
 
 mod replay;
+mod tail;
 mod telemetry;
 #[cfg(test)]
 use crate::TelemetrySummary;
 pub use replay::{prepare_replay, PreparedReplay};
+pub use tail::RecordingTail;
 #[cfg(test)]
 use telemetry::{thermal_stop_consistent, valid_counter_intervals};
 
@@ -1058,6 +1060,50 @@ mod tests {
             b.telemetry.agent_rss = Some(impossible);
             assert!(!b.telemetry_consistent());
         }
+    }
+
+    #[test]
+    fn a_saved_review_checks_discarded_ticks_and_keeps_the_peak_before_the_chart() {
+        let mut b = endurance_bundle(2);
+        let total = 201;
+        b.telemetry.cycle_windows[0].end = total;
+        b.telemetry.cycle_windows[1].start = total;
+        b.telemetry.cycle_windows[1].end = total;
+        let (b, raw) = signed_stream(b, &[preflight()], |events| {
+            events.splice(
+                7..7,
+                (0..total).map(|i| {
+                    (
+                        0,
+                        rss_tick(match i {
+                            0 => Some(8192),
+                            1 => None,
+                            _ => Some(1024),
+                        }),
+                    )
+                }),
+            );
+        });
+        let bundle = crate::AuthenticatedBundle::try_from(b).unwrap();
+        let tail = bundle.recording_tail(raw.as_bytes()).unwrap();
+        assert_eq!(
+            tail.summary,
+            verify_reader(&bundle, raw.as_bytes()).unwrap()
+        );
+        assert_eq!(tail.telemetry.len(), 180);
+        assert_eq!(tail.agent_rss_peak, Some(8192));
+        assert!(tail.agent_rss_missing);
+        assert_eq!(tail.preflight, Some(preflight()));
+        assert!(tail
+            .milestones
+            .iter()
+            .all(|m| !matches!(m.event, Event::ModuleTelemetry(_) | Event::ModuleSample(_))));
+        let altered = raw.replacen(r#""agent_rss_bytes":8192"#, r#""agent_rss_bytes":4096"#, 1);
+        assert_ne!(altered, raw);
+        assert!(matches!(
+            bundle.recording_tail(altered.as_bytes()),
+            Err(LogError::Digest)
+        ));
     }
 
     #[test]
@@ -2170,6 +2216,10 @@ mod tests {
         assert_eq!(replay, event);
         assert_eq!(expected, crate::verify_offline(&b));
         assert_eq!(event, verify_reader(&b, raw.as_bytes()));
+        assert_eq!(
+            owned.recording_tail(raw.as_bytes()).unwrap().summary,
+            *event.as_ref().unwrap()
+        );
         assert_eq!(event.unwrap().bundle_digest, digest);
         let altered = raw.replace(&digest, "different report");
         let changed = raw.replacen(r#""seq":0"#, r#""seq":0,"other":true"#, 1);
@@ -2183,6 +2233,7 @@ mod tests {
             let (rechecked, replay) = owned.verify_recording(data);
             assert_eq!(rechecked, expected);
             assert_eq!(replay, log);
+            assert_eq!(owned.recording_tail(data).err().as_ref(), Some(&reason));
             assert_eq!(log, Err(reason));
         }
 

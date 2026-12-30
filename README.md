@@ -268,8 +268,9 @@ while you browse. The signed bundle retains the complete history.
 To revisit a saved run, open **History and comparison**. With one finished
 run select **Review recording**. With multiple runs choose **Review baseline**
 or **Review candidate**. The new tab uses the current read-only session
-to check the saved bundle and event log, then shows the recorded verdict,
-measurements, cycle changes and recent telemetry. Keep the original
+to check the saved bundle and complete event log. It shows the original
+verdict alongside the local recheck, measurements, cycle changes and
+recent telemetry. Only the compact review goes to the tab. Keep the original
 `events.ndjson` alongside `bundle.json`. Reviewing a long run reads both
 files, so wait until other measurements finish on a busy host.
 
