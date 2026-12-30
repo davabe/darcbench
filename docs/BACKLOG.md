@@ -260,9 +260,10 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 
 - [x] Exercise [limited free space and inodes](experiments/2026-12-30-publication.md)
       in a disposable guest, including exhaustion after measurement starts.
-- [ ] Extend end-to-end failure coverage across missing prerequisites,
-      occupied ports, failed container or database startup,
-      invalid WordPress provisioning and unavailable network services.
+- [x] Exercise [offline network and missing runtime prerequisites](experiments/2026-12-30-network-readiness.md)
+      with both ordinary and strict admission, as root and an ordinary user.
+- [ ] Extend end-to-end failure coverage across occupied ports, failed
+      container or database startup and invalid WordPress provisioning.
       Include post-failure cleanup and retention of partial evidence.
 - [x] ~~`scripts/e2e.sh` never fetches a per-run endpoint for a run it did not
       start inside the serving process~~ - which is why the `serve` defect above
@@ -270,7 +271,7 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       bundle and report of a run made by an earlier process, that the replayed
       event stream matches `events.ndjson` line for line and ends on
       `run.completed`, and that cancelling a finished run is still refused.
-- [ ] Root vs non-root test matrix.
+- [ ] Extend root and ordinary-user coverage beyond the offline and missing-runtime matrix.
 - [x] Add a native arm64 CI job for the Linux candidate archive.
 - [x] Slow-SSE-client test with a consumer that stops reading.
 - [x] Tampered bundles. Rather than stored fixtures, a test edits every

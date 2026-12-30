@@ -363,7 +363,7 @@ fn download_rate(streams: &[Option<Phases>]) -> Option<f64> {
 /// Trust anchors come from the host store - see ADR-0011: a tool running on
 /// someone else's server should trust the CAs that machine's administrator
 /// trusts, not a snapshot baked into the binary.
-fn tls_config() -> Result<Arc<rustls::ClientConfig>, ModuleError> {
+pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, ModuleError> {
     let mut roots = rustls::RootCertStore::empty();
     let loaded = rustls_native_certs::load_native_certs();
     for certificate in loaded.certs {

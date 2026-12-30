@@ -821,6 +821,24 @@ fn service_refusal() -> PreflightFinding {
     }
 }
 
+/// Ordinary runs can preserve results from unrelated modules. Leave
+/// admission unchanged and record only a failed network prerequisite.
+pub(crate) fn network_advisory(
+    result: &mut PreflightCompleted,
+    check: Result<&'static str, String>,
+) {
+    if let Err(detail) = check {
+        result.findings.push(PreflightFinding {
+            check: "network.readiness".into(),
+            severity: Severity::Warning,
+            message: format!(
+                "`network.transfer` {detail} Review the network prerequisites before running."
+            ),
+            blocking: false,
+        });
+    }
+}
+
 /// Probe errors are terminal admission decisions. A failed worker or a lost
 /// probe result must never behave like an empty list of errors.
 pub(crate) fn record_probes(
@@ -1890,6 +1908,40 @@ mod tests {
             reason: "test".into(),
         });
         refused(&inv);
+    }
+
+    #[test]
+    fn local_network_warning_does_not_change_ordinary_admission() {
+        let registry = Registry::builtin();
+        let modules = [ModuleId::new("network.transfer").unwrap()];
+        let dir = std::env::temp_dir();
+        let mut result = run(&input(
+            &quiet_inventory(),
+            &registry,
+            &modules,
+            &dir,
+            &quick_params(&dir),
+        ));
+        let before = result.findings.len();
+        network_advisory(&mut result, Ok("ready locally"));
+        assert_eq!(result.findings.len(), before);
+        for passed in [true, false] {
+            result.passed = passed;
+            network_advisory(&mut result, Err("No local trust anchors.".into()));
+            assert_eq!(result.passed, passed);
+            let finding = result.findings.pop().unwrap();
+            assert_eq!(finding.check, "network.readiness");
+            assert_eq!(finding.severity, Severity::Warning);
+            assert!(!finding.blocking);
+        }
+        result.passed = true;
+        record_probes(
+            &mut result,
+            &modules,
+            &[Err("No local trust anchors.".into())],
+        );
+        assert!(!result.passed);
+        assert!(result.findings.last().unwrap().blocking);
     }
 
     #[test]

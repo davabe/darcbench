@@ -96,6 +96,66 @@ fn check_images(
     Ok("local engine and pinned images available. Runtime limits are checked at launch")
 }
 
+// Linux reports administrative state in /sys/class/net/<if>/flags.
+// The name and operstate do not identify loopback. A virtual, bonded,
+// tunnel or IPv6-only link is just as eligible as a physical adapter.
+fn enabled_link(root: &std::path::Path) -> Option<bool> {
+    const IFF_UP: u32 = 1;
+    const IFF_LOOPBACK: u32 = 1 << 3;
+    let mut seen = false;
+    let mut incomplete = false;
+    for entry in std::fs::read_dir(root).ok()? {
+        let Ok(entry) = entry else {
+            incomplete = true;
+            continue;
+        };
+        // Control files such as bonding_masters are not adapters.
+        if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let flags = std::fs::read_to_string(entry.path().join("flags"))
+            .ok()
+            .and_then(|s| u32::from_str_radix(s.trim().strip_prefix("0x")?, 16).ok());
+        let Some(flags) = flags else {
+            incomplete = true;
+            continue;
+        };
+        seen = true;
+        if flags & (IFF_UP | IFF_LOOPBACK) == IFF_UP {
+            return Some(true);
+        }
+    }
+    (seen && !incomplete).then_some(false)
+}
+
+fn network_status(tls: bool, link: Option<bool>) -> Result<&'static str, String> {
+    let mut reasons = Vec::new();
+    if !tls {
+        reasons.push(
+            "Could not configure TLS with the local trust store. Check the system CA certificates.",
+        );
+    }
+    match link {
+        Some(false) => reasons.push("No enabled non-loopback network interface was found."),
+        None => reasons.push("Could not confirm an enabled non-loopback interface from sysfs."),
+        Some(true) => {}
+    }
+    if reasons.is_empty() {
+        Ok("local TLS and an enabled non-loopback interface are available. DNS and endpoint reachability are untested")
+    } else {
+        Err(reasons.join(" "))
+    }
+}
+
+/// Check local prerequisites only. A route lookup, DNS query or handshake
+/// would change the environment before a timed network measurement.
+pub fn network() -> Result<&'static str, String> {
+    network_status(
+        crate::network_transfer::tls_config().is_ok(),
+        enabled_link(std::path::Path::new("/sys/class/net")),
+    )
+}
+
 /// Results are in plan order. Only fixed diagnostics and trusted catalogue
 /// references can leave this function, never child output or local paths.
 pub fn check(
@@ -121,8 +181,8 @@ pub fn check(
                 crate::cpu_mixed::MODULE_ID
                 | crate::memory_bandwidth::MODULE_ID
                 | crate::storage_mixed::MODULE_ID
-                | crate::web_static::MODULE_ID
-                | crate::network_transfer::MODULE_ID => Ok("no external runtime required"),
+                | crate::web_static::MODULE_ID => Ok("no external runtime required"),
+                crate::network_transfer::MODULE_ID => network(),
                 key => {
                     let (keys, published_port) =
                         images(key).ok_or("unknown runtime requirements")?;
@@ -138,6 +198,41 @@ pub fn check(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_network_readiness_needs_both_tls_and_an_enabled_non_loopback_link() {
+        let root =
+            std::env::temp_dir().join(darcbench_protocol::RunId::try_new().unwrap().as_str());
+        let flags = |name: &str, bits| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("flags"), format!("0x{bits:x}\n")).unwrap();
+        };
+        assert_eq!(enabled_link(&root), None);
+        flags("renamed", 0x9);
+        std::fs::write(root.join("bonding_masters"), "").unwrap();
+        assert_eq!(enabled_link(&root), Some(false));
+        flags("down", 0x1002);
+        assert_eq!(enabled_link(&root), Some(false));
+        std::fs::create_dir(root.join("incomplete")).unwrap();
+        assert_eq!(enabled_link(&root), None);
+        std::fs::write(root.join("incomplete/flags"), "invalid").unwrap();
+        assert_eq!(enabled_link(&root), None);
+        flags("tunnel", 0x1011);
+        assert_eq!(enabled_link(&root), Some(true));
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert!(network_status(true, Some(true)).is_ok());
+        assert!(network_status(true, None).unwrap_err().contains("sysfs"));
+        assert!(network_status(true, Some(false))
+            .unwrap_err()
+            .contains("interface"));
+        assert!(network_status(false, Some(true))
+            .unwrap_err()
+            .contains("CA certificates"));
+        let both = network_status(false, Some(false)).unwrap_err();
+        assert!(both.contains("interface") && both.contains("CA certificates"));
+    }
 
     #[test]
     fn no_interpreter_or_missing_engine_cannot_pass() {

@@ -119,6 +119,15 @@ beforehand. These checks start no containers and cannot predict every
 runtime failure. The run checks readiness again. Even `--force` cannot
 override a blocker.
 
+For `network.transfer`, the agent also checks that it can configure TLS
+using the local trust store and confirm at least one administratively
+enabled non-loopback interface through Linux sysfs. Virtual and IPv6-only
+interfaces qualify. The preview sends no DNS requests or measurement
+traffic. It cannot establish carrier state, routing, DNS service, remote
+availability or whether the local roots will validate a specific endpoint.
+A missing prerequisite gives a `network.readiness` warning in ordinary
+mode. With `--require-all` it blocks the whole plan before measurements.
+
 A preflight refusal prevents measurement. After a completed run a failed,
 degraded, skipped or missing selected module or missing metric yields exit
 1 and leaves the signed evidence for review. In automation require exit 0

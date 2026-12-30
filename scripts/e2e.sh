@@ -218,8 +218,24 @@ assert any(f['check']=='storage.wear' and not f['blocking'] for f in d['prefligh
 assert d['preflight']['risk'] in ('heavy_load','production_risk'), d['preflight']['risk']
 assert d['preflight']['estimated_network_bytes'] == 0, \
     'the default profile must make no outbound connection'
-assert not any(f['check']=='network.egress' for f in d['preflight']['findings']), \
+assert not any(f['check'] in ('network.egress','network.readiness') for f in d['preflight']['findings']), \
     'nothing to disclose means nothing to say'
+"
+pycheck "network preview reports an empty CA store without probing an endpoint" "
+import json,os,pathlib,subprocess,tempfile
+with tempfile.TemporaryDirectory() as tmp:
+    base=pathlib.Path(tmp)
+    certs=base/'empty'
+    certs.mkdir()
+    env=dict(os.environ,SSL_CERT_FILE=str(base/'missing'),SSL_CERT_DIR=str(certs))
+    p=subprocess.run([os.environ['DARCBENCH_BIN'],'doctor','--json','--modules','network.transfer'],
+                     env=env,capture_output=True,timeout=60)
+    assert p.returncode in (0,2)
+    result=json.loads(p.stdout)['preflight']
+    warning,=[f for f in result['findings'] if f['check']=='network.readiness']
+    assert not warning['blocking'] and warning['severity']=='warning'
+    assert 'CA certificates' in warning['message'] and tmp not in warning['message']
+    assert not pathlib.Path(os.environ['DARCBENCH_HOME']).exists()
 "
 pycheck "doctor blocks an unsafe state directory without creating any files" "
 import json,os,pathlib,subprocess,tempfile

@@ -816,6 +816,11 @@ impl RunPlan {
         if self.require_all && result.passed {
             let checks = darcbench_modules::prerequisites::check(&self.modules, || false);
             crate::preflight::record_probes(&mut result, &self.modules, &checks);
+        } else if !self.require_all && result.estimated_network_bytes > 0 {
+            crate::preflight::network_advisory(
+                &mut result,
+                darcbench_modules::prerequisites::network(),
+            );
         }
         (result, params)
     }
@@ -1895,6 +1900,16 @@ impl RunManager {
                 "process.privileges".into(),
             ],
         };
+        if plan
+            .modules
+            .iter()
+            .any(|id| id.as_str() == darcbench_modules::network_transfer::MODULE_ID)
+        {
+            started.checks.push("network.egress".into());
+            if !plan.require_all {
+                started.checks.push("network.readiness".into());
+            }
+        }
         if plan.require_all {
             started
                 .checks
@@ -1922,6 +1937,11 @@ impl RunManager {
             .await
             .unwrap_or_default();
             crate::preflight::record_probes(&mut preflight, &plan.modules, &checks);
+        } else if !plan.require_all && preflight.estimated_network_bytes > 0 {
+            let check = tokio::task::spawn_blocking(darcbench_modules::prerequisites::network)
+                .await
+                .unwrap_or_else(|_| Err("Local readiness check did not finish.".into()));
+            crate::preflight::network_advisory(&mut preflight, check);
         }
         let passed = preflight.passed;
         let mut write_budget = plan.cycle_target.and_then(|_| {
