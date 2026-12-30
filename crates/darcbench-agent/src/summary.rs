@@ -15,21 +15,29 @@ use std::path::Path;
 mod timeline;
 
 #[derive(Clone, Copy)]
-pub(crate) enum View {
+pub(crate) enum View<'a> {
     Summary,
-    Timeline { json: bool },
+    Timeline {
+        json: bool,
+    },
+    Samples {
+        selection: &'a crate::samples::Selection,
+        cycle: u32,
+        json: bool,
+    },
 }
 
-impl View {
+impl View<'_> {
     fn name(self) -> &'static str {
         match self {
             Self::Summary => "Summary",
             Self::Timeline { .. } => "Timeline",
+            Self::Samples { .. } => "Samples",
         }
     }
 }
 
-pub(crate) fn report(state_dir: &Path, run_id: Option<String>, view: View) -> Result<i32> {
+pub(crate) fn report(state_dir: &Path, run_id: Option<String>, view: View<'_>) -> Result<i32> {
     let _state = artifacts::state_lock(state_dir, false)?;
     let read = artifacts::archive_lock(state_dir)?;
     let runs = state_dir.join("runs");
@@ -66,10 +74,23 @@ fn review(
     b: &AuthenticatedBundle,
     events: impl BufRead,
     out: &mut impl Write,
-    view: View,
+    view: View<'_>,
 ) -> io::Result<i32> {
     let label = view.name();
     let (check, log) = match view {
+        View::Samples {
+            selection,
+            cycle,
+            json,
+        } => {
+            return match crate::samples::read(b, events, selection, cycle, None) {
+                Ok(data) => data.print(out, json),
+                Err(error) => {
+                    noteln!("Samples unavailable. {}", error.message());
+                    Ok(3)
+                }
+            };
+        }
         View::Summary => {
             let (check, log) = b.verify_recording(events);
             (check, log.map(|summary| (summary, None)))
@@ -454,10 +475,21 @@ mod tests {
         let mut bundle = historical();
         let mut out = vec![];
         let checked = AuthenticatedBundle::try_from(bundle.clone()).unwrap();
+        let selection = "cpu.mixed/integer_sort.multi".parse().unwrap();
         for view in [
             View::Summary,
             View::Timeline { json: false },
             View::Timeline { json: true },
+            View::Samples {
+                selection: &selection,
+                cycle: 0,
+                json: true,
+            },
+            View::Samples {
+                selection: &selection,
+                cycle: 0,
+                json: false,
+            },
         ] {
             assert_eq!(review(&checked, &b""[..], &mut out, view).unwrap(), 3);
             assert!(out.is_empty());

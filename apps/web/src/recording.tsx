@@ -59,7 +59,7 @@ function Results({ view, data }: Review) {
       )}
       <CycleDriftPanel results={view.results} incomplete={false} />
       {data.cpu_scaling && <CpuScalingPanel cpu={data.cpu_scaling} />}
-      <MetricTable metrics={metrics} cycleWindow={cycleWindow} webCapacity={webCapacity} recorded />
+      <MetricTable metrics={metrics} cycleWindow={cycleWindow} webCapacity={webCapacity} recorded review={data} />
       {data.timeline && <TimelinePanel timeline={data.timeline} />}
       {view.latest && (
         <Telemetry latest={view.latest} history={view.telemetry} recorded

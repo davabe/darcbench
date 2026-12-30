@@ -14,6 +14,8 @@ import { memo, useEffect, useRef, useState } from 'react';
 import type { CategoryScore, PreflightCompleted, RiskClass } from './types';
 import { metricId, type CycleWindow, type LogLine, type MetricRow, type TelemetryPoint } from './useRunStream';
 import { formatMeasurements } from './format';
+import { SamplesDialog } from './SamplesDialog';
+import type { SavedReview } from './review';
 import { LoopbackNote, WebCapacityDetails, type CycleCapacity } from './webCapacity';
 
 /**
@@ -453,7 +455,9 @@ function CycleBrowser({ first, second, index, latestIndex, select, recorded }: C
 }
 
 // A new sample changes only its own row. Leave finished intervals formatted.
-const MeasurementRow = memo(function MeasurementRow({ metric }: { metric: MetricRow }) {
+const MeasurementRow = memo(function MeasurementRow({ metric, inspect }: {
+  metric: MetricRow; inspect?: (row: MetricRow) => void;
+}) {
   const { summary } = metric;
   const cv = summary?.cv ?? null;
   const [value, low, high] = formatMeasurements(metric.value, ...(summary?.ci95 ?? []));
@@ -462,7 +466,13 @@ const MeasurementRow = memo(function MeasurementRow({ metric }: { metric: Metric
       <td><code>{metric.module}</code></td>
       <td>{metric.cycle ?? '—'}</td>
       <td>
-        <code>{metric.key}</code>
+        {inspect && summary && metric.cycle !== null ? (
+          <button type="button" className="sample-trigger" aria-haspopup="dialog"
+            aria-label={`Inspect repetitions for ${metric.module} ${metric.key} cycle ${metric.cycle}`}
+            onClick={() => inspect(metric)}>
+            <code>{metric.key}</code>
+          </button>
+        ) : <code>{metric.key}</code>}
         {!summary && <span className="pill">live</span>}
       </td>
       <td className="num">{value}</td>
@@ -475,8 +485,12 @@ const MeasurementRow = memo(function MeasurementRow({ metric }: { metric: Metric
 });
 
 export const MetricTable = memo(function MetricTable({
-  metrics, cycleWindow, webCapacity, recorded = false,
-}: { metrics: MetricRow[]; cycleWindow?: CycleWindow; webCapacity?: CycleCapacity[]; recorded?: boolean }) {
+  metrics, cycleWindow, webCapacity, recorded = false, review,
+}: {
+  metrics: MetricRow[]; cycleWindow?: CycleWindow; webCapacity?: CycleCapacity[];
+  recorded?: boolean; review?: SavedReview;
+}) {
+  const [selected, inspect] = useState<MetricRow | null>(null);
   return (
     <section className="panel" aria-labelledby="metrics-heading">
       <h2 id="metrics-heading">Raw measurements</h2>
@@ -485,7 +499,11 @@ export const MetricTable = memo(function MetricTable({
         independent observations and are descriptive for adaptive sampling. Serial dependence
         can reduce coverage substantially.
         Cycle numbers start at zero.
+        {review && metrics.length > 0 && ' Select a metric name to check its individual repetitions.'}
       </p>
+      {review && selected && (
+        <SamplesDialog review={review} row={selected} dismiss={() => inspect(null)} />
+      )}
       {cycleWindow && <CycleBrowser {...cycleWindow} recorded={recorded} />}
       {(!!webCapacity?.length || metrics.some(m => m.module === 'web.static')) && <LoopbackNote />}
       {webCapacity?.map(item => <WebCapacityDetails key={item.cycle} {...item} />)}
@@ -511,7 +529,8 @@ export const MetricTable = memo(function MetricTable({
                 </td>
               </tr>
             )}
-            {metrics.map(metric => <MeasurementRow key={metricId(metric)} metric={metric} />)}
+            {metrics.map(metric => <MeasurementRow key={metricId(metric)} metric={metric}
+              inspect={review ? inspect : undefined} />)}
           </tbody>
         </table>
       </div>

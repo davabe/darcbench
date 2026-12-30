@@ -664,6 +664,7 @@ try:
     call(chosen,3)
     call(timeline,3)
     call(timeline+['--json'],3)
+    call(['report',root.name,'--samples','cpu.mixed/integer_sort.multi','--json'],3)
     call(['report','--summary'],3)
 finally:
     saved.replace(events)
@@ -672,6 +673,8 @@ assert call(timeline,0)==series
 "
 try "timeline agrees with all recorded ticks and signed cycle offsets" \
   python3 -I "$ROOT/scripts/check-timeline.py" "$RUN_DIR" "$STATE/timeline.json"
+try "repetitions and each omitted median match the signed metric" \
+  python3 -I "$ROOT/scripts/check-samples.py" "$RUN_DIR" "$STATE/samples.json"
 pycheck "CPU speedup and sensitivity agree with independent changes to each timed series" "
 import json, math, statistics
 b=json.load(open('$RUN_DIR/bundle.json'))
@@ -978,6 +981,24 @@ for m, r in zip(measured, review['results']):
         expected.append(short)
     assert expected == r['metrics']
 
+from urllib.parse import urlencode
+samples = json.load(open('$STATE/samples.json'))
+query = {k:samples[k] for k in ('module','metric','cycle')}
+query['digest'] = review['bundle_digest']
+endpoint = 'samples?' + urlencode(query)
+status, raw = resume(prefix, endpoint)
+assert status == 200 and json.loads(raw) == samples
+other = query['digest'][:-1] + ('1' if query['digest'][-1] == '0' else '0')
+for change, code, err in [
+    ({'digest':other}, 409, 'recording_changed'),
+    ({'digest':''}, 400, 'invalid_series'),
+    ({'cycle':52}, 404, 'unknown_series'),
+    ({'metric':'metric.unknown'}, 404, 'unknown_series'),
+]:
+    status, raw = resume(prefix, 'samples?' + urlencode(dict(query, **change)))
+    assert status == code and json.loads(raw)['code'] == err
+    assert 'samples' not in json.loads(raw)
+
 # Keep every ID and the requested tail intact. Only the signed first record changes.
 log = Path('$RUN_DIR/events.ndjson')
 saved = log.replace('$STATE/original.ndjson')
@@ -992,6 +1013,7 @@ try:
     assert resume(prefix - 1, 'recording') == (status, body)
     status, body = resume(prefix, 'review')
     assert status == 409 and json.loads(body)['code'] == 'review_unavailable'
+    assert resume(prefix, endpoint) == (status, body)
 finally:
     saved.replace(log)
 "
@@ -1003,6 +1025,7 @@ check "healthz is unauthenticated"      "$(curl -q -s -o /dev/null -w '%{http_co
 check "inventory requires a token"      "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/inventory")" "401"
 check "recording requires a token" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/recording")" "401"
 check "review requires a token" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/review")" "401"
+check "the samples endpoint requires authentication" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/samples")" "401"
 curl -q -fsS -o /dev/null -c "$STATE/cookies" -X POST -H "@$STATE/auth" "$B/api/v1/session"
 SESSION=$(awk '$6 ~ /^darcbench_session_[0-9a-f]+$/ {print $7}' "$STATE/cookies")
 if [[ -n "$SESSION" && "$SESSION" != "$TOKEN" ]]; then ok "session is a separate credential"; else bad "session separation"; fi
@@ -1224,6 +1247,8 @@ assert d['evidence']['samples'] > 0, 'a diagnosis must rest on telemetry actuall
 "$BIN" report "$CYCLING_ID" --timeline --json > "$STATE/cycling-timeline.json"
 try "each Endurance timeline window matches its recorded ticks" \
   python3 -I "$ROOT/scripts/check-timeline.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" "$STATE/cycling-timeline.json"
+try "the last measured Endurance cycle has its own repetitions" \
+  python3 -I "$ROOT/scripts/check-samples.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" "$STATE/cycling-samples.json" last
 pycheck "terminal cycle counts and retention match the independent diagnosis" "
 import json
 d=json.load(open('$STATE/within.json'))['diagnostics']

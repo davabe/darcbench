@@ -163,4 +163,9 @@ export const api = {
   reviewUrl(runId: string): string {
     return `${API}/runs/${encodeURIComponent(runId)}/review`;
   },
+
+  samplesUrl(runId: string, module: string, metric: string, cycle: number, digest: string): string {
+    const query = new URLSearchParams({ module, metric, cycle: String(cycle), digest });
+    return `${API}/runs/${encodeURIComponent(runId)}/samples?${query}`;
+  },
 };

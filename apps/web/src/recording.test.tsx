@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { cycleResult } from './measurements';
 import type { SavedReview } from './review';
+import type { Series } from './samples';
 import type { Timeline, TimeWindow } from './timeline';
 import type { WebCapacity } from './webCapacity';
 import { FakeEventSource } from './test/eventSource';
@@ -122,6 +123,101 @@ function savedCpu() {
   data.metrics = data.evidence.sampled_metrics = data.results.length * 10;
   return { data, cpu };
 }
+
+function series(cycle = 2): Series {
+  return {
+    schema: 'darcbench.samples/1', run_id: id, bundle_digest: digest,
+    state: 'completed', local_verdict: 'custom', events: 600, cycle,
+    module: 'cpu.mixed', metric: 'hash.single', module_status: 'completed', median: 120,
+    direction: 'higher_is_better', unit: 'MB/s', n: 7, summary_only: false,
+    samples: [
+      { role: 'warmup', rep: 0, value: 380, duration_ms: 17, mad_flag: false, median_without: null },
+      ...[118, 120, 119, 121, 120, 119, 900].map((value, rep) => ({
+        role: 'measured' as const, rep, value, duration_ms: 10.2, mad_flag: value === 900,
+        median_without: value < 120 ? 120 : 119.5,
+      })),
+    ],
+  };
+}
+
+describe('recorded repetitions', () => {
+  const show = (cycle = 2) => screen.getByRole('button', {
+    name: `Inspect repetitions for cpu.mixed hash.single cycle ${cycle}`,
+  });
+  const reply = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status });
+
+  it('fetches one row only on demand, even in Strict Mode, without a bearer', async () => {
+    request.mockImplementation(async () => response(saved()));
+    render(<StrictMode><App /></StrictMode>);
+    await screen.findByText('Raw measurements');
+    request.mockReset().mockResolvedValueOnce(reply(series()));
+    fireEvent.click(show());
+    expect(await screen.findByRole('table', { name: 'Recorded repetitions' })).toBeTruthy();
+    expect(request).toHaveBeenCalledTimes(1);
+    const [url, init] = request.mock.calls[0]!;
+    expect(url).toBe(`./api/v1/runs/${id}/samples?module=cpu.mixed&metric=hash.single&cycle=2&digest=${encodeURIComponent(digest)}`);
+    expect(init).toMatchObject({ credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store' });
+    expect(init!.headers).toBeUndefined();
+    expect(screen.getByText('Warm-up 0')).toBeTruthy();
+    expect(screen.getByText('Measured 0')).toBeTruthy();
+    expect(screen.getByText(/MAD flag/)).toBeTruthy();
+    expect(screen.getByText(/7 measured · 1 warm-up · 0 unsuccessful · 1 flagged/)).toBeTruthy();
+    expect(screen.getAllByTitle('119.5').length).toBe(4);
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(FakeEventSource.instances).toHaveLength(0);
+  });
+
+  it('aborts a closed view, ignores a late reply and distinguishes a summary from zero', async () => {
+    let finish!: (v: Response) => void;
+    request.mockResolvedValueOnce(response(saved()))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(reply({ ...series(3), samples: [], summary_only: true }));
+    render(<App />);
+    await screen.findByText('Raw measurements');
+    await act(async () => { fireEvent.click(show()); });
+    expect(screen.getByText('Checking the saved recording…')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(request.mock.calls[1]![1]!.signal!.aborted).toBe(true);
+    fireEvent.click(show(3));
+    await screen.findByText(/Summary only \(n = 7\)/);
+    await act(async () => finish(reply(series())));
+    expect(screen.queryByText('Measured 0')).toBeNull();
+    expect(screen.getByText(/No individual repetitions/)).toBeTruthy();
+  });
+
+  it('handles a busy agent without polling and withholds a replacement recording', async () => {
+    request.mockResolvedValueOnce(response(saved()))
+      .mockResolvedValueOnce(reply({ code: 'state_busy' }, 409))
+      .mockResolvedValueOnce(reply({ code: 'recording_changed' }, 409));
+    render(<App />);
+    await screen.findByText('Raw measurements');
+    fireEvent.click(show());
+    await screen.findByText(/The agent is busy/);
+    expect(request).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText(/The recording has changed/);
+    expect(screen.queryByText('Measured 0')).toBeNull();
+    expect(screen.queryByText('Retry')).toBeNull();
+  });
+
+  it.each([
+    { cycle: 1 }, { module: 'other' }, { module_status: 'degraded' }, { metric: 'hash.multi' },
+    { median: 121 }, { unit: 'ms' }, { events: 599 }, { local_verdict: 'valid' },
+    { bundle_digest: 'other' }, { run_id: 'other' }, { summary_only: true },
+    { samples: [] }, { samples: Array(513).fill(series().samples[0]) },
+    { samples: [{ ...series().samples[0], mad_flag: true }, ...series().samples.slice(1)] },
+    { samples: [{ ...series().samples[0], role: 'unsuccessful' }, ...series().samples.slice(1)] },
+    { samples: [...series().samples.slice(0, -1), { ...series().samples.at(-1), median_without: null }] },
+  ])('does not display mismatched or incomplete observations %#', async patch => {
+    request.mockResolvedValueOnce(response(saved())).mockResolvedValueOnce(reply({ ...series(), ...patch }));
+    render(<App />);
+    await screen.findByText('Raw measurements');
+    fireEvent.click(show());
+    await screen.findByText(/Repetitions unavailable/);
+    expect(screen.queryByText('Measured 0')).toBeNull();
+  });
+});
 
 describe('saved recording', () => {
   it('uses only the cookie and publishes the checked projection at once', async () => {

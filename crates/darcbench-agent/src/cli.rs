@@ -401,7 +401,7 @@ pub(crate) enum Command {
         confirm: bool,
     },
 
-    /// Read a stored result, checked summary, telemetry timeline or HTML report.
+    /// Read a stored result, checked summary, repetitions, timeline or HTML report.
     Report {
         /// Run id. Defaults to the most recent completed run.
         run_id: Option<String>,
@@ -421,6 +421,15 @@ pub(crate) enum Command {
         /// Check the full recording and show time windows. Add --json for all ranges.
         #[arg(long, conflicts_with_all = ["summary", "html", "diagnostics"])]
         timeline: bool,
+
+        /// Check the recording and inspect one metric, e.g. cpu.mixed/integer_sort.multi.
+        /// Add --json for exact values. Requires events.ndjson.
+        #[arg(long, value_name = "MODULE/METRIC", conflicts_with_all = ["summary", "html", "diagnostics", "timeline"])]
+        samples: Option<crate::samples::Selection>,
+
+        /// Select a zero-based cycle for --samples. Defaults to cycle 0.
+        #[arg(long, requires = "samples")]
+        cycle: Option<u32>,
     },
 
     /// Verify a stored bundle's signature and revalidate it.
@@ -581,6 +590,66 @@ mod tests {
             assert!(parse(&["cancel", id]).is_err());
         }
         assert!(parse(&["cancel", "run_00000000000000000000000000000000"]).is_ok());
+    }
+
+    #[test]
+    fn repetition_selection_is_exact_and_exclusive() {
+        let choice = "cpu.mixed/integer_sort.multi";
+        for args in [
+            vec!["report", "--samples", choice],
+            vec![
+                "report",
+                "run",
+                "--samples",
+                choice,
+                "--cycle",
+                "19",
+                "--json",
+            ],
+            vec!["--json", "report", "--samples", choice],
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("darcbench").chain(args))
+                .and_then(Cli::checked_output)
+                .unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(Command::Report {
+                    samples: Some(_),
+                    ..
+                })
+            ));
+        }
+        for invalid in [
+            "",
+            "/metric",
+            "cpu.mixed/",
+            "cpu.mixed",
+            "bad id/x",
+            "a/b/c",
+            "a/..",
+            "a/abc\n",
+            "a/\u{1b}[4m",
+            "a/k*=x",
+        ] {
+            assert!(Cli::try_parse_from(["darcbench", "report", "--samples", invalid]).is_err());
+        }
+        for other in ["--timeline", "--summary", "--diagnostics", "--html"] {
+            assert!(
+                Cli::try_parse_from(["darcbench", "report", other, "--samples", choice]).is_err()
+            );
+        }
+        assert!(Cli::try_parse_from(["darcbench", "report", "--cycle", "9"]).is_err());
+        for i in ["-1", "4294967296", "3.5"] {
+            assert!(Cli::try_parse_from([
+                "darcbench",
+                "report",
+                "--samples",
+                choice,
+                "--cycle",
+                i
+            ])
+            .is_err());
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! bundle and its entire checked log. The projection is not signed evidence.
 
 use super::{blocking, parse_run_id, require, ApiError, AppState, TokenQuery};
+use crate::samples::{self, Selection};
 use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, StatusCode},
@@ -24,6 +25,51 @@ pub(super) async fn get_review(
 ) -> Result<Response, ApiError> {
     require(&headers, &query, &state, false)?;
     let id = parse_run_id(&run_id)?;
+    read(state, id, None).await
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct SampleQuery {
+    module: String,
+    metric: String,
+    cycle: Option<u32>,
+    digest: String,
+}
+
+pub(super) async fn get_samples(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    Query(query): Query<SampleQuery>,
+) -> Result<Response, ApiError> {
+    // A new read endpoint needs only a header or the dashboard's session.
+    require(&headers, &TokenQuery::default(), &state, false)?;
+    let id = parse_run_id(&run_id)?;
+    let invalid = || {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_series",
+            "Supply a module, metric, cycle and digest from the saved review.",
+        )
+    };
+    let selection = Selection::new(&query.module, &query.metric).ok_or_else(invalid)?;
+    let cycle = query.cycle.ok_or_else(invalid)?;
+    if !query.digest.strip_prefix("sha256:").is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    }) {
+        return Err(invalid());
+    }
+    read(state, id, Some((selection, cycle, query.digest))).await
+}
+
+async fn read(
+    state: AppState,
+    id: RunId,
+    series: Option<(Selection, u32, String)>,
+) -> Result<Response, ApiError> {
     // Concurrent tabs must not multiply the memory cost of checking large
     // bundles. Keep the permit until the blocking operation itself ends,
     // even if the browser disconnected while the agent was reading.
@@ -37,6 +83,28 @@ pub(super) async fn get_review(
             .stored_bundle(&id)
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?;
         let file = state.manager.stored_log(&id).map_err(|_| unavailable())?;
+        if let Some((selection, cycle, digest)) = series {
+            let rows = samples::read(
+                &bundle,
+                BufReader::new(file),
+                &selection,
+                cycle,
+                Some(&digest),
+            )
+            .map_err(|error| match error {
+                samples::Error::Recording => unavailable(),
+                samples::Error::Changed => {
+                    ApiError::new(StatusCode::CONFLICT, "recording_changed", error.message())
+                }
+                samples::Error::Missing => {
+                    ApiError::new(StatusCode::NOT_FOUND, "unknown_series", error.message())
+                }
+                samples::Error::Unsupported => {
+                    ApiError::new(StatusCode::CONFLICT, "unsupported_series", error.message())
+                }
+            })?;
+            return serde_json::to_vec(&rows).map_err(|_| unavailable());
+        }
         let tail = bundle
             .recording_tail(BufReader::new(file))
             .map_err(|_| unavailable())?;

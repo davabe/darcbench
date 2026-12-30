@@ -49,6 +49,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Start a CLI run with `--local-control` to use `status --live` and
   `cancel RUN_ID` from a second terminal under the same Linux account.
   Both commands support JSON and leave the signed evidence format unchanged.
+- Select a saved metric or use `report --samples MODULE/METRIC --cycle 0`.
+  The checked view explains which attempts counted, flags unusual values
+  and shows the median after omitting each measured repetition in turn.
 - Saved Web recordings show response counts, body volume, errors, idle
   windows and CPU work per successful response. The dashboard identifies
   loopback results in both measurements and comparisons.

@@ -249,7 +249,9 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       `GET /api/v1/runs/{a}/compare/{b}`. **Still open:** *server-to-server*
       comparison, which needs a second machine's bundle to be importable, and
       pagination of the run list, bounded at 200 rows today.
-- [ ] Raw metric explorer with per-repetition drill-down.
+- [x] [Inspect individual repetitions](DATA-MODEL.md#individual-repetitions)
+      by cycle in a saved recording or from the terminal. Recheck each
+      series against the signed recording on demand.
 - [ ] Consider an additional local print view. Private history already
       provides an offline comparator and printable score sheet.
 - [ ] Settings: telemetry rate, theme, redaction preference.

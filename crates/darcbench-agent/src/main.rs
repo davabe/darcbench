@@ -21,6 +21,7 @@ mod memory_scope;
 mod preflight;
 mod proxy;
 mod runner;
+mod samples;
 mod server;
 mod strict;
 mod summary;
@@ -214,8 +215,20 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             diagnostics,
             summary,
             timeline,
+            samples,
+            cycle,
         }) => {
-            if timeline {
+            if let Some(selection) = samples {
+                summary::report(
+                    &state_dir,
+                    run_id,
+                    summary::View::Samples {
+                        selection: &selection,
+                        cycle: cycle.unwrap_or(0),
+                        json: cli.json,
+                    },
+                )
+            } else if timeline {
                 summary::report(
                     &state_dir,
                     run_id,

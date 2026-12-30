@@ -667,6 +667,100 @@ progress {
   overflow-x: auto;
 }
 
+.sample-trigger {
+  padding: 0.15rem;
+  background: transparent;
+  border-color: transparent;
+  text-decoration: underline dotted var(--cyan);
+  text-underline-offset: 0.24em;
+}
+
+.samples-dialog {
+  width: min(54rem, calc(100% - 1.5rem));
+  max-width: none;
+  max-height: 88dvh;
+  margin: auto;
+  padding: 0 clamp(0.85rem, 3vw, 1.6rem) 1.2rem;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+
+.samples-dialog::backdrop {
+  background: rgb(3 6 14 / 78%);
+}
+
+.samples-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel);
+  padding-block: 0.85rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.samples-head h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.sample-median strong {
+  color: var(--cyan);
+  font-size: 1.15em;
+  font-variant-numeric: tabular-nums;
+}
+
+.sample-values :is(th, td) {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.sample-flag {
+  color: var(--warn);
+}
+
+.sample-help {
+  margin-bottom: 0.65rem;
+}
+
+.sample-help summary {
+  font-size: 0.85rem;
+  color: var(--cyan);
+  cursor: pointer;
+}
+.sample-track {
+  position: relative;
+  display: block;
+  height: 0.35rem;
+  margin-block: 0.35rem 0.1rem;
+  background: var(--line);
+}
+
+.sample-track span {
+  display: block;
+  height: 100%;
+  background: var(--dim);
+}
+
+.measured .sample-track span {
+  background: var(--cyan);
+}
+
+.sample-track i {
+  position: absolute;
+  inset-block: -0.16rem;
+  border-left: 2px solid var(--fg);
+  box-shadow: 0 0 0 1px var(--panel);
+  transform: translateX(-1px);
+}
+
 .web-capacity {
   border-block-start: 1px solid var(--line);
   padding: 0.65rem 0;

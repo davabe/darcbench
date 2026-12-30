@@ -32,6 +32,35 @@ use darcbench_protocol::{
 };
 use darcbench_scoring::ScoringModel;
 
+/// Participation in the measured summary is independent of outlier flags.
+/// In particular, some producers retain a zero for an unsuccessful attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepetitionRole {
+    Warmup,
+    Unsuccessful,
+    Measured,
+}
+
+fn uses_failure_markers(id: &str) -> bool {
+    matches!(
+        id,
+        "network.transfer" | "web.static" | "php.runtime" | "node.runtime"
+    )
+}
+
+impl RepetitionRole {
+    pub fn of(id: &str, sample: &darcbench_protocol::MetricSample) -> Self {
+        if sample.warmup {
+            Self::Warmup
+        } else if sample.value <= 0.0 && uses_failure_markers(id) {
+            Self::Unsuccessful
+        } else {
+            Self::Measured
+        }
+    }
+}
+
 /// Only sampled metrics were independently reconstructed from repetitions.
 /// These public counters also form the common JSON projection used by
 /// offline verification and private rescoring jobs. Keep them aggregate.
@@ -903,10 +932,6 @@ fn check(
 
             // These producers retain unsuccessful attempts as zero. Every
             // successful measured repetition counts, including outliers.
-            let positive_only = matches!(
-                id,
-                "network.transfer" | "web.static" | "php.runtime" | "node.runtime"
-            );
             if metric.samples.iter().any(|s| {
                 !s.value.is_finite()
                     || s.value < 0.0
@@ -918,7 +943,7 @@ fn check(
             let values: Vec<_> = metric
                 .samples
                 .iter()
-                .filter(|s| !s.warmup && (!positive_only || s.value > 0.0))
+                .filter(|s| RepetitionRole::of(id, s) == RepetitionRole::Measured)
                 .map(|s| s.value)
                 .collect();
             // The four producers using failed-attempt markers withhold a
@@ -928,7 +953,7 @@ fn check(
             } else {
                 darcbench_protocol::stats::summarize(&values).as_ref() == Some(summary)
             };
-            if (positive_only && values.len() < 3) || !matches {
+            if (uses_failure_markers(id) && values.len() < 3) || !matches {
                 return Err(mismatch("summary"));
             }
             counts.sampled_metrics += 1;

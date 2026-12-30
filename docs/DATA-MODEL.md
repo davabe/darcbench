@@ -214,6 +214,7 @@ index against files. It does not independently validate the measurements.
 | `GET /api/v1/runs/{id}/events` | Stream live events or replay a verified stored log. |
 | `GET /api/v1/runs/{id}/recording` | Verify the published bundle and log and replay saved events over SSE. |
 | `GET /api/v1/runs/{id}/review` | Reproduce the score card and return a compact local view of a fully checked recording. |
+| `GET /api/v1/runs/{id}/samples` | Check the recording again and return one series for a specific bundle digest, module, metric and cycle. |
 | `GET /api/v1/runs/{baseline}/compare/{candidate}` | Load the two saved bundles and validate the pair independently of the cached listing. |
 
 These endpoints require [authenticated access](INSTALLER-AND-DISCOVERY.md#dashboard-access).
@@ -397,6 +398,52 @@ The optional log check reports `event_log.consistent` and, on success,
 the event count, signed prefix length and whether telemetry was recomputed.
 A consistent log can document a cancelled or invalid result. The signature
 associates the evidence with a key. A key holder can still fabricate evidence.
+
+### Individual repetitions
+
+```sh
+darcbench report --samples cpu.mixed/integer_sort.multi
+darcbench report RUN_ID --samples cpu.mixed/integer_sort.multi --cycle 3 --json
+```
+
+Select a completed or degraded measurement by its exact module ID, key
+and zero-based cycle. The default is cycle 0. A missing selection never
+falls back to another cycle. The original bundle and full event log
+must be readable. The agent checks the signature, all events, measurement
+evidence and score reproduction before returning any observations.
+Incomplete or invalid recordings can have finished measurements worth
+examining. The CLI exits 3 for those recordings, even when it prints a
+series. A missing series or inconsistent log also returns 3 with no data.
+Missing files and state access failures return 1.
+
+The JSON projection `darcbench.samples/1` identifies the recording with
+`run_id`, `bundle_digest`, `events`, `state` and `local_verdict`. It gives
+`module`, `module_status`, `metric`, `cycle`, `unit`, `direction`,
+`median` and `n`. A summary-only metric has `summary_only: true` and an
+empty `samples` array. Its count and median are the recorded summary.
+
+Otherwise each row in `samples` preserves the original order, `rep`,
+`value` and `duration_ms`. Repetition numbers can restart after warm-up.
+
+- `role` is `warmup`, `unsuccessful` or `measured`. Only measured rows
+  count towards `n`. Network, Web, PHP and Node workloads can preserve a
+  failed attempt as zero. A zero in a different workload can be a real
+  observation.
+- `mad_flag` applies the modified Z-score screen (absolute value above
+  3.5) to the contributing rows, recomputing positions to accommodate
+  older index conventions. Fewer than four contributing values or a
+  median absolute deviation at or below floating-point epsilon produce
+  no flags. A flag never removes a row.
+- `median_without` is the median of the other contributing values in
+  the same unit. It is null for excluded rows and when only one value
+  contributes. Each omission starts from the full series. This
+  sensitivity check leaves the estimates, adaptive sampling decisions
+  and score intact. It is descriptive and supplies no confidence level.
+
+The view accepts up to 512 retained rows per metric and refuses larger
+series intact. For unsupported historical fields, inspect the original
+evidence. The [samples endpoint](API.md) and terminal use the same
+projection. The projection carries no signature of its own.
 
 ### Recording timeline
 

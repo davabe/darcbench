@@ -105,6 +105,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{run_id}/events", get(stream_events))
         .route("/api/v1/runs/{run_id}/recording", get(stream_recording))
         .route("/api/v1/runs/{run_id}/review", get(review::get_review))
+        .route("/api/v1/runs/{run_id}/samples", get(review::get_samples))
         .route("/api/v1/runs/{run_id}/bundle", get(get_bundle))
         .route("/api/v1/runs/{run_id}/report", get(get_report))
         .route(

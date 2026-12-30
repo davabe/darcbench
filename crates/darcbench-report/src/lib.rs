@@ -38,7 +38,7 @@ pub use evidence::{
     capacity_diagnostics as web_capacity_diagnostics, comparison_fields, cpu_scaling_diagnostics,
     effective_comparability_record, latency_diagnostics as web_latency_diagnostics,
     measured_network_paths, CpuScaling, EvidenceCounts, InconsistentMetric, KernelScaling,
-    NetworkPath, WebCapacity, WebCapacityShape, WebLatency, WebTail, WebWindow,
+    NetworkPath, RepetitionRole, WebCapacity, WebCapacityShape, WebLatency, WebTail, WebWindow,
 };
 pub use reliability::{
     performance_diagnostics, CacheReview, CategoryDiagnostics, CycleDiagnostics, MemoryPlan,

@@ -217,6 +217,7 @@ darcbench compare <a> <b>     two runs, metric by metric
 darcbench report [run_id]     stored bundle, or --html / --diagnostics
 darcbench report --summary    check the latest completed recording in a terminal
 darcbench report --timeline   inspect telemetry across the whole recording (add --json for ranges)
+darcbench report --samples MODULE/METRIC   inspect repetitions for one cycle
 darcbench verify <bundle>     signature + score recomputation
 darcbench connect identity    local public key for optional private enrolment
 darcbench connect enrol       redeem an invitation over a Unix socket
@@ -229,6 +230,12 @@ Global: `--json`, `--no-color`, `--non-interactive`, `--home <dir>`,
 `--log <level>`.
 
 For long jobs over SSH, see [control from a second terminal](docs/OPERATIONS.md#control-from-a-second-terminal).
+
+To investigate a surprising result, try
+`darcbench report --samples cpu.mixed/integer_sort.multi --cycle 0`.
+The [repetition view](docs/DATA-MODEL.md#individual-repetitions) shows
+which observations counted and how sensitive the median is to any one
+of them. Select a metric name in a saved dashboard recording for the same view.
 
 For unattended checks on a dedicated machine with no TCP listeners, use
 `darcbench doctor --require-all --profile quick` followed by

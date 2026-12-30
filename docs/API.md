@@ -327,6 +327,31 @@ bundle returns `404 unknown_run`. Missing events, inconsistent evidence
 or an unreproducible score card return `409 review_unavailable`. Cursors
 are ignored. Use `/recording` for contiguous SSE replay.
 
+### `GET /api/v1/runs/{run_id}/samples`
+
+Send a bearer header or the dashboard session cookie. This route accepts
+exactly four query fields from a saved review. It does not accept query
+credentials.
+
+| Field | Source |
+|---|---|
+| `digest` | The review's complete `bundle_digest`, including `sha256:` |
+| `module` | `results[].module.id` |
+| `cycle` | `results[].cycle`, an unsigned zero-based index |
+| `metric` | `results[].metrics[].key` |
+
+The agent checks the complete recording under the same history lock
+and concurrency limit as `/review`. It returns the
+[individual repetitions](DATA-MODEL.md#individual-repetitions) for one
+series, including warm-ups. Select a metric in the saved recording to
+request this check on demand. Reading a large recording can take time.
+
+Missing or malformed fields return 400. In addition to the review
+errors, the agent can return `404 unknown_series` for an unavailable
+selection, `409 unsupported_series` for a series it cannot display
+intact or `409 recording_changed` for a digest mismatch. In the last
+case, reopen the recording before selecting a measurement.
+
 ### `GET /api/v1/runs/{run_id}/bundle`, `GET /api/v1/runs/{run_id}/report`
 
 The signed JSON bundle, and the self-contained HTML report.
