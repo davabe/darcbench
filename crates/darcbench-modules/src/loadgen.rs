@@ -687,7 +687,10 @@ fn elapsed_cpu(start: Option<Duration>, end: Option<Duration>) -> Option<Duratio
 
 fn cpu_pct(cpu: Option<Duration>, elapsed: Duration) -> Option<f64> {
     let cpu = cpu?;
-    (!elapsed.is_zero()).then(|| cpu.as_secs_f64() / elapsed.as_secs_f64() * 100.0)
+    if elapsed.is_zero() {
+        return None;
+    }
+    Some(cpu.as_secs_f64() / elapsed.as_secs_f64() * 100.0)
 }
 
 #[cfg(test)]

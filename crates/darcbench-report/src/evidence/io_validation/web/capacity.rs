@@ -81,7 +81,11 @@ impl WebCapacityShape {
                     / Duration::from_nanos(elapsed).as_secs_f64()
                     * 100.0
             }),
-            cpu_us_per_success: clean.then(|| used as f64 / completed as f64 / 1000.0),
+            cpu_us_per_success: if clean {
+                Some(used as f64 / completed as f64 / 1000.0)
+            } else {
+                None
+            },
         })
     }
 }
