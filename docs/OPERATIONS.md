@@ -1,5 +1,33 @@
 # Operations
 
+## Shell completion
+
+Generate a script with the same verified binary you run. The command
+writes to standard output. It never installs a file, creates agent state,
+starts a measurement or asks a running agent for suggestions. Regenerate
+the script when switching builds.
+
+To enable completion for the current session, use the line for your shell.
+Replace `darcbench` with `./darcbench` if the executable is in this directory
+and outside your search path.
+
+| Shell | Command |
+|---|---|
+| Bash | `source <(darcbench completions bash)` |
+| Zsh with compinit loaded | `source <(darcbench completions zsh)` |
+| Fish | `darcbench completions fish \| source` |
+| Elvish | `eval (darcbench completions elvish \| slurp)` |
+| PowerShell | `darcbench completions powershell \| Out-String \| Invoke-Expression` |
+
+Try Tab after `darcbench report --sam` or `darcbench proxy pre`. Bash,
+Fish and Zsh also suggest profiles and individual module IDs for
+`doctor` and `run`. You can still type comma-separated module lists.
+Static scripts do not read stored run IDs or access tokens.
+
+For tools that manage their own installation, use
+`darcbench completions bash --json`. Its `shell` field identifies the
+target and `script` holds the exact script text, including the final newline.
+
 ## Running the agent
 
 ```bash

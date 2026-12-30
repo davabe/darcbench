@@ -205,6 +205,7 @@ cargo run --locked --release -p darcbench-rescore -- --html corpus/2026-08/*.jso
 
 ```
 darcbench                     what this is, and what to run next
+darcbench completions <shell> write a completion script for this build
 darcbench doctor              readiness and risk assessment
 darcbench inspect             full system inventory as JSON
 darcbench serve               local dashboard (loopback by default)
@@ -232,6 +233,10 @@ darcbench uninstall           reports what it would remove; --confirm to do it
 
 Global: `--json`, `--no-color`, `--non-interactive`, `--home <dir>`,
 `--log <level>`.
+
+In Bash, `source <(darcbench completions bash)` enables tab completion
+for the current session. See [shell completion](docs/OPERATIONS.md#shell-completion)
+for Zsh, Fish, Elvish and PowerShell.
 
 For long jobs over SSH, see [control from a second terminal](docs/OPERATIONS.md#control-from-a-second-terminal).
 The [category breakdown](docs/READING-A-REPORT.md) in `report --summary`

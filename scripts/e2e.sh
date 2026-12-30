@@ -167,6 +167,7 @@ echo
 echo "CLI"
 try "required runs preserve exit status and disclose only fixed diagnostic labels" check_required_run
 try "--version" "$BIN" --version
+try "generate private, static completion scripts and exercise Bash" python3 -I "$ROOT/scripts/test-completions.py"
 pycheck "diagnostics work without new threads and a worker shortage leaves no state" "
 import json,os,pathlib,resource,subprocess
 binary=os.environ['DARCBENCH_BIN']

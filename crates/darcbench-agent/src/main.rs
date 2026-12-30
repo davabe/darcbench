@@ -10,6 +10,7 @@
 mod artifacts;
 mod attempts;
 mod cli;
+mod completions;
 mod config;
 mod connected;
 mod event_bytes;
@@ -133,6 +134,7 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             print_welcome(&style, &state_dir);
             Ok(0)
         }
+        Some(Command::Completions { shell }) => completions::print(shell, cli.json),
         Some(Command::Connect(action)) => {
             let output = connected::run(action, &state_dir).await?;
             outln!("{output}");

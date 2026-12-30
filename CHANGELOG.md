@@ -13,6 +13,8 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Changed
 
+- Generate shell completions with `darcbench completions` for Bash,
+  Elvish, Fish, PowerShell and Zsh. The agent writes the script to stdout.
 - Stop the PHP or Node process group when a resident memory reading
   exceeds its admission estimate. Record how many readings succeeded
   or were unavailable. Short spikes and descendants can go unseen.

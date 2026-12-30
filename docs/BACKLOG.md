@@ -210,7 +210,8 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       Runtime checks still apply when the actual workload starts.
 - [ ] Privileged helper separated from the unprivileged HTTP process, for the
       Phase 2+ modules that need capabilities.
-- [ ] Shell completions.
+- [x] [Shell completion](OPERATIONS.md#shell-completion) generated from the
+      command parser and compiled module registry.
 - [ ] Plan a compatibility window for removing legacy query credentials
       from the [read API](API.md). The current dashboard uses a fragment
       for generated tokens, sends a bearer header to open a session and

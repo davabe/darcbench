@@ -1,6 +1,6 @@
 //! Command-line interface.
 //!
-//! Every command supports `--json` for machine consumption and `--no-color`
+//! Commands support `--json` for machine consumption and `--no-color`
 //! for logs and CI. Human output is decorated; JSON output is never decorated,
 //! never interleaved with progress text, and is a single well-formed document
 //! on stdout so `darcbench run --json | jq` works.
@@ -102,7 +102,7 @@ pub(crate) struct Cli {
     /// DARCBENCH_HOME sets it too.
     // Read in `config::default_state_dir`, where an empty value means unset.
     // Clap would reject it before dispatching any command.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_hint = clap::ValueHint::DirPath)]
     pub(crate) home: Option<std::path::PathBuf>,
 
     /// Log verbosity: error, warn, info, debug, trace.
@@ -218,7 +218,7 @@ pub(crate) struct PlanArgs {
     /// Require this executable's SHA-256 before planning or starting work.
     /// Use 64 lowercase hexadecimal digits, optionally prefixed with sha256:.
     /// An unreadable or different executable stops even a forced run.
-    #[arg(long, value_name = "DIGEST", value_parser = expected_agent_sha256)]
+    #[arg(long, value_name = "DIGEST", value_parser = expected_agent_sha256, value_hint = clap::ValueHint::Other)]
     pub(crate) expect_agent_sha256: Option<String>,
 
     /// Require an isolated host without TCP listeners (including SSH),
@@ -231,6 +231,12 @@ pub(crate) struct PlanArgs {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Write a shell completion script to stdout. No files are installed.
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+
     /// Opt in to a private history service over a local Unix socket.
     #[command(subcommand)]
     Connect(crate::connected::Action),
@@ -259,7 +265,7 @@ pub(crate) enum Command {
         /// Reuse a fixed access token instead of generating one per start.
         /// Supply at least 32 printable ASCII bytes without surrounding
         /// whitespace. Startup output omits configured credentials.
-        #[arg(long, env = "DARCBENCH_TOKEN", hide_env_values = true)]
+        #[arg(long, env = "DARCBENCH_TOKEN", hide_env_values = true, value_hint = clap::ValueHint::Other)]
         token: Option<String>,
 
         /// Read one fixed bearer of up to 4096 bytes from a private
@@ -325,7 +331,7 @@ pub(crate) enum Command {
     WebDrive {
         /// Pass "-" to read one private ticket from stdin. Direct values
         /// appear in process listings and shell history.
-        #[arg(long, env = "DARCBENCH_TICKET", hide_env_values = true)]
+        #[arg(long, env = "DARCBENCH_TICKET", hide_env_values = true, value_hint = clap::ValueHint::Other)]
         ticket: String,
 
         /// Limit the run to requests.small_keepalive, connections.per_request,
