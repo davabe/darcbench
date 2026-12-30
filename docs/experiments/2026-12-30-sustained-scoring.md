@@ -52,3 +52,34 @@ observations per build, excluding input parsing and output formatting.
 These figures describe the local cost of scoring. They cannot establish
 a faster measured CPU, a smaller end-to-end verification time on a different
 host, or a change to the calibration status.
+
+## Report diagnostics
+
+Compare the implementation in `814fe69` with `f649d4b` on the same
+synthetic cycle recordings. The report reader now groups borrowed module
+and metric names, orders the final published keys and reuses working
+storage for within-cycle screens. It computes band separation and rank
+spread from the same sort. A single ordered scan counts the observations
+in the scorer's windows, including series missing from either endpoint.
+
+The serialized diagnostic lengths and digests matched for 83 saved and
+synthetic inputs and 2,500 generated series. The latter included
+non-finite values, missing measurements, repeated or out-of-order cycles,
+shared module-name prefixes and sparse cycle numbers. This checks the
+diagnostic projection independently of the scoring comparison above.
+
+Time only `performance_diagnostics` with one warm-up followed by
+`max(2, floor(4096 / cycles))` calls per observation. Use the same build
+order and median as above. An exploratory run overlapped other builds.
+The table uses the repeat without concurrent compilation.
+
+| Cycles | Previous | Candidate | Pairs with lower time |
+|---:|---:|---:|---:|
+| 8 | 219 µs | 207 µs | 8 of 8 |
+| 256 | 4.51 ms | 4.16 ms | 7 of 8 |
+| 1,024 | 20.77 ms | 19.14 ms | 6 of 8 |
+| 4,608 | 107.11 ms | 93.09 ms | 8 of 8 |
+
+These local observations exclude file parsing, signature verification
+and browser rendering. The number of pairs is too small to predict a
+general speedup for other machines.

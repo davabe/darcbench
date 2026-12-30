@@ -1,12 +1,30 @@
 # What survives an interrupted PostgreSQL workload?
 
+## Before readiness
+
+In a disposable guest with no external network, interrupt only the first
+`pg_isready` probe. A separate observer confirms the full ID of the sole
+run-labelled service and checks the image ID against the pinned PostgreSQL
+image before stopping that service. Hold the probe until the intervention
+is confirmed. This keeps the observer outside the individual probe timeout.
+
+The signed failure reported an exit of 137 before readiness. It reported
+no memory kill, metric, partial transaction count or total score. The
+agent returned 1. Offline verification returned 3 for an invalid run with
+a valid signature, 23 consistent events and matching telemetry and score
+recomputation. The engine retained no containers, volumes or custom
+networks. An earlier attempt that reached the workload without a confirmed
+intervention was excluded from this check.
+
+## After readiness
+
 Can an operator distinguish an interrupted write from a slow write and
 still recover evidence of an earlier successful read? This experiment
 exercises `database.oltp` 2.1.0, the verifier and the report readers. It
 does not estimate machine performance or the probability of running out of
 space in normal use.
 
-## Fixture
+### Fixture
 
 - Two separate boots of a disposable x86-64 Linux VM under QEMU TCG, two
   virtual CPUs and 6 GiB of memory. The VM has no external network or host
@@ -26,7 +44,7 @@ space in normal use.
   clients. Scheduled latency uses four clients at 200 transactions per
   second.
 
-## Paired checks
+### Paired checks
 
 1. **Control.** Leave the service untouched. All four phases completed
    with twelve metrics. The agent flagged schedule lag and marked the
