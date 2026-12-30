@@ -71,6 +71,8 @@ pub struct VerifiedLog {
 pub struct VerifiedSummary {
     pub events: usize,
     pub telemetry_recomputed: bool,
+    /// Computed locally from the signed bundle and matched to report.generated.
+    pub bundle_digest: String,
     /// Derived only after verifying the entire log and its signed windows.
     pub agent_rss_by_cycle: Vec<CycleRss>,
 }
@@ -98,7 +100,7 @@ pub fn verify_replay(
     after: Option<u64>,
 ) -> Result<VerifiedLog, LogError> {
     let mut events = Vec::new();
-    let summary = check_stream(bundle, reader, |event| {
+    let summary = check_stream(Authenticated::new(bundle)?, reader, |event| {
         if after.is_none_or(|id| event.seq > id) {
             events.push(event);
         }
@@ -115,15 +117,41 @@ pub fn verify_reader(
     bundle: &Bundle,
     reader: impl std::io::BufRead,
 ) -> Result<VerifiedSummary, LogError> {
-    check_stream(bundle, reader, drop)
+    check_stream(Authenticated::new(bundle)?, reader, drop)
+}
+
+/// Check the bundle and its event stream together. Both results are
+/// independent of rank eligibility. A signature failure stops the reader
+/// before its first read, even for a historical or interrupted run.
+pub fn verify_recording(
+    bundle: &Bundle,
+    reader: impl BufRead,
+) -> (crate::ValidationOutcome, Result<VerifiedSummary, LogError>) {
+    let outcome = crate::verify_offline(bundle);
+    let log = if outcome.signature_valid == Some(true) {
+        check_stream(Authenticated(bundle), reader, drop)
+    } else {
+        Err(LogError::Signature)
+    };
+    (outcome, log)
+}
+
+/// The immutable borrow binds the signature check to the exact content
+/// that the reader will use. Callers cannot supply a verdict or a digest.
+struct Authenticated<'a>(&'a Bundle);
+
+impl<'a> Authenticated<'a> {
+    fn new(bundle: &'a Bundle) -> Result<Self, LogError> {
+        bundle.verify_signature().map_err(|_| LogError::Signature)?;
+        Ok(Self(bundle))
+    }
 }
 
 fn check_stream(
-    bundle: &Bundle,
+    Authenticated(bundle): Authenticated<'_>,
     mut reader: impl std::io::BufRead,
     mut retain: impl FnMut(Envelope),
 ) -> Result<VerifiedSummary, LogError> {
-    bundle.verify_signature().map_err(|_| LogError::Signature)?;
     let prefix = usize::try_from(bundle.run.event_count).map_err(|_| LogError::Count)?;
     let expected = prefix.checked_add(2).ok_or(LogError::Count)?;
     if prefix == 0 {
@@ -135,6 +163,7 @@ fn check_stream(
     let mut ticks = 0;
     let mut attempts = Attempts::default();
     let mut semantic = Ok(());
+    let mut bundle_digest = None;
     let mut previous = 0;
     let mut line = Vec::new();
     let mut encoded = Vec::new();
@@ -196,7 +225,8 @@ fn check_stream(
                 semantic = attempts.observe(bundle, &event);
             }
             if i >= prefix - 1 {
-                semantic = semantic.and_then(|()| check_end(bundle, &event, i, prefix));
+                semantic = semantic
+                    .and_then(|()| check_end(bundle, &event, i, prefix, &mut bundle_digest));
             }
         }
         retain(event);
@@ -228,12 +258,19 @@ fn check_stream(
     };
     Ok(VerifiedSummary {
         agent_rss_by_cycle,
+        bundle_digest: bundle_digest.ok_or(LogError::Terminal)?,
         events: count,
         telemetry_recomputed: current,
     })
 }
 
-fn check_end(bundle: &Bundle, event: &Envelope, i: usize, prefix: usize) -> Result<(), LogError> {
+fn check_end(
+    bundle: &Bundle,
+    event: &Envelope,
+    i: usize,
+    prefix: usize,
+    bundle_digest: &mut Option<String>,
+) -> Result<(), LogError> {
     if i < prefix {
         return match &event.event {
             Event::ScoreFinal(score) if *score == bundle.scores.to_event(false) => Ok(()),
@@ -244,13 +281,15 @@ fn check_end(bundle: &Bundle, event: &Envelope, i: usize, prefix: usize) -> Resu
         let Event::ReportGenerated(report) = &event.event else {
             return Err(LogError::Terminal);
         };
-        if report.bundle_sha256 != bundle.digest().map_err(|_| LogError::Terminal)?
+        let computed = bundle.digest().map_err(|_| LogError::Terminal)?;
+        if report.bundle_sha256 != computed
             || (bundle.run.workload_profile.is_some()
                 && (report.formats != ["json", "html"]
                     || report.bytes != bundle.pretty_json_len().map_err(|_| LogError::Terminal)?))
         {
             return Err(LogError::Terminal);
         }
+        *bundle_digest = Some(computed);
     } else if !matches!(&event.event, Event::RunCompleted(end) if matches_terminal(bundle, end, i, event.mono_ms))
     {
         return Err(LogError::Terminal);
@@ -2016,6 +2055,44 @@ mod tests {
             signed_replay(b, &[check]).map(|_| ()),
             Err(LogError::Preflight)
         );
+    }
+
+    #[test]
+    fn combined_verification_binds_only_this_bundle_and_checks_the_terminal_digest() {
+        let (mut b, raw) = signed_stream(endurance_bundle(2), &[preflight()], |_| {});
+        let digest = b.digest().unwrap();
+        let (expected, event) = verify_recording(&b, raw.as_bytes());
+        assert_eq!(expected, crate::verify_offline(&b));
+        assert_eq!(event, verify_reader(&b, raw.as_bytes()));
+        assert_eq!(event.unwrap().bundle_digest, digest);
+        let altered = raw.replace(&digest, "different report");
+        let changed = raw.replacen(r#""seq":0"#, r#""seq":0,"other":true"#, 1);
+        for (data, reason) in [
+            (altered.as_bytes(), LogError::Terminal),
+            (changed.as_bytes(), LogError::Digest),
+            (&[][..], LogError::Count),
+        ] {
+            let (checked, log) = verify_recording(&b, data);
+            assert_eq!(checked, expected);
+            assert_eq!(log, Err(reason));
+        }
+
+        b.run.event_count += 1;
+        for unsigned in [false, true] {
+            if unsigned {
+                b.signature = None;
+            }
+            let mut unread = std::io::Cursor::new(raw.as_bytes());
+            let (checked, events) = verify_recording(&b, &mut unread);
+            assert_eq!(checked.signature_valid, Some(false));
+            assert_eq!(events, Err(LogError::Signature));
+            assert_eq!(verify_reader(&b, &mut unread), Err(LogError::Signature));
+            assert_eq!(
+                verify_replay(&b, &mut unread, None).unwrap_err(),
+                LogError::Signature
+            );
+            assert_eq!(unread.position(), 0);
+        }
     }
 
     #[test]

@@ -77,6 +77,8 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - CLI verification and stored replay now check telemetry incrementally.
   They keep per-cycle RSS ranges and compact diagnosis inputs for sustained
   runs, and can check a single pass without retaining its tick history.
+  `verify --events` authenticates the bundle once and reuses the locally
+  computed digest after matching the terminal report event.
 - Web capacity windows now record elapsed and process CPU time. The
   HTML report and diagnostics show the payload volume, CPU coverage
   and CPU work per successful response. Scoring weights stay unchanged.

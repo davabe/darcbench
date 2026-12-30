@@ -1642,16 +1642,14 @@ fn verify(
         .with_context(|| format!("{} is not a valid bundle", path.display()))?;
 
     drop(raw);
-    let outcome = verify_offline(&bundle);
-    let log = if let Some(events) = events {
+    let (outcome, log) = if let Some(events) = events {
         let file = std::fs::File::open(events)
             .with_context(|| format!("could not read {}", events.display()))?;
-        Some(darcbench_report::event_log::verify_reader(
-            &bundle,
-            std::io::BufReader::new(file),
-        ))
+        let (outcome, log) =
+            darcbench_report::event_log::verify_recording(&bundle, std::io::BufReader::new(file));
+        (outcome, Some(log))
     } else {
-        None
+        (verify_offline(&bundle), None)
     };
     let signature_ok = outcome.signature_valid == Some(true);
     let producer = bundle
@@ -1692,7 +1690,10 @@ fn verify(
                 "score_card_matched": outcome.score_card.map(|card| card.is_ok()),
                 "score_card_mismatch_field": outcome.score_card.and_then(Result::err),
                 "verdict": outcome.verdict,
-                "digest": bundle.digest().ok(),
+                "digest": match &log {
+                    Some(Ok(checked)) => Some(checked.bundle_digest.clone()),
+                    _ => bundle.digest().ok(),
+                },
             }))?
         );
     } else {
