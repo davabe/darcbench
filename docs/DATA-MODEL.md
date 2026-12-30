@@ -200,7 +200,13 @@ At dashboard startup, idle status and pruning, reconciliation considers run dire
 with valid IDs. For a new or changed bundle it checks the directory ID,
 the signature under the embedded key and the file identity across the read.
 The first check also refreshes older cached entries that predate this
-signature requirement. Missing, unreadable or unauthenticated files lose
+signature requirement. The scan reads the stored summaries once and retains
+only file identities and run IDs for matching. If a summary can no longer
+be decoded, its valid ID allows reconstruction from the signed bundle even
+when the file has not changed. Rows with unusable IDs make the history
+incomplete and cannot supply filesystem paths.
+
+Missing, unreadable or unauthenticated files lose
 their cached rows. The agent leaves the files untouched. Restoring
 the original makes it eligible for indexing again. The cache compares device,
 inode, size, change time and modification time. A restore that preserves size

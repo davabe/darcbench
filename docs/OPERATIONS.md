@@ -255,7 +255,17 @@ original file untouched and blocks confirmed pruning. A valid signature
 alone does not establish the identity of the signer or the accuracy of the
 measurements.
 
-This protection is local to the state directory. A separate copy, a
+If the index reports unreadable run IDs, stop the agent and any dashboard
+using that state directory. Keep the complete state directory backed up.
+With all writers and readers stopped, move the managed `index.db` and any
+of its `-wal`, `-shm` or `-journal` companions together into a separate,
+private backup directory. Leave the signing key, state marker and runs in
+place. Run `darcbench status --json` with the original home, wait for
+`history_checked` to be true and check the expected runs before any cleanup.
+The first scan opens and authenticates every bundle. Allow extra time for
+large histories.
+
+The history lock protects one state directory. A separate copy, a
 standalone `verify` on file paths or a different application can still
 compete for CPU, memory and I/O. Run those checks on another host or
 wait until measurements finish.

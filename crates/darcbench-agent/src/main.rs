@@ -1135,6 +1135,16 @@ fn open_reconciled_index(
     };
     match index.reconcile(&state_dir.join("runs")) {
         Ok(outcome) => {
+            if outcome.invalid_keys != 0 {
+                reconciled = false;
+                noteln!(
+                    "{}",
+                    style.yellow(&format!(
+                        "{} history row(s) have an unreadable run ID. Rebuild the local index before pruning.",
+                        outcome.invalid_keys
+                    ))
+                );
+            }
             if !outcome.unreadable.is_empty() {
                 reconciled = false;
                 // Named because a command that acts on the index - `prune`

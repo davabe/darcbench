@@ -1307,81 +1307,59 @@ impl RunIndex {
     /// for with a list full of runs that no longer exist.
     pub(crate) fn reconcile(&self, runs_dir: &Path) -> Result<ReconcileOutcome, IndexError> {
         let mut outcome = ReconcileOutcome::default();
-
         let mut unreadable = BTreeSet::new();
         let mut on_disk = BTreeSet::new();
         if runs_dir.try_exists()? {
             crate::config::validate_directory(runs_dir, true).map_err(std::io::Error::other)?;
             for entry in std::fs::read_dir(runs_dir)? {
                 let entry = entry?;
-                let name = entry.file_name().to_string_lossy().to_string();
-                // Parsed rather than trusted: a directory whose name is not a
-                // run id was not written by this agent, and indexing it would
-                // put an unvalidated string into a primary key.
-                if name.parse::<RunId>().is_err() {
+                let Ok(name) = entry.file_name().into_string() else {
                     continue;
+                };
+                if name.parse::<RunId>().is_ok() {
+                    on_disk.insert(name);
                 }
-                if crate::config::validate_directory(&entry.path(), true).is_err() {
-                    unreadable.insert(name);
-                    continue;
-                }
-                let path = entry.path().join("bundle.json");
-                if let Err(error) = std::fs::symlink_metadata(&path) {
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        return Err(error.into());
-                    }
-                    // A run that was interrupted before it wrote a bundle. Not
-                    // an error and not indexable: there is nothing to index.
-                    continue;
-                }
-                if crate::config::validate_regular_file(&path).is_err() {
-                    unreadable.insert(name);
-                    continue;
-                }
-                on_disk.insert(name);
             }
         }
 
+        // Read the cache once. Release the SQLite reader before opening
+        // any evidence, and retain only the IDs and file stamps.
+        let mut known = self.cached_identities(&mut outcome)?;
         let mut rejected = BTreeMap::new();
-        for run_id in &on_disk {
-            let path = runs_dir.join(run_id).join("bundle.json");
-            // Known is not the same as still true. A row is refreshed when the
-            // file behind it has changed identity, so a rewritten bundle -
-            // a rescore, or an edit by hand - does not leave the index serving
-            // a digest and a result state that no longer describe it. `prune`
-            // reads `result_state` from the row, so a stale row is not merely
-            // cosmetic: it decides what gets deleted.
-            let Some(identity) = file_identity(&path) else {
-                unreadable.insert(run_id.clone());
-                continue;
-            };
-            if self.is_current(run_id, &identity)? {
+        for run_id in on_disk {
+            let dir = runs_dir.join(&run_id);
+            if crate::config::validate_directory(&dir, true).is_err() {
+                unreadable.insert(run_id);
                 continue;
             }
-            if self.refresh(runs_dir, run_id, &identity)? {
-                outcome.indexed.push(run_id.clone());
+            let path = dir.join("bundle.json");
+            let Some(identity) = file_identity(&path) else {
+                match std::fs::symlink_metadata(&path) {
+                    // Interrupted before publication. No committed file.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                    Ok(_) => {
+                        unreadable.insert(run_id);
+                    }
+                }
+                continue;
+            };
+            if known.get(&run_id).and_then(Option::as_ref) == Some(&identity) {
+                known.remove(&run_id);
+            } else if self.refresh(runs_dir, &run_id, &identity)? {
+                known.remove(&run_id);
+                outcome.indexed.push(run_id);
             } else {
                 // Keep the original evidence intact. Remember the rejected
                 // file so a large invalid bundle is parsed only once.
                 rejected.insert(run_id.clone(), identity);
-                unreadable.insert(run_id.clone());
+                unreadable.insert(run_id);
             }
         }
 
-        // A prior projection of an unreadable bundle is stale. Re-check it
-        // along with missing files before discarding only the cached row.
-        for id in &unreadable {
-            on_disk.remove(id);
-        }
-        let known: Vec<String> = self
-            .list(usize::MAX)?
-            .into_iter()
-            .map(|run| run.run_id)
-            .collect();
-        for run_id in known {
-            if on_disk.contains(&run_id) {
-                continue;
-            }
+        // Only old rows for missing or unreadable bundles remain. A writer
+        // absent from our initial snapshot never loses its newly added row.
+        for run_id in known.into_keys() {
             // Re-checked against the filesystem rather than against the
             // snapshot taken at the top of this function. Indexing the bundles
             // above can take seconds on a large directory, and another process
@@ -1424,16 +1402,33 @@ impl RunIndex {
         Ok(true)
     }
 
-    /// A quick cache check. Readers of signed evidence verify the file itself.
-    fn is_current(&self, run_id: &str, identity: &str) -> Result<bool, IndexError> {
+    /// A matching file stamp is useful only if the saved row can still
+    /// be read. A damaged projection with a valid ID is reconstructed
+    /// from the signed file. Unusable keys never become filesystem paths.
+    fn cached_identities(
+        &self,
+        outcome: &mut ReconcileOutcome,
+    ) -> Result<BTreeMap<String, Option<String>>, IndexError> {
+        let mut stamps = BTreeMap::new();
         let Some(connection) = self.connection() else {
-            return Ok(false);
+            return Ok(stamps);
         };
-        Ok(connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE run_id = ?1 AND bundle_identity = ?2)",
-            [run_id, identity],
-            |row| row.get(0),
-        )?)
+        let mut statement = connection.prepare(&format!("SELECT {COLUMNS} FROM runs"))?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            match row_to_run(row) {
+                Ok(run) => {
+                    stamps.insert(run.run_id, run.bundle_identity);
+                }
+                Err(_) => match row.get::<_, String>(0) {
+                    Ok(id) if id.parse::<RunId>().is_ok() => {
+                        stamps.insert(id, None);
+                    }
+                    _ => outcome.invalid_keys += 1,
+                },
+            }
+        }
+        Ok(stamps)
     }
 
     fn forget(&self, run_id: &str) -> Result<(), IndexError> {
@@ -1556,11 +1551,15 @@ pub(crate) struct ReconcileOutcome {
     pub(crate) indexed: Vec<String>,
     pub(crate) forgotten: Vec<String>,
     pub(crate) unreadable: Vec<String>,
+    pub(crate) invalid_keys: usize,
 }
 
 impl ReconcileOutcome {
     pub(crate) fn is_noop(&self) -> bool {
-        self.indexed.is_empty() && self.forgotten.is_empty() && self.unreadable.is_empty()
+        self.indexed.is_empty()
+            && self.forgotten.is_empty()
+            && self.unreadable.is_empty()
+            && self.invalid_keys == 0
     }
 }
 
@@ -3713,6 +3712,61 @@ mod tests {
         assert!(!row.total_is_standard);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reconciliation_repairs_a_damaged_projection_with_an_unchanged_signed_file() {
+        let root = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&root).unwrap();
+        let runs = root.join("runs");
+        crate::config::ensure_private_directory(&runs).unwrap();
+        let mut b = bundle(Some(321.0), ResultState::Local, Vec::new());
+        b.sign(&AgentKey::generate().unwrap()).unwrap();
+        let id = b.run.run_id.as_str();
+        let dir = runs.join(id);
+        crate::config::create_private_directory(&dir).unwrap();
+        let path = dir.join("bundle.json");
+        let signed = serde_json::to_vec(&b).unwrap();
+        crate::artifacts::write_new(&path, &signed).unwrap();
+        let index = RunIndex::in_memory().unwrap();
+        assert_eq!(index.reconcile(&runs).unwrap().indexed, [id]);
+        let expected = index.get(id).unwrap().unwrap();
+        for edit in [
+            "UPDATE runs SET modules='{'",
+            "UPDATE runs SET duration_ms='unavailable'",
+            "UPDATE runs SET profile=X'00'",
+            "UPDATE runs SET started_at='unknown'",
+            "UPDATE runs SET bundle_identity=X'00'",
+        ] {
+            index.connection().unwrap().execute(edit, []).unwrap();
+            assert!(index.list(20).unwrap().is_empty());
+            let repaired = index.reconcile(&runs).unwrap();
+            assert_eq!(repaired.indexed, [id]);
+            assert!(repaired.unreadable.is_empty());
+            assert_eq!(index.get(id).unwrap().unwrap(), expected);
+            assert!(index.reconcile(&runs).unwrap().is_noop());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), signed);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_cache_keys_are_counted_without_becoming_paths() {
+        let index = RunIndex::in_memory().unwrap();
+        let b = bundle(None, ResultState::Local, Vec::new());
+        index.record(&b, None).unwrap();
+        index
+            .connection()
+            .unwrap()
+            .execute("UPDATE runs SET run_id='unknown key'", [])
+            .unwrap();
+        let missing = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        let outcome = index.reconcile(&missing).unwrap();
+        assert_eq!(outcome.invalid_keys, 1);
+        assert!(!outcome.is_noop());
+        assert!(outcome.forgotten.is_empty());
+        assert_eq!(index.count().unwrap(), 1);
+        assert!(!missing.exists());
     }
 
     #[test]

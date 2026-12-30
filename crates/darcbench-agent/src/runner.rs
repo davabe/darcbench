@@ -1720,6 +1720,7 @@ impl RunManager {
                 indexed = outcome.indexed.len(),
                 forgotten = outcome.forgotten.len(),
                 unreadable = outcome.unreadable.len(),
+                invalid_keys = outcome.invalid_keys,
                 total = self.index.count().unwrap_or(0),
                 "run index reconciled against the bundles on disk"
             ),

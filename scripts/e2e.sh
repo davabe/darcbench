@@ -1609,6 +1609,12 @@ for populated in [False,True]:
     assert restored['interrupted']==[] and restored['runs'][0]['run_id']==run.name
 path=run/'bundle.json'
 original=path.read_bytes()
+import sqlite3
+with sqlite3.connect(db) as connection:
+    connection.execute(\"UPDATE runs SET modules='invalid'\")
+connection.close()
+assert status()==restored
+assert path.read_bytes()==original
 edited=json.loads(original)
 edited['run']['duration_ms']+=1
 content=json.dumps(edited).encode()
