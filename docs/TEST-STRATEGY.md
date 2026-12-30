@@ -184,6 +184,24 @@ The [Rust job on the pinned image](https://github.com/davabe/darcbench/actions/r
 also saw a service listener. Keeping the runner family consistent
 removes one variable but cannot guarantee an idle host.
 
+Run these CI workloads only on [fresh GitHub-hosted virtual machines](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+The [integration harness](../scripts/ci-loopback.sh) asks systemd for a
+temporary [private network](https://manpages.ubuntu.com/manpages/noble/en/man5/systemd.exec.5.html)
+with only loopback available. Only the namespace setup uses elevated
+privileges. Project scripts, agent and tests must run with the original
+nonzero UID and GID, no capability budget and no new privileges.
+Before any live test it verifies the new namespace, requires a clean
+preview, listens on a local cache port and checks that the agent now
+refuses the run. A fresh preview must pass after the socket closes.
+The job fails if isolation or any of these checks fails.
+
+This arrangement exercises local transports without exposing the test
+services to the runner network. It shares the VM's CPU, memory and disks.
+It cannot establish whether another network namespace is hosting a
+production service. Never use the CI harness on a shared system or to
+qualify a machine for field measurements. Ordinary agent commands and
+local tests continue to inventory the caller's actual network.
+
 On Linux CI, compile the test executables first. Before starting the suite
 or an end-to-end job, [check the one-minute load](../scripts/check-ci-load.py)
 per CPU in the affinity mask. Allow up to 180 seconds to reach 0.70 or

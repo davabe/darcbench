@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import time
@@ -72,33 +73,53 @@ def check_agent(agent):
 def wait_for_idle(read=read_load, clock=time.monotonic, sleep=time.sleep, service=None):
     started = clock()
     deadline = started + TIMEOUT
+    listener = False
     while True:
         load, cpus = read()
         if not math.isfinite(load) or load < 0 or cpus < 1:
             raise ValueError("Missing CPU capacity or invalid one-minute load")
         now = clock()
         per_cpu = load / cpus
-        listener = False
         if per_cpu <= MAX_LOAD_PER_CPU and now <= deadline and service is not None:
             listener = service()
             now = clock()
         if per_cpu <= MAX_LOAD_PER_CPU and not listener and now <= deadline:
             return now - started, per_cpu
         if now >= deadline:
-            reason = "service listener present" if listener else "load or preview deadline"
+            reason = "service listener on last preview" if listener else "load or preview deadline"
             raise TimeoutError(f"CI readiness timed out after {TIMEOUT}s "
                                f"({reason}, last load per CPU {per_cpu:.3f})")
         sleep(min(INTERVAL, deadline - now))
 
 
+def test_loopback(binary):
+    """Require a separate network and prove that a real listener stops the preview."""
+    if [name for _, name in socket.if_nameindex()] != ["lo"]:
+        raise ValueError("A loopback-only CI namespace is required")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        # A conventional cache port is a strong signal even on loopback.
+        listener.bind(("127.0.0.1", 11211))
+        listener.listen(1)
+        if not check_agent(binary):
+            raise ValueError("Doctor accepted a service listener")
+    print("Loopback only, service listener refused", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent", type=Path, help="check for service listeners before live workloads")
+    parser.add_argument("--test-loopback", action="store_true", help="also require a private CI network")
     args = parser.parse_args()
+    if args.test_loopback and not args.agent:
+        parser.error("--test-loopback requires --agent")
     try:
         if args.agent:
             binary = args.agent.resolve(strict=True)
             elapsed, ratio = wait_for_idle(service=lambda: check_agent(binary))
+            if args.test_loopback:
+                test_loopback(binary)
+                if check_agent(binary):
+                    raise ValueError("Listener remained after isolation test")
         else:
             elapsed, ratio = wait_for_idle()
     except subprocess.TimeoutExpired:

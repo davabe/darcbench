@@ -86,6 +86,33 @@ class Readiness(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             wait(lambda: (0, 1), lambda: self.now, self.sleep, late)
 
+    def test_a_late_final_poll_preserves_the_last_observed_reason(self):
+        def sleep(seconds):
+            self.now += seconds + 0.01
+
+        with self.assertRaisesRegex(TimeoutError, "service listener on last preview"):
+            wait(lambda: (0, 1), lambda: self.now, sleep, lambda: True)
+
+    @patch("socket.socket")
+    @patch("socket.if_nameindex")
+    def test_listener_probe_requires_loopback_alone(self, interfaces, create):
+        interfaces.return_value = [(1, "lo"), (2, "extra")]
+        with self.assertRaisesRegex(ValueError, "loopback-only"):
+            check["test_loopback"](Path("/agent"))
+        create.assert_not_called()
+
+    @patch("subprocess.run")
+    @patch("socket.socket")
+    @patch("socket.if_nameindex", return_value=[(1, "lo")])
+    def test_listener_probe_rejects_a_false_negative_and_closes_the_socket(self, _, create, run):
+        run.return_value = subprocess.CompletedProcess([], 0, json.dumps(preview()), "")
+        with self.assertRaisesRegex(ValueError, "accepted a service listener"):
+            check["test_loopback"](Path("/agent"))
+        listener = create.return_value.__enter__.return_value
+        listener.bind.assert_called_once_with(("127.0.0.1", 11211))
+        listener.listen.assert_called_once()
+        create.return_value.__exit__.assert_called_once()
+
     def test_listener_alone_can_clear_before_a_run(self):
         self.assertTrue(service_present(2, preview(True)))
         self.assertFalse(service_present(0, preview()))

@@ -86,11 +86,10 @@ jobs:
           cat > "$runner" <<'SH'
           #!/usr/bin/env bash
           set -euo pipefail
-          args=()
           if [[ -n "${CI_LIVE_AGENT:-}" ]]; then
-            args+=(--agent "$CI_LIVE_AGENT")
+            exec "$GITHUB_WORKSPACE/scripts/ci-loopback.sh" rust "$CI_LIVE_AGENT" "$@"
           fi
-          python3 -I "$GITHUB_WORKSPACE/scripts/check-ci-load.py" "${args[@]}"
+          python3 -I "$GITHUB_WORKSPACE/scripts/check-ci-load.py"
           exec "$@"
           SH
           chmod 0700 "$runner"
@@ -274,11 +273,8 @@ jobs:
       - name: Module manifests match the compiled registry
         run: ./scripts/check-manifests.sh
 
-      - name: Check Linux runner load and service listeners
-        run: python3 -I scripts/check-ci-load.py --agent target/release/darcbench
-
-      - name: End-to-end
-        run: DARCBENCH_EXPECTED_TARGET=x86_64-unknown-linux-gnu ./scripts/e2e.sh --require-dashboard
+      - name: End-to-end on loopback only
+        run: ./scripts/ci-loopback.sh e2e "$PWD/target/release/darcbench" x86_64-unknown-linux-gnu
 
       - name: Private history with temporary PostgreSQL
         run: ./scripts/check-private.sh
@@ -488,16 +484,13 @@ jobs:
           jq -e --arg version "$VERSION" \
             '.agent_version == $version and .ui_bundled == true and .scoring_calibrated == false' \
             doctor.json > /dev/null
-      - name: Check Linux runner load and service listeners
-        run: python3 -I scripts/check-ci-load.py --agent "$DARCBENCH_BIN"
-
       - name: Exercise the packaged offline field preview
-        run: python3 -I scripts/check-field-preview.py "$DARCBENCH_BIN" "$GITHUB_SHA"
+        run: ./scripts/ci-loopback.sh preview "$DARCBENCH_BIN" "$GITHUB_SHA"
 
       - name: Exercise the shipped agent end to end
         run: |
           ./scripts/check-manifests.sh
-          DARCBENCH_EXPECTED_TARGET="$TARGET" ./scripts/e2e.sh --require-dashboard
+          ./scripts/ci-loopback.sh e2e "$DARCBENCH_BIN" "$TARGET"
 
       - name: Record the native test for this target
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
