@@ -45,6 +45,15 @@ pub fn escape(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Allow narrow diagnostic columns to wrap at path and word boundaries.
+/// Keep the characters of the key intact for selection and copying.
+fn diagnostic_key(key: &str) -> String {
+    escape(key)
+        .replace('/', "/<wbr>")
+        .replace('.', ".<wbr>")
+        .replace('_', "_<wbr>")
+}
+
 fn fmt_score(value: Option<f64>) -> String {
     match value {
         Some(v) if v.is_finite() => format!("{v:.0}"),
@@ -89,8 +98,8 @@ fn render_checked(bundle: &Bundle, checked: crate::ValidationOutcome) -> String 
     // --- header -----------------------------------------------------------
     html.push_str(&format!(
         r#"<header class="hdr">
-  <div class="brand"><span class="mark">DARC//BENCH</span>
-    <span class="sub">Deployment &middot; Application &middot; Runtime &middot; Compute</span></div>
+  <h1 class="brand"><span class="mark">DARC//BENCH</span>
+    <span class="sub">Deployment &middot; Application &middot; Runtime &middot; Compute</span></h1>
   <div class="runmeta">
     <div><span class="k">Run</span> <code>{run}</code></div>
     <div><span class="k">Profile</span> {profile}</div>
@@ -98,7 +107,8 @@ fn render_checked(bundle: &Bundle, checked: crate::ValidationOutcome) -> String 
     <div><span class="k">Elapsed</span> {seconds}.{millis:03} s</div>
     <div><span class="k">Finished</span> {finished}</div>
   </div>
-</header>"#,
+</header>
+<p class="reading">Scroll wide tables sideways. Expand the details you want to print.</p>"#,
         run = escape(bundle.run.run_id.as_str()),
         profile = escape(bundle.run.profile.as_str()),
         workload = bundle
@@ -583,7 +593,7 @@ fn render_checked(bundle: &Bundle, checked: crate::ValidationOutcome) -> String 
     for module in &bundle.modules {
         html.push_str(&format!(
             r#"<h3>{id} <span class="ver">v{ver}{cycle}</span> <span class="badge">{status:?}</span></h3>
-            <table class="metrics"><thead><tr>
+            <div class="scroll" role="group" tabindex="0" aria-label="Raw measurements for {id}{cycle}"><table class="metrics"><thead><tr>
             <th>Metric</th><th>Median</th><th>Unit</th><th>n</th><th>CV</th>
             <th>Min</th><th>Max</th><th>Median interval</th><th>Evidence</th></tr></thead><tbody>"#,
             id = escape(module.module.id.as_str()),
@@ -625,7 +635,7 @@ fn render_checked(bundle: &Bundle, checked: crate::ValidationOutcome) -> String 
                 },
             ));
         }
-        html.push_str("</tbody></table>");
+        html.push_str("</tbody></table></div>");
         if !module.warnings.is_empty() {
             html.push_str("<ul class=\"warnings\">");
             for warning in &module.warnings {
@@ -803,7 +813,7 @@ fn render_web_capacity(html: &mut String, report: &crate::PerformanceDiagnostics
     for (cycle, web) in cycles {
         html.push_str(&format!(
             "<details open><summary>Cycle {cycle} &middot; {} connections</summary>
-            <table><thead><tr><th>Workload</th><th>Responses</th><th>Errors</th>
+            <div class=\"scroll\" role=\"group\" tabindex=\"0\" aria-label=\"Loopback capacity, cycle {cycle}\"><table><thead><tr><th>Workload</th><th>Responses</th><th>Errors</th>
             <th>Idle windows</th><th>Body MiB</th><th>CPU coverage</th><th>CPU %</th>
             <th>CPU µs/response</th></tr></thead><tbody>",
             web.connections,
@@ -824,7 +834,7 @@ fn render_web_capacity(html: &mut String, report: &crate::PerformanceDiagnostics
                 number(s.cpu_us_per_success),
             ));
         }
-        html.push_str("</tbody></table></details>");
+        html.push_str("</tbody></table></div></details>");
     }
 }
 
@@ -856,7 +866,7 @@ fn render_pgbench(html: &mut String, report: &crate::PerformanceDiagnostics) {
          Subtract lag inside each transaction before ranking. Percentiles do not add.
          A dash means fewer than 20 transactions. Saturation uses the rounded mean
          lag reported by pgbench. All recorded metrics and scores stay unchanged.</p>
-         <table><thead><tr><th>Cycle</th><th>Phase</th><th>Offered tx/s</th>
+         <div class=\"scroll\" role=\"group\" tabindex=\"0\" aria-label=\"PostgreSQL dispatch delay\"><table><thead><tr><th>Cycle</th><th>Phase</th><th>Offered tx/s</th>
          <th>Transactions</th><th>Scheduled<br>mean / p95</th><th>Lag<br>mean / p95</th>
          <th>After dispatch<br>mean / p95</th><th>Lag share</th><th>Generator</th></tr></thead><tbody>",
     );
@@ -880,7 +890,7 @@ fn render_pgbench(html: &mut String, report: &crate::PerformanceDiagnostics) {
             escape(&time_share(t.lag_share())), t.reported_lag_ms, t.tolerance_ms,
         ));
     }
-    html.push_str("</tbody></table>");
+    html.push_str("</tbody></table></div>");
 }
 
 fn render_web_latency(html: &mut String, report: &crate::PerformanceDiagnostics) {
@@ -931,7 +941,7 @@ fn render_web_latency(html: &mut String, report: &crate::PerformanceDiagnostics)
             ));
         }
         html.push_str(
-            r#"<div class="scroll"><table class="metrics"><thead><tr>
+            r#"<div class="scroll" role="group" tabindex="0" aria-label="Web response times"><table class="metrics"><thead><tr>
             <th>Rep</th><th>Successes</th><th>Errors</th><th>Achieved/s</th>
             <th>Delay p99 (ms)</th><th>Response p99 (ms)</th><th>Rank</th>
             <th>Above</th><th>Slower</th><th>Process CPU</th><th>Saturated</th>
@@ -1001,7 +1011,7 @@ fn render_cpu_scaling(html: &mut String, report: &crate::PerformanceDiagnostics)
         <p>The last column shows how far the median speedup could move if up to one
         timed observation in each series in every cycle changed. This sensitivity
         check has no confidence level. It leaves the score unchanged.</p>
-        <div class="scroll"><table class="metrics"><thead><tr>
+        <div class="scroll" role="group" tabindex="0" aria-label="Worker speedup by kernel"><table class="metrics"><thead><tr>
         <th scope="col">Kernel</th><th scope="col">Speedup</th><th scope="col">Efficiency</th>
         <th scope="col">Observed range</th><th scope="col">One replacement per series</th>
         </tr></thead><tbody>"#,
@@ -1044,7 +1054,7 @@ fn render_memory_plan(html: &mut String, report: &crate::PerformanceDiagnostics)
         the relevant cache capacity can bias the result. The cache probe should
         fit within a worker's L2 allowance. Placement, migration and actual DRAM
         traffic remain unknown.</p>
-        <div class="scroll"><table class="metrics"><thead><tr>
+        <div class="scroll" role="group" tabindex="0" aria-label="Memory working sets"><table class="metrics"><thead><tr>
         <th>Cycle</th><th>Workers</th><th>Single</th><th>Per worker</th><th>Multi total</th>
         <th>LLCs</th><th>Largest LLC</th><th>Simultaneous LLC</th>
         <th>Largest L2</th><th>L2 per worker</th><th>Probe</th><th>Cache check</th>
@@ -1112,7 +1122,7 @@ fn render_write_windows(html: &mut String, report: &crate::PerformanceDiagnostic
         The diagnostic compares the medians of the last two and first two.
         Both invert sync cost so lower retention always means worse performance.
         Differences show sensitivity to window size. Neither establishes steady state.</p>
-        <table><thead><tr><th>Cycle</th><th>Metric</th><th>Workload (1 per end)</th>
+        <div class=\"scroll\" role=\"group\" tabindex=\"0\" aria-label=\"Storage write windows\"><table><thead><tr><th>Cycle</th><th>Metric</th><th>Workload (1 per end)</th>
         <th>Diagnostic (2 per end)</th><th>Interpretation</th></tr></thead><tbody>",
     );
     for cycle in &report.cycles {
@@ -1137,7 +1147,7 @@ fn render_write_windows(html: &mut String, report: &crate::PerformanceDiagnostic
             ));
         }
     }
-    html.push_str("</tbody></table>");
+    html.push_str("</tbody></table></div>");
 }
 
 fn render_storage_calibration(html: &mut String, report: &crate::PerformanceDiagnostics) {
@@ -1156,7 +1166,7 @@ fn render_storage_calibration(html: &mut String, report: &crate::PerformanceDiag
         <p>Random QD1 repetitions run at least 100 operations when the projection
         puts that amount of work within four target windows. Slower projections
         keep the shorter repetition and withhold p99.</p>
-        <div class="scroll"><table class="metrics"><thead><tr><th>Cycle</th>
+        <div class="scroll" role="group" tabindex="0" aria-label="Storage calibration"><table class="metrics"><thead><tr><th>Cycle</th>
         <th>Operation</th><th>Target (ms)</th><th>Probes</th>
         <th>Operations per final probe</th><th>Final three (ms)</th>
         <th>Setup (ms)</th><th>Projected</th><th>Used</th><th>Decision</th>
@@ -1174,7 +1184,7 @@ fn render_storage_calibration(html: &mut String, report: &crate::PerformanceDiag
             };
             html.push_str(&format!(
                 "<tr><th>{}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{a:.6} / {b:.6} / {c:.6}</td><td>{:.6}</td><td>{}</td><td>{}</td><td>{reason}</td><td>{}</td></tr>",
-                cycle.cycle, escape(row.key), row.target_ms, row.probe_count, row.final_probe_operations,
+                cycle.cycle, diagnostic_key(row.key), row.target_ms, row.probe_count, row.final_probe_operations,
                 row.setup_ns as f64 / 1_000_000.0, row.projected_operations, row.operations_per_repetition,
                 if row.budget_limited { "Yes" } else { "No" },
             ));
@@ -1208,7 +1218,7 @@ fn render_tail_depth(html: &mut String, report: &crate::PerformanceDiagnostics) 
         Ranks start at one and higher positions can contain tied values.
         Synchronous jobs count software
         workers. The device queue depth is unknown.</p>
-        <div class="scroll"><table class="metrics"><thead><tr><th>Cycle</th>
+        <div class="scroll" role="group" tabindex="0" aria-label="Random 4 KiB latency"><table class="metrics"><thead><tr><th>Cycle</th>
         <th>Operation</th><th>p50</th><th>p95</th><th>p99</th><th>p99.9</th>
         <th>Jobs</th><th>Operations per repetition</th>
         <th>p99 rank</th><th>Positions above</th></tr></thead><tbody>"#,
@@ -1275,7 +1285,7 @@ fn render_variation(html: &mut String, v: &darcbench_scoring::Variation) {
         The stability calculation uses the median of available CVs from eligible metrics in
         cycle {}. It gives each metric one vote. The peak columns include every cycle,
         even a partial cycle. These figures do not measure changes in speed between cycles.</p>
-        <div class="scroll"><table class="metrics"><thead><tr>
+        <div class="scroll" role="group" tabindex="0" aria-label="Variation by category"><table class="metrics"><thead><tr>
         <th>Category</th><th>Used for stability</th><th>CVs / present</th>
         <th>Median CV</th><th>Peak CV</th><th>Cycle at peak</th><th>Metric at peak</th>
         </tr></thead><tbody>"#,
@@ -1422,7 +1432,7 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
             observed modules even if a requested module never returned measurements.
             The residual CPU column records load warnings. Unavailable readings cannot
             rule out contention.</p>
-            <div class="scroll"><table class="metrics"><thead><tr><th>Cycle</th>
+            <div class="scroll" role="group" tabindex="0" aria-label="Attempts to review"><table class="metrics"><thead><tr><th>Cycle</th>
             <th>Observed set complete</th><th>Without results</th><th>Failed</th>
             <th>Cancelled</th><th>Residual CPU warnings</th></tr></thead><tbody>"#,
         );
@@ -1445,7 +1455,7 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
     }
     if !report.categories.is_empty() {
         html.push_str(
-            r#"<div class="scroll"><table class="metrics"><thead><tr>
+            r#"<div class="scroll" role="group" tabindex="0" aria-label="Performance by category"><table class="metrics"><thead><tr>
             <th>Category</th><th>Compared</th><th>Median retained</th>
             <th>Lowest retained</th><th>Metric at minimum</th><th>Spread signals / checked</th>
             </tr></thead><tbody>"#,
@@ -1476,7 +1486,7 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
             contains at least a quarter of the observations and spans at most 1.15×.
             The gap between bands must reach 1.25×. Metrics without a source-model
             anchor remain visible here and are excluded from category summaries.</p>
-            <div class="scroll"><table class="metrics"><thead><tr><th>Metric</th>
+            <div class="scroll" role="group" tabindex="0" aria-label="Metric evidence"><table class="metrics"><thead><tr><th>Metric</th>
             <th>Observations</th><th>Retained</th><th>Range</th><th>Middle range</th>
             <th>Adjacent change</th><th>Observations to review</th></tr></thead><tbody>"#,
         );
@@ -1592,7 +1602,7 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
             };
             html.push_str(&format!(
                 "<tr><th>{}</th><td>{count}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                escape(&metric.key),
+                diagnostic_key(&metric.key),
                 retention(metric.retention),
                 factor(spread.map(|s| s.full_ratio)),
                 factor(spread.and_then(|s| s.middle_ratio)),
@@ -1605,66 +1615,18 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
     html.push_str("</section>");
 }
 
-const HEAD: &str = r#"<!doctype html>
+const HEAD: &str = concat!(
+    r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>DARCBench report</title>
 <style>
-:root{--bg:#070a12;--panel:#0e1422;--line:#1d2740;--fg:#e8eef8;--dim:#93a1bd;
---cyan:#22e0ff;--blue:#3b7dff;--violet:#9b6bff;--ok:#3ddc97;--warn:#ffb547;--bad:#ff5c73}
-*{box-sizing:border-box}
-body{margin:0;padding:2rem 1.25rem 4rem;background:var(--bg);color:var(--fg);
-font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
-max-width:1100px;margin-inline:auto}
-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.86em;
-background:#131c30;padding:.1em .4em;border-radius:4px;color:var(--cyan);word-break:break-all}
-.hdr{display:flex;flex-wrap:wrap;gap:1.5rem;justify-content:space-between;
-align-items:flex-end;border-bottom:1px solid var(--line);padding-bottom:1rem;margin-bottom:1.5rem}
-.mark{font-weight:800;letter-spacing:.06em;font-size:1.5rem;
-background:linear-gradient(90deg,var(--cyan),var(--blue) 55%,var(--violet));
--webkit-background-clip:text;background-clip:text;color:transparent}
-.sub{display:block;color:var(--dim);font-size:.74rem;letter-spacing:.22em;text-transform:uppercase}
-.runmeta{font-size:.82rem;color:var(--dim);text-align:right}
-.runmeta .k{color:var(--dim);text-transform:uppercase;letter-spacing:.1em;font-size:.68rem;
-margin-right:.4rem}
-.banner{border:1px solid var(--warn);background:rgba(255,181,71,.09);color:#ffdca8;
-padding:.85rem 1rem;border-radius:10px;margin-bottom:1.5rem;font-size:.9rem}
-.warn-banner{margin-top:-.5rem}
-.scores{margin-bottom:2rem}
-.total{border:1px solid var(--line);border-radius:14px;padding:1.25rem 1.5rem;
-background:linear-gradient(160deg,#101a30,#0b1120);margin-bottom:1rem}
-.total .value{font-size:3.2rem;font-weight:800;line-height:1;letter-spacing:-.02em}
-.total.ok .value{color:var(--ok)}.total.warn .value{color:var(--warn)}.total.bad .value{color:var(--bad)}
-.grid{display:grid;gap:.75rem;grid-template-columns:repeat(auto-fill,minmax(190px,1fr))}
-.card{border:1px solid var(--line);border-radius:10px;padding:.85rem 1rem;background:var(--panel)}
-.card .value{font-size:1.6rem;font-weight:700;color:var(--cyan)}
-.label{color:var(--dim);font-size:.7rem;text-transform:uppercase;letter-spacing:.12em}
-.note{color:var(--dim);font-size:.78rem;margin-top:.25rem}
-h2{font-size:1.05rem;letter-spacing:.04em;text-transform:uppercase;color:var(--dim);
-border-bottom:1px solid var(--line);padding-bottom:.4rem;margin:2.2rem 0 .9rem}
-h3{font-size:.98rem;margin:1.4rem 0 .5rem}
-.ver{color:var(--dim);font-weight:400;font-size:.8rem}
-.badge{font-size:.7rem;border:1px solid var(--line);border-radius:999px;padding:.1rem .55rem;
-color:var(--dim);vertical-align:middle}
-table{width:100%;border-collapse:collapse;font-size:.87rem}
-th,td{text-align:left;padding:.45rem .6rem;border-bottom:1px solid var(--line);vertical-align:top}
-th{color:var(--dim);font-weight:600;white-space:nowrap}
-.scroll{overflow-x:auto}
-summary{cursor:pointer;font-weight:600}
-.metrics thead th{font-size:.7rem;text-transform:uppercase;letter-spacing:.08em}
-.num{text-align:right;font-variant-numeric:tabular-nums}
-.state{font-weight:700;font-size:1.1rem}
-.state.ok{color:var(--ok)}.state.warn{color:var(--warn)}.state.bad{color:var(--bad)}
-.reasons,.warnings{color:var(--dim);font-size:.85rem;padding-left:1.1rem}
-.warnings li{margin:.2rem 0}
-footer{margin-top:3rem;padding-top:1rem;border-top:1px solid var(--line);
-color:var(--dim);font-size:.78rem}
-@media print{body{background:#fff;color:#000;max-width:none}
-.card,.total,table{border-color:#ccc}.mark{color:#000;-webkit-text-fill-color:#000}
-.banner{border-color:#000;color:#000;background:#f5f5f5}}
-@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-</style></head><body>"#;
+"#,
+    include_str!("html/report.css"),
+    "</style></head><body>"
+);
 
 const FOOT: &str = r#"<footer>
 Generated by DARCBench &mdash; Tombatossals Softworks LLC.
@@ -1897,6 +1859,29 @@ mod tests {
         let html = render(&bundle());
         assert!(html.contains("Provisional scores"));
         assert!(html.contains("has not yet been calibrated"));
+    }
+
+    #[test]
+    fn report_tables_have_named_keyboard_scrollers_and_a_print_layout() {
+        let html = render(&historical());
+        let tables = html.matches("<thead>").count();
+        assert!(tables > 0);
+        assert_eq!(
+            html.matches(r#"<div class="scroll" role="group" tabindex="0" aria-label=""#)
+                .count(),
+            tables
+        );
+        assert_eq!(html.matches("</table></div>").count(), tables);
+        assert!(html.contains("@media print") && html.contains("@page"));
+        assert!(html.contains("default-src 'none'") && !html.contains("<script"));
+        for key in [
+            "storage.mixed/random_write_4k.qd16",
+            "</th><script>bad()</script>",
+        ] {
+            let cell = diagnostic_key(key);
+            assert_eq!(cell.replace("<wbr>", ""), escape(key));
+            assert!(!cell.contains("<script>"));
+        }
     }
 
     fn historical() -> Bundle {

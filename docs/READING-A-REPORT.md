@@ -4,6 +4,17 @@ A guide to `report.html` for somebody who has to decide something about a
 server and has not read the methodology. Work from top to bottom. Most
 mistakes come from starting with the largest number on the page.
 
+## Review the full report
+
+Open `report.html` locally. On a narrow screen, move sideways inside a
+wide table to see its remaining columns. The first column stays in view.
+With a keyboard, Tab to the table and use the left and right arrow keys.
+
+Expand the sections you need before printing. Check the page count for
+long cycling runs. The full report includes individual measurements and
+environment details. For a short handout, use the
+[printable score sheet](#print-a-score-sheet).
+
 ## Terminal check
 
 To review a local run over SSH, use the same state directory as the agent.

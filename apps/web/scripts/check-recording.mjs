@@ -18,6 +18,7 @@ async function check(browser, origin, id, cookie, width) {
     const samples = path + '/samples';
     const score = path + '/score';
     const sheet = path + '/sheet';
+    const report = path + '/report';
     const calls = [];
     let violation = false;
     // Restrict even an accidental request before sending it to the server.
@@ -33,7 +34,7 @@ async function check(browser, origin, id, cookie, width) {
           && Object.entries(selection).every(([key, value]) => url.searchParams.get(key) === value)
         : pathname === score || pathname === sheet
           ? digest && url.searchParams.size === 1 && url.searchParams.get('digest') === digest
-          : (asset || pathname === review) && !url.search;
+          : (asset || pathname === review || pathname === report) && !url.search;
       if (!permitted || url.origin !== origin || req.method() !== 'GET' || 'authorization' in req.headers()) {
         violation = true;
         return route.abort();
@@ -122,6 +123,36 @@ async function check(browser, origin, id, cookie, width) {
       assert.ok(!paper.includes(id) && !paper.includes(cookie.value));
       assert.equal(await tab.locator('script, img, iframe, a').count(), 0);
       await tab.close();
+      stage = 'full HTML report';
+      const full = await context.newPage();
+      const html = await full.goto(origin + report);
+      assert.equal(html.status(), 200);
+      assert.equal(await full.locator('script, img, iframe').count(), 0);
+      const tables = full.locator('.scroll[role="group"][tabindex="0"][aria-label] > table');
+      await full.locator('details').evaluateAll(items => items.forEach(el => { el.open = true; }));
+      assert.equal(await tables.count(), await full.locator('thead').count());
+      assert.ok(await full.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      if (width === 320) {
+        const measures = full.locator('.scroll[aria-label^="Raw measurements for cpu.mixed"]').first();
+        await measures.focus();
+        await measures.press('ArrowRight');
+        await full.waitForFunction(() => document.activeElement.scrollLeft > 0, null, { timeout: 5000 });
+        assert.ok(await measures.evaluate(el => {
+          el.scrollLeft = el.scrollWidth;
+          const cells = el.querySelector('thead tr').cells;
+          const first = cells[0].getBoundingClientRect();
+          const last = cells[cells.length - 1].getBoundingClientRect();
+          return first.left >= 0 && last.right <= innerWidth && first.right <= last.left + 1;
+        }));
+      }
+      await full.emulateMedia({ media: 'print' });
+      for (const w of [696, 720]) {
+        await full.setViewportSize({ width: w, height: 1000 });
+        assert.ok(await full.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        assert.ok(await tables.evaluateAll(items => items.every(table =>
+          table.scrollWidth <= table.parentElement.clientWidth + 1)));
+      }
+      await full.close();
       stage = 'inspect score inputs';
       const compute = detail.breakdown.categories.find(g => g.category === 'compute');
       const summary = page.locator('.score-group summary').filter({ hasText: 'Compute' });
@@ -150,7 +181,7 @@ async function check(browser, origin, id, cookie, width) {
     }
     stage = 'page width and request inventory';
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    assert.deepEqual(calls, cookie ? [review, samples, score, sheet, samples] : [review]);
+    assert.deepEqual(calls, cookie ? [review, samples, score, sheet, report, samples] : [review]);
     assert.equal(violation, false);
   } finally {
     await context.close();

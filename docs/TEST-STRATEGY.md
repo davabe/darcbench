@@ -120,6 +120,15 @@ cluster. Check CI on the exact revision for current counts and results.
 - Reports are self-contained — no `http://`, `https://` or `<script` anywhere.
 - The uncalibrated banner is present.
 - The fallback console has no inline script that CSP would block.
+- The browser job checks the authenticated HTML report at two screen
+  widths. On a narrow screen it scrolls to the last measurement column
+  with the first column still visible. It expands the disclosure sections
+  and checks table widths under print styles as well.
+- For a print rehearsal, export A4 and US Letter PDFs with default scale
+  and backgrounds disabled. Compare the frequency of each numeric entry
+  in table bodies with the extracted PDF text. Inspect column headings,
+  row breaks, glyph contrast on white, margins and missing pages. Include
+  historical models and completed, degraded and interrupted attempts.
 
 ### Dashboard
 Run in CI by the `Web UI` job with `pnpm test`, against the same Vite
@@ -147,7 +156,7 @@ fail.
 | Gap | Plan |
 |---|---|
 | Protocol fuzzing | Extend targeted malformed-input tests with sustained fuzzing |
-| Browser interaction | Automate the manual browser checks |
+| Browser interaction | Extend the Chrome checks to other engines and assistive technology |
 | Native arm64 CI tests the static archive | Extend coverage to physical topology, thermals and sustained load |
 | Host privilege differences | Expand root and non-root integration coverage |
 | Filesystem admission | Repeat disposable low-capacity and staging tests across more storage stacks |
