@@ -126,6 +126,37 @@ and verify the evidence and verdict independently. Quick and explicit
 subsets can finish all selected work and remain Partial or Custom. Without
 `--require-all` a completed run can exit 0 with failed modules.
 
+### Control from a second terminal
+
+Opt in when starting a foreground CLI run. In a second shell on the
+same Linux host, use the same account, agent version and state directory
+(`--home` or `DARCBENCH_HOME`). Both processes need to see each other's
+user namespace in `/proc` and share a network namespace.
+
+```sh
+# First terminal, on a dedicated test machine
+darcbench run --local-control --profile endurance --duration-minutes 60 --modules cpu.mixed
+
+# Second terminal
+darcbench status --live
+darcbench status --live --json
+
+# Only to stop early, replace RUN_ID with the full run_… value above
+darcbench cancel RUN_ID
+```
+
+The listener is local to this run. It opens no TCP port. Anyone sharing
+the account can ask for a stop. Check occasionally because frequent polling
+can affect measurements. Plain `status` still reads history. For a dashboard
+run, use its authenticated controls.
+
+An acknowledgement means the agent received the request. Allow the current
+workload to stop and cleanup to finish. If a reply times out, check again
+before retrying. A run already finalising can finish normally. For a signed
+cancellation, the original `run` process exits 130 and
+`darcbench report RUN_ID --summary` reports an invalid verdict and exits 3.
+The listener disappears when the run ends. It does not keep SSH alive.
+
 ### Runs that end early
 
 An interrupt, a termination signal and a dropped SSH session all cancel the

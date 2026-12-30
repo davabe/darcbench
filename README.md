@@ -211,6 +211,8 @@ darcbench web-target          host an origin for a load generator on another mac
 darcbench web-drive           drive load against a web-target, with its consent
 darcbench proxy ...           preview / apply / roll back a reverse-proxy config
 darcbench status              recent runs
+darcbench status --live       progress of a CLI run started with --local-control
+darcbench cancel <run_id>     ask that CLI run to stop and save what it measured
 darcbench compare <a> <b>     two runs, metric by metric
 darcbench report [run_id]     stored bundle, or --html / --diagnostics
 darcbench report --summary    check the latest completed recording in a terminal
@@ -225,6 +227,8 @@ darcbench uninstall           reports what it would remove; --confirm to do it
 
 Global: `--json`, `--no-color`, `--non-interactive`, `--home <dir>`,
 `--log <level>`.
+
+For long jobs over SSH, see [control from a second terminal](docs/OPERATIONS.md#control-from-a-second-terminal).
 
 For unattended checks on a dedicated machine with no TCP listeners, use
 `darcbench doctor --require-all --profile quick` followed by

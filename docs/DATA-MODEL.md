@@ -235,6 +235,24 @@ range of successes per window from each verified result when available.
 Invalid signatures prevent comparison. Degraded or incomplete modules and
 failed independent checks can make a pair incomparable.
 
+### Live CLI progress
+
+With [local control](OPERATIONS.md#control-from-a-second-terminal),
+`status --live --json` and a successful `cancel RUN_ID --json` return one
+transient object with `schema` equal to `darcbench.live/1`.
+
+| Fields | Meaning |
+|---|---|
+| `run_id`, `profile`, `state` | Current run identity, selected profile and lifecycle state. |
+| `elapsed_ms`, `target_minutes` | Monotonic time since the handle was created and optional cycling target in minutes. |
+| `pass`, `module` | One-based pass (null before the first pass) and current module ID (null between modules). Pass 1 corresponds to signed cycle 0. |
+| `completed_in_pass`, `planned_per_pass` | Completed or degraded modules this pass and number planned in each pass. |
+| `cancel_requested` | A request to stop has been recorded. Cleanup and publication can still be in progress. |
+
+These observations can change while the command is in flight. They carry
+no signed evidence, measurements or score. Use the final report to check
+what finished.
+
 ## Reports and verification
 
 `darcbench report [run_id]` prints a stored bundle. Without an ID the agent

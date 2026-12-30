@@ -1658,6 +1658,46 @@ def cancelled(case, home):
     assert result['evidence']['consistent'] and result['event_log']['consistent']
     assert result['event_log']['telemetry_recomputed']
 
+# Exercise a log-only CLI run from a second terminal. Check the exact ID
+# before cancelling and require the same signed evidence as a signal.
+home=pathlib.Path(root)/'control'
+def control(*args, expected=0):
+    reply=subprocess.run([binary,'--home',home,*args],capture_output=True,timeout=10)
+    assert reply.returncode==expected, (args[0],reply.returncode)
+    if expected:
+        assert not reply.stdout
+    return reply.stdout
+child=subprocess.Popen([binary,'--home',home,*command,'--local-control','--json'],
+                       stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+try:
+    deadline=time.monotonic()+90
+    while not list(home.glob('scratch/run_*')):
+        assert time.monotonic()<deadline and child.poll() is None
+        time.sleep(.05)
+    while True:
+        current=json.loads(control('status','--live','--json'))
+        assert current['schema']=='darcbench.live/1' and not current['cancel_requested']
+        if current['module']=='cpu.mixed': break
+        assert time.monotonic()<deadline and child.poll() is None
+        time.sleep(.05)
+    assert current['state']=='running' and current['pass']==1
+    assert current['completed_in_pass']==0 and current['planned_per_pass']==1
+    rid=current['run_id']
+    assert (home/'scratch'/rid).is_dir()
+    control('cancel',rid[:-1]+('1' if rid[-1]=='0' else '0'),expected=1)
+    assert rid.encode() in control('status','--live','--no-color')
+    stop=json.loads(control('cancel',rid,'--json'))
+    assert stop['cancel_requested'] and stop['run_id']==rid
+    saved,err=child.communicate(timeout=90)
+    assert child.returncode==130 and json.loads(saved)['run']['run_id']==rid and b'panicked' not in err
+finally:
+    if child.poll() is None:
+        child.terminate()
+        child.wait(timeout=90)
+cancelled('control',home)
+control('status','--live',expected=1)
+control('cancel',rid,expected=1)
+
 # A dropped connection takes the terminal away as well as sending SIGHUP. The
 # dashboard and stderr both live on it, and every write to them now fails.
 home = pathlib.Path(root) / 'terminal'
@@ -1719,6 +1759,8 @@ for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM),
             assert chunk and len(header) < 65536, (case, 'missing start')
             header += chunk
         if case == 'terminate':
+            # A regular CLI run has no local control listener.
+            control('status','--live',expected=1)
             replacement = pathlib.Path(root) / 'replacement'
             replacement.write_bytes(b'new file')
             replacement.replace(executable)
@@ -1737,7 +1779,7 @@ for case, sig in (('interrupt', signal.SIGINT), ('terminate', signal.SIGTERM),
             child.wait(timeout=90)
     cancelled(case, home)
 PY
-then ok "Signals, a closed pipe and a lost terminal preserve verifiable cancelled runs"
+then ok "Local control, signals, a closed pipe and a lost terminal preserve verifiable cancelled runs"
 else bad "CLI cancellation, output failure or scratch cleanup"; fi
 
 echo

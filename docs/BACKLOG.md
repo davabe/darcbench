@@ -199,7 +199,9 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       it parses strictly, so an undecodable record is reported as
       `event_log_unreadable` rather than silently shortening the replay.
       `cancel` answers `run_finished`, whichever process ran it.
-- [ ] `darcbench status` / `cancel` against a *running* agent over a Unix socket.
+- [x] [Control a CLI run](OPERATIONS.md#control-from-a-second-terminal)
+      with `status --live` and `cancel RUN_ID` over an opt-in Linux Unix
+      socket. Dashboard runs keep their authenticated HTTP controls.
 - [x] Interrupted runs are named by `status` and at `serve` startup, with
       the stage reached and the paths left behind. A run in progress in
       another process is never mistaken for one.

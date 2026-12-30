@@ -14,8 +14,10 @@
 //! is itself a fact worth recording, and because half-written state is worse
 //! than a clearly-labelled incomplete result.
 
+pub(crate) mod control;
+
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -903,6 +905,29 @@ struct LiveEvents {
     sender: Option<broadcast::Sender<Envelope>>,
 }
 
+/// Store pass number and completed module count together. A reader
+/// must not pair the previous count with the new pass at a boundary.
+#[derive(Default)]
+struct PassProgress(AtomicU64);
+
+impl PassProgress {
+    fn begin(&self, cycle: u32) {
+        self.0
+            .store(u64::from(cycle.saturating_add(1)) << 32, Ordering::Relaxed);
+    }
+
+    fn complete_module(&self) {
+        // Each module occurs at most once per pass.
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn read(&self) -> (Option<u32>, u32) {
+        let value = self.0.load(Ordering::Relaxed);
+        let pass = (value >> 32) as u32;
+        ((pass != 0).then_some(pass), value as u32)
+    }
+}
+
 /// Live state of one run.
 pub(crate) struct RunHandle {
     pub(crate) id: RunId,
@@ -935,7 +960,7 @@ pub(crate) struct RunHandle {
     /// token still wakes async waiters.
     cancelled: AtomicBool,
     results: Mutex<crate::attempts::Attempts>,
-    completed_in_cycle: AtomicU32,
+    progress: PassProgress,
     telemetry: Mutex<TelemetrySeries>,
     /// Published exactly once. Readers borrow the immutable result, including
     /// all retained samples, for the lifetime of this handle.
@@ -1006,7 +1031,7 @@ impl RunHandle {
             durability_unconfirmed: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             results: Mutex::default(),
-            completed_in_cycle: AtomicU32::new(0),
+            progress: PassProgress::default(),
             telemetry: Mutex::default(),
             bundle: OnceLock::new(),
             current_module: RwLock::new(None),
@@ -1287,10 +1312,8 @@ impl RunHandle {
     pub(crate) fn summary(&self) -> RunSummary {
         // Results move into the signed bundle at finalisation. Keep live
         // progress stable during that handoff without scanning earlier cycles.
-        let progress = completion_share(
-            self.completed_in_cycle.load(Ordering::Relaxed) as usize,
-            self.modules.len(),
-        );
+        let (_, completed) = self.progress.read();
+        let progress = completion_share(completed as usize, self.modules.len());
         let (finished_at, total_score, result_state) = self
             .bundle()
             .map(|b| {
@@ -2161,7 +2184,7 @@ impl RunManager {
         cpu: &CpuInfo,
     ) -> bool {
         let mut progress = false;
-        handle.completed_in_cycle.store(0, Ordering::Relaxed);
+        handle.progress.begin(cycle);
         let total = handle.modules.len() as u32;
         for (index, planned) in handle.modules.iter().enumerate() {
             let module_id = &planned.id;
@@ -2281,7 +2304,7 @@ impl RunManager {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .completed(result, handle.cycle_target.is_some());
-                    handle.completed_in_cycle.fetch_add(1, Ordering::Relaxed);
+                    handle.progress.complete_module();
                     handle.emit(Event::ModuleCompleted(Box::new(ModuleCompletedEvent {
                         result,
                     })));

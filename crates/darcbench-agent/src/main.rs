@@ -49,7 +49,15 @@ fn main() -> Result<()> {
         .unwrap_or_else(|e| e.exit());
     init_logging(&cli);
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let mut builder = if matches!(
+        cli.command,
+        Some(Command::Status { .. } | Command::Cancel { .. })
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    let runtime = builder
         .enable_all()
         .build()
         .context("could not start the async runtime")?;
@@ -125,6 +133,7 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             plan,
             force,
             output,
+            local_control,
         }) => {
             run(
                 &cli,
@@ -133,6 +142,7 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
                 runner::RunPlan::from_cli(plan)?,
                 force,
                 output,
+                local_control,
             )
             .await
         }
@@ -172,7 +182,13 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             seconds,
             connections,
         ),
-        Some(Command::Status { limit }) => status(&cli, &style, &state_dir, limit),
+        Some(Command::Status { live: true, .. }) => {
+            runner::control::request(&state_dir, cli.json, None).await
+        }
+        Some(Command::Cancel { run_id }) => {
+            runner::control::request(&state_dir, cli.json, Some(run_id)).await
+        }
+        Some(Command::Status { limit, .. }) => status(&cli, &style, &state_dir, limit),
         Some(Command::Compare {
             baseline,
             candidate,
@@ -943,6 +959,7 @@ async fn run(
     plan: runner::RunPlan,
     force: bool,
     output: Option<std::path::PathBuf>,
+    local_control: bool,
 ) -> Result<i32> {
     let export = output
         .as_deref()
@@ -973,6 +990,9 @@ async fn run(
         runner::EventDelivery::Live
     };
     let require_all = plan.require_all();
+    let control = local_control
+        .then(|| runner::control::bind(&_state))
+        .transpose()?;
     let signal = shutdown_signal().context("could not register benchmark shutdown signals")?;
     let handle = manager
         .start_with_delivery(plan, force, delivery)
@@ -990,7 +1010,8 @@ async fn run(
         handle.wait_for_terminal().await;
         Ok::<(), anyhow::Error>(())
     };
-    if let Some(result) = supervise(&manager, signal, observe).await {
+    let watched = runner::control::watch(control, &handle, observe);
+    if let Some(result) = supervise(&manager, signal, watched).await {
         result?;
     }
 

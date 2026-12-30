@@ -46,6 +46,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Skip history rebuilds before a CLI measurement. While the state is
   busy, `status` labels cached results and defers archive checks until
   the next idle request. Dashboard startup also respects the run lock.
+- Start a CLI run with `--local-control` to use `status --live` and
+  `cancel RUN_ID` from a second terminal under the same Linux account.
+  Both commands support JSON and leave the signed evidence format unchanged.
 - Saved Web recordings show response counts, body volume, errors, idle
   windows and CPU work per successful response. The dashboard identifies
   loopback results in both measurements and comparisons.

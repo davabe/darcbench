@@ -356,6 +356,25 @@ Review free-form context, warnings, timestamps and hardware details before
 sharing any report. Redaction is not anonymisation. Run IDs are random,
 but the same signing key can link multiple results.
 
+### Local CLI control
+
+`run --local-control` creates a single Linux
+[abstract Unix socket](https://man7.org/linux/man-pages/man7/unix.7.html)
+for one run. Its name is discoverable and carries no file permissions.
+Each end checks the kernel peer UID and compares the visible user namespace
+with its own before exchanging application data. The state directory must
+belong to the account. Treat all processes under that account as trusted.
+They can query progress, request cancellation or impersonate the listener.
+Use a dedicated account for unattended work.
+
+One connection carries one short command. A cancellation requires the
+current full run ID. It can only request a cooperative stop on the handle
+owned by the listener. There is no command to launch work or read files.
+Replies are provisional. Validate the published recording separately.
+The server processes one request at a time with a 500 ms deadline and a
+100 ms pause between connections. Local contention or name squatting can
+still prevent monitoring or startup. Ordinary CLI runs have no such listener.
+
 ### T-DOS-STREAM — Resource exhaustion via slow SSE clients
 
 **Denial of service · Medium**

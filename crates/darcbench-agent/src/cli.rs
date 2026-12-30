@@ -272,6 +272,11 @@ pub(crate) enum Command {
         /// outside the managed agent state. Existing paths are refused.
         #[arg(long)]
         output: Option<std::path::PathBuf>,
+
+        /// Let this Linux user inspect or cancel this CLI run from another
+        /// terminal with the same state directory. Off by default.
+        #[arg(long)]
+        local_control: bool,
     },
 
     /// Host a benchmark origin for a load generator on another machine, and
@@ -350,9 +355,17 @@ pub(crate) enum Command {
     /// Show the most recent runs.
     Status {
         /// How many runs to list.
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 20, conflicts_with = "live")]
         limit: usize,
+
+        /// Read the current CLI run started with --local-control.
+        #[arg(long)]
+        live: bool,
     },
+
+    /// Request cancellation of one CLI run started with --local-control.
+    /// Always use the full ID from status --live. A stopped run is invalid.
+    Cancel { run_id: darcbench_protocol::RunId },
 
     /// Compare two runs metric by metric.
     ///
@@ -530,6 +543,44 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn live_state_is_explicit_and_only_an_exact_id_can_request_a_stop() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("darcbench").chain(args.iter().copied()))
+        };
+        assert!(matches!(
+            parse(&["run"]).unwrap().command,
+            Some(Command::Run {
+                local_control: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["run", "--local-control", "--json"])
+                .unwrap()
+                .command,
+            Some(Command::Run {
+                local_control: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["status", "--live"]).unwrap().command,
+            Some(Command::Status { live: true, .. })
+        ));
+        assert!(parse(&["status", "--live", "--limit", "1"]).is_err());
+        assert!(parse(&["cancel"]).is_err());
+        for id in [
+            "latest",
+            "..",
+            "run_123",
+            "run_FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        ] {
+            assert!(parse(&["cancel", id]).is_err());
+        }
+        assert!(parse(&["cancel", "run_00000000000000000000000000000000"]).is_ok());
     }
 
     #[test]
