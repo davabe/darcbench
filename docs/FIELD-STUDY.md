@@ -321,6 +321,8 @@ calibration policy and scoring anchors untouched.
 
 For a separate fixed-work experiment on a variable JSON single-thread
 series, see [JSON wall and thread timing](experiments/2026-12-28-json-timing.md).
-The `darcbench.json-timing/2` format covers CPU 2.0.0, 3.0.0 and 4.0.0.
+The `darcbench.json-timing/3` format covers CPU 4.0.0 and compares
+monotonic and raw clock intervals. The analyser still reads format `/2`
+for CPU 2.0.0, 3.0.0 and 4.0.0 and format `/1` for CPU 1.2.1.
 Each trace must use one workload version throughout, including warm-ups.
 Keep those private lab traces separate from field attempts.

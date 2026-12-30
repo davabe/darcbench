@@ -7,14 +7,15 @@ thread, spends more elapsed time outside that clock, or both. It reuses
 with the same deterministic 64-record input. It runs independently of the
 agent. Its output is unsigned, carries no score and cannot qualify a host.
 
-The current trace (`darcbench.json-timing/2`) uses `cpu.mixed` 4.0.0.
+The current trace (`darcbench.json-timing/3`) uses `cpu.mixed` 4.0.0.
 Each batch uses a fixed output buffer. Each operation serialises the full
 document and parses all records on the worker stack. The memory readings
 help detect renewed page faults and resident growth such as those seen
 when the old output buffer repeatedly doubled under Zig's SmpAllocator.
 The analyser accepts historical `/1` traces only with `cpu.mixed` 1.2.1
-and omits memory summaries for them. Historical `/2` traces can also carry
-CPU 2.0.0 or 3.0.0. Each trace must use one version. Keep the results separate.
+and omits memory summaries for them. Historical `/2` traces carry CPU
+2.0.0, 3.0.0 or 4.0.0 and include memory but lack the extra clock readings.
+Each trace must use one schema and workload version. Keep the results separate.
 
 ## Run on a dedicated lab machine
 
@@ -42,7 +43,10 @@ production use, one-minute load below 0.7 and a usable CPU clock. It requires
 CPU temperature below 80 °C and reported critical margin above 10 °C before
 starting. During collection, it checks before and after each repetition for
 lost readings, at least 85 °C, at most 5 °C margin, core-only alarms and the
-90-second deadline.
+90-second deadline. If the host has Linux MD arrays, the initial checks
+require known, idle and non-degraded arrays. The probe checks those arrays
+before and after each repetition. A failed check withholds the completion
+marker, including if the last repetition already ended.
 
 Before and after **every** repetition, including warm-ups, the lab requires
 at least 512 MiB of available memory after host and cgroup limits. It stops
@@ -81,13 +85,13 @@ a shift cannot establish its absence in the normal agent.
   scaling_cur_freq on the most recently reported logical CPU. They are
   neither sustained frequency measurements nor proof of a migration.
 * Both arms check the checksum, retain the original sequence and sample
-  thermals and memory outside the two timing windows. Output records the
+  thermals and memory outside all timing windows. Output records the
   post-sample temperature and critical margin. Only a full successful trace gets a
   completion marker. Keep aborted runs for review.
 
 The [analyser](../../scripts/study-json-timing.py) requires the complete
 ordered trace. It reports four adjacent B/A minus one differences in
-median inner and outer time. A positive value means B took longer.
+median inner time and full window time. A positive value means B took longer.
 Order balances first position. Carry-over, warm caches and drift can
 still affect pairs. Record all four before interpreting observer overhead.
 
@@ -139,6 +143,35 @@ the maximum of each positive overrun divided by its own wall duration,
 times one million. These three magnitudes are null when no overrun was
 observed. Equality with the inner clock remains valid. Even a single
 nanosecond above that clock withholds the contrast for the entire batch.
+
+### Comparing clocks
+
+In schema `/3`, B takes two additional pairs of readings. From the outside
+in, the intervals are the full `window_ns` including snapshots, monotonic
+`outer_ns`, `raw_ns`, monotonic `wall_ns` and the thread CPU interval.
+The A control records null for both extra durations. A missing, reset or
+zero raw delta produces null. Older traces have no clock bracket.
+
+[Rust Instant](https://doc.rust-lang.org/std/time/struct.Instant.html)
+uses the monotonic clock on Linux. The
+[Linux clock definitions](https://man7.org/linux/man-pages/man2/clock_gettime.2.html)
+distinguish CLOCK_MONOTONIC, which can reflect frequency corrections,
+from CLOCK_MONOTONIC_RAW, which excludes those adjustments. The raw reads
+occur between the monotonic pairs. Their duration in nanoseconds may still
+exceed both monotonic durations or fall below both.
+
+`diagnostic.clock_bracket` counts the available raw intervals, positive CPU
+deltas and observations with both (`paired`). `cpu_above_outer` uses the
+positive CPU deltas. `cpu_above_raw` and `cpu_above_wall_within_raw` use
+the paired subset. The latter counts cases with wall < CPU ≤ raw.
+`raw_above_outer` and `raw_below_wall` use all available raw readings.
+For each available raw interval, compute (monotonic − raw) / raw × 1,000,000
+twice, once for each monotonic pair. The two fields ending in `_ppm` are
+medians of those signed differences. Both are null without raw readings.
+Read order, preemption and clock rate all matter. These observations cannot
+identify a cause or justify changing a recorded time. Only the original
+inner wall gate controls the CPU contrast. The raw comparison has no effect
+on any agent workload or score.
 
 ## Checks
 

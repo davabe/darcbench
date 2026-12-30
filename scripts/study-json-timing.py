@@ -9,8 +9,9 @@ from statistics import mean, median
 ORDER = "ABBABAAB"
 COUNTERS = ("thread_cpu_ns", "voluntary", "involuntary", "migrations", "start_khz", "end_khz")
 LEGACY = "darcbench.json-timing/1"
-CURRENT = "darcbench.json-timing/2"
-VERSIONS = {LEGACY: ("1.2.1",), CURRENT: ("2.0.0", "3.0.0", "4.0.0")}
+WITH_RSS = "darcbench.json-timing/2"
+CURRENT = "darcbench.json-timing/3"
+VERSIONS = {LEGACY: ("1.2.1",), WITH_RSS: ("2.0.0", "3.0.0", "4.0.0"), CURRENT: ("4.0.0",)}
 MEMORY = {"rss_start_kib", "rss_end_kib", "minor_faults"}
 RSS_LIMIT_KIB = 256 << 10
 GROWTH_LIMIT_KIB = 128 << 10
@@ -35,7 +36,10 @@ def validate(records):
         raise VersionMismatch("Unsupported JSON timing schema or CPU workload version")
     fields = {"schema", "version", "batch", "index", "arm", "warmup", "operations",
               "peak_c", "margin_c", "timing"}
+    timing_fields = {"wall_ns", "window_ns", *COUNTERS}
     if schema == CURRENT:
+        timing_fields.update(("raw_ns", "outer_ns"))
+    if schema != LEGACY:
         fields.update(MEMORY)
         initial_rss = records[0].get("rss_start_kib")
     groups = [[] for _ in ORDER]
@@ -52,13 +56,22 @@ def validate(records):
         require(type(record["peak_c"]) in (int, float) and 0 < record["peak_c"] < 85
                 and type(record["margin_c"]) in (int, float) and 5 < record["margin_c"] <= 150)
         t = record["timing"]
-        require(set(t) == {"wall_ns", "window_ns", *COUNTERS}
+        require(type(t) is dict and set(t) == timing_fields
                 and type(t["wall_ns"]) is int and type(t["window_ns"]) is int
                 and 0 < t["wall_ns"] <= t["window_ns"] < 90_000_000_000)
+        if schema == CURRENT:
+            raw, outer = t["raw_ns"], t["outer_ns"]
+            if arm == "A":
+                require(outer is None and raw is None)
+            else:
+                require(type(outer) is int and t["wall_ns"] <= outer <= t["window_ns"])
+                # Distinct clock domains. A raw reading may lie on either
+                # side of both monotonic durations even with correct nesting.
+                require(raw is None or (type(raw) is int and 0 < raw < 90_000_000_000))
         for key in COUNTERS:
             x = t[key]
             require(x is None or (arm == "B" and type(x) is int and 0 <= x < 2**64))
-        if schema == CURRENT:
+        if schema != LEGACY:
             for key in ("rss_start_kib", "rss_end_kib"):
                 rss = record[key]
                 require(type(rss) is int and 0 < rss < RSS_LIMIT_KIB
@@ -93,6 +106,28 @@ def clock_excess(rows):
                 max_excess_ns=max(excess, default=None),
                 max_excess_ppm=max((delta * 1_000_000 / t["wall_ns"]
                                     for delta, t in zip(excess, over)), default=None))
+
+
+def clock_bracket(rows):
+    """Count cross-clock disagreements. Never use a wider window to restore a contrast."""
+    raw = [t for t in rows if t["raw_ns"] is not None]
+    cpu = [t for t in rows if t["thread_cpu_ns"]]
+    paired = [t for t in cpu if t["raw_ns"] is not None]
+
+    def relative(key):
+        if not raw:
+            return None
+        return median((t[key] - t["raw_ns"]) * 1_000_000 / t["raw_ns"] for t in raw)
+
+    return dict(raw_readings=len(raw), positive_cpu=len(cpu), paired=len(paired),
+                cpu_above_outer=sum(t["thread_cpu_ns"] > t["outer_ns"] for t in cpu),
+                cpu_above_raw=sum(t["thread_cpu_ns"] > t["raw_ns"] for t in paired),
+                cpu_above_wall_within_raw=sum(t["wall_ns"] < t["thread_cpu_ns"] <= t["raw_ns"]
+                                              for t in paired),
+                raw_above_outer=sum(t["raw_ns"] > t["outer_ns"] for t in raw),
+                raw_below_wall=sum(t["raw_ns"] < t["wall_ns"] for t in raw),
+                median_wall_vs_raw_ppm=relative("wall_ns"),
+                median_outer_vs_raw_ppm=relative("outer_ns"))
 
 
 def decompose(rows):
@@ -138,7 +173,9 @@ def analyse(records):
                     median_window_ms=median(t["window_ns"] for t in rows) / 1e6)
         if ORDER[i] == "B":
             item["diagnostic"] = decompose(rows)
-        if schema == CURRENT:
+            if schema == CURRENT:
+                item["diagnostic"]["clock_bracket"] = clock_bracket(rows)
+        if schema != LEGACY:
             item["memory"] = memory_summary(measured)
         batches.append(item)
     # Adjacent pairs are AB, BA, BA, AB. Always report B relative to A.

@@ -27,7 +27,81 @@ def fixture(legacy=False):
     return [*records, {"complete": True}]
 
 
+def nested():
+    rows = fixture()
+    for row in rows[:-1]:
+        row["schema"] = "darcbench.json-timing/3"
+        t = row["timing"]
+        use_clock = row["arm"] == "B"
+        t.update(outer_ns=t["wall_ns"] + 100 if use_clock else None,
+                 raw_ns=t["wall_ns"] + 500 if use_clock else None)
+    return rows
+
+
 class Timing(unittest.TestCase):
+    def test_nested_clocks_account_for_both_directions_and_keep_the_inner_gate(self):
+        rows = nested()
+        rows[9]["timing"].update(thread_cpu_ns=2**55)  # warm-up
+        t = rows[11]["timing"]
+        t["thread_cpu_ns"] = t["raw_ns"]
+        rows[12]["timing"].update(raw_ns=80_000_000)
+        rows[13]["timing"].update(raw_ns=None)
+        result = lab["analyse"](rows)
+        self.assertEqual(result["schema"], "darcbench.json-timing/3")
+        first = result["batches"][0]
+        self.assertIn("memory", first)
+        self.assertNotIn("diagnostic", first)
+        d = result["batches"][1]["diagnostic"]
+        self.assertIsNone(d["contrast"])
+        self.assertEqual(d["invalid_cpu"], 1)
+        c = d["clock_bracket"]
+        self.assertEqual((c["raw_readings"], c["positive_cpu"], c["paired"]), (6, 7, 6))
+        self.assertEqual((c["cpu_above_outer"], c["cpu_above_raw"], c["cpu_above_wall_within_raw"]), (1, 1, 1))
+        self.assertEqual((c["raw_above_outer"], c["raw_below_wall"]), (5, 1))
+        self.assertLess(c["median_wall_vs_raw_ppm"], c["median_outer_vs_raw_ppm"])
+        self.assertLess(c["median_outer_vs_raw_ppm"], 0)
+        self.assertNotIn("clock_bracket", lab["analyse"](fixture())["batches"][1]["diagnostic"])
+
+    def test_missing_raw_clock_does_not_invent_a_reading_or_change_a_contrast(self):
+        rows = nested()
+        for r in rows[:-1]:
+            r["timing"]["raw_ns"] = None
+        d = lab["analyse"](rows)["batches"][1]["diagnostic"]
+        c = d.pop("clock_bracket")
+        self.assertEqual(d, lab["analyse"](fixture())["batches"][1]["diagnostic"])
+        self.assertEqual((c["raw_readings"], c["positive_cpu"], c["paired"]), (0, 7, 0))
+        self.assertIsNone(c["median_wall_vs_raw_ppm"])
+        self.assertIsNone(c["median_outer_vs_raw_ppm"])
+        rows = nested()
+        for r in rows[11:18]:
+            r["timing"].update(raw_ns=100_000_000, wall_ns=99_999_990, outer_ns=100_000_015)
+        rows[11]["timing"]["thread_cpu_ns"] = 0
+        rows[12]["timing"]["thread_cpu_ns"] = None
+        d = lab["analyse"](rows)["batches"][1]["diagnostic"]
+        self.assertIsNone(d["contrast"])
+        c = d["clock_bracket"]
+        self.assertEqual((c["raw_readings"], c["positive_cpu"], c["paired"]), (7, 5, 5))
+        self.assertEqual(c["median_wall_vs_raw_ppm"], -0.1)
+        self.assertEqual(c["median_outer_vs_raw_ppm"], 0.15)
+
+    def test_strict_schema_and_window_nesting_including_warmups(self):
+        for i, change in [(0, dict(outer_ns=1)), (2, dict(raw_ns=123)), (9, dict(outer_ns=None)),
+                          (10, dict(outer_ns=1)), (17, dict(outer_ns=10**9)), (11, dict(raw_ns=0)),
+                          (14, dict(raw_ns=True)), (16, dict(raw_ns=90_000_000_000))]:
+            rows = nested()
+            rows[i]["timing"].update(change)
+            self.assertRaises(ValueError, lab["analyse"], rows)
+        rows = nested()
+        rows[1]["timing"].pop("raw_ns")
+        self.assertRaises(ValueError, lab["analyse"], rows)
+        rows = nested()
+        for row in rows[:-1]:
+            row["version"] = "3.0.0"
+        self.assertRaises(ValueError, lab["analyse"], rows)
+        rows = nested()
+        rows[0] = fixture()[0]
+        self.assertRaises(ValueError, lab["analyse"], rows)
+
     def test_memory_in_both_arms_excludes_warmups_and_preserves_signed_rss(self):
         rows = fixture()
         for row in rows[11:18]:

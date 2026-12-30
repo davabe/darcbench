@@ -4,6 +4,7 @@ use darcbench_core::module::NullReporter;
 use darcbench_core::workloads::{JsonRoundtrip, Workload};
 use darcbench_inventory::platform::{available_memory_now, Scope};
 use darcbench_inventory::software::ProductionLikelihood;
+use darcbench_inventory::storage::MdMonitor;
 use darcbench_inventory::telemetry::CpuThermals;
 use darcbench_inventory::{Inventory, TelemetrySampler};
 use rustix::time::{clock_gettime_dynamic, ClockId, DynamicClockId};
@@ -20,8 +21,8 @@ const MIN_HEADROOM: u64 = 512 << 20;
 const RSS_LIMIT_KIB: u64 = 256 << 10;
 const GROWTH_LIMIT_KIB: u64 = 128 << 10;
 
-fn thread_time() -> Option<Duration> {
-    let stamp = clock_gettime_dynamic(DynamicClockId::Known(ClockId::ThreadCPUTime)).ok()?;
+fn clock(id: ClockId) -> Option<Duration> {
+    let stamp = clock_gettime_dynamic(DynamicClockId::Known(id)).ok()?;
     Duration::try_from(stamp).ok()
 }
 
@@ -114,6 +115,8 @@ fn delta(start: Option<u64>, end: Option<u64>) -> Option<u64> {
 struct Timing {
     wall_ns: u128,
     window_ns: u128,
+    outer_ns: Option<u128>,
+    raw_ns: Option<u128>,
     thread_cpu_ns: Option<u128>,
     voluntary: Option<u64>,
     involuntary: Option<u64>,
@@ -129,17 +132,28 @@ fn observe(instrument: bool, work: impl FnOnce() -> io::Result<()>) -> io::Resul
     } else {
         Snapshot::default()
     };
+    // The inner and outer monotonic intervals surround the raw interval
+    // from opposite sides. Snapshot I/O stays outside all three.
+    let outer_start = instrument.then(Instant::now);
+    let raw_start = instrument.then(|| clock(ClockId::MonotonicRaw)).flatten();
     let start = Instant::now();
-    let cpu_start = instrument.then(thread_time).flatten();
+    let cpu_start = instrument.then(|| clock(ClockId::ThreadCPUTime)).flatten();
     work()?;
-    let cpu_end = instrument.then(thread_time).flatten();
+    let cpu_end = instrument.then(|| clock(ClockId::ThreadCPUTime)).flatten();
     let wall_ns = start.elapsed().as_nanos();
+    let raw_end = instrument.then(|| clock(ClockId::MonotonicRaw)).flatten();
+    let outer_ns = outer_start.map(|t| t.elapsed().as_nanos());
     let after = if instrument {
         snapshot()
     } else {
         Snapshot::default()
     };
     let window_ns = window.elapsed().as_nanos();
+    let raw_ns = raw_start
+        .zip(raw_end)
+        .and_then(|(a, b)| b.checked_sub(a))
+        .filter(|d| !d.is_zero())
+        .map(|d| d.as_nanos());
     let thread_cpu_ns = cpu_start
         .zip(cpu_end)
         .and_then(|(a, b)| b.checked_sub(a))
@@ -147,6 +161,8 @@ fn observe(instrument: bool, work: impl FnOnce() -> io::Result<()>) -> io::Resul
     Ok(Timing {
         wall_ns,
         window_ns,
+        outer_ns,
+        raw_ns,
         thread_cpu_ns,
         voluntary: delta(before.voluntary, after.voluntary),
         involuntary: delta(before.involuntary, after.involuntary),
@@ -171,7 +187,7 @@ fn safe(t: CpuThermals, starting: bool) -> bool {
         })
 }
 
-fn ready() -> io::Result<()> {
+fn ready() -> io::Result<Option<MdMonitor>> {
     let inv = Inventory::collect();
     if inv.platform.running_as_root
         || inv.platform.scope != Scope::BareMetal
@@ -182,7 +198,13 @@ fn ready() -> io::Result<()> {
             "requires a non-root user on an idle, dedicated physical lab host",
         ));
     }
-    Ok(())
+    let monitor = MdMonitor::for_storage(&inv.storage);
+    if inv.storage.md_raid.is_some() && monitor.is_none() {
+        return Err(io::Error::other(
+            "Linux MD activity or redundancy prevents an isolated measurement",
+        ));
+    }
+    Ok(monitor)
 }
 
 #[derive(Serialize)]
@@ -203,10 +225,10 @@ struct Row {
 }
 
 fn collect() -> io::Result<()> {
-    ready()?;
+    let md = ready()?;
     let sampler = TelemetrySampler::new();
     let baseline = sampler.cpu_thermals();
-    if !safe(baseline, true) || thread_time().is_none() {
+    if !safe(baseline, true) || clock(ClockId::ThreadCPUTime).is_none() {
         return Err(io::Error::other(
             "missing thread clock or missing/unsafe CPU thermals",
         ));
@@ -216,7 +238,13 @@ fn collect() -> io::Result<()> {
     trials(
         io::stdout().lock(),
         baseline,
-        || (sampler.cpu_thermals(), available_memory_now()),
+        || {
+            (
+                sampler.cpu_thermals(),
+                available_memory_now(),
+                md.as_ref().is_none_or(MdMonitor::remains_idle),
+            )
+        },
         memory,
         || {
             work.execute_checked(OPERATIONS, &reporter)
@@ -228,7 +256,7 @@ fn collect() -> io::Result<()> {
 fn trials(
     mut output: impl Write,
     baseline: CpuThermals,
-    mut read: impl FnMut() -> (CpuThermals, u64),
+    mut read: impl FnMut() -> (CpuThermals, u64, bool),
     mut read_memory: impl FnMut() -> Memory,
     mut execute: impl FnMut() -> io::Result<u64>,
 ) -> io::Result<()> {
@@ -237,7 +265,10 @@ fn trials(
     let started = Instant::now();
     for (batch, &arm) in ORDER.iter().enumerate() {
         for index in 0..WARMUPS + MEASURED {
-            let (reading, headroom) = read();
+            let (reading, headroom, idle) = read();
+            if !idle {
+                return Err(io::Error::other("Linux MD state changed before sample"));
+            }
             if !safe(reading, false)
                 || reading.cpu_core_coverage != baseline.cpu_core_coverage
                 || started.elapsed() >= Duration::from_secs(90)
@@ -260,9 +291,9 @@ fn trials(
                 Ok(())
             })?;
             let end = read_memory();
-            let (after, headroom) = read();
+            let (after, headroom, idle) = read();
             let row = Row {
-                schema: "darcbench.json-timing/2",
+                schema: "darcbench.json-timing/3",
                 version: darcbench_core::cpu_mixed::VERSION,
                 batch,
                 arm: char::from(arm),
@@ -279,6 +310,9 @@ fn trials(
             serde_json::to_writer(&mut output, &row)?;
             writeln!(output)?;
             output.flush()?;
+            if !idle {
+                return Err(io::Error::other("Linux MD state changed after sample"));
+            }
             if headroom < MIN_HEADROOM || !safe_rss(end.rss_kib, initial_rss) {
                 return Err(io::Error::other(
                     "missing or unsafe RSS or memory headroom after sample",
@@ -343,7 +377,7 @@ mod tests {
         trials(
             &mut out,
             cool(),
-            || (cool(), MIN_HEADROOM),
+            || (cool(), MIN_HEADROOM, true),
             || {
                 faults += 11 * OPERATIONS;
                 Memory {
@@ -363,7 +397,15 @@ mod tests {
         assert_eq!(rows.len(), 73);
         assert_eq!(rows[72], serde_json::json!({"complete":true}));
         for (i, row) in rows[..72].iter().enumerate() {
-            assert_eq!(row["schema"], "darcbench.json-timing/2");
+            assert_eq!(row["schema"], "darcbench.json-timing/3");
+            let clock = &row["timing"];
+            if ORDER[i / 9] == b'B' {
+                let outer = clock["outer_ns"].as_u64().expect("outer bracket");
+                assert!(clock["wall_ns"].as_u64().expect("inner") <= outer);
+                assert!(outer <= clock["window_ns"].as_u64().expect("window"));
+            } else {
+                assert!(clock["outer_ns"].is_null() && clock["raw_ns"].is_null());
+            }
             assert_eq!(row["version"], "4.0.0");
             assert_eq!(row["minor_faults"], 11 * OPERATIONS);
             assert_eq!(row["rss_start_kib"], 4096);
@@ -381,9 +423,9 @@ mod tests {
             || {
                 calls += 1;
                 if calls == 144 {
-                    (CpuThermals::default(), MIN_HEADROOM)
+                    (CpuThermals::default(), MIN_HEADROOM, true)
                 } else {
-                    (cool(), MIN_HEADROOM)
+                    (cool(), MIN_HEADROOM, true)
                 }
             },
             || STABLE,
@@ -392,6 +434,28 @@ mod tests {
         assert!(failed.is_err());
         assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 72);
         assert!(!out.ends_with(b"{\"complete\":true}\n"));
+    }
+
+    #[test]
+    fn array_changes_before_or_after_work_withhold_the_completion_marker() {
+        for failed_read in [1, 2, 143, 144] {
+            let mut calls = 0;
+            let mut out = Vec::new();
+            let result = trials(
+                &mut out,
+                cool(),
+                || {
+                    calls += 1;
+                    (cool(), MIN_HEADROOM, calls != failed_read)
+                },
+                || STABLE,
+                || Ok(1),
+            );
+            assert!(result.is_err());
+            assert_eq!(calls, failed_read);
+            assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), failed_read / 2);
+            assert!(!out.ends_with(b"{\"complete\":true}\n"));
+        }
     }
 
     #[test]
@@ -405,7 +469,7 @@ mod tests {
             let result = trials(
                 &mut out,
                 cool(),
-                || (cool(), headroom),
+                || (cool(), headroom, true),
                 || Memory { rss_kib, ..STABLE },
                 || panic!("unsafe start"),
             );
@@ -416,7 +480,7 @@ mod tests {
         let result = trials(
             &mut out,
             cool(),
-            || (cool(), MIN_HEADROOM),
+            || (cool(), MIN_HEADROOM, true),
             || {
                 // A cumulative rise in two steps, each below the growth limit.
                 let rss = 4096 + calls.div_ceil(2) * (GROWTH_LIMIT_KIB / 2);
@@ -461,6 +525,7 @@ mod tests {
         let timing = observe(false, || Ok(())).expect("time the uninstrumented control");
         assert!(timing.window_ns >= timing.wall_ns);
         assert!(timing.thread_cpu_ns.is_none());
+        assert!(timing.raw_ns.is_none() && timing.outer_ns.is_none());
         assert!(timing.migrations.is_none());
         assert!(observe(true, || Err(io::Error::other("failed"))).is_err());
     }
