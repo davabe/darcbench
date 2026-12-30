@@ -95,7 +95,9 @@
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -919,13 +921,21 @@ fn write_config(target: &Path, body: &str) -> Result<()> {
 }
 
 fn write_new(target: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    // A restrictive umask can turn a requested 0644 snippet into 0600,
+    // preventing the server account from reading it. Start private, then
+    // apply the intended mode to the open file after writing the whole body.
+    // Never change process-wide umask or reopen a possibly replaced path.
     let mut file = File::options()
         .write(true)
         .create_new(true)
-        .mode(mode)
+        .mode(0o600)
         .open(target)
         .with_context(|| format!("could not create {}", target.display()))?;
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+    if let Err(error) = file
+        .write_all(bytes)
+        .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode)))
+        .and_then(|()| file.sync_all())
+    {
         // Only discard our own incomplete file. A replacement belongs to the
         // operator, even if it appeared while this descriptor was open.
         let written = file.metadata()?;
@@ -1775,15 +1785,15 @@ mod tests {
     }
 
     #[test]
-    fn a_written_config_is_not_writable_by_anyone_but_root() {
-        use std::os::unix::fs::PermissionsExt as _;
+    fn only_the_completed_proxy_snippet_is_readable_by_the_server_account() {
         let dir = tempdir();
         let target = dir.join("darcbench.conf");
         write_config(&target, "body").unwrap();
         let mode = std::fs::metadata(&target).unwrap().permissions().mode();
-        assert_eq!(mode & 0o022, 0, "mode {mode:o} is writable by others");
-        // Readable, because the web server may run as an unprivileged user.
-        assert_ne!(mode & 0o044, 0, "mode {mode:o} is not readable");
+        assert_eq!(mode & 0o7777, 0o644);
+        let receipt = dir.join("receipt");
+        write_new(&receipt, b"private", 0o600).unwrap();
+        assert_eq!(std::fs::metadata(receipt).unwrap().mode() & 0o7777, 0o600);
     }
 
     #[test]
