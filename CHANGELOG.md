@@ -77,6 +77,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - CLI verification and stored replay now check telemetry incrementally.
   They keep per-cycle RSS ranges and compact diagnosis inputs for sustained
   runs, and can check a single pass without retaining its tick history.
+- Web capacity windows now record elapsed and process CPU time. The
+  HTML report and diagnostics show the payload volume, CPU coverage
+  and CPU work per successful response. Scoring weights stay unchanged.
 
 ### Workloads
 
@@ -87,7 +90,7 @@ timed work. Start a new baseline for runs containing CPU. Historical 1.x,
 2.x and 3.x results still verify. The field kit checks versions before load.
 
 - `cpu.mixed@4.0.0`, `memory.bandwidth@4.0.0`, `storage.mixed@3.1.3`
-- `network.transfer@4.0.1`, `web.static@2.1.2`, `php.runtime@2.0.1`
+- `network.transfer@4.0.1`, `web.static@2.2.0`, `php.runtime@2.0.1`
 - `node.runtime@4.0.0`, `database.oltp@2.1.0`, `database.cache@2.2.0`
 - `wordpress.site@2.0.1`, `deployment.container@3.1.0`
 

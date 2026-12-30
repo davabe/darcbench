@@ -67,7 +67,7 @@ use crate::module::{
 use crate::web_origin::{Origin, OriginConfig};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "2.1.2";
+pub const VERSION: &str = "2.2.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -682,9 +682,13 @@ impl BenchmarkModule for WebStatic {
                         "warmup": warmup,
                         "completed": sample.completed,
                         "errors": sample.errors,
-                        "seconds": sample.seconds,
+                        "seconds": sample.elapsed.as_secs_f64(),
+                        "window_ns": sample.elapsed.as_nanos(),
+                        "process_cpu_ns": sample.process_cpu.map(|time| time.as_nanos()),
+                        "process_cpu_pct": sample.process_cpu_pct(),
                         "duration_ms": elapsed_ms,
                     }));
+                    quality.missing_cpu |= sample.process_cpu.is_none();
                     if !warmup {
                         quality.observe(&sample);
                     }
@@ -965,6 +969,7 @@ struct WebEvidence {
 struct CapacityQuality {
     idle_windows: u32,
     errors: u64,
+    missing_cpu: bool,
 }
 
 impl CapacityQuality {
@@ -983,7 +988,14 @@ impl CapacityQuality {
             ),
         });
         let failures = (self.errors > 0).then(|| request_failures(key, self.errors));
-        idle.into_iter().chain(failures)
+        let clock = self.missing_cpu.then(|| Warning {
+            code: WarningCode::Informational,
+            metric_key: Some(key.to_owned()),
+            message: format!(
+                "Process CPU time was unavailable during one or more capacity windows for `{key}`."
+            ),
+        });
+        idle.into_iter().chain(failures).chain(clock)
     }
 }
 
@@ -1261,7 +1273,8 @@ mod tests {
             quality.observe(&loadgen::CapacitySample {
                 completed,
                 errors,
-                seconds: 0.5,
+                elapsed: Duration::from_millis(500),
+                process_cpu: Some(Duration::from_millis(600)),
             });
         }
         assert_eq!((quality.idle_windows, quality.errors), (2, 5));
@@ -1385,6 +1398,24 @@ mod tests {
             let metric = output
                 .metric(shape.key)
                 .unwrap_or_else(|| panic!("missing `{}`", shape.key));
+            for row in output.context["capacity_attempts"][shape.key]
+                .as_array()
+                .unwrap()
+            {
+                let elapsed = Duration::from_nanos(row["window_ns"].as_u64().unwrap());
+                assert_eq!(elapsed.as_secs_f64(), row["seconds"].as_f64().unwrap());
+                if let Some(ns) = row["process_cpu_ns"].as_u64() {
+                    let cpu = Duration::from_nanos(ns).as_secs_f64();
+                    assert_eq!(row["process_cpu_pct"], cpu / elapsed.as_secs_f64() * 100.0);
+                } else {
+                    assert!(row["process_cpu_pct"].is_null());
+                    assert!(output
+                        .warnings
+                        .iter()
+                        .any(|w| w.code == WarningCode::Informational
+                            && w.metric_key.as_deref() == Some(shape.key)));
+                }
+            }
             assert!(metric.value > 0.0, "{}: {}", shape.key, metric.value);
             assert_eq!(metric.unit, shape.unit);
             assert_eq!(metric.direction, Direction::HigherIsBetter);

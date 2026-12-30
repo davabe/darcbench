@@ -6,8 +6,10 @@ mod cache;
 mod calibration;
 pub(crate) use calibration::calibration_floor_ms;
 use calibration::{confirmed_batch, confirmed_kernel};
-pub(crate) use io_validation::web::unresolved_web_latencies;
-pub use io_validation::web::{latency_diagnostics, WebLatency, WebTail, WebWindow};
+pub(crate) use io_validation::web::{capacity_diagnostics, unresolved_web_latencies};
+pub use io_validation::web::{
+    latency_diagnostics, WebCapacity, WebCapacityShape, WebLatency, WebTail, WebWindow,
+};
 mod deployment;
 mod kernel_stream;
 mod memory;
@@ -582,7 +584,7 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
             "php.zts",
             "startup_wait_method",
         ],
-        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2") => &[
+        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2" | "2.2.0") => &[
             "module.version",
             "agent.build_target",
             "connections",
@@ -993,7 +995,7 @@ fn check(
                 memory::check(module, module_index, inventory, workload)?;
                 Ok(())
             }
-            ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2")
+            ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2" | "2.2.0")
             | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
                 io_validation::check(module, profile, workload_profile)
             }
@@ -2197,7 +2199,7 @@ mod io_validation {
 pub(crate) mod contract_tests {
     use super::{
         contracts::{rules, Observation::*},
-        io_tests::{clock_web_fixture, constant, inspect, result, warn},
+        io_tests::{constant, inspect, result, warn},
         tests::frozen_fixture,
         *,
     };
@@ -2391,12 +2393,7 @@ pub(crate) mod contract_tests {
                 m.warnings.last_mut().unwrap().message = "Cache domain coverage is incomplete. The agent cannot establish the available cache capacity.".into();
                 return m;
             }
-            "web.static" => {
-                let mut m = clock_web_fixture();
-                m.module.version = "2.1.2".into();
-                m.context.insert("workload_version".into(), json!("2.1.2"));
-                return m;
-            }
+            "web.static" => return io_tests::capacity_web_fixture(),
             "storage.mixed" => return io_tests::bound_storage_at(100, "3.1.3"),
             _ => {}
         }
@@ -4759,6 +4756,31 @@ pub(crate) mod io_tests {
         m
     }
 
+    pub(super) fn capacity_web_fixture() -> ModuleResult {
+        let mut m = clock_web_fixture();
+        m.module.version = "2.2.0".into();
+        m.context.insert("workload_version".into(), json!("2.2.0"));
+        let map = m
+            .context
+            .get_mut("capacity_attempts")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        for shape in map.values_mut() {
+            for row in shape.as_array_mut().unwrap() {
+                row["window_ns"] = json!(500_000_000_u64);
+                let cpu = if row["warmup"] == true {
+                    2_000_000_000_u64
+                } else {
+                    750_000_000_u64
+                };
+                row["process_cpu_ns"] = json!(cpu);
+                row["process_cpu_pct"] = json!(cpu as f64 / 500_000_000.0 * 100.);
+            }
+        }
+        m
+    }
+
     #[test]
     fn unresolved_successful_web_timings_cannot_look_stable_after_filtering() {
         for missing_mean in [false, true] {
@@ -4815,13 +4837,17 @@ pub(crate) mod io_tests {
 
     #[test]
     fn current_web_contract_withholds_only_the_unresolved_latency_series() {
-        for version in ["2.1.1", "2.1.2"] {
+        for version in ["2.1.1", "2.1.2", "2.2.0"] {
             web_contract_withholds_only_the_unresolved_latency_series(version);
         }
     }
 
     fn web_contract_withholds_only_the_unresolved_latency_series(version: &str) {
-        let mut m = clock_web_fixture();
+        let mut m = if version == "2.2.0" {
+            capacity_web_fixture()
+        } else {
+            clock_web_fixture()
+        };
         m.module.version = version.into();
         m.context.insert("workload_version".into(), json!(version));
         inspect(&m).unwrap();
@@ -4879,6 +4905,113 @@ pub(crate) mod io_tests {
             }
         }
         assert_eq!(super::unresolved_web_latencies(&m).count(), 0);
+    }
+
+    #[test]
+    fn capacity_clocks_are_checked_including_warmups_and_old_versions_need_no_new_fields() {
+        let m = capacity_web_fixture();
+        inspect(&m).unwrap();
+        for (key, array) in m.context["capacity_attempts"].as_object().unwrap() {
+            for rep in [0, array.as_array().unwrap().len() - 1] {
+                for (field, bad) in [
+                    ("window_ns", json!(499_999_999)),
+                    ("window_ns", json!(0)),
+                    ("process_cpu_ns", json!(-1)),
+                    ("process_cpu_ns", json!(0)),
+                    ("process_cpu_ns", Value::Null),
+                    ("process_cpu_pct", json!(99.5)),
+                    ("process_cpu_pct", Value::Null),
+                ] {
+                    let mut changed = m.clone();
+                    let row = &mut changed.context.get_mut("capacity_attempts").unwrap()[key][rep];
+                    row[field] = bad;
+                    assert_eq!(
+                        inspect(&changed).unwrap_err().field,
+                        "context.capacity_attempts"
+                    );
+                    changed.context.get_mut("capacity_attempts").unwrap()[key][rep]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(field);
+                    assert!(inspect(&changed).is_err());
+                }
+            }
+        }
+        for version in ["2.1.0", "2.1.1", "2.1.2"] {
+            let mut legacy = clock_web_fixture();
+            legacy.module.version = version.into();
+            legacy
+                .context
+                .insert("workload_version".into(), json!(version));
+            inspect(&legacy).unwrap();
+            assert!(capacity_diagnostics(&legacy).is_none());
+        }
+    }
+
+    #[test]
+    fn capacity_totals_include_all_measured_windows_or_suppress_the_affected_estimate() {
+        let mut m = capacity_web_fixture();
+        let key = "throughput.large";
+        let shape = |m: &ModuleResult| {
+            capacity_diagnostics(m)
+                .unwrap()
+                .shapes
+                .into_iter()
+                .find(|s| s.key == key)
+                .unwrap()
+        };
+        let large = shape(&m);
+        assert_eq!(
+            (large.repetitions, large.cpu_windows, large.empty_windows),
+            (5, 5, 0)
+        );
+        assert_eq!((large.completed, large.body_bytes), (10_000, 10_000 << 20));
+        assert_eq!(large.window_ns, 2_500_000_000);
+        assert_eq!(large.process_cpu_ns, Some(3_750_000_000));
+        assert_eq!(large.process_cpu_pct, Some(150.0));
+        assert_eq!(large.cpu_us_per_success, Some(375.0));
+        for reason in ["errors", "completed", "process_cpu_ns"] {
+            let mut bad = m.clone();
+            let row = &mut bad.context.get_mut("capacity_attempts").unwrap()[key][2];
+            row[reason] = json!(u32::from(reason == "errors"));
+            if reason == "process_cpu_ns" {
+                row["process_cpu_pct"] = json!(0.0);
+                inspect(&bad).unwrap();
+            }
+            let partial = shape(&bad);
+            assert!(partial.process_cpu_pct.is_some());
+            assert!(partial.cpu_us_per_success.is_none());
+        }
+        let set_missing = |module: &mut ModuleResult, rep: usize| {
+            let row = &mut module.context.get_mut("capacity_attempts").unwrap()[key][rep];
+            row["process_cpu_ns"] = Value::Null;
+            row["process_cpu_pct"] = Value::Null;
+        };
+        set_missing(&mut m, 0);
+        assert!(inspect(&m).is_err());
+        warn(
+            &mut m,
+            Some("latency.small_mean"),
+            WarningCode::Informational,
+        );
+        m.status = ModuleStatus::Completed;
+        assert!(inspect(&m).is_err());
+        m.warnings.last_mut().unwrap().metric_key = Some(key.into());
+        inspect(&m).unwrap();
+        assert_eq!(shape(&m), large);
+        set_missing(&mut m, 2);
+        inspect(&m).unwrap();
+        let partial = shape(&m);
+        assert_eq!(partial.cpu_windows, 4);
+        assert!(partial.process_cpu_ns.is_none());
+        assert!(partial.process_cpu_pct.is_none());
+        assert!(partial.cpu_us_per_success.is_none());
+        assert_eq!(partial.body_bytes, large.body_bytes);
+        m.context.get_mut("capacity_attempts").unwrap()[key][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("process_cpu_ns");
+        assert!(inspect(&m).is_err());
     }
 
     #[test]

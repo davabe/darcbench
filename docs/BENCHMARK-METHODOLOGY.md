@@ -706,7 +706,7 @@ investigation. Retain the observation and its timing evidence.
 
 ### Static web
 
-[`web.static` 2.1.2](../benchmarks/web/web.static.json) starts an HTTP/1.1
+[`web.static` 2.2.0](../benchmarks/web/web.static.json) starts an HTTP/1.1
 origin on `127.0.0.1`. The closed-loop capacity client uses the effective
 thread count clamped to 2–64 connections. It measures 1 KiB keep-alive
 requests, new plaintext and full TLS connections, and 64 KiB and 1 MiB
@@ -766,6 +766,25 @@ overhead. See [load generation](adr/0012-load-generation.md) and the
 [external session limits](THREAT-MODEL.md#t-expose--the-benchmark-origin-reachable-by-strangers).
 
 #### Clock evidence
+
+Starting with 2.2.0 the same process clock also brackets every capacity
+repetition, including warm-ups. The two reads sit outside the existing
+throughput timer. The verifier checks that the elapsed nanoseconds explain
+the reported seconds, then reconstructs CPU percentage from both clock
+deltas. An unavailable CPU delta requires two explicit nulls and a
+metric-specific informational warning. A recorded zero remains distinct
+from a missing reading.
+
+For each of the five shapes, sum process time across **all** measured
+windows and divide by their combined elapsed time. Multiply by 100 to
+express CPU usage relative to one fully occupied core. When every window
+has a positive CPU delta, at least one successful request and no failures,
+also report total CPU microseconds divided by all successful responses.
+This covers client, origin and the remaining process threads. It cannot
+separate memory copying from HTTP processing or estimate user latency.
+The body volume counts successful responses times the fixed object size
+once per response. Protocol bytes and failed transfers are excluded.
+These diagnostics have no score weight.
 
 Starting with 2.1.0, each open-loop latency repetition records the
 elapsed window in nanoseconds, including backlog drain, and the

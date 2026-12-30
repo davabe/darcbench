@@ -751,6 +751,52 @@ pub fn render(bundle: &Bundle) -> String {
     html
 }
 
+fn render_web_capacity(html: &mut String, report: &crate::PerformanceDiagnostics) {
+    let mut cycles = report
+        .cycles
+        .iter()
+        .filter_map(|row| Some((row.cycle, row.web_capacity.as_ref()?)))
+        .peekable();
+    if cycles.peek().is_none() {
+        return;
+    }
+    html.push_str(
+        "<h3>Web capacity on loopback</h3>
+        <p>CPU covers the client, origin and other agent threads. One fully used core
+        equals 100%. The volume counts successful response bodies across measured
+        windows. These transfers stay on this machine and can mostly measure local copying.
+        CPU per response measures work across threads. Use the latency table for waiting time.</p>
+        <p>CPU coverage counts timed windows. Missing clocks hide the aggregate CPU percentage.
+        Errors, idle windows or zero CPU deltas also hide CPU per response.</p>",
+    );
+    for (cycle, web) in cycles {
+        html.push_str(&format!(
+            "<details open><summary>Cycle {cycle} &middot; {} connections</summary>
+            <table><thead><tr><th>Workload</th><th>Responses</th><th>Errors</th>
+            <th>Idle windows</th><th>Body MiB</th><th>CPU coverage</th><th>CPU %</th>
+            <th>CPU µs/response</th></tr></thead><tbody>",
+            web.connections,
+        ));
+        for s in &web.shapes {
+            let number = |v: Option<f64>| v.map_or_else(|| "—".to_string(), |n| format!("{n:.2}"));
+            html.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.2}</td>
+                 <td>{}/{}</td><td>{}</td><td>{}</td></tr>",
+                s.key,
+                s.completed,
+                s.errors,
+                s.empty_windows,
+                s.body_bytes as f64 / 1048576.0,
+                s.cpu_windows,
+                s.repetitions,
+                number(s.process_cpu_pct),
+                number(s.cpu_us_per_success),
+            ));
+        }
+        html.push_str("</tbody></table></details>");
+    }
+}
+
 fn render_web_latency(html: &mut String, report: &crate::PerformanceDiagnostics) {
     let mut cycles = report
         .cycles
@@ -1094,6 +1140,7 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
     render_memory_plan(html, report);
     render_write_windows(html, report);
     render_tail_depth(html, report);
+    render_web_capacity(html, report);
     render_web_latency(html, report);
     for module in &report.missing_modules {
         html.push_str(&format!(
@@ -1736,6 +1783,14 @@ mod tests {
         let report = crate::performance_diagnostics(&b);
         let mut html = String::new();
         render_diagnostics(&mut html, &report);
+        assert!(html.contains("Web capacity on loopback"));
+        assert!(html.contains("4 connections"));
+        assert!(html.contains("<td>10000.00</td>"));
+        assert_eq!(
+            html.matches("<td>5/5</td><td>150.00</td><td>375.00</td>")
+                .count(),
+            5
+        );
         assert!(html.contains("Web latency under load"));
         assert!(html.contains("500.00 requests/s"));
         assert!(html.contains("12.50% of small-object capacity"));
@@ -1763,6 +1818,7 @@ mod tests {
             storage_tails: Vec::new(),
             storage_write_windows: Vec::new(),
             memory_plan: None,
+            web_capacity: None,
             web_latency: None,
         });
         report.metrics[0].after_scored_cycle = Some((2, 0.41));

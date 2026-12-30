@@ -242,13 +242,22 @@ from signed evidence. Diagnostics require a verified signature, consistent
 measurement evidence and a matching score card under a supported model.
 The independent `verdict` accompanies the diagnostics. A cancelled run
 can have consistent observations and still have an invalid verdict.
-For `web.static` 2.0.0 through 2.1.2, `cycles[].web_latency` describes
+For supported `web.static` 2.x versions, `cycles[].web_latency` describes
 the offered rate, small-object capacity fraction and each measured
 repetition. A missing phase gives null. A window without successes
 keeps its errors and has null `p99`. Otherwise `rank` is one-based and
 `positions_above_rank` counts sorted positions. `strictly_slower`
 counts only responses above the tied group. Dispatch-delay p99 covers
 scheduled requests including failures. Process CPU covers every thread.
+
+For `web.static` 2.2.0, `cycles[].web_capacity` adds the connection count
+and five `shapes`. Each combines measured windows of a single metric.
+`body_bytes` counts successful payloads. `window_ns` sums elapsed time.
+`cpu_windows` counts available process deltas out of `repetitions`.
+Missing coverage leaves `process_cpu_ns` and `process_cpu_pct` null.
+`cpu_us_per_success` also requires positive CPU readings, no errors and
+no idle windows. Older results omit this object. See
+[clock evidence](BENCHMARK-METHODOLOGY.md#clock-evidence).
 
 Independent verification counts distinct Web latency keys with a zero
 timing despite successful responses in a measured window. The field

@@ -35,7 +35,7 @@ pub use diagnosis::{diagnose, SustainedCause, SustainedDiagnosis};
 pub use evidence::{
     comparison_fields, effective_comparability_record,
     latency_diagnostics as web_latency_diagnostics, measured_network_paths, EvidenceCounts,
-    InconsistentMetric, NetworkPath, WebLatency, WebTail, WebWindow,
+    InconsistentMetric, NetworkPath, WebCapacity, WebCapacityShape, WebLatency, WebTail, WebWindow,
 };
 pub use reliability::{
     performance_diagnostics, CacheReview, CategoryDiagnostics, CycleDiagnostics, MemoryPlan,

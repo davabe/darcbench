@@ -51,6 +51,9 @@ pub struct CycleDiagnostics {
     pub storage_write_windows: Vec<StorageWriteWindows>,
     /// Sizes apply to one stream. A copy uses two and a triad uses three.
     pub memory_plan: Option<MemoryPlan>,
+    /// Whole-process CPU and successful payload volume by capacity shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_capacity: Option<crate::WebCapacity>,
     /// Open-loop load and order statistics, only when recorded.
     pub web_latency: Option<crate::WebLatency>,
 }
@@ -546,6 +549,7 @@ fn cycle_diagnostics(
     let mut tails = Vec::new();
     let mut write_windows = Vec::new();
     let mut memory_plan = None;
+    let mut web_capacity = None;
     let mut web_latency = None;
     for module in modules {
         let id = module.module.id.as_str();
@@ -558,6 +562,7 @@ fn cycle_diagnostics(
                     memory_plan = MemoryPlan::recorded(module);
                 }
                 if id == "web.static" {
+                    web_capacity = crate::evidence::capacity_diagnostics(module);
                     web_latency = crate::evidence::latency_diagnostics(module);
                 }
             }
@@ -587,6 +592,7 @@ fn cycle_diagnostics(
         storage_tails: tails,
         storage_write_windows: write_windows,
         memory_plan,
+        web_capacity,
         web_latency,
     }
 }
