@@ -961,6 +961,20 @@ impl Bundle {
         Ok(bytes)
     }
 
+    /// Encode a complete local API response in DCJ/1 order, one module at
+    /// a time. A legacy inventory that requires redaction cannot be served
+    /// under its original signature. This encoding does not verify that
+    /// signature or grant permission to publish a result.
+    pub fn redacted_json(&self) -> Result<Option<Vec<u8>>, crate::canonical::CanonicalError> {
+        if self.environment.has_private_mount_data() {
+            return Ok(None);
+        }
+        darcbench_inventory::redact::with_policy(
+            darcbench_inventory::RedactionPolicy::Redact,
+            || self.canonical_document(Document::FullBundle).map(Some),
+        )
+    }
+
     /// Signs the bundle in place.
     pub fn sign(&mut self, key: &AgentKey) -> Result<(), SigningError> {
         // New signatures must survive ordinary serialization even when the
@@ -1824,6 +1838,13 @@ mod tests {
                     b.canonical_document(Document::FullBundle).unwrap(),
                     canonical_json(&b).unwrap()
                 );
+                if b.environment.has_private_mount_data() {
+                    assert!(!signed);
+                    assert!(b.redacted_json().unwrap().is_none());
+                } else {
+                    let previous = serde_json::to_vec(&serde_json::to_value(&b).unwrap()).unwrap();
+                    assert_eq!(b.redacted_json().unwrap(), Some(previous));
+                }
                 let expected = darcbench_inventory::redact::with_legacy_mounts(|| {
                     crate::canonical::canonical_digest(&b).unwrap()
                 });
@@ -1920,6 +1941,11 @@ mod tests {
                 network_backed: true,
             });
         assert!(bundle.environment.has_private_mount_data());
+        assert!(
+            with_policy(RedactionPolicy::Reveal, || bundle.redacted_json())
+                .unwrap()
+                .is_none()
+        );
         with_legacy_mounts(|| bundle.sign(&key)).expect("sign");
         assert!(!bundle.environment.has_private_mount_data());
         let safe = serde_json::to_string(&bundle).expect("serialize");
@@ -1930,6 +1956,12 @@ mod tests {
         );
         with_policy(RedactionPolicy::Reveal, || {
             assert_eq!(serde_json::to_string(&bundle).expect("local"), safe);
+            let json = bundle.redacted_json().unwrap().unwrap();
+            assert!(!std::str::from_utf8(&json).unwrap().contains("alice"));
+            Bundle::from_json(&json)
+                .unwrap()
+                .verify_signature()
+                .unwrap();
             bundle.verify_signature().expect("verify");
         });
         let mut reloaded: Bundle = serde_json::from_str(&safe).expect("read");

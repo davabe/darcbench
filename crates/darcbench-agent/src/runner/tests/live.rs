@@ -152,7 +152,7 @@ async fn a_cycling_run_repeats_its_modules_and_measures_what_it_retained() {
     assert_eq!(attempts.restore_bytes(), 0);
     drop(attempts);
     assert_eq!(handle.record.lock().unwrap().ndjson.retained_bytes(), 0);
-    assert_eq!(&manager.stored_bundle(&handle.id).unwrap(), bundle);
+    assert_eq!(&*manager.stored_bundle(&handle.id).unwrap(), bundle);
 
     let _ = std::fs::remove_dir_all(&manager.state_dir);
 }

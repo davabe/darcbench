@@ -1229,6 +1229,23 @@ impl RunHandle {
             .map_or_else(|| broadcast::channel(1).1, broadcast::Sender::subscribe)
     }
 
+    /// A completed, published run can fill gaps from the checked file.
+    /// Leave active runs and unpublished failures on the live path.
+    pub(crate) fn needs_recording(&self, after: Option<u64>) -> bool {
+        if !self.state().is_terminal() || self.published.get().is_none() {
+            return false;
+        }
+        let needed = after.map_or(0, |seq| seq.saturating_add(1));
+        let events = self
+            .events
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        events
+            .as_ref()
+            .and_then(|live| live.replay.front())
+            .is_none_or(|first| needed < first.seq)
+    }
+
     /// Events with `seq > after`, for replay after a reconnect.
     ///
     /// Returns `None` if replay was disabled or the requested position fell
@@ -1587,12 +1604,11 @@ impl RunManager {
     /// Reading the bundle back is what `reconcile` already does at startup, and
     /// it is the hierarchy ADR-0005 sets: the bundles are the source of truth,
     /// the index is a cache over them, and memory is a cache over that.
-    pub(crate) fn stored_bundle(&self, id: &RunId) -> Option<Bundle> {
-        Some(
-            crate::artifacts::read_signed_bundle(&self.state_dir.join("runs"), id)
-                .ok()?
-                .into_inner(),
-        )
+    pub(crate) fn stored_bundle(
+        &self,
+        id: &RunId,
+    ) -> Option<darcbench_report::AuthenticatedBundle> {
+        crate::artifacts::read_signed_bundle(&self.state_dir.join("runs"), id).ok()
     }
 
     /// A reconnect needs only the unseen events. A gap or corruption anywhere
@@ -2884,6 +2900,20 @@ mod tests {
                 .clone()
         }
 
+        /// Model a finished run with just the last two frames still cached.
+        pub(crate) async fn publish_short_window(&self) -> RunId {
+            let handle = finalise_rejected_run(self).await;
+            {
+                let mut events = handle.events.write().unwrap();
+                let live = events.as_mut().unwrap();
+                let remove = live.replay.len() - 2;
+                live.replay.drain(..remove);
+            }
+            let id = handle.id.clone();
+            self.runs.write().unwrap().handles.push(handle);
+            id
+        }
+
         /// Publish an owned, signed record through the same rename and index
         /// path as a real run, without executing any benchmark in this test.
         pub(crate) fn publish_test_run(&self, age_seconds: u64) -> RunId {
@@ -3364,7 +3394,7 @@ mod tests {
         let handle = rejected_run_with_delivery(&manager, EventDelivery::LogOnly).await;
         let bundle = handle.bundle().unwrap();
         assert!(std::ptr::eq(bundle, handle.bundle().unwrap()));
-        assert_eq!(bundle, &manager.stored_bundle(&handle.id).unwrap());
+        assert_eq!(bundle, &*manager.stored_bundle(&handle.id).unwrap());
         bundle.verify_signature().unwrap();
         let events = manager.stored_events(&handle.id, None).unwrap();
         assert_eq!(events.len() as u64, bundle.run.event_count + 2);
@@ -3489,7 +3519,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read(persisted).unwrap(),
-            serde_json::to_vec_pretty(&bundle).unwrap()
+            serde_json::to_vec_pretty(&*bundle).unwrap()
         );
         assert_eq!(bundle.run.workload_profile, Some(Profile::Deep));
         assert_eq!(bundle.run.event_count + 2, events.len() as u64);

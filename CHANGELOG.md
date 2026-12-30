@@ -53,8 +53,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - `report --summary` checks a saved recording and shows its local verdict,
   evidence coverage, spread, retention and telemetry in a terminal.
   Invalid runs keep their verdict with scores withheld.
-- Stored reports reuse signature verification for the same immutable
-  bundle. JSON output streams to the terminal in compact or indented form.
+- Stored CLI and dashboard reports reuse signature verification for the
+  same immutable bundle. The CLI streams compact or indented JSON. The
+  local API encodes one module at a time outside the async request loop.
 - The dashboard compares the first and last complete cycles and shows
   the agent's sampled resident memory independently of system memory.
   Signed reports and event verification retain the observed RSS range,
@@ -71,8 +72,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
   saved NDJSON and space checks still use the full uncompressed record.
   Computing the bundle digest now streams the canonical document.
 - Stored SSE replay checks the entire recording and indexes the requested
-  range. Each batch is checked again before delivery. In the dashboard,
-  browse two measured cycles at a time alongside incoming samples.
+  range. Each batch is checked again before delivery. Published runs can
+  recover events evicted from the live buffer without restarting the server.
+  Browse two measured cycles at a time alongside incoming samples.
 - CPU and memory calibration batches stay compact during Endurance, final
   scoring and offline verification. The agent still reserves headroom for
   expanding all traces. Signed JSON is unchanged. In Rust, convert existing

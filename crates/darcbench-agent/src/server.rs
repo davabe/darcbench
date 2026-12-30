@@ -772,10 +772,11 @@ async fn get_bundle(
     headers: HeaderMap,
     Path(run_id): Path<String>,
     Query(query): Query<TokenQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     require(&headers, &query, &state, false)?;
     let id = parse_run_id(&run_id)?;
-    blocking(move || bundle_value(&state, &id)).await.map(Json)
+    let bytes = blocking(move || bundle_bytes(&state, &id)).await?;
+    Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
 /// The live handle owns its immutable bundle. Historical results remain
@@ -784,41 +785,41 @@ fn with_bundle<T>(
     state: &AppState,
     id: &RunId,
     incomplete: &'static str,
-    read: impl FnOnce(&darcbench_report::Bundle) -> Result<T, ApiError>,
+    live: impl FnOnce(&darcbench_report::Bundle) -> T,
+    stored: impl FnOnce(&darcbench_report::AuthenticatedBundle) -> T,
 ) -> Result<T, ApiError> {
     if let Some(handle) = state.manager.get(id) {
         let bundle = handle
             .bundle()
             .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "run_incomplete", incomplete))?;
-        return read(bundle);
+        return Ok(live(bundle));
     }
     let bundle = state
         .manager
         .stored_bundle(id)
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "unknown_run", "No such run."))?;
-    read(&bundle)
+    Ok(stored(&bundle))
 }
 
-fn bundle_value(state: &AppState, id: &RunId) -> Result<serde_json::Value, ApiError> {
+fn bundle_bytes(state: &AppState, id: &RunId) -> Result<Vec<u8>, ApiError> {
     with_bundle(
         state,
         id,
         "The run has not finished, so there is no result bundle yet.",
-        |bundle| {
-            if bundle.environment.has_private_mount_data() {
-                return Err(ApiError::new(StatusCode::CONFLICT, "legacy_private_inventory",
-            "This historical signature covers private mount data or a hardware address. Verify the original bundle locally."));
-            }
-            serde_json::to_value(bundle).map_err(|e| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal",
-                    "bundle encoding failed",
-                )
-                .with_detail(e.to_string())
-            })
-        },
-    )
+        darcbench_report::Bundle::redacted_json,
+        |bundle| bundle.redacted_json(),
+    )?
+    .map_err(|e| {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "bundle encoding failed")
+            .with_detail(e.to_string())
+    })?
+    .ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "legacy_private_inventory",
+            "This historical signature covers private mount data or a hardware address. Verify the original bundle locally.",
+        )
+    })
 }
 
 async fn get_report(
@@ -834,9 +835,13 @@ async fn get_report(
 }
 
 fn report_html(state: &AppState, id: &RunId) -> Result<String, ApiError> {
-    with_bundle(state, id, "The run has not finished.", |bundle| {
-        Ok(darcbench_report::html::render(bundle))
-    })
+    with_bundle(
+        state,
+        id,
+        "The run has not finished.",
+        darcbench_report::html::render,
+        darcbench_report::html::render_authenticated,
+    )
 }
 
 /// Boxed so the live and the replayed-from-disk paths can share one return
@@ -889,10 +894,13 @@ async fn stream_events(
         .and_then(|v| v.parse::<u64>().ok())
         .or(query.last_event_id);
 
-    // A run this process did not start has no live stream to join, because the
-    // process that ran it has exited. Its recorded log is the whole answer, so
-    // replay it and close - rather than 404 for a run the list just showed.
-    let Some(handle) = state.manager.get(&id) else {
+    // Restarted and evicted runs have no live stream. A published run still
+    // in memory can also have an older prefix available only on disk.
+    let Some(handle) = state
+        .manager
+        .get(&id)
+        .filter(|run| !run.needs_recording(last_seen))
+    else {
         let replay = blocking(move || {
             state.manager.stored_replay(&id, last_seen).ok_or_else(|| {
                 if state.manager.stored_bundle(&id).is_some() {
@@ -1190,6 +1198,146 @@ mod tests {
         assert!(answer.contains("replay_unavailable"));
 
         server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bundle_and_report_responses_match_before_and_after_restarting() {
+        let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&dir).unwrap();
+        let key =
+            Arc::new(darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap());
+        let current = Arc::new(RunManager::new(dir.clone(), key.clone()));
+        let id = current.publish_test_run(0);
+        let run = current.get(&id).unwrap();
+        let bundle = run.bundle().unwrap();
+        let json = serde_json::to_vec(&serde_json::to_value(bundle).unwrap()).unwrap();
+        let html = darcbench_report::html::render(bundle);
+        let restarted = Arc::new(RunManager::new(dir.clone(), key));
+        assert!(restarted.get(&id).is_none());
+        let auth = || {
+            headers_with(
+                header::AUTHORIZATION,
+                &format!("Bearer {}", token().expose()),
+            )
+        };
+        let query = || {
+            Query(TokenQuery {
+                token: None,
+                last_event_id: None,
+            })
+        };
+        let path = || Path(id.to_string());
+        for manager in [current, restarted.clone()] {
+            let state = AppState {
+                manager,
+                token: token(),
+                session: session(),
+                loopback_only: true,
+            };
+            let response = get_bundle(State(state.clone()), auth(), path(), query())
+                .await
+                .unwrap();
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+            let body = axum::body::to_bytes(response.into_body(), 2 << 20)
+                .await
+                .unwrap();
+            assert_eq!(body, json);
+            darcbench_report::Bundle::from_json(&body)
+                .unwrap()
+                .verify_signature()
+                .unwrap();
+            let response = get_report(State(state), auth(), path(), query())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.headers()[header::CONTENT_TYPE],
+                "text/html; charset=utf-8"
+            );
+            let body = axum::body::to_bytes(response.into_body(), 2 << 20)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), html.as_bytes());
+        }
+        let mut altered = bundle.clone();
+        altered.run.duration_ms += 1;
+        std::fs::write(
+            restarted.run_dir(&id).join("bundle.json"),
+            serde_json::to_vec(&altered).unwrap(),
+        )
+        .unwrap();
+        let state = AppState {
+            manager: restarted,
+            token: token(),
+            session: session(),
+            loopback_only: true,
+        };
+        for error in [
+            get_bundle(State(state.clone()), auth(), path(), query())
+                .await
+                .err(),
+            get_report(State(state), auth(), path(), query())
+                .await
+                .err(),
+        ] {
+            assert_eq!(error.unwrap().status, StatusCode::NOT_FOUND);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn published_runs_can_resume_before_the_live_window_without_a_restart() {
+        let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&dir).unwrap();
+        let key = darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap();
+        let manager = Arc::new(RunManager::new(dir.clone(), Arc::new(key)));
+        let id = manager.publish_short_window().await;
+        let handle = manager.get(&id).unwrap();
+        let last = handle.events_since(None).unwrap().last().unwrap().seq;
+        assert!(last >= 3 && handle.events_since(Some(0)).is_none());
+        assert!(!handle.needs_recording(Some(last - 2)));
+        let state = AppState {
+            manager,
+            token: token(),
+            session: session(),
+            loopback_only: true,
+        };
+        for after in [
+            None,
+            Some(0),
+            Some(last - 3),
+            Some(last - 2),
+            Some(last),
+            Some(u64::MAX),
+        ] {
+            let headers = headers_with(
+                header::AUTHORIZATION,
+                &format!("Bearer {}", token().expose()),
+            );
+            let query = TokenQuery {
+                token: None,
+                last_event_id: after,
+            };
+            let response = stream_events(
+                State(state.clone()),
+                headers,
+                Path(id.to_string()),
+                Query(query),
+            )
+            .await
+            .unwrap();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let seq: Vec<_> = std::str::from_utf8(&body)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("id: ")?.parse::<u64>().ok())
+                .collect();
+            assert!(seq
+                .into_iter()
+                .eq((0..=last).filter(|i| after.is_none_or(|n| *i > n))));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 

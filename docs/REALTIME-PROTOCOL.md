@@ -142,7 +142,8 @@ exclusive.
 | Source | Behaviour |
 |---|---|
 | In-process run | Subscribe to the live channel before reading the backlog, then filter overlap by sequence number. Up to 4096 events are buffered per handle. |
-| Evicted position | If the next requested event is older than the buffer, an explicit cursor returns HTTP 410 with `replay_unavailable`. Without a cursor the server sends the available tail, which may start above zero. |
+| Evicted position while active or unpublished | If the next requested event is older than the buffer, an explicit cursor returns HTTP 410 with `replay_unavailable`. Without a cursor the server sends the available tail, which may start above zero. |
+| Evicted position after publication | Once the run is terminal and committed, the server checks the complete stored log and serves the requested range from disk. With no cursor it starts at zero. |
 | Slow receiver | The server ends a lagging stream. Resume from the last event successfully received. |
 | Stored run without a live handle | Check the recorded log, replay events after the cursor and close the response at EOF. A cursor at or beyond the final position yields an empty replay. |
 | Missing or inconsistent stored log | A readable bundle with an unusable log returns HTTP 500 with `event_log_unreadable`. An unknown run returns HTTP 404 with `unknown_run`. |
