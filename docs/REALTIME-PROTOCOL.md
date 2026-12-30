@@ -204,6 +204,17 @@ writing the ordinary NDJSON file and aborts publication on a decoding
 error. The digest still covers the canonical events. A crash before
 commit can lose the log.
 
+While encoding a fresh event the agent records the byte ranges of object
+members. It keeps the original transport order for the log. For DCJ/1
+it orders the members of a separate copy from inner objects outwards,
+reusing the encoded values. Array positions stay fixed. The scratch
+path handles at most 64 KiB, 1,024 fields and 32 open objects per
+event. Larger events, escaped or duplicate keys and special number
+representations go through the reference encoder. Those limits select
+an implementation and leave the protocol's size limits unchanged.
+Failure of either encoding prevents publication. Verification still
+canonicalises the entire input independently.
+
 The agent keeps CPU and memory calibration batches in typed arrays during
 the run, final scoring and verification. The `module.completed` event and
 signed bundle carry the full JSON context, including after an interruption.

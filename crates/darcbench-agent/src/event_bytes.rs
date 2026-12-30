@@ -6,6 +6,8 @@ use std::io::{self, Write};
 
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
+mod order;
+
 const BLOCK: usize = 256 * 1024;
 
 #[derive(Debug)]
@@ -18,6 +20,7 @@ enum Block {
 pub(crate) struct EventBytes {
     blocks: Vec<Block>,
     tail: Vec<u8>,
+    encoder: order::Encoder,
 }
 
 impl EventBytes {
@@ -29,14 +32,21 @@ impl EventBytes {
             .saturating_add(self.tail.len() as u64)
     }
 
-    pub(crate) fn append_line(&mut self, value: &impl serde::Serialize) -> serde_json::Result<()> {
+    /// Append the transport encoding and return the DCJ/1 input for this line.
+    /// Commit the line only when both representations are available.
+    pub(crate) fn append_line(
+        &mut self,
+        value: &impl serde::Serialize,
+    ) -> Result<std::borrow::Cow<'_, [u8]>, darcbench_report::canonical::CanonicalError> {
         let start = self.tail.len();
-        if let Err(error) = serde_json::to_writer(&mut self.tail, value) {
-            self.tail.truncate(start);
-            return Err(error);
-        }
+        let canonical = self
+            .encoder
+            .encode(&mut self.tail, value)
+            .inspect_err(|_| {
+                self.tail.truncate(start);
+            })?;
         self.tail.push(b'\n');
-        Ok(())
+        Ok(canonical)
     }
 
     /// Bytes may split a UTF-8 character or a line. Only the concatenated
@@ -100,6 +110,7 @@ impl EventBytes {
     #[cfg(test)]
     pub(crate) fn retained_bytes(&self) -> usize {
         self.tail.capacity()
+            + self.encoder.retained_bytes()
             + self.blocks.capacity() * std::mem::size_of::<Block>()
             + self
                 .blocks

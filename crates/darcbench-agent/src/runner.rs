@@ -92,31 +92,25 @@ impl EventRecord {
         }
     }
 
-    /// Write directly into the log, keeping its last complete line on error.
-    fn append_line(&mut self, value: &impl serde::Serialize) -> serde_json::Result<()> {
-        let result = self.ndjson.append_line(value);
-        self.failed |= result.is_err();
-        result
+    /// Only a complete transport line with a canonical counterpart can
+    /// advance the digest. Any failure still prevents publication.
+    fn append_line(
+        &mut self,
+        value: &impl serde::Serialize,
+    ) -> Result<(), darcbench_report::canonical::CanonicalError> {
+        use sha2::Digest;
+        let bytes = self
+            .ndjson
+            .append_line(value)
+            .inspect_err(|_| self.failed = true)?;
+        self.digest.update(&bytes);
+        self.digest.update(b"\n");
+        Ok(())
     }
 
     fn append(&mut self, envelope: &Envelope) {
-        use sha2::Digest;
-        // A failure here is a bug in the event types, not a runtime condition,
-        // and dropping the event from the record while it stays in the replay
-        // buffer would be the one outcome worse than either. Both encodings are
-        // therefore attempted independently and a failure is loud.
         if let Err(error) = self.append_line(envelope) {
             tracing::error!(%error, seq = envelope.seq, "event could not be encoded");
-        }
-        match darcbench_report::canonical_json(envelope) {
-            Ok(bytes) => {
-                self.digest.update(&bytes);
-                self.digest.update(b"\n");
-            }
-            Err(error) => {
-                self.failed = true;
-                tracing::error!(%error, seq = envelope.seq, "event could not be canonicalised");
-            }
         }
     }
 
@@ -5108,9 +5102,14 @@ mod tests {
     fn an_encoding_error_discards_only_the_partial_line_and_blocks_publication() {
         let mut record = EventRecord::new();
         record.append_line(&1).unwrap();
+        let before = record.digest_so_far();
+        // Successful wire encoding followed by a canonical range error.
+        assert!(record.append_line(&u128::MAX).is_err());
+        assert_eq!(record.digest_so_far(), before);
         // A tuple key fails after the opening brace has reached the writer.
         let invalid = std::collections::BTreeMap::from([((1, 2), 3)]);
         assert!(record.append_line(&invalid).is_err());
+        assert_eq!(record.digest_so_far(), before);
         record.append_line(&4).unwrap();
         assert_eq!(record.ndjson.restored(), b"1\n4\n");
         assert!(record.failed);

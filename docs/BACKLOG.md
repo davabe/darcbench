@@ -216,13 +216,10 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       for generated tokens, sends a bearer header to open a session and
       uses a read-only cookie for EventSource. Legacy query credentials
       can still reach proxy access logs.
-- [ ] `EventRecord::append` encodes every event twice and allocates a
-      `serde_json::Value` tree for the second: once with `to_vec` for the NDJSON
-      log, then again through `canonical_json`, which goes via `to_value` before
-      re-serialising. An endurance run emits thousands of events, and this
-      module's own doc comment argues that the observer's cost is charged to the
-      measurement. A canonical serialiser that writes straight to the hasher
-      would remove the intermediate tree and one of the two encodings.
+- [x] Reuse the encoded values of ordinary events for the canonical
+      digest. The log preserves transport order and the old encoder
+      handles oversized or unusual objects. The independent reader
+      checks every event, including fields it does not recognise.
 - [ ] Evaluate streaming `EventRecord::ndjson` to private storage during a
       run. Preflight budgets for the retained record and the manager bounds
       resident completed runs. A streaming design must preserve order,

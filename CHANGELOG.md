@@ -106,6 +106,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - The agent writes directly into the event log buffer and avoids cloning
   events for absent subscribers. Cancellation and replay retain their
   original evidence requirements.
+- The event writer reuses encoded values when computing the canonical
+  digest. The log keeps its original bytes and the independent verifier
+  still reconstructs the full canonical document.
 - `run --json` skips the live replay queue and broadcast channel. The CLI
   streams output and the optional export from the immutable signed result.
   Browser sessions retain reconnect support, including `serve --json`.
