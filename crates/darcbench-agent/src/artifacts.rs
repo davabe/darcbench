@@ -34,12 +34,37 @@ pub(crate) fn state_lock(root: &Path, exclusive: bool) -> io::Result<File> {
 }
 
 pub(crate) fn operation_lock(root: &Path) -> io::Result<File> {
+    marker_lock(root, true)
+}
+
+/// Share the marker only for the expensive work of opening a saved result.
+/// A run or prune can then use the same exclusion across agent processes.
+pub(crate) fn history_lock(root: &Path) -> io::Result<File> {
+    marker_lock(root, false)
+}
+
+/// Older archives and a copy containing only runs can be read without
+/// creating managed state. An existing marker must be a regular file.
+pub(crate) fn archive_lock(root: &Path) -> io::Result<Option<File>> {
+    match fs::symlink_metadata(root.join(config::STATE_MARKER)) {
+        Ok(_) => history_lock(root).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn marker_lock(root: &Path, exclusive: bool) -> io::Result<File> {
     let path = root.join(config::STATE_MARKER);
     config::validate_regular_file(&path).map_err(io::Error::other)?;
     let file = File::open(path)?;
-    file.try_lock().map_err(|e| {
+    let result = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    result.map_err(|e| {
         io::Error::other(format!(
-            "another run or pruning operation owns this state: {e}"
+            "a run, history read or pruning operation owns this state: {e}"
         ))
     })?;
     Ok(file)
@@ -528,13 +553,23 @@ mod tests {
         assert!(uninstall(&root, true).is_err());
         let operation = operation_lock(&root).unwrap();
         assert!(operation_lock(&root).is_err());
+        assert!(history_lock(&root).is_err());
+        assert!(archive_lock(&root).is_err());
         drop(operation);
+        let first = history_lock(&root).unwrap();
+        let second = archive_lock(&root).unwrap().unwrap();
+        assert!(operation_lock(&root).is_err());
+        drop(first);
+        assert!(operation_lock(&root).is_err());
+        drop(second);
         assert!(operation_lock(&root).is_ok());
         drop(reader);
         assert!(!uninstall(&root, false).unwrap());
         assert!(root.join("agent.key").exists());
         assert!(uninstall(&root, true).unwrap());
         assert!(!root.exists());
+        assert!(archive_lock(root.parent().unwrap()).unwrap().is_none());
+        assert!(!root.parent().unwrap().join(config::STATE_MARKER).exists());
         fs::remove_dir(root.parent().unwrap()).unwrap();
     }
 

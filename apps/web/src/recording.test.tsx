@@ -121,6 +121,23 @@ describe('saved recording', () => {
     expect(screen.getByRole('link', { name: 'Open HTML report' }).getAttribute('href')).toBe(`./api/v1/runs/${id}/report`);
   });
 
+  it('distinguishes a busy agent from a damaged file and waits for an explicit retry', async () => {
+    const busy = { code: 'state_busy', message: 'private path' };
+    request.mockResolvedValueOnce(new Response(JSON.stringify(busy), { status: 409 }))
+      .mockResolvedValueOnce(response(saved()));
+    render(<App />);
+    expect(await screen.findByText(/The agent is busy/)).toBeTruthy();
+    expect(screen.queryByText(/private path|Recording unavailable/)).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Open HTML report' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Download JSON bundle' })).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByText('Retry recording'));
+    expect(await screen.findByText('Recorded result')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Open HTML report' })).toBeTruthy();
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(FakeEventSource.instances).toHaveLength(0);
+  });
+
   it('does not accept a response after unmount and retries only by hand', async () => {
     request.mockResolvedValueOnce(new Response('invalid', { status: 409 }))
       .mockResolvedValueOnce(new Response('{')).mockResolvedValueOnce(response(saved()));

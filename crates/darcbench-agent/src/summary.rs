@@ -14,6 +14,7 @@ use std::path::Path;
 
 pub(crate) fn report(state_dir: &Path, run_id: Option<String>) -> Result<i32> {
     let _state = artifacts::state_lock(state_dir, false)?;
+    let read = artifacts::archive_lock(state_dir)?;
     let runs = state_dir.join("runs");
     let bundle = match run_id {
         Some(raw) => {
@@ -33,6 +34,8 @@ pub(crate) fn report(state_dir: &Path, run_id: Option<String>) -> Result<i32> {
         .context("a summary needs the run's own readable events.ndjson")?;
     let mut text = Vec::new();
     let code = review(&bundle, BufReader::new(events), &mut text)?;
+    // A pipe to a slow reader must never keep a measurement from starting.
+    drop(read);
     if !text.is_empty() {
         let mut stdout = io::stdout().lock();
         stdout.write_all(&text)?;

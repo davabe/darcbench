@@ -1200,13 +1200,16 @@ fn compare(
     }
 
     let _state = artifacts::state_lock(state_dir, false)?;
-    let Some(comparison) = index::RunIndex::compare_saved_with_scope(
-        &state_dir.join("runs"),
-        &baseline.parse()?,
-        &candidate.parse()?,
-        scope,
-    )?
-    else {
+    let comparison = {
+        let _read = artifacts::archive_lock(state_dir)?;
+        index::RunIndex::compare_saved_with_scope(
+            &state_dir.join("runs"),
+            &baseline.parse()?,
+            &candidate.parse()?,
+            scope,
+        )?
+    };
+    let Some(comparison) = comparison else {
         noteln!(
             "{}",
             style.red("one or both runs are not in this state directory")
@@ -1609,6 +1612,7 @@ fn diagnostic_report(bundle: &AuthenticatedBundle) -> Result<serde_json::Value> 
 
 fn load_bundle(state_dir: &std::path::Path, run_id: Option<String>) -> Result<AuthenticatedBundle> {
     let _state = artifacts::state_lock(state_dir, false)?;
+    let _read = artifacts::archive_lock(state_dir)?;
     let runs_dir = state_dir.join("runs");
     if let Some(raw) = run_id {
         return Ok(artifacts::read_signed_bundle(&runs_dir, &raw.parse()?)?);

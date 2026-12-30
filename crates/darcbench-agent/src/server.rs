@@ -74,6 +74,20 @@ pub(crate) struct AppState {
     pub(crate) loopback_only: bool,
 }
 
+impl AppState {
+    /// Take the read lock inside the blocking task. A disconnected client
+    /// can drop its handler while verification is still using the CPU.
+    fn history_lock(&self) -> Result<std::fs::File, ApiError> {
+        self.manager.history_lock().map_err(|_| {
+            ApiError::new(
+                StatusCode::CONFLICT,
+                "state_busy",
+                "Cannot open saved results right now. Wait for the active operation to finish and try again.",
+            )
+        })
+    }
+}
+
 pub(crate) fn router(state: AppState) -> Router {
     Router::new()
         // --- unauthenticated -------------------------------------------
@@ -246,7 +260,7 @@ impl From<RunError> for ApiError {
             RunError::Busy(detail) => ApiError::new(
                 StatusCode::CONFLICT,
                 "state_busy",
-                "Another process is using the agent state.",
+                "The agent state is busy. Wait for the active run, history check or cleanup to finish.",
             )
             .with_detail(detail),
             RunError::AlreadyRunning(id) => ApiError::new(
@@ -657,16 +671,11 @@ async fn compare_runs(
     let baseline = parse_run_id(&baseline)?;
     let candidate = parse_run_id(&candidate)?;
 
-    let comparison =
-        tokio::task::spawn_blocking(move || state.manager.compare_saved(&baseline, &candidate))
-            .await
-            .map_err(|_| {
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal",
-                    "The comparison task could not finish.",
-                )
-            })?
+    blocking(move || {
+        let _read = state.history_lock()?;
+        let comparison = state
+            .manager
+            .compare_saved(&baseline, &candidate)
             .map_err(|_| {
                 ApiError::new(
                     StatusCode::UNPROCESSABLE_ENTITY,
@@ -674,25 +683,27 @@ async fn compare_runs(
                     "The selected results could not be read or verified.",
                 )
             })?;
-    let Some(comparison) = comparison else {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "unknown_run",
-            "One or both runs are not in this agent's state directory.",
-        ));
-    };
+        let Some(comparison) = comparison else {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "unknown_run",
+                "One or both runs are not in this agent's state directory.",
+            ));
+        };
 
-    Ok(Json(serde_json::json!({
-        "baseline": comparison.baseline.comparison_summary(),
-        "candidate": comparison.candidate.comparison_summary(),
-        "comparable": comparison.comparable,
-        "comparability_status": comparison.comparability_status.as_str(),
-        "incomparable_reasons": comparison.incomparable_reasons,
-        "comparability_unknown_reasons": comparison.comparability_unknown_reasons,
-        "web_latency": comparison.web_latency,
-        "metrics": comparison.metric_summaries(),
-        "unmatched": comparison.unmatched,
-    })))
+        Ok(Json(serde_json::json!({
+            "baseline": comparison.baseline.comparison_summary(),
+            "candidate": comparison.candidate.comparison_summary(),
+            "comparable": comparison.comparable,
+            "comparability_status": comparison.comparability_status.as_str(),
+            "incomparable_reasons": comparison.incomparable_reasons,
+            "comparability_unknown_reasons": comparison.comparability_unknown_reasons,
+            "web_latency": comparison.web_latency,
+            "metrics": comparison.metric_summaries(),
+            "unmatched": comparison.unmatched,
+        })))
+    })
+    .await
 }
 
 fn parse_run_id(raw: &str) -> Result<RunId, ApiError> {
@@ -795,8 +806,10 @@ fn with_bundle<T>(
         let bundle = handle
             .bundle()
             .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "run_incomplete", incomplete))?;
+        let _read = state.history_lock()?;
         return Ok(live(bundle));
     }
+    let _read = state.history_lock()?;
     let bundle = state
         .manager
         .stored_bundle(id)
@@ -902,7 +915,9 @@ async fn recorded_events(
     id: RunId,
     last_seen: Option<u64>,
 ) -> Result<Response, ApiError> {
+    let manager = state.manager.clone();
     let replay = blocking(move || {
+        let _read = state.history_lock()?;
         state.manager.stored_replay(&id, last_seen).ok_or_else(|| {
             if state.manager.stored_bundle(&id).is_some() {
                 // The result survived and its log did not. Say which, rather
@@ -919,7 +934,7 @@ async fn recorded_events(
         })
     })
     .await?;
-    let stream = replay::StoredEvents::new(replay);
+    let stream = replay::StoredEvents::new(replay, manager);
     // No keep-alive: this stream ends on its own once the log is drained.
     Ok(Sse::new(Box::pin(stream) as EventStream).into_response())
 }
@@ -1235,6 +1250,7 @@ mod tests {
         crate::config::prepare_state_dir(&dir).unwrap();
         let key =
             Arc::new(darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap());
+        crate::config::mark_state_dir(&dir).unwrap();
         let current = Arc::new(RunManager::new(dir.clone(), key.clone()));
         let id = current.publish_test_run(0);
         let run = current.get(&id).unwrap();
@@ -1318,6 +1334,7 @@ mod tests {
         let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
         crate::config::prepare_state_dir(&dir).unwrap();
         let key = darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap();
+        crate::config::mark_state_dir(&dir).unwrap();
         let manager = Arc::new(RunManager::new(dir.clone(), Arc::new(key)));
         let id = manager.publish_short_window().await;
         let handle = manager.get(&id).unwrap();
@@ -1374,6 +1391,7 @@ mod tests {
         let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
         crate::config::prepare_state_dir(&dir).unwrap();
         let key = darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap();
+        crate::config::mark_state_dir(&dir).unwrap();
         let manager = Arc::new(RunManager::new(dir.clone(), Arc::new(key)));
         let id = manager.publish_short_window().await;
         let active = manager.open_test_run();
@@ -1480,6 +1498,7 @@ mod tests {
         let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
         crate::config::prepare_state_dir(&dir).unwrap();
         let key = darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap();
+        crate::config::mark_state_dir(&dir).unwrap();
         let manager = Arc::new(RunManager::new(dir.clone(), Arc::new(key)));
         let id = manager.publish_large_test_log().await;
         let path = manager.run_dir(&id).join("events.ndjson");
@@ -1536,7 +1555,18 @@ mod tests {
         assert!(replayed.iter().copied().eq(expected.iter().map(|e| e.seq)));
         assert!(manager.stored_replay(&id, None).is_none());
         std::fs::write(&path, &text).unwrap();
-        let mut stream = replay::StoredEvents::new(manager.stored_replay(&id, None).unwrap());
+        let new_stream = || {
+            replay::StoredEvents::new(manager.stored_replay(&id, None).unwrap(), manager.clone())
+        };
+        let mut paused = new_stream();
+        assert!(paused.next().await.is_some());
+        // No lock while the client stalls. A new run preempts the next
+        // read. Releasing the run cannot resurrect the interrupted stream.
+        let lease = crate::artifacts::operation_lock(&dir).unwrap();
+        assert!(paused.next().await.is_none());
+        drop(lease);
+        assert!(paused.next().await.is_none());
+        let mut stream = new_stream();
         // The second record exceeds one batch. A stalled client must not
         // trigger a read of that record or get any frame after the change.
         assert!(stream.next().await.is_some());
@@ -1549,10 +1579,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_work_yields_to_measurements_without_disabling_live_controls() {
+        let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
+        crate::config::prepare_state_dir(&dir).unwrap();
+        let key = darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap();
+        crate::config::mark_state_dir(&dir).unwrap();
+        let manager = Arc::new(RunManager::new(dir.clone(), Arc::new(key)));
+        let id = manager.publish_short_window().await;
+        let active = manager.open_test_run();
+        let request = || {
+            State(AppState {
+                manager: manager.clone(),
+                token: token(),
+                session: session(),
+                loopback_only: true,
+            })
+        };
+        let auth = || {
+            headers_with(
+                header::AUTHORIZATION,
+                &format!("Bearer {}", token().expose()),
+            )
+        };
+        let path = || Path(id.to_string());
+        let live = || Path(active.id.to_string());
+        let query = || Query(TokenQuery::default());
+        let lease = crate::artifacts::operation_lock(&dir).unwrap();
+        let failures = [
+            review::get_review(request(), auth(), path(), query())
+                .await
+                .err(),
+            stream_recording(request(), auth(), path(), query())
+                .await
+                .err(),
+            stream_events(request(), auth(), path(), query())
+                .await
+                .err(),
+            get_bundle(request(), auth(), path(), query()).await.err(),
+            get_report(request(), auth(), path(), query()).await.err(),
+            compare_runs(
+                request(),
+                auth(),
+                Path((id.to_string(), id.to_string())),
+                query(),
+            )
+            .await
+            .err(),
+        ];
+        for failure in failures {
+            let error = failure.unwrap();
+            assert_eq!(error.status, StatusCode::CONFLICT);
+            assert_eq!(error.code, "state_busy");
+            assert!(error.detail.is_none());
+        }
+        let anonymous = review::get_review(request(), HeaderMap::new(), path(), query())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+        assert!(list_runs(request(), auth(), query()).await.is_ok());
+        assert!(get_run(request(), auth(), live(), query()).await.is_ok());
+        assert!(stream_events(request(), auth(), live(), query())
+            .await
+            .is_ok());
+        let incomplete = get_bundle(request(), auth(), live(), query())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(incomplete.code, "run_incomplete");
+        assert!(cancel_run(request(), auth(), live(), query()).await.is_ok());
+        drop(lease);
+        assert!(review::get_review(request(), auth(), path(), query())
+            .await
+            .is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn prune_removes_published_runs_from_the_live_api() {
         let dir = std::env::temp_dir().join(RunId::try_new().unwrap().as_str());
         crate::config::prepare_state_dir(&dir).unwrap();
         let key = darcbench_report::AgentKey::load_or_create(&dir.join("agent.key")).unwrap();
+        crate::config::mark_state_dir(&dir).unwrap();
         let manager = Arc::new(RunManager::new(dir.clone(), Arc::new(key)));
         let old = manager.publish_test_run(60);
         let newest = manager.publish_test_run(0);

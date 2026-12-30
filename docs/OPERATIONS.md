@@ -160,6 +160,17 @@ completed run with a cleanup error, use the label in the module result.
 
 ## Artifacts
 
+Open large recordings between measurements. `report` and `compare` take
+a shared lock while reading bundles in a managed directory. The terminal
+summary also holds it through event verification. The dashboard coordinates
+[saved results](API.md#reading-history-during-a-measurement) with the same
+lock. A busy state requires a new request. No command queues a workload.
+
+This protection is local to the state directory. A separate copy, a
+standalone `verify` on file paths or a different application can still
+compete for CPU, memory and I/O. Run those checks on another host or
+wait until measurements finish.
+
 ```text
 $DARCBENCH_HOME/runs/<run_id>/
   bundle.json     signed measurements, context, scores and digests
@@ -193,6 +204,7 @@ a signing identity across machines.
 | `401 unauthenticated` | Token missing or wrong | Open the private dashboard URL with the correct `#token=` fragment |
 | `403 csrf_protection` | Mutation attempted with cookie/query auth | Send `Authorization: Bearer` |
 | `409 run_in_progress` | Another run active | Wait or cancel it; concurrent runs measure each other |
+| `409 state_busy` | A run, history check or cleanup needs the same state | Wait until it finishes. Reopen the recording or check the plan before starting a new run. |
 | `409 run_finished` | Cancelling a run that has already ended | Nothing to do. Read its result |
 | `410 replay_unavailable` | SSE position evicted from the buffer | Refetch the run, then resubscribe |
 | Dashboard shows the built-in console | UI not compiled in | `(cd apps/web && pnpm build) && cargo build --release` |

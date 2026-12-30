@@ -55,7 +55,7 @@ Clients branch on `code`, never on `message`.
 | `run_in_progress` | 409 | Another run is active |
 | `run_incomplete` | 409 | Run has not finished |
 | `run_finished` | 409 | Cancellation of a run that has already finished |
-| `state_busy` | 409 | Another process is using the agent state |
+| `state_busy` | 409 | The operation cannot share the agent state with a run, history check or cleanup |
 | `legacy_private_inventory` | 409 | A historical signature covers private mount data or a hardware address, so the bundle is not served |
 | `replay_unavailable` | 410 | Requested SSE position evicted |
 | `unreadable_comparison` | 422 | A bundle to compare is unreadable or not validly signed |
@@ -225,6 +225,27 @@ with the fleet views in Phase 7.
 Cooperative. The run reaches `cancelled` and still produces a bundle, marked
 `Invalid` with an `Interrupted` reason. A finished run answers `run_finished`,
 including one from an earlier process.
+
+### Reading history during a measurement
+
+Checking a recording can use a full CPU core. The agent counts its own
+CPU time separately from external load. To avoid measuring its own history
+reader, the agent uses a shared file lock for heavy work on saved results.
+The same state directory uses an exclusive lock for runs and pruning.
+Authentication and run ID parsing precede the lock check.
+
+The review, recording, comparison, bundle and HTML routes can return
+`409 state_busy` before doing that work. The same applies to `events`
+when it needs disk replay. A new run can return the same code while
+verification is underway. Wait for the current operation to finish and
+retry explicitly. Listing summaries, following live events, checking
+progress and cancelling a run remain available.
+
+The server releases the lock before waiting for a client to read. Each
+batch of saved events takes a new lock. If a run starts between batches,
+delivery can end early. Check for `run.completed` and resume after the
+run using the last contiguous event ID. Clients should close a failed
+EventSource to avoid repeatedly reconnecting during measurement.
 
 ### `GET /api/v1/runs/{run_id}/events`
 

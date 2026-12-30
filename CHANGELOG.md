@@ -29,6 +29,10 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Local comparisons check the signed executable hash. CLI `compare`
   defaults to `--scope same-host`. Use `--scope cross-host` to permit
   differences in the performance inventory.
+- Protect measurements from expensive dashboard history checks on the
+  same state directory. CLI `compare` and `report` take a shared lock
+  while reading managed bundles. The dashboard still follows live events
+  and accepts cancellation. A busy reader can retry after the run.
 - `doctor` and `run` support `--expect-agent-sha256`. The field kit pins
   both invocations and checks the release target before starting work.
   `verify`, `compare`, HTML reports and the dashboard show the signed executable digest.

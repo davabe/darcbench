@@ -31,6 +31,7 @@ pub(super) async fn get_review(
     let slot = SLOT.acquire().await.map_err(|_| unavailable())?;
     let bytes = blocking(move || {
         let _slot = slot;
+        let _read = state.history_lock()?;
         let bundle = state
             .manager
             .stored_bundle(&id)

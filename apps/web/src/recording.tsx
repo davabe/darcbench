@@ -2,12 +2,12 @@ import { useEffect, useState } from 'react';
 import { api } from './api';
 import { Brand, EventLog, MetricTable, RiskPanel, Telemetry } from './components';
 import { CycleDriftPanel } from './cycleDrift';
-import { readReview, type Review } from './review';
+import { readReview, ReviewBusy, type Review } from './review';
 import { LOG_LIMIT, useMeasurements } from './useRunStream';
 
 type Status =
   | { phase: 'reading' }
-  | { phase: 'failed' }
+  | { phase: 'failed' | 'busy' }
   | { phase: 'ready'; review: Review };
 
 function Results({ view, data }: Review) {
@@ -70,7 +70,7 @@ export function Recording({ runId }: { runId: string }) {
     const { signal } = controller;
     void readReview(runId, signal).then(
       review => { if (!signal.aborted) setStatus({ phase: 'ready', review }); },
-      () => { if (!signal.aborted) setStatus({ phase: 'failed' }); },
+      error => { if (!signal.aborted) setStatus({ phase: error instanceof ReviewBusy ? 'busy' : 'failed' }); },
     );
     return () => controller.abort();
   }, [runId, valid, attempt]);
@@ -83,7 +83,7 @@ export function Recording({ runId }: { runId: string }) {
         {valid ? <p className="recording-id">Read only <code>{runId}</code></p> : <p role="alert">Invalid run ID.</p>}
         <p className="artifacts">
           <a href="./">Dashboard</a>
-          {valid && (
+          {valid && status.phase !== 'busy' && (
             <>
               {' · '}<a href={api.reportUrl(runId)} target="_blank" rel="noreferrer">Open HTML report</a>
               {' · '}<a href={api.bundleUrl(runId)} target="_blank" rel="noreferrer">Download JSON bundle</a>
@@ -93,12 +93,17 @@ export function Recording({ runId }: { runId: string }) {
         {valid && status.phase === 'reading' && (
           <p role="status">Checking the saved bundle and event log…</p>
         )}
-        {valid && status.phase === 'failed' && (
+        {valid && (status.phase === 'failed' || status.phase === 'busy') && (
           <>
-            <p className="banner banner-error" role="alert">
-              Recording unavailable or incomplete. Check your dashboard session and the saved files.
-              The HTML report may still be available.
-            </p>
+            {status.phase === 'busy' ? (
+              <p role="status">The agent is busy. Retry after the current run or cleanup finishes.
+                Checking a recording during a benchmark can affect its measurements.</p>
+            ) : (
+              <p className="banner banner-error" role="alert">
+                Recording unavailable or incomplete. Check your dashboard session and the saved files.
+                The HTML report may still be available.
+              </p>
+            )}
             <button onClick={() => {
               setStatus({ phase: 'reading' });
               setAttempt(n => n + 1);

@@ -120,11 +120,19 @@ function decode(data: SavedReview, runId: string): Review {
   };
 }
 
+export class ReviewBusy extends Error {}
+
 export async function readReview(runId: string, signal: AbortSignal): Promise<Review> {
   // Never attach a bearer or follow a redirect to another resource.
   const response = await fetch(api.reviewUrl(runId), {
     credentials: 'same-origin', mode: 'same-origin', cache: 'no-store', redirect: 'error', signal,
   });
+  if (response.status === 409) {
+    const error: unknown = await response.json();
+    if (typeof error === 'object' && error !== null && 'code' in error && error.code === 'state_busy') {
+      throw new ReviewBusy();
+    }
+  }
   if (!response.ok) throw new Error('Recording unavailable');
   return decode(await response.json(), runId);
 }

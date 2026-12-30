@@ -1546,6 +1546,12 @@ impl RunManager {
         RunIndex::compare_saved(&self.state_dir.join("runs"), baseline, candidate)
     }
 
+    /// A dashboard history check can occupy a whole logical CPU. The agent's
+    /// own work is excluded from estimates of outside CPU contention.
+    pub(crate) fn history_lock(&self) -> std::io::Result<std::fs::File> {
+        crate::artifacts::history_lock(&self.state_dir)
+    }
+
     /// A separate CLI can prune a published run while this server is idle.
     /// Never revive a removed or replaced bundle from the replay cache.
     /// A run whose commit failed is still recoverable in memory.
@@ -4835,6 +4841,20 @@ mod tests {
         drop(lease);
         std::fs::remove_dir_all(&manager.state_dir).unwrap();
         result
+    }
+
+    #[tokio::test]
+    async fn an_expensive_history_read_prevents_admitting_another_measurement() {
+        let manager = manager();
+        let lease = manager.history_lock().unwrap();
+        assert!(matches!(
+            manager.start(quick_plan(&manager), false),
+            Err(RunError::Busy(_))
+        ));
+        assert!(manager.list().is_empty());
+        drop(lease);
+        assert!(crate::artifacts::operation_lock(&manager.state_dir).is_ok());
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
     }
 
     #[tokio::test]

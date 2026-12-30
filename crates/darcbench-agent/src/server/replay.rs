@@ -2,10 +2,11 @@
 //! batch at most. No blocking worker waits for the client to read again.
 
 use super::{sse_payload, SseEvent};
-use crate::runner::StoredReplay;
+use crate::runner::{RunManager, StoredReplay};
 use std::convert::Infallible;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 use tokio::task::JoinHandle;
 use tokio_stream::Stream;
@@ -13,14 +14,16 @@ use tokio_stream::Stream;
 type Batch = std::io::Result<Option<(StoredReplay, Vec<SseEvent>)>>;
 
 pub(super) struct StoredEvents {
+    manager: Arc<RunManager>,
     source: Option<StoredReplay>,
     pending: Option<JoinHandle<Batch>>,
     ready: std::vec::IntoIter<SseEvent>,
 }
 
 impl StoredEvents {
-    pub(super) fn new(replay: StoredReplay) -> Self {
+    pub(super) fn new(replay: StoredReplay, manager: Arc<RunManager>) -> Self {
         Self {
+            manager,
             source: Some(replay),
             pending: None,
             ready: Default::default(),
@@ -37,7 +40,11 @@ impl Stream for StoredEvents {
                 return Poll::Ready(Some(Ok(frame)));
             }
             if let Some(mut replay) = self.source.take() {
+                // A slow receiver must never hold the run slot. A run that
+                // started between batches interrupts replay at this boundary.
+                let manager = self.manager.clone();
                 self.pending = Some(tokio::task::spawn_blocking(move || {
+                    let _read = manager.history_lock()?;
                     Ok(replay
                         .next_batch(sse_payload)?
                         .map(|frames| (replay, frames)))
