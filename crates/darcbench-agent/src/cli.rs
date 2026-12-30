@@ -9,6 +9,15 @@ use clap::{Parser, Subcommand};
 
 use crate::config::DEFAULT_PORT;
 
+/// Preserve readable paths as-is. Escape raw bytes and terminal controls
+/// instead of losing the distinction between two different filenames.
+pub(crate) fn path_label(path: &std::path::Path) -> String {
+    match path.to_str() {
+        Some(text) if !text.chars().any(char::is_control) => text.to_owned(),
+        _ => format!("{path:?}"),
+    }
+}
+
 /// Print a line of a command's answer.
 ///
 /// `println!` panics once the reader has gone, and a release build turns that

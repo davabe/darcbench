@@ -187,6 +187,15 @@ diagnostics use aggregate figures. Raw I/O errors stay out of the bundle.
 This result has no committed directory. A partial staging directory
 may still exist and is reported by `status`.
 
+## Local filesystem paths in CLI JSON
+
+`doctor.state_dir`, `verify.path` and `status.interrupted[].paths[]`
+use JSON strings for UTF-8 paths. A Unix path that cannot be encoded as
+UTF-8 uses an object such as `{"unix_bytes_hex":"2f61ff"}`. Decode each
+pair of hex digits into one byte to recover the exact path. Replacing
+invalid bytes with a display character could select a different file.
+These fields belong to CLI output. They add no paths to the signed bundle.
+
 ## Local index and API
 
 The standalone index uses SQLite `user_version = 7`. It projects run metadata,
@@ -204,7 +213,8 @@ signature requirement. The scan reads the stored summaries once and retains
 only file identities and run IDs for matching. If a summary can no longer
 be decoded, its valid ID allows reconstruction from the signed bundle even
 when the file has not changed. Rows with unusable IDs make the history
-incomplete and cannot supply filesystem paths.
+incomplete and cannot supply filesystem paths. The [history experiment](experiments/2026-12-30-history.md)
+measures the scan and JSON export on a synthetic archive.
 
 Missing, unreadable or unauthenticated files lose
 their cached rows. The agent leaves the files untouched. Restoring

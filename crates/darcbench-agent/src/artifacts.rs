@@ -248,18 +248,33 @@ impl RunFiles {
     }
 }
 
+/// Unix permits arbitrary non-NUL bytes in paths. A lossy replacement
+/// could point at a different file when the operator recovers a run.
+pub(crate) fn json_path(path: &Path) -> serde_json::Value {
+    use std::os::unix::ffi::OsStrExt;
+    match path.to_str() {
+        Some(text) => text.into(),
+        None => serde_json::json!({"unix_bytes_hex": hex::encode(path.as_os_str().as_bytes())}),
+    }
+}
+
+fn json_paths<S: serde::Serializer>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(paths.iter().map(|path| json_path(path)))
+}
+
 /// Work left behind by a process that stopped before committing its result.
 ///
 /// Nothing here is evidence. The signed bundle appears with one rename, so
 /// a directory in this list never reached that point.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(crate) struct Interrupted {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) container_labels: Vec<String>,
+    #[serde(serialize_with = "json_paths")]
+    pub(crate) paths: Vec<PathBuf>,
     pub(crate) run_id: String,
     /// `measuring` or `committing`, whichever the leftovers prove.
     pub(crate) stage: &'static str,
-    pub(crate) paths: Vec<PathBuf>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) container_labels: Vec<String>,
 }
 
 fn partial_run_id(name: &str) -> Option<RunId> {

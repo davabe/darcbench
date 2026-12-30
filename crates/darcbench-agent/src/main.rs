@@ -23,6 +23,7 @@ mod proxy;
 mod runner;
 mod samples;
 mod server;
+mod status_output;
 mod strict;
 mod summary;
 mod tui;
@@ -330,7 +331,7 @@ fn print_welcome(style: &Style, state_dir: &std::path::Path) {
     const LABEL: usize = 16;
     for (label, value) in [
         ("agent", AGENT_VERSION.to_string()),
-        ("state", state_dir.display().to_string()),
+        ("state", cli::path_label(state_dir)),
         (
             "scoring model",
             darcbench_scoring::SCORING_MODEL_VERSION.to_string(),
@@ -407,7 +408,7 @@ fn doctor(
                 "agent_build_hash": build.agent_build_hash,
                 "build_target": build.build_target,
                 "build_profile": build.build_profile,
-                "state_dir": state_dir,
+                "state_dir": artifacts::json_path(state_dir),
                 "ui_bundled": ui::has_bundled_ui(),
                 "scoring_model": darcbench_scoring::SCORING_MODEL_VERSION,
                 "scoring_calibrated": false,
@@ -459,7 +460,7 @@ fn doctor(
         "executable",
         build.agent_build_hash.as_deref().unwrap_or("unavailable"),
     );
-    row("state directory", &state_dir.display().to_string());
+    row("state directory", &cli::path_label(state_dir));
     row(
         "bundled web UI",
         if ui::has_bundled_ui() {
@@ -732,7 +733,7 @@ async fn serve(
         non_loopback_requested: !ip.is_loopback(),
     };
     tracing::info!(
-        state_dir = %config.state_dir.display(),
+        state_dir = %cli::path_label(&config.state_dir),
         non_loopback = config.non_loopback_requested,
         "agent configured"
     );
@@ -1011,7 +1012,7 @@ fn emit_run(
             writeln!(
                 out,
                 "  {}",
-                style.dim(&format!("Artifacts: {}/", dir.display()))
+                style.dim(&format!("Artifacts: {}/", cli::path_label(dir)))
             )?;
         }
     }
@@ -1191,7 +1192,7 @@ fn warn_interrupted(style: &Style, interrupted: Option<&[artifacts::Interrupted]
                 run.stage,
                 run.paths
                     .iter()
-                    .map(|path| path.display().to_string())
+                    .map(|path| cli::path_label(path))
                     .collect::<Vec<_>>()
                     .join(", ")
             ))
@@ -1252,33 +1253,13 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
     };
 
     if cli.json {
-        outln!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "runs": runs.iter().map(|run| serde_json::json!({
-                    "run_id": run.run_id,
-                    "profile": run.profile,
-                    "workload_profile": run.workload_profile,
-                    "cycle_target_minutes": run.cycle_target_minutes,
-                    "run_state": run.run_state,
-                    "uncalibrated": run.uncalibrated,
-                    "build_profile": run.build_profile,
-                    "finished_at": run.finished_at,
-                    "duration_ms": run.duration_ms,
-                    "total_score": run.total_score,
-                    "total_is_standard": run.total_is_standard,
-                    "result_state": run.result_state,
-                    "scoring_model": run.scoring_model,
-                    "environment_digest": run.environment_digest,
-                    "bundle_digest": run.bundle_digest,
-                    "modules": run.modules,
-                })).collect::<Vec<_>>(),
-                "state_busy": state_busy,
-                "history_checked": history_checked,
-                // Null means undecidable while another process holds a run.
-                "interrupted": interrupted,
-            }))?
-        );
+        let view = status_output::StatusOutput {
+            history_checked,
+            interrupted: interrupted.as_deref(),
+            runs: &runs,
+            state_busy,
+        };
+        cli::finish_output(write_json_line(io::stdout().lock(), &view, false));
         return Ok(0);
     }
     warn_interrupted(style, interrupted.as_deref());
@@ -1829,14 +1810,14 @@ fn verify(
     path: &std::path::Path,
     events: Option<&std::path::Path>,
 ) -> Result<i32> {
-    let file =
-        std::fs::File::open(path).with_context(|| format!("could not read {}", path.display()))?;
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("could not read {}", cli::path_label(path)))?;
     let bundle = darcbench_report::Bundle::from_json_file(file)
-        .with_context(|| format!("{} is not a valid bundle", path.display()))?;
+        .with_context(|| format!("{} is not a valid bundle", cli::path_label(path)))?;
 
     let (outcome, log) = if let Some(events) = events {
         let file = std::fs::File::open(events)
-            .with_context(|| format!("could not read {}", events.display()))?;
+            .with_context(|| format!("could not read {}", cli::path_label(events)))?;
         let (outcome, log) =
             darcbench_report::event_log::verify_recording(&bundle, std::io::BufReader::new(file));
         (outcome, Some(log))
@@ -1861,7 +1842,7 @@ fn verify(
         outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
-                "path": path,
+                "path": artifacts::json_path(path),
                 "signature_valid": signature_ok,
                 "agent_build_hash": producer,
                 "evidence": evidence,
@@ -1889,7 +1870,10 @@ fn verify(
             }))?
         );
     } else {
-        outln!("{}", style.bold(&format!("Verifying {}", path.display())));
+        outln!(
+            "{}",
+            style.bold(&format!("Verifying {}", cli::path_label(path)))
+        );
         outln!(
             "  signature        {}",
             if signature_ok {
@@ -2037,7 +2021,7 @@ fn verify(
 
 fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: bool) -> Result<i32> {
     let removed = artifacts::uninstall(state_dir, confirm)
-        .with_context(|| format!("could not safely uninstall {}", state_dir.display()))?;
+        .with_context(|| format!("could not safely uninstall {}", cli::path_label(state_dir)))?;
     let note = "Uninstall removes verified local state only. Review proxy status and roll back any managed proxy first.";
     if cli.json {
         outln!(
@@ -2051,7 +2035,7 @@ fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: boo
     } else {
         outln!("{}", style.bold("DARCBench uninstall"));
         outln!("  {note}");
-        outln!("  {}", state_dir.display());
+        outln!("  {}", cli::path_label(state_dir));
         if removed {
             outln!("  {}", style.green("Removed."));
         } else if !state_dir.try_exists()? {

@@ -1596,6 +1596,37 @@ for width in (1, 2, 200):
         params['after'] = page['next']
     assert seen == ids and page['next'] is None
 "
+pycheck "doctor, interrupted status and verify preserve non-UTF-8 path bytes in JSON" "
+import json,os,pathlib,shutil,subprocess,tempfile
+source=pathlib.Path('$DARCBENCH_HOME')
+executable=os.path.abspath(os.environ['DARCBENCH_BIN'])
+def call(home,*args):
+    proc=subprocess.run([executable,'--home',home,*args],capture_output=True,timeout=60)
+    assert proc.returncode in (0,2,3),proc.returncode
+    return json.loads(proc.stdout)
+def matches(field,path):
+    assert list(field)==['unix_bytes_hex']
+    assert bytes.fromhex(field['unix_bytes_hex'])==os.fsencode(path)
+with tempfile.TemporaryDirectory(dir='$STATE') as tmp:
+    root=pathlib.Path(tmp)
+    suffix=os.fsdecode(bytes([255,129]))
+    home=root/('test-'+suffix)
+    home.mkdir(mode=0o700)
+    for entry in ('agent.key','.darcbench-state-v1'):
+        shutil.copyfile(source/entry,home/entry)
+    partial=home/'runs'/('.'+'$CYCLING_ID'+'.partial')
+    partial.mkdir(parents=True,mode=0o700)
+    matches(call(home,'doctor','--json','--modules','cpu.mixed')['state_dir'],home)
+    status=call(home,'status','--json')
+    assert status['history_checked'] and len(status['interrupted'])==1
+    matches(status['interrupted'][0]['paths'][0],partial)
+    signed=source/'runs'/'$CYCLING_ID'
+    copy=root/('result-'+suffix+'.json')
+    shutil.copyfile(signed/'bundle.json',copy)
+    audit=call(home,'verify','--json',copy,'--events',signed/'events.ndjson')
+    assert audit['signature_valid'] and audit['event_log']['consistent']
+    matches(audit['path'],copy)
+"
 pycheck "a status poll during an exclusive operation skips missing history and never rebuilds it" "
 import fcntl, json, os, pathlib, shutil, subprocess
 source=pathlib.Path('$DARCBENCH_HOME')
