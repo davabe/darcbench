@@ -130,8 +130,37 @@ class Timing(unittest.TestCase):
             self.assertIsNone(d["contrast"])
             self.assertEqual(d["invalid_cpu"] + d["missing"]["thread_cpu_ns"], 1)
 
+    def test_positive_clock_excess_keeps_its_units_and_withholds_the_batch(self):
+        for legacy in (True, False):
+            rows = fixture(legacy=legacy)
+            # A warm-up lies outside both clocks. It cannot influence the report.
+            rows[9]["timing"]["thread_cpu_ns"] = 2_000_000_000
+            for index, delta in [(11, 600), (12, 500), (13, 0)]:
+                t = rows[index]["timing"]
+                t["thread_cpu_ns"] = t["wall_ns"] + delta
+            rows[11]["timing"]["window_ns"] = rows[11]["timing"]["wall_ns"] + 599
+            d = lab["analyse"](rows)["batches"][1]["diagnostic"]
+            self.assertIsNone(d["contrast"])
+            self.assertEqual(d["invalid_cpu"], 2)
+            self.assertEqual(d["clock_excess"], dict(observed=7, zero=0, above_wall=2,
+                             above_window=1, median_excess_ns=550, max_excess_ns=600,
+                             max_excess_ppm=5))
+
+    def test_missing_zero_and_equal_times_remain_distinct_without_a_gap(self):
+        rows = fixture()
+        for t, cpu in zip((r["timing"] for r in rows[11:18]),
+                          [None, 0, 100, 100, 100, 100, 100]):
+            t.update(wall_ns=100, window_ns=100, thread_cpu_ns=cpu)
+        d = lab["analyse"](rows)["batches"][1]["diagnostic"]
+        self.assertEqual(d["invalid_cpu"], 1)
+        self.assertEqual(d["missing"]["thread_cpu_ns"], 1)
+        self.assertIsNone(d["contrast"])
+        self.assertEqual(d["clock_excess"], dict(observed=6, zero=1, above_wall=0,
+                         above_window=0, median_excess_ns=None, max_excess_ns=None,
+                         max_excess_ppm=None))
+
     def test_no_interior_split_for_a_lone_extreme(self):
-        times = [dict.fromkeys(lab["COUNTERS"]) | dict(wall_ns=n, thread_cpu_ns=1)
+        times = [dict.fromkeys(lab["COUNTERS"]) | dict(wall_ns=n, window_ns=n, thread_cpu_ns=1)
                  for n in [1, 2, 2, 2, 2, 2, 100]]
         d = lab["decompose"](times)
         self.assertEqual(d["gap_fraction"], 0)

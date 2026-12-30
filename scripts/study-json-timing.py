@@ -80,6 +80,21 @@ def memory_summary(rows):
                 max_sampled_rss_kib=max(max(r["rss_start_kib"], r["rss_end_kib"]) for r in rows))
 
 
+def clock_excess(rows):
+    """Describe positive overruns without clamping a timer or inferring a cause."""
+    observed = [t for t in rows if t["thread_cpu_ns"] is not None]
+    over = [t for t in observed if t["thread_cpu_ns"] > t["wall_ns"]]
+    excess = [t["thread_cpu_ns"] - t["wall_ns"] for t in over]
+    return dict(observed=len(observed),
+                zero=sum(t["thread_cpu_ns"] == 0 for t in observed),
+                above_wall=len(over),
+                above_window=sum(t["thread_cpu_ns"] > t["window_ns"] for t in over),
+                median_excess_ns=median(excess) if excess else None,
+                max_excess_ns=max(excess, default=None),
+                max_excess_ppm=max((delta * 1_000_000 / t["wall_ns"]
+                                    for delta, t in zip(excess, over)), default=None))
+
+
 def decompose(rows):
     """Use all observations. Split at the largest supported gap in elapsed time."""
     ordered = sorted(rows, key=lambda t: t["wall_ns"])
@@ -90,9 +105,10 @@ def decompose(rows):
 
     split = max(range(2, len(rows) - 1), key=gap)
     missing = {key: sum(t[key] is None for t in rows) for key in COUNTERS}
-    invalid = sum(t["thread_cpu_ns"] is not None and
-                  not 0 < t["thread_cpu_ns"] <= t["wall_ns"] for t in rows)
-    result = dict(missing=missing, invalid_cpu=invalid, gap_fraction=gap(split), contrast=None)
+    timing = clock_excess(rows)
+    invalid = timing["zero"] + timing["above_wall"]
+    result = dict(missing=missing, invalid_cpu=invalid, clock_excess=timing,
+                  gap_fraction=gap(split), contrast=None)
     if gap(split) == 0:
         return result
     fast, slow = ordered[:split], ordered[split:]

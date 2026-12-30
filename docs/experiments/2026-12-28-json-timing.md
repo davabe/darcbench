@@ -130,6 +130,16 @@ warrants checking scheduling and contention. Neither identifies a cause.
 A split chosen from the data is exploratory even if it looks large.
 Repeat independently before changing a measurement policy.
 
+Each B batch includes `diagnostic.clock_excess`, even without a split.
+`observed` counts available thread deltas, including `zero`. `above_wall`
+counts deltas larger than their own inner wall interval. `above_window`
+counts the subset also larger than the outer interval. The median and
+maximum in nanoseconds use only positive overruns. `max_excess_ppm` is
+the maximum of each positive overrun divided by its own wall duration,
+times one million. These three magnitudes are null when no overrun was
+observed. Equality with the inner clock remains valid. Even a single
+nanosecond above that clock withholds the contrast for the entire batch.
+
 ## Checks
 
 ```bash

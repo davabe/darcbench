@@ -47,6 +47,8 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
   identifies medians sensitive to a single observation.
 - A [standalone Linux experiment](docs/experiments/2026-12-28-json-timing.md)
   compares elapsed and thread CPU time for fixed batches of JSON work.
+  It reports clock overruns in nanoseconds and parts per million while
+  continuing to withhold comparisons on inconsistent batches.
   It is excluded from the distributed agent and scoring model.
 - An [offline CPU study](docs/experiments/2026-12-30-build-sensitivity.md)
   verifies four private observations from two executables and reports
