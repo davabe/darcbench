@@ -93,6 +93,8 @@ checkout gives no evidence that a particular revision passed them.
    [build-static.sh](../scripts/build-static.sh) checks the pinned Rust
    compiler and a SHA-256-pinned Zig archive, then builds with `--locked`
    for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`.
+   Each static agent must pass the [link map checks](ARCHITECTURE.md)
+   and match the executable that produced the map.
    These build jobs run on x86-64. The native checks use x86-64 and arm64
    Linux runners respectively.
 5. Native checks [reconstruct each archive](../scripts/package-static.sh)

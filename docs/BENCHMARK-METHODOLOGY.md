@@ -1247,6 +1247,16 @@ conflict even when both builds report the same version. Check published
 artifact provenance separately. Matching inventories cannot identify an
 individual machine.
 
+Code placement can affect timing even for an unchanged kernel. Static
+packages [align adjacent project objects](ARCHITECTURE.md) to reduce
+one source of variation. This does not stabilize offsets within an
+object, guarantee the same generated instructions or control scheduling.
+When evaluating a layout change, hold the toolchain, target and workload
+fixed. Verify the emitted code, alternate the order of complete runs,
+repeat each executable and compare the differences with same-build
+repeats. Record every run, including unstable or interrupted attempts.
+Keep each executable digest separate when establishing reference rates.
+
 A known conflict is `incomparable`. Without a known conflict, insufficient
 verified evidence can leave the status `unknown`. Matching on the available
 facts cannot guarantee identical CPU placement, local contention, CDN

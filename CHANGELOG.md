@@ -29,6 +29,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Local comparisons check the signed executable hash. CLI `compare`
   defaults to `--scope same-host`. Use `--scope cross-host` to permit
   differences in the performance inventory.
+- Static Linux packages check the final code layout on x86-64 and arm64.
+  The linker aligns the boundaries between the seven project crates to
+  reduce shifts in unchanged code. Calibration still requires one build.
 - Protect measurements from expensive dashboard history checks on the
   same state directory. CLI `compare` and `report` take a shared lock
   while reading managed bundles. The dashboard still follows live events

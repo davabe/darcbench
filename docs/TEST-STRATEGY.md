@@ -197,6 +197,7 @@ to select a better outcome.
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 python3 -I scripts/test-ci-load.py
+python3 -I scripts/test-static-linker.py
 cargo test --workspace --release --locked --no-run
 python3 -I scripts/check-ci-load.py
 RUST_TEST_THREADS=1 cargo test --workspace --release --locked
