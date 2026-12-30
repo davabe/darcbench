@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Audit score arithmetic against the frozen public model fixtures.
+
+Run locally on the original JSON. This second implementation checks the
+calculation independently of Rust and the CLI. Verify authenticity, evidence
+and eligibility separately.
+"""
+import argparse
+from collections import Counter, defaultdict
+from functools import lru_cache
+import json
+import math
+from pathlib import Path
+import statistics
+import sys
+
+
+FIXTURES = Path(__file__).resolve().parents[1] / "crates/darcbench-scoring/tests/fixtures"
+CURRENT = "dbs/0.3.0-dev"
+PREVIOUS = "dbs/0.2.0-dev"
+MODELS = ("dbs/0.1.0-dev", PREVIOUS, CURRENT)
+STANDARD = {"cpu.mixed", "memory.bandwidth", "storage.mixed", "network.transfer", "web.static"}
+DEEP = STANDARD | {"database.cache", "database.oltp", "deployment.container",
+                   "wordpress.site", "node.runtime", "php.runtime"}
+FLAGS = {"high_variance", "steal_time_observed", "thermal_throttle", "frequency_drop", "external_load"}
+USABLE = {"completed", "degraded"}
+
+
+class Mismatch(ValueError):
+    """Only static field names or a fixed reason belong in diagnostics."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise Mismatch(reason)
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(pairs) == len(result), "duplicate JSON field")
+    return result
+
+
+def number(value):
+    require(type(value) in (float, int) and math.isfinite(value), "expected a finite number")
+    return value
+
+
+def read(path):
+    require(path.is_file(), "expected a regular JSON file")
+    with path.open("rb") as stream:
+        return json.load(stream, object_pairs_hook=unique,
+                         parse_constant=lambda s: number(float(s)),
+                         parse_float=lambda s: number(float(s)))
+
+
+@lru_cache(maxsize=3)
+def contract(version):
+    require(version in MODELS, "unsupported scoring model")
+    spec = read(FIXTURES / (version.replace("/", "-") + ".json"))
+    if version == CURRENT:
+        require(spec["version"] == version and spec["parameters_from"] == PREVIOUS,
+                "unexpected model inheritance")
+        parameters = contract(PREVIOUS)[1]
+    else:
+        parameters = spec["model"]
+        require(parameters["version"] == version, "model fixture mismatch")
+    return spec, parameters
+
+
+def close(expected, supplied):
+    if type(expected) is float:
+        return (type(supplied) in (float, int) and math.isfinite(supplied)
+                and math.isclose(expected, supplied, rel_tol=1e-11, abs_tol=1e-13))
+    if type(expected) is not type(supplied):
+        return False
+    if type(expected) is list:
+        return len(expected) == len(supplied) and all(map(close, expected, supplied))
+    if type(expected) is dict:
+        return (expected.keys() == supplied.keys()
+                and all(close(v, supplied[k]) for k, v in expected.items()))
+    return expected == supplied
+
+
+def gm(pairs):
+    pairs = list(pairs)
+    if not pairs:
+        return None
+    require(all(x > 0 and w > 0 for x, w in pairs), "geometric mean needs positive inputs")
+    return math.exp(math.fsum(math.log(x) * w for x, w in pairs)
+                    / math.fsum(w for _, w in pairs))
+
+
+def normal(value, target, direction):
+    require(direction in ("higher_is_better", "lower_is_better"), "unknown metric direction")
+    if value <= 0 or target <= 0:
+        return None
+    ratio = value / target if direction == "higher_is_better" else target / value
+    return ratio if math.isfinite(ratio) and ratio > 0 else None
+
+
+def selected(modules):
+    """The final complete cycle can precede the final attempted cycle."""
+    present = defaultdict(set)
+    for m in modules:
+        i = m.get("cycle", 0)
+        require(type(i) is int and 0 <= i < 2**32, "invalid cycle")
+        require(m["status"] in USABLE | {"failed", "cancelled", "skipped"}, "unknown module status")
+        if m["status"] in USABLE:
+            present[i].add(m["module"]["id"])
+    expected = set().union(*present.values())
+    return sorted(i for i, names in present.items() if names == expected)
+
+
+def retention(modules, complete, anchor):
+    if len(complete) < 2:
+        return None
+    k = max(1, len(complete) // 3)
+    first, last = set(complete[:k]), set(complete[-k:])
+    endpoints = first | last
+    series = defaultdict(lambda: ([], []))
+    directions = {}
+    for m in modules:
+        i = m.get("cycle", 0)
+        if m["status"] not in USABLE or i not in endpoints:
+            continue
+        for measurement in m["metrics"]:
+            key = m["module"]["id"] + "/" + measurement["key"]
+            value = number(measurement["value"])
+            if value > 0:
+                directions[key] = measurement["direction"]
+                series[key][int(i in last)].append(value)
+    ratios = {}
+    for key, (early, late) in series.items():
+        if early and late:
+            ratio = normal(statistics.median(late), statistics.median(early), directions[key])
+            if ratio is not None:
+                ratios[key] = ratio
+    if not ratios:
+        return None
+    overall = statistics.geometric_mean(ratios.values())
+    return dict(by_metric=ratios, cycles=len(complete), scored_cycle=complete[-1],
+                retention=overall, score=min(1.0, overall) * anchor)
+
+
+def complete_modules(attempts, points):
+    """Application composites need every anchor of each directly required module."""
+    counts = Counter(m["module"]["id"] for m in attempts)
+    results = {}
+    for m in attempts:
+        name = m["module"]["id"]
+        if counts[name] != 1 or m["status"] != "completed" or m.get("error") is not None:
+            continue
+        prefix = name + "/"
+        required = {k: p for k, p in points.items() if k.startswith(prefix)}
+        seen = Counter(prefix + metric["key"] for metric in m["metrics"])
+        if not required or any(seen[k] != 1 for k in required):
+            continue
+        values = []
+        for metric in m["metrics"]:
+            p = required.get(prefix + metric["key"])
+            if not p:
+                continue
+            ratio = normal(number(metric["value"]), p["value"], p["direction"])
+            if not metric["summary"]["n"] or not ratio:
+                break
+            values.append((ratio, p["weight"]))
+        else:
+            results[name] = gm(values)
+    return results
+
+
+def composites(spec, attempts, points, categories):
+    local = "module_weights" in spec
+    available = complete_modules(attempts, points) if local else categories
+    formulas = spec["module_weights" if local else "composites"]
+    scores = []
+    for key, label, weights in formulas:
+        pairs = [(available[k], w) for k, w in weights if k in available]
+        if local:
+            if len(pairs) != len(weights) or not pairs:
+                continue
+            covered = 1.0
+        else:
+            # Legacy profiles use ordered binary64 addition at exactly 60%.
+            covered = 0.0
+            for _, weight in pairs:
+                covered += weight
+            if covered < 0.6:
+                continue
+        scores.append(dict(key=key, label=label, score=gm(pairs) * spec["anchor"],
+                           weight_coverage=covered))
+    return scores, set(available)
+
+
+def calculate(bundle):
+    """Derive everything from measurements and the declared model identifier."""
+    version = bundle["scores"]["scoring_model"]
+    spec, parameters = contract(version)
+    reference = parameters["reference"]
+    points = reference["points"]
+    anchor = spec["anchor"]
+    local = version == CURRENT
+    profile = bundle["run"]["profile"]
+    require(profile in ("quick", "standard", "deep", "read_only", "web_only", "custom", "endurance"),
+            "unknown profile")
+    modules = bundle["modules"]
+    require(type(modules) is list, "expected modules")
+    complete = selected(modules)
+    cycle = complete[-1] if complete else 0
+    attempts = [m for m in modules if m.get("cycle", 0) == cycle]
+    pairs, components = defaultdict(list), defaultdict(list)
+    keys, members = defaultdict(set), defaultdict(set)
+    counts, flags = Counter(), 0
+    peaks, cvs = defaultdict(list), defaultdict(list)
+    unused = []
+    directions = {}
+    for m in modules:
+        if m["status"] not in USABLE:
+            continue
+        name, i = m["module"]["id"], m.get("cycle", 0)
+        if i == cycle:
+            flags += sum(w["code"] in FLAGS for w in m.get("warnings", []))
+        for metric in m["metrics"]:
+            key = name + "/" + metric["key"]
+            value, direction = number(metric["value"]), metric["direction"]
+            require(direction in ("higher_is_better", "lower_is_better"), "unknown metric direction")
+            n = metric["summary"]["n"]
+            require(type(n) is int and n >= 0, "invalid observation count")
+            require(directions.setdefault(key, direction) == direction, "metric direction changed")
+            point = points.get(key)
+            if point is None:
+                if i == cycle:
+                    unused.append(key)
+                continue
+            require(direction == point["direction"], "metric and anchor directions disagree")
+            category = point["category"]
+            keys[category].add(key)
+            cv = metric["summary"].get("cv")
+            if cv is not None:
+                require(number(cv) >= 0, "negative variation")
+                peaks[category].append(dict(key=key, cycle=i, cv=float(cv),
+                                            degraded=m["status"] == "degraded",
+                                            summary_only=not metric.get("samples")))
+            if i != cycle:
+                continue
+            counts[category] += 1
+            if cv is not None:
+                cvs[category].append(float(cv))
+            ratio = normal(value, point["value"], point["direction"])
+            if ratio is None:
+                unused.append(key)
+                continue
+            pair = ratio, point["weight"]
+            pairs[category].append(pair)
+            members[category].add(name)
+            if point.get("facet"):
+                components[point["facet"]].append(pair)
+
+    categories, groups, eligible, all_cvs = [], [], [], []
+    scores = {}
+    for category, label, nominal in spec["categories"]:
+        if keys[category]:
+            available = cvs[category]
+            if nominal > 0:
+                all_cvs.extend(available)
+            peak = min(peaks[category], key=lambda p: (-p["cv"], p["cycle"], p["key"]), default=None)
+            groups.append(dict(category=category, included_in_stability=nominal > 0,
+                               keys=sorted(keys[category]), present=counts[category],
+                               with_cv=len(available), peak=peak,
+                               median_cv=statistics.median(available) if available else None))
+        if pairs[category]:
+            ratio = gm(pairs[category])
+            scores[category] = ratio
+            if nominal > 0:
+                eligible.append((ratio, nominal))
+            categories.append(dict(key=category, label=label, score=anchor * ratio, weight=nominal,
+                                   metric_count=len(pairs[category]), modules=sorted(members[category])))
+
+    facets = {k: anchor * gm(v) for k, v in components.items()}
+    efficiency = None
+    if not local and {"single_core", "multi_core"} <= facets.keys():
+        efficiency = statistics.geometric_mean([facets["single_core"], facets["multi_core"]])
+    cv = statistics.median(all_cvs) if all_cvs else None
+    index = 0.5 if cv is None else max(0.0, 1 - cv / parameters["cv_ceiling"])
+    multiplier = 1 - parameters["stability_penalty_span"] * (1 - index)
+    uncapped, total, balance = None, None, None
+    if eligible:
+        ratios = [ratio for ratio, _ in eligible]
+        uncapped = anchor * gm(eligible) * multiplier
+        total = min(uncapped, min(ratios) * anchor * parameters["weak_link_cap_factor"])
+        balance = min(ratios) / statistics.geometric_mean(ratios)
+    missing = [key for key in spec["required"] if key not in scores]
+    applications, direct = composites(spec, attempts, points, scores)
+    standard = not missing and profile not in ("custom", "read_only")
+    if local:
+        plan = {"standard": STANDARD, "deep": DEEP}.get(profile)
+        standard = bool(not missing and plan and len(modules) == len(plan) and plan <= direct)
+    card = dict(
+        scoring_model=version, reference_profile=reference["name"], uncalibrated=not reference["calibrated"],
+        profile=profile, total=total, total_is_standard=standard, categories=categories, facets=facets,
+        composites=applications, stability_score=index * anchor, stability_index=index,
+        stability_multiplier=multiplier, uncapped_total=uncapped,
+        weak_link_applied=total is not None and total < uncapped - 1e-9,
+        balance_index=balance, efficiency_score=efficiency, median_cv=cv,
+        instability_flags=flags, missing_required_categories=missing, unreferenced_metrics=unused,
+    )
+    sustained = retention(modules, complete, anchor)
+    if sustained:
+        card["sustained"] = sustained
+    variation = dict(scored_cycle=cycle, median_cv=cv, categories=groups) if groups else None
+    return card, variation
+
+
+def check(bundle, diagnostics=None):
+    expected, variation = calculate(bundle)
+    recorded = bundle["scores"]
+    require(recorded.keys() == expected.keys(), "score card fields")
+    for field, value in expected.items():
+        require(close(value, recorded[field]), "score card mismatch in " + field)
+    if diagnostics is not None:
+        require(close(variation, diagnostics.get("variation")), "variation mismatch")
+    return len(expected["categories"]), sum(c["metric_count"] for c in expected["categories"])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bundle", type=Path, help="bundle.json or the run directory")
+    parser.add_argument("--diagnostics", type=Path, help="also compare report --diagnostics")
+    args = parser.parse_args()
+    try:
+        path = args.bundle / "bundle.json" if args.bundle.is_dir() else args.bundle
+        bundle = read(path)
+        diagnostics = None
+        if args.diagnostics:
+            result = read(args.diagnostics)
+            require(result["run_id"] == bundle["run"]["run_id"], "wrong diagnostic run")
+            diagnostics = result["diagnostics"]
+            require(type(diagnostics) is dict, "invalid diagnostic document")
+        categories, metrics = check(bundle, diagnostics)
+        print(f"Score arithmetic matched. Categories checked {categories}. Metrics scored {metrics}.")
+        print("This check does not authenticate the recording.")
+        return 0
+    except Mismatch as e:
+        print(f"Score check failed. {e}", file=sys.stderr)
+    except (AttributeError, ArithmeticError, KeyError, OSError, RecursionError, TypeError, ValueError):
+        print("Score check failed. Unreadable or unsupported input.", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -387,6 +387,7 @@ jobs:
           python3 -IB scripts/test-build-drift.py
           python3 -I scripts/test-json-timing.py
           python3 -IB scripts/test-calibration.py
+          python3 -IB scripts/test-score.py
       - name: Validate prerelease metadata before tagging
         id: metadata
         env:

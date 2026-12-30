@@ -111,6 +111,24 @@ alongside the median.
 
 ## 2. From measurements to Total
 
+For a second calculation, run the [offline score checker](../scripts/check-score.py)
+from a source checkout. It uses Python's standard library and the frozen
+reference fixtures for the three supported models. It makes no network
+requests. Allow space for the decoded JSON in memory.
+
+```bash
+python3 -IB scripts/check-score.py /path/to/bundle.json
+```
+
+It rebuilds category membership, facets, composites, the stability and
+balance calculations, the weak-link cap and sustained retention. Add
+`--diagnostics FILE` to compare the variation view from `report --diagnostics`
+for the same run. Numeric comparisons use a relative tolerance of
+10⁻¹¹ or an absolute tolerance of 10⁻¹³ for independent floating-point
+implementations. Check integer counts, flags and membership exactly.
+An arithmetic match can describe a failed, degraded or uncalibrated run.
+Verify the signature, evidence and event log separately with `darcbench verify`.
+
 ### 2.1 Selection and normalisation
 
 `ScoringModel::score_run` uses the supplied profile and module results.

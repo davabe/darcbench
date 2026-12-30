@@ -681,8 +681,8 @@ try "timeline agrees with all recorded ticks and signed cycle offsets" \
   python3 -I "$ROOT/scripts/check-timeline.py" "$RUN_DIR" "$STATE/timeline.json"
 try "repetitions and each omitted median match the signed metric" \
   python3 -I "$ROOT/scripts/check-samples.py" "$RUN_DIR" "$STATE/samples.json"
-try "category variation agrees with each series and the score card" \
-  python3 -I "$ROOT/scripts/check-variation.py" "$RUN_DIR" "$STATE/diagnostics.json"
+try "independent score and variation checks agree with Quick" \
+  python3 -IB "$ROOT/scripts/check-score.py" "$RUN_DIR" --diagnostics "$STATE/diagnostics.json"
 pycheck "CPU speedup and sensitivity agree with independent changes to each timed series" "
 import json, math, statistics
 b=json.load(open('$RUN_DIR/bundle.json'))
@@ -1258,8 +1258,8 @@ try "each Endurance timeline window matches its recorded ticks" \
   python3 -I "$ROOT/scripts/check-timeline.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" "$STATE/cycling-timeline.json"
 try "the last measured Endurance cycle has its own repetitions" \
   python3 -I "$ROOT/scripts/check-samples.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" "$STATE/cycling-samples.json" last
-try "Endurance locates peak variation across all cycles independently of the score" \
-  python3 -I "$ROOT/scripts/check-variation.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" "$STATE/within.json"
+try "independent scoring checks the selected cycle, peaks and retention" \
+  python3 -IB "$ROOT/scripts/check-score.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" --diagnostics "$STATE/within.json"
 pycheck "terminal cycle counts and retention match the independent diagnosis" "
 import json
 d=json.load(open('$STATE/within.json'))['diagnostics']
