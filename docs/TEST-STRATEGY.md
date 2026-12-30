@@ -168,8 +168,11 @@ Tests that can start a live agent workload are now in
 Run them serially on an isolated Linux machine. CI requires the group
 separately in the Rust job and checks the count to catch an empty filter.
 The normal preflight still applies. A refusal fails the job. A production
-warning now also reports whether a panel contributed, without logging
-ports or panel names. Only the live group and the end-to-end script
+warning distinguishes a hosting panel and a service listener. The two
+`production_indicators` flags in `doctor --json` come from the same inventory
+as the preflight. CI can report either or both without logging ports,
+panel names or raw findings. A gap in listener coverage has its own
+finding even if neither flag is set. Only the live group and the end-to-end script
 start full agent workloads. The other crates still run kernel and
 memory smoke tests, so use a development host for the full workspace.
 

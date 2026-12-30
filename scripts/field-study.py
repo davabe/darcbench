@@ -350,6 +350,12 @@ def refusal_summary(path, root=Path("/sys/class/hwmon")):
                     notes.append(code)
                 else:
                     notes.append("other blocker")
+        indicators = data.get("production_indicators")
+        if "system.production" in notes and isinstance(indicators, dict):
+            if indicators.get("hosting_panel") is True:
+                notes.append("hosting panel")
+            if indicators.get("service_listener") is True:
+                notes.append("service listener")
         if "cpu_temp_c" in data and data["cpu_temp_c"] is None:
             notes.append("CPU temperature unavailable")
             if core_only_visible(root):

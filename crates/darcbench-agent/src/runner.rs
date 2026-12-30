@@ -1876,8 +1876,9 @@ impl RunManager {
                 .any(|f| f.check == "system.production")
             {
                 eprintln!(
-                    "Production signal includes a hosting panel: {}",
-                    !inventory.software.panels.is_empty()
+                    "Production indicators hosting_panel={} service_listener={}",
+                    !inventory.software.panels.is_empty(),
+                    inventory.software.has_service_listener()
                 );
             }
             for finding in &preflight.findings {

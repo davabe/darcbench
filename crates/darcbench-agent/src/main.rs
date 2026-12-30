@@ -383,6 +383,10 @@ fn doctor(
                 "cgroup_cpu_budgets": inventory.platform.cgroup_cpu_budgets,
                 "memory_capacity": inventory.memory_capacity(),
                 "memory_plan": memory_plan,
+                "production_indicators": {
+                    "hosting_panel": !inventory.software.panels.is_empty(),
+                    "service_listener": inventory.software.has_service_listener(),
+                },
                 "modules": plan.modules(),
                 "module_versions": module_versions,
                 "preflight": result,

@@ -200,6 +200,10 @@ d=json.load(open('$STATE/doctor.json'))
 assert set(d['module_versions'])==set(d['modules'])
 assert d['module_versions']['cpu.mixed']=='4.0.0'
 assert d['scoring_calibrated'] is False, 'model must report itself uncalibrated'
+indicators=d['production_indicators']
+assert set(indicators)=={'hosting_panel','service_listener'}
+assert all(type(x) is bool for x in indicators.values())
+assert any(indicators.values()) == any(f['check']=='system.production' for f in d['preflight']['findings'])
 assert d['preflight']['estimated_bytes_written'] > 0, 'storage.mixed must declare the space it needs'
 assert d['preflight']['estimated_write_volume_bytes'] > d['preflight']['estimated_bytes_written'], \
     'flash wear must be disclosed and must exceed the one-off space bound'

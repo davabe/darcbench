@@ -391,6 +391,24 @@ class FieldStudy(unittest.TestCase):
                 path.write_bytes(invalid)
                 self.assertEqual(kit["refusal_summary"](path, root), "")
 
+    def test_production_categories_cannot_echo_agent_data_or_change_admission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "doctor.json"
+            plan = {"findings": [{"check": "system.production", "message": "PRIVATE"}]}
+            for indicators, expected in [
+                ({"hosting_panel": True, "service_listener": False}, ", hosting panel"),
+                ({"service_listener": True}, ", service listener"),
+                ({"hosting_panel": True, "service_listener": True}, ", hosting panel, service listener"),
+                ({"service_listener": 1, "hosting_panel": "PRIVATE", "PRIVATE": True}, ""),
+                (["PRIVATE"], ""),
+            ]:
+                path.write_text(json.dumps({"preflight": plan, "production_indicators": indicators}))
+                self.assertEqual(kit["refusal_summary"](path, Path(tmp)),
+                                 f" (system.production{expected})")
+            path.write_text(json.dumps({"preflight": {"findings": []},
+                                        "production_indicators": {"service_listener": True}}))
+            self.assertEqual(kit["refusal_summary"](path, Path(tmp)), "")
+
     def test_doctor_exit_remains_fatal_with_diagnostics(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

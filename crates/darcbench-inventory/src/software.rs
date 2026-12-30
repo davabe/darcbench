@@ -243,6 +243,13 @@ impl SoftwareInfo {
         }
     }
 
+    /// True for a conventional web, database or cache listener. Diagnostic
+    /// callers can disclose the reason without exposing the port or guessing
+    /// which service owns it. Missing coverage remains a separate finding.
+    pub fn has_service_listener(&self) -> bool {
+        service_ports(&self.listening_tcp_ports).next().is_some()
+    }
+
     /// True when `port` already has a listener, so the agent must not try to
     /// bind it. DARCBench never takes over an occupied port.
     pub fn port_is_occupied(&self, port: u16) -> bool {
@@ -430,7 +437,7 @@ mod tests {
 
     #[test]
     fn port_occupancy_lookup() {
-        let info = SoftwareInfo {
+        let mut info = SoftwareInfo {
             panels: vec![],
             web_servers: vec![],
             container_runtimes: vec![],
@@ -443,6 +450,11 @@ mod tests {
         };
         assert!(info.port_is_occupied(443));
         assert!(!info.port_is_occupied(7842));
+        assert!(info.has_service_listener());
+        info.listening_tcp_ports = vec![22, 7842];
+        assert!(!info.has_service_listener());
+        info.listening_tcp_ports.push(6379);
+        assert!(info.has_service_listener());
     }
 
     #[test]
