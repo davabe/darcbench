@@ -220,7 +220,7 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
       doc.dispatchEvent(new Event('DOMContentLoaded'));
       expect(doc.querySelector('script')?.getAttribute('src')).toBe('./__darcbench/fallback.js');
     }
-    await waitFor(() => expect(profile().value).toBe(options?.active ? 'quick' : 'standard'));
+    await waitFor(() => expect(profile().value).toBe(options?.active ? options.activeProfile ?? 'quick' : 'standard'));
     const plans = (name: string) => mock.mock.calls.filter(([url, init]) =>
       String(url).endsWith('/' + name) && init?.method === 'POST',
     ).map(([, init]) => JSON.parse(String(init?.body)));
@@ -380,6 +380,35 @@ describe.each(['dashboard', 'fallback'])('%s run control', (consoleName) => {
     expect(start().disabled).toBe(true);
     expect(button('Cancel').disabled).toBe(!token);
     if (!token) expect(doc.body.textContent).toContain('Read-only session');
+  });
+
+  it('keeps two measured cycles plus live data and restores the picker after a custom run', async () => {
+    await setup({ active: true, activeProfile: 'custom' });
+    const send = (event: { type: string }) => {
+      stream.dispatchEvent(new MessageEvent(event.type, { data: JSON.stringify(event) }));
+    };
+    let seq = 0;
+    act(() => {
+      for (const cycle of [0, 1, 4, 7, 9]) {
+        const event = moduleCompleted(seq++, cycle === 9 ? [] : [metric('hash.single', cycle + 1)]);
+        event.result.cycle = cycle;
+        send(event);
+      }
+      const other = moduleCompleted(seq++, [metric('latency', 20)]);
+      other.result.cycle = 9;
+      other.result.module.id = 'memory.bandwidth';
+      send(other);
+      send(moduleCompleted(seq++, []));
+      send(sample(seq++, { value: 12 }));
+    });
+    const cycles = () => Array.from(doc.querySelectorAll('[aria-label="Measurement values"] tbody tr'))
+      .map(row => row.textContent?.includes('live') ? 'live' : row.children[1]?.textContent).sort();
+    await waitFor(() => expect(cycles()).toEqual(['7', '9', 'live']));
+    act(() => send(runCompleted(seq)));
+    await waitFor(() => expect(cycles()).toEqual(['7', '9']));
+    await waitFor(() => expect(profile().value).toBe('standard'));
+    expect(profile().querySelector('option[value="custom"]')).toBeNull();
+    expect(check().disabled).toBe(false);
   });
 
   it('renews an expired session once before replaying a closed stream', async () => {

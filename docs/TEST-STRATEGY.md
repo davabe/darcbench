@@ -114,6 +114,14 @@ cluster. Check CI on the exact revision for current counts and results.
   stream.
 - Artifacts written and re-verifiable from disk.
 - SSE replay returns exactly the events after a given sequence number.
+- Three concurrent SSE readers follow the same run through cancellation.
+  One starts at the beginning, one supplies `Last-Event-ID` and one
+  supplies `last_event_id`. The test observes telemetry before it cancels,
+  checks transfer completion and compares every expected ID, event kind
+  and payload byte against the log, including the terminal frame.
+- In both consoles, replay a continuous result, a gap before or after
+  the final score and a terminal verdict with only a provisional score.
+  Check the total and category values as well as the calibration label.
 
 ### Reports
 - Cancel after one module finishes. The stored JSON keeps the original

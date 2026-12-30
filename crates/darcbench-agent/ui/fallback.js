@@ -22,6 +22,7 @@
   var finalLabel = null;
   var calibrated = false;
   var metrics = new Map();
+  var metricsTimer = null;
   var preview = null;
   var busy = false;
   var apiRoot = "./api/v1";
@@ -127,7 +128,7 @@
         });
         var firstAvailable = data.profiles.find(function (p) { return p.available; });
         if (firstAvailable) { select.value = firstAvailable.key; }
-        return api(apiRoot + "/runs");
+        return api(apiRoot + "/runs?view=active");
       })
       .then(function (data) {
         $("readonly").hidden = Boolean(token);
@@ -136,6 +137,16 @@
         });
         if (active) {
           runId = active.run_id;
+          // An active custom plan need not be available for a new run.
+          var picker = $("profile");
+          if (!Array.from(picker.options).some(function (option) { return option.value === active.profile; })) {
+            var current = document.createElement("option");
+            current.id = "active-profile";
+            current.value = active.profile;
+            current.textContent = active.profile;
+            current.disabled = true;
+            picker.appendChild(current);
+          }
           $("profile").value = active.profile;
           setState(active.state, "warn");
           listen(runId);
@@ -327,7 +338,7 @@
       case "module.sample":
         if (!event.warmup) {
           storeMetric(event.module, null, event.metric_key, event.value, event.unit, null);
-          renderMetrics();
+          scheduleMetrics();
         }
         var progress = $("progress");
         if (progress) { progress.value = event.module_progress; }
@@ -350,18 +361,15 @@
 
       case "module.completed":
         retireLive(event.result.module.id);
-        event.result.metrics.forEach(function (metric) {
-          storeMetric(event.result.module.id, event.result.cycle ?? 0, metric.key, metric.value,
-            metric.unit, metric.summary.cv);
-        });
-        renderMetrics();
+        rememberResult(event.result);
+        scheduleMetrics();
         log("module.completed", event.result.module.id + " · " + event.result.status);
         break;
 
       case "module.cancelled":
       case "module.failed":
         retireLive(event.module.id);
-        renderMetrics();
+        scheduleMetrics();
         log(event.type, event.module.id + " " + (event.error || ""));
         break;
 
@@ -429,6 +437,13 @@
       }
     }
     runId = null;
+    var current = $("active-profile");
+    if (current) { current.remove(); }
+    var picker = $("profile");
+    if (!picker.selectedOptions[0] || picker.selectedOptions[0].disabled) {
+      var available = Array.from(picker.options).find(function (option) { return !option.disabled; });
+      if (available) { picker.value = available.value; }
+    }
     controls();
   }
 
@@ -446,10 +461,39 @@
     });
   }
 
+  // Empty and skipped cycles do not displace the most recent estimates.
+  function rememberResult(result) {
+    if (!result.metrics.length) { return; }
+    var cycle = result.cycle ?? 0;
+    var cycles = new Set([cycle]);
+    metrics.forEach(function (row) {
+      if (row.cycle !== null) { cycles.add(row.cycle); }
+    });
+    if (cycles.size > 2) {
+      var oldest = Math.min(...cycles);
+      if (oldest === cycle) { return; }
+      metrics.forEach(function (row, id) {
+        if (row.cycle === oldest) { metrics.delete(id); }
+      });
+    }
+    result.metrics.forEach(function (metric) {
+      storeMetric(result.module.id, cycle, metric.key, metric.value, metric.unit, metric.summary.cv);
+    });
+  }
+
+  // Never accumulate a queue of samples in a throttled background tab.
+  function scheduleMetrics() {
+    if (metricsTimer === null) { metricsTimer = setTimeout(renderMetrics, 100); }
+  }
+
   function renderMetrics() {
+    if (metricsTimer !== null) {
+      clearTimeout(metricsTimer);
+      metricsTimer = null;
+    }
     var body = $("metrics");
     if (!body) { return; }
-    body.innerHTML = "";
+    var rows = document.createDocumentFragment();
     if (metrics.size === 0) {
       var empty = document.createElement("tr");
       var cell = document.createElement("td");
@@ -457,7 +501,7 @@
       cell.style.color = "var(--dim)";
       cell.textContent = "No results yet.";
       empty.appendChild(cell);
-      body.appendChild(empty);
+      body.replaceChildren(empty);
       return;
     }
     Array.from(metrics.values())
@@ -471,12 +515,14 @@
          metric.cv === null || metric.cv === undefined ? "—" : fmt(metric.cv * 100, 1) + " %"]
           .forEach(function (value, index) {
             var cell = document.createElement("td");
+            if (index === 1 && metric.cycle === null) { cell.className = "live"; }
             if (index === 3 || index === 5) { cell.className = "num"; }
             cell.textContent = value;
             row.appendChild(cell);
           });
-        body.appendChild(row);
+        rows.appendChild(row);
       });
+    body.replaceChildren(rows);
   }
 
   function missingScores() {
