@@ -5,8 +5,7 @@ use serde::Serialize;
 use std::time::Duration;
 
 mod capacity;
-pub(crate) use capacity::capacity_diagnostics;
-pub use capacity::{WebCapacity, WebCapacityShape};
+pub use capacity::{capacity_diagnostics, WebCapacity, WebCapacityShape};
 
 const SMALL: &str = "requests.small_keepalive";
 const MEAN: &str = "latency.small_mean";

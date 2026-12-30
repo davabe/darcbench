@@ -786,6 +786,23 @@ The body volume counts successful responses times the fixed object size
 once per response. Protocol bytes and failed transfers are excluded.
 These diagnostics have no score weight.
 
+In a saved dashboard recording, open **HTTP work per response** for the
+cycle you are reading. Two fully occupied logical CPUs add up to 200%.
+The CPU column counts work across threads.
+Latency measures elapsed time for a request at the offered load. Use a
+separate network measurement for bandwidth to another host.
+
+To check sensitivity to local copying, keep the origin, route, HTTP
+header, object size, concurrency, connection policy, buffer size and
+measurement window fixed. Compare a client that reads the complete body
+into a reusable buffer with a client that also copies it into an
+object-sized destination. Check that the compiler retains the copy.
+Track successes, errors, receive calls and process time on each side.
+Alternate the order across fresh processes and compare paired rates
+within a machine. A control that discards data in the kernel changes
+what reaches the application. Its rate cannot replace the throughput
+metric or identify the fraction of time spent copying.
+
 Starting with 2.1.0, each open-loop latency repetition records the
 elapsed window in nanoseconds, including backlog drain, and the
 whole-process CPU delta from

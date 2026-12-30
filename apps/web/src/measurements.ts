@@ -1,4 +1,5 @@
 import type { Metric, ModuleResult, Summary } from './types';
+import type { WebCapacity } from './webCapacity';
 
 /** The table and cycle comparison use the final estimates. All repetitions,
  * calibration attempts and diagnostics stay in the signed bundle. */
@@ -9,6 +10,7 @@ export type Measurement = Pick<Metric, 'key' | 'direction' | 'unit' | 'value'> &
 export type CycleResult = Pick<ModuleResult, 'module' | 'cycle' | 'status'> & {
   settings: string;
   metrics: Measurement[];
+  web_capacity?: WebCapacity;
 };
 
 // Only compare settings exposed by the cycling modules. The final report

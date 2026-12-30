@@ -33,9 +33,10 @@ pub use bundle::{Bundle, BundleMeta, RunRecord, TelemetrySummary};
 pub use canonical::{canonical_json, CANONICALIZATION};
 pub use diagnosis::{diagnose, SustainedCause, SustainedDiagnosis};
 pub use evidence::{
-    comparison_fields, effective_comparability_record,
-    latency_diagnostics as web_latency_diagnostics, measured_network_paths, EvidenceCounts,
-    InconsistentMetric, NetworkPath, WebCapacity, WebCapacityShape, WebLatency, WebTail, WebWindow,
+    capacity_diagnostics as web_capacity_diagnostics, comparison_fields,
+    effective_comparability_record, latency_diagnostics as web_latency_diagnostics,
+    measured_network_paths, EvidenceCounts, InconsistentMetric, NetworkPath, WebCapacity,
+    WebCapacityShape, WebLatency, WebTail, WebWindow,
 };
 pub use reliability::{
     performance_diagnostics, CacheReview, CategoryDiagnostics, CycleDiagnostics, MemoryPlan,

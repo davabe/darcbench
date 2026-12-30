@@ -283,6 +283,11 @@ runs can still be reviewed. No score is published by this endpoint.
   `n`, `cv` and `ci95`. `settings` indicates whether the display settings
   match the first observation of this module. A change suppresses its
   descriptive drift. Full comparison eligibility is checked separately.
+- A `web.static` 2.2.0 result can include `web_capacity` with the connection
+  count and five workload summaries. The fields match `report --diagnostics`.
+  `cpu_windows` counts measured windows with a CPU reading. A null
+  `cpu_us_per_success` means a reliable cost per response was unavailable.
+  The original attempts and module context stay in the signed bundle.
 - `telemetry` contains up to 180 recent readings. `agent_rss_peak` and
   `agent_rss_missing` apply to all ticks, including earlier ones.
 - `milestones` retains up to 300 recent log entries. A module completion

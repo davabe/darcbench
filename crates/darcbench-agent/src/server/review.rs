@@ -180,6 +180,8 @@ struct Cycle<'a> {
     status: ModuleStatus,
     settings: &'static str,
     metrics: Vec<Estimate<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_capacity: Option<darcbench_report::WebCapacity>,
 }
 
 // Keep in sync with measurements.ts. Compare the values here to avoid
@@ -236,6 +238,7 @@ impl Serialize for Results<'_> {
                     "changed"
                 },
                 metrics: m.metrics.iter().map(Estimate::from).collect(),
+                web_capacity: darcbench_report::web_capacity_diagnostics(m),
             })
         }))
     }
@@ -246,6 +249,55 @@ impl Serialize for Results<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn web_projection_reports_costs_without_the_attempt_log() {
+        let mut module: ModuleResult = serde_json::from_value(json!({
+            "module":{"id":"web.static","version":"2.2.0"},
+            "status":"completed","cycle":0,
+            "started_at":"2026-11-08T12:00:00Z","finished_at":"2026-11-08T12:00:09Z",
+            "duration_ms":9000,"metrics":[],
+            "context":{"connections":4,"measured_reps":1}
+        }))
+        .unwrap();
+        let row = json!({"warmup":false,"window_ns":500_000_000u64,"seconds":0.5,
+            "completed":2500,"errors":0,"process_cpu_ns":1_000_000_000u64,"process_cpu_pct":200.0});
+        let mut warm = row.clone();
+        warm["warmup"] = json!(true);
+        let mut attempts = json!({});
+        for key in [
+            "requests.small_keepalive",
+            "connections.plaintext",
+            "connections.tls",
+            "throughput.medium",
+            "throughput.large",
+        ] {
+            attempts[key] = json!([warm, row]);
+        }
+        attempts["connections.tls"][1]["errors"] = json!(1);
+        module.context.insert("capacity_attempts".into(), attempts);
+        let project =
+            |m: &ModuleResult| serde_json::to_value(Results(std::slice::from_ref(m))).unwrap();
+        let rows = project(&module);
+        let web = &rows[0]["web_capacity"];
+        assert_eq!(web["connections"], 4);
+        let shapes = web["shapes"].as_array().unwrap();
+        assert_eq!(shapes.len(), 5);
+        let large = shapes
+            .iter()
+            .find(|s| s["key"] == "throughput.large")
+            .unwrap();
+        assert_eq!(large["body_bytes"], 2_500 * 1_048_576u64);
+        assert_eq!(large["cpu_us_per_success"], 400.0);
+        assert!(shapes
+            .iter()
+            .find(|s| s["key"] == "connections.tls")
+            .unwrap()["cpu_us_per_success"]
+            .is_null());
+        assert!(!rows.to_string().contains("capacity_attempts"));
+        module.module.version = "2.1.0".into();
+        assert!(project(&module)[0].get("web_capacity").is_none());
+    }
 
     #[test]
     fn changes_are_detected_without_returning_private_module_context() {

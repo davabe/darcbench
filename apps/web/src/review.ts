@@ -1,4 +1,5 @@
 import { api } from './api';
+import { validCapacity } from './webCapacity';
 import type { CycleResult, Measurement } from './measurements';
 import { PROTOCOL_VERSION, type DarcEvent, type PreflightCompleted, type ResultState } from './types';
 import {
@@ -98,6 +99,10 @@ function decode(data: SavedReview, runId: string): Review {
     check(text(result.module.id) && text(result.module.version) && count(result.cycle ?? -1)
       && ['completed', 'degraded'].includes(result.status) && ['initial', 'changed'].includes(result.settings)
       && result.metrics.every(estimate));
+    if (result.web_capacity !== undefined) {
+      check(result.module.id === 'web.static' && result.module.version === '2.2.0'
+        && validCapacity(result.web_capacity));
+    }
     metrics += result.metrics.length;
   }
   check(metrics === data.metrics);

@@ -627,6 +627,77 @@ progress {
   overflow-x: auto;
 }
 
+.web-capacity {
+  border-block-start: 1px solid var(--line);
+  padding: 0.65rem 0;
+}
+
+.web-capacity summary {
+  cursor: pointer;
+  color: var(--cyan);
+  font-size: 0.9rem;
+}
+
+.web-capacity th[scope="row"] {
+  font: inherit;
+  color: inherit;
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+/* Uppercasing the micro sign turns µs into ΜS. Preserve unit casing. */
+.web-capacity th[scope="col"] {
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: 0.75rem;
+}
+
+.web-field {
+  display: none;
+}
+
+@media (max-width: 950px) {
+  .web-capacity thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .web-capacity table,
+  .web-capacity tbody {
+    display: block;
+  }
+
+  .web-capacity tbody tr {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 7rem), 1fr));
+    gap: 0.5rem;
+    padding: 0.85rem 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .web-capacity th[scope="row"] {
+    grid-column: 1 / -1;
+    font-weight: 650;
+  }
+
+  .web-capacity tbody :is(th, td) {
+    text-align: left;
+    padding: 0;
+    border: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .web-field {
+    display: block;
+    color: var(--dim);
+    font-size: 0.75rem;
+  }
+}
+
 table {
   width: 100%;
   border-collapse: collapse;
@@ -765,6 +836,9 @@ th {
   th,
   td {
     white-space: normal;
+  }
+  .raw-measurements :is(th, td) {
+    white-space: nowrap;
   }
 }
 

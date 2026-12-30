@@ -252,6 +252,7 @@ describe('a comparison', () => {
     expect(screen.getByText(/500.00 requests\/s/).textContent).toContain('148–150 successes');
     expect(screen.getByText(/625.00 requests\/s/).textContent).toContain('187 successes');
     expect(screen.getByText(/matching offered rates/i)).toBeTruthy();
+    expect(screen.getByText(/Local HTTP traffic/)).toBeTruthy();
     expect(screen.getByText(/1 better/).textContent).toContain('0 worse, 0 unchanged');
     const rows = within(screen.getByRole('table')).getAllByRole('row').slice(1);
     expect(rows[0]?.textContent).toContain('+25.0%');

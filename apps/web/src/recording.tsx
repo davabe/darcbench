@@ -13,7 +13,7 @@ type Status =
 function Results({ view, data }: Review) {
   const started = new Date(data.started_at).toISOString().slice(0, 19).replace('T', ' ');
   const [cycle, setCycle] = useState<number | null>(null);
-  const { metrics, cycleWindow } = useMeasurements(view, cycle, setCycle);
+  const { metrics, cycleWindow, webCapacity } = useMeasurements(view, cycle, setCycle);
   return (
     <>
       <section className="panel" aria-labelledby="result-heading">
@@ -48,7 +48,7 @@ function Results({ view, data }: Review) {
         <RiskPanel check={view.preflight} heading="Recorded preflight" />
       )}
       <CycleDriftPanel results={view.results} incomplete={false} />
-      <MetricTable metrics={metrics} cycleWindow={cycleWindow} recorded />
+      <MetricTable metrics={metrics} cycleWindow={cycleWindow} webCapacity={webCapacity} recorded />
       {view.latest && (
         <Telemetry latest={view.latest} history={view.telemetry} recorded
           agentRssPeakBytes={view.agentRssPeakBytes} agentRssPartial={view.agentRssMissing} />

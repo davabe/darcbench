@@ -14,6 +14,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 import type { CategoryScore, PreflightCompleted, RiskClass } from './types';
 import { metricId, type CycleWindow, type LogLine, type MetricRow, type TelemetryPoint } from './useRunStream';
 import { formatMeasurements } from './format';
+import { LoopbackNote, WebCapacityDetails, type CycleCapacity } from './webCapacity';
 
 /**
  * Whether this dashboard may spend anything on decoration right now.
@@ -474,8 +475,8 @@ const MeasurementRow = memo(function MeasurementRow({ metric }: { metric: Metric
 });
 
 export const MetricTable = memo(function MetricTable({
-  metrics, cycleWindow, recorded = false,
-}: { metrics: MetricRow[]; cycleWindow?: CycleWindow; recorded?: boolean }) {
+  metrics, cycleWindow, webCapacity, recorded = false,
+}: { metrics: MetricRow[]; cycleWindow?: CycleWindow; webCapacity?: CycleCapacity[]; recorded?: boolean }) {
   return (
     <section className="panel" aria-labelledby="metrics-heading">
       <h2 id="metrics-heading">Raw measurements</h2>
@@ -486,7 +487,9 @@ export const MetricTable = memo(function MetricTable({
         Cycle numbers start at zero.
       </p>
       {cycleWindow && <CycleBrowser {...cycleWindow} recorded={recorded} />}
-      <div className="table-scroll">
+      {(!!webCapacity?.length || metrics.some(m => m.module === 'web.static')) && <LoopbackNote />}
+      {webCapacity?.map(item => <WebCapacityDetails key={item.cycle} {...item} />)}
+      <div className="table-scroll raw-measurements" role="region" aria-label="Measurement values" tabIndex={0}>
         <table>
           <thead>
             <tr>

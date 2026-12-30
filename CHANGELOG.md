@@ -33,6 +33,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
   same state directory. CLI `compare` and `report` take a shared lock
   while reading managed bundles. The dashboard still follows live events
   and accepts cancellation. A busy reader can retry after the run.
+- Saved Web recordings show response counts, body volume, errors, idle
+  windows and CPU work per successful response. The dashboard identifies
+  loopback results in both measurements and comparisons.
 - `doctor` and `run` support `--expect-agent-sha256`. The field kit pins
   both invocations and checks the release target before starting work.
   `verify`, `compare`, HTML reports and the dashboard show the signed executable digest.

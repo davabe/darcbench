@@ -20,6 +20,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { api } from './api';
 import { cycleResult, type CycleResult, type Measurement } from './measurements';
+import type { CycleCapacity } from './webCapacity';
 import { EVENT_KINDS, PROTOCOL_VERSION } from './types';
 import type {
   CategoryScore,
@@ -525,13 +526,15 @@ export function useMeasurements(
   setPinnedCycle: (cycle: number | null) => void,
 ) {
   const { byCycle, cycles } = useMemo(() => indexMeasurements(view.results), [view.results]);
-  const { finished, cycleWindow } = useMemo(() => {
+  const { finished, cycleWindow, webCapacity } = useMemo(() => {
     const latestIndex = Math.max(0, cycles.length - 2);
     const pinnedIndex = pinnedCycle === null ? -1 : cycles.indexOf(pinnedCycle);
     const index = pinnedIndex < 0 ? latestIndex : pinnedIndex;
     const rows = new Map<string, MetricRow>();
+    const webCapacity: CycleCapacity[] = [];
     for (const cycle of cycles.slice(index, index + 2)) {
       for (const result of byCycle.get(cycle)!) {
+        if (result.web_capacity) webCapacity.push({ cycle, web: result.web_capacity });
         for (const metric of result.metrics) {
           const row = { ...metric, module: result.module.id, cycle };
           rows.set(metricId(row), row);
@@ -542,7 +545,7 @@ export function useMeasurements(
       first: cycles[index]!, second: cycles[index + 1]!, index, latestIndex,
       select: next => setPinnedCycle(next === latestIndex ? null : cycles[next] ?? null),
     } : undefined;
-    return { finished: [...rows.values()], cycleWindow };
+    return { finished: [...rows.values()], cycleWindow, webCapacity };
   }, [byCycle, cycles, pinnedCycle, setPinnedCycle]);
 
   // Samples have no cycle on the wire. Keep them visible while browsing,
@@ -552,5 +555,5 @@ export function useMeasurements(
       a.module.localeCompare(b.module) || a.key.localeCompare(b.key) || (a.cycle ?? Infinity) - (b.cycle ?? Infinity),
     ), [view.liveMetrics, finished]);
 
-  return { metrics, cycleWindow };
+  return { metrics, cycleWindow, webCapacity };
 }

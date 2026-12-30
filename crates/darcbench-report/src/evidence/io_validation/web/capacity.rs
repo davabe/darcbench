@@ -90,7 +90,10 @@ impl WebCapacityShape {
     }
 }
 
-pub(crate) fn capacity_diagnostics(module: &ModuleResult) -> Option<WebCapacity> {
+/// Aggregate timed loopback windows from a Web 2.2.0 result. This projection
+/// assumes its caller has verified the bundle and measurement evidence.
+/// Older contracts lack the window data for attribution.
+pub fn capacity_diagnostics(module: &ModuleResult) -> Option<WebCapacity> {
     if module.module.id.as_str() != "web.static" || module.module.version != "2.2.0" {
         return None;
     }

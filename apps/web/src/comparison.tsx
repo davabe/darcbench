@@ -42,6 +42,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError, AUTH_HELP } from './api';
 import type { ComparedRun, MetricDelta, RunComparison, RunListEntry, RunState, WebOffer } from './types';
 import { formatMeasurements } from './format';
+import { LoopbackNote } from './webCapacity';
 
 /**
  * Run states that can appear in the picker.
@@ -360,6 +361,7 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
         <TotalChangeTile comparison={comparison} />
       </div>
 
+      {comparison.metrics.some(m => m.module === 'web.static') && <LoopbackNote />}
       <WebLatencyOffers comparison={comparison} />
 
       <p className="muted">

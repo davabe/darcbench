@@ -6,9 +6,10 @@ mod cache;
 mod calibration;
 pub(crate) use calibration::calibration_floor_ms;
 use calibration::{confirmed_batch, confirmed_kernel};
-pub(crate) use io_validation::web::{capacity_diagnostics, unresolved_web_latencies};
+pub(crate) use io_validation::web::unresolved_web_latencies;
 pub use io_validation::web::{
-    latency_diagnostics, WebCapacity, WebCapacityShape, WebLatency, WebTail, WebWindow,
+    capacity_diagnostics, latency_diagnostics, WebCapacity, WebCapacityShape, WebLatency, WebTail,
+    WebWindow,
 };
 mod deployment;
 mod kernel_stream;

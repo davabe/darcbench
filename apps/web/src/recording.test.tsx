@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { cycleResult } from './measurements';
 import type { SavedReview } from './review';
+import type { WebCapacity } from './webCapacity';
 import { FakeEventSource } from './test/eventSource';
 import { moduleCompleted, runCompleted, runCreated, telemetry } from './test/events';
 
@@ -51,6 +52,27 @@ afterEach(() => {
   window.history.replaceState({}, '', '/');
 });
 
+function savedWeb() {
+  const data = saved();
+  const work = data.results[2]!;
+  work.module = { id: 'web.static', version: '2.2.0' };
+  work.metrics[0]!.key = 'throughput.large';
+  work.metrics[0]!.unit = 'MiB/s';
+  const sizes = [
+    ['requests.small_keepalive', 1024], ['connections.plaintext', 1024], ['connections.tls', 1024],
+    ['throughput.medium', 65_536], ['throughput.large', 1_048_576],
+  ] as const;
+  const web: WebCapacity = {
+    connections: 8,
+    shapes: sizes.map(([key, bytes]) => ({
+      key, object_bytes: bytes, repetitions: 7, completed: 1000, errors: 0, empty_windows: 0,
+      body_bytes: 1000 * bytes, cpu_windows: 7, process_cpu_pct: 300, cpu_us_per_success: 123.5,
+    })),
+  };
+  work.web_capacity = web;
+  return { data, web };
+}
+
 describe('saved recording', () => {
   it('uses only the cookie and publishes the checked projection at once', async () => {
     let finish!: (v: Response) => void;
@@ -74,6 +96,7 @@ describe('saved recording', () => {
     expect(screen.getByText(/Limited comparison coverage/)).toBeTruthy();
     expect(screen.getByText('Recorded telemetry')).toBeTruthy();
     expect(screen.getByText('Cycle drift')).toBeTruthy();
+    expect(screen.queryByText(/Local HTTP traffic/)).toBeNull();
     expect(screen.queryByText(/Live values/)).toBeNull();
     expect(screen.getByRole('slider').getAttribute('aria-valuetext')).toBe('Cycles 2 and 3');
     fireEvent.click(screen.getByText('Older'));
@@ -81,6 +104,48 @@ describe('saved recording', () => {
     expect(request).toHaveBeenCalledTimes(2);
     expect(FakeEventSource.instances).toHaveLength(0);
   });
+
+  it('keeps process CPU and transfer counts with their original cycle', async () => {
+    const { data, web } = savedWeb();
+    Object.assign(web.shapes[0]!, { errors: 1, cpu_us_per_success: null });
+    Object.assign(web.shapes[1]!, { cpu_windows: 6, process_cpu_pct: null, cpu_us_per_success: null });
+    request.mockResolvedValue(response(data));
+    render(<App />);
+    const summary = await screen.findByText(/HTTP work per response/);
+    expect(summary.textContent).toMatch(/Cycle 2 .*8 connections/);
+    expect(screen.getByText(/Local HTTP traffic/)).toBeTruthy();
+    fireEvent.click(summary);
+    const costs = screen.getByRole('region', { name: 'HTTP capacity in cycle 2' });
+    expect(costs.textContent).toContain('6/7');
+    expect(costs.textContent).toContain('1000.00');
+    expect(costs.textContent).toContain('123.50');
+    expect(costs.textContent?.match(/Unavailable/g)).toHaveLength(3);
+    fireEvent.click(screen.getByText('Older'));
+    expect(screen.getByText(/HTTP work per response/)).toBeTruthy();
+    fireEvent.click(screen.getByText('Older'));
+    expect(screen.queryByText(/HTTP work per response/)).toBeNull();
+    expect(screen.queryByText(/Local HTTP traffic/)).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['errors', 'clock', 'bytes', 'repeat', 'negative', 'version'] as const)(
+    'rejects inconsistent web capacity (%s)', async issue => {
+      const { data, web } = savedWeb();
+      const shape = web.shapes[0]!;
+      switch (issue) {
+        case 'errors': shape.errors++; break;
+        case 'clock': shape.cpu_windows--; break;
+        case 'bytes': shape.body_bytes++; break;
+        case 'repeat': web.shapes[1] = shape; break;
+        case 'negative': shape.cpu_us_per_success = -1; break;
+        case 'version': data.results[2]!.module.version = '2.1.0'; break;
+      }
+      request.mockResolvedValue(response(data));
+      render(<App />);
+      expect((await screen.findByRole('alert')).textContent).toMatch(/Recording unavailable/);
+      expect(screen.queryByText(/HTTP work per response/)).toBeNull();
+    },
+  );
 
   it.each(['failed', 'cancelled'] as const)('shows %s without manufacturing measurements', async state => {
     request.mockResolvedValue(response(saved(state)));
