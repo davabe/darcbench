@@ -567,8 +567,36 @@ pub(crate) enum RunError {
     InvalidPlan { code: &'static str, message: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    CommitSpace(#[from] crate::evidence_cost::CommitSpace),
     #[error("{0}")]
     Internal(String),
+}
+
+impl RunError {
+    /// Keep the earlier reason (a guard or refusal) separate from the
+    /// publication failure. Do not copy raw I/O errors into a shared bundle.
+    fn publication_failure(&self, previous: Option<&str>) -> String {
+        let mut message = String::from("The signed run artifacts could not be saved.");
+        match self {
+            Self::CommitSpace(limit) => message.push_str(&format!(" {limit}")),
+            Self::Io(error) => match error.kind() {
+                std::io::ErrorKind::StorageFull => {
+                    message.push_str(" The results filesystem ran out of space.");
+                }
+                std::io::ErrorKind::QuotaExceeded => {
+                    message.push_str(" The results filesystem quota was exceeded.");
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if let Some(reason) = previous {
+            message.push(' ');
+            message.push_str(reason);
+        }
+        message
+    }
 }
 
 /// A named preset expands before any event or signed record is produced.
@@ -1585,6 +1613,10 @@ impl RunManager {
         saved.len() == now.len() && saved.modified().ok() == now.modified().ok()
     }
 
+    pub(crate) fn is_published(&self, run: &RunHandle) -> bool {
+        run.published.get().is_some() && self.visible(run)
+    }
+
     pub(crate) fn bundle_metadata(&self, id: &RunId) -> Option<std::fs::Metadata> {
         let root = self.state_dir.join("runs");
         crate::config::validate_directory(&root, true).ok()?;
@@ -1935,6 +1967,11 @@ impl RunManager {
                 );
             }
         }
+        if !passed {
+            if let Ok(mut reason) = handle.stopped_because.write() {
+                reason.get_or_insert_with(|| crate::preflight::refusal_reason(&preflight));
+            }
+        }
         handle.emit(Event::PreflightCompleted(preflight));
 
         if !passed {
@@ -2038,7 +2075,7 @@ impl RunManager {
                     darcbench_inventory::platform::available_memory_now(),
                     crate::evidence_cost::ResultsSpace::at(&results),
                 ) {
-                    handle.stop_with_reason(reason);
+                    handle.stop_with_reason(&reason);
                     break;
                 }
             }
@@ -2602,7 +2639,7 @@ impl RunManager {
                 // original run succeeded or announcing a nonexistent report.
                 bundle.run.state = RunState::Failed;
                 bundle.run.stopped_because =
-                    Some("The signed run artifacts could not be saved.".into());
+                    Some(error.publication_failure(bundle.run.stopped_because.as_deref()));
                 bundle.signature = None;
                 bundle.verdict = validate_bundle(&bundle, false).verdict;
                 let failed = Self::completed(&bundle, event_count);
@@ -3358,6 +3395,35 @@ mod tests {
     }
 
     #[test]
+    fn publication_failures_expose_only_known_capacity_reasons_and_keep_prior_stops() {
+        use std::io::{Error, ErrorKind};
+
+        for (kind, expected) in [
+            (ErrorKind::StorageFull, "ran out of space"),
+            (ErrorKind::QuotaExceeded, "quota was exceeded"),
+            (ErrorKind::PermissionDenied, "could not be saved"),
+        ] {
+            let reason = RunError::Io(Error::new(kind, "/private/name"))
+                .publication_failure(Some("Thermal guard."));
+            assert!(reason.contains(expected) && reason.ends_with("Thermal guard."));
+            assert!(!reason.contains("/private"));
+        }
+        assert_eq!(
+            RunError::Internal("private input".into()).publication_failure(None),
+            "The signed run artifacts could not be saved."
+        );
+        let limit = crate::evidence_cost::ResultsSpace {
+            free: Some(crate::preflight::MIN_FREE_BYTES),
+            memory_backed: false,
+        }
+        .check_commit(1, 1, 1, 0)
+        .unwrap_err();
+        let reason = RunError::from(limit).publication_failure(None);
+        assert!(reason.contains("Results filesystem"));
+        assert!(reason.contains("Free 2 MiB more"));
+    }
+
+    #[test]
     fn later_cycles_stop_on_lost_headroom_without_resizing_the_workload() {
         assert_eq!(memory_planning_bytes(128 << 20, 0), 120 << 20);
         assert_eq!(memory_planning_bytes(1 << 30, 0), 960 << 20);
@@ -3482,6 +3548,7 @@ mod tests {
         let handle = rejected_run_with_delivery(&manager, EventDelivery::LogOnly).await;
         assert_eq!(handle.state(), RunState::Failed);
         assert!(handle.published.get().is_none());
+        assert!(!manager.is_published(&handle));
         assert_eq!(std::fs::read(runs).unwrap(), b"sentinel");
         let bundle = handle.bundle().unwrap();
         bundle.verify_signature().unwrap();
@@ -3516,6 +3583,7 @@ mod tests {
         assert_eq!(live.signature, saved.signature);
         assert_eq!(handle.state(), saved.run.state);
         assert!(handle.summary().durability_unconfirmed);
+        assert!(manager.is_published(&handle));
         assert_eq!(
             serde_json::to_value(handle.summary()).unwrap()["durability_unconfirmed"],
             true

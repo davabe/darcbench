@@ -917,6 +917,27 @@ async fn supervise<T>(
     result
 }
 
+/// The CLI can be the last reader of a failed publication. Show the local
+/// diagnosis even when no report exists. Keep partial scores in the evidence.
+fn write_run_outcome(out: &mut impl Write, bundle: &darcbench_report::Bundle) -> io::Result<()> {
+    writeln!(out, "  run          {}", bundle.run.run_id)?;
+    writeln!(out, "  state        {:?}", bundle.run.state)?;
+    writeln!(out, "  verdict      {:?}", bundle.verdict.state)?;
+    if let Some(reason) = &bundle.run.stopped_because {
+        writeln!(
+            out,
+            "  reason       {}",
+            reason.replace(char::is_control, " ")
+        )?;
+    }
+    if bundle.run.state != RunState::Completed
+        || bundle.verdict.state == darcbench_protocol::ResultState::Invalid
+    {
+        return writeln!(out, "  Scores withheld for an incomplete or invalid run.");
+    }
+    write_score_summary(out, &bundle.scores)
+}
+
 fn write_score_summary(
     out: &mut impl Write,
     scores: &darcbench_scoring::ScoreCard,
@@ -969,6 +990,35 @@ fn write_json_line(
     }
     out.write_all(b"\n")?;
     out.flush()
+}
+
+/// Attempt both outputs independently. If publication and the optional
+/// export both fail, stdout can be the only copy of the signed diagnosis.
+fn emit_run(
+    mut out: impl Write,
+    bundle: &darcbench_report::Bundle,
+    export: Option<artifacts::Export<'_>>,
+    json: bool,
+    style: &Style,
+    published: Option<&std::path::Path>,
+) -> Result<()> {
+    let extra = export.map(|file| file.write_json(bundle)).transpose();
+    if json {
+        write_json_line(out, bundle, false)?;
+    } else {
+        writeln!(out)?;
+        write_run_outcome(&mut out, bundle)?;
+        if let Some(dir) = published {
+            writeln!(out)?;
+            writeln!(
+                out,
+                "  {}",
+                style.dim(&format!("Artifacts: {}/", dir.display()))
+            )?;
+        }
+    }
+    extra.context("could not write the additional --output file")?;
+    Ok(())
 }
 
 async fn run(
@@ -1038,34 +1088,16 @@ async fn run(
         .bundle()
         .ok_or_else(|| anyhow::anyhow!("the run finished without producing a bundle"))?;
 
-    if let Some(export) = export {
-        export
-            .write_json(bundle)
-            .context("could not write the additional --output file")?;
-    }
-
-    let mut out = io::stdout();
-    if cli.json {
-        write_json_line(out.lock(), bundle, false)?;
-    } else {
-        writeln!(out)?;
-        writeln!(out, "  run          {}", handle.id)?;
-        writeln!(out, "  state        {:?}", handle.state())?;
-        writeln!(out, "  verdict      {:?}", bundle.verdict.state)?;
-        write_score_summary(&mut out, &bundle.scores)?;
-        if manager.run_dir(&handle.id).join("bundle.json").is_file() {
-            writeln!(out)?;
-            writeln!(
-                out,
-                "  {}",
-                style.dim(&format!(
-                    "Artifacts: {}/runs/{}/",
-                    state_dir.display(),
-                    handle.id
-                ))
-            )?;
-        }
-    }
+    let published =
+        (!cli.json && manager.is_published(&handle)).then(|| manager.run_dir(&handle.id));
+    emit_run(
+        io::stdout().lock(),
+        bundle,
+        export,
+        cli.json,
+        style,
+        published.as_deref(),
+    )?;
     if require_all && cli.json && handle.state() == RunState::Failed && bundle.modules.is_empty() {
         noteln!("darcbench: no workloads completed. See the run events or use doctor --require-all --json with the same plan for diagnostics.");
     }
@@ -2162,6 +2194,69 @@ mod tests {
             even_later
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_late_export_failure_preserves_the_json_or_plain_terminal_result() {
+        let bundle: darcbench_report::Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        let root =
+            std::env::temp_dir().join(darcbench_protocol::RunId::try_new().unwrap().as_str());
+        config::create_private_directory(&root).unwrap();
+        for json in [false, true] {
+            let path = root.join(format!("extra-{json}.json"));
+            let export = artifacts::Export::plan(&root.join("state"), &path).unwrap();
+            std::fs::write(&path, b"occupied").unwrap();
+            let mut out = Vec::new();
+            let err = emit_run(
+                &mut out,
+                &bundle,
+                Some(export),
+                json,
+                &Style::new(false),
+                None,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("--output"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"occupied");
+            if json {
+                let mut expected = Vec::new();
+                write_json_line(&mut expected, &bundle, false).unwrap();
+                assert_eq!(out, expected);
+            } else {
+                let text = String::from_utf8(out).unwrap();
+                assert!(text.contains(bundle.run.run_id.as_str()));
+                assert!(!text.contains("Artifacts:"));
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn run_output_keeps_the_reason_but_suppresses_unusable_scores() {
+        let mut bundle: darcbench_report::Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        let render = |bundle: &darcbench_report::Bundle| {
+            let mut out = Vec::new();
+            write_run_outcome(&mut out, bundle).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(render(&bundle).contains("Provisional scores"));
+        bundle.run.stopped_because = Some("Failed to save.\n\x1b[2J".into());
+        for state in [RunState::Cancelled, RunState::Failed, RunState::Completed] {
+            bundle.run.state = state;
+            if state == RunState::Completed {
+                bundle.verdict.state = darcbench_protocol::ResultState::Invalid;
+            }
+            let text = render(&bundle);
+            assert!(text.contains("Failed to save.  [2J"));
+            assert!(text.contains("Scores withheld"));
+            assert!(!text.contains("total ") && !text.contains("Provisional"));
+        }
     }
 
     #[test]

@@ -621,10 +621,23 @@ impl Plan {
     pub fn fits_in(self, free_bytes: Option<u64>) -> bool {
         fits_space(self.fixture_bytes, free_bytes)
     }
+
+    /// Minimum free space for this fixture, including both safety rules.
+    pub fn minimum_free_bytes(self) -> u128 {
+        minimum_free_bytes(self.fixture_bytes)
+    }
+}
+
+fn minimum_free_bytes(bytes: u64) -> u128 {
+    if bytes == 0 {
+        return 0;
+    }
+    let bytes = u128::from(bytes);
+    (bytes * u128::from(FREE_SPACE_DIVISOR)).max(bytes + u128::from(FREE_MARGIN))
 }
 
 fn fits_space(bytes: u64, free: Option<u64>) -> bool {
-    free.is_some_and(|n| bytes <= n / FREE_SPACE_DIVISOR && bytes <= n.saturating_sub(FREE_MARGIN))
+    free.is_some_and(|n| u128::from(n) >= minimum_free_bytes(bytes))
 }
 
 fn peak_memory_bytes(fixture_bytes: u64, memory_backed: bool) -> u64 {
@@ -1706,6 +1719,39 @@ mod tests {
     }
 
     // --- sizing ------------------------------------------------------------
+
+    #[test]
+    fn minimum_free_space_matches_share_and_reserve_even_at_exact_boundaries() {
+        for bytes in [
+            0,
+            1,
+            MIN_FIXTURE_BYTES,
+            PREFERRED_FIXTURE_BYTES,
+            u64::MAX / 8,
+            u64::MAX,
+        ] {
+            let plan = Plan {
+                fixture_bytes: bytes,
+                constrained: false,
+            };
+            let needed = plan.minimum_free_bytes();
+            for space in [
+                0,
+                1,
+                u128::from(u64::MAX),
+                needed.saturating_sub(1),
+                needed,
+                needed + 1,
+            ] {
+                if let Ok(free) = u64::try_from(space) {
+                    let expected = bytes <= free / FREE_SPACE_DIVISOR
+                        && bytes <= free.saturating_sub(FREE_MARGIN);
+                    assert_eq!(plan.fits_in(Some(free)), expected);
+                }
+            }
+            assert!(!plan.fits_in(None));
+        }
+    }
 
     #[test]
     fn unknown_free_space_is_treated_as_constrained_not_unlimited() {

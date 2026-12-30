@@ -175,8 +175,16 @@ existing run. Interrupted writes can leave a staging directory. Inspect
 unexpected files before attempting removal. A separately requested
 `run --output` writes an additional bundle in an existing directory outside
 agent state. The agent resolves the parent before the run and holds it
-open until export. Only a new private file can be created. A failed
-export leaves the original run in the managed history.
+open until export. Only a new private file can be created. A late write
+failure can leave an incomplete export. It returns exit 1 and preserves
+the primary terminal or JSON output and any committed run in history.
+
+When publication fails before the rename, the agent signs a failed,
+invalid result for the caller. The optional `run.stopped_because` field
+retains the publication failure and any earlier stop reason. Capacity
+diagnostics use aggregate figures. Raw I/O errors stay out of the bundle.
+This result has no committed directory. A partial staging directory
+may still exist and is reported by `status`.
 
 ## Local index and API
 

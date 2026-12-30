@@ -11,7 +11,7 @@
 //! Nothing here is advisory-only: a [`PreflightFinding`] with `blocking = true`
 //! stops the run. `--force` can override a *warning*, never a blocker.
 
-use crate::evidence_cost::{pass_count, EvidencePlan, ResultsSpace};
+use crate::evidence_cost::{pass_count, space_detail, EvidencePlan, ResultsSpace};
 use darcbench_inventory::software::{ProductionLikelihood, LISTENER_FIELD};
 use darcbench_inventory::telemetry::CpuThermals;
 use darcbench_inventory::{cpu::CpuQuota, platform::Scope, Inventory};
@@ -103,31 +103,44 @@ fn check_space(
         findings.push(PreflightFinding {
             check: "storage.free_space".into(),
             severity: Severity::Error,
-            message: "Cannot confirm the required 2 GiB reserve for agent state.".into(),
+            message: format!(
+                "Cannot confirm the 2 GiB reserve for agent state. {}",
+                space_detail(state_free, u128::from(MIN_FREE_BYTES))
+            ),
             blocking: true,
         });
     }
-    if results_free.is_none_or(|bytes| bytes < MIN_FREE_BYTES.saturating_add(output_bytes)) {
+    let results_required = u128::from(MIN_FREE_BYTES) + u128::from(output_bytes);
+    if results_free.is_none_or(|bytes| u128::from(bytes) < results_required) {
         findings.push(PreflightFinding {
             check: "storage.results_space".into(),
             severity: Severity::Error,
-            message: format!("Cannot confirm a 2 GiB reserve plus {} MiB for retained evidence on the results filesystem.",output_bytes.div_ceil(1<<20)),
+            message: format!(
+                "Cannot confirm the 2 GiB reserve plus {} MiB for evidence on the results filesystem. {}",
+                output_bytes.div_ceil(1 << 20),
+                space_detail(results_free, results_required)
+            ),
             blocking: true,
         });
     }
     if scratch_required == 0 {
         return;
     }
-    let reserve = scratch_required.saturating_add(MIN_FREE_BYTES);
-    if scratch_free.is_none_or(|bytes| bytes < reserve)
-        || storage.is_some_and(|plan| !plan.fits_in(scratch_free))
-    {
+    let reserve = (u128::from(scratch_required) + u128::from(MIN_FREE_BYTES))
+        .max(storage.map_or(0, storage_mixed::Plan::minimum_free_bytes));
+    if scratch_free.is_none_or(|bytes| u128::from(bytes) < reserve) {
+        let share = if storage.is_some() {
+            " The storage fixture may use at most one eighth of free space."
+        } else {
+            ""
+        };
         findings.push(PreflightFinding {
             check: "storage.scratch_space".into(),
             severity: Severity::Error,
             message: format!(
-                "Cannot confirm {} MiB for the selected workloads plus a 2 GiB reserve on the scratch filesystem. The storage fixture also requires at most one eighth of free space.",
-                scratch_required.div_ceil(1 << 20)
+                "Cannot confirm {} MiB for the selected workloads plus a 2 GiB reserve on the scratch filesystem.{share} {}",
+                scratch_required.div_ceil(1 << 20),
+                space_detail(scratch_free, reserve)
             ),
             blocking: true,
         });
@@ -765,6 +778,24 @@ fn check(input: &PreflightInput<'_>, results: ResultsSpace) -> PreflightComplete
     }
 }
 
+/// A refused run can outlive its event log, for example when the CLI can
+/// only write a bundle to stdout. Include check IDs, never probe output.
+pub(crate) fn refusal_reason(result: &PreflightCompleted) -> String {
+    let mut blocked = Vec::new();
+    for finding in result.findings.iter().filter(|f| f.blocking) {
+        let check = finding.check.as_str();
+        if !blocked.contains(&check) {
+            blocked.push(check);
+        }
+    }
+    let why = if blocked.is_empty() {
+        "production risk warnings".to_owned()
+    } else {
+        blocked.join(", ")
+    };
+    format!("Preflight blocked the run ({why}). Use doctor with the same plan for details.")
+}
+
 fn idle_host(software: &darcbench_inventory::software::SoftwareInfo, incomplete: bool) -> bool {
     !incomplete
         && software.production_likelihood == ProductionLikelihood::Unlikely
@@ -1354,6 +1385,54 @@ mod tests {
             assert!(!short.findings.iter().any(|f| f.check == code));
             assert!(day.findings.iter().any(|f| f.check == code && !f.blocking));
         }
+    }
+
+    #[test]
+    fn refusal_names_each_blocking_check_once_without_copying_probe_text() {
+        let registry = Registry::builtin();
+        let inv = quiet_inventory();
+        let dir = std::env::temp_dir();
+        let mut result = run(&input(&inv, &registry, &[], &dir, &quick_params(&dir)));
+        result.findings.clear();
+        assert!(refusal_reason(&result).contains("production risk"));
+        for (id, blocking) in [("a", true), ("b", false), ("a", true), ("c", true)] {
+            result.findings.push(PreflightFinding {
+                check: id.into(),
+                severity: Severity::Error,
+                message: "/private/probe".into(),
+                blocking,
+            });
+        }
+        let reason = refusal_reason(&result);
+        assert!(reason.contains("(a, c)") && !reason.contains("private"));
+    }
+
+    #[test]
+    fn scratch_message_accounts_for_both_space_limits_when_storage_is_selected() {
+        let gib = 1 << 30;
+        let check = |storage| {
+            let mut findings = Vec::new();
+            check_space(
+                &mut findings,
+                Some(4 * gib),
+                Some(4 * gib),
+                gib,
+                Some(2 * gib),
+                gib,
+                storage,
+            );
+            assert_eq!(findings.len(), 1);
+            findings.remove(0).message
+        };
+        let ordinary = check(None);
+        assert!(ordinary.contains("Required 3072 MiB") && !ordinary.contains("eighth"));
+        let plan = storage_mixed::Plan {
+            fixture_bytes: gib,
+            constrained: true,
+        };
+        let storage = check(Some(plan));
+        assert!(storage.contains("Required 8192 MiB") && storage.contains("one eighth"));
+        assert!(storage.contains("Free 6144 MiB more"));
     }
 
     #[test]

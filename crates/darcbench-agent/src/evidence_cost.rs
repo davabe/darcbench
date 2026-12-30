@@ -17,6 +17,30 @@ use std::time::Duration;
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
 
+/// Keep the extra space actionable even at a one-byte boundary. Rounding
+/// each operand first would overstate the deficit by up to a whole MiB.
+pub(crate) fn space_detail(free: Option<u64>, required: u128) -> String {
+    let mib = u128::from(MIB);
+    let need = required.div_ceil(mib);
+    match free {
+        Some(free) => {
+            let extra = required.saturating_sub(u128::from(free)).div_ceil(mib);
+            format!(
+                "Required {need} MiB, available {} whole MiB. Free {extra} MiB more. \
+                 Required and additional space are rounded up.",
+                free / MIB
+            )
+        }
+        None => format!("Required {need} MiB (rounded up). Free space could not be determined."),
+    }
+}
+
+/// Only explanations generated from local capacity counters can enter the
+/// signed failure record. Operating-system errors may contain private paths.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct CommitSpace(String);
+
 pub(crate) fn pass_count(target: Duration, seconds: u64) -> u64 {
     target
         .as_secs()
@@ -76,26 +100,27 @@ impl ResultsSpace {
         html: u64,
         events: u64,
         live_memory: u64,
-    ) -> std::io::Result<()> {
+    ) -> Result<(), CommitSpace> {
         // Keep an allowance for terminal events, metadata and small buffers.
         let output = pretty
             .saturating_add(html)
             .saturating_add(events)
             .saturating_add(MIB);
-        if self
-            .free
-            .is_none_or(|free| free.saturating_sub(crate::preflight::MIN_FREE_BYTES) < output)
-        {
-            return Err(std::io::Error::other(
-                "cannot confirm space to commit the run and preserve the results reserve",
-            ));
+        let required = u128::from(crate::preflight::MIN_FREE_BYTES) + u128::from(output);
+        if self.free.is_none_or(|free| u128::from(free) < required) {
+            return Err(CommitSpace(format!(
+                "Results filesystem including the 2 GiB reserve. {}",
+                space_detail(self.free, required)
+            )));
         }
-        if self.resident_bytes(output) as f64
-            > live_memory as f64 * darcbench_modules::MEMORY_BLOCK_SHARE
-        {
-            return Err(std::io::Error::other(
-                "insufficient memory to commit the run on the results filesystem",
-            ));
+        let budget = live_memory as f64 * darcbench_modules::MEMORY_BLOCK_SHARE;
+        if self.resident_bytes(output) as f64 > budget {
+            return Err(CommitSpace(format!(
+                "The results filesystem is treated as memory-backed. Writing the evidence \
+                 requires {} MiB (rounded up). The live memory budget allows {} whole MiB.",
+                output.div_ceil(MIB),
+                budget as u64 / MIB
+            )));
         }
         Ok(())
     }
@@ -231,7 +256,7 @@ impl EvidencePlan {
         initial_memory: u64,
         live_memory: u64,
         results: ResultsSpace,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), String> {
         let completed = u64::from(completed);
         let current = self.cost(completed, elapsed.as_secs());
         let mut next = self.cost(
@@ -248,7 +273,7 @@ impl EvidencePlan {
                 || bytes as f64 > available as f64 * darcbench_modules::MEMORY_BLOCK_SHARE
         };
         if exceeds(total, initial_memory) {
-            return Err("Another cycle would exceed the initial memory budget for work and retained evidence.");
+            return Err("Another cycle would exceed the initial memory budget for work and retained evidence.".into());
         }
         // Work and finalisation run sequentially. Keep space for the larger
         // of the two and the additional evidence from this pass.
@@ -258,7 +283,7 @@ impl EvidencePlan {
         if self.memory_workload_bytes
             > memory_bandwidth::buffer_budget_bytes(live_memory.saturating_sub(growth))
         {
-            return Err("Another cycle would exceed the 25% memory workload budget after allowing for evidence growth.");
+            return Err("Another cycle would exceed the 25% memory workload budget after allowing for evidence growth.".into());
         }
         // Previous phases retained typed batches. Their expanded objects
         // will coexist with the report at commit. Budget for that headroom
@@ -269,13 +294,19 @@ impl EvidencePlan {
             .saturating_add(results.resident_bytes(next.output));
         let additional = growth.saturating_add(self.working_bytes.max(commit));
         if exceeds(additional, live_memory) {
-            return Err("Insufficient live memory to run another cycle and save the evidence.");
-        }
-        let required = crate::preflight::MIN_FREE_BYTES.saturating_add(next.output);
-        if results.free.is_none_or(|available| available < required) {
             return Err(
-                "Cannot confirm space for another cycle and the results filesystem reserve.",
+                "Insufficient live memory to run another cycle and save the evidence.".into(),
             );
+        }
+        let required = u128::from(crate::preflight::MIN_FREE_BYTES) + u128::from(next.output);
+        if results
+            .free
+            .is_none_or(|available| u128::from(available) < required)
+        {
+            return Err(format!(
+                "Cannot confirm space for another cycle and the results filesystem reserve. {}",
+                space_detail(results.free, required)
+            ));
         }
         Ok(())
     }
@@ -380,6 +411,18 @@ mod tests {
     }
 
     #[test]
+    fn capacity_message_rounds_the_actual_deficit_and_never_invents_a_reading() {
+        let detail = space_detail(Some(MIB - 1), u128::from(MIB + 1));
+        assert!(detail.contains("Required 2 MiB") && detail.contains("available 0 whole MiB"));
+        assert!(detail.contains("Free 1 MiB more"));
+        let detail = space_detail(None, u128::from(u64::MAX) + 2);
+        assert!(
+            detail.contains("17592186044417 MiB") && detail.contains("could not be determined")
+        );
+        assert!(!detail.contains("more"));
+    }
+
+    #[test]
     fn final_reserve_includes_files_still_in_memory_and_unexpected_growth() {
         let output = 52 * MIB;
         let free = crate::preflight::MIN_FREE_BYTES + output;
@@ -395,8 +438,9 @@ mod tests {
             space.check_commit(10 * MIB, MIB, 40 * MIB + extra, live)
         };
         assert!(check(disk, 34 * MIB, 0).is_ok());
-        assert!(check(disk, 34 * MIB, 1).is_err());
-        assert!(check(ram, 34 * MIB, 0).is_err());
+        assert!(check(disk, 34 * MIB, 1).is_err_and(|e| e.to_string().contains("Free 1 MiB more")));
+        assert!(check(ram, 34 * MIB, 0)
+            .is_err_and(|e| e.to_string().contains("memory budget allows 20 whole MiB")));
         assert!(check(ram, 100 * MIB, 0).is_ok());
         assert!(check(ram, 0, 0).is_err());
         assert!(check(ResultsSpace { free: None, ..disk }, 100 * MIB, 0).is_err());

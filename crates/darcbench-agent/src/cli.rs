@@ -270,6 +270,7 @@ pub(crate) enum Command {
 
         /// Write an additional bundle to a new file in an existing directory
         /// outside the managed agent state. Existing paths are refused.
+        /// A late export error returns 1 and keeps the primary output on stdout.
         #[arg(long)]
         output: Option<std::path::PathBuf>,
 

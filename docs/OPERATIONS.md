@@ -177,6 +177,26 @@ dashboard and browser settings.
 
 ### Runs that end early
 
+When preflight refuses a plan, the signed diagnosis lists the blocking
+checks or identifies production risk warnings. Use `doctor` with the same
+plan and agent home to see the findings. Free space is checked separately
+for agent state, results and scratch. Use the additional MiB shown for the
+affected filesystem. It is rounded up from the byte deficit, so subtracting
+the displayed values can give a different answer. If the free space could
+not be read, restore access to the mount before retrying.
+
+The agent checks space again between Endurance cycles and before saving the
+actual files. A late failure to save leaves a failed, invalid run. The CLI
+withholds the scores and prints the reason. A memory-backed results mount
+must fit the live memory budget as well as the filesystem limit.
+
+For a second copy, capture `run --json` in a new private file on a volume
+with room. Preserve stdout even on exit 1. Once a signed bundle exists,
+an error writing a separate `--output` file still leaves the primary JSON
+on stdout. An invalid destination detected before startup produces no run.
+Check `verify`, the verdict and any event log before using a recording.
+A saved copy of the bundle alone cannot replace the event log.
+
 An interrupt, a termination signal and a dropped SSH session all cancel the
 run and still sign what was measured, with an invalid verdict. Use `nohup` or
 a terminal multiplexer to keep a long run going after disconnecting. The agent
