@@ -656,33 +656,55 @@ assert view['conditions']==json.load(open('$STATE/diagnostics.json'))['diagnosti
 assert view['run_id']==root.name and view['events']==log['events']
 assert view['timeline']['ticks']==log['telemetry_ticks']
 pathlib.Path('$STATE/timeline.json').write_text(raw)
+score=['report',root.name,'--score']
+detail=call(score,0)
+assert detail==call(['report','--score'],0) and root.name in detail
+assert 'Uncalibrated' in detail and 'Geometric mean' in detail and 'Weak-link cap' in detail
+assert 'cpu.mixed/integer_sort.multi' in detail and chr(27) not in detail
+assert max(map(len,detail.splitlines())) <= 80
+exact=call(score+['--json'],0)
+assert exact==call(['--json','report','--score'],0)
+report=json.loads(exact)
+assert report['schema']=='darcbench.score-breakdown/1' and report['telemetry_recomputed']
+for k in ('events','run_id','bundle_digest','conditions','profile','local_verdict'):
+    assert view[k]==report[k]
+assert report['breakdown']['scored_cycle']==0 and report['breakdown']['uncalibrated']
+pathlib.Path('$STATE/score.json').write_text(exact)
+for flag in ['--summary','--html','--diagnostics','--timeline']:
+    call(score+[flag],2)
 events=root/'events.ndjson'
 saved=events.with_suffix('.saved')
 events.rename(saved)
 try:
     call(chosen,1)
     call(timeline,1)
+    call(score,1)
     events.symlink_to(saved.name)
     call(chosen,1)
     call(timeline+['--json'],1)
+    call(score+['--json'],1)
     events.unlink()
     events.write_bytes(b'{}\n')
     call(chosen,3)
     call(timeline,3)
     call(timeline+['--json'],3)
+    call(score,3)
+    call(score+['--json'],3)
     call(['report',root.name,'--samples','cpu.mixed/integer_sort.multi','--json'],3)
     call(['report','--summary'],3)
 finally:
     saved.replace(events)
 assert call(chosen,0)==text
 assert call(timeline,0)==series
+assert call(score,0)==detail
 "
 try "timeline agrees with all recorded ticks and signed cycle offsets" \
   python3 -I "$ROOT/scripts/check-timeline.py" "$RUN_DIR" "$STATE/timeline.json"
 try "repetitions and each omitted median match the signed metric" \
   python3 -I "$ROOT/scripts/check-samples.py" "$RUN_DIR" "$STATE/samples.json"
-try "independent score and variation checks agree with Quick" \
-  python3 -IB "$ROOT/scripts/check-score.py" "$RUN_DIR" --diagnostics "$STATE/diagnostics.json"
+try "independent score, ratio, weight and variation checks agree with Quick" \
+  python3 -IB "$ROOT/scripts/check-score.py" "$RUN_DIR" --diagnostics "$STATE/diagnostics.json" \
+  --breakdown "$STATE/score.json"
 pycheck "CPU speedup and sensitivity agree with independent changes to each timed series" "
 import json, math, statistics
 b=json.load(open('$RUN_DIR/bundle.json'))
@@ -1254,12 +1276,14 @@ assert d['evidence']['samples'] > 0, 'a diagnosis must rest on telemetry actuall
 "$BIN" report "$CYCLING_ID" --diagnostics > "$STATE/within.json"
 "$BIN" report "$CYCLING_ID" --summary > "$STATE/within.txt"
 "$BIN" report "$CYCLING_ID" --timeline --json > "$STATE/cycling-timeline.json"
+"$BIN" report "$CYCLING_ID" --score --json > "$STATE/cycling-score.json"
 try "each Endurance timeline window matches its recorded ticks" \
   python3 -I "$ROOT/scripts/check-timeline.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" "$STATE/cycling-timeline.json"
 try "the last measured Endurance cycle has its own repetitions" \
   python3 -I "$ROOT/scripts/check-samples.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" "$STATE/cycling-samples.json" last
 try "independent scoring checks the selected cycle, peaks and retention" \
-  python3 -IB "$ROOT/scripts/check-score.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" --diagnostics "$STATE/within.json"
+  python3 -IB "$ROOT/scripts/check-score.py" "$DARCBENCH_HOME/runs/$CYCLING_ID" --diagnostics "$STATE/within.json" \
+  --breakdown "$STATE/cycling-score.json"
 pycheck "terminal cycle counts and retention match the independent diagnosis" "
 import json
 d=json.load(open('$STATE/within.json'))['diagnostics']

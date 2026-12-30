@@ -157,6 +157,13 @@ cancellation, the original `run` process exits 130 and
 `darcbench report RUN_ID --summary` reports an invalid verdict and exits 3.
 The listener disappears when the run ends. It does not keep SSH alive.
 
+For a completed run, `darcbench report RUN_ID --score --json` reads both
+saved files and reproduces the arithmetic. Require exit 0 before reading
+stdout. Check `local_verdict`, `breakdown.total_is_standard` and
+`breakdown.uncalibrated` separately. A successful read can have
+`breakdown.total` set to null. Use `--cycle` only with `--samples`.
+The scoring model selects its own cycle.
+
 ### Runs that end early
 
 An interrupt, a termination signal and a dropped SSH session all cancel the

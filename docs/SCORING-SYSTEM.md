@@ -118,14 +118,22 @@ requests. Allow space for the decoded JSON in memory.
 
 ```bash
 python3 -IB scripts/check-score.py /path/to/bundle.json
+darcbench report "$RUN_ID" --score --json > score.json
+python3 -IB scripts/check-score.py /path/to/bundle.json --breakdown score.json
 ```
 
 It rebuilds category membership, facets, composites, the stability and
 balance calculations, the weak-link cap and sustained retention. Add
 `--diagnostics FILE` to compare the variation view from `report --diagnostics`
-for the same run. Numeric comparisons use a relative tolerance of
+for the same run. `--breakdown FILE` additionally checks the selected
+cycle, measured ratios, category shares, effective weights, application
+inputs and adjustments. The two checks can run together.
+Numeric comparisons use a relative tolerance of
 10⁻¹¹ or an absolute tolerance of 10⁻¹³ for independent floating-point
-implementations. Check integer counts, flags and membership exactly.
+implementations. The checker compares counts, flags and membership
+exactly. Near ties can change order under independent logarithmic
+summation. After checking all category scores, it requires the cap to
+name the first minimum among the positive-weight categories as emitted.
 An arithmetic match can describe a failed, degraded or uncalibrated run.
 Verify the signature, evidence and event log separately with `darcbench verify`.
 
@@ -183,6 +191,22 @@ the four local categories in Standard. With only Web present its mean weight is
 cannot allocate final points additively. The dashboard updates them as
 categories arrive. A full Standard category count can coexist with failed
 modules, an incomplete Deep plan or a Partial verdict.
+
+In `darcbench.score-breakdown/1`, each metric's `category_share` is
+its reference weight divided by the sum of usable weights in that category.
+Its `mean_weight` is that share times the category's mean weight. A category
+with zero weight can still have a score and within-category shares.
+The `stability.stability_only` list records any eligible CV without a usable
+ratio. `unreferenced` counts all measurements without a usable ratio
+in the scored cycle, including those without an anchor. The count excludes
+failed, skipped and cancelled attempts. The optional unit comes from a
+closed list of known units. An unrecognised unit becomes null.
+
+Each application input has a source, availability and nominal weight.
+Its `mean_weight` is null if that input is absent or the application is
+withheld. Historical models can have partial category coverage. The
+current model requires all named modules. The breakdown is a derived
+local report. It leaves the signed card, wire formats and model unchanged.
 
 ### 2.3 Stability and the weak-link cap
 

@@ -214,11 +214,14 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             html,
             diagnostics,
             summary,
+            score,
             timeline,
             samples,
             cycle,
         }) => {
-            if let Some(selection) = samples {
+            if score {
+                summary::report(&state_dir, run_id, summary::View::Score { json: cli.json })
+            } else if let Some(selection) = samples {
                 summary::report(
                     &state_dir,
                     run_id,

@@ -63,6 +63,98 @@ class ScoreTests(unittest.TestCase):
                 self.assertEqual(len(result["facets"]), 2)
                 self.assertEqual(result["efficiency_score"] is None, version == CURRENT)
 
+    def test_breakdown_keeps_geometric_weights_and_stability_only_observations(self):
+        for version in audit["MODELS"]:
+            with self.subTest(model=version):
+                b = measurements(version, cv=0.05)
+                cpu = module(b, "cpu.mixed")
+                cpu["metrics"][0]["value"] = 0
+                cpu["metrics"][1]["unit"] = "unknown"
+                cpu["metrics"][2]["unit"] = "MiB/s"
+                ratio(b, "storage.mixed", 0.01)
+                card, diag = calculate(b)
+                b["scores"] = card
+                detail = audit["trace"](b, card)
+                check(b, dict(variation=diag), detail)
+                self.assertEqual(detail["unreferenced"], 1)
+                self.assertEqual(len(detail["stability"]["stability_only"]), 1)
+                self.assertEqual(detail["cap"]["category"], "storage")
+                self.assertTrue(detail["cap"]["applied"])
+                self.assertAlmostEqual(detail["total"], 40)
+                groups = detail["categories"]
+                self.assertAlmostEqual(sum(x["mean_weight"] for x in groups), 1)
+                for group in groups:
+                    self.assertAlmostEqual(sum(x["category_share"] for x in group["metrics"]), 1)
+                    self.assertAlmostEqual(sum(x["mean_weight"] for x in group["metrics"]),
+                                           group["mean_weight"])
+                    if group["category"] == "network":
+                        self.assertEqual(group["mean_weight"] == 0, version == CURRENT)
+                metric = {m["key"]: m for g in groups for m in g["metrics"]}
+                self.assertIsNone(metric["cpu.mixed/" + cpu["metrics"][1]["key"]]["unit"])
+                self.assertEqual(metric["cpu.mixed/" + cpu["metrics"][2]["key"]]["unit"], "MiB/s")
+                for obj, field in [
+                    (detail, "scored_cycle"), (detail["cap"], "category"),
+                    (detail["stability"], "cv_count"), (groups[0], "mean_weight"),
+                    (groups[0]["metrics"][0], "ratio"), (groups[0]["metrics"][0], "category_share"),
+                    (detail["applications"][0]["inputs"][0], "availability"),
+                ]:
+                    previous = obj[field]
+                    obj[field] = True
+                    with self.assertRaises(Mismatch):
+                        check(b, None, detail)
+                    obj[field] = previous
+                check(b, None, detail)
+
+    def test_cap_names_the_first_minimum_even_for_a_near_tie(self):
+        b = measurements()
+        b["scores"] = calculate(b)[0]
+        d = audit["trace"](b, b["scores"])
+        first, second = d["categories"][:2]
+        self.assertEqual(first["score"], second["score"])
+        check(b, None, d)
+        d["cap"]["category"] = second["category"]
+        with self.assertRaises(Mismatch):
+            check(b, None, d)
+        second["score"] -= 1e-12
+        with self.assertRaises(Mismatch):
+            check(b, None, d)
+        d["cap"]["score"] = second["score"]
+        d["cap"]["limit"] = d["cap"]["score"] * d["cap"]["factor"]
+        check(b, None, d)
+        d["cap"]["category"] = first["category"]
+        with self.assertRaises(Mismatch):
+            check(b, None, d)
+
+    def test_withheld_composite_carries_no_effective_weight(self):
+        b = measurements()
+        module(b, "wordpress.site")["status"] = "degraded"
+        b["scores"] = calculate(b)[0]
+        d = audit["trace"](b, b["scores"])
+        app = next(a for a in d["applications"] if a["key"] == "wordpress_hosting")
+        self.assertIsNone(app["score"])
+        self.assertTrue(all(x["mean_weight"] is None for x in app["inputs"]))
+        component = next(x for x in app["inputs"] if x["source"] == "wordpress.site")
+        self.assertEqual(component["availability"], "degraded")
+        self.assertIsNone(component["ratio"])
+
+    def test_breakdown_requires_its_own_run_and_supported_schema(self):
+        b = measurements()
+        b["run"].update(run_id="sample", state="completed")
+        b["scores"] = calculate(b)[0]
+        result = dict(schema="darcbench.score-breakdown/1", **b["run"],
+                      breakdown=audit["trace"](b, b["scores"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bundle.json").write_text(json.dumps(b))
+            path = root / "view.json"
+            for update in [{}, dict(schema="other"), dict(run_id="wrong"), dict(profile="quick"),
+                           dict(state="failed"), dict(breakdown=None), dict(breakdown={})]:
+                path.write_text(json.dumps({**result, **update}))
+                p = subprocess.run([sys.executable, "-IB", PROGRAM, root, "--breakdown", path],
+                                   capture_output=True, check=False, timeout=10)
+                self.assertEqual(p.returncode, int(bool(update)))
+                self.assertEqual(bool(p.stdout), not update)
+
     def test_network_is_visible_but_neutral_only_in_the_current_model(self):
         for v in audit["MODELS"]:
             b = measurements(v, "custom", {"network.transfer"}, cv=0.8)

@@ -265,8 +265,8 @@ also allows inspection of a cancelled or failed run and never falls back
 to a different run. Signature verification alone does not establish
 measurement validity or the accuracy of the machine clock.
 
-`--summary` and `--timeline` use the same selection and check the local
-`events.ndjson` as well. Both verify the signed prefix and cross-check the
+`--summary`, `--score`, `--samples` and `--timeline` use the same selection
+and check the local `events.ndjson`. They verify the signed prefix and cross-check the
 two final notifications. A damaged or missing log for the selected run
 stops the check. It never substitutes a different log or falls back to
 another run after selection. The [terminal guide](READING-A-REPORT.md#terminal-check)
@@ -418,6 +418,30 @@ The optional log check reports `event_log.consistent` and, on success,
 the event count, signed prefix length and whether telemetry was recomputed.
 A consistent log can document a cancelled or invalid result. The signature
 associates the evidence with a key. A key holder can still fabricate evidence.
+
+### Score breakdown
+
+```sh
+darcbench report RUN_ID --score
+darcbench report RUN_ID --score --json
+```
+
+The derived JSON schema is `darcbench.score-breakdown/1`. It identifies
+the checked recording with `run_id`, `bundle_digest`, `events`, `profile`,
+`state` and `local_verdict`. It also includes `conditions`, aggregate
+`evidence` counts and `telemetry_recomputed`. The agent checks the original
+model against the signed card. An interrupted or invalid result, an
+inconsistent log or an unsupported model returns 3 with no score output.
+Missing files and state access failures return 1.
+
+`breakdown` contains the model, reference, selected cycle, coverage,
+categories and applications. Each participating category includes a
+sorted list of anchored metrics. With no contributing category,
+`before_stability`, `uncapped_total`, `cap` and `total` are all null.
+A zero-weight diagnostic category can still be present. The
+[scoring rules](SCORING-SYSTEM.md) define the individual weights,
+stability inputs and threshold for each kind of application score.
+The output contains performance data. Keep it private like the original.
 
 ### Individual repetitions
 

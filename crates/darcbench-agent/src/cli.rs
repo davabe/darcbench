@@ -401,7 +401,7 @@ pub(crate) enum Command {
         confirm: bool,
     },
 
-    /// Read a stored result, checked summary, repetitions, timeline or HTML report.
+    /// Read a saved result, summary, score breakdown, repetitions, timeline or HTML.
     Report {
         /// Run id. Defaults to the most recent completed run.
         run_id: Option<String>,
@@ -418,6 +418,10 @@ pub(crate) enum Command {
         #[arg(long, conflicts_with_all = ["html", "diagnostics", "json"])]
         summary: bool,
 
+        /// Reproduce a completed score from its recording. Add --json for exact ratios.
+        #[arg(long, conflicts_with_all = ["summary", "html", "diagnostics", "timeline", "samples"])]
+        score: bool,
+
         /// Check the full recording and show time windows. Add --json for all ranges.
         #[arg(long, conflicts_with_all = ["summary", "html", "diagnostics"])]
         timeline: bool,
@@ -428,7 +432,9 @@ pub(crate) enum Command {
         samples: Option<crate::samples::Selection>,
 
         /// Select a zero-based cycle for --samples. Defaults to cycle 0.
-        #[arg(long, requires = "samples")]
+        // Clap can waive a requirement if another flag excludes the
+        // required argument. Never accept a silently ignored cycle.
+        #[arg(long, requires = "samples", conflicts_with_all = ["summary", "score", "html", "diagnostics", "timeline"])]
         cycle: Option<u32>,
     },
 
@@ -633,12 +639,29 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(["darcbench", "report", "--samples", invalid]).is_err());
         }
-        for other in ["--timeline", "--summary", "--diagnostics", "--html"] {
+        for other in [
+            "--timeline",
+            "--summary",
+            "--diagnostics",
+            "--html",
+            "--score",
+        ] {
             assert!(
                 Cli::try_parse_from(["darcbench", "report", other, "--samples", choice]).is_err()
             );
         }
         assert!(Cli::try_parse_from(["darcbench", "report", "--cycle", "9"]).is_err());
+        for mode in [
+            "--score",
+            "--summary",
+            "--timeline",
+            "--diagnostics",
+            "--html",
+        ] {
+            let error =
+                Cli::try_parse_from(["darcbench", "report", "--cycle", "9", mode]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
         for i in ["-1", "4294967296", "3.5"] {
             assert!(Cli::try_parse_from([
                 "darcbench",
@@ -650,6 +673,29 @@ mod tests {
             ])
             .is_err());
         }
+    }
+
+    #[test]
+    fn score_has_its_own_terminal_and_json_modes() {
+        for args in [
+            vec!["report", "--score"],
+            vec!["report", "my-run", "--score", "--json"],
+            vec!["--json", "report", "--score"],
+        ] {
+            let parsed = Cli::try_parse_from(std::iter::once("darcbench").chain(args.clone()))
+                .and_then(Cli::checked_output)
+                .unwrap();
+            assert_eq!(parsed.json, args.contains(&"--json"));
+            assert!(matches!(
+                parsed.command,
+                Some(Command::Report { score: true, .. })
+            ));
+        }
+        for flag in ["--summary", "--html", "--diagnostics", "--timeline"] {
+            let error = Cli::try_parse_from(["darcbench", "report", "--score", flag]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        assert!(Cli::try_parse_from(["darcbench", "report", "--score", "--cycle", "1"]).is_err());
     }
 
     #[test]

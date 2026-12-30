@@ -312,7 +312,126 @@ def calculate(bundle):
     return card, variation
 
 
-def check(bundle, diagnostics=None):
+UNITS = {"IOPS", "MFLOP/s", "Mbit/s", "Melem/s", "MiB/s", "conn/s", "ms", "ns", "ops/s", "req/s", "s", "tx/s", "x"}
+
+
+def application_inputs(spec, attempts, points, card):
+    direct = "module_weights" in spec
+    formulas = spec["module_weights" if direct else "composites"]
+    scores = {item["key"]: item["score"] for item in card["composites"]}
+    ratios = (complete_modules(attempts, points) if direct else
+              {g["key"]: g["score"] / spec["anchor"] for g in card["categories"]})
+    states = defaultdict(list)
+    for m in attempts:
+        states[m["module"]["id"]].append(m["status"])
+
+    def availability(source):
+        if source in ratios:
+            return "ready"
+        if not direct or not states[source]:
+            return "missing"
+        if len(states[source]) > 1 or states[source] == ["completed"]:
+            return "incomplete"
+        return states[source][0]
+
+    result = []
+    for key, _, weights in formulas:
+        if weights:
+            total = math.fsum(w for k, w in weights if k in ratios)
+            inputs = [dict(source=k, weight=w, ratio=ratios.get(k), availability=availability(k),
+                           mean_weight=w / total if key in scores and k in ratios else None)
+                      for k, w in weights]
+            result.append(dict(key=key, direct_modules=direct, score=scores.get(key), inputs=inputs))
+    return result
+
+
+def trace(bundle, card):
+    """Reconstruct the entire read-only score projection, including omitted inputs."""
+    spec, model = contract(card["scoring_model"])
+    points = model["reference"]["points"]
+    complete = selected(bundle["modules"])
+    cycle = complete[-1] if complete else 0
+    attempts = [m for m in bundle["modules"] if m.get("cycle", 0) == cycle]
+    eligible = {key for key, _, w in spec["categories"] if w > 0}
+    rows = defaultdict(list)
+    cv_count = 0
+    only_cv = []
+    for m in attempts:
+        if m["status"] not in USABLE:
+            continue
+        for x in m["metrics"]:
+            key = m["module"]["id"] + "/" + x["key"]
+            p = points.get(key)
+            if not p:
+                continue
+            group = p["category"]
+            ratio = normal(x["value"], p["value"], p["direction"])
+            cv = x["summary"].get("cv")
+            flags = dict(key=key, cv=float(cv) if cv is not None else None,
+                         degraded=m["status"] == "degraded", summary_only=not x.get("samples"))
+            if cv is not None and group in eligible:
+                cv_count += 1
+                if ratio is None:
+                    only_cv.append(dict(category=group, **flags))
+            if ratio is not None:
+                unit = x.get("unit")
+                rows[group].append(dict(value=float(x["value"]), reference=p["value"],
+                                        unit=unit if unit in UNITS else None, direction=p["direction"],
+                                        ratio=ratio, weight=p["weight"], **flags))
+
+    groups = []
+    total = math.fsum(g["weight"] for g in card["categories"])
+    for group in card["categories"]:
+        name, weight = group["key"], group["weight"]
+        share = weight / total if weight else 0.0
+        metrics = sorted(rows[name], key=lambda m: m["key"])
+        group_weight = math.fsum(m["weight"] for m in metrics)
+        for metric in metrics:
+            metric["category_share"] = metric["weight"] / group_weight
+            metric["mean_weight"] = metric["category_share"] * share
+        groups.append(dict(category=name, score=group["score"], nominal_weight=weight,
+                           mean_weight=share, metrics=metrics))
+    initial, cap = None, None
+    if total:
+        included = [g for g in groups if g["mean_weight"]]
+        initial = spec["anchor"] * gm((m["ratio"], m["mean_weight"])
+                                      for g in included for m in g["metrics"])
+        weakest = min(included, key=lambda g: g["score"])
+        factor = model["weak_link_cap_factor"]
+        cap = dict(category=weakest["category"], score=weakest["score"], factor=factor,
+                   limit=factor * weakest["score"], applied=card["weak_link_applied"])
+    stability = dict(cv_count=cv_count, stability_only=sorted(only_cv, key=lambda m: m["key"]),
+                     median_cv=card["median_cv"], cv_ceiling=model["cv_ceiling"],
+                     penalty_span=model["stability_penalty_span"], index=card["stability_index"],
+                     multiplier=card["stability_multiplier"])
+    shared = ("scoring_model", "reference_profile", "uncalibrated", "total_is_standard",
+              "missing_required_categories", "uncapped_total", "total")
+    return dict({key: card[key] for key in shared},
+                reference_anchor=spec["anchor"], scored_cycle=cycle, before_stability=initial,
+                unreferenced=len(card["unreferenced_metrics"]), categories=groups,
+                cap=cap, stability=stability, applications=application_inputs(spec, attempts, points, card))
+
+
+def trace_check(bundle, supplied, card=None):
+    expected = trace(bundle, card if card is not None else calculate(bundle)[0])
+    require(type(supplied) is dict and supplied.keys() == expected.keys(), "score breakdown fields")
+    # Independent log sums can order nearly equal scores differently.
+    # Verify every group first, including order and all exponents. The
+    # reported cap must then name the first actual minimum in that view.
+    groups = supplied["categories"]
+    require(close(expected["categories"], groups), "score breakdown mismatch in categories")
+    if expected["cap"] is not None:
+        eligible = (g for g, e in zip(groups, expected["categories"]) if e["nominal_weight"] > 0)
+        weakest = min(eligible, key=lambda g: g["score"])
+        cap = supplied["cap"]
+        require(type(cap) is dict and cap.get("score") == weakest["score"], "weakest score mismatch")
+        expected["cap"]["category"] = weakest["category"]
+    for key, value in expected.items():
+        if key != "categories":
+            require(close(value, supplied[key]), "score breakdown mismatch in " + key)
+
+
+def check(bundle, diagnostics=None, breakdown=None):
     expected, variation = calculate(bundle)
     recorded = bundle["scores"]
     require(recorded.keys() == expected.keys(), "score card fields")
@@ -320,6 +439,8 @@ def check(bundle, diagnostics=None):
         require(close(value, recorded[field]), "score card mismatch in " + field)
     if diagnostics is not None:
         require(close(variation, diagnostics.get("variation")), "variation mismatch")
+    if breakdown is not None:
+        trace_check(bundle, breakdown, expected)
     return len(expected["categories"]), sum(c["metric_count"] for c in expected["categories"])
 
 
@@ -327,6 +448,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path, help="bundle.json or the run directory")
     parser.add_argument("--diagnostics", type=Path, help="also compare report --diagnostics")
+    parser.add_argument("--breakdown", type=Path, help="also compare report --score --json")
     args = parser.parse_args()
     try:
         path = args.bundle / "bundle.json" if args.bundle.is_dir() else args.bundle
@@ -337,7 +459,17 @@ def main():
             require(result["run_id"] == bundle["run"]["run_id"], "wrong diagnostic run")
             diagnostics = result["diagnostics"]
             require(type(diagnostics) is dict, "invalid diagnostic document")
-        categories, metrics = check(bundle, diagnostics)
+        breakdown = None
+        if args.breakdown:
+            result = read(args.breakdown)
+            require(result["schema"] == "darcbench.score-breakdown/1"
+                    and result["run_id"] == bundle["run"]["run_id"]
+                    and result["profile"] == bundle["run"]["profile"]
+                    and result["state"] == bundle["run"]["state"] == "completed",
+                    "wrong score breakdown document")
+            breakdown = result["breakdown"]
+            require(type(breakdown) is dict, "invalid score breakdown")
+        categories, metrics = check(bundle, diagnostics, breakdown)
         print(f"Score arithmetic matched. Categories checked {categories}. Metrics scored {metrics}.")
         print("This check does not authenticate the recording.")
         return 0

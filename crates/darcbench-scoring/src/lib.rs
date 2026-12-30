@@ -34,6 +34,7 @@ mod provisional;
 pub mod reference;
 pub mod sustained;
 
+pub use model::breakdown::ScoreBreakdown;
 pub use model::{
     CategoryKey, CategoryOutcome, CategoryVariation, CompositeOutcome, PeakVariation, ScoreCard,
     ScoringModel, Variation, REFERENCE_ANCHOR,

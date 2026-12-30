@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::reference::{provisional_reference, Facet, ReferenceProfile};
 use crate::SCORING_MODEL_VERSION;
 
+pub mod breakdown;
 mod variation;
 pub use variation::{CategoryVariation, PeakVariation, Variation};
 
@@ -1006,13 +1007,16 @@ mod tests {
     }
 
     /// Builds any registered module's result at `factor` x reference.
-    fn module_result_at(module: &str, factor: f64) -> ModuleResult {
+    pub(super) fn module_result_at(module: &str, factor: f64) -> ModuleResult {
         let now = darcbench_protocol::Timestamp::now();
         let metrics = anchors_for(module)
             .into_iter()
             .map(|(key, p)| {
                 let v = p.value * factor;
-                metric(&key, v, &[v, v, v, v, v])
+                Metric {
+                    direction: p.direction,
+                    ..metric(&key, v, &[v, v, v, v, v])
+                }
             })
             .collect();
         ModuleResult {

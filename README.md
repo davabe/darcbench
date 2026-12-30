@@ -218,6 +218,7 @@ darcbench cancel <run_id>     ask that CLI run to stop and save what it measured
 darcbench compare <a> <b>     two runs, metric by metric
 darcbench report [run_id]     stored bundle, or --html / --diagnostics
 darcbench report --summary    check the latest completed recording in a terminal
+darcbench report --score      trace the inputs, stability adjustment and cap (add --json for detail)
 darcbench report --timeline   inspect telemetry across the whole recording (add --json for ranges)
 darcbench report --samples MODULE/METRIC   inspect repetitions for one cycle
 darcbench verify <bundle>     signature + score recomputation
@@ -234,6 +235,9 @@ Global: `--json`, `--no-color`, `--non-interactive`, `--home <dir>`,
 For long jobs over SSH, see [control from a second terminal](docs/OPERATIONS.md#control-from-a-second-terminal).
 The [category breakdown](docs/READING-A-REPORT.md) in `report --summary`
 shows the cycle and metric with the widest relative spread in each category.
+Use [the score breakdown](docs/READING-A-REPORT.md#follow-a-score)
+to see how much weight each measured ratio received and which inputs
+are missing from a withheld application score.
 
 To investigate a surprising result, try
 `darcbench report --samples cpu.mixed/integer_sort.multi --cycle 0`.

@@ -11,6 +11,8 @@ To review a local run over SSH, use the same state directory as the agent.
 ```bash
 darcbench report --summary
 darcbench report "$RUN_ID" --summary
+darcbench report "$RUN_ID" --score
+darcbench report "$RUN_ID" --score --json
 darcbench report "$RUN_ID" --timeline
 darcbench report "$RUN_ID" --timeline --json
 ```
@@ -28,8 +30,38 @@ summary. A consistent recording of an invalid run also returns 3 and shows
 the local verdict with the scores withheld. Exit 0 can include a Partial
 or Custom result. Neither is eligible for ranking.
 
-**Interrupted attempts** separates observations made before a failure
-or cancellation from scored work. A PostgreSQL read can finish before
+### Follow a score
+
+`report --score` starts with the same checks. An interrupted or invalid
+recording produces no score output and exits 3. Use `--summary` for the
+diagnosis. A completed, reproducible run can still have no Total. In
+`dbs/0.3.0-dev`, a network-only run has a diagnostic category and no
+contributing categories.
+
+Read the **Geometric mean**, then **After stability**, then **Total**.
+The first change comes from the stability multiplier. The second applies
+only when the weakest participating category limits the result. A default
+factor means there was no eligible series with a measured coefficient of
+variation (CV). The same factor can arise from a measured median CV of 10%.
+
+Each row shows a ratio against a provisional reference. Twice the throughput
+and half the latency both give a ratio of 2. **Group** is the weight within
+the category. **Mean** is the weight among all contributors to the first
+number. These are geometric weights. Adding or removing a metric can change
+the other weights. For example, doubling a ratio with a 10% mean weight
+multiplies the mean by `2^0.10`, about 1.072, if everything else stays fixed.
+
+The final section explains the separate application scores. A degraded
+module can inform a category while leaving an application score unavailable.
+Use `--json` to see the recorded value, reference, direction, unrounded
+weights and all required sources. For the underlying repetitions, copy the
+metric name and cycle into `report "$RUN_ID" --samples MODULE/METRIC --cycle N`.
+The [scoring rules](SCORING-SYSTEM.md) explain independent verification.
+
+### Check the measurements and conditions
+
+**Interrupted attempts** lists observations made before a failure
+or cancellation separately. A PostgreSQL read can finish before
 a write fails. Its transaction count and rate can help explain the
 attempt, but there is no score for the interrupted module. A reported
 space error does not identify a physical disk. The database uses a

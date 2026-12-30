@@ -12,11 +12,15 @@ use darcbench_report::{
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 
+pub(crate) mod score;
 mod timeline;
 
 #[derive(Clone, Copy)]
 pub(crate) enum View<'a> {
     Summary,
+    Score {
+        json: bool,
+    },
     Timeline {
         json: bool,
     },
@@ -31,6 +35,7 @@ impl View<'_> {
     fn name(self) -> &'static str {
         match self {
             Self::Summary => "Summary",
+            Self::Score { .. } => "Score breakdown",
             Self::Timeline { .. } => "Timeline",
             Self::Samples { .. } => "Samples",
         }
@@ -78,6 +83,18 @@ fn review(
 ) -> io::Result<i32> {
     let label = view.name();
     let (check, log) = match view {
+        View::Score { json } => {
+            return match score::read(b, events, None) {
+                Ok(data) => {
+                    data.print(out, json)?;
+                    Ok(0)
+                }
+                Err(error) => {
+                    noteln!("{label} unavailable. {}", error.message());
+                    Ok(3)
+                }
+            };
+        }
         View::Samples {
             selection,
             cycle,
@@ -588,6 +605,8 @@ mod tests {
         let selection = "cpu.mixed/integer_sort.multi".parse().unwrap();
         for view in [
             View::Summary,
+            View::Score { json: false },
+            View::Score { json: true },
             View::Timeline { json: false },
             View::Timeline { json: true },
             View::Samples {
