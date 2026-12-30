@@ -16,6 +16,9 @@ use crate::Bundle;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PerformanceDiagnostics {
     pub conditions: crate::RunConditions,
+    /// Retained observations are separate from every collection of metrics.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_attempts: Vec<crate::InterruptedAttempt>,
     /// Published series CVs, separate from retention and the variation of
     /// medians over time. The source scoring model determines membership.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -910,6 +913,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
     }
     PerformanceDiagnostics {
         conditions: bundle.run.conditions(),
+        interrupted_attempts: crate::interrupted_attempts(bundle),
         variation: model.as_ref().and_then(|m| m.variation(&bundle.modules)),
         across_cycles,
         cpu_scaling: coverage

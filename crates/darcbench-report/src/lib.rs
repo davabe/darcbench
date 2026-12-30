@@ -36,9 +36,11 @@ pub use conditions::{GuardLimit, RunConditions, StopNotice};
 pub use diagnosis::{diagnose, SustainedCause, SustainedDiagnosis};
 pub use evidence::{
     capacity_diagnostics as web_capacity_diagnostics, comparison_fields, cpu_scaling_diagnostics,
-    effective_comparability_record, latency_diagnostics as web_latency_diagnostics,
-    measured_network_paths, CpuScaling, EvidenceCounts, InconsistentMetric, KernelScaling,
-    NetworkPath, RepetitionRole, WebCapacity, WebCapacityShape, WebLatency, WebTail, WebWindow,
+    effective_comparability_record, interrupted_attempts,
+    latency_diagnostics as web_latency_diagnostics, measured_network_paths, CpuScaling,
+    EvidenceCounts, InconsistentMetric, InterruptedAttempt, InterruptedDetail, KernelScaling,
+    NetworkPath, PgbenchPhase, PgbenchStop, RepetitionRole, WebCapacity, WebCapacityShape,
+    WebLatency, WebTail, WebWindow,
 };
 pub use reliability::{
     performance_diagnostics, CacheReview, CategoryDiagnostics, CycleDiagnostics, MemoryPlan,

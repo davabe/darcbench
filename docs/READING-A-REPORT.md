@@ -28,6 +28,20 @@ summary. A consistent recording of an invalid run also returns 3 and shows
 the local verdict with the scores withheld. Exit 0 can include a Partial
 or Custom result. Neither is eligible for ranking.
 
+**Interrupted attempts** separates observations made before a failure
+or cancellation from scored work. A PostgreSQL read can finish before
+a write fails. Its transaction count and rate can help explain the
+attempt, but there is no score for the interrupted module. A reported
+space error does not identify a physical disk. The database uses a
+private memory-backed filesystem. Look for a recorded exit code and
+the affected phase before investigating the service.
+
+Cache windows, deployment attempts and HTTP response bytes describe
+work recorded so far. A count of attempts does not imply success.
+A missing observation leaves the amount of work unknown. The terminal
+summary shows up to eight attempts. The HTML report, recording view
+and `report --diagnostics` include every recognised interruption.
+
 **Check what actually ran.** A Custom run can use the Endurance schedule.
 The time target helps the agent decide whether to start another whole
 cycle. For example, a three-minute request that records 168 seconds is

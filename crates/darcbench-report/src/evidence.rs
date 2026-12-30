@@ -6,6 +6,10 @@ mod cache;
 mod calibration;
 pub(crate) use calibration::calibration_floor_ms;
 use calibration::{confirmed_batch, confirmed_kernel};
+mod interrupted;
+pub use interrupted::{
+    interrupted_attempts, InterruptedAttempt, InterruptedDetail, PgbenchPhase, PgbenchStop,
+};
 pub(crate) use io_validation::web::unresolved_web_latencies;
 pub use io_validation::web::{
     capacity_diagnostics, latency_diagnostics, WebCapacity, WebCapacityShape, WebLatency, WebTail,
@@ -2765,7 +2769,18 @@ pub(crate) mod contract_tests {
         assert_eq!(checked.recomputation_matched, Some(true));
         assert_eq!(checked.evidence.unwrap().incomplete_modules, 1);
         assert!(b.scores.categories.is_empty() && b.scores.total.is_none());
-        assert!(crate::performance_diagnostics(&b).metrics.is_empty());
+        let d = crate::performance_diagnostics(&b);
+        assert!(d.metrics.is_empty());
+        assert_eq!(d.interrupted_attempts.len(), 1);
+        let info = &d.interrupted_attempts[0];
+        assert!(info.lines()[0].contains("20000 transactions"));
+        let display = crate::html::render(&b);
+        assert!(display.contains("Interrupted attempts"));
+        assert!(display.contains("1000.000 tx/s"));
+        b.modules[0].context["pgbench_partial"]["read.tps"]["transactions"] = json!(0);
+        b.sign(&key).unwrap();
+        assert!(crate::interrupted_attempts(&b).is_empty());
+        assert!(!crate::html::render(&b).contains("Interrupted attempts"));
     }
 
     #[test]

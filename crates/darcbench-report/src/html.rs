@@ -1218,6 +1218,20 @@ fn render_variation(html: &mut String, v: &darcbench_scoring::Variation) {
 }
 
 fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics) {
+    if !report.interrupted_attempts.is_empty() {
+        html.push_str("<section><h2>Interrupted attempts</h2><p>Retained observations only. These attempts contribute no metrics or scores.</p>");
+        for row in &report.interrupted_attempts {
+            html.push_str(&format!(
+                "<h3>Cycle {} &middot; {:?}</h3><ul>",
+                row.cycle, row.status
+            ));
+            for line in row.lines() {
+                html.push_str(&format!("<li>{}</li>", escape(&line)));
+            }
+            html.push_str("</ul>");
+        }
+        html.push_str("</section>");
+    }
     let retention = |value: Option<f64>| {
         value
             .map(|r| format!("{:.0}%", 100.0 * r))

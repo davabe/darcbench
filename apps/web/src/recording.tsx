@@ -4,6 +4,7 @@ import { Brand, EventLog, MetricTable, RiskPanel, Telemetry } from './components
 import { CycleDriftPanel } from './cycleDrift';
 import { CpuScalingPanel } from './cpuScaling';
 import { RunNotices } from './runConditions';
+import { InterruptedPanel } from './interrupted';
 import { TimelinePanel } from './TimelinePanel';
 import { VariationPanel } from './VariationPanel';
 import { readReview, ReviewBusy, type Review } from './review';
@@ -58,6 +59,7 @@ function Results({ view, data }: Review) {
       {view.preflight && !view.preflight.passed && (
         <RiskPanel check={view.preflight} heading="Recorded preflight" />
       )}
+      {data.interrupted_attempts && <InterruptedPanel rows={data.interrupted_attempts} />}
       <CycleDriftPanel results={view.results} incomplete={false} />
       {data.variation && <VariationPanel review={data} variation={data.variation} />}
       {data.cpu_scaling && <CpuScalingPanel cpu={data.cpu_scaling} />}

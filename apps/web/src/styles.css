@@ -931,6 +931,28 @@ th {
   overflow-wrap: anywhere;
 }
 
+.interrupted > div {
+  margin-top: 0.85rem;
+  border-top: 1px solid var(--line);
+  padding-top: 0.85rem;
+  overflow-wrap: anywhere;
+  font-size: 0.88rem;
+}
+
+.interrupted h3 {
+  margin: 0 0 0.55rem;
+  color: #ffdca8;
+  font-size: 0.9rem;
+}
+
+.interrupted > div p {
+  margin: 0;
+}
+
+.interrupted p + dl {
+  margin-top: 0.85rem;
+}
+
 /* --- log --------------------------------------------------------------------- */
 
 .log {

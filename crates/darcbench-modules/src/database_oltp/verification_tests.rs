@@ -249,6 +249,19 @@ fn full_volume_stops_the_second_phase_without_exposing_server_output() {
     assert_eq!(context["pgbench_partial"].as_object().unwrap().len(), 1);
     assert_eq!(context["pgbench_partial"]["read.tps"]["transactions"], 2000);
     assert!(!serde_json::to_string(&context).unwrap().contains("private"));
+    let mut b = bundle(new_output());
+    b.run.state = darcbench_protocol::RunState::Failed;
+    let m = &mut b.modules[0];
+    m.status = ModuleStatus::Failed;
+    m.context = context.into();
+    m.error = Some(cause.to_string());
+    let interrupted = darcbench_report::interrupted_attempts(&b);
+    assert_eq!(interrupted.len(), 1);
+    let lines = interrupted[0].lines();
+    assert!(lines[0].contains("write.tps (exit 2)"));
+    assert!(lines[0].contains("No space left"));
+    assert!(lines[1].contains("read.tps"));
+    assert!(lines[1].contains("2000 transactions"));
 }
 
 #[test]

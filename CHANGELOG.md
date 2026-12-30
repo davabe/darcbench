@@ -155,6 +155,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - The PostgreSQL workload identifies the failing pgbench stage and
   reports an explicit space error without including database paths or
   command output. Earlier confirmed phases remain diagnostic only.
+- The terminal summary, diagnostics, HTML and saved run view separate
+  retained observations from scored results for interrupted PostgreSQL,
+  cache, deployment and network workloads.
 
 ### Workloads
 

@@ -144,6 +144,7 @@ fn review(
         timeline::print(out, series.as_ref())?;
         return Ok(if invalid { 3 } else { 0 });
     }
+    interrupted(out, &darcbench_report::interrupted_attempts(b))?;
     if invalid {
         writeln!(out, "Scores withheld. Keep the recording for diagnosis.")?;
         return Ok(3);
@@ -180,6 +181,34 @@ fn review(
     }
     writeln!(out, "Details        report {} --diagnostics", b.run.run_id)?;
     Ok(0)
+}
+
+fn interrupted(
+    out: &mut impl Write,
+    rows: &[darcbench_report::InterruptedAttempt],
+) -> io::Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    const LIMIT: usize = 8;
+    writeln!(
+        out,
+        "Interrupted attempts   retained observations only, excluded from scoring"
+    )?;
+    for row in rows.iter().take(LIMIT) {
+        writeln!(out, "Cycle {}   {:?}", row.cycle, row.status)?;
+        for line in row.lines() {
+            writeln!(out, "  {line}")?;
+        }
+    }
+    if rows.len() > LIMIT {
+        writeln!(
+            out,
+            "  {} more attempts in --diagnostics",
+            rows.len() - LIMIT
+        )?;
+    }
+    Ok(())
 }
 
 fn heading(
@@ -502,6 +531,29 @@ mod tests {
             "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn limit_the_terminal_prefix_and_point_to_complete_diagnostics() {
+        let row = darcbench_report::InterruptedAttempt {
+            cycle: 3,
+            status: darcbench_protocol::metrics::ModuleStatus::Cancelled,
+            detail: darcbench_report::InterruptedDetail::Network {
+                bytes_spent: 1024,
+                ceiling_bytes: 536870912,
+                refused_status: Some(429),
+            },
+        };
+        let mut rendered = Vec::new();
+        interrupted(&mut rendered, &[]).unwrap();
+        assert!(rendered.is_empty());
+        interrupted(&mut rendered, &vec![row; 10]).unwrap();
+        let text = String::from_utf8(rendered).unwrap();
+        assert!(text.contains("excluded from scoring"));
+        assert!(text.contains("Cycle 3   Cancelled"));
+        assert!(text.contains("1024 of 536870912"));
+        assert_eq!(text.matches("Rejected HTTP response 429").count(), 8);
+        assert!(text.contains("2 more attempts in --diagnostics"));
     }
 
     #[test]

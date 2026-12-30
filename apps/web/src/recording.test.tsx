@@ -308,6 +308,59 @@ describe('recorded repetitions', () => {
 });
 
 describe('saved recording', () => {
+  it('separates partial work from measured results and never renders raw context', async () => {
+    const data = saved('failed');
+    data.evidence.incomplete_modules = 4;
+    data.interrupted_attempts = [
+      { module: 'database.oltp', cycle: 0, status: 'failed',
+        phases: [{ key: 'read.tps', transactions: 120, value: 6 }],
+        stop: { stage: 'write.tps', exit: 2, no_space_reported: true } },
+      { module: 'database.cache', cycle: 0, status: 'cancelled', rate_windows: 2, latency_probe: false },
+      { module: 'deployment.container', cycle: 0, status: 'cancelled',
+        builds: 2, save: true, load: false, starts: 0, health_attempts: 0 },
+      { module: 'network.transfer', cycle: 0, status: 'failed',
+        bytes_spent: 348, ceiling_bytes: 536870912, refused_status: 429 },
+    ];
+    Object.assign(data.interrupted_attempts[0]!, { error: 'PRIVATE', context: { query: 'PRIVATE' } });
+    request.mockResolvedValue(response(data));
+    render(<App />);
+    const panel = await screen.findByRole('region', { name: 'Interrupted attempts' });
+    for (const fragment of ['no metrics or scores', 'pgbench stopped during write.tps (exit 2)',
+      'no space left', '6 tx/s', '120 transactions', '2 of 4 rate windows', 'builds 2',
+      '348 of', 'Rejected HTTP response 429']) {
+      expect(panel.textContent).toContain(fragment);
+    }
+    expect(document.body.textContent).not.toContain('PRIVATE');
+    expect(panel.querySelector('button')).toBeNull();
+  });
+
+  it.each([
+    ['unknown phase', { phases: [{ key: 'private', transactions: 2, value: 10 }] }],
+    ['fractional transactions', { phases: [{ key: 'read.tps', transactions: 1.5, value: 10 }] }],
+    ['zero measurement', { phases: [{ key: 'read.tps', transactions: 8, value: 0 }] }],
+    ['phase at the failure', { phases: [{ key: 'write.tps', transactions: 8, value: 10 }] }],
+    ['wrong status', { status: 'completed' }],
+    ['unidentified module', { module: 'unknown' }],
+    ['raw stop text', { stop: { stage: 'private', exit: 1, no_space_reported: true } }],
+    ['unrecorded error', { stop: { stage: 'write.tps', exit: 0, no_space_reported: false } }],
+    ['duplicate attempt', { duplicate: true }],
+    ['no incomplete evidence', { unaccounted: true }],
+  ])('rejects a contradictory interrupted attempt with %s', async (_, issue) => {
+    const data = saved('failed');
+    data.evidence.incomplete_modules = 'unaccounted' in issue ? 0 : 2;
+    data.interrupted_attempts = [{
+      module: 'database.oltp', cycle: 0, status: 'failed',
+      phases: [{ key: 'read.tps', transactions: 120, value: 6 }],
+      stop: { stage: 'write.tps', exit: 2, no_space_reported: true },
+    }];
+    Object.assign(data.interrupted_attempts[0]!, issue);
+    if ('duplicate' in issue) data.interrupted_attempts.push(data.interrupted_attempts[0]!);
+    request.mockResolvedValue(response(data));
+    render(<App />);
+    expect((await screen.findByRole('alert')).textContent).toMatch(/Recording unavailable/);
+    expect(screen.queryByText('Interrupted attempts')).toBeNull();
+  });
+
   it('uses only the cookie and publishes the checked projection at once', async () => {
     let finish!: (v: Response) => void;
     request.mockImplementation(() => new Promise(resolve => { finish = resolve; }));

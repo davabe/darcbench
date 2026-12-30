@@ -154,6 +154,8 @@ struct Review<'a> {
     cpu_scaling: Option<darcbench_report::CpuScaling>,
     #[serde(skip_serializing_if = "Option::is_none")]
     variation: Option<darcbench_scoring::Variation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    interrupted_attempts: Vec<darcbench_report::InterruptedAttempt>,
     results: Results<'a>,
 }
 
@@ -195,6 +197,7 @@ fn encode(b: &AuthenticatedBundle, tail: &RecordingTail) -> Result<Vec<u8>, ApiE
         timeline: &tail.timeline,
         milestones: tail.milestones.iter().map(Milestone).collect(),
         cpu_scaling: darcbench_report::cpu_scaling_diagnostics(b),
+        interrupted_attempts: darcbench_report::interrupted_attempts(b),
         variation: darcbench_scoring::ScoringModel::for_version(&b.scores.scoring_model)
             .and_then(|m| m.variation(&b.modules)),
         results: Results(&b.modules),

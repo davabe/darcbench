@@ -294,6 +294,20 @@ runs can still be reviewed. No score is published by this endpoint.
   `n`, `cv` and `ci95`. `settings` indicates whether the display settings
   match the first observation of this module. A change suppresses its
   descriptive drift. Full comparison eligibility is checked separately.
+- Optional `interrupted_attempts` carries observations outside `results`.
+  Each row has a `module`, zero-based `cycle` and `status` of `failed` or
+  `cancelled`. None contributes a metric. PostgreSQL rows carry `phases`
+  with `key`, `transactions` and `value` (tx/s for throughput, ms for
+  scheduled mean latency). The nullable `stop` identifies a recognised
+  stage, nullable exit code and `no_space_reported` flag. Cache rows count
+  `rate_windows` and indicate whether a `latency_probe` was recorded.
+  Deployment rows count `builds`, `starts`, `health_attempts` and indicate
+  recorded `save` and `load` operations. Network rows retain `bytes_spent`,
+  `ceiling_bytes` and nullable `refused_status`. Only supported versions
+  with recognised evidence or a recognised stop appear. The count can
+  be smaller than `evidence.incomplete_modules`. An absent record cannot
+  establish that an attempt cost nothing. The same field is available in
+  `report --diagnostics`.
 - Optional `variation` reports the model's `scored_cycle`, overall
   `median_cv` and `categories`. Each row identifies a `category`, its
   `included_in_stability` policy and recognised `keys` seen in completed

@@ -1,5 +1,6 @@
 import { api } from './api';
 import { type CpuScaling, validScaling } from './cpuScaling';
+import { type InterruptedAttempt, validInterruptions } from './interrupted';
 import { type RunConditions, validConditions } from './runConditions';
 import { type Timeline, validTimeline } from './timeline';
 import { type Variation, validVariation } from './variation';
@@ -29,6 +30,7 @@ export interface SavedReview {
   evidence: {
     sampled_metrics: number;
     summary_only_metrics: number;
+    incomplete_modules?: number;
   };
   comparison_facts_checked: boolean;
   score_reproduced: boolean;
@@ -43,6 +45,7 @@ export interface SavedReview {
   milestones: Milestone[];
   cpu_scaling?: CpuScaling;
   variation?: Variation;
+  interrupted_attempts?: InterruptedAttempt[];
   results: CycleResult[];
 }
 
@@ -118,6 +121,9 @@ function decode(data: SavedReview, runId: string): Review {
     metrics += result.metrics.length;
   }
   check(metrics === data.metrics);
+  if (data.interrupted_attempts !== undefined) {
+    check(validInterruptions(data.interrupted_attempts, data.evidence.incomplete_modules, results));
+  }
   if (data.variation !== undefined) {
     check(validVariation(data.variation, results, data.scoring_model));
   }
