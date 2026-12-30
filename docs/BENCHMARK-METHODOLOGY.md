@@ -952,6 +952,29 @@ run repeats the checks. Review storage, RAM, network and duration estimates
 even when the risk policy permits a run. A forced acknowledgment can clear
 a warning on a production-risk machine. It cannot clear a blocker.
 
+**Linux software RAID.** A consistency check can consume I/O bandwidth
+even with little load per CPU. The [MD monitor](../crates/darcbench-inventory/src/storage/md.rs)
+reads the [kernel's activity and redundancy counters](https://docs.kernel.org/admin-guide/md.html).
+Checking, rebuilding or degraded arrays raise a production risk for
+workloads, including CPU-only plans. Incomplete visibility raises a
+warning. With `--require-all`, any of these conditions blocks the plan
+even with `--force`. The scope is all visible MD arrays, since CPU, RAM
+and I/O can be shared across filesystems.
+
+For idle arrays with complete coverage, the agent checks again before the
+first module and on each telemetry tick. A change of visible array names,
+loss of coverage, maintenance or degradation requests cancellation. The
+bundle records the stop reason. The monitor cannot see work between ticks,
+arrays hidden by a namespace or a separate hardware controller. It does
+not arm when there was no visible array at inventory time. If the operator
+starts with an existing concern, the bundle discloses the missing guard.
+
+A positive `mismatch_cnt` gets a separate diagnostic. The
+[MD documentation on mismatches](https://man7.org/linux/man-pages/man4/md.4.html)
+explains why the counter alone cannot establish data corruption on a mirror.
+The stricter rules for identifying a comparable RAID1 storage target still
+apply. The benchmark only reads the counters.
+
 **Space and memory.** Check a 2 GiB reserve for state, for results
 including retained evidence and for any required scratch. Unknown
 space fails the corresponding check. The scratch budget combines

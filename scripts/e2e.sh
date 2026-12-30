@@ -204,6 +204,11 @@ indicators=d['production_indicators']
 assert set(indicators)=={'hosting_panel','service_listener'}
 assert all(type(x) is bool for x in indicators.values())
 assert any(indicators.values()) == any(f['check']=='system.production' for f in d['preflight']['findings'])
+md=d['md_raid']
+if md is not None:
+    assert md['arrays']>0
+    assert all(0<=md[key]<=md['arrays'] for key in ('checking','rebuilding','degraded','unknown'))
+    assert bool(md.get('mismatch_reports'))==any(f['check']=='storage.md_mismatch' for f in d['preflight']['findings'])
 assert d['preflight']['estimated_bytes_written'] > 0, 'storage.mixed must declare the space it needs'
 assert d['preflight']['estimated_write_volume_bytes'] > d['preflight']['estimated_bytes_written'], \
     'flash wear must be disclosed and must exceed the one-off space bound'

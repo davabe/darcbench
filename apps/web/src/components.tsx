@@ -150,7 +150,7 @@ const RISK_COPY: Record<RiskClass, { label: string; tone: string; detail: string
   production_risk: {
     label: 'Production risk',
     tone: 'bad',
-    detail: 'This machine may be serving live traffic. Running can disrupt services.',
+    detail: 'Running can disrupt live services or compete with maintenance. Review the findings before proceeding.',
   },
   unsupported: { label: 'Unsupported', tone: 'bad', detail: 'This environment cannot be measured.' },
 };

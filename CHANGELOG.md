@@ -22,6 +22,10 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
   phases. Completed phase summaries from a later failure remain unscored.
 - Treat conventional database and cache ports as production signals.
   Record recovery labels before launching container workloads.
+- Report Linux software RAID maintenance and degraded arrays before a
+  workload. The watchdog stops if previously idle arrays become busy or
+  lose coverage. The field helper checks independently. Rust callers
+  constructing `StorageInfo` can use `md_raid: None` for older inventories.
 - Local comparisons check the signed executable hash. CLI `compare`
   defaults to `--scope same-host`. Use `--scope cross-host` to permit
   differences in the performance inventory.

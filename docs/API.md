@@ -127,6 +127,12 @@ establishes no visible finite quota. The local comparison marks an explicit
 quota or affinity gap as unknown unless another issue rules out comparison.
 
 `memory_capacity` is also available from `inspect --json` and `doctor --json`.
+When Linux software RAID is visible, `inventory.storage.md_raid` reports
+counts of `arrays`, `checking`, `rebuilding`, `degraded` and `unknown`.
+A single array can contribute to multiple counts. `mismatch_reports` counts
+arrays with a positive observed mismatch counter and is omitted when none
+was observed. `doctor --json` exposes the same snapshot as `md_raid`,
+or null when the inventory has no MD data.
 In this example procfs exposes 8 GiB and a visible cgroup caps the process
 at 256 MiB. The tightest remaining allowance is 128 MiB. Different
 ancestors can determine the cap and the remaining allowance.

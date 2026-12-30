@@ -25,6 +25,7 @@ use crate::preflight::LoadGuard;
 use darcbench_inventory::cpu::{CpuAllocation, CpuBudget, CpuInfo, CpuQuota};
 #[cfg(test)]
 use darcbench_inventory::platform::Scope;
+use darcbench_inventory::storage::{MdMonitor, StorageInfo};
 use darcbench_inventory::{Inventory, TelemetrySampler, TelemetrySnapshot};
 use darcbench_modules::module::{InterpreterEvent, ModuleReporter};
 use darcbench_modules::{MachineFacts, ModuleError, ModuleOutput, ModuleParams, Registry};
@@ -266,6 +267,15 @@ fn allocation_change(initial: &CpuAllocation, live: &CpuAllocation) -> Option<Wa
     })
 }
 
+fn md_change(monitor: Option<&MdMonitor>) -> Option<Warning> {
+    let monitor = monitor?;
+    (!monitor.remains_idle()).then(|| Warning {
+        code: WarningCode::ValidationFailed,
+        message: "Linux software RAID activity, redundancy or visibility changed. The watchdog stopped the run. Check the arrays before measuring again.".into(),
+        metric_key: None,
+    })
+}
+
 /// A read spans several files. Keep the identity of the specific attempt
 /// that was active at its start, even if the next cycle repeats the ID.
 struct TelemetryScope {
@@ -343,7 +353,7 @@ impl Watchdog {
         handle: &RunHandle,
         snapshot: TelemetrySnapshot,
         scope: Option<TelemetryScope>,
-        allocation_changed: Option<Warning>,
+        environment_changed: Option<Warning>,
     ) -> bool {
         // Match a contention observation to the same module through the
         // warning and event writes. No system reads happen under this lock.
@@ -356,7 +366,7 @@ impl Watchdog {
         let verdict =
             match self.check_sample(handle, &snapshot, epoch, active.is_some(), scope.is_none()) {
                 abort @ Some(WatchdogVerdict::Abort(_)) => abort,
-                other => allocation_changed.map(WatchdogVerdict::Abort).or(other),
+                other => environment_changed.map(WatchdogVerdict::Abort).or(other),
             };
         if scope.is_some() || verdict.is_some() || self.consecutive_hot > 0 {
             handle.record_telemetry(active.cloned(), snapshot);
@@ -1799,6 +1809,8 @@ impl RunManager {
                 "storage.free_space".into(),
                 "storage.results_space".into(),
                 "storage.scratch_space".into(),
+                "storage.md_raid".into(),
+                "storage.md_mismatch".into(),
                 "system.load".into(),
                 "system.production".into(),
                 "memory.swap".into(),
@@ -1936,6 +1948,7 @@ impl RunManager {
                 handle.clone(),
                 allocation.clone(),
                 LoadGuard::for_inventory(&inventory),
+                &inventory.storage,
                 sampler,
             )
             .await;
@@ -2317,24 +2330,30 @@ impl RunManager {
         handle: Arc<RunHandle>,
         allocation: CpuAllocation,
         guard: LoadGuard,
+        storage: &StorageInfo,
         mut sampler: TelemetrySampler,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let mut watchdog = Watchdog::new(guard);
+        let md = MdMonitor::for_storage(storage);
         if let Ok(mut guards) = handle.guards_not_enforced.write() {
             *guards = watchdog.disclosures();
+            if storage.md_raid.is_some() && md.is_none() {
+                guards.push("The Linux software RAID guard requires idle arrays with complete visibility at preflight.".into());
+            }
         }
         // Finish the first observation before queuing any module. Temperatures
         // are meaningful even though CPU and I/O need two counter readings.
         let baseline = tokio::task::spawn_blocking(move || {
             let first = sampler.sample();
-            (sampler, first)
+            let change = md_change(md.as_ref());
+            (sampler, first, md, change)
         })
         .await;
-        let Ok((mut sampler, first)) = baseline else {
+        let Ok((mut sampler, first, md, change)) = baseline else {
             handle.stop_with_reason("The watchdog could not establish its initial observation.");
             return None;
         };
-        if !watchdog.observe(&handle, first, None, None) {
+        if !watchdog.observe(&handle, first, None, change) {
             return None;
         }
         Some(tokio::spawn(async move {
@@ -2352,8 +2371,9 @@ impl RunManager {
                     return;
                 }
                 let started = handle.telemetry_scope();
-                let snapshot = tokio::task::block_in_place(|| {
-                    sampler.sample_with_interpreter(&handle.interpreter)
+                let (snapshot, storage_change) = tokio::task::block_in_place(|| {
+                    let tick = sampler.sample_with_interpreter(&handle.interpreter);
+                    (tick, md_change(md.as_ref()))
                 });
                 let change = if handle.cycle_target.is_some() {
                     allocation_change(&allocation, &sampler.cpu_allocation())
@@ -2366,7 +2386,7 @@ impl RunManager {
                     }
                     None
                 };
-                if !watchdog.observe(&handle, snapshot, Some(started), change) {
+                if !watchdog.observe(&handle, snapshot, Some(started), storage_change.or(change)) {
                     return;
                 }
                 // A heartbeat every 10 s lets a client distinguish "nothing is
@@ -3984,6 +4004,57 @@ mod tests {
         assert!(temperature.cpu_unavailable && temperature.cpu_external_unavailable);
         assert!(temperature.disk_unavailable && temperature.net_unavailable);
         assert_eq!(temperature.cpu_critical_margin_c, Some(0.0));
+    }
+
+    #[test]
+    fn lost_array_visibility_stops_before_work_or_on_a_later_tick() {
+        use darcbench_inventory::storage::MdRaid;
+        let mut storage = StorageInfo {
+            devices: vec![],
+            mounts: vec![],
+            complex_stack: true,
+            stack_indicators: vec![],
+            md_raid: None,
+        };
+        assert!(MdMonitor::for_storage(&storage).is_none());
+        assert!(md_change(None).is_none());
+        let idle = MdRaid {
+            arrays: 1,
+            ..MdRaid::default()
+        };
+        for status in [
+            MdRaid {
+                checking: 1,
+                ..idle
+            },
+            MdRaid { unknown: 1, ..idle },
+        ] {
+            storage.md_raid = Some(status);
+            assert!(MdMonitor::for_storage(&storage).is_none());
+        }
+        // No possible live snapshot can match a visible array with no device.
+        storage.md_raid = Some(idle);
+        let monitor = MdMonitor::for_storage(&storage).unwrap();
+        for baseline in [true, false] {
+            let handle = watchdog_handle();
+            let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+            let snapshot = TelemetrySnapshot {
+                cpu_unavailable: true,
+                cpu_external_unavailable: true,
+                ..Default::default()
+            };
+            let scope = (!baseline).then(|| handle.telemetry_scope());
+            assert!(!watchdog.observe(&handle, snapshot, scope, md_change(Some(&monitor))));
+            assert!(handle.is_cancelled());
+            assert!(handle
+                .stopped_because
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .contains("RAID"));
+            assert_eq!(handle.telemetry_count(), 1);
+        }
     }
 
     #[test]

@@ -619,6 +619,74 @@ class FieldStudy(unittest.TestCase):
                 (folder / "temp2_label").write_text("other")
                 self.assertRaisesRegex(Stop, "identity changed", kit["observe"], sensors)
 
+    def test_md_snapshot_rejects_maintenance_gaps_and_degraded_arrays(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = root / "proc"
+            snapshot = lambda: kit["md_snapshot"](root, proc)
+            self.assertEqual(snapshot(), ())
+            proc.write_text("Personalities : [raid1]\nmd9 : active raid1\n")
+            self.assertRaisesRegex(Stop, "coverage", snapshot)
+            md = root / "md9/md"
+            md.mkdir(parents=True)
+            (md / "level").write_text("raid0")
+            self.assertEqual(snapshot(), (("md9", "raid0"),))
+            (md / "level").write_text("raid1")
+            self.assertRaises(Stop, snapshot)
+            (md / "degraded").write_text("0")
+            for state in ("check", "resync", "repair", "recover", "reshape", "frozen", "PRIVATE"):
+                (md / "sync_action").write_text(state)
+                self.assertRaisesRegex(Stop, "busy, degraded or unreadable", snapshot)
+            (md / "sync_action").write_text("idle")
+            self.assertEqual(snapshot(), (("md9", "raid1"),))
+            for count in ("1", "", "invalid"):
+                (md / "degraded").write_text(count)
+                self.assertRaises(Stop, snapshot)
+
+    def test_field_rechecks_the_signed_array_status(self):
+        inventory = readiness()[0]["inventory"]
+        md = dict(arrays=2, checking=0, rebuilding=0, degraded=0, unknown=0)
+        inventory["storage"] = {"md_raid": md}
+        self.assertEqual(kit["check_machine"](inventory), "bare_metal")
+        for field, value in [("checking", 1), ("unknown", 1), ("degraded", 1),
+                             ("rebuilding", 1), ("arrays", 0), ("checking", False)]:
+            with patch.dict(md, {field: value}), self.assertRaisesRegex(Stop, "RAID"):
+                kit["check_machine"](inventory)
+        md["mismatch_reports"] = 1
+        self.assertEqual(kit["check_machine"](inventory), "bare_metal")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "doctor.json"
+            plan = readiness()[1]["preflight"]
+            plan["findings"] = [{"check": "storage.md_raid", "severity": "info",
+                                 "blocking": False, "message": "PRIVATE"}]
+            self.assertRaisesRegex(Stop, "safety", kit["check_preflight"], plan)
+            path.write_text(json.dumps({"preflight": plan, "md_raid": {"PRIVATE": True}}))
+            self.assertEqual(kit["refusal_summary"](path, Path(tmp)), " (storage.md_raid)")
+
+    def test_md_guard_refuses_before_launch_and_interrupts_during_collection(self):
+        for scenario, calls in [("before", [Stop("RAID")]),
+                                ("during", [(), Stop("RAID")]),
+                                ("changed", [(), (("md1", "raid1"),)]),
+                                ("after", [(), Stop("RAID")])]:
+            with self.subTest(case=scenario), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(subprocess, "Popen") as spawn, \
+                    patch.dict(kit["invoke"].__globals__, {"md_snapshot": unittest.mock.Mock(side_effect=calls)}):
+                directory = Path(tmp)
+                self.package(directory)
+                proc = spawn.return_value
+                proc.poll.return_value = 0 if scenario == "after" else None
+                proc.returncode = 0 if scenario == "after" else 130
+                with self.assertRaisesRegex(Stop, "RAID"):
+                    kit["invoke"]("agent", directory, "run", kit["PLAN"], kit["monitors"](directory))
+                if scenario == "before":
+                    spawn.assert_not_called()
+                elif scenario == "after":
+                    proc.send_signal.assert_not_called()
+                else:
+                    proc.send_signal.assert_called_once_with(signal.SIGINT)
+                    proc.wait.assert_called_once_with(timeout=90)
+
+    @patch.dict(kit["invoke"].__globals__, {"md_snapshot": lambda: ()})
     def test_wall_clock_limits_final_wait_and_rejects_late_success(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "Popen") as spawn:
             directory = Path(tmp)
@@ -634,6 +702,7 @@ class FieldStudy(unittest.TestCase):
             proc.send_signal.assert_not_called()
             self.assertEqual(json.loads((directory / "run.status.json").read_bytes())["seconds"], 900)
 
+    @patch.dict(kit["invoke"].__globals__, {"md_snapshot": lambda: ()})
     def test_observer_overrun_interrupts_before_wait_and_keeps_the_reading(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "Popen") as spawn:
             directory = Path(tmp)
@@ -648,6 +717,7 @@ class FieldStudy(unittest.TestCase):
             proc.wait.assert_called_once_with(timeout=90)
             self.assertEqual(json.loads((directory / "temperatures.ndjson").read_bytes())["max_c"], 40)
 
+    @patch.dict(kit["invoke"].__globals__, {"md_snapshot": lambda: ()})
     def test_guard_interrupts_and_waits_for_the_agent(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "Popen") as spawn:
             directory = Path(tmp)
@@ -663,6 +733,7 @@ class FieldStudy(unittest.TestCase):
             self.assertEqual(json.loads((directory / "temperatures.ndjson").read_text())["max_c"], 86)
             self.assertEqual(json.loads((directory / "run.status.json").read_bytes())["exit"], 130)
 
+    @patch.dict(kit["invoke"].__globals__, {"md_snapshot": lambda: ()})
     def test_channel_replacement_interrupts_the_agent(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(subprocess, "Popen") as spawn:
             directory = Path(tmp)

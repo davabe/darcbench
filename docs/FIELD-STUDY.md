@@ -124,6 +124,15 @@ each run. It allows warnings for the governor, memory allocation and load
 ceiling. Review them before collection. It also checks the actual signed
 preflight afterwards. The agent's own safety controls remain active.
 
+On Linux software RAID, keep the visible arrays idle and healthy throughout
+the series. The helper checks array names and levels before starting the
+agent, at each temperature observation and after it exits. It requests
+cancellation if maintenance begins, an array becomes degraded, coverage
+changes or a required status becomes unreadable. It also checks the
+activity recorded in the signed inventory when present. Preserve any
+interrupted attempt and wait for maintenance to finish on its own.
+For limitations see [environmental controls](BENCHMARK-METHODOLOGY.md#5-environmental-controls).
+
 Missing cache domains make a memory comparison impossible. The helper
 checks coverage before placing load, compares the domains with the first
 attempt and checks each signed observation against its preview. Keep

@@ -391,7 +391,14 @@ export interface Inventory {
     instruction_sets: string[];
   };
   memory: { total_bytes: number; available_bytes: number; swap_total_bytes: number };
-  storage: { complex_stack: boolean; stack_indicators: string[] };
+  storage: {
+    complex_stack: boolean;
+    stack_indicators: string[];
+    md_raid?: {
+      arrays: number; checking: number; rebuilding: number; degraded: number;
+      unknown: number; mismatch_reports?: number;
+    };
+  };
   software: { production_likelihood: string; production_signals: string[] };
   gaps: { field: string; reason: string }[];
 }

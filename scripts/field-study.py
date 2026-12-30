@@ -67,7 +67,7 @@ def check_preflight(preflight):
     for finding in preflight["findings"]:
         code = finding["check"]
         require(not finding["blocking"] and finding["severity"] != "error", "Blocking finding")
-        require(code not in {"system.production", "system.listener_coverage", "system.load",
+        require(code not in {"system.production", "system.listener_coverage", "system.load", "storage.md_raid",
                              "cpu.thermal", "memory.swap"}, "Review host safety")
         if finding["severity"] != "info":
             require(code in {"cpu.governor", "memory.allocation", "environment.load_ceiling"},
@@ -86,6 +86,12 @@ def check_machine(inventory):
     require(system["scope"] in {"bare_metal", "unknown"}, "This study excludes guests")
     require(inventory["software"]["production_likelihood"] == "unlikely",
             "Potential production services")
+    md = inventory.get("storage", {}).get("md_raid")
+    if md is not None:
+        require(isinstance(md, dict) and type(md.get("arrays")) is int and md["arrays"] > 0
+                and all(type(md.get(k)) is int and md[k] == 0
+                        for k in ("checking", "rebuilding", "degraded", "unknown")),
+                "Review Linux software RAID activity or coverage")
     # The operator separately confirms a dedicated physical host. Preserve
     # an unknown firmware classification throughout the report.
     return system["scope"]
@@ -151,6 +157,33 @@ def optional_read(path):
         return path.read_text().strip()
     except FileNotFoundError:
         return None
+
+
+def md_snapshot(root=Path("/sys/block"), table=Path("/proc/mdstat")):
+    """Check visible arrays, retaining their identities only in process memory."""
+    try:
+        arrays = []
+        for device in sorted(root.iterdir()):
+            if not device.name.startswith("md"):
+                continue
+            md = device / "md"
+            level = (md / "level").read_text().strip()
+            action = optional_read(md / "sync_action")
+            degraded = optional_read(md / "degraded")
+            plain = level in ("linear", "raid0")
+            require(level and (action == "idle" or (plain and action is None))
+                    and (degraded == "0" or (plain and degraded is None)),
+                    "Linux software RAID is busy, degraded or unreadable")
+            arrays.append((device.name, level))
+        # Membership only. Never use a name from the proc table as a path.
+        proc = optional_read(table)
+        if proc is not None:
+            names = {parts[0] for line in proc.splitlines() if len(parts := line.split()) >= 2
+                     and parts[0].startswith("md") and parts[1] == ":"}
+            require(names == {name for name, _ in arrays}, "Linux software RAID coverage changed")
+        return tuple(arrays)
+    except (OSError, UnicodeError):
+        raise Stop("Cannot check Linux software RAID activity") from None
 
 
 def critical_limit(path):
@@ -341,7 +374,7 @@ def refusal_summary(path, root=Path("/sys/class/hwmon")):
         # private paths, listener details or other machine-specific data.
         for finding in preflight.get("findings", []):
             code = finding.get("check")
-            if code in ("system.production", "system.listener_coverage", "system.load"):
+            if code in ("system.production", "system.listener_coverage", "system.load", "storage.md_raid"):
                 notes.append(code)
             elif finding.get("blocking") is True:
                 if code in ("state.directory", "storage.free_space", "storage.results_space",
@@ -389,6 +422,7 @@ def invoke(binary, folder, action, arguments=(), sensors=None):
     status = {"started_unix": time.time(), "exit": None}
     dest = folder / f"{action}.json"
     try:
+        arrays = md_snapshot() if action == "run" else None
         # Never inherit proxy credentials, tokens or an ambient DARCBENCH_HOME.
         with dest.open("xb") as stdout, (folder / f"{action}.stderr").open("xb") as stderr:
             process = subprocess.Popen(
@@ -405,6 +439,7 @@ def invoke(binary, folder, action, arguments=(), sensors=None):
                             reading = observe(sensors)
                             print(json.dumps({"seconds": elapsed, **reading}), file=output, flush=True)
                             check_temperature(reading)
+                            require(md_snapshot() == arrays, "Linux software RAID membership changed")
                             # Account for acquisition and evidence writes before waiting.
                             remaining = MAX_RUN_SECONDS - (time.monotonic() - started)
                             require(remaining > 0, "Study wall time limit reached")
@@ -415,6 +450,7 @@ def invoke(binary, folder, action, arguments=(), sensors=None):
                         # A successful exit between checks cannot waive the deadline.
                         require(time.monotonic() - started < MAX_RUN_SECONDS,
                                 "Study wall time limit reached")
+                        require(md_snapshot() == arrays, "Linux software RAID membership changed")
                 else:
                     process.wait(timeout=120)
             finally:

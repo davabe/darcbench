@@ -71,6 +71,18 @@ beforeEach(() => {
 });
 
 describe('startup', () => {
+  it('keeps RAID maintenance, coverage and reported mismatches distinct', async () => {
+    vi.stubGlobal('fetch', agent({ inventory: {
+      platform: { scope: 'bare_metal' }, cpu: { logical_cpus: 8 },
+      memory: { total_bytes: 2 ** 30 }, software: { production_signals: [] }, gaps: [],
+      storage: { md_raid: { arrays: 3, checking: 1, rebuilding: 0, degraded: 0, unknown: 1, mismatch_reports: 2 } },
+    } }));
+    await renderApp();
+    const status = await screen.findByText(/Linux software RAID at inventory time/);
+    expect(status.textContent).toMatch(/3 visible · 1 checking · 0 synchronising or repairing · 0 degraded/);
+    expect(status.textContent).toMatch(/1 with incomplete coverage · 2 with reported mismatches/);
+  });
+
   it.each([
     [0.001, [{ quota_us: 1000, period_us: 1000000 }], false, '0.001 CPU'],
     [null, [], false, 'No visible limit'],

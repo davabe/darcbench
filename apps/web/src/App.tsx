@@ -260,6 +260,17 @@ function Dashboard() {
               Production signals include {inventory.software.production_signals.join(', ')}.
             </p>
           )}
+          {inventory.storage?.md_raid && (
+            <p className="muted">
+              Linux software RAID at inventory time · {inventory.storage.md_raid.arrays} visible
+              {' · '}{inventory.storage.md_raid.checking} checking
+              {' · '}{inventory.storage.md_raid.rebuilding} synchronising or repairing
+              {' · '}{inventory.storage.md_raid.degraded} degraded
+              {' · '}{inventory.storage.md_raid.unknown} with incomplete coverage
+              {inventory.storage.md_raid.mismatch_reports
+                ? ` · ${inventory.storage.md_raid.mismatch_reports} with reported mismatches` : ''}
+            </p>
+          )}
         </section>
       )}
 

@@ -690,7 +690,33 @@ fn check(input: &PreflightInput<'_>, results: ResultsSpace) -> PreflightComplete
         }
     }
 
-    // --- degraded storage ----------------------------------------------------------
+    // A RAID consistency check can consume I/O and CPU with a low load per
+    // worker. Keep the diagnosis independent of the filesystem being timed.
+    if let Some(md) = inventory.storage.md_raid {
+        if md.busy_or_degraded() || md.unknown > 0 {
+            findings.push(PreflightFinding {
+                check: "storage.md_raid".into(),
+                severity: if input.require_all { Severity::Error } else { Severity::Warning },
+                message: format!(
+                    "Linux software RAID has {} array(s) checking, {} synchronising or repairing, {} degraded and {} with incomplete visibility. Wait for maintenance to finish and confirm array health before measuring.",
+                    md.checking, md.rebuilding, md.degraded, md.unknown
+                ),
+                blocking: input.require_all,
+            });
+        }
+        if md.mismatch_reports > 0 {
+            findings.push(PreflightFinding {
+                check: "storage.md_mismatch".into(),
+                severity: Severity::Info,
+                message: format!(
+                    "Linux MD reports a nonzero mismatch counter on {} array(s). Review the array logs separately. This counter alone cannot establish data loss.",
+                    md.mismatch_reports
+                ),
+                blocking: false,
+            });
+        }
+    }
+
     if inventory.storage.complex_stack {
         findings.push(PreflightFinding {
             check: "storage.stack".into(),
@@ -831,7 +857,12 @@ fn classify(
     // Anything above observational on a machine that looks live is a
     // production risk, regardless of the module's own classification.
     if max_safety > SafetyClass::Observational
-        && (production == ProductionLikelihood::Likely || incomplete_listeners(inventory))
+        && (production == ProductionLikelihood::Likely
+            || incomplete_listeners(inventory)
+            || inventory
+                .storage
+                .md_raid
+                .is_some_and(|md| md.busy_or_degraded()))
     {
         return RiskClass::ProductionRisk;
     }
@@ -896,6 +927,7 @@ mod tests {
 
     fn quiet_inventory() -> Inventory {
         let mut inv = Inventory::collect();
+        inv.storage.md_raid = None;
         inv.gaps.retain(|gap| gap.field != LISTENER_FIELD);
         inv.platform.load1 = Some(0.0);
         inv.memory.swap_total_bytes = 0;
@@ -1804,6 +1836,70 @@ mod tests {
             ),
             RiskClass::Safe
         );
+    }
+
+    #[test]
+    fn md_activity_requires_acknowledgement_even_for_a_quiet_cpu_only_plan() {
+        use darcbench_inventory::storage::MdRaid;
+        let registry = Registry::builtin();
+        let mut inv = quiet_inventory();
+        let dir = std::env::temp_dir();
+        let modules = [ModuleId::new("cpu.mixed").unwrap()];
+        let params = ModuleParams::for_profile(Profile::Quick);
+        let idle = MdRaid {
+            arrays: 1,
+            ..MdRaid::default()
+        };
+        for md in [
+            idle,
+            MdRaid {
+                checking: 1,
+                ..idle
+            },
+            MdRaid {
+                rebuilding: 1,
+                ..idle
+            },
+            MdRaid {
+                degraded: 1,
+                ..idle
+            },
+            MdRaid { unknown: 1, ..idle },
+        ] {
+            inv.storage.md_raid = Some(md);
+            let mut plan = input(&inv, &registry, &modules, &dir, &params);
+            let result = run(&plan);
+            assert_eq!(result.passed, !md.busy_or_degraded());
+            assert_eq!(
+                result.risk == RiskClass::ProductionRisk,
+                md.busy_or_degraded()
+            );
+            let finding = |p: &PreflightCompleted| {
+                p.findings
+                    .iter()
+                    .find(|f| f.check == "storage.md_raid")
+                    .map(|f| f.blocking)
+            };
+            assert_eq!(finding(&result), (md != idle).then_some(false));
+            plan.force = true;
+            assert!(run(&plan).passed);
+            plan.require_all = true;
+            let strict = run(&plan);
+            assert_eq!(finding(&strict), (md != idle).then_some(true));
+            assert_eq!(strict.passed, md == idle);
+        }
+        inv.storage.md_raid = Some(MdRaid {
+            mismatch_reports: 1,
+            ..idle
+        });
+        let result = run(&input(&inv, &registry, &modules, &dir, &params));
+        assert!(result.passed);
+        assert!(result
+            .findings
+            .iter()
+            .any(|f| f.check == "storage.md_mismatch"
+                && f.severity == Severity::Info
+                && !f.blocking));
     }
 
     #[test]
