@@ -68,8 +68,8 @@ PostgreSQL also retains the underlying scheduled transactions in context.
 | [`storage.mixed`](../benchmarks/storage/storage.mixed.json) | 4.0.0 | Profiled | `writes_temporary_files` | 2 GiB | 10 | 0.20 |
 | [`network.transfer`](../benchmarks/network/network.transfer.json) | 4.0.1 | Profiled | `uses_network` | 0 | 7 | 0.30 |
 | [`web.static`](../benchmarks/web/web.static.json) | 2.2.0 | Profiled | `provisions_services` | 0 | 7 | 0.20 |
-| [`php.runtime`](../benchmarks/web/php.runtime.json) | 2.0.1 | Profiled | `provisions_services` | 64 KiB | 7 | 0.20 |
-| [`node.runtime`](../benchmarks/web/node.runtime.json) | 4.0.0 | Profiled | `provisions_services` | 1 MiB | 7 | 0.20 |
+| [`php.runtime`](../benchmarks/web/php.runtime.json) | 2.0.2 | Profiled | `provisions_services` | 64 KiB | 7 | 0.20 |
+| [`node.runtime`](../benchmarks/web/node.runtime.json) | 4.0.1 | Profiled | `provisions_services` | 1 MiB | 7 | 0.20 |
 | [`database.oltp`](../benchmarks/database/database.oltp.json) | 2.1.0 | Fixed | `provisions_services` | 0 | 12 | 0.15 |
 | [`database.cache`](../benchmarks/database/database.cache.json) | 2.2.0 | Fixed | `provisions_services` | 0 | 6 | 0.15 |
 | [`wordpress.site`](../benchmarks/wordpress/wordpress.site.json) | 2.0.1 | Fixed | `provisions_services` | 350 MiB | 5 | 0.20 |
@@ -183,6 +183,13 @@ and fixed arguments. Never build a shell command from operator input. Report
 cleanup failures. Forced termination and blocked kernel calls can delay or
 prevent cleanup. See [runtime discovery](adr/0013-executing-a-discovered-runtime.md)
 and [module isolation](adr/0006-module-isolation.md).
+
+For `php.runtime` 2.0.2 and `node.runtime` 4.0.1, signed module context
+includes `resident_watch`. Each field is an unsigned integer. The verifier
+checks `interval_ms` (50) and `limit_bytes` (128 MiB for PHP, 256 MiB for
+Node). The sum of `observations` and `unavailable` times the interval must
+fit within the module duration. The counts describe the supervisor's
+coverage. They never enter a metric or comparison key.
 
 ## Metric conventions
 

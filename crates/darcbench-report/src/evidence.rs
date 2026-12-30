@@ -489,6 +489,40 @@ pub(crate) fn comparison_coverage(
     Ok(coverage)
 }
 
+/// Version gates shared by the signed summary, partial streams and replay.
+/// A new runtime has to opt into the whole evidence contract in one place.
+/// Memory reservation forecasts remain frozen separately for each plan.
+#[derive(Clone, Copy)]
+enum RuntimeContract {
+    Legacy,
+    Calibration,
+    StartupWait,
+    ResidentWatch(u64),
+}
+
+impl RuntimeContract {
+    fn lookup(id: &str, version: &str) -> Option<Self> {
+        Some(match (id, version) {
+            ("php.runtime", "1.0.1" | "1.0.2") | ("node.runtime", "1.0.1") => Self::Legacy,
+            ("php.runtime", "1.1.0") | ("node.runtime", "2.0.0") => Self::Calibration,
+            ("php.runtime", "2.0.0" | "2.0.1") | ("node.runtime", "3.0.0" | "3.0.1" | "4.0.0") => {
+                Self::StartupWait
+            }
+            ("php.runtime", "2.0.2") => Self::ResidentWatch(128 << 20),
+            ("node.runtime", "4.0.1") => Self::ResidentWatch(256 << 20),
+            _ => return None,
+        })
+    }
+
+    fn calibrated(self) -> bool {
+        !matches!(self, Self::Legacy)
+    }
+
+    fn startup_wait(self) -> bool {
+        matches!(self, Self::StartupWait | Self::ResidentWatch(_))
+    }
+}
+
 /// Immutable fact lists from the first signed workload-profile contract.
 /// Cross-checked against the published manifests in the contract suite.
 /// Older and unrecognised versions have no complete comparison contract.
@@ -591,38 +625,37 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 &KEYS[..5]
             }
         }
-        ("node.runtime", "2.0.0") => &[
-            "module.version",
-            "agent.build_target",
-            "node.version",
-            "node.v8",
-            "node.jitless",
-        ],
-        ("node.runtime", "3.0.0" | "3.0.1" | "4.0.0") => &[
-            "module.version",
-            "agent.build_target",
-            "node.version",
-            "node.v8",
-            "node.jitless",
-            "startup_wait_method",
-        ],
-        ("php.runtime", "1.0.1" | "1.0.2" | "1.1.0") => &[
-            "module.version",
-            "agent.build_target",
-            "php.version",
-            "php.sapi",
-            "php.opcache_enabled",
-            "php.zts",
-        ],
-        ("php.runtime", "2.0.0" | "2.0.1") => &[
-            "module.version",
-            "agent.build_target",
-            "php.version",
-            "php.sapi",
-            "php.opcache_enabled",
-            "php.zts",
-            "startup_wait_method",
-        ],
+        ("node.runtime", _) => {
+            const KEYS: &[&str] = &[
+                "module.version",
+                "agent.build_target",
+                "node.version",
+                "node.v8",
+                "node.jitless",
+                "startup_wait_method",
+            ];
+            match RuntimeContract::lookup(id, version)? {
+                RuntimeContract::Legacy => return None,
+                RuntimeContract::Calibration => &KEYS[..5],
+                RuntimeContract::StartupWait | RuntimeContract::ResidentWatch(_) => KEYS,
+            }
+        }
+        ("php.runtime", _) => {
+            const KEYS: &[&str] = &[
+                "module.version",
+                "agent.build_target",
+                "php.version",
+                "php.sapi",
+                "php.opcache_enabled",
+                "php.zts",
+                "startup_wait_method",
+            ];
+            if RuntimeContract::lookup(id, version)?.startup_wait() {
+                KEYS
+            } else {
+                &KEYS[..6]
+            }
+        }
         ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2" | "2.2.0") => &[
             "module.version",
             "agent.build_target",
@@ -1180,6 +1213,7 @@ pub(crate) fn service_attempts(
 /// its specific calculation. Keep these rules independent of the mutable
 /// catalogue and of the code producing the evidence.
 mod contracts {
+    use super::RuntimeContract;
     use super::{
         close_positive, schedule, InconsistentMetric, Metric, ModuleResult, ModuleStatus, Profile,
     };
@@ -1235,7 +1269,7 @@ mod contracts {
                 ("download.single", "Mbit/s", Higher, Network),
                 ("download.multi", "Mbit/s", Higher, Network),
             ],
-            ("node.runtime", "1.0.1" | "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0") => &[
+            ("node.runtime", _) if RuntimeContract::lookup(id, version).is_some() => &[
                 ("json.stringify", "ops/s", Higher, Runtime),
                 ("json.parse", "ops/s", Higher, Runtime),
                 ("ssr.render", "ops/s", Higher, Runtime),
@@ -1244,7 +1278,7 @@ mod contracts {
                 ("module.load", "ops/s", Higher, Runtime),
                 ("startup.cold", "ms", Lower, Runtime),
             ],
-            ("php.runtime", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1") => &[
+            ("php.runtime", _) if RuntimeContract::lookup(id, version).is_some() => &[
                 ("json.encode", "ops/s", Higher, Runtime),
                 ("json.decode", "ops/s", Higher, Runtime),
                 ("array.ops", "ops/s", Higher, Runtime),
@@ -1315,18 +1349,14 @@ mod contracts {
     /// Cold start has no script checksum. For these checked workloads a
     /// wrong checksum already made that invocation fail and stream zero.
     pub(super) fn can_disagree(module: &ModuleResult, key: &str) -> bool {
-        !matches!(
-            (key, module.module.version.as_str()),
-            ("startup.cold", _)
-                | (
-                    "async.fileio" | "module.load",
-                    "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0"
-                )
-                | (
-                    "hash.password",
-                    "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1"
-                )
-        )
+        match key {
+            "startup.cold" | "hash.password" => false,
+            "async.fileio" | "module.load" => {
+                !RuntimeContract::lookup(module.module.id.as_str(), module.module.version.as_str())
+                    .is_some_and(RuntimeContract::calibrated)
+            }
+            _ => true,
+        }
     }
 
     /// A failed script streams zero. Other invocations keep the calibrated
@@ -1388,10 +1418,8 @@ mod contracts {
                         .and_then(serde_json::Value::as_u64)
                         == Some(8);
                 }
-                ("hash.password", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1") => {
-                    ("bcrypt_cost", 8, "bcrypt_check", 60 + 256 * 48 + 56)
-                }
-                ("module.load", "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0") => {
+                ("hash.password", _) => ("bcrypt_cost", 8, "bcrypt_check", 60 + 256 * 48 + 56),
+                ("module.load", _) if !can_disagree(module, &metric.key) => {
                     ("module_tree_size", 64, "module_load_check", 64 * 48)
                 }
                 _ => return true,
@@ -1492,6 +1520,28 @@ mod contracts {
             n = ((n as f64 * growth) as u64).min(FILE_OPS);
         }
         None
+    }
+
+    fn resident_watch(module: &ModuleResult, limit: u64) -> bool {
+        let Some(watch) = module
+            .context
+            .get("resident_watch")
+            .and_then(|v| v.as_object())
+        else {
+            return false;
+        };
+        let number = |key: &str| watch.get(key).and_then(|v| v.as_u64());
+        // There is only one child at a time. The first observation for
+        // each invocation is due after one complete interval.
+        let minimum = number("observations")
+            .zip(number("unavailable"))
+            .and_then(|(a, b)| a.checked_add(b))
+            .and_then(|reads| reads.checked_mul(50));
+        watch.len() == 4
+            && number("interval_ms") == Some(50)
+            && number("limit_bytes") == Some(limit)
+            && module.duration_ms.is_finite()
+            && minimum.is_some_and(|ms| ms as f64 <= module.duration_ms * (1.0 + 1e-12))
     }
 
     fn node_file_budget(module: &ModuleResult, workload: Profile) -> bool {
@@ -1674,10 +1724,8 @@ mod contracts {
         {
             return Err(issue(0, "cache.duration"));
         }
-        if matches!(
-            (id, version),
-            ("node.runtime", "3.0.0" | "3.0.1" | "4.0.0") | ("php.runtime", "2.0.0" | "2.0.1")
-        ) {
+        let contract = RuntimeContract::lookup(id, version);
+        if contract.is_some_and(RuntimeContract::startup_wait) {
             let valid = match module
                 .context
                 .get("startup_wait_method")
@@ -1692,17 +1740,18 @@ mod contracts {
                 return Err(issue(0, "context.startup_wait_method"));
             }
         }
-        if matches!(
-            (id, version),
-            ("node.runtime", "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0")
-        ) && !node_file_budget(module, workload)
-        {
-            return Err(issue(0, "context.async_fileio"));
+        if let Some(RuntimeContract::ResidentWatch(limit)) = contract {
+            if !resident_watch(module, limit) {
+                return Err(issue(0, "context.resident_watch"));
+            }
         }
-        if matches!((id, version), ("php.runtime", "1.1.0" | "2.0.0" | "2.0.1"))
-            && !php_calibration(module, workload, rules)
-        {
-            return Err(issue(0, "context.calibration"));
+        if contract.is_some_and(RuntimeContract::calibrated) {
+            if id == "node.runtime" && !node_file_budget(module, workload) {
+                return Err(issue(0, "context.async_fileio"));
+            }
+            if id == "php.runtime" && !php_calibration(module, workload, rules) {
+                return Err(issue(0, "context.calibration"));
+            }
         }
         if !paired(module)
             || rules.iter().any(|&(key, _, _, kind)| {
@@ -2432,8 +2481,8 @@ pub(crate) mod contract_tests {
             id,
             match id {
                 "database.cache" => "2.0.0",
-                "php.runtime" => "2.0.1",
-                "node.runtime" => "4.0.0",
+                "php.runtime" => "2.0.2",
+                "node.runtime" => "4.0.1",
                 _ => "1.0.1",
             },
         );
@@ -2441,6 +2490,14 @@ pub(crate) mod contract_tests {
             module
                 .context
                 .insert("startup_wait_method".into(), json!("pidfd_poll"));
+            let limit = if id == "php.runtime" { 128 } else { 256 };
+            module.context.insert(
+                "resident_watch".into(),
+                json!({
+                    "interval_ms":50, "limit_bytes":limit << 20,
+                    "observations":1, "unavailable":0,
+                }),
+            );
         }
         if id == "node.runtime" {
             module.context.insert("module_tree_size".into(), json!(64));
@@ -3327,20 +3384,33 @@ pub(crate) mod contract_tests {
 
     #[test]
     fn stable_but_incorrect_interpreter_work_is_not_evidence() {
-        for (id, property, check) in [
-            ("php.runtime", "bcrypt_cost", "bcrypt_check"),
-            ("node.runtime", "module_tree_size", "module_load_check"),
+        for (id, versions, property, check) in [
+            (
+                "php.runtime",
+                &["1.0.1", "1.0.2", "1.1.0", "2.0.0", "2.0.1", "2.0.2"][..],
+                "bcrypt_cost",
+                "bcrypt_check",
+            ),
+            (
+                "node.runtime",
+                &["2.0.0", "3.0.0", "3.0.1", "4.0.0", "4.0.1"][..],
+                "module_tree_size",
+                "module_load_check",
+            ),
         ] {
-            let m = fixture(id);
-            inspect(&m).unwrap();
-            for field in ["iterations", "checksum"] {
-                let mut wrong = m.clone();
-                wrong.context.get_mut(check).unwrap()[field] = json!(1);
-                assert_eq!(inspect(&wrong).unwrap_err().field, "samples");
+            for &version in versions {
+                let mut m = fixture(id);
+                m.module.version = version.into();
+                m.context.insert("workload_version".into(), json!(version));
+                inspect(&m).unwrap();
+                for field in ["iterations", "checksum"] {
+                    let mut wrong = m.clone();
+                    wrong.context.get_mut(check).unwrap()[field] = json!(1);
+                    assert_eq!(inspect(&wrong).unwrap_err().field, "samples");
+                }
+                m.context.insert(property.into(), json!(7));
+                assert!(inspect(&m).is_err());
             }
-            let mut wrong = m;
-            wrong.context.insert(property.into(), json!(7));
-            assert!(inspect(&wrong).is_err());
         }
     }
 
@@ -3394,8 +3464,10 @@ pub(crate) mod contract_tests {
     fn runtime_versions_share_one_measurement_contract() {
         for (id, before, after) in [
             ("php.runtime", "2.0.0", "2.0.1"),
+            ("php.runtime", "2.0.1", "2.0.2"),
             ("node.runtime", "3.0.0", "3.0.1"),
             ("node.runtime", "3.0.1", "4.0.0"),
+            ("node.runtime", "4.0.0", "4.0.1"),
         ] {
             assert!(comparability_keys(id, after).is_some());
             assert_eq!(
@@ -3404,6 +3476,9 @@ pub(crate) mod contract_tests {
             );
             for version in [before, after] {
                 let mut m = fixture(id);
+                if version != m.module.version {
+                    m.context.remove("resident_watch");
+                }
                 m.module.version = version.into();
                 m.context.insert("workload_version".into(), json!(version));
                 inspect(&m).unwrap();
@@ -3417,16 +3492,47 @@ pub(crate) mod contract_tests {
     }
 
     #[test]
+    fn runtime_resident_checks_distinguish_absence_from_impossible_counts() {
+        for id in ["php.runtime", "node.runtime"] {
+            let mut m = fixture(id);
+            let key = "resident_watch";
+            inspect(&m).unwrap();
+            m.context[key]["observations"] = json!(0);
+            inspect(&m).unwrap();
+            m.context[key]["unavailable"] = json!(1);
+            inspect(&m).unwrap();
+            for (field, value) in [
+                ("limit_bytes", json!(1)),
+                ("interval_ms", json!(51)),
+                ("unavailable", json!(-1)),
+                ("observations", json!("0")),
+                ("observations", json!(u64::MAX)),
+                ("observations", json!((m.duration_ms / 50.0).floor() as u64)),
+                ("pid", json!(1)),
+            ] {
+                let mut bad = m.clone();
+                bad.context[key][field] = value;
+                assert_eq!(inspect(&bad).unwrap_err().field, "context.resident_watch");
+            }
+            m.context.remove(key);
+            assert_eq!(inspect(&m).unwrap_err().field, "context.resident_watch");
+        }
+    }
+
+    #[test]
     fn a_patch_version_is_read_like_the_one_before() {
         for (id, before, after, next) in [
             ("network.transfer", "4.0.0", "4.0.1", "4.0.2"),
             ("web.static", "2.1.1", "2.1.2", "2.1.3"),
+            ("php.runtime", "2.0.1", "2.0.2", "2.0.3"),
+            ("node.runtime", "4.0.0", "4.0.1", "4.0.2"),
         ] {
             let keys = |version| comparability_keys(id, version);
             assert!(keys(after).is_some());
             assert_eq!(keys(after), keys(before));
             // An unlisted version is reported as unknown, never verified by guess.
             assert_eq!(keys(next), None);
+            assert!(rules(id, next).is_none());
         }
         let names = |version| {
             let rules = rules("network.transfer", version).unwrap();

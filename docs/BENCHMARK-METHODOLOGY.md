@@ -885,13 +885,13 @@ to the number of responses.
 
 ### PHP and Node.js
 
-[`php.runtime` 2.0.1](../benchmarks/web/php.runtime.json) measures JSON
+[`php.runtime` 2.0.2](../benchmarks/web/php.runtime.json) measures JSON
 encode and decode, array work, template rendering, SHA-256, bcrypt at
 cost 8 and process startup. Record PHP version, CLI SAPI, OPcache and
 thread-safety settings. These CLI measurements cannot predict a production
 FPM pool, a web server integration or an application's cache hit rate.
 
-[`node.runtime` 4.0.0](../benchmarks/web/node.runtime.json) measures JSON
+[`node.runtime` 4.0.1](../benchmarks/web/node.runtime.json) measures JSON
 stringify and parse, server-side rendering, hashing, asynchronous file I/O,
 loading a generated 64-module tree and process startup. The loader clears
 its require cache. Since 4.0.0 the tree is written before the clock starts.
@@ -911,6 +911,19 @@ startup observer polls a process descriptor when available, with a
 when the parent observes exit. PHP confirms a probe that would end
 calibration with a second timing, adds a third on disagreement and keeps
 the ordered probe trace.
+
+Since PHP 2.0.2 and Node 4.0.1 the agent samples the direct interpreter's
+resident memory while waiting, starting after 50 ms. It stops the process
+group on a reading above 128 MiB for PHP or 256 MiB for Node and fails the
+module. The same thresholds apply to readiness probes. The installed PHP
+and V8 limits stay unchanged. An observation can add some work to a long
+cold start. The agent never waits for a first observation after exit.
+
+For a completed module, `context.resident_watch` records the threshold in
+bytes, the interval in milliseconds and the counts of successful and
+unavailable readings. A zero count can mean that processes exited quickly.
+The totals exclude the separate readiness probe. Short spikes and other
+processes can go unseen. Run on an isolated machine with spare memory.
 
 ### Databases, WordPress and deployment
 

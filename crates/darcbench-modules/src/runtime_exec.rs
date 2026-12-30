@@ -41,6 +41,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+mod resident;
+pub(crate) use resident::Watch as ResidentWatch;
+
 /// Why a candidate interpreter was not used.
 ///
 /// Reported rather than swallowed: "no PHP found" and "PHP found at a path a
@@ -428,14 +431,17 @@ pub(crate) struct Invocation<'a> {
     timeout: Duration,
     reporter: &'a dyn ModuleReporter,
     timed_out: AtomicBool,
+    resident: ResidentWatch,
     startup_waits: AtomicU8,
 }
 
 // The fixed-repetition harness checks the reporter between attempts. A
-// timeout must stop the module there, even if many repetitions remain.
+// timeout or excess RSS must stop the module there, even on a warmup.
 impl ModuleReporter for Invocation<'_> {
     fn is_cancelled(&self) -> bool {
-        self.timed_out.load(Ordering::Relaxed) || self.reporter.is_cancelled()
+        self.timed_out.load(Ordering::Relaxed)
+            || self.resident.exceeded()
+            || self.reporter.is_cancelled()
     }
 
     fn sample(
@@ -463,6 +469,7 @@ impl<'a> Invocation<'a> {
         script: &'a ScriptFile,
         timeout: Duration,
         reporter: &'a dyn ModuleReporter,
+        resident_bytes: u64,
     ) -> Self {
         Self {
             interpreter,
@@ -470,6 +477,7 @@ impl<'a> Invocation<'a> {
             timeout,
             reporter,
             timed_out: AtomicBool::new(false),
+            resident: ResidentWatch::new(resident_bytes),
             startup_waits: AtomicU8::new(0),
         }
     }
@@ -484,13 +492,14 @@ impl<'a> Invocation<'a> {
         }
     }
 
-    pub(crate) fn record_startup_wait(
+    pub(crate) fn record_supervision(
         &self,
         context: &mut serde_json::Map<String, serde_json::Value>,
         warnings: &mut Vec<Warning>,
     ) {
         let method = self.startup_wait_method();
         context.insert("startup_wait_method".into(), method.into());
+        context.insert("resident_watch".into(), self.resident.summary());
         if method == "mixed" {
             let warning = Warning {
                 code: WarningCode::ValidationFailed,
@@ -540,6 +549,12 @@ impl<'a> Invocation<'a> {
                 "runtime timed out during `{key}`"
             )));
         }
+        if self.resident.exceeded() {
+            return Err(ModuleError::Workload(format!(
+                "runtime exceeded the {} MiB resident memory threshold during `{key}`",
+                self.resident.limit_bytes >> 20,
+            )));
+        }
         outcome
     }
 
@@ -569,10 +584,15 @@ impl<'a> Invocation<'a> {
             &args,
             self.timeout,
             self.reporter,
+            &self.resident,
             (action == "noop").then_some(&self.startup_waits),
         )
         .map_err(|error| match error {
             ExecError::Cancelled => ModuleError::Cancelled,
+            ExecError::ResidentLimit { limit_bytes } => failure(&format!(
+                "exceeded the {} MiB resident memory threshold",
+                limit_bytes >> 20,
+            )),
             ExecError::Timeout { .. } => {
                 self.timed_out.store(true, Ordering::Relaxed);
                 failure("timed out")
@@ -763,6 +783,8 @@ pub enum ExecError {
     },
     #[error("`{path}` did not finish within {seconds}s and was killed")]
     Timeout { path: String, seconds: u64 },
+    #[error("runtime exceeded its resident memory threshold of {limit_bytes} bytes")]
+    ResidentLimit { limit_bytes: u64 },
     #[error("could not complete child I/O for `{path}`: {source}")]
     Read {
         path: String,
@@ -865,6 +887,12 @@ pub fn run_with_stdin(
     execute(interpreter, args, input, timeout, None, None, None)
 }
 
+#[derive(Clone, Copy)]
+struct Checks<'a> {
+    resident: &'a ResidentWatch,
+    startup_waits: Option<&'a AtomicU8>,
+}
+
 /// A cancellable child gets a private process group. Non-workload callers
 /// such as proxy validators retain their original process semantics.
 pub(crate) fn run_cancellable(
@@ -872,8 +900,14 @@ pub(crate) fn run_cancellable(
     args: &[&str],
     timeout: Duration,
     reporter: &dyn ModuleReporter,
+    resident: &ResidentWatch,
     startup_waits: Option<&AtomicU8>,
 ) -> Result<Output, ExecError> {
+    if resident.exceeded() {
+        return Err(ExecError::ResidentLimit {
+            limit_bytes: resident.limit_bytes,
+        });
+    }
     execute(
         interpreter,
         args,
@@ -881,7 +915,10 @@ pub(crate) fn run_cancellable(
         timeout,
         Some(reporter),
         None,
-        startup_waits,
+        Some(Checks {
+            resident,
+            startup_waits,
+        }),
     )
 }
 
@@ -937,7 +974,7 @@ fn execute(
     timeout: Duration,
     reporter: Option<&dyn ModuleReporter>,
     client: Option<ContainerClient<'_>>,
-    startup_waits: Option<&AtomicU8>,
+    checks: Option<Checks<'_>>,
 ) -> Result<Output, ExecError> {
     if reporter.is_some_and(ModuleReporter::is_cancelled) {
         return Err(ExecError::Cancelled);
@@ -1004,7 +1041,7 @@ fn execute(
                     started,
                     Duration::ZERO,
                     &path,
-                    startup_waits,
+                    checks,
                     observation,
                 );
             } else {
@@ -1022,7 +1059,7 @@ fn execute(
             started,
             timeout,
             &path,
-            startup_waits,
+            checks,
             observation,
         )?;
         return pipes
@@ -1108,12 +1145,14 @@ fn wait_for_group(
     started: Instant,
     timeout: Duration,
     path: &str,
-    startup_waits: Option<&AtomicU8>,
+    checks: Option<Checks<'_>>,
     mut observation: Option<InterpreterObservation<'_>>,
 ) -> Result<Option<i32>, ExecError> {
     use rustix::process::{kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
     let pid = Pid::from_child(child);
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    let mut next_read = resident::INTERVAL;
+    let startup_waits = checks.and_then(|c| c.startup_waits);
     // Only cold starts include the supervisor's wait in the measured value.
     let mut pidfd = startup_waits.and_then(|_| startup_pidfd(pid));
     let mut methods = 0;
@@ -1136,15 +1175,29 @@ fn wait_for_group(
                 break Err(ExecError::Cancelled)
             }
             Ok(Some(status)) => break Ok(status.exit_status()),
-            Ok(None) if started.elapsed() >= timeout => {
-                break Err(ExecError::Timeout {
-                    path: path.into(),
-                    seconds: timeout.as_secs(),
-                });
-            }
-            Ok(None) if startup_waits.is_none() => std::thread::sleep(CANCEL_INTERVAL),
             Ok(None) => {
-                let remaining = timeout.saturating_sub(started.elapsed());
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
+                    break Err(ExecError::Timeout {
+                        path: path.into(),
+                        seconds: timeout.as_secs(),
+                    });
+                }
+                if let Some(check) = checks.filter(|_| elapsed >= next_read) {
+                    if check.resident.check(child.id()) {
+                        break Err(ExecError::ResidentLimit {
+                            limit_bytes: check.resident.limit_bytes,
+                        });
+                    }
+                    next_read = elapsed.saturating_add(resident::INTERVAL);
+                    // Recheck exit, cancellation and deadline after filesystem I/O.
+                    continue;
+                }
+                let remaining = timeout.saturating_sub(elapsed);
+                if startup_waits.is_none() {
+                    std::thread::sleep(remaining.min(CANCEL_INTERVAL));
+                    continue;
+                }
                 if let Some(fd) = &pidfd {
                     match poll_startup_exit(fd, remaining) {
                         Ok(()) => methods |= PIDFD_POLL,
@@ -1359,7 +1412,8 @@ mod tests {
             r#"echo '{"kind":"error","message":"private-message"}'"#,
         ] {
             let script = ScriptFile::write(&dir, "probe", body).unwrap();
-            let invocation = Invocation::new(&shell, &script, Duration::from_secs(2), &reporter);
+            let invocation =
+                Invocation::new(&shell, &script, Duration::from_secs(2), &reporter, u64::MAX);
             for error in [
                 invocation.describe(&["version"], &[]).unwrap_err(),
                 invocation
@@ -1389,7 +1443,8 @@ mod tests {
             esac
         "#;
         let script = ScriptFile::write(&dir, "probe", body).unwrap();
-        let invocation = Invocation::new(&shell, &script, Duration::from_secs(2), &reporter);
+        let invocation =
+            Invocation::new(&shell, &script, Duration::from_secs(2), &reporter, u64::MAX);
         let description = invocation.describe(&["version"], &["zts"]).unwrap();
         assert_eq!(description["version"], "1.2.3");
         assert!(invocation.describe(&["version"], &["missing"]).is_err());
@@ -1409,7 +1464,8 @@ mod tests {
         let (shell, dir) = runtime_fixture();
         let script = ScriptFile::write(&dir, "probe", r#"echo '{"kind":"noop"}'"#).unwrap();
         let reporter = NullReporter::default();
-        let invocation = Invocation::new(&shell, &script, Duration::from_secs(2), &reporter);
+        let invocation =
+            Invocation::new(&shell, &script, Duration::from_secs(2), &reporter, u64::MAX);
         let (value, elapsed) = invocation.cold_start();
         assert!(value > 0.0);
         assert_eq!(value * f64::from(COLD_STARTS), elapsed);
@@ -1438,7 +1494,13 @@ mod tests {
         params.warmup_reps = 0;
         for measured in [1, 4] {
             params.measured_reps = measured;
-            let invocation = Invocation::new(&shell, &script, Duration::from_millis(80), &reporter);
+            let invocation = Invocation::new(
+                &shell,
+                &script,
+                Duration::from_millis(80),
+                &reporter,
+                u64::MAX,
+            );
             let mut attempts = 0;
             let result = invocation.repetitions(&params, "startup.cold", "ms", 0.0, 1.0, |_| {
                 attempts += 1;
@@ -1450,7 +1512,8 @@ mod tests {
             );
         }
         params.measured_reps = 1;
-        let invocation = Invocation::new(&shell, &script, Duration::from_secs(1), &reporter);
+        let invocation =
+            Invocation::new(&shell, &script, Duration::from_secs(1), &reporter, u64::MAX);
         let result = invocation.repetitions(&params, "test", "ms", 0.0, 1.0, |_| {
             reporter.cancel();
             (0.0, 0.0)
@@ -1461,11 +1524,48 @@ mod tests {
     }
 
     #[test]
+    fn resident_stop_prevents_further_repetitions_and_cold_starts() {
+        let (shell, dir) = runtime_fixture();
+        let script = ScriptFile::write(&dir, "probe", "exec /bin/sleep 2").unwrap();
+        let mut params = ModuleParams::for_profile(darcbench_protocol::Profile::Quick);
+        params.warmup_reps = 0;
+        for measured in [1, 4] {
+            params.measured_reps = measured;
+            let reporter = Supervision::default();
+            let invocation = Invocation::new(&shell, &script, Duration::from_secs(1), &reporter, 1);
+            let mut attempts = 0;
+            let result = invocation.repetitions(&params, "startup.cold", "ms", 0.0, 1.0, |_| {
+                attempts += 1;
+                invocation.cold_start()
+            });
+            assert_eq!(attempts, 1);
+            assert!(matches!(result, Err(ModuleError::Workload(message))
+                if message.contains("resident memory") && !message.contains('/')));
+            assert!(matches!(
+                invocation.describe(&[], &[]),
+                Err(ModuleError::Precondition(_))
+            ));
+            assert_eq!(invocation.resident.summary()["observations"], 1);
+            assert!(matches!(
+                reporter.events.lock().unwrap().as_slice(),
+                [
+                    InterpreterEvent::Started(_),
+                    InterpreterEvent::Reaping,
+                    InterpreterEvent::Finished
+                ]
+            ));
+        }
+        drop(script);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn runtime_contract_retains_failed_attempts_but_summarizes_only_valid_measurements() {
         let (shell, dir) = runtime_fixture();
         let script = ScriptFile::write(&dir, "probe", "").unwrap();
         let reporter = NullReporter::default();
-        let invocation = Invocation::new(&shell, &script, Duration::from_secs(1), &reporter);
+        let invocation =
+            Invocation::new(&shell, &script, Duration::from_secs(1), &reporter, u64::MAX);
         let mut params = ModuleParams::for_profile(darcbench_protocol::Profile::Quick);
         params.warmup_reps = 1;
         params.measured_reps = 6;
@@ -1576,7 +1676,8 @@ mod tests {
         "#,
         )
         .unwrap();
-        for mode in ["timeout", "cancel", "success"] {
+        let modes = ["timeout", "cancel", "resident", "success"];
+        for mode in modes {
             let reporter = Supervision::default();
             let ready = script.directory.join(format!("child.{mode}.ready"));
             let timeout = if mode == "timeout" {
@@ -1599,6 +1700,7 @@ mod tests {
                     &[script.path.to_str().unwrap(), mode],
                     timeout,
                     &reporter,
+                    &ResidentWatch::new(if mode == "resident" { 1 } else { u64::MAX }),
                     Some(&AtomicU8::new(0)),
                 )
             });
@@ -1614,11 +1716,15 @@ mod tests {
             match mode {
                 "timeout" => assert!(matches!(result, Err(ExecError::Timeout { .. }))),
                 "cancel" => assert!(matches!(result, Err(ExecError::Cancelled))),
+                "resident" => assert!(matches!(
+                    result,
+                    Err(ExecError::ResidentLimit { limit_bytes: 1 })
+                )),
                 _ => assert!(result.unwrap().succeeded()),
             }
         }
         std::thread::sleep(Duration::from_millis(600));
-        for mode in ["timeout", "cancel", "success"] {
+        for mode in modes {
             assert!(
                 !script
                     .directory
@@ -1638,12 +1744,19 @@ mod tests {
             path: "/nonexistent/private-marker".into(),
         };
         assert!(matches!(
-            run_cancellable(&missing, &[], Duration::from_secs(1), &reporter, None),
+            run_cancellable(&missing, &[], Duration::from_secs(1), &reporter, &ResidentWatch::new(u64::MAX), None),
             Err(ExecError::Spawn { path, .. }) if path == "[redacted]"
         ));
         reporter.cancel.cancel();
         assert!(matches!(
-            run_cancellable(&missing, &[], Duration::from_secs(1), &reporter, None),
+            run_cancellable(
+                &missing,
+                &[],
+                Duration::from_secs(1),
+                &reporter,
+                &ResidentWatch::new(u64::MAX),
+                None
+            ),
             Err(ExecError::Cancelled)
         ));
         assert!(reporter.events.lock().unwrap().is_empty());

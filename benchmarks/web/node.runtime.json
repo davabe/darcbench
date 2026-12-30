@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "node.runtime",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "title": "Node.js runtime",
   "purpose": "Measure how fast this machine runs Node.js: JSON, server-side rendering, hashing, event-loop file I/O, module loading and process start-up, against the runtime the operator installed, with its Node and V8 versions disclosed.",
   "category": "web",
@@ -33,7 +33,8 @@
     "safe_path_check": "The resolved binary and every ancestor directory must be owned by uid 0 and must not be group- or world-writable. Checking only the file is the classic mistake: whoever can write the directory can replace what is in it. A path that fails is skipped and the reason is reported to the operator, because a binary a non-root user can replace is a privilege-escalation path independently of this benchmark.",
     "environment": "Cleared, not filtered. PHP reads PHP_INI_SCAN_DIR and Node reads NODE_OPTIONS; both turn an environment variable into code execution, and a filter is a list of the ones somebody thought of. The working directory is set to / so nothing can reach a relative path.",
     "script": "Created O_EXCL|O_NOFOLLOW with its mode set at creation, in a scratch directory that is refused if anyone but its owner can write it. A root interpreter pointed at somebody else's script is root code execution just as surely as somebody else's interpreter is.",
-    "not_implemented": "Resource limits on the child. Setting rlimits needs Command::pre_exec, which is unsafe, and unsafe_code = \"forbid\" is workspace-wide - so the child is bounded by wall clock only. Recorded in docs/BACKLOG.md rather than left implied.",
+    "resident_watch": "Checks the direct interpreter every 50 ms while waiting. Observed RSS above 256 MiB stops the process group. Records available and missed observations. Short spikes and descendants can escape observation.",
+    "not_implemented": "Hard per-process or group memory limits. See docs/BACKLOG.md.",
     "note": "The adversary is a2, a local unprivileged user - not the operator, who controls the machine anyway. Shared and reseller hosting is the common case in this market and the agent is frequently run as root.",
     "version_managers": "nvm, fnm, volta and asdf installs are not searched. They live under $HOME, which is not a fixed path and is owned by an ordinary user, so a benchmark running as root must not execute them - they would fail the safe-path check anyway, and listing them would turn a clean 'no Node found' into a confusing rejection.",
     "timeout_s": 120

@@ -37,9 +37,25 @@ fn interpreter(
     } else {
         &["--version"]
     };
-    let output =
-        runtime_exec::run_cancellable(&binary, args, Duration::from_secs(5), reporter, None)
-            .map_err(|_| "the local version probe did not finish successfully")?;
+    let watch = runtime_exec::ResidentWatch::new(if php {
+        php_runtime::RESIDENT_BYTES
+    } else {
+        node_runtime::RESIDENT_BYTES
+    });
+    let output = runtime_exec::run_cancellable(
+        &binary,
+        args,
+        Duration::from_secs(5),
+        reporter,
+        &watch,
+        None,
+    )
+    .map_err(|e| match e {
+        runtime_exec::ExecError::ResidentLimit { .. } => {
+            "the version probe exceeded the interpreter resident memory threshold"
+        }
+        _ => "the local version probe did not finish successfully",
+    })?;
     let version = output.stdout.lines().next().unwrap_or_default();
     let expected = if php {
         version.starts_with("PHP ") && version.contains("(cli)")

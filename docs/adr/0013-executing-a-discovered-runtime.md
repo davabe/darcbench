@@ -134,14 +134,21 @@ why it is written down here rather than absorbed silently.
   a relative path at all and `/` is the one directory guaranteed to exist and be
   root-owned.
 
-  **`rlimits` are not implemented.** Setting them on a child needs
-  `Command::pre_exec`, which is `unsafe`, and `unsafe_code = "forbid"` is
-  workspace-wide (ADR-0001). Doing it properly means either a vetted wrapper
-  crate or the privileged helper already on the agent backlog. The gap is real:
-  a PHP whose `memory_limit` is `-1` can be asked for more memory than the
-  machine has, and the timeout here is wall-clock rather than a CPU or address
-  space bound. It is recorded in `docs/BACKLOG.md` rather than left implied by
-  a tier description this does not fully meet.
+  **Sampled resident memory.** The existing supervisor checks the direct
+  interpreter while waiting for a version probe, description, calibration
+  or repetition. After each 50 ms of process lifetime without a read, it
+  looks for one unambiguous `VmRSS` value in Linux procfs. An observed
+  excess over the admission estimate stops the private group and aborts
+  the module. Reaping follows the same ownership rules as a timeout.
+  The wait loop never delays an exit to collect a sample. The interpreter
+  configuration and the workload's timing boundaries stay the same.
+
+  **Hard limits remain open.** Short spikes, descendants and systems
+  with restricted procfs can escape observation. This cannot prevent an
+  out-of-memory kill. The agent sets no `rlimits` and makes no changes
+  to the host cgroups. An address space limit would count V8's reserved
+  virtual mappings as well as committed memory. See the
+  [resource limits backlog](../BACKLOG.md).
 - **Container isolation is not used**, though ADR-0006 offers it. Running the
   operator's PHP inside a container would measure the container, and the whole
   point is to measure the interpreter as installed and configured.

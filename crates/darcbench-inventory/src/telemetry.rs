@@ -29,9 +29,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::read_into;
 
-// Linux expresses this field in KiB with the literal unit kB. A missing
-// or malformed observation must not turn into a zero on the trend line.
-fn agent_rss(status: &str) -> Option<u64> {
+/// Resident bytes from Linux `/proc/<pid>/status`. The literal unit `kB` means KiB.
+/// Missing, duplicate, malformed and overflowing readings return `None`.
+pub fn resident_bytes(status: &str) -> Option<u64> {
     let mut readings = status
         .lines()
         .filter_map(|line| line.strip_prefix("VmRSS:"));
@@ -573,7 +573,7 @@ impl TelemetrySampler {
         };
         snapshot.load1 = load1.unwrap_or(0.0);
         if read_into("/proc/self/status", &mut self.buffer) {
-            snapshot.agent_rss_bytes = agent_rss(&self.buffer);
+            snapshot.agent_rss_bytes = resident_bytes(&self.buffer);
         }
 
         // Only the four fields a snapshot carries, parsed in place. The full
@@ -1242,7 +1242,7 @@ mod tests {
     #[test]
     fn agent_rss_is_optional_and_counts_only_unambiguous_resident_kib() {
         assert_eq!(
-            agent_rss("VmSize: 10 kB\nVmRSS:\t8 kB\nRssAnon: 3 kB"),
+            resident_bytes("VmSize: 10 kB\nVmRSS:\t8 kB\nRssAnon: 3 kB"),
             Some(8192)
         );
         for bad in [
@@ -1255,7 +1255,7 @@ mod tests {
             "VmRSS: 8 kB\nVmRSS: 4 kB",
             "VmRSS: 18014398509481984 kB",
         ] {
-            assert_eq!(agent_rss(bad), None);
+            assert_eq!(resident_bytes(bad), None);
         }
         let value = serde_json::to_value(TelemetrySnapshot::default()).unwrap();
         assert!(value.get("agent_rss_bytes").is_none());

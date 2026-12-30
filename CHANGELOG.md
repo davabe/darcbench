@@ -13,6 +13,11 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Changed
 
+- Stop the PHP or Node process group when a resident memory reading
+  exceeds its admission estimate. Record how many readings succeeded
+  or were unavailable. Short spikes and descendants can go unseen.
+- Prepare one heavy history response at a time per server process. Peak
+  memory falls for simultaneous downloads. Queued requests can take longer.
 - Keep engine output and service logs out of new container errors.
   Validate reported settings and require one exact WordPress import
   receipt. For known legacy error formats, keep the original evidence
@@ -186,8 +191,8 @@ operations within a bounded projection. Slow projections can still withhold
 p99. Phase limits, scoring and release coverage requirements are unchanged.
 
 - `cpu.mixed@4.0.0`, `memory.bandwidth@4.0.0`, `storage.mixed@4.0.0`
-- `network.transfer@4.0.1`, `web.static@2.2.0`, `php.runtime@2.0.1`
-- `node.runtime@4.0.0`, `database.oltp@2.1.0`, `database.cache@2.2.0`
+- `network.transfer@4.0.1`, `web.static@2.2.0`, `php.runtime@2.0.2`
+- `node.runtime@4.0.1`, `database.oltp@2.1.0`, `database.cache@2.2.0`
 - `wordpress.site@2.0.1`, `deployment.container@3.1.0`
 
 ## [0.3.0-rc.2] — 2026-12-22

@@ -118,11 +118,11 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       positional, so an invisible row shifts it and `--keep-last 2` would keep
       one; deleting a benchmark result has no undo, and the index rebuilds from
       the bundles on the next start.
-- [ ] Resource limits on child processes for the runtime modules. `rlimits` need
-      `Command::pre_exec`, which is `unsafe`, and the workspace forbids it - so
-      `php.runtime` bounds its children by wall clock only. A PHP whose
-      `memory_limit` is `-1` can still be asked for more memory than the machine
-      has. Needs a vetted wrapper crate or the privileged helper below.
+- [ ] Hard limits for the entire process group of interpreter workloads.
+      [RSS supervision](adr/0013-executing-a-discovered-runtime.md) now
+      stops the group on observed excess in the direct PHP or Node child.
+      Short spikes and descendants remain a risk. Evaluate delegated
+      cgroups with cleanup and compatibility tests on restricted hosts.
 - [x] ~~The Web category's basket differs depending on whether PHP is installed:
       `php.runtime` roughly doubles the metric weight in it, and contributes
       nothing on a machine without PHP.~~ `CategoryOutcome` now publishes
@@ -273,7 +273,9 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       bundle and report of a run made by an earlier process, that the replayed
       event stream matches `events.ndjson` line for line and ends on
       `run.completed`, and that cancelling a finished run is still refused.
-- [ ] Extend root and ordinary-user coverage beyond the offline and missing-runtime matrix.
+- [x] Extend root and ordinary-user coverage to
+      [live interpreter admission and memory failures](experiments/2026-12-30-runtime-memory.md)
+      during description, calibration, measurement and cold starts.
 - [x] Add a native arm64 CI job for the Linux candidate archive.
 - [x] Slow-SSE-client test with a consumer that stops reading.
 - [x] Tampered bundles. Rather than stored fixtures, a test edits every

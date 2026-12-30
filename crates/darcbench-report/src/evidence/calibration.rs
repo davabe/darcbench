@@ -63,16 +63,18 @@ pub(super) fn runtime_batch(
     key: &str,
     workload: Profile,
 ) -> Option<RuntimeCalibration> {
-    let (count, elapsed_ms) = match (m.module.id.as_str(), m.module.version.as_str(), key) {
-        ("php.runtime", "1.1.0" | "2.0.0" | "2.0.1", _) if key != "startup.cold" => {
-            super::contracts::php_batch(
-                m.context.get("calibration")?.get(key)?,
-                schedule(workload).2 as f64,
-            )
-        }
-        ("node.runtime", "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0", "async.fileio") => {
-            super::contracts::node_batch(m, workload)
-        }
+    let id = m.module.id.as_str();
+    if !super::RuntimeContract::lookup(id, &m.module.version)
+        .is_some_and(super::RuntimeContract::calibrated)
+    {
+        return Some(RuntimeCalibration::default());
+    }
+    let (count, elapsed_ms) = match (id, key) {
+        ("php.runtime", _) if key != "startup.cold" => super::contracts::php_batch(
+            m.context.get("calibration")?.get(key)?,
+            schedule(workload).2 as f64,
+        ),
+        ("node.runtime", "async.fileio") => super::contracts::node_batch(m, workload),
         _ => return Some(RuntimeCalibration::default()),
     }?;
     Some(RuntimeCalibration {

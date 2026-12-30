@@ -1478,7 +1478,11 @@ mods={m['module']['id']: m for m in b['modules']}
 assert 'php.runtime' in mods, list(mods)
 php=mods['php.runtime']
 assert php['status'] in ('completed','degraded'), php['status']
-assert php['module']['version']=='2.0.1'
+assert php['module']['version']=='2.0.2'
+watch=php['context']['resident_watch']
+assert watch['limit_bytes']==128 << 20 and watch['interval_ms']==50
+assert watch['observations']>=0 and watch['unavailable']>=0
+assert 50*(watch['observations']+watch['unavailable'])<=php['duration_ms']
 assert php['context']['startup_wait_method'] in ('pidfd_poll','waitid_250us','mixed')
 
 keys={m['key'] for m in php['metrics']}
@@ -1549,7 +1553,11 @@ else:
         assert keys == expected, f'expected {expected}, got {keys}'
         import math, os, subprocess
         context=node['context']
-        assert node['module']['version']=='4.0.0' and context['module_tree_size']==64
+        assert node['module']['version']=='4.0.1' and context['module_tree_size']==64
+        watch=node['context']['resident_watch']
+        assert watch['limit_bytes']==256 << 20 and watch['interval_ms']==50
+        assert watch['observations']>=0 and watch['unavailable']>=0
+        assert 50*(watch['observations']+watch['unavailable'])<=node['duration_ms']
         assert context['startup_wait_method'] in ('pidfd_poll','waitid_250us','mixed')
         check=context['module_load_check']
         assert check['iterations']>0 and check['checksum']==check['iterations']*64*48
