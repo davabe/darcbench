@@ -352,6 +352,7 @@ jobs:
       - name: Test the offline field and calibration protocols
         run: |
           python3 -I scripts/test-field-study.py
+          python3 -IB scripts/test-build-drift.py
           python3 -I scripts/test-json-timing.py
           python3 -IB scripts/test-calibration.py
       - name: Validate prerelease metadata before tagging

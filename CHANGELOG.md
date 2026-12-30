@@ -44,6 +44,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - A [standalone Linux experiment](docs/experiments/2026-12-28-json-timing.md)
   compares elapsed and thread CPU time for fixed batches of JSON work.
   It is excluded from the distributed agent and scoring model.
+- An [offline CPU study](docs/experiments/2026-12-30-build-sensitivity.md)
+  verifies four private observations from two executables and reports
+  sensitivity to build, run order and single measurements.
 
 ### Endurance diagnostics
 

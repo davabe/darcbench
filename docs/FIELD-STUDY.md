@@ -91,6 +91,10 @@ results again after verification. The `darcbench.field/2` report records
 versions for the plan and each verified run. Retain the matching executable
 hash and helper.
 
+Investigate a suspected build effect in a separate
+[four-run CPU experiment](experiments/2026-12-30-build-sensitivity.md).
+Keep the field series on a single verified executable.
+
 Review `../preview/attempt-01/{inspect,doctor}.json`, the terminal warnings
 and the readiness conditions. Confirm the exact module list, zero workload
 writes, zero network estimate and no unexpected services. Leave all refusals
