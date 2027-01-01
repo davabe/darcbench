@@ -24,8 +24,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
   equality and incomplete cache coverage separately.
 - Identify drops below 95% of the opening level after at least nine
   complete cycles. The terminal, HTML and saved dashboard show frequency,
-  the lowest observation and the longest streak. Select the low cycle
-  in the dashboard to inspect its repetitions. Scores are unchanged.
+  the weakest median, the longest streak and how often any or all measured
+  repetitions fell below that level. Select the low cycle in the dashboard
+  to inspect its repetitions. Scores are unchanged.
 - Group long HTML reports in sections of up to twelve cycles, keeping
   all measurements and warnings in the file. Link low points to their
   cycles and collapse repeated memory plans into exact ranges.

@@ -1202,9 +1202,11 @@ fn render_cycle_dips(html: &mut String, d: &crate::CycleDips) {
         return;
     }
     html.push_str(
-        r#"<div class="scroll" role="group" tabindex="0" aria-label="Performance dips by cycle">
-        <table class="metrics"><thead><tr><th>Metric</th><th>Below / checked</th>
-        <th>Lowest performance</th><th>Cycle at low</th><th>Longest streak</th>
+        r#"<p>Each count refers to cycles. Compare a low median with the number of cycles in which
+        any or all measured repetitions fell below the same threshold. Warm-ups are excluded.</p>
+        <div class="scroll" role="group" tabindex="0" aria-label="Performance dips by cycle">
+        <table class="metrics"><thead><tr><th>Metric</th><th>Median below / checked</th>
+        <th>Any rep below</th><th>All reps below</th><th>Lowest performance</th><th>Cycle at low</th><th>Longest streak</th>
         </tr></thead><tbody>"#,
     );
     for row in affected {
@@ -1221,13 +1223,15 @@ fn render_cycle_dips(html: &mut String, d: &crate::CycleDips) {
             ""
         };
         html.push_str(&format!(
-            "<tr><td><code>{1}</code>{label}</td><td>{2} / {3}</td><td>{4}</td>
+            "<tr><td><code>{1}</code>{label}</td><td>{2} / {3}</td><td>{5}</td><td>{6}</td><td>{4}</td>
             <td><a href=\"#cycle-{0}\" aria-label=\"Go to measurements for cycle {0}\">{0}</a></td><td>{span}</td></tr>",
             row.worst_cycle,
             escape(&row.key),
             row.below,
             row.checked,
-            escape(&row.low_percent())
+            escape(&row.low_percent()),
+            row.any_rep_below,
+            row.all_reps_below
         ));
     }
     html.push_str("</tbody></table></div>");
@@ -1897,6 +1901,8 @@ mod tests {
                 opening_median: 100.,
                 checked: 5,
                 below: 2,
+                any_rep_below: 4,
+                all_reps_below: 1,
                 longest: Some(crate::CycleRange { first: 5, last: 6 }),
                 worst_cycle: 6,
                 worst_ratio: 0.949999,
@@ -1908,7 +1914,7 @@ mod tests {
         for expected in [
             "&lt;private&gt;",
             "&lt;95.00%",
-            "2 / 5",
+            "2 / 5</td><td>4</td><td>1</td>",
             "2 at cycles 5–6",
             "href=\"#cycle-6\"",
             "includes degraded cycles",
@@ -1919,6 +1925,7 @@ mod tests {
         }
         assert!(!html.contains("<private>"));
         d.rows[0].below = 0;
+        d.rows[0].all_reps_below = 0;
         d.rows[0].longest = None;
         d.rows[0].worst_ratio = 1.0;
         html.clear();

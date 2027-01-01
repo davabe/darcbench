@@ -740,7 +740,6 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
     });
     let mut metrics = Vec::with_capacity(groups.len());
     let mut dip_rows = Vec::new();
-    let mut degraded = Vec::new();
     let mut scratch = Vec::new();
     let mut values = Vec::new();
     for ((id, name), mut entries) in groups {
@@ -781,11 +780,12 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         let mut within_cycles_checked = 0;
         let mut within_cycle_signals = 0;
         let mut within_retention = Vec::new();
-        degraded.clear();
-        for (module, current) in entries {
+        let mut degraded_cycles = 0;
+        let mut full_counts = true;
+        for &(module, current) in &entries {
             let prior_failures = failed_samples;
             if module.status == ModuleStatus::Degraded {
-                degraded.push(module.cycle);
+                degraded_cycles += 1;
             }
             summary_only_series += usize::from(current.samples.is_empty());
             let (missing, positions) = crate::evidence::service_attempts(module, current);
@@ -836,6 +836,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 }
             }
             usable_samples += values.len();
+            full_counts &= !values.is_empty() && values.len() == current.summary.n;
             if across_cycles {
                 if current.value.is_finite() && current.value > 0.0 && current.summary.n > 0 {
                     points.push((module.cycle as usize, current.value));
@@ -901,17 +902,24 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         // A summary-only result cannot support a link to its repetitions.
         if across_cycles
             && consistent_series
-            && summary_only_series == 0
+            && full_counts
             && failed_samples == 0
             && matches!(id, "cpu.mixed" | "memory.bandwidth" | "storage.mixed")
             && crate::evidence::stream::sequential(first)
         {
+            let readings = entries.into_iter().filter_map(|(module, current)| {
+                (current.value.is_finite() && current.value > 0.0).then_some(dips::Reading {
+                    cycle: module.cycle,
+                    median: current.value,
+                    samples: &current.samples,
+                    degraded: module.status == ModuleStatus::Degraded,
+                })
+            });
             dip_rows.extend(dips::screen(
                 &key,
                 &complete,
-                &points,
+                readings,
                 metric.direction,
-                &degraded,
                 &mut scratch,
             ));
         }
@@ -932,7 +940,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             short_windows,
             cycle_windows,
             summary_only_series,
-            degraded_cycles: degraded.len(),
+            degraded_cycles,
             retention,
             complete_endpoints: if across_cycles && consistent_series {
                 compare_endpoints(&complete, &points, metric.direction)
@@ -1650,6 +1658,48 @@ mod tests {
             1
         );
         b.modules[0].metrics[0].unit = "different".into();
+        assert!(performance_diagnostics(&b).cycle_dips.is_none());
+    }
+
+    #[test]
+    fn distinguish_a_low_repetition_from_a_low_median_and_a_wholly_low_cycle() {
+        let mut b = cycle_fixture(1);
+        let base = b.modules.pop().unwrap();
+        for cycle in 0..9 {
+            let mut module = base.clone();
+            module.cycle = cycle;
+            module.metrics.truncate(1);
+            let metric = &mut module.metrics[0];
+            let data: &[f64] = match cycle {
+                3 => &[94., 95., 95., 101., 102.],
+                4 => &[80., 85., 94., 95., 100.],
+                5 => &[92., 93., 94., 92., 94., 91., 92.],
+                _ => &[100.; 5],
+            };
+            series(metric, data);
+            metric.samples.insert(
+                0,
+                MetricSample {
+                    rep: 0,
+                    value: if cycle == 5 { 115. } else { 70. },
+                    duration_ms: 1.,
+                    warmup: true,
+                },
+            );
+            b.modules.push(module);
+        }
+        let dips = performance_diagnostics(&b).cycle_dips.unwrap();
+        let row = &dips.rows[0];
+        assert_eq!(
+            (
+                row.checked,
+                row.any_rep_below,
+                row.below,
+                row.all_reps_below
+            ),
+            (6, 3, 2, 1)
+        );
+        b.modules[5].metrics[0].samples.pop();
         assert!(performance_diagnostics(&b).cycle_dips.is_none());
     }
 

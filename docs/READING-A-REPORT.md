@@ -212,6 +212,13 @@ accounts for metric direction. It excludes partial cycles. The terminal
 lists up to three affected series, ordered by how often they dipped.
 Use `--diagnostics` for every checked series.
 
+For each metric, **Any rep below** and **All reps below** count cycles.
+With the same baseline of 100, repetitions of 90, 91, 94, 95 and 98
+give a low median of 94. Two repetitions reached the threshold, so
+this cycle contributes to **Any rep below** and leaves **All reps below**
+unchanged. All five values would have to fall below 95 to count there.
+Warm-ups are excluded. A single low repetition cannot establish a cause.
+
 **Locate a change in a long run.** Use `--timeline` with the same files
 and exit statuses as `--summary`. Each row starts at the indicated number
 of seconds after the run began. The three CPU columns show peak busy,

@@ -404,7 +404,13 @@ time and fatal flag are preserved.
   exposes `opening_cycles`, `later_cycles`, `threshold` (0.95) and `rows`.
   Each row reports `key`, `opening_median` in the metric's original unit,
   `checked`, `below`, `worst_cycle`, `worst_ratio` as a performance fraction,
-  and `includes_degraded`. The `longest` range contains inclusive zero-based
+  and `includes_degraded`. Of the same `checked` cycles, `any_rep_below`
+  counts those with at least one low measured repetition and `all_reps_below`
+  counts those with every measured repetition low. Thus
+  `all_reps_below <= below <= any_rep_below <= checked`. The server uses
+  the recorded samples. The compact review allows the browser to check
+  the bounds and median counts. Use the recording to check both repetition
+  counts independently. The `longest` range contains inclusive zero-based
   `first` and `last` cycle IDs, or null when `below` is zero. Rows include
   eligible series with no dips. Sort by descending count below threshold,
   then ascending lowest ratio and key. The field is absent when no series

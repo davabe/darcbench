@@ -269,8 +269,16 @@ nothing to the denominator. Count consecutive cycle IDs, without
 interpolation. Report the earliest tie for the lowest ratio and for the
 longest streak. A flag identifies series with a degraded contribution.
 
-These are observations of cycle medians. Neither cycle count nor streak
-length measures elapsed time. Related cycles need not be independent.
+Count the same later cycles twice more. For the first count at least
+one measured repetition must fall below the same threshold. For the
+second every measured repetition must fall below it. Include flagged
+repetitions and any extra measurements. Exclude warm-ups. A cycle
+contributes at most once to each count, regardless of its sample size.
+A longer series has more chances to contain one low observation. In a
+single-sample series both checks coincide with the cycle median.
+
+The lowest point and streaks use cycle medians. Neither cycle count nor
+streak length measures elapsed time. Related cycles need not be independent.
 The check does not establish a cause or change the score, verdict, sample
 count or stopping rule.
 

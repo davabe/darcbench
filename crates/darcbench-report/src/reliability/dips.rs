@@ -2,11 +2,11 @@
 //! Work on the same complete cycles as sustained scoring, without feeding
 //! these observations back into admission, repetition policy or scores.
 
-use darcbench_protocol::Direction;
+use darcbench_protocol::{Direction, MetricSample};
 use darcbench_scoring::sustained::{retention_window_width, RETENTION_FLOOR};
 use serde::Serialize;
 
-use super::{median_in_place, performance_ratio, Point};
+use super::{median_in_place, performance_ratio};
 
 /// At least three complete cycles must contribute to the opening median.
 pub const MIN_CYCLES_FOR_DIPS: usize = 9;
@@ -26,7 +26,11 @@ pub struct DipSeries {
     pub opening_median: f64,
     /// Later complete cycles with a usable observation for this metric.
     pub checked: usize,
+    /// Cycles whose median fell below the threshold.
     pub below: usize,
+    /// Counts of cycles, each on the same denominator as `below`.
+    pub any_rep_below: usize,
+    pub all_reps_below: usize,
     /// Earliest longest stretch. Never bridge a missing cycle or value.
     pub longest: Option<CycleRange>,
     /// Earliest minimum performance ratio among the checked cycles.
@@ -82,14 +86,20 @@ impl CycleDips {
     }
 }
 
+pub(super) struct Reading<'a> {
+    pub cycle: u32,
+    pub median: f64,
+    pub samples: &'a [MetricSample],
+    pub degraded: bool,
+}
+
 /// Inputs are already sorted and unique. A missing opening value withholds
 /// the comparison instead of moving the reference window forward.
-pub(super) fn screen(
+pub(super) fn screen<'a>(
     key: &str,
     complete: &[u32],
-    points: &[Point],
+    points: impl Iterator<Item = Reading<'a>>,
     direction: Direction,
-    degraded: &[u32],
     scratch: &mut Vec<f64>,
 ) -> Option<DipSeries> {
     if complete.len() < MIN_CYCLES_FOR_DIPS {
@@ -97,17 +107,16 @@ pub(super) fn screen(
     }
     let width = retention_window_width(complete.len());
     scratch.clear();
-    let mut points = points.iter().peekable();
+    let mut points = points.peekable();
     let mut includes_degraded = false;
     let mut value_at = |cycle: u32| {
-        let index = cycle as usize;
-        while points.next_if(|p| p.0 < index).is_some() {}
-        let &(_, value) = points.next_if(|p| p.0 == index)?;
-        includes_degraded |= degraded.binary_search(&cycle).is_ok();
-        Some(value)
+        while points.next_if(|p| p.cycle < cycle).is_some() {}
+        let point = points.next_if(|p| p.cycle == cycle)?;
+        includes_degraded |= point.degraded;
+        Some(point)
     };
     for &cycle in &complete[..width] {
-        scratch.push(value_at(cycle)?);
+        scratch.push(value_at(cycle)?.median);
     }
     let opening_median = median_in_place(scratch)?;
     let mut longest: Option<CycleRange> = None;
@@ -115,12 +124,28 @@ pub(super) fn screen(
     let mut worst = None;
     let mut checked = 0;
     let mut below = 0;
+    let mut any_rep_below = 0;
+    let mut all_reps_below = 0;
     for &cycle in &complete[width..] {
-        let Some(value) = value_at(cycle) else {
+        let Some(point) = value_at(cycle) else {
             current = None;
             continue;
         };
-        let ratio = performance_ratio(opening_median, value, direction)?;
+        let ratio = performance_ratio(opening_median, point.median, direction)?;
+        // Count each cycle once, even when its series was extended. A
+        // flagged repetition still contributes. A warm-up never does.
+        let mut any = false;
+        let mut all = true;
+        for sample in point.samples.iter().filter(|s| !s.warmup) {
+            let low = performance_ratio(opening_median, sample.value, direction)? < RETENTION_FLOOR;
+            any |= low;
+            all &= low;
+        }
+        if (ratio < RETENTION_FLOOR && !any) || (ratio >= RETENTION_FLOOR && all) {
+            return None;
+        }
+        any_rep_below += usize::from(any);
+        all_reps_below += usize::from(all);
         checked += 1;
         if worst.is_none_or(|(_, low)| ratio < low) {
             worst = Some((cycle, ratio));
@@ -144,6 +169,8 @@ pub(super) fn screen(
         opening_median,
         checked,
         below,
+        any_rep_below,
+        all_reps_below,
         longest,
         worst_cycle,
         worst_ratio,
@@ -156,6 +183,40 @@ pub(super) fn screen(
 mod tests {
     use super::*;
     use Direction::{HigherIsBetter as High, LowerIsBetter as Low};
+
+    use super::super::Point;
+
+    fn screen(
+        key: &str,
+        complete: &[u32],
+        points: &[Point],
+        direction: Direction,
+        degraded: &[u32],
+        scratch: &mut Vec<f64>,
+    ) -> Option<DipSeries> {
+        let samples: Vec<_> = points
+            .iter()
+            .map(|&(_, value)| MetricSample {
+                rep: 0,
+                value,
+                duration_ms: 1.,
+                warmup: false,
+            })
+            .collect();
+        let readings = points
+            .iter()
+            .zip(&samples)
+            .map(|(&(index, median), sample)| {
+                let cycle = index as u32;
+                Reading {
+                    cycle,
+                    median,
+                    samples: std::slice::from_ref(sample),
+                    degraded: degraded.contains(&cycle),
+                }
+            });
+        super::screen(key, complete, readings, direction, scratch)
+    }
 
     fn compare(values: &[f64], direction: Direction) -> Option<DipSeries> {
         let points: Vec<_> = values.iter().copied().enumerate().collect();
@@ -292,6 +353,10 @@ mod tests {
                         last: w[n - 1],
                     })
             });
+            assert_eq!(
+                (row.any_rep_below, row.all_reps_below),
+                (low.len(), low.len())
+            );
             assert_eq!(
                 (row.checked, row.below, row.longest),
                 (present, low.len(), expected)

@@ -458,7 +458,7 @@ def check_cycle_dips(modules, view):
             measured = [number(s["value"]) for s in metric["samples"] if not s["warmup"]]
             require(len(measured) == metric["summary"]["n"] and measured and min(measured) > 0
                     and close(float(statistics.median(measured)), value), "dip observation mismatch")
-            series[key][i] = value, m["status"] == "degraded"
+            series[key][i] = value, m["status"] == "degraded", min(measured), max(measured)
 
     expected = []
     for key, values in series.items():
@@ -471,6 +471,14 @@ def check_cycle_dips(modules, view):
         require(ratios and None not in ratios.values(), "unavailable dip ratio")
         worst = min(ratios, key=ratios.get)
         below = [i for i in ratios if ratios[i] < 0.95]
+        # Only extrema are needed for the two cycle counts. Normalising
+        # both bounds also covers inverse units such as access latency.
+        any_low, all_low = 0, 0
+        for i in ratios:
+            bounds = [normal(x, base, units[key][0]) for x in values[i][2:]]
+            require(None not in bounds, "unavailable repetition ratio")
+            any_low += min(bounds) < 0.95
+            all_low += max(bounds) < 0.95
         # Consecutive indices have the same difference from their ordinal.
         ranges = defaultdict(list)
         for position, i in enumerate(below):
@@ -479,6 +487,7 @@ def check_cycle_dips(modules, view):
         expected.append(dict(key=key, opening_median=base, checked=len(ratios), below=len(below),
                              longest=dict(first=longest[0], last=longest[-1]) if longest else None,
                              worst_cycle=worst, worst_ratio=ratios[worst],
+                             any_rep_below=any_low, all_reps_below=all_low,
                              includes_degraded=any(values[i][1] for i in complete if i in values)))
     expected.sort(key=lambda r: (-r["below"], r["worst_ratio"], r["key"]))
     result = dict(opening_cycles=k, later_cycles=len(complete) - k, threshold=0.95, rows=expected)

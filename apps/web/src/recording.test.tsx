@@ -387,6 +387,7 @@ function withDips(): SavedReview & { cycle_dips: CycleDips } {
     threshold: 0.95, opening_cycles: 3, later_cycles: 6,
     rows: [{
       key: 'memory.bandwidth/cache_read.multi', opening_median: 150, checked: 6, below: 3,
+      any_rep_below: 5, all_reps_below: 1,
       worst_cycle: 5, worst_ratio: 0.8, longest: { first: 4, last: 5 }, includes_degraded: false,
     }],
   };
@@ -483,6 +484,8 @@ describe('performance dips by cycle', () => {
     expect(panel.textContent).toContain('3 / 6');
     expect(panel.textContent).toContain('80.00%');
     expect(panel.textContent).toContain('2 at cycles 4–5');
+    expect(panel.textContent).toContain('Any rep below5');
+    expect(panel.textContent).toContain('All reps below1');
     expect(request).toHaveBeenCalledTimes(1);
     const button = screen.getByRole('button', {
       name: 'Inspect lowest performance for memory.bandwidth/cache_read.multi cycle 5',
@@ -516,7 +519,7 @@ describe('performance dips by cycle', () => {
   it('presents stable series without a misleading link or a rounded-up low', async () => {
     const data = withDips();
     for (const r of data.results) r.metrics[0]!.value = 150;
-    Object.assign(data.cycle_dips.rows[0]!, { below: 0, worst_cycle: 3, worst_ratio: 1, longest: null });
+    Object.assign(data.cycle_dips.rows[0]!, { below: 0, all_reps_below: 0, worst_cycle: 3, worst_ratio: 1, longest: null });
     request.mockResolvedValueOnce(response(data));
     render(<App />);
     expect(await screen.findByText(/0 of 1 checked series/)).toBeTruthy();
@@ -527,6 +530,8 @@ describe('performance dips by cycle', () => {
     const { cycle_dips: dips, results } = withDips();
     const original = dips.rows[0]!;
     const errors = [
+      { all_reps_below: -1 }, { all_reps_below: 4 }, { all_reps_below: 1.01 },
+      { any_rep_below: 2 }, { any_rep_below: 7 }, { any_rep_below: Number.NaN },
       { checked: 5 }, { below: 4 }, { worst_ratio: 0.799999 }, { worst_cycle: 7 },
       { longest: null }, { longest: { first: 5, last: 7 } }, { opening_median: 145 },
       { key: 'network.transfer/key' }, { key: 'cpu.mixed/missing' }, { includes_degraded: true },
@@ -543,6 +548,17 @@ describe('performance dips by cycle', () => {
     expect(validCycleDips({ ...dips, rows: [twin, original] }, results)).toBe(false);
     results[2]!.settings = 'changed';
     expect(validCycleDips(dips, results)).toBe(false);
+  });
+
+  it('requires both counts to match the median when there is one observation per cycle', () => {
+    const { cycle_dips: dips, results } = withDips();
+    for (const result of results) result.metrics[0]!.summary.n = 1;
+    const row = dips.rows[0]!;
+    expect(validCycleDips(dips, results)).toBe(false);
+    row.all_reps_below = row.below;
+    expect(validCycleDips(dips, results)).toBe(false);
+    row.any_rep_below = row.below;
+    expect(validCycleDips(dips, results)).toBe(true);
   });
 
   it('rejects a mismatched cycle count before displaying any of the report', async () => {

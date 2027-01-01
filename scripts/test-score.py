@@ -277,16 +277,22 @@ class ScoreTests(unittest.TestCase):
                                              for j in range(4)]))
             rows.append(dict(module=dict(id="cpu.mixed", version="1.0.0"), cycle=i, metrics=metrics,
                              status="degraded" if i == 8 else "completed"))
+        rows[3]["metrics"][0]["samples"][-1]["value"] = 95
+        rows[7]["metrics"][0]["samples"][-1]["value"] = 92
+        rows[5]["metrics"][1]["samples"][-1]["value"] = 20
         doc = dict(opening_cycles=3, later_cycles=6, threshold=0.95, rows=[
             dict(key="cpu.mixed/higher_is_better", opening_median=100, checked=5, below=4,
+                 any_rep_below=5, all_reps_below=3,
                  longest=dict(first=3, last=4), worst_cycle=3, worst_ratio=0.8, includes_degraded=True),
             dict(key="cpu.mixed/lower_is_better", opening_median=10, checked=6, below=1,
+                 any_rep_below=2, all_reps_below=1,
                  longest=dict(first=8, last=8), worst_cycle=8, worst_ratio=0.5, includes_degraded=True),
         ])
         verify = audit["check_cycle_dips"]
         verify(rows[::-1], doc)
         verify(rows, json.loads(json.dumps(doc)))
         for edit in [dict(below=5), dict(longest=dict(first=7, last=8)), dict(worst_cycle=8),
+                     dict(any_rep_below=4), dict(all_reps_below=4),
                      dict(worst_ratio=0.7), dict(checked=6), dict(includes_degraded=False)]:
             altered = copy.deepcopy(doc)
             altered["rows"][0].update(edit)

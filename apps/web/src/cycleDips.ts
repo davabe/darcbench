@@ -5,6 +5,8 @@ export interface DipSeries {
   opening_median: number;
   checked: number;
   below: number;
+  any_rep_below: number;
+  all_reps_below: number;
   longest: { first: number; last: number } | null;
   worst_cycle: number;
   worst_ratio: number;
@@ -80,6 +82,8 @@ export function validCycleDips(d: CycleDips, results: CycleResult[]) {
     if (row.opening_median !== base) return false;
     let seen = 0;
     let below = 0;
+    let singleLows = 0;
+    let singleOthers = 0;
     let low = Infinity;
     let at = -1;
     let streak = 0;
@@ -98,11 +102,17 @@ export function validCycleDips(d: CycleDips, results: CycleResult[]) {
       if (ratio < low) { low = ratio; at = cycle; }
       if (ratio < d.threshold) {
         below++;
+        if (point.summary.n === 1) singleLows++;
         streak = cycle === last + 1 ? streak + 1 : 1;
         last = cycle;
         if (streak > best) { best = streak; end = cycle; }
-      }
+      } else if (point.summary.n === 1) singleOthers++;
     }
+    // Individual samples are available only on demand. Bound both
+    // counts by the medians and by cycles with only one measurement.
+    if (!Number.isSafeInteger(row.any_rep_below) || !Number.isSafeInteger(row.all_reps_below)
+      || row.all_reps_below < singleLows || row.all_reps_below > below
+      || row.any_rep_below < below || row.any_rep_below > seen - singleOthers) return false;
     if (!seen || seen !== row.checked || below !== row.below || low !== row.worst_ratio
       || at !== row.worst_cycle || caution !== row.includes_degraded) return false;
     if (best ? row.longest?.first !== end - best + 1 || row.longest?.last !== end : row.longest !== null) {

@@ -552,6 +552,11 @@ fn cycle_dips(out: &mut impl Write, d: &darcbench_report::CycleDips) -> io::Resu
             row.low_percent(),
             row.worst_cycle
         )?;
+        writeln!(
+            out,
+            "    Cycles with a low rep {}, with all reps low {}",
+            row.any_rep_below, row.all_reps_below
+        )?;
     }
     if affected.len() > LIMIT {
         writeln!(
@@ -809,6 +814,8 @@ mod tests {
                     opening_median: 100.,
                     checked: 6,
                     below: 2,
+                    any_rep_below: 4,
+                    all_reps_below: 1,
                     longest: Some(darcbench_report::CycleRange { first: 4, last: 5 }),
                     worst_cycle: 5,
                     worst_ratio: 0.942,
@@ -822,6 +829,7 @@ mod tests {
         assert!(text.lines().all(|s| s.len() <= 80 && s.is_ascii()));
         assert!(!text.contains("hidden"));
         assert!(text.contains("4/4 series below 95%"));
+        assert!(text.contains("Cycles with a low rep 4, with all reps low 1"));
         assert!(text.contains("includes degraded cycles"));
         assert!(text.contains("1 more in --diagnostics"));
         assert_eq!(
