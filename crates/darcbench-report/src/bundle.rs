@@ -1464,8 +1464,13 @@ mod tests {
         assert_eq!(meta.reported_executable_hash(), Some(hash.as_str()));
 
         // It must be the hash of *this* executable, not an arbitrary constant.
-        let path = std::env::current_exe().expect("current_exe");
-        let bytes = std::fs::read(path).expect("read self");
+        // A second build can replace the test executable while the tests
+        // run. On Linux the pathname may even name a different file.
+        #[cfg(target_os = "linux")]
+        let bytes = std::fs::read("/proc/self/exe").expect("read self");
+        #[cfg(not(target_os = "linux"))]
+        let bytes =
+            std::fs::read(std::env::current_exe().expect("current_exe")).expect("read self");
         assert_eq!(
             hash,
             format!("sha256:{}", hex::encode(Sha256::digest(&bytes)))
