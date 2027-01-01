@@ -446,8 +446,10 @@ time and fatal flag are preserved.
   `agent_rss_missing` apply to all ticks, including earlier ones.
 - Optional [`timeline`](DATA-MODEL.md#recording-timeline) summarizes all
   ticks by elapsed time in up to 96 windows. It matches the object in
-  `report --timeline --json`. Older agents and recordings with no
-  recomputable readings omit this field.
+  `report --timeline --json`. Its optional `cycle_rss` compares the
+  medians of cycle minima for complete runs with sufficient readings.
+  Older agents and recordings with no recomputable readings omit
+  `timeline`.
 - `milestones` retains up to 300 recent log entries. A module completion
   includes only the envelope identifiers, module and status. The chart
   and log windows are independent. Their respective source byte budgets

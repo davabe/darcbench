@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { formatMeasurements } from './format';
-import { fields, keys, type Field, type Timeline, type TimeWindow } from './timeline';
+import { fields, keys, type CycleRssComparison, type Field, type Timeline, type TimeWindow } from './timeline';
 
 function seconds(ms: number) {
   return String(ms / 1000);
@@ -39,6 +39,19 @@ function attribution(w: TimeWindow) {
   return `${w.cycle_ticks} of ${w.ticks} ${w.ticks === 1 ? 'tick' : 'ticks'} in ${cycles}. Cycle numbers start at zero.`;
 }
 
+function CycleMemory({ comparison: c }: { comparison: CycleRssComparison }) {
+  const [first, last] = formatMeasurements(c.opening_mib, c.closing_mib);
+  const readings = c.min_ticks === c.max_ticks ? c.min_ticks : c.min_ticks + '–' + c.max_ticks;
+  return <p>
+    <strong>Median of cycle minima</strong> · First {c.group_cycles} cycles {first} MiB ·{' '}
+    Last {c.group_cycles} cycles {last} MiB.{' '}
+    <span className="muted">
+      Each of the {c.cycles} cycles had {readings} readings.
+      Retained results and allocator reuse can both raise the minimum.
+    </span>
+  </p>;
+}
+
 export function TimelinePanel({ timeline: t }: { timeline: Timeline }) {
   const { windows, longest_gap: gap } = t;
   const [field, select] = useState<Field>('cpu_busy_pct');
@@ -67,6 +80,7 @@ export function TimelinePanel({ timeline: t }: { timeline: Timeline }) {
         <span>{total ? interval(lo, hi, unit) : 'No readings'} · {total.toLocaleString()} of {t.ticks.toLocaleString()}{' '}
           {t.ticks === 1 ? 'tick' : 'ticks'}</span>
       </div>
+      {field === 'agent_rss_mib' && t.cycle_rss && <CycleMemory comparison={t.cycle_rss} />}
       {total > 0 && <>
         <div className="timeline-scale">
           <span>Scale {interval(floor, ceiling, unit)}</span>

@@ -9,7 +9,7 @@ import type { PgbenchTiming } from './pgbench';
 import type { SavedReview } from './review';
 import type { Series } from './samples';
 import { readScore, type Breakdown } from './score';
-import type { Timeline, TimeWindow } from './timeline';
+import { validTimeline, type Timeline, type TimeWindow } from './timeline';
 import type { Variation } from './variation';
 import type { WebCapacity } from './webCapacity';
 import { FakeEventSource } from './test/eventSource';
@@ -1149,6 +1149,73 @@ describe('saved recording', () => {
     expect(selected()).toContain('10–15 s');
     expect(request).toHaveBeenCalledTimes(1);
     expect(FakeEventSource.instances).toHaveLength(0);
+  });
+
+  function withCycleMemory() {
+    const data = withTimeline();
+    data.metrics = 9;
+    data.evidence.sampled_metrics = 9;
+    data.agent_rss_missing = false;
+    data.results = Array.from({ length: 9 }, (_, cycle) => ({ ...data.results[0]!, cycle }));
+    const end = data.milestones.at(-1)!;
+    if (end.type === 'run.completed') end.modules_completed = 9;
+    const t = data.timeline;
+    const blank = t.windows[1]!;
+    t.cycle_rss = { cycles: 9, group_cycles: 3, min_ticks: 3, max_ticks: 3,
+      opening_mib: 10.25, closing_mib: 25.75 };
+    t.ticks = 27;
+    t.longest_gap = { start_ms: 4100, end_ms: 5100 };
+    t.windows = [0, 1, 2].map(i => ({
+      ...blank, ticks: 9, first_ms: i * 5000 + 100, last_ms: i * 5000 + 4100,
+      cycle_ticks: 9, first_cycle: i * 3, last_cycle: i * 3 + 2,
+      agent_rss_mib: { n: 9, min: 10 + 5 * i, max: 12 + 10 * i },
+    }));
+    data.telemetry = Array.from({ length: 27 }, (_, i) => ({
+      ...telemetry(i + 1), mono_ms: 100 + Math.floor(i / 9) * 5000 + (i % 9) * 500,
+      agent_rss_bytes: (i % 3 === 2 ? 12 + 10 * Math.floor(i / 9)
+        : [10, 10.25, 11, 15, 16, 17, 20, 25.75, 26][Math.floor(i / 3)]!) * 1_048_576,
+    }));
+    return data;
+  }
+
+  it('compares per-cycle minimum RSS only when the agent memory signal is selected', async () => {
+    request.mockResolvedValue(response(withCycleMemory()));
+    render(<App />);
+    const panel = await screen.findByRole('region', { name: 'Whole recording timeline' });
+    expect(panel.textContent).not.toContain('Median of cycle minima');
+    fireEvent.change(screen.getByLabelText('Signal'), { target: { value: 'agent_rss_mib' } });
+    expect(panel.textContent).toContain('First 3 cycles 10.25 MiB');
+    expect(panel.textContent).toContain('Last 3 cycles 25.75 MiB');
+    expect(panel.textContent).toContain('Each of the 9 cycles had 3 readings');
+    expect(panel.textContent).toContain('Agent RSS excludes child processes');
+    fireEvent.change(screen.getByLabelText('Signal'), { target: { value: 'cpu_busy_pct' } });
+    expect(panel.textContent).not.toContain('Median of cycle minima');
+  });
+
+  it('checks cycle minima against the full timeline and the ordered attempts', () => {
+    for (const change of [
+      { cycles: 3 }, { group_cycles: 4 }, { min_ticks: 1 }, { max_ticks: 4 },
+      { opening_mib: 10.2501 }, { opening_mib: 22 }, { closing_mib: 11 }, { closing_mib: NaN },
+    ]) {
+      const data = withCycleMemory();
+      Object.assign(data.timeline.cycle_rss!, change);
+      expect(validTimeline(data.timeline, data)).toBe(false);
+    }
+    const data = withCycleMemory();
+    expect(validTimeline(data.timeline, data)).toBe(true);
+    data.results[4]!.status = 'degraded';
+    expect(validTimeline(data.timeline, data)).toBe(false);
+    data.results[4]!.status = 'completed';
+    data.agent_rss_missing = true;
+    data.timeline.windows[1]!.agent_rss_mib!.n = 8;
+    expect(validTimeline(data.timeline, data)).toBe(false);
+    // A missing reading strictly between two cycles is outside the comparison.
+    data.timeline.windows[1]!.agent_rss_mib!.n = 9;
+    data.timeline.windows[1]!.ticks++;
+    data.timeline.ticks++;
+    expect(validTimeline(data.timeline, data)).toBe(true);
+    data.results.pop();
+    expect(validTimeline(data.timeline, data)).toBe(false);
   });
 
   const timelineChanges: [string, (t: Timeline, data: SavedReview) => void][] = [

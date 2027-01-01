@@ -89,6 +89,79 @@ pub struct TickGap {
     pub end_ms: u64,
 }
 
+/// Median of the per-cycle RSS minima in the first and last thirds.
+/// Uses signed cycle boundaries, independent of the plot's time buckets.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct CycleRssComparison {
+    pub cycles: usize,
+    /// Number of whole cycles in each of the two groups.
+    pub group_cycles: usize,
+    pub min_ticks: usize,
+    pub max_ticks: usize,
+    pub opening_mib: f64,
+    pub closing_mib: f64,
+}
+
+impl CycleRssComparison {
+    fn from_cycles(bundle: &crate::Bundle, rows: &[super::CycleRss]) -> Option<Self> {
+        use darcbench_protocol::{metrics::ModuleStatus, RunState};
+
+        let cycles = rows.len();
+        let group_cycles = cycles / 3;
+        let width = bundle.run.modules.len();
+        // A missing attempt can reduce the minimum just by skipping work.
+        // Keep the time chart available, but never silently replace a cycle.
+        if group_cycles < 3
+            || bundle.run.state != RunState::Completed
+            || bundle.run.stopped_because.is_some()
+            || width == 0
+            || cycles.checked_mul(width)? != bundle.modules.len()
+            || bundle.modules.iter().enumerate().any(|(index, m)| {
+                m.cycle as usize != index / width
+                    || m.module != bundle.run.modules[index % width]
+                    || m.status != ModuleStatus::Completed
+                    || m.error.is_some()
+            })
+        {
+            return None;
+        }
+        // All scheduled observations *inside* the cycles must be present.
+        // Between-cycle ticks belong only to the ordinary time chart.
+        let mut min_ticks = usize::MAX;
+        let mut max_ticks = 0;
+        for (index, row) in rows.iter().enumerate() {
+            if row.cycle as usize != index || row.ticks < 3 || row.observed?.samples != row.ticks {
+                return None;
+            }
+            min_ticks = min_ticks.min(row.ticks);
+            max_ticks = max_ticks.max(row.ticks);
+        }
+        let mut values = Vec::with_capacity(group_cycles);
+        let mut median = |group: &[super::CycleRss]| {
+            values.clear();
+            for row in group {
+                values.push(row.observed?.min_bytes);
+            }
+            let (left, center, _) = values.select_nth_unstable(group_cycles / 2);
+            // Each reading is a whole KiB, so the midpoint is exact in bytes.
+            let bytes = if group_cycles.is_multiple_of(2) {
+                u64::midpoint(*left.iter().max()?, *center)
+            } else {
+                *center
+            };
+            Some(bytes as f64 / 1_048_576.0)
+        };
+        Some(Self {
+            cycles,
+            group_cycles,
+            min_ticks,
+            max_ticks,
+            opening_mib: median(&rows[..group_cycles])?,
+            closing_mib: median(&rows[cycles - group_cycles..])?,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TelemetryTimeline {
     pub ticks: usize,
@@ -96,6 +169,9 @@ pub struct TelemetryTimeline {
     pub window_ms: u64,
     /// First longest interval between consecutive telemetry emissions.
     pub longest_gap: Option<TickGap>,
+    /// Available on complete cycling runs with sufficient RSS coverage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycle_rss: Option<CycleRssComparison>,
     pub windows: Vec<TimeWindow>,
 }
 
@@ -110,6 +186,7 @@ impl TelemetryTimeline {
             duration_ms,
             window_ms,
             longest_gap: None,
+            cycle_rss: None,
             windows: vec![TimeWindow::default(); count],
         }
     }
@@ -173,6 +250,9 @@ impl AuthenticatedBundle {
             retain(entry, line);
         })?;
         let valid = summary.telemetry_recomputed && timeline.ticks > 0;
+        if valid {
+            timeline.cycle_rss = CycleRssComparison::from_cycles(self, &summary.agent_rss_by_cycle);
+        }
         Ok((summary, valid.then_some(timeline)))
     }
 }
@@ -181,6 +261,119 @@ impl AuthenticatedBundle {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn recording(count: u32) -> (crate::Bundle, Vec<super::super::CycleRss>) {
+        use darcbench_protocol::{metrics::ModuleStatus, RunState};
+        let mut bundle: crate::Bundle = serde_json::from_slice(include_bytes!(
+            "../../../../corpus/2026-08/run_091150b5bd82f17a78f8b500771d65c8.json"
+        ))
+        .unwrap();
+        let mut module = bundle.modules[0].clone();
+        module.status = ModuleStatus::Completed;
+        module.error = None;
+        bundle.run.modules = vec![module.module.clone()];
+        bundle.run.state = RunState::Completed;
+        bundle.run.stopped_because = None;
+        bundle.run.cycle_target_minutes = Some(5);
+        bundle.modules.clear();
+        let mut rows = Vec::new();
+        for cycle in 0..count {
+            module.cycle = cycle;
+            bundle.modules.push(module.clone());
+            let ticks = 3 + cycle as usize % 4;
+            let bytes = (u64::from(cycle) + 1) << 20;
+            rows.push(super::super::CycleRss {
+                cycle,
+                ticks,
+                observed: Some(crate::bundle::AgentRss {
+                    samples: ticks,
+                    min_bytes: bytes,
+                    max_bytes: bytes * 10,
+                    first_bytes: Some(bytes * 10),
+                    last_bytes: Some(bytes * 10),
+                }),
+            });
+        }
+        (bundle, rows)
+    }
+
+    #[test]
+    fn cycle_minima_get_one_vote_regardless_of_timestamp_count_or_peaks() {
+        for (n, width, opening, closing) in
+            [(9, 3, 2.0, 8.0), (11, 3, 2.0, 10.0), (14, 4, 2.5, 12.5)]
+        {
+            let (bundle, mut rows) = recording(n);
+            // Cycle order stays fixed. Swap values in the first two
+            // cycles to distinguish a median from a middle index.
+            let first = rows[0].observed.unwrap().min_bytes;
+            rows[0].observed.as_mut().unwrap().min_bytes = rows[1].observed.unwrap().min_bytes;
+            rows[1].observed.as_mut().unwrap().min_bytes = first;
+            let result = CycleRssComparison::from_cycles(&bundle, &rows).unwrap();
+            assert_eq!(
+                result,
+                CycleRssComparison {
+                    cycles: n as usize,
+                    group_cycles: width,
+                    min_ticks: 3,
+                    max_ticks: 6,
+                    opening_mib: opening,
+                    closing_mib: closing,
+                }
+            );
+        }
+        let (b, mut rows) = recording(12);
+        for r in &mut rows[..4] {
+            let value = u64::MAX - 1023;
+            let sample = r.observed.as_mut().unwrap();
+            sample.min_bytes = value;
+            sample.max_bytes = value;
+            sample.first_bytes = Some(value);
+            sample.last_bytes = Some(value);
+        }
+        let observed = CycleRssComparison::from_cycles(&b, &rows).unwrap();
+        assert_eq!(observed.opening_mib, (u64::MAX - 1023) as f64 / 1_048_576.);
+    }
+
+    #[test]
+    fn keep_the_chart_but_omit_the_comparison_after_missing_work_or_ticks() {
+        use darcbench_protocol::{metrics::ModuleStatus, RunState};
+        let (short, rows) = recording(8);
+        assert!(CycleRssComparison::from_cycles(&short, &rows).is_none());
+        let (bundle, rows) = recording(9);
+        for i in [0, 4, 8] {
+            for change in 0..9 {
+                let (mut b, mut r) = (bundle.clone(), rows.clone());
+                match change {
+                    0 => r[i].observed = None,
+                    1 => r[i].ticks += 1,
+                    2 => {
+                        r[i].ticks = 2;
+                        r[i].observed.as_mut().unwrap().samples = 2;
+                    }
+                    3 => r[i].cycle += 1,
+                    4 => b.modules[i].status = ModuleStatus::Degraded,
+                    5 => b.modules[i].error = Some("interrupted".into()),
+                    6 => b.modules[i].cycle += 1,
+                    7 => b.modules[i].module.version.push('x'),
+                    _ => {
+                        b.modules.remove(i);
+                    }
+                }
+                assert!(CycleRssComparison::from_cycles(&b, &r).is_none());
+            }
+        }
+        let mut b = bundle;
+        b.run.state = RunState::Cancelled;
+        assert!(CycleRssComparison::from_cycles(&b, &rows).is_none());
+        b.run.state = RunState::Completed;
+        b.run.stopped_because = Some("early".into());
+        assert!(CycleRssComparison::from_cycles(&b, &rows).is_none());
+        b.run.stopped_because = None;
+        b.run.modules.clear();
+        assert!(CycleRssComparison::from_cycles(&b, &rows).is_none());
+        let json = serde_json::to_value(TelemetryTimeline::new(1)).unwrap();
+        assert!(json.get("cycle_rss").is_none());
+    }
 
     fn sample() -> TelemetryEvent {
         serde_json::from_value(

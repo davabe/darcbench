@@ -31,7 +31,17 @@ export interface TimeWindow extends Record<Field, ObservedRange | null> {
   partial_margin_ticks: number;
 }
 
+export interface CycleRssComparison {
+  cycles: number;
+  group_cycles: number;
+  min_ticks: number;
+  max_ticks: number;
+  opening_mib: number;
+  closing_mib: number;
+}
+
 export interface Timeline {
+  cycle_rss?: CycleRssComparison;
   ticks: number;
   duration_ms: number;
   window_ms: number;
@@ -49,6 +59,39 @@ function validRange(key: Field, range: ObservedRange | null, ticks: number) {
   if (fields[key][1] === '%') return range.min >= 0 && range.max <= 100;
   if (key === 'agent_rss_mib') return range.min > 0;
   return true;
+}
+
+// The timeline alone cannot reconstruct the individual cycles. Check the
+// comparison against the available coverage, ranges and recorded attempts.
+function validCycleRss(t: Timeline, data: SavedReview) {
+  const c = t.cycle_rss;
+  if (c === undefined) return true;
+  if (!c || data.state !== 'completed' || !count(c.cycles) || c.cycles < 9
+    || c.group_cycles !== Math.floor(c.cycles / 3)
+    || !count(c.min_ticks) || !count(c.max_ticks) || c.min_ticks < 3 || c.min_ticks > c.max_ticks
+    || !data.results.length || data.results.length % c.cycles !== 0) return false;
+
+  const width = data.results.length / c.cycles;
+  if (!data.results.every((r, i) => r.status === 'completed' && r.cycle === Math.floor(i / width)
+    && r.module.id === data.results[i % width]!.module.id
+    && r.module.version === data.results[i % width]!.module.version)) return false;
+
+  const inside = t.windows.filter(w => w.cycle_ticks);
+  if (inside[0]?.first_cycle !== 0 || inside.at(-1)?.last_cycle !== c.cycles - 1
+    || inside.some(w => (w.agent_rss_mib?.n ?? 0) < w.cycle_ticks)) return false;
+  const ticks = inside.reduce((n, w) => n + w.cycle_ticks, 0);
+  if (ticks < (c.cycles - 1) * c.min_ticks + c.max_ticks
+    || ticks > (c.cycles - 1) * c.max_ticks + c.min_ticks) return false;
+
+  // Each contributing observation is a whole KiB. An even-sized group
+  // can have its median halfway between two readings.
+  return [c.opening_mib, c.closing_mib].every((value, i) => {
+    const windows = inside.filter(w => i === 0 ? w.first_cycle! < c.group_cycles
+      : w.last_cycle! >= c.cycles - c.group_cycles);
+    return Number.isFinite(value) && Number.isInteger(value * (c.group_cycles % 2 ? 1024 : 2048))
+      && value >= Math.min(...windows.map(w => w.agent_rss_mib!.min))
+      && value <= Math.max(...windows.map(w => w.agent_rss_mib!.max));
+  });
 }
 
 export function validTimeline(t: Timeline, data: SavedReview) {
@@ -108,5 +151,6 @@ export function validTimeline(t: Timeline, data: SavedReview) {
     ticks += w.ticks;
   }
   return ticks === t.ticks && (gap === null || gapMatched)
-    && rss === data.agent_rss_peak && (rssCount < ticks) === data.agent_rss_missing;
+    && rss === data.agent_rss_peak && (rssCount < ticks) === data.agent_rss_missing
+    && validCycleRss(t, data);
 }

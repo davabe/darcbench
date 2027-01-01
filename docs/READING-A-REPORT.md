@@ -238,6 +238,20 @@ A temperature dip and a throughput change in one window do not establish
 a cause. The [JSON view](DATA-MODEL.md#recording-timeline) gives counts,
 unrounded ranges and the cycles containing observations where available.
 
+**Check how the agent's memory changes.** Select **Agent RSS** on the
+timeline or run `report --timeline`. On complete runs with enough
+observations the comparison shows the median of the minimum sampled
+RSS per cycle in the first and last thirds. Every cycle gets one vote
+regardless of duration. Look at the range of readings per cycle. Sparse
+sampling can miss minima as well as peaks.
+
+RSS covers the agent process. Child processes are excluded. Evidence
+kept for the report and pages retained for reuse by the allocator can
+both raise the minimum. A rising series alone cannot establish a leak.
+The comparison uses [signed cycle boundaries](DATA-MODEL.md#recording-timeline).
+To see individual observations per cycle, inspect
+`event_log.agent_rss_by_cycle` from `verify --events events.ndjson --json bundle.json`.
+
 **Compare the cache probe with the L2 share.** In **Memory working sets**,
 a 512 KiB probe and a 512 KiB share leave no space for other data under
 that sharing assumption. Equality alone raises no warning. The recording

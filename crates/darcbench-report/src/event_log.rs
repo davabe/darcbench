@@ -27,7 +27,7 @@ pub use replay::{prepare_replay, PreparedReplay};
 pub use tail::RecordingTail;
 #[cfg(test)]
 use telemetry::{thermal_stop_consistent, valid_counter_intervals};
-pub use timeline::{ObservedRange, TelemetryTimeline, TickGap, TimeWindow};
+pub use timeline::{CycleRssComparison, ObservedRange, TelemetryTimeline, TickGap, TimeWindow};
 
 // A corrupt stream without a newline must not consume the entire log in
 // one allocation. This applies per envelope, independently of run duration.
@@ -105,7 +105,7 @@ pub struct InterruptedStream {
 
 /// A window with missing ticks stays in place. The sampled range describes
 /// all agent activity during this cycle, including retained evidence.
-#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct CycleRss {
     pub cycle: u32,
     pub ticks: usize,

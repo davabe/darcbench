@@ -7,7 +7,35 @@ Production reads the log incrementally. Run only on fixtures or local runs.
 from bisect import bisect_left
 import json
 from pathlib import Path
+from statistics import median
 import sys
+
+
+def cycle_memory(bundle: dict, ticks: list[dict]):
+    run = bundle["run"]
+    windows = bundle["telemetry"].get("cycle_windows", [])
+    size = len(windows) // 3
+    attempts = bundle["modules"]
+    plan = run["modules"]
+    if (size < 3 or run["state"] != "completed" or run.get("stopped_because") is not None
+            or not plan or len(attempts) != len(windows) * len(plan)
+            or bundle["telemetry"].get("agent_rss") is None):
+        return None
+    minima, counts = [], []
+    for i, w in enumerate(windows):
+        for j, expected in enumerate(plan):
+            value = attempts[i * len(plan) + j]
+            if (value["module"] != expected or value["cycle"] != i
+                    or value["status"] != "completed" or value.get("error") is not None):
+                return None
+        samples = [t.get("agent_rss_bytes") for t in ticks[w["start"]:w["end"]]]
+        if len(samples) < 3 or any(x is None or x <= 0 or x % 1024 for x in samples):
+            return None
+        minima.append(min(samples))
+        counts.append(len(samples))
+    return dict(cycles=len(windows), group_cycles=size, min_ticks=min(counts), max_ticks=max(counts),
+                opening_mib=median(minima[:size]) / (1 << 20),
+                closing_mib=median(minima[-size:]) / (1 << 20))
 
 
 def check_timeline(directory: Path, view: dict) -> None:
@@ -23,6 +51,7 @@ def check_timeline(directory: Path, view: dict) -> None:
         return
 
     actual = view["timeline"]
+    assert actual.get("cycle_rss") == cycle_memory(bundle, ticks)
     width = max(5, (duration + 95_999) // 96_000) * 1000
     times = [t["mono_ms"] for t in ticks]
     assert 0 <= times[0] <= times[-1] <= duration

@@ -41,6 +41,26 @@ pub(super) fn print(out: &mut impl Write, timeline: Option<&TelemetryTimeline>) 
             gap.end_ms as f64 / 1000.
         )?;
     }
+    if let Some(r) = t.cycle_rss {
+        let [opening, closing] =
+            darcbench_report::measurement::format_row([r.opening_mib, r.closing_mib]);
+        writeln!(out, "Agent RSS      Median of sampled minima per cycle")?;
+        writeln!(out, "  First {} cycles   {opening} MiB", r.group_cycles)?;
+        writeln!(out, "  Last  {} cycles   {closing} MiB", r.group_cycles)?;
+        let counts = if r.min_ticks == r.max_ticks {
+            r.min_ticks.to_string()
+        } else {
+            format!("{} to {}", r.min_ticks, r.max_ticks)
+        };
+        writeln!(
+            out,
+            "  {counts} readings per cycle. Child processes excluded."
+        )?;
+        writeln!(
+            out,
+            "  Retained results and allocator reuse can both raise the minimum."
+        )?;
+    }
     writeln!(
         out,
         "Window starts in seconds. CPU columns show peak percentages."
@@ -107,10 +127,38 @@ mod tests {
     }
 
     #[test]
+    fn print_cycle_minima_separately_from_bucket_peaks() {
+        let t = TelemetryTimeline {
+            ticks: 48,
+            duration_ms: 48_000,
+            window_ms: 5_000,
+            longest_gap: None,
+            windows: vec![],
+            cycle_rss: Some(darcbench_report::event_log::CycleRssComparison {
+                cycles: 12,
+                group_cycles: 4,
+                min_ticks: 3,
+                max_ticks: 5,
+                opening_mib: 8.125,
+                closing_mib: 28.75,
+            }),
+        };
+        let mut bytes = vec![];
+        print(&mut bytes, Some(&t)).unwrap();
+        let s = String::from_utf8(bytes).unwrap();
+        assert!(s.contains("First 4 cycles   8.125 MiB"));
+        assert!(s.contains("Last  4 cycles   28.750 MiB"));
+        assert!(s.contains("3 to 5 readings per cycle"));
+        assert!(s.contains("allocator reuse"));
+        assert!(s.lines().all(|line| line.len() <= 80));
+    }
+
+    #[test]
     fn time_coverage_and_extremes_remain_distinct() {
         let mut bytes = Vec::new();
         let t = TelemetryTimeline {
             ticks: 2,
+            cycle_rss: None,
             duration_ms: 10_000,
             window_ms: 5000,
             longest_gap: Some(TickGap {

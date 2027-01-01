@@ -609,6 +609,22 @@ use tick indices. `first_cycle` and `last_cycle` are the zero-based
 extremes of observed cycle membership, both null if none. Intervening
 cycles may have no observations. Non-cycling runs have no cycle ranges.
 
+An optional `cycle_rss` compares the agent's sampled resident memory
+across cycles. `cycles` counts the signed windows. `group_cycles` is the
+integer part of `cycles / 3`. For each cycle take the minimum RSS inside
+its signed tick range. `opening_mib` and `closing_mib` give the median of
+these minima for the first and last groups respectively. For an even
+group average the middle pair. `min_ticks` and `max_ticks` give the range
+of reading counts across all cycles. The ordinary time windows retain
+any ticks recorded between cycles.
+
+This comparison requires at least nine cycles, at least three ticks
+per cycle and an RSS reading on every in-cycle tick. The run must have
+completed without an early stop and each cycle must contain all the
+planned attempts in order with completed status and no recorded error.
+A gap in the middle also withholds the comparison. The values are
+descriptive and have no effect on scores, calibration or eligibility.
+
 Each of `cpu_busy_pct`, `cpu_external_busy_pct`, `cpu_steal_pct`,
 `cpu_freq_mhz`, `cpu_temp_c`, `cpu_critical_margin_c` and `agent_rss_mib`
 has its own count `n`, `min` and `max`. A field with no readings is null.

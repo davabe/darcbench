@@ -13,6 +13,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Changed
 
+- Show how the agent's sampled memory changes across complete cycles in
+  `report --timeline` and the saved dashboard. Compare the first and last
+  thirds only when every cycle has sufficient RSS coverage.
 - Check every recorded module and cycle after a run with
   `verify --events events.ndjson --require-complete bundle.json`. Exit 4
   distinguishes incomplete work from a verification failure.
