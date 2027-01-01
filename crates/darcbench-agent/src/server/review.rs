@@ -227,6 +227,8 @@ struct Review<'a> {
     cpu_scaling: Option<darcbench_report::CpuScaling>,
     #[serde(skip_serializing_if = "Option::is_none")]
     variation: Option<darcbench_scoring::Variation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cycle_dips: Option<darcbench_report::CycleDips>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     interrupted_attempts: Vec<darcbench_report::InterruptedAttempt>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -240,6 +242,23 @@ fn encode(b: &AuthenticatedBundle, tail: &RecordingTail) -> Result<Vec<u8>, ApiE
     if check.score_card != Some(Ok(())) || check.recomputation_matched != Some(true) {
         return Err(unavailable());
     }
+    // A short recording cannot furnish a three-cycle baseline. On longer
+    // runs reuse one coverage check and one series pass for all three views.
+    let (cpu_scaling, variation, cycle_dips) = if b
+        .modules
+        .iter()
+        .any(|m| m.cycle as usize >= darcbench_report::reliability::MIN_CYCLES_FOR_DIPS - 1)
+    {
+        let d = darcbench_report::performance_diagnostics(b);
+        (d.cpu_scaling, d.variation, d.cycle_dips)
+    } else {
+        (
+            darcbench_report::cpu_scaling_diagnostics(b),
+            darcbench_scoring::ScoringModel::for_version(&b.scores.scoring_model)
+                .and_then(|m| m.variation(&b.modules)),
+            None,
+        )
+    };
     let view = Review {
         schema: "darcbench.review/1",
         protocol: &b.meta.protocol,
@@ -271,11 +290,11 @@ fn encode(b: &AuthenticatedBundle, tail: &RecordingTail) -> Result<Vec<u8>, ApiE
         telemetry: &tail.telemetry,
         timeline: &tail.timeline,
         milestones: tail.milestones.iter().map(Milestone).collect(),
-        cpu_scaling: darcbench_report::cpu_scaling_diagnostics(b),
+        cpu_scaling,
         interrupted_attempts: darcbench_report::interrupted_attempts(b),
         interrupted_streams: &tail.summary.interrupted_streams,
-        variation: darcbench_scoring::ScoringModel::for_version(&b.scores.scoring_model)
-            .and_then(|m| m.variation(&b.modules)),
+        variation,
+        cycle_dips,
         results: Results(&b.modules),
     };
     serde_json::to_vec(&view).map_err(|_| unavailable())

@@ -487,6 +487,54 @@ fn pgbench(out: &mut impl Write, d: &PerformanceDiagnostics) -> io::Result<()> {
     )
 }
 
+fn cycle_dips(out: &mut impl Write, d: &darcbench_report::CycleDips) -> io::Result<()> {
+    const LIMIT: usize = 3;
+    let affected = d.affected();
+    writeln!(
+        out,
+        "Cycle dips     {}/{} series below {:.0}% of their opening median at least once",
+        affected.len(),
+        d.rows.len(),
+        d.threshold * 100.
+    )?;
+    writeln!(
+        out,
+        "               {} opening cycles, {} later. Gaps end a streak.",
+        d.opening_cycles, d.later_cycles
+    )?;
+    for row in affected.iter().take(LIMIT) {
+        let Some(range) = row.longest else { continue };
+        let key = safe_key(&row.key);
+        let note = if row.includes_degraded {
+            " (includes degraded cycles)"
+        } else {
+            ""
+        };
+        let span = if range.first == range.last {
+            format!("c{}", range.first)
+        } else {
+            format!("c{}-c{}", range.first, range.last)
+        };
+        writeln!(out, "  {key}{note}")?;
+        writeln!(
+            out,
+            "    {}/{} below, low {} at c{}, longest {span}",
+            row.below,
+            row.checked,
+            row.low_percent(),
+            row.worst_cycle
+        )?;
+    }
+    if affected.len() > LIMIT {
+        writeln!(
+            out,
+            "               {} more in --diagnostics",
+            affected.len() - LIMIT
+        )?;
+    }
+    Ok(())
+}
+
 fn observations(out: &mut impl Write, d: &PerformanceDiagnostics) -> io::Result<()> {
     if let Some(v) = &d.variation {
         variation(out, v)?;
@@ -520,6 +568,9 @@ fn observations(out: &mut impl Write, d: &PerformanceDiagnostics) -> io::Result<
             }
         } else {
             writeln!(out, "Retention      unavailable")?;
+        }
+        if let Some(dips) = &d.cycle_dips {
+            cycle_dips(out, dips)?;
         }
     } else if let Some(cap) = d.cycles.first().and_then(|c| c.web_capacity.as_ref()) {
         writeln!(
@@ -673,6 +724,44 @@ mod tests {
             "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn dips_limit_the_terminal_list_and_withhold_untrusted_labels() {
+        let data = darcbench_report::CycleDips {
+            opening_cycles: 3,
+            later_cycles: 6,
+            threshold: 0.95,
+            rows: (0..4)
+                .map(|i| darcbench_report::DipSeries {
+                    key: if i == 0 {
+                        "memory.bandwidth/cache_read.multi".into()
+                    } else {
+                        "\x1b[2Jhidden".into()
+                    },
+                    opening_median: 100.,
+                    checked: 6,
+                    below: 2,
+                    longest: Some(darcbench_report::CycleRange { first: 4, last: 5 }),
+                    worst_cycle: 5,
+                    worst_ratio: 0.942,
+                    includes_degraded: i == 0,
+                })
+                .collect(),
+        };
+        let mut out = Vec::new();
+        cycle_dips(&mut out, &data).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.lines().all(|s| s.len() <= 80 && s.is_ascii()));
+        assert!(!text.contains("hidden"));
+        assert!(text.contains("4/4 series below 95%"));
+        assert!(text.contains("includes degraded cycles"));
+        assert!(text.contains("1 more in --diagnostics"));
+        assert_eq!(
+            text.matches("2/6 below, low 94.20% at c5, longest c4-c5")
+                .count(),
+            3
+        );
     }
 
     #[test]

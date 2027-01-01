@@ -251,6 +251,29 @@ partial cycle can contain a valid observation for one module followed by a
 cancelled attempt with no measurements. That observation remains useful
 even when excluded from retention.
 
+### Performance dips by cycle
+
+An early and a late median can match even if performance fell in between.
+With at least nine complete cycles the report uses the same first third
+as retention, rounded down, as a baseline of at least three observations.
+It compares each later complete cycle separately, including cycles in
+the final third. The ratio is the cycle median divided by the baseline
+median. Invert the ratio for a lower-is-better metric. Count only ratios
+strictly below 0.95. A value of exactly 0.95 ends a streak.
+
+This check covers comparable CPU, memory and storage series with retained
+repetitions and a recognised sampling schedule. A usable value must be
+present in every opening cycle and at least one later cycle. A missing
+later value or an incomplete cycle breaks a streak and contributes
+nothing to the denominator. Count consecutive cycle IDs, without
+interpolation. Report the earliest tie for the lowest ratio and for the
+longest streak. A flag identifies series with a degraded contribution.
+
+These are observations of cycle medians. Neither cycle count nor streak
+length measures elapsed time. Related cycles need not be independent.
+The check does not establish a cause or change the score, verdict, sample
+count or stopping rule.
+
 ### Matching telemetry to cycles
 
 For cycling plans, signed `telemetry.cycle_windows` records the zero-based

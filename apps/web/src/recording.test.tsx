@@ -3,6 +3,7 @@ import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { cycleResult } from './measurements';
+import { validCycleDips, type CycleDips } from './cycleDips';
 import type { PgbenchTiming } from './pgbench';
 import type { SavedReview } from './review';
 import type { Series } from './samples';
@@ -365,6 +366,112 @@ describe('checked score inputs', () => {
       request.mockResolvedValueOnce(reply(d));
       expect(await readScore(withVariation(), new AbortController().signal)).toEqual({ state: 'failed' });
     }
+  });
+});
+
+function withDips(): SavedReview & { cycle_dips: CycleDips } {
+  const data = saved();
+  const results = [150, 151, 145, 142.5, 128, 120, 150, 120, 150].map((value, cycle) => {
+    const result = structuredClone(data.results[0]!);
+    result.module = { id: 'memory.bandwidth', version: '4.0.0' };
+    result.cycle = cycle;
+    result.metrics[0]!.key = 'cache_read.multi';
+    result.metrics[0]!.value = value;
+    return result;
+  });
+  const terminal = data.milestones.at(-1)!;
+  if (terminal.type === 'run.completed') terminal.modules_completed = results.length;
+  data.metrics = data.evidence.sampled_metrics = results.length;
+  const cycle_dips = {
+    threshold: 0.95, opening_cycles: 3, later_cycles: 6,
+    rows: [{
+      key: 'memory.bandwidth/cache_read.multi', opening_median: 150, checked: 6, below: 3,
+      worst_cycle: 5, worst_ratio: 0.8, longest: { first: 4, last: 5 }, includes_degraded: false,
+    }],
+  };
+  return { ...data, results, cycle_dips };
+}
+
+describe('performance dips by cycle', () => {
+  it('opens the earliest low with the matching digest, including after a recovery', async () => {
+    request.mockResolvedValueOnce(response(withDips()))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        ...series(5), module: 'memory.bandwidth', metric: 'cache_read.multi',
+      })));
+    render(<App />);
+    const panel = await screen.findByRole('region', { name: 'Performance dips by cycle' });
+    expect(panel.textContent).toContain('3 / 6');
+    expect(panel.textContent).toContain('80.00%');
+    expect(panel.textContent).toContain('2 at cycles 4–5');
+    expect(request).toHaveBeenCalledTimes(1);
+    const button = screen.getByRole('button', {
+      name: 'Inspect lowest performance for memory.bandwidth/cache_read.multi cycle 5',
+    });
+    button.focus();
+    fireEvent.click(button);
+    expect(await screen.findByRole('table', { name: 'Recorded repetitions' })).toBeTruthy();
+    expect(request.mock.calls[1]![0]).toContain('metric=cache_read.multi&cycle=5&digest=');
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+    expect(document.activeElement).toBe(button);
+  });
+
+  it('inverts latency and ends streaks across incomplete cycles and missing points', () => {
+    const { cycle_dips: dips, results } = withDips();
+    const row = dips.rows[0]!;
+    for (const r of results) {
+      const m = r.metrics[0]!;
+      m.direction = 'lower_is_better';
+      m.value = m.value < 142.5 ? 2 : 1;
+      if (r.cycle !== undefined && r.cycle >= 5) r.cycle++;
+    }
+    results[7]!.metrics.length = 0;
+    results[2]!.status = 'degraded';
+    Object.assign(row, { opening_median: 1, worst_cycle: 4, worst_ratio: 0.5, below: 2,
+      checked: 5, longest: { first: 4, last: 4 }, includes_degraded: true });
+    expect(validCycleDips(dips, results.reverse())).toBe(true);
+    row.longest = { first: 4, last: 6 };
+    expect(validCycleDips(dips, results)).toBe(false);
+  });
+
+  it('presents stable series without a misleading link or a rounded-up low', async () => {
+    const data = withDips();
+    for (const r of data.results) r.metrics[0]!.value = 150;
+    Object.assign(data.cycle_dips.rows[0]!, { below: 0, worst_cycle: 3, worst_ratio: 1, longest: null });
+    request.mockResolvedValueOnce(response(data));
+    render(<App />);
+    expect(await screen.findByText(/0 of 1 checked series/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /Inspect lowest performance/ })).toBeNull();
+  });
+
+  it('refuses unsupported counts, coordinates, settings, order and detached projections', () => {
+    const { cycle_dips: dips, results } = withDips();
+    const original = dips.rows[0]!;
+    const errors = [
+      { checked: 5 }, { below: 4 }, { worst_ratio: 0.799999 }, { worst_cycle: 7 },
+      { longest: null }, { longest: { first: 5, last: 7 } }, { opening_median: 145 },
+      { key: 'network.transfer/key' }, { key: 'cpu.mixed/missing' }, { includes_degraded: true },
+    ];
+    for (const edit of errors) {
+      expect(validCycleDips({ ...dips, rows: [{ ...original, ...edit }] }, results)).toBe(false);
+    }
+    expect(validCycleDips({ ...dips, threshold: 0.96 }, results)).toBe(false);
+    expect(validCycleDips({ ...dips, rows: [original, original] }, results)).toBe(false);
+    expect(validCycleDips(dips, [...results, results[0]!])).toBe(false);
+    const twin = { ...original, key: 'memory.bandwidth/z' };
+    for (const r of results) r.metrics.push({ ...r.metrics[0]!, key: 'z' });
+    expect(validCycleDips({ ...dips, rows: [original, twin] }, results)).toBe(true);
+    expect(validCycleDips({ ...dips, rows: [twin, original] }, results)).toBe(false);
+    results[2]!.settings = 'changed';
+    expect(validCycleDips(dips, results)).toBe(false);
+  });
+
+  it('rejects a mismatched cycle count before displaying any of the report', async () => {
+    const data = withDips();
+    data.cycle_dips.later_cycles++;
+    request.mockResolvedValueOnce(response(data));
+    render(<App />);
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.queryByText('Raw measurements')).toBeNull();
   });
 });
 

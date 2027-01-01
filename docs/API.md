@@ -399,6 +399,17 @@ time and fatal flag are preserved.
   `degraded` and `summary_only`. A null median or peak means there
   was no eligible observation for that statistic. The same object
   appears in `report --diagnostics`.
+- Optional `cycle_dips` matches `diagnostics.cycle_dips` in
+  `report --diagnostics`. The [cycle comparison](BENCHMARK-METHODOLOGY.md#performance-dips-by-cycle)
+  exposes `opening_cycles`, `later_cycles`, `threshold` (0.95) and `rows`.
+  Each row reports `key`, `opening_median` in the metric's original unit,
+  `checked`, `below`, `worst_cycle`, `worst_ratio` as a performance fraction,
+  and `includes_degraded`. The `longest` range contains inclusive zero-based
+  `first` and `last` cycle IDs, or null when `below` is zero. Rows include
+  eligible series with no dips. Sort by descending count below threshold,
+  then ascending lowest ratio and key. The field is absent when no series
+  qualifies. Use the same run ID and bundle digest to read the samples
+  for the low cycle.
 - Optional top-level `cpu_scaling` covers all matched CPU cycles. It
   contains `workers`, `cycles`, `degraded_cycles` and five `kernels`.
   When the recorded allocation is complete and consistent,

@@ -43,9 +43,9 @@ pub use evidence::{
     PgbenchTiming, RepetitionRole, WebCapacity, WebCapacityShape, WebLatency, WebTail, WebWindow,
 };
 pub use reliability::{
-    performance_diagnostics, CacheReview, CategoryDiagnostics, CycleDiagnostics, MemoryPlan,
-    MetricDiagnostics, PerformanceDiagnostics, Separation, SeriesSpread, StorageCalibration,
-    StorageTail, StorageWriteWindows,
+    performance_diagnostics, CacheReview, CategoryDiagnostics, CycleDiagnostics, CycleDips,
+    CycleRange, DipSeries, MemoryPlan, MetricDiagnostics, PerformanceDiagnostics, Separation,
+    SeriesSpread, StorageCalibration, StorageTail, StorageWriteWindows,
 };
 pub use signing::{AgentKey, Signature, SigningError};
 pub use validate::{validate_bundle, verify_offline, AuthenticatedBundle, ValidationOutcome};

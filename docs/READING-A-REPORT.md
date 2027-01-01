@@ -193,6 +193,18 @@ peak can come from a degraded module or a partial cycle. A longer
 recording gives more opportunities for an extreme value. Inspect
 coverage, settings and sample counts before comparing peaks.
 
+**Check for drops followed by recovery.** With nine or more complete cycles,
+look for **Performance dips by cycle** or **Cycle dips** in the terminal.
+For example, if the first three cycle medians are 100, 101 and 99 then
+the baseline is 100. Later throughput of 94, 93, 95, 100, 100 and 100
+produces two dips out of six. The lowest point is 93% in cycle 4.
+The final three values still give 100% retention. Select cycle 4 to
+open its repetitions, or use `--samples MODULE/METRIC --cycle 4`.
+The [comparison](BENCHMARK-METHODOLOGY.md#performance-dips-by-cycle)
+accounts for metric direction. It excludes partial cycles. The terminal
+lists up to three affected series, ordered by how often they dipped.
+Use `--diagnostics` for every checked series.
+
 **Locate a change in a long run.** Use `--timeline` with the same files
 and exit statuses as `--summary`. Each row starts at the indicated number
 of seconds after the run began. The three CPU columns show peak busy,

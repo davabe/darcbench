@@ -13,6 +13,10 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Changed
 
+- Identify drops below 95% of the opening level after at least nine
+  complete cycles. The terminal, HTML and saved dashboard show frequency,
+  the lowest observation and the longest streak. Select the low cycle
+  in the dashboard to inspect its repetitions. Scores are unchanged.
 - Generate shell completions with `darcbench completions` for Bash,
   Elvish, Fish, PowerShell and Zsh. The agent writes the script to stdout.
 - Stop the PHP or Node process group when a resident memory reading

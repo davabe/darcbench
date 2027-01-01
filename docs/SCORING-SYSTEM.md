@@ -125,7 +125,10 @@ python3 -IB scripts/check-score.py /path/to/bundle.json --breakdown score.json
 It rebuilds category membership, facets, composites, the stability and
 balance calculations, the weak-link cap and sustained retention. Add
 `--diagnostics FILE` to compare the variation view from `report --diagnostics`
-for the same run. `--breakdown FILE` additionally checks the selected
+for the same run. For any supplied cycle dip rows the checker also
+recomputes the baseline, coverage, lowest ratio and streak from recorded
+values and checks them against the samples. It leaves series eligibility
+to the agent. `--breakdown FILE` additionally checks the selected
 cycle, measured ratios, category shares, effective weights, application
 inputs and adjustments. The two checks can run together.
 Numeric comparisons use a relative tolerance of

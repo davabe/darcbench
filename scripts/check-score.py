@@ -431,6 +431,60 @@ def trace_check(bundle, supplied, card=None):
             require(close(value, supplied[key]), "score breakdown mismatch in " + key)
 
 
+def check_cycle_dips(modules, view):
+    """Recompute every supplied series. Workload eligibility is checked by the agent."""
+    complete = selected(modules)
+    require(len(complete) >= 9 and type(view) is dict, "unexpected cycle dips")
+    k = len(complete) // 3
+    rows = view.get("rows")
+    require(type(rows) is list and 0 < len(rows) <= 128, "unexpected dip rows")
+    series = {r["key"]: {} for r in rows}
+    require(len(rows) == len(series), "duplicate dip row")
+    units = {}
+    for m in modules:
+        if m["status"] not in USABLE:
+            continue
+        name = m["module"]["id"]
+        for metric in m["metrics"]:
+            key = name + "/" + metric["key"]
+            if key not in series:
+                continue
+            require(name in {"cpu.mixed", "memory.bandwidth", "storage.mixed"}, "wrong dip module")
+            i = m.get("cycle", 0)
+            value = number(metric["value"])
+            signature = metric["direction"], metric["unit"], m["module"]["version"]
+            require(signature == units.setdefault(key, signature), "inconsistent dip metric")
+            require(i not in series[key] and value > 0 and metric.get("samples"), "invalid dip observation")
+            measured = [number(s["value"]) for s in metric["samples"] if not s["warmup"]]
+            require(len(measured) == metric["summary"]["n"] and measured and min(measured) > 0
+                    and close(float(statistics.median(measured)), value), "dip observation mismatch")
+            series[key][i] = value, m["status"] == "degraded"
+
+    expected = []
+    for key, values in series.items():
+        require(all(i in values for i in complete[:k]), "incomplete dip baseline")
+        ordered = sorted(values[i][0] for i in complete[:k])
+        lo, hi = ordered[(k - 1) // 2], ordered[k // 2]
+        base = lo + (hi - lo) / 2
+        ratios = {i: normal(values[i][0], base, units[key][0])
+                  for i in complete[k:] if i in values}
+        require(ratios and None not in ratios.values(), "unavailable dip ratio")
+        worst = min(ratios, key=ratios.get)
+        below = [i for i in ratios if ratios[i] < 0.95]
+        # Consecutive indices have the same difference from their ordinal.
+        ranges = defaultdict(list)
+        for position, i in enumerate(below):
+            ranges[i - position].append(i)
+        longest = max(ranges.values(), key=len, default=[])
+        expected.append(dict(key=key, opening_median=base, checked=len(ratios), below=len(below),
+                             longest=dict(first=longest[0], last=longest[-1]) if longest else None,
+                             worst_cycle=worst, worst_ratio=ratios[worst],
+                             includes_degraded=any(values[i][1] for i in complete if i in values)))
+    expected.sort(key=lambda r: (-r["below"], r["worst_ratio"], r["key"]))
+    result = dict(opening_cycles=k, later_cycles=len(complete) - k, threshold=0.95, rows=expected)
+    require(close(result, view) and view["threshold"] == 0.95, "cycle dip mismatch")
+
+
 def check(bundle, diagnostics=None, breakdown=None):
     expected, variation = calculate(bundle)
     recorded = bundle["scores"]
@@ -439,6 +493,8 @@ def check(bundle, diagnostics=None, breakdown=None):
         require(close(value, recorded[field]), "score card mismatch in " + field)
     if diagnostics is not None:
         require(close(variation, diagnostics.get("variation")), "variation mismatch")
+        if "cycle_dips" in diagnostics:
+            check_cycle_dips(bundle["modules"], diagnostics["cycle_dips"])
     if breakdown is not None:
         trace_check(bundle, breakdown, expected)
     return len(expected["categories"]), sum(c["metric_count"] for c in expected["categories"])

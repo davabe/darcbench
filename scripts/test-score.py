@@ -264,6 +264,42 @@ class ScoreTests(unittest.TestCase):
         with self.assertRaises(Mismatch):
             check(b, dict(variation=view))
 
+    def test_cycle_dips_across_gaps_and_ties(self):
+        rows = []
+        for i in [0, 1, 2, 3, 4, 7, 8, 9, 10]:
+            metrics = []
+            for key, v in [("higher_is_better", 100 if i < 3 else 95 if i == 9 else 80),
+                           ("lower_is_better", 10 if i != 8 else 20)]:
+                if key == "higher_is_better" and i == 10:
+                    continue
+                metrics.append(dict(key=key, unit="u", direction=key, value=v, summary=dict(n=3),
+                                    samples=[dict(warmup=j == 0, value=1 if not j else v)
+                                             for j in range(4)]))
+            rows.append(dict(module=dict(id="cpu.mixed", version="1.0.0"), cycle=i, metrics=metrics,
+                             status="degraded" if i == 8 else "completed"))
+        doc = dict(opening_cycles=3, later_cycles=6, threshold=0.95, rows=[
+            dict(key="cpu.mixed/higher_is_better", opening_median=100, checked=5, below=4,
+                 longest=dict(first=3, last=4), worst_cycle=3, worst_ratio=0.8, includes_degraded=True),
+            dict(key="cpu.mixed/lower_is_better", opening_median=10, checked=6, below=1,
+                 longest=dict(first=8, last=8), worst_cycle=8, worst_ratio=0.5, includes_degraded=True),
+        ])
+        verify = audit["check_cycle_dips"]
+        verify(rows[::-1], doc)
+        verify(rows, json.loads(json.dumps(doc)))
+        for edit in [dict(below=5), dict(longest=dict(first=7, last=8)), dict(worst_cycle=8),
+                     dict(worst_ratio=0.7), dict(checked=6), dict(includes_degraded=False)]:
+            altered = copy.deepcopy(doc)
+            altered["rows"][0].update(edit)
+            with self.assertRaises(Mismatch):
+                verify(rows, altered)
+        with self.assertRaises(Mismatch):
+            verify(rows, dict(doc, rows=doc["rows"][::-1]))
+        with self.assertRaises(Mismatch):
+            verify(rows, dict(doc, rows=doc["rows"] * 2))
+        rows[4]["metrics"][0]["samples"].clear()
+        with self.assertRaises(Mismatch):
+            verify(rows, doc)
+
     def test_rejects_invalid_cycle_count_status_and_direction(self):
         for change in [
             lambda m: m.update(cycle=False),

@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::Bundle;
 
+mod dips;
+pub use dips::{CycleDips, CycleRange, DipSeries, MIN_CYCLES_FOR_DIPS};
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PerformanceDiagnostics {
     pub conditions: crate::RunConditions,
@@ -37,6 +40,9 @@ pub struct PerformanceDiagnostics {
     pub retention_cycles: Option<usize>,
     /// Uncapped geometric mean over the scorer's observed metric set.
     pub aggregate_retention: Option<f64>,
+    /// Post-opening observations, independent of closing-window retention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycle_dips: Option<CycleDips>,
     /// Plan coverage and observations by cycle, including failed attempts.
     pub cycles: Vec<CycleDiagnostics>,
     pub missing_modules: Vec<String>,
@@ -702,6 +708,8 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             && c.unresolved_web.is_empty()
     });
     let mut metrics = Vec::with_capacity(groups.len());
+    let mut dip_rows = Vec::new();
+    let mut degraded = Vec::new();
     let mut scratch = Vec::new();
     let mut values = Vec::new();
     for ((id, name), mut entries) in groups {
@@ -742,10 +750,12 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         let mut within_cycles_checked = 0;
         let mut within_cycle_signals = 0;
         let mut within_retention = Vec::new();
-        let mut degraded_cycles = 0;
+        degraded.clear();
         for (module, current) in entries {
             let prior_failures = failed_samples;
-            degraded_cycles += usize::from(module.status == ModuleStatus::Degraded);
+            if module.status == ModuleStatus::Degraded {
+                degraded.push(module.cycle);
+            }
             summary_only_series += usize::from(current.samples.is_empty());
             let (missing, positions) = crate::evidence::service_attempts(module, current);
             let unknown = missing != 0 && positions.is_none();
@@ -856,6 +866,24 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 performance_ratio(baseline, value, metric.direction)?,
             ))
         });
+        // Only the cycle-safe workloads have replayable per-cycle samples.
+        // A summary-only result cannot support a link to its repetitions.
+        if across_cycles
+            && consistent_series
+            && summary_only_series == 0
+            && failed_samples == 0
+            && matches!(id, "cpu.mixed" | "memory.bandwidth" | "storage.mixed")
+            && crate::evidence::stream::sequential(first)
+        {
+            dip_rows.extend(dips::screen(
+                &key,
+                &complete,
+                &points,
+                metric.direction,
+                &degraded,
+                &mut scratch,
+            ));
+        }
         metrics.push(MetricDiagnostics {
             key,
             category: anchor.map(|a| a.category),
@@ -873,7 +901,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             short_windows,
             cycle_windows,
             summary_only_series,
-            degraded_cycles,
+            degraded_cycles: degraded.len(),
             retention,
             complete_endpoints: if across_cycles && consistent_series {
                 compare_endpoints(&complete, &points, metric.direction)
@@ -1004,6 +1032,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             })
             .collect(),
         aggregate_retention: comparable.map(|s| s.retention),
+        cycle_dips: CycleDips::from_rows(&complete, dip_rows),
         retention_cycles: sustained.map(|s| s.cycles),
         missing_modules: missing.into_iter().map(str::to_owned).collect(),
         categories,
@@ -1525,6 +1554,36 @@ mod tests {
         b.modules.pop();
         let d = performance_diagnostics(&b);
         assert!(d.aggregate_retention.is_none() && d.metrics[0].aggregate_without_metric.is_none());
+    }
+
+    #[test]
+    fn a_recovered_middle_drop_is_independent_of_retention_and_requires_comparable_samples() {
+        let mut b = cycle_fixture(1);
+        let base = b.modules.pop().unwrap();
+        for cycle in (0..12).rev() {
+            let mut module = base.clone();
+            module.cycle = cycle;
+            module.metrics.truncate(2);
+            let first = if (5..=6).contains(&cycle) { 75. } else { 100. };
+            let second = if cycle == 7 { 50. } else { 100. };
+            series(&mut module.metrics[0], &[first; 5]);
+            series(&mut module.metrics[1], &[second; 5]);
+            b.modules.push(module);
+        }
+        let report = performance_diagnostics(&b);
+        assert_eq!(report.aggregate_retention, Some(1.));
+        let dips = report.cycle_dips.unwrap();
+        assert_eq!((dips.opening_cycles, dips.later_cycles), (4, 8));
+        assert_eq!(dips.affected().len(), 2);
+        assert_eq!(dips.rows[0].longest, Some(CycleRange { first: 5, last: 6 }));
+        assert_eq!(dips.rows[1].worst_ratio, 0.5);
+        b.modules[0].metrics[1].samples.clear();
+        assert_eq!(
+            performance_diagnostics(&b).cycle_dips.unwrap().rows.len(),
+            1
+        );
+        b.modules[0].metrics[0].unit = "different".into();
+        assert!(performance_diagnostics(&b).cycle_dips.is_none());
     }
 
     #[test]

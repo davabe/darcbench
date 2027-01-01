@@ -1256,6 +1256,56 @@ fn render_tail_depth(html: &mut String, report: &crate::PerformanceDiagnostics) 
     html.push_str("</tbody></table></div></details>");
 }
 
+fn render_cycle_dips(html: &mut String, d: &crate::CycleDips) {
+    let affected = d.affected();
+    html.push_str(&format!(
+        "<h3>Performance dips by cycle</h3>
+        <p>{} of {} checked series fell below {:.0}% of their opening level at least once.
+        The baseline is the median of the first {} complete cycles. Each later complete cycle
+        is compared separately, inverting the ratio for lower-is-better metrics.
+        Up to {} later cycles were available. Missing cycles and absent values end a streak.
+        These observations do not change the score.</p>",
+        affected.len(),
+        d.rows.len(),
+        d.threshold * 100.,
+        d.opening_cycles,
+        d.later_cycles
+    ));
+    if affected.is_empty() {
+        return;
+    }
+    html.push_str(
+        r#"<div class="scroll" role="group" tabindex="0" aria-label="Performance dips by cycle">
+        <table class="metrics"><thead><tr><th>Metric</th><th>Below / checked</th>
+        <th>Lowest performance</th><th>Cycle at low</th><th>Longest streak</th>
+        </tr></thead><tbody>"#,
+    );
+    for row in affected {
+        let Some(range) = row.longest else { continue };
+        let span = if range.first == range.last {
+            format!("1 at cycle {}", range.first)
+        } else {
+            let n = u64::from(range.last) + 1 - u64::from(range.first);
+            format!("{n} at cycles {}–{}", range.first, range.last)
+        };
+        let label = if row.includes_degraded {
+            " · includes degraded cycles"
+        } else {
+            ""
+        };
+        html.push_str(&format!(
+            "<tr><td><code>{}</code>{label}</td><td>{} / {}</td><td>{}</td>
+            <td>{}</td><td>{span}</td></tr>",
+            escape(&row.key),
+            row.below,
+            row.checked,
+            escape(&row.low_percent()),
+            row.worst_cycle
+        ));
+    }
+    html.push_str("</tbody></table></div>");
+}
+
 fn render_sensitivity(html: &mut String, report: &crate::PerformanceDiagnostics) {
     use darcbench_scoring::sustained::RETENTION_FLOOR;
 
@@ -1406,6 +1456,9 @@ fn render_diagnostics(html: &mut String, report: &crate::PerformanceDiagnostics)
             darcbench_scoring::sustained::RETENTION_FLOOR * 100.0));
     } else {
         html.push_str("<p>Short-run retention compares medians over the first and last thirds of measured attempts, with at least two attempts per window. It requires five usable observations overall and every attempt in both windows to succeed. It cannot establish sustained capacity.</p>");
+    }
+    if let Some(dips) = &report.cycle_dips {
+        render_cycle_dips(html, dips);
     }
     render_sensitivity(html, report);
     render_cpu_scaling(html, report);
@@ -1904,6 +1957,46 @@ mod tests {
             "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
         ))
         .expect("signed Deep run")
+    }
+
+    #[test]
+    fn dips_keep_their_coverage_and_escape_displayed_keys_and_percentages() {
+        let mut d = crate::CycleDips {
+            opening_cycles: 3,
+            later_cycles: 6,
+            threshold: 0.95,
+            rows: vec![crate::DipSeries {
+                key: "memory.bandwidth/<private>".into(),
+                opening_median: 100.,
+                checked: 5,
+                below: 2,
+                longest: Some(crate::CycleRange { first: 5, last: 6 }),
+                worst_cycle: 6,
+                worst_ratio: 0.949999,
+                includes_degraded: true,
+            }],
+        };
+        let mut html = String::new();
+        render_cycle_dips(&mut html, &d);
+        for expected in [
+            "&lt;private&gt;",
+            "&lt;95.00%",
+            "2 / 5",
+            "2 at cycles 5–6",
+            "includes degraded cycles",
+            "tabindex=\"0\"",
+            "</tbody></table></div>",
+        ] {
+            assert!(html.contains(expected), "{expected}");
+        }
+        assert!(!html.contains("<private>"));
+        d.rows[0].below = 0;
+        d.rows[0].longest = None;
+        d.rows[0].worst_ratio = 1.0;
+        html.clear();
+        render_cycle_dips(&mut html, &d);
+        assert!(html.contains("0 of 1 checked series"));
+        assert!(!html.contains("<table"));
     }
 
     #[test]

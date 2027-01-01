@@ -1,5 +1,6 @@
 import { api } from './api';
 import { type CpuScaling, validScaling } from './cpuScaling';
+import { type CycleDips, validCycleDips } from './cycleDips';
 import { type InterruptedAttempt, type InterruptedStream, validInterruptions, validStreams } from './interrupted';
 import { type RunConditions, validConditions } from './runConditions';
 import { type Timeline, validTimeline } from './timeline';
@@ -45,6 +46,7 @@ export interface SavedReview {
   telemetry: Extract<DarcEvent, { type: 'module.telemetry' }>[];
   milestones: Milestone[];
   cpu_scaling?: CpuScaling;
+  cycle_dips?: CycleDips;
   variation?: Variation;
   interrupted_attempts?: InterruptedAttempt[];
   interrupted_streams?: InterruptedStream[];
@@ -131,6 +133,7 @@ function decode(data: SavedReview, runId: string): Review {
     check(data.telemetry_recomputed && validStreams(data.interrupted_streams, data.events,
       data.evidence.incomplete_modules, data.interrupted_attempts ?? [], results));
   }
+  if (data.cycle_dips !== undefined) check(validCycleDips(data.cycle_dips, results));
   if (data.variation !== undefined) {
     check(validVariation(data.variation, results, data.scoring_model));
   }
