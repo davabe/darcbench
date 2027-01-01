@@ -135,6 +135,8 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Endurance diagnostics
 
+- When a short read of `/proc/cpuinfo` ends in the middle of a frequency
+  or processor ID, retry with the full file before reporting MHz.
 - Saved CPU 4.0.0 reports show per-kernel parallel speedup, efficiency
   and the effect of changing one timed observation per series per cycle.
   The terminal summary shows the range across kernels. The report and

@@ -390,12 +390,19 @@ pub(crate) fn cpuinfo_mhz(cpu: usize) -> Option<f64> {
     // Preserve the cheap first-block read on hosts that allow CPU 0.
     if cpu == 0 {
         if let Some(mhz) = crate::read_file_prefix("/proc/cpuinfo", 4096)
-            .and_then(|prefix| parse_cpuinfo_mhz(&prefix, cpu))
+            .and_then(|prefix| prefix_mhz(&prefix, cpu))
         {
             return Some(mhz);
         }
     }
     parse_cpuinfo_mhz(&read_file("/proc/cpuinfo")?, cpu)
+}
+
+/// A read of procfs can end anywhere, including inside the number.
+/// Parse only terminated lines and let the caller retry with the full file.
+fn prefix_mhz(input: &str, cpu: usize) -> Option<f64> {
+    let (complete, _) = input.rsplit_once('\n')?;
+    parse_cpuinfo_mhz(complete, cpu)
 }
 
 fn parse_cpuinfo_mhz(cpuinfo: &str, cpu: usize) -> Option<f64> {
@@ -680,6 +687,23 @@ mod tests {
             (None, None)
         );
         assert_eq!(topology(&[], |_| None), (None, None));
+    }
+
+    #[test]
+    fn a_short_cpuinfo_read_cannot_report_only_the_leading_digits() {
+        let input = "processor : 0\ncpu MHz : 2399.807\nmodel name : example\n";
+        let complete = input.find("model name").unwrap();
+        for end in 0..=input.len() {
+            let expected = (end >= complete).then_some(2399.807);
+            assert_eq!(prefix_mhz(&input[..end], 0), expected, "end {end}");
+        }
+        let reordered = "cpu MHz : 1200\nprocessor : 0";
+        assert_eq!(prefix_mhz(reordered, 0), None);
+        assert_eq!(prefix_mhz(&format!("{reordered}\n"), 0), Some(1200.));
+        assert_eq!(prefix_mhz(input, 1), None);
+        // Only a bounded prefix needs the terminator. At EOF the last
+        // complete value can legitimately be missing a newline.
+        assert_eq!(parse_cpuinfo_mhz(&input[..complete - 1], 0), Some(2399.807));
     }
 
     #[test]
