@@ -375,6 +375,7 @@ jobs:
       - name: Keep new run artifacts out of the public repository
         run: |
           python3 -I scripts/test-corpus.py
+          python3 -I scripts/test-archive-replay.py
           python3 -I scripts/check-corpus.py
 
       # A script rather than an inline block, so a contributor can run the same
@@ -509,6 +510,9 @@ jobs:
           jq -e --arg version "$VERSION" \
             '.agent_version == $version and .ui_bundled == true and .scoring_calibrated == false' \
             doctor.json > /dev/null
+      - name: Check historical signatures and scores with the extracted executable
+        run: python3 -I scripts/check-archive-replay.py record "$DARCBENCH_BIN" dist/archive-replay.sha256
+
       - name: Exercise the packaged offline field preview
         run: ./scripts/ci-loopback.sh preview "$DARCBENCH_BIN" "$GITHUB_SHA"
 
@@ -521,7 +525,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: tested-${{ matrix.target }}
-          path: dist/${{ matrix.target }}.sha256
+          path: |
+            dist/${{ matrix.target }}.sha256
+            dist/archive-replay.sha256
           if-no-files-found: error
 
   candidate:

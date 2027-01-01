@@ -13,6 +13,7 @@ version="$1"
 input="$2"
 out="$3"
 "$root/scripts/release-notes.sh" --check-workspace -- "$version" > /dev/null
+python3 -I "$root/scripts/check-archive-replay.py" compare "$input"
 mkdir -- "$out"
 for arch in aarch64 x86_64; do
     target="$arch-unknown-linux-musl"

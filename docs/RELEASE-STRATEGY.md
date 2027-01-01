@@ -109,7 +109,15 @@ checkout gives no evidence that a particular revision passed them.
    matched across Cargo homes on one host. Independent builders remain
    a Phase 8 goal. The [assembly step](../scripts/assemble-candidate.sh)
    checks each archive against its native job's recorded digest and checks
-   both executable digests. A normal push to `main` creates a temporary
+   both executable digests. The [native replay check](../scripts/check-archive-replay.py)
+   also requires both packaged agents to give byte-identical verification
+   reports for the pinned historical bundles. Reformatting must preserve each
+   report. Editing the total must invalidate both the signature and score.
+   The originals must retain their partial verdicts. This check covers the
+   signed bundles alone. Separate end-to-end tests exercise event logs.
+   Only one digest per platform passes between jobs for this check. Assembly
+   stops on a missing record or disagreement.
+   A normal push to `main` creates a temporary
    candidate artifact for a prerelease. Tagging and publishing are separate
    operations.
 6. Only the publishing job receives repository write and attestation
