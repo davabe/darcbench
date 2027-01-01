@@ -10,6 +10,13 @@ Open `report.html` locally. On a narrow screen, move sideways inside a
 wide table to see its remaining columns. The first column stays in view.
 With a keyboard, Tab to the table and use the left and right arrow keys.
 
+For more than 12 cycles with recorded attempts, the HTML groups the
+measurements by cycle. The last group starts open. Expand an earlier
+range to see every module, warning and measurement for those cycles.
+In **Performance dips by cycle**, the cycle at the low point links to
+its measurements in the same file. Identical memory plans in consecutive
+cycles share a row. The range ends at a change or missing cycle.
+
 Expand the sections you need before printing. Check the page count for
 long cycling runs. The full report includes individual measurements and
 environment details. For a short handout, use the

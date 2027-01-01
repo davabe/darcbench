@@ -17,6 +17,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
   complete cycles. The terminal, HTML and saved dashboard show frequency,
   the lowest observation and the longest streak. Select the low cycle
   in the dashboard to inspect its repetitions. Scores are unchanged.
+- Group long HTML reports in sections of up to twelve cycles, keeping
+  all measurements and warnings in the file. Link low points to their
+  cycles and collapse repeated memory plans into exact ranges.
 - Generate shell completions with `darcbench completions` for Bash,
   Elvish, Fish, PowerShell and Zsh. The agent writes the script to stdout.
 - Stop the PHP or Node process group when a resident memory reading

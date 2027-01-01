@@ -16,6 +16,8 @@ use darcbench_protocol::ResultState;
 use crate::bundle::Bundle;
 use crate::score_notes;
 
+mod raw;
+
 /// Characters that must not reach the document as themselves.
 fn needs_escaping(ch: char) -> bool {
     matches!(ch, '&' | '<' | '>' | '"' | '\'')
@@ -501,83 +503,7 @@ fn render_checked(bundle: &Bundle, checked: crate::ValidationOutcome) -> String 
     html.push_str("</section>");
 
     // --- raw metrics ---------------------------------------------------------
-    html.push_str("<section><h2>Raw measurements</h2>");
-    if bundle
-        .modules
-        .iter()
-        .flat_map(|m| &m.metrics)
-        .any(|m| m.summary.ci95.is_some())
-    {
-        html.push_str(
-            r#"<p class="note">Read median intervals as descriptive ranges.
-            Nominal 95% coverage for the exact interval assumes a fixed sample size
-            and independent, identically distributed observations. Adaptive sampling
-            can change the sample size. Older bundles used an approximation.</p>"#,
-        );
-    }
-    let cycling = bundle.scores.sustained.is_some() || bundle.modules.iter().any(|m| m.cycle != 0);
-    for module in &bundle.modules {
-        html.push_str(&format!(
-            r#"<h3>{id} <span class="ver">v{ver}{cycle}</span> <span class="badge">{status:?}</span></h3>
-            <div class="scroll" role="group" tabindex="0" aria-label="Raw measurements for {id}{cycle}"><table class="metrics"><thead><tr>
-            <th>Metric</th><th>Median</th><th>Unit</th><th>n</th><th>CV</th>
-            <th>Min</th><th>Max</th><th>Median interval</th><th>Evidence</th></tr></thead><tbody>"#,
-            id = escape(module.module.id.as_str()),
-            ver = escape(&module.module.version),
-            cycle = if cycling { format!(" &middot; cycle {}", module.cycle) } else { String::new() },
-            status = module.status,
-        ));
-        for metric in &module.metrics {
-            let (lo, hi) = metric.summary.ci95.unwrap_or((metric.value, metric.value));
-            let [value, min, max, low, high] = crate::measurement::format_row([
-                metric.value,
-                metric.summary.min,
-                metric.summary.max,
-                lo,
-                hi,
-            ]);
-            html.push_str(&format!(
-                "<tr><td>{key}</td><td class=\"num\">{value}</td><td>{unit}</td>\
-                 <td class=\"num\">{n}</td><td class=\"num\">{cv}</td>\
-                 <td class=\"num\">{min}</td><td class=\"num\">{max}</td>\
-                 <td class=\"num\">{ci}</td><td>{evidence}</td></tr>",
-                key = escape(&metric.key),
-                unit = escape(&metric.unit),
-                n = metric.summary.n,
-                cv = metric
-                    .summary
-                    .cv
-                    .map(|v| format!("{:.1}%", v * 100.0))
-                    .unwrap_or_else(|| "-".into()),
-                ci = metric
-                    .summary
-                    .ci95
-                    .map(|_| format!("{low} - {high}"))
-                    .unwrap_or_else(|| "-".into()),
-                evidence = if metric.samples.is_empty() {
-                    "Summary only"
-                } else {
-                    "Samples retained"
-                },
-            ));
-        }
-        html.push_str("</tbody></table></div>");
-        if !module.warnings.is_empty() {
-            html.push_str("<ul class=\"warnings\">");
-            for warning in &module.warnings {
-                html.push_str(&format!(
-                    "<li><code>{:?}</code> {}</li>",
-                    warning.code,
-                    escape(&warning.message)
-                ));
-            }
-            html.push_str("</ul>");
-        }
-    }
-    if bundle.modules.is_empty() {
-        html.push_str("<p class=\"note\">No module produced measurements.</p>");
-    }
-    html.push_str("</section>");
+    raw::render(&mut html, bundle);
 
     // --- telemetry ------------------------------------------------------------
     let t = &bundle.telemetry;
@@ -1067,16 +993,23 @@ fn render_memory_plan(html: &mut String, report: &crate::PerformanceDiagnostics)
         eligible domain until all domains are used. A streaming size below twice
         the relevant cache capacity can bias the result. The cache probe should
         fit within a worker's L2 allowance. Placement, migration and actual DRAM
-        traffic remain unknown.</p>
+        traffic remain unknown. A cycle range groups consecutive identical plans.</p>
         <div class="scroll" role="group" tabindex="0" aria-label="Memory working sets"><table class="metrics"><thead><tr>
         <th>Cycle</th><th>Workers</th><th>Single</th><th>Per worker</th><th>Multi total</th>
         <th>LLCs</th><th>Largest LLC</th><th>Simultaneous LLC</th>
         <th>Largest L2</th><th>L2 per worker</th><th>Probe</th><th>Cache check</th>
         </tr></thead><tbody>"#,
     );
-    for (cycle, plan) in plans {
+    while let Some((first, plan)) = plans.next() {
+        let mut last = first;
+        while let Some((cycle, _)) =
+            plans.next_if(|(n, p)| last.checked_add(1) == Some(*n) && *p == plan)
+        {
+            last = cycle;
+        }
+        let range = raw::range(first, last);
         html.push_str(&format!(
-            "<tr><th>{cycle}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td>",
+            "<tr><th>{range}</th><td>{}</td><td>{}</td><td>{}</td><td>{}</td>",
             plan.threads,
             size(plan.single_bytes),
             size(plan.multi_bytes_per_thread),
@@ -1294,13 +1227,13 @@ fn render_cycle_dips(html: &mut String, d: &crate::CycleDips) {
             ""
         };
         html.push_str(&format!(
-            "<tr><td><code>{}</code>{label}</td><td>{} / {}</td><td>{}</td>
-            <td>{}</td><td>{span}</td></tr>",
+            "<tr><td><code>{1}</code>{label}</td><td>{2} / {3}</td><td>{4}</td>
+            <td><a href=\"#cycle-{0}\" aria-label=\"Go to measurements for cycle {0}\">{0}</a></td><td>{span}</td></tr>",
+            row.worst_cycle,
             escape(&row.key),
             row.below,
             row.checked,
-            escape(&row.low_percent()),
-            row.worst_cycle
+            escape(&row.low_percent())
         ));
     }
     html.push_str("</tbody></table></div>");
@@ -1983,6 +1916,7 @@ mod tests {
             "&lt;95.00%",
             "2 / 5",
             "2 at cycles 5–6",
+            "href=\"#cycle-6\"",
             "includes degraded cycles",
             "tabindex=\"0\"",
             "</tbody></table></div>",
@@ -2222,6 +2156,78 @@ mod tests {
         let mut unknown = String::new();
         render_cpu_scaling(&mut unknown, &d);
         assert!(!unknown.contains("CPU affinity"));
+    }
+
+    #[test]
+    fn grouped_measurements_are_complete_accessible_and_preserve_observations() {
+        use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
+        use darcbench_protocol::metrics::{ModuleStatus, Warning, WarningCode};
+
+        let mut b = quick_bundle(fixture("cpu.mixed"));
+        let source = b.modules.pop().unwrap();
+        let render = |b: &Bundle| {
+            let mut html = String::new();
+            raw::render(&mut html, b);
+            html
+        };
+        for cycle in (0..12).rev() {
+            let mut m = source.clone();
+            m.cycle = cycle;
+            m.warnings.clear();
+            b.modules.push(m);
+        }
+        assert!(!render(&b).contains("<details"));
+        let mut extra = b.modules[0].clone();
+        extra.cycle = u32::MAX;
+        extra.warnings.push(Warning {
+            code: WarningCode::HighVariance,
+            message: "<script>marker</script>".into(),
+            metric_key: None,
+        });
+        extra.status = ModuleStatus::Degraded;
+        b.modules.push(extra);
+        let mut parallel = fixture("memory.bandwidth");
+        parallel.cycle = 11;
+        parallel.warnings.clear();
+        b.modules.push(parallel);
+        let html = render(&b);
+        assert_eq!(html.matches("<details").count(), 2);
+        assert_eq!(html.matches("</details>").count(), 2);
+        assert_eq!(html.matches("class=\"cycle-group\" open").count(), 1);
+        assert!(html.contains("<summary>Cycles 0–11"));
+        assert!(html.contains("<summary>Cycle 4294967295"));
+        assert!(html.contains("status exceptions 1 · warnings 1"));
+        assert_eq!(html.matches("<table").count(), 14);
+        assert_eq!(html.matches("id=\"cycle-").count(), 13);
+        assert_eq!(html.matches("id=\"cycle-11\"").count(), 1);
+        assert_eq!(
+            html.matches("class=\"num\"").count(),
+            6 * b.modules.iter().map(|m| m.metrics.len()).sum::<usize>()
+        );
+        assert!(html.contains("&lt;script&gt;marker&lt;/script&gt;"));
+        assert!(!html.contains("<script"));
+    }
+
+    #[test]
+    fn combine_memory_plans_only_while_contiguous_and_exactly_equal() {
+        use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
+        let b = quick_bundle(fixture("memory.bandwidth"));
+        let mut d = crate::performance_diagnostics(&b);
+        let row = d.cycles.pop().unwrap();
+        for cycle in [0, 1, 2, 3, 4, 8, 9, u32::MAX - 1, u32::MAX] {
+            let mut next = row.clone();
+            next.cycle = cycle;
+            if cycle == 2 {
+                next.memory_plan.as_mut().unwrap().single_bytes += 1;
+            }
+            d.cycles.push(next);
+        }
+        let mut html = String::new();
+        render_memory_plan(&mut html, &d);
+        for range in ["0–1", "2", "3–4", "8–9", "4294967294–4294967295"] {
+            assert!(html.contains(&format!("<th>{range}</th>")));
+        }
+        assert_eq!(html.matches("<tr>").count(), 6);
     }
 
     #[test]

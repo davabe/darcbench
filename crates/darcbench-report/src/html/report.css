@@ -142,6 +142,12 @@ th { color: var(--dim); font-weight: 600; white-space: normal; }
   scrollbar-width: thin;
 }
 summary { cursor: pointer; font-weight: 600; }
+.cycle-group { border-top: 1px solid var(--line); }
+.cycle-group > summary { padding: .7rem 0; }
+.cycle-group[open] > summary { color: var(--cyan); }
+a { color: var(--cyan); text-underline-offset: .2em; }
+a:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
+h3:target { scroll-margin-top: 1rem; outline: 2px solid var(--cyan); outline-offset: 3px; }
 .metrics thead th { font-size: .7rem; text-transform: uppercase; letter-spacing: .08em; }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
 .state { font-weight: 700; font-size: 1.1rem; }
