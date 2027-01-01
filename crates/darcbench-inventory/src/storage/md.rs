@@ -74,7 +74,7 @@ fn scan(root: &Path, names: &[String], mdstat: Option<&str>) -> Option<MdRaid> {
         // These are directory entries obtained from read_dir. Never build
         // a path from an imported inventory or a name from /proc/mdstat.
         let dir = root.join(name).join("md");
-        let read = |field| std::fs::read_to_string(dir.join(field)).ok();
+        let read = |field| crate::readings::text::<256, _>(dir.join(field), str::to_owned).ok();
         let level = read("level");
         let action = read("sync_action");
         let degraded = read("degraded");
@@ -121,10 +121,10 @@ impl MdMonitor {
     }
 
     pub fn remains_idle(&self) -> bool {
-        self.check(
-            Path::new("/sys/block"),
-            crate::read_file("/proc/mdstat").as_deref(),
-        )
+        crate::readings::text::<4096, _>("/proc/mdstat", |s| {
+            self.check(Path::new("/sys/block"), Some(s))
+        })
+        .unwrap_or_else(|_| self.check(Path::new("/sys/block"), None))
     }
 
     fn check(&self, root: &Path, mdstat: Option<&str>) -> bool {

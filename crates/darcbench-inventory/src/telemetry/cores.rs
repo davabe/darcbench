@@ -24,7 +24,7 @@ struct Layout {
 }
 
 fn read(path: &Path) -> Option<String> {
-    Some(fs::read_to_string(path).ok()?.trim().to_owned())
+    crate::readings::text::<256, _>(path, |s| s.trim().to_owned()).ok()
 }
 
 fn devices(root: &Path) -> Option<Vec<PathBuf>> {

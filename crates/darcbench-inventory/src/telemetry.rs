@@ -446,9 +446,12 @@ impl TelemetrySampler {
     /// Current CPU frequency in MHz, from the source resolved at construction.
     fn current_mhz(&self) -> Option<f64> {
         match &self.frequency {
-            FrequencySource::Cpufreq(path) => crate::read_parse::<f64>(path)
-                .filter(|khz| khz.is_finite() && *khz > 0.0)
-                .map(|khz| khz / 1000.0),
+            FrequencySource::Cpufreq(path) => {
+                crate::readings::text::<256, _>(path, |s| s.trim().parse::<f64>().ok())
+                    .ok()?
+                    .filter(|khz| khz.is_finite() && *khz > 0.0)
+                    .map(|khz| khz / 1000.0)
+            }
             FrequencySource::CpuInfo(cpu) => crate::cpu::cpuinfo_mhz(*cpu),
             FrequencySource::Unavailable => None,
         }
@@ -666,17 +669,15 @@ fn resolve_thermal_zones() -> Vec<ThermalSource> {
 }
 
 fn valid_millicelsius(path: &Path, minimum: i32) -> Option<i32> {
-    std::fs::read_to_string(path)
-        .ok()?
-        .trim()
-        .parse::<i32>()
+    crate::readings::text::<128, _>(path, |s| s.trim().parse::<i32>().ok())
         .ok()
+        .flatten()
         .filter(|v| (minimum..=150_000).contains(v))
 }
 
 fn optional_flag(path: &Path, expected: &str) -> bool {
-    match std::fs::read_to_string(path) {
-        Ok(raw) => raw.trim() == expected,
+    match crate::readings::text::<128, _>(path, |s| s.trim() == expected) {
+        Ok(matches) => matches,
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
 }
@@ -697,7 +698,7 @@ impl ThermalSource {
             } => {
                 // hwmon numbers can be reused after a device disappears.
                 let unchanged = |path: &Path, expected: &str| {
-                    std::fs::read_to_string(path).is_ok_and(|v| v.trim() == expected)
+                    crate::readings::text::<256, _>(path, |v| v.trim() == expected).unwrap_or(false)
                 };
                 if !unchanged(driver, expected_driver)
                     || !unchanged(label, expected_label)

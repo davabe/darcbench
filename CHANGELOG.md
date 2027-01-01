@@ -13,6 +13,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Changed
 
+- Reduce temporary allocations when sampling Linux CPU, thermal, cgroup
+  and software RAID state. Read live values on each check and handle
+  long records and split lines without truncation.
 - Show how the agent's sampled memory changes across complete cycles in
   `report --timeline` and the saved dashboard. Compare the first and last
   thirds only when every cycle has sufficient RSS coverage.

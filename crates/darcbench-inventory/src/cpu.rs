@@ -321,7 +321,11 @@ impl CpuAllocation {
 }
 
 fn affinity() -> Option<Vec<usize>> {
-    affinity_from_status(read_file("/proc/thread-self/status").as_deref())
+    crate::readings::text::<4096, _>("/proc/thread-self/status", |s| {
+        affinity_from_status(Some(s))
+    })
+    .ok()
+    .flatten()
 }
 
 pub(crate) fn frequency_cpu() -> Option<usize> {
@@ -387,10 +391,16 @@ fn processor_block(cpuinfo: &str, cpu: usize) -> Option<&str> {
 }
 
 pub(crate) fn cpuinfo_mhz(cpu: usize) -> Option<f64> {
-    // Preserve the cheap first-block read on hosts that allow CPU 0.
+    // The kernel generates cpuinfo on demand. One bounded read normally
+    // supplies the first CPU block. Only use it for CPU 0, with the original
+    // whole-file fallback on a short or undecodable prefix.
     if cpu == 0 {
-        if let Some(mhz) = crate::read_file_prefix("/proc/cpuinfo", 4096)
-            .and_then(|prefix| prefix_mhz(&prefix, cpu))
+        let mut prefix = [0; 4096];
+        if let Some(mhz) = std::fs::File::open("/proc/cpuinfo")
+            .ok()
+            .and_then(|mut f| std::io::Read::read(&mut f, &mut prefix).ok())
+            .and_then(|n| std::str::from_utf8(&prefix[..n]).ok())
+            .and_then(|data| prefix_mhz(data, cpu))
         {
             return Some(mhz);
         }
