@@ -184,6 +184,29 @@ and verify the evidence and verdict independently. Quick and explicit
 subsets can finish all selected work and remain Partial or Custom. Without
 `--require-all` a completed run can exit 0 with failed modules.
 
+### Check a saved run for completion
+
+To check results after an ordinary run on a dedicated test host, including
+a session over SSH, keep the bundle with its original event log. From the
+recording directory run
+
+```sh
+darcbench verify bundle.json --events events.ndjson --require-complete --json
+```
+
+The command reads the two files without launching measurements. It applies
+the same completion rules used after a strict run. It also requires a
+reproduced score card and checked workload contracts. On success it exits
+0, including for an otherwise complete Quick or Custom recording. Exit 4
+identifies a verified recording that missed a requirement. The
+[JSON response](DATA-MODEL.md#reports-and-verification) explains the first
+failure. A broken event log still gives exit 3.
+
+This check covers the plan recorded in the bundle. Compare that plan and
+producer with your intended campaign separately. A successful check
+establishes neither host isolation nor comparability. Keep all preflight
+protections in place and check the original `run` exit status as well.
+
 ### Control from a second terminal
 
 Opt in when starting a foreground CLI run. In a second shell on the
@@ -368,6 +391,7 @@ a signing identity across machines.
 | Preflight blocks on free space | Missing capacity or an unreadable filesystem | Check state, results and scratch mounts separately. Preserve the 2 GiB reserve and the storage fixture's one-eighth limit. |
 | `verify` exits 1 | Read or parse error, including a lossy JSON conversion | Check paths, schema compatibility and original bytes. |
 | `verify` exits 3 | Signature failure, invalid independent verdict or inconsistent event log | Inspect each JSON field. A correctly signed cancellation can also return 3. |
+| `verify --require-complete` exits 4 | Recording verified, completion check failed | Review `completion.failure` and the original module statuses. |
 
 Logs go to **stderr** (`--log debug`), so `--json` output on stdout stays a
 clean parseable document.

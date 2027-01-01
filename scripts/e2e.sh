@@ -638,6 +638,25 @@ log=checked['event_log']
 assert log['consistent'] and log['telemetry_recomputed']
 assert log['signed_prefix']+2==log['events']==sum(1 for _ in open('$RUN_DIR/events.ndjson'))
 "
+pycheck "the optional completion check follows module status and preserves verification" "
+import json,os,subprocess
+bundle='$RUN_DIR/bundle.json'
+ordinary=json.load(open('$STATE/audit.json'))
+assert 'completion' not in ordinary
+cmd=[os.environ['DARCBENCH_BIN'],'verify',bundle,'--require-complete','--json']
+checked=subprocess.run(cmd+['--events','$RUN_DIR/events.ndjson'],capture_output=True,timeout=30)
+data=json.loads(checked.stdout)
+policy=data.pop('completion')
+assert data==ordinary
+modules=json.load(open(bundle))['modules']
+first=next((i for i,m in enumerate(modules) if m['status']!='completed'),None)
+if first is None:
+    assert checked.returncode==0 and policy=={'passed':True,'failure':None}
+else:
+    assert checked.returncode==4 and policy=={'passed':False,'failure':{
+        'reason':'module_status','index':first,'status':modules[first]['status']}}
+assert subprocess.run(cmd,capture_output=True,timeout=20).returncode==2
+"
 # A consistent partial record is useful evidence. Shipping still requires
 # both QD1 p99 series on every target, in the original run.
 pycheck "Quick release coverage requires 33 metrics and both resolved QD1 p99 series" "
@@ -836,6 +855,14 @@ checked=json.load(open('$STATE/truncated.json'))
 assert checked['signature_valid'] and not checked['event_log']['consistent']
 "
 fi
+pycheck "completion stays unassessed if the log has lost its final notification" "
+import json,os,subprocess
+v=subprocess.run([os.environ['DARCBENCH_BIN'],'verify','--json','--require-complete',
+    '$RUN_DIR/bundle.json','--events','$STATE/incomplete.ndjson'],capture_output=True,timeout=30)
+report=json.loads(v.stdout)
+assert v.returncode==3 and report['signature_valid']
+assert report['completion'] is None and not report['event_log']['consistent']
+"
 try "NO_COLOR=1 accepts a signed bundle" env NO_COLOR=1 "$BIN" verify "$RUN_DIR/bundle.json"
 
 python3 -c "

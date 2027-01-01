@@ -459,6 +459,31 @@ the event count, signed prefix length and whether telemetry was recomputed.
 A consistent log can document a cancelled or invalid result. The signature
 associates the evidence with a key. A key holder can still fabricate evidence.
 
+With `verify --require-complete`, supply `--events` explicitly. This option
+adds a `completion` field to verification JSON. If the usual verification
+fails, the exit status remains 3 and `completion` is null. A read or parse
+error still exits 1. For a verified recording, success produces
+`{"passed":true,"failure":null}` and exit 0. An unmet requirement gives
+exit 4, `passed:false` and a `failure` object with one of these reasons.
+
+| Reason | Meaning |
+| --- | --- |
+| `unusable_run` | The run did not complete or its signed verdict was Invalid. |
+| `early_stop` | The run recorded a stop reason. |
+| `cycle_count` | The plan or results are empty, a pass is incomplete, or the number of passes is incompatible with the mode. |
+| `plan_mismatch` | The module, revision or cycle differs from the recorded plan. |
+| `module_status` | The attempt was degraded, skipped, cancelled or failed. The object includes its `status`. |
+| `module_error` | An attempt recorded an error. |
+| `metric_catalogue` | The metric keys, units or directions differ from the current catalogue. |
+| `unconfirmed_score` | The reader could not confirm the score from checked evidence. |
+| `unconfirmed_contract` | Workload contract coverage is incomplete. |
+
+Attempt-specific reasons include `index`, the zero-based position in the
+bundle's `modules` array. This requirement covers all recorded cycles,
+including those outside the scoring window. Metrics defined as summaries
+can satisfy the catalogue. The check leaves the original verdict, signed
+files and eligibility for comparison unchanged.
+
 ### PostgreSQL timing
 
 For `database.oltp` 2.0.0 and 2.1.0, `report --diagnostics` can add

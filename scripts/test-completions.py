@@ -41,6 +41,9 @@ COMP_WORDS=(darcbench proxy pre)
 COMP_CWORD=2
 _darcbench darcbench pre proxy
 [[ "${COMPREPLY[*]}" == preview ]]
+COMP_WORDS=(darcbench verify --require-c)
+_darcbench darcbench --require-c verify
+[[ "${COMPREPLY[*]}" == --require-complete ]]
 """
             subprocess.run(["bash", "--noprofile", "--norc", "-s"], input=script + probe,
                            text=True, cwd=root, env=env, timeout=20, check=True)

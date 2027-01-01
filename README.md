@@ -255,8 +255,13 @@ For unattended checks on a dedicated machine with no TCP listeners, use
 `darcbench doctor --require-all --profile quick` followed by
 `darcbench run --require-all --profile quick`. Default completion can
 include failed modules. See [strict checks](docs/OPERATIONS.md#strict-cli-checks)
-for exit codes and prerequisites. For a deliberate comparison across
-inventories use `darcbench compare --scope cross-host <a> <b>`.
+for exit codes and prerequisites.
+
+For an existing recording, `darcbench verify bundle.json --events events.ndjson --require-complete`
+checks that every selected module finished without degradation. Exit 4
+means verification succeeded and the recording failed the completion check.
+This offline check cannot establish host isolation. For a deliberate
+comparison across inventories use `darcbench compare --scope cross-host <a> <b>`.
 
 To keep a series on one executable, pass `--expect-agent-sha256 "$AGENT_SHA256"`
 to both `doctor` and `run`. Use the executable digest from your verified

@@ -276,7 +276,11 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
                 report(&cli, &state_dir, run_id, html, diagnostics)
             }
         }
-        Some(Command::Verify { path, events }) => verify(&cli, &style, &path, events.as_deref()),
+        Some(Command::Verify {
+            path,
+            events,
+            require_complete,
+        }) => verify(&cli, &style, &path, events.as_deref(), require_complete),
         Some(Command::Uninstall { confirm }) => uninstall(&cli, &style, &state_dir, confirm),
     }
 }
@@ -1143,7 +1147,7 @@ async fn run(
     if require_all && cli.json && handle.state() == RunState::Failed && bundle.modules.is_empty() {
         noteln!("darcbench: no workloads completed. See the run events or use doctor --require-all --json with the same plan for diagnostics.");
     }
-    if require_all && handle.state() == RunState::Completed && !strict::complete(bundle) {
+    if require_all && handle.state() == RunState::Completed && strict::check(bundle).is_err() {
         noteln!("darcbench: --require-all needs a complete result for every requested module in every cycle, without degradation. See the signed report.");
         return Ok(1);
     }
@@ -1852,7 +1856,12 @@ fn verify(
     style: &Style,
     path: &std::path::Path,
     events: Option<&std::path::Path>,
+    require_complete: bool,
 ) -> Result<i32> {
+    anyhow::ensure!(
+        !require_complete || events.is_some(),
+        "--require-complete requires --events"
+    );
     let file = std::fs::File::open(path)
         .with_context(|| format!("could not read {}", cli::path_label(path)))?;
     let bundle = darcbench_report::Bundle::from_json_file(file)
@@ -1868,6 +1877,12 @@ fn verify(
         (verify_offline(&bundle), None)
     };
     let signature_ok = outcome.signature_valid == Some(true);
+    let verified = signature_ok
+        && log.as_ref().is_none_or(Result::is_ok)
+        && outcome.verdict.state != darcbench_protocol::ResultState::Invalid;
+    // Never report a completion policy result from an invalid recording.
+    let completion =
+        (require_complete && verified).then(|| strict::check_recording(&bundle, &outcome));
     let producer = bundle
         .meta
         .reported_executable_hash()
@@ -1882,37 +1897,43 @@ fn verify(
     };
 
     if cli.json {
-        outln!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "path": artifacts::json_path(path),
-                "signature_valid": signature_ok,
-                "agent_build_hash": producer,
-                "evidence": evidence,
-                "event_log": log.as_ref().map(|result| match result {
-                    Ok(log) => serde_json::json!({
-                        "consistent": true,
-                        "events": log.events,
-                        "signed_prefix": bundle.run.event_count,
-                        "telemetry_recomputed": log.telemetry_recomputed,
-                        "telemetry_ticks": bundle.telemetry.samples,
-                        "agent_rss": bundle.telemetry.agent_rss.filter(|_| log.telemetry_recomputed),
-                        "agent_rss_by_cycle": log.agent_rss_by_cycle,
-                        "interrupted_streams": log.interrupted_streams,
-                    }),
-                    Err(error) => serde_json::json!({"consistent": false, "error": error.to_string()}),
+        let mut report = serde_json::json!({
+            "path": artifacts::json_path(path),
+            "signature_valid": signature_ok,
+            "agent_build_hash": producer,
+            "evidence": evidence,
+            "event_log": log.as_ref().map(|result| match result {
+                Ok(log) => serde_json::json!({
+                    "consistent": true,
+                    "events": log.events,
+                    "signed_prefix": bundle.run.event_count,
+                    "telemetry_recomputed": log.telemetry_recomputed,
+                    "telemetry_ticks": bundle.telemetry.samples,
+                    "agent_rss": bundle.telemetry.agent_rss.filter(|_| log.telemetry_recomputed),
+                    "agent_rss_by_cycle": log.agent_rss_by_cycle,
+                    "interrupted_streams": log.interrupted_streams,
                 }),
-                "scores_recomputed_match": outcome.recomputation_matched,
-                "score_mismatch_field": outcome.mismatch_field,
-                "score_card_matched": outcome.score_card.map(|card| card.is_ok()),
-                "score_card_mismatch_field": outcome.score_card.and_then(Result::err),
-                "verdict": outcome.verdict,
-                "digest": match &log {
-                    Some(Ok(checked)) => Some(checked.bundle_digest.clone()),
-                    _ => bundle.digest().ok(),
-                },
-            }))?
-        );
+                Err(error) => serde_json::json!({"consistent": false, "error": error.to_string()}),
+            }),
+            "scores_recomputed_match": outcome.recomputation_matched,
+            "score_mismatch_field": outcome.mismatch_field,
+            "score_card_matched": outcome.score_card.map(|card| card.is_ok()),
+            "score_card_mismatch_field": outcome.score_card.and_then(Result::err),
+            "verdict": outcome.verdict,
+            "digest": match &log {
+                Some(Ok(checked)) => Some(checked.bundle_digest.clone()),
+                _ => bundle.digest().ok(),
+            },
+        });
+        if require_complete {
+            report["completion"] = match completion {
+                Some(result) => {
+                    serde_json::json!({"passed": result.is_ok(), "failure": result.err()})
+                }
+                None => serde_json::Value::Null,
+            };
+        }
+        outln!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         outln!(
             "{}",
@@ -2055,18 +2076,22 @@ fn verify(
         for reason in &outcome.verdict.reasons {
             outln!("    - {reason:?}");
         }
+        if require_complete {
+            match completion {
+                None => outln!("  completion       unchecked (verification failed)"),
+                Some(Ok(())) => outln!("  completion       all selected work completed"),
+                Some(Err(reason)) => outln!("  completion       {reason}"),
+            }
+        }
     }
 
-    Ok(
-        if signature_ok
-            && log.as_ref().is_none_or(Result::is_ok)
-            && outcome.verdict.state != darcbench_protocol::ResultState::Invalid
-        {
-            0
-        } else {
-            3
-        },
-    )
+    Ok(if !verified {
+        3
+    } else if matches!(completion, Some(Err(_))) {
+        4
+    } else {
+        0
+    })
 }
 
 fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: bool) -> Result<i32> {

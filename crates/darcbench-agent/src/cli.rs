@@ -466,6 +466,12 @@ pub(crate) enum Command {
         /// Also check a local events.ndjson against the signed bundle.
         #[arg(long)]
         events: Option<std::path::PathBuf>,
+
+        /// Require every selected module and metric in every cycle, without
+        /// degradation or early stop. Exit 4 for a verified recording that
+        /// fails this policy. Requires --events. Does not check host isolation.
+        #[arg(long, requires = "events")]
+        require_complete: bool,
     },
 
     /// Describe what an uninstall would remove, and optionally do it.
@@ -942,6 +948,28 @@ mod tests {
         assert_eq!(preview.duration_minutes, plan.duration_minutes);
         assert!(Cli::try_parse_from(["darcbench", "doctor", "--force"]).is_err());
         assert!(Cli::try_parse_from(["darcbench", "report", "--diagnostics", "--html"]).is_err());
+    }
+
+    #[test]
+    fn completion_policy_is_explicit_and_requires_a_recording() {
+        let start = ["darcbench", "verify", "bundle.json"];
+        assert!(Cli::try_parse_from(start.into_iter().chain(["--require-complete"])).is_err());
+        for expected in [false, true] {
+            let args = start
+                .into_iter()
+                .chain(["--events", "events.ndjson", "--json"])
+                .chain(expected.then_some("--require-complete"));
+            let Some(Command::Verify {
+                require_complete, ..
+            }) = Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected verification");
+            };
+            assert_eq!(require_complete, expected);
+        }
+        for cmd in ["doctor", "run", "report"] {
+            assert!(Cli::try_parse_from(["darcbench", cmd, "--require-complete"]).is_err());
+        }
     }
 
     #[test]

@@ -13,6 +13,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Changed
 
+- Check every recorded module and cycle after a run with
+  `verify --events events.ndjson --require-complete bundle.json`. Exit 4
+  distinguishes incomplete work from a verification failure.
 - Run an unscored Linux cache read with an explicit footprint and worker
   count in `darcbench-characterise`. Build the standalone binary with
   `scripts/build-static.sh --characterise`.
