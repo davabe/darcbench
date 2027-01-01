@@ -13,6 +13,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Changed
 
+- Compare each worker's cache probe with its modeled L2 share in
+  `doctor`, the terminal summary, HTML and saved dashboard. Show exact
+  equality and incomplete cache coverage separately.
 - Identify drops below 95% of the opening level after at least nine
   complete cycles. The terminal, HTML and saved dashboard show frequency,
   the lowest observation and the longest streak. Select the low cycle

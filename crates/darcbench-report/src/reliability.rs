@@ -105,6 +105,37 @@ pub struct CacheReview {
 }
 
 impl MemoryPlan {
+    /// A single plan for a checked recording. Keep per-cycle diagnostics
+    /// when the memory contract, sizing inputs or domain coverage changed.
+    /// Interrupted attempts supply no measurements and do not vote.
+    pub fn common(modules: &[ModuleResult]) -> Option<Self> {
+        let mut memory = modules.iter().filter(|m| {
+            m.module.id.as_str() == "memory.bandwidth"
+                && matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
+        });
+        let first = memory.next()?;
+        let plan = Self::recorded(first)?;
+        let keys = [
+            "threads",
+            "plan",
+            "calibration_policy",
+            "isa_dispatch",
+            "cache_domains",
+            "cache_review",
+        ];
+        if !plan.domain_check_supported
+            || memory.any(|m| {
+                m.module.version != first.module.version
+                    || keys
+                        .iter()
+                        .any(|&k| m.context.get(k) != first.context.get(k))
+            })
+        {
+            return None;
+        }
+        Some(plan)
+    }
+
     fn recorded(module: &ModuleResult) -> Option<Self> {
         let context = &module.context;
         let p = context.get("plan")?;
@@ -1072,6 +1103,42 @@ mod tests {
         metric.summary = summarize(values).expect("series");
         metric.value = metric.summary.median;
         metric.outliers.clear();
+    }
+
+    #[test]
+    fn one_memory_plan_requires_unchanged_measurements_and_domains() {
+        use crate::evidence::contract_tests::fixture;
+        let cpu = fixture("cpu.mixed");
+        let mut memory = fixture("memory.bandwidth");
+        let mut rows = vec![cpu];
+        assert_eq!(MemoryPlan::common(&rows), None);
+        rows.push(memory.clone());
+        let plan = MemoryPlan::common(&rows).unwrap();
+        assert!(plan.cache_review.is_none());
+        memory.cycle += 1;
+        memory.status = ModuleStatus::Completed;
+        rows.push(memory.clone());
+        assert_eq!(MemoryPlan::common(&rows).as_ref(), Some(&plan));
+        for key in [
+            "cache_domains",
+            "cache_review",
+            "threads",
+            "plan",
+            "calibration_policy",
+        ] {
+            let mut changed = rows.clone();
+            changed[2]
+                .context
+                .insert(key.to_string(), serde_json::json!("changed"));
+            assert_eq!(MemoryPlan::common(&changed), None, "{key}");
+            changed[2].status = ModuleStatus::Failed;
+            assert_eq!(MemoryPlan::common(&changed).as_ref(), Some(&plan));
+        }
+        rows[2].module.version = "3.1.2".into();
+        assert_eq!(MemoryPlan::common(&rows), None);
+        assert!(MemoryPlan::common(&rows[2..]).is_some());
+        rows[2].module.version = "3.1.1".into();
+        assert_eq!(MemoryPlan::common(&rows[2..]), None);
     }
 
     fn fixture() -> Bundle {

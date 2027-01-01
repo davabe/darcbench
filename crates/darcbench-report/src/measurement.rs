@@ -1,5 +1,34 @@
 //! Formatting of raw measurements in the terminal and offline reports.
 
+/// Exact binary units, preserving differences of one byte at a threshold.
+pub fn bytes(n: u64) -> String {
+    if n > 0 && n.is_multiple_of(1 << 20) {
+        format!("{} MiB", n >> 20)
+    } else if n > 0 && n.is_multiple_of(1024) {
+        format!("{} KiB", n >> 10)
+    } else {
+        format!("{n} B")
+    }
+}
+
+/// Compact for the terminal. The share is a sizing model, never an
+/// observation of actual worker placement or cache residency.
+pub fn cache_probe(probe: u64, share: Option<u64>) -> String {
+    let size = bytes(probe);
+    let Some(share) = share else {
+        return format!("{size}/worker, L2 share unknown");
+    };
+    let relation = match probe.cmp(&share) {
+        std::cmp::Ordering::Less => "below",
+        std::cmp::Ordering::Equal => "equals",
+        std::cmp::Ordering::Greater => "above",
+    };
+    format!(
+        "{size}/worker, {relation} modeled L2 share ({})",
+        bytes(share)
+    )
+}
+
 /// A phase can have just one microsecond of work across thousands of
 /// transactions. Preserve the distinction between a tiny mean and zero.
 pub fn milliseconds(ms: f64) -> String {

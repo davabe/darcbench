@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use darcbench_protocol::ResultState;
 
 use crate::bundle::Bundle;
+use crate::measurement::bytes as size;
 use crate::score_notes;
 
 mod raw;
@@ -68,16 +69,6 @@ fn state_class(state: ResultState) -> &'static str {
         ResultState::Invalid => "bad",
         ResultState::Partial | ResultState::Custom | ResultState::Local => "warn",
         _ => "ok",
-    }
-}
-
-fn size(bytes: u64) -> String {
-    if bytes > 0 && bytes.is_multiple_of(1 << 20) {
-        format!("{} MiB", bytes >> 20)
-    } else if bytes > 0 && bytes.is_multiple_of(1024) {
-        format!("{} KiB", bytes >> 10)
-    } else {
-        format!("{bytes} B")
     }
 }
 
@@ -992,7 +983,8 @@ fn render_memory_plan(html: &mut String, report: &crate::PerformanceDiagnostics)
         The last-level cache (LLC) total assumes each worker can occupy a different
         eligible domain until all domains are used. A streaming size below twice
         the relevant cache capacity can bias the result. The cache probe should
-        fit within a worker's L2 allowance. Placement, migration and actual DRAM
+        fit within a worker's L2 allowance. An equal size leaves no room for
+        other data in that model. Placement, migration and actual DRAM
         traffic remain unknown. A cycle range groups consecutive identical plans.</p>
         <div class="scroll" role="group" tabindex="0" aria-label="Memory working sets"><table class="metrics"><thead><tr>
         <th>Cycle</th><th>Workers</th><th>Single</th><th>Per worker</th><th>Multi total</th>
@@ -1033,6 +1025,8 @@ fn render_memory_plan(html: &mut String, report: &crate::PerformanceDiagnostics)
             }
             if r.cache_may_spill {
                 issues.push("Probe exceeds L2 share");
+            } else if plan.cache_bytes == r.shared_l2_bytes_per_worker {
+                issues.push("Probe equals modeled L2 share");
             }
             if issues.is_empty() {
                 issues.push("Within size thresholds");
@@ -2248,7 +2242,9 @@ mod tests {
         });
         let html = table(&b);
         assert!(html.contains("<td>4</td><td>8 MiB</td><td>32 MiB</td>"));
-        assert!(html.contains("<td>128 KiB</td><td>Small multi working set</td>"));
+        assert!(html.contains(
+            "<td>128 KiB</td><td>Small multi working set · Probe equals modeled L2 share</td>"
+        ));
         assert!(!html.contains("Incomplete cache coverage"));
         assert!(table(&quick_bundle(fixture("cpu.mixed"))).is_empty());
     }

@@ -200,11 +200,39 @@ fn review(
     }
     let details = performance_diagnostics(b);
     observations(out, &details)?;
+    if let Some(plan) = darcbench_report::MemoryPlan::common(&b.modules) {
+        memory_plan(out, &plan)?;
+    }
     if verified.telemetry_recomputed {
         telemetry(out, &b.telemetry)?;
     }
     writeln!(out, "Details        report {} --diagnostics", b.run.run_id)?;
     Ok(0)
+}
+
+fn memory_plan(out: &mut impl Write, plan: &darcbench_report::MemoryPlan) -> io::Result<()> {
+    use darcbench_report::measurement::{bytes, cache_probe};
+    writeln!(
+        out,
+        "Memory stream  {} single, {} x {} = {} multi",
+        bytes(plan.single_bytes),
+        plan.threads,
+        bytes(plan.multi_bytes_per_thread),
+        bytes(plan.multi_bytes_aggregate)
+    )?;
+    let share = plan
+        .cache_review
+        .as_ref()
+        .map(|r| r.shared_l2_bytes_per_worker);
+    writeln!(
+        out,
+        "Cache probe    {}",
+        cache_probe(plan.cache_bytes, share)
+    )?;
+    writeln!(
+        out,
+        "Cache scope    Actual placement and cache residency are unknown."
+    )
 }
 
 fn interrupted_streams(
@@ -724,6 +752,45 @@ mod tests {
             "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn memory_summary_preserves_exact_cache_boundaries_and_unknowns() {
+        let mut plan = darcbench_report::MemoryPlan {
+            threads: 8,
+            single_bytes: 32 << 20,
+            multi_bytes_per_thread: 4 << 20,
+            multi_bytes_aggregate: 32 << 20,
+            cache_bytes: 512 << 10,
+            domain_check_supported: true,
+            cache_review: None,
+        };
+        let view = |plan: &darcbench_report::MemoryPlan| {
+            let mut out = Vec::new();
+            memory_plan(&mut out, plan).unwrap();
+            let s = String::from_utf8(out).unwrap();
+            assert!(s.is_ascii() && s.lines().all(|line| line.len() <= 80));
+            assert!(s.contains("32 MiB single, 8 x 4 MiB = 32 MiB multi"));
+            s
+        };
+        assert!(view(&plan).contains("512 KiB/worker, L2 share unknown"));
+        for (share, expected) in [
+            (524287, "above modeled L2 share (524287 B)"),
+            (524288, "equals modeled L2 share (512 KiB)"),
+            (524289, "below modeled L2 share (524289 B)"),
+        ] {
+            plan.cache_review = Some(darcbench_report::CacheReview {
+                last_level_domains: 1,
+                largest_llc_bytes: 8 << 20,
+                concurrent_llc_bytes: 8 << 20,
+                largest_l2_bytes: 2 * share,
+                shared_l2_bytes_per_worker: share,
+                single_small: false,
+                multi_small: false,
+                cache_may_spill: plan.cache_bytes > share,
+            });
+            assert!(view(&plan).contains(expected));
+        }
     }
 
     #[test]

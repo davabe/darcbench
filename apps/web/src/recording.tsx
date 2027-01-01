@@ -3,6 +3,7 @@ import { api } from './api';
 import { Brand, EventLog, MetricTable, RiskPanel, Telemetry } from './components';
 import { CycleDriftPanel } from './cycleDrift';
 import { CycleDipsPanel } from './CycleDipsPanel';
+import { MemoryPlanPanel } from './memoryPlan';
 import { CpuScalingPanel } from './cpuScaling';
 import { RunNotices } from './runConditions';
 import { InterruptedPanel, StreamPanel } from './interrupted';
@@ -68,6 +69,7 @@ function Results({ view, data }: Review) {
       {data.cycle_dips && <CycleDipsPanel review={data} dips={data.cycle_dips} />}
       {data.variation && <VariationPanel review={data} variation={data.variation} />}
       {data.cpu_scaling && <CpuScalingPanel cpu={data.cpu_scaling} />}
+      {data.memory_plan && <MemoryPlanPanel plan={data.memory_plan} />}
       <MetricTable metrics={metrics} cycleWindow={cycleWindow} webCapacity={webCapacity}
         pgbench={pgbench} recorded review={data} />
       {data.timeline && <TimelinePanel timeline={data.timeline} />}

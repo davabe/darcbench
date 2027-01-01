@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App';
 import { cycleResult } from './measurements';
 import { validCycleDips, type CycleDips } from './cycleDips';
+import { type MemoryPlan, validMemoryPlan } from './memoryPlan';
 import type { PgbenchTiming } from './pgbench';
 import type { SavedReview } from './review';
 import type { Series } from './samples';
@@ -391,6 +392,85 @@ function withDips(): SavedReview & { cycle_dips: CycleDips } {
   };
   return { ...data, results, cycle_dips };
 }
+
+function memoryPlan(): MemoryPlan {
+  return {
+    threads: 8, single_bytes: 32 << 20, multi_bytes_per_thread: 4 << 20,
+    multi_bytes_aggregate: 32 << 20, cache_bytes: 512 << 10, domain_check_supported: true,
+    cache_review: {
+      last_level_domains: 1, largest_llc_bytes: 8 << 20, concurrent_llc_bytes: 8 << 20,
+      largest_l2_bytes: 1 << 20, shared_l2_bytes_per_worker: 512 << 10,
+      single_small: false, multi_small: false, cache_may_spill: false,
+    },
+  };
+}
+
+describe('recorded memory working sets', () => {
+  it('shows the recorded equality separately from actual residency', async () => {
+    request.mockResolvedValueOnce(response({ ...withDips(), memory_plan: memoryPlan() }));
+    render(<App />);
+    const panel = await screen.findByRole('region', { name: 'Memory working sets' });
+    expect(panel.textContent).toContain('Cache probe per worker512 KiB');
+    expect(panel.textContent).toContain('Modeled L2 per worker512 KiB');
+    expect(panel.textContent).toContain('equals the modeled L2 share');
+    expect(panel.textContent).toContain('8 × 4 MiB = 32 MiB');
+    expect(panel.textContent).toContain('cache residency are unknown');
+  });
+
+  it('keeps the original probe size when domain coverage was incomplete', async () => {
+    const data = saved();
+    for (const r of data.results) {
+      r.module = { id: 'memory.bandwidth', version: '3.1.2' };
+      r.status = 'degraded';
+    }
+    request.mockResolvedValueOnce(response({ ...data, memory_plan: { ...memoryPlan(), cache_review: null } }));
+    render(<App />);
+    const panel = await screen.findByRole('region', { name: 'Memory working sets' });
+    expect(panel.textContent).toContain('Cache probe per worker512 KiB');
+    expect(panel.textContent).toContain('Modeled L2 per workerUnknown');
+    expect(panel.textContent).toContain('coverage was incomplete');
+  });
+
+  it('checks counts, sizes, settings and the exact flag thresholds before display', () => {
+    const { results } = withDips();
+    const plan = memoryPlan();
+    expect(validMemoryPlan(plan, results)).toBe(true);
+    expect(validMemoryPlan(plan, saved().results)).toBe(false);
+    expect(validMemoryPlan(plan, [...results, ...results])).toBe(false);
+    expect(validMemoryPlan({ ...plan, cache_review: null }, results)).toBe(false);
+    for (const edit of [
+      { threads: 7 }, { cache_bytes: 1 }, { cache_bytes: 5 << 20 },
+      { multi_bytes_per_thread: 0 }, { single_bytes: 1 << 20 }, { multi_bytes_aggregate: 32 },
+    ]) expect(validMemoryPlan({ ...plan, ...edit }, results)).toBe(false);
+    for (const edit of [
+      { last_level_domains: 0 }, { concurrent_llc_bytes: 9 << 20 },
+      { shared_l2_bytes_per_worker: 2 << 20 }, { single_small: true }, { multi_small: true },
+      { cache_may_spill: true }, { largest_l2_bytes: 0 },
+    ]) expect(validMemoryPlan({ ...plan, cache_review: { ...plan.cache_review!, ...edit } }, results)).toBe(false);
+    plan.cache_review!.shared_l2_bytes_per_worker--;
+    expect(validMemoryPlan(plan, results)).toBe(false);
+    plan.cache_review!.cache_may_spill = true;
+    expect(validMemoryPlan(plan, results)).toBe(false);
+    results.forEach(r => { r.status = 'degraded'; });
+    expect(validMemoryPlan(plan, results)).toBe(true);
+    plan.cache_review!.single_small = true;
+    expect(validMemoryPlan(plan, results)).toBe(false);
+    plan.single_bytes = 8 << 20;
+    expect(validMemoryPlan(plan, results)).toBe(true);
+    results[1]!.module.version = '3.1.2';
+    expect(validMemoryPlan(plan, results)).toBe(false);
+    results[1]!.module.version = '4.0.0';
+    results[2]!.settings = 'changed';
+    expect(validMemoryPlan(plan, results)).toBe(false);
+  });
+
+  it('rejects a malformed plan before opening the recording', async () => {
+    request.mockResolvedValueOnce(response({ ...withDips(), memory_plan: { ...memoryPlan(), threads: 0 } }));
+    render(<App />);
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.queryByText('Raw measurements')).toBeNull();
+  });
+});
 
 describe('performance dips by cycle', () => {
   it('opens the earliest low with the matching digest, including after a recovery', async () => {

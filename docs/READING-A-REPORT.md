@@ -231,6 +231,15 @@ A temperature dip and a throughput change in one window do not establish
 a cause. The [JSON view](DATA-MODEL.md#recording-timeline) gives counts,
 unrounded ranges and the cycles containing observations where available.
 
+**Compare the cache probe with the L2 share.** In **Memory working sets**,
+a 512 KiB probe and a 512 KiB share leave no space for other data under
+that sharing assumption. Equality alone raises no warning. The recording
+cannot tell which reads hit L2. The share can be unknown even when the
+buffer size is known. The terminal and saved dashboard give one plan when
+all measured cycles agree. For changes between cycles use the HTML report
+or `report --diagnostics`. Each size covers one stream. A triad at 32 MiB
+per stream uses 96 MiB across its three buffers.
+
 **Read CPU speedup per task.** A speedup of 3× with eight workers means
 three times the measured throughput of one worker, or 37.5% scaling
 efficiency. It cannot tell you how busy the CPUs were or which worker

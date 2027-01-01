@@ -473,6 +473,11 @@ module. Incomplete coverage degrades it and withholds the comparison
 fingerprint. The compressed sharing groups enter that fingerprint.
 Earlier contracts remain verifiable without these observations.
 
+A probe equal to the smallest modeled L2 share leaves no space for other
+data under that assumption. The terminal, dashboard and HTML report call
+out equality using the recorded byte counts before any unit conversion.
+Equality has no effect on warnings, eligibility or scoring.
+
 Use `doctor --json` for a preview and `report --diagnostics` for the
 recorded plan by cycle. Changes in available memory can affect sizing
 between the two commands. Cache checks cannot establish where workers

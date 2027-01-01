@@ -586,6 +586,16 @@ fn doctor(
                 human_bytes(memory.multi_bytes_per_thread)
             ),
         );
+        row(
+            "cache probe",
+            &darcbench_report::measurement::cache_probe(
+                memory.cache_bytes,
+                memory
+                    .cache_review
+                    .as_ref()
+                    .map(|r| r.shared_l2_bytes_per_worker),
+            ),
+        );
         match memory.cache_review {
             Some(r) => {
                 row(

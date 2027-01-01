@@ -229,6 +229,8 @@ struct Review<'a> {
     variation: Option<darcbench_scoring::Variation>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cycle_dips: Option<darcbench_report::CycleDips>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_plan: Option<darcbench_report::MemoryPlan>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     interrupted_attempts: Vec<darcbench_report::InterruptedAttempt>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -295,6 +297,7 @@ fn encode(b: &AuthenticatedBundle, tail: &RecordingTail) -> Result<Vec<u8>, ApiE
         interrupted_streams: &tail.summary.interrupted_streams,
         variation,
         cycle_dips,
+        memory_plan: darcbench_report::MemoryPlan::common(&b.modules),
         results: Results(&b.modules),
     };
     serde_json::to_vec(&view).map_err(|_| unavailable())

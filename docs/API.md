@@ -410,6 +410,17 @@ time and fatal flag are preserved.
   then ascending lowest ratio and key. The field is absent when no series
   qualifies. Use the same run ID and bundle digest to read the samples
   for the low cycle.
+- Optional top-level `memory_plan` gives the common plan for measured
+  `memory.bandwidth` cycles at one revision (3.1.2 or 4.0.0). A change in
+  sizing inputs, cache domains, review or calibration policy omits it.
+  Read `diagnostics.cycles[].memory_plan` for individual plans. Fields are
+  `threads`, `single_bytes`, `multi_bytes_per_thread`, `multi_bytes_aggregate`,
+  `cache_bytes` per worker, `domain_check_supported` (true here) and
+  `cache_review` (null for incomplete coverage). When present the review
+  gives `last_level_domains`, `largest_llc_bytes`, `concurrent_llc_bytes`,
+  `largest_l2_bytes`, `shared_l2_bytes_per_worker` and the three size flags
+  `single_small`, `multi_small` and `cache_may_spill`. The last flags a probe
+  strictly larger than the modeled L2 share. No CPU IDs are included.
 - Optional top-level `cpu_scaling` covers all matched CPU cycles. It
   contains `workers`, `cycles`, `degraded_cycles` and five `kernels`.
   When the recorded allocation is complete and consistent,

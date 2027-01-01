@@ -7,6 +7,7 @@ import { type Timeline, validTimeline } from './timeline';
 import { type Variation, validVariation } from './variation';
 import { validCapacity } from './webCapacity';
 import { validTiming } from './pgbench';
+import { type MemoryPlan, validMemoryPlan } from './memoryPlan';
 import type { CycleResult, Measurement } from './measurements';
 import { PROTOCOL_VERSION, type DarcEvent, type PreflightCompleted, type ResultState } from './types';
 import {
@@ -47,6 +48,7 @@ export interface SavedReview {
   milestones: Milestone[];
   cpu_scaling?: CpuScaling;
   cycle_dips?: CycleDips;
+  memory_plan?: MemoryPlan;
   variation?: Variation;
   interrupted_attempts?: InterruptedAttempt[];
   interrupted_streams?: InterruptedStream[];
@@ -133,6 +135,7 @@ function decode(data: SavedReview, runId: string): Review {
     check(data.telemetry_recomputed && validStreams(data.interrupted_streams, data.events,
       data.evidence.incomplete_modules, data.interrupted_attempts ?? [], results));
   }
+  if (data.memory_plan !== undefined) check(validMemoryPlan(data.memory_plan, results));
   if (data.cycle_dips !== undefined) check(validCycleDips(data.cycle_dips, results));
   if (data.variation !== undefined) {
     check(validVariation(data.variation, results, data.scoring_model));
