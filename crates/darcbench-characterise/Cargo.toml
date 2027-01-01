@@ -20,7 +20,7 @@ path = "src/main.rs"
 # No bundled allocator, and that is a revision of ADR-0016 rather than an
 # oversight - see the "Allocator" section in docs/CHARACTERISATION-RUNBOOK.md.
 [dependencies]
-darcbench-core.workspace = true
+darcbench-core = { workspace = true, features = ["cache-diagnostic"] }
 darcbench-protocol.workspace = true
 serde_json.workspace = true
 

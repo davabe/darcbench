@@ -92,6 +92,13 @@ LINUX MEMORY DIAGNOSTIC:
     --memory-min-passes <N>          Floor after calibration, 1..=4 [default: 1]
     --memory-seed <U64>              Decimal permutation seed [default: corpus seed]
     --memory-persistent-workers      Keep two .multi workers from first touch to finish
+
+LINUX CACHE DIAGNOSTIC:
+    --cache-read-kib <K>             KiB per worker, 32..=2048 in multiples of 4
+    --cache-workers <N>              1..=8 workers, both cache flags required
+    Measures a fixed-size scan. Cache residency is unknown. Use on its own.
+
+BOTH DIAGNOSTICS:
     One suite pass only. Cooperative time limit of 60 seconds. Working buffers
     may use up to 25% of effective available memory. No CPU suite is run.
 
@@ -272,6 +279,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
     let mut passes = None;
     let mut metric = None;
     let mut working_set_mib = None;
+    let mut cache_kib = None;
+    let mut cache_workers = None;
     let mut min_passes = None;
     let mut persistent_workers = false;
     let mut seed = None;
@@ -322,7 +331,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
                 }
                 persistent_workers = true;
             }
-            "--memory-working-set-mib" | "--memory-min-passes" | "--memory-seed" => {
+            "--memory-working-set-mib"
+            | "--memory-min-passes"
+            | "--memory-seed"
+            | "--cache-read-kib"
+            | "--cache-workers" => {
                 let value = args
                     .next()
                     .and_then(|v| v.parse::<u64>().ok())
@@ -330,6 +343,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
                 let slot = match arg.as_str() {
                     "--memory-working-set-mib" => &mut working_set_mib,
                     "--memory-min-passes" => &mut min_passes,
+                    "--cache-read-kib" => &mut cache_kib,
+                    "--cache-workers" => &mut cache_workers,
                     _ => &mut seed,
                 };
                 if slot.replace(value).is_some() {
@@ -351,10 +366,17 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
         }
     }
 
-    let diagnostic = if let Some(metric) = metric {
-        if passes.is_some_and(|n| n != 1) {
-            return Err("a memory diagnostic permits only one suite pass".into());
+    let memory_options =
+        working_set_mib.is_some() || min_passes.is_some() || seed.is_some() || persistent_workers;
+    let diagnostic = if cache_kib.is_some() || cache_workers.is_some() {
+        if metric.is_some() || memory_options {
+            return Err("cache and memory diagnostic options cannot be combined".into());
         }
+        let (Some(kib), Some(workers)) = (cache_kib, cache_workers) else {
+            return Err("supply both `--cache-read-kib` and `--cache-workers`".into());
+        };
+        Some(MemoryDiagnostic::cache_read(kib, workers).map_err(|error| error.to_string())?)
+    } else if let Some(metric) = metric {
         let plan = MemoryDiagnostic::new(
             &metric,
             working_set_mib.unwrap_or(128),
@@ -369,12 +391,14 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Options>, Str
             plan
         })
     } else {
-        if working_set_mib.is_some() || min_passes.is_some() || seed.is_some() || persistent_workers
-        {
+        if memory_options {
             return Err("memory options require `--memory-metric`".into());
         }
         None
     };
+    if diagnostic.is_some() && passes.is_some_and(|n| n != 1) {
+        return Err("a memory diagnostic permits only one suite pass".into());
+    }
     Ok(Some(Options {
         profile,
         passes: passes.unwrap_or(if diagnostic.is_some() { 1 } else { 3 }),
@@ -475,6 +499,53 @@ mod tests {
         assert!(parse(&[flag, "--memory-metric", "triad.single"]).is_err());
         assert!(parse(&[flag, "--memory-metric", "triad.multi", flag]).is_err());
         assert!(parse(&[flag, "--memory-metric", "triad.multi"]).is_ok());
+    }
+
+    #[test]
+    fn cache_diagnostics_require_an_explicit_size_and_worker_count() {
+        for (size, workers, shape) in [("32", "1", "single"), ("2048", "8", "multi")] {
+            let opts = parse(&["--cache-workers", workers, "--cache-read-kib", size])
+                .unwrap()
+                .unwrap();
+            assert_eq!(opts.passes, 1);
+            let settings = opts.diagnostic.unwrap().settings();
+            assert_eq!(settings["metric"], format!("cache_read.{shape}"));
+            assert_eq!(
+                settings["working_set_bytes_per_worker"],
+                size.parse::<u64>().unwrap() * 1024
+            );
+            assert_eq!(settings["threads"], workers.parse::<u64>().unwrap());
+            assert_eq!(settings["persistent_workers"], false);
+        }
+        let scan = ["--cache-read-kib", "512", "--cache-workers", "8"];
+        for edit in [
+            &["--memory-metric", "triad.multi"][..],
+            &["--memory-persistent-workers"],
+            &["--memory-seed", "1"],
+            &["--memory-min-passes", "1"],
+            &["--memory-working-set-mib", "1"],
+            &["--passes", "2"],
+            &["--cache-workers", "8"],
+            &["--cache-read-kib", "512"],
+        ] {
+            assert!(parse(&[&scan[..], edit].concat()).is_err(), "{edit:?}");
+        }
+        for args in [&scan[0..1], &scan[0..2], &scan[2..4], &scan[0..3]] {
+            assert!(parse(args).is_err());
+        }
+        for (size, count) in [
+            ("0", "2"),
+            ("31", "2"),
+            ("33", "2"),
+            ("2049", "2"),
+            ("18446744073709551615", "2"),
+            ("512", "0"),
+            ("512", "-2"),
+            ("512", "9"),
+            ("512", "x"),
+        ] {
+            assert!(parse(&["--cache-read-kib", size, "--cache-workers", count]).is_err());
+        }
     }
 
     #[test]

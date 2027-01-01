@@ -13,6 +13,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Changed
 
+- Run an unscored Linux cache read with an explicit footprint and worker
+  count in `darcbench-characterise`. Build the standalone binary with
+  `scripts/build-static.sh --characterise`.
 - Compare each worker's cache probe with its modeled L2 share in
   `doctor`, the terminal summary, HTML and saved dashboard. Show exact
   equality and incomplete cache coverage separately.

@@ -442,6 +442,14 @@ jobs:
       - name: Compile the standalone JSON diagnostic
         run: ./scripts/build-static.sh --target "$TARGET" --json-timing
 
+      - name: Build the standalone characterisation tool without collecting measurements
+        run: |
+          agent="target/$TARGET/release/darcbench"
+          before=$(sha256sum < "$agent")
+          ./scripts/build-static.sh --target "$TARGET" --characterise
+          test "$before" = "$(sha256sum < "$agent")"
+          test -x "target/$TARGET/release/darcbench-characterise"
+
       - name: Package the static agent and verify its inventory
         run: |
           ./scripts/package-static.sh build "$TARGET" "$VERSION" dist
