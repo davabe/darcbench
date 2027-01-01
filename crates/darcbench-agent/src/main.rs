@@ -1888,6 +1888,7 @@ fn verify(
                         "telemetry_ticks": bundle.telemetry.samples,
                         "agent_rss": bundle.telemetry.agent_rss.filter(|_| log.telemetry_recomputed),
                         "agent_rss_by_cycle": log.agent_rss_by_cycle,
+                        "interrupted_streams": log.interrupted_streams,
                     }),
                     Err(error) => serde_json::json!({"consistent": false, "error": error.to_string()}),
                 }),
@@ -2011,6 +2012,12 @@ fn verify(
                             "legacy telemetry count checked"
                         }
                     );
+                    if !verified.interrupted_streams.is_empty() {
+                        outln!(
+                            "  interrupted      {} sample streams, excluded from scoring (see --json)",
+                            verified.interrupted_streams.len()
+                        );
+                    }
                     if let Some(rss) = bundle
                         .telemetry
                         .agent_rss

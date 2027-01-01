@@ -1886,17 +1886,18 @@ subscribe full "$stream"
 subscribe header -H 'Last-Event-ID: 0' "$stream"
 subscribe query "$stream?last_event_id=1"
 ready=false
-for _ in $(seq 1 120); do
+for _ in $(seq 1 240); do
   if grep -q '^event: module\.started$' "$STATE/sse-full" 2>/dev/null &&
      grep -q '^event: module\.started$' "$STATE/sse-header" 2>/dev/null &&
      grep -q '^event: module\.started$' "$STATE/sse-query" 2>/dev/null &&
+     grep -q '^event: module\.sample$' "$STATE/sse-full" &&
      grep -q '^event: module\.telemetry$' "$STATE/sse-full"; then
     ready=true
     break
   fi
   sleep 0.1
 done
-check "SSE clients see a live attempt before cancellation" "$ready" true
+check "SSE clients see a live attempt and the full stream has a sample before cancellation" "$ready" true
 curl -q -fsS --max-time 15 -X POST -H "@$STATE/auth" "$B/api/v1/runs/$RID/cancel" >/dev/null
 for reader in "${readers[@]}"; do
   wait "$reader" || bad "a live SSE transfer failed"
@@ -1948,10 +1949,30 @@ if "$BIN" verify --json "$DARCBENCH_HOME/runs/$RID/bundle.json" \
   bad "the cancelled run was accepted"
 else
   check "a cancellation remains invalid after log verification" "$?" "3"
-  pycheck "the interrupted run has a consistent log" "
+  curl -q -fsS --max-time 30 -H "@$STATE/auth" "$B/api/v1/runs/$RID/review" > "$STATE/cancel-review.json"
+  pycheck "the interrupted run has a consistent log and the same sample counts in the API" "
 import json
 c=json.load(open('$STATE/cancel-check.json'))
 assert c['signature_valid'] and c['event_log']['consistent'] and c['event_log']['telemetry_recomputed']
+rows=[]
+samples=[]
+for line in open('$DARCBENCH_HOME/runs/$RID/events.ndjson'):
+    e=json.loads(line)
+    if e['type']=='module.sample':
+        samples.append(e)
+    if e['type'] in ('module.completed','module.failed','module.cancelled'):
+        if samples and e['type']!='module.completed':
+            last=samples[-1]
+            rows.append(dict(module=last['module'],cycle=0,status=e['type'].split('.')[1],
+                warmup_events=sum(s['warmup'] for s in samples),
+                measured_events=sum(not s['warmup'] for s in samples),
+                zero_values=sum(s['value']==0 for s in samples),
+                last_seq=last['seq'],last_metric=last['metric_key'],
+                last_rep=last['rep'],last_warmup=last['warmup']))
+        samples=[]
+assert not samples
+review=json.load(open('$STATE/cancel-review.json'))
+assert review.get('interrupted_streams',[])==rows==c['event_log']['interrupted_streams']
 "
 fi
 
@@ -1961,6 +1982,10 @@ p=subprocess.run([os.environ['DARCBENCH_BIN'],'report','$RID','--summary'],captu
 assert p.returncode==3
 t=p.stdout.decode()
 assert 'Cancelled' in t and 'Invalid' in t and 'Scores withheld' in t and 'signature OK' in t
+streams=json.load(open('$STATE/cancel-check.json'))['event_log']['interrupted_streams']
+assert ('Interrupted samples' in t)==bool(streams)
+for row in streams[:8]:
+    assert ('Last sample #'+str(row['last_seq'])+'   '+row['last_metric']+' rep '+str(row['last_rep'])) in t
 assert 'Total' not in t and 'Categories' not in t and 'Stability' not in t
 html=subprocess.check_output([os.environ['DARCBENCH_BIN'],'report','$RID','--html'],timeout=60)
 assert html.rstrip()==open('$DARCBENCH_HOME/runs/$RID/report.html','rb').read().rstrip()

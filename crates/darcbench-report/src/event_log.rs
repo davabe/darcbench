@@ -82,6 +82,25 @@ pub struct VerifiedSummary {
     pub bundle_digest: String,
     /// Derived only after verifying the entire log and its signed windows.
     pub agent_rss_by_cycle: Vec<CycleRss>,
+    /// Non-empty, schedule-checked sample prefixes outside completed results.
+    pub interrupted_streams: Vec<InterruptedStream>,
+}
+
+/// Locate a failed or cancelled attempt's last sample in the signed log.
+/// Counts describe emitted events. A zero can mark a failed invocation.
+/// No values from this prefix are estimates or inputs to the score.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct InterruptedStream {
+    pub module: darcbench_protocol::ModuleId,
+    pub cycle: u32,
+    pub status: ModuleStatus,
+    pub warmup_events: usize,
+    pub measured_events: usize,
+    pub zero_values: usize,
+    pub last_seq: u64,
+    pub last_metric: String,
+    pub last_rep: u32,
+    pub last_warmup: bool,
 }
 
 /// A window with missing ticks stays in place. The sampled range describes
@@ -278,6 +297,7 @@ fn check_stream(
     };
     Ok(VerifiedSummary {
         agent_rss_by_cycle,
+        interrupted_streams: attempts.interrupted_streams,
         bundle_digest: bundle_digest.ok_or(LogError::Terminal)?,
         events: count,
         telemetry_recomputed: current,
@@ -436,6 +456,8 @@ struct Attempts {
     cgroup_elapsed_usec: u64,
     preflight: Option<(u64, PreflightCompleted)>,
     samples: Vec<ModuleSampleEvent>,
+    last_sample_seq: u64,
+    interrupted_streams: Vec<InterruptedStream>,
     sample_limit: Option<usize>,
     sample_clock: Option<SampleClock>,
 }
@@ -570,6 +592,7 @@ impl Attempts {
                         return Err(LogError::Attempts);
                     }
                     self.samples.push(sample.clone());
+                    self.last_sample_seq = event.seq;
                 }
                 matches!(self.stage, Stage::Measuring(_))
                     && current.is_some_and(|r| r.module.id == sample.module)
@@ -645,6 +668,26 @@ impl Attempts {
                         )
                     {
                         return Err(LogError::Attempts);
+                    }
+                }
+                // Only a known schedule populates samples. Its checks above
+                // bind every key to the producing revision. Never copy an
+                // arbitrary metric label from an unknown or legacy stream.
+                if valid && stream::interrupted(result) {
+                    if let Some(last) = self.samples.last() {
+                        let warmups = self.samples.iter().filter(|s| s.warmup).count();
+                        self.interrupted_streams.push(InterruptedStream {
+                            module: result.module.id.clone(),
+                            cycle: result.cycle,
+                            status: result.status,
+                            warmup_events: warmups,
+                            measured_events: self.samples.len() - warmups,
+                            zero_values: self.samples.iter().filter(|s| s.value == 0.0).count(),
+                            last_seq: self.last_sample_seq,
+                            last_metric: last.metric_key.clone(),
+                            last_rep: last.rep,
+                            last_warmup: last.warmup,
+                        });
                     }
                 }
                 self.samples.clear();
@@ -736,14 +779,14 @@ impl Attempts {
         matches.then_some(()).ok_or(LogError::Attempts)
     }
 
-    fn finish(self, bundle: &Bundle) -> Result<(), LogError> {
+    fn finish(&self, bundle: &Bundle) -> Result<(), LogError> {
         if !crate::evidence::cycle_count_matches(bundle) {
             return Err(LogError::Telemetry);
         }
         if !matches!(self.stage, Stage::Idle) || self.completed != bundle.modules.len() {
             return Err(LogError::Attempts);
         }
-        let (_, preflight) = self.preflight.ok_or(LogError::Preflight)?;
+        let (_, preflight) = self.preflight.as_ref().ok_or(LogError::Preflight)?;
         // V1 allows streams without live projections. A partial sequence
         // cannot count as a faithful record of the live calculation.
         if self.projections != 0
@@ -758,8 +801,8 @@ impl Attempts {
         {
             return Err(LogError::Provisional);
         }
-        check_disclosed_resources(bundle, &preflight)?;
-        check_storage_budget(bundle, &preflight)
+        check_disclosed_resources(bundle, preflight)?;
+        check_storage_budget(bundle, preflight)
     }
 }
 
@@ -2591,6 +2634,67 @@ mod tests {
             });
             assert_eq!(replay.map(|_| ()), Err(LogError::Attempts));
         }
+    }
+
+    #[test]
+    fn only_a_checked_interrupted_stream_reports_its_last_observation() {
+        // Keep one full cycle before the interruption. The scheduled
+        // samples from its completed attempts must never enter the count.
+        let mut b = endurance_bundle(2);
+        b.run.state = RunState::Cancelled;
+        b.modules.truncate(4);
+        let attempt = &mut b.modules[3];
+        attempt.status = ModuleStatus::Cancelled;
+        attempt.metrics.clear();
+        attempt.warnings.clear();
+        attempt.context.clear();
+        let (empty, raw) = signed_stream(b.clone(), &[preflight()], |_| {});
+        assert!(verify_reader(&empty, raw.as_bytes())
+            .unwrap()
+            .interrupted_streams
+            .is_empty());
+
+        let (b, raw) = signed_stream(b, &[preflight()], |events| {
+            let i = events
+                .iter()
+                .rposition(|(_, e)| matches!(e, Event::ModuleStarted(_)))
+                .unwrap();
+            let start = events[i].0;
+            let samples = (0..3).map(|rep| {
+                (
+                    start + (1 + u64::from(rep)) * 250,
+                    Event::ModuleSample(ModuleSampleEvent {
+                        module: "storage.mixed".parse().unwrap(),
+                        metric_key: "sequential_read.qd1".into(),
+                        unit: "MiB/s".into(),
+                        rep,
+                        value: 100.0,
+                        warmup: rep == 0,
+                        duration_ms: 250.0,
+                        module_progress: 0.01,
+                    }),
+                )
+            });
+            events.splice(i + 1..i + 1, samples);
+        });
+        let checked =
+            verify_reader(&b, std::io::BufReader::with_capacity(37, raw.as_bytes())).unwrap();
+        assert_eq!(checked.interrupted_streams.len(), 1);
+        let row = &checked.interrupted_streams[0];
+        assert_eq!(row.module.as_str(), "storage.mixed");
+        assert_eq!((row.cycle, row.status), (1, ModuleStatus::Cancelled));
+        assert_eq!(
+            (row.warmup_events, row.measured_events, row.zero_values),
+            (1, 2, 0)
+        );
+        assert_eq!(row.last_metric, "sequential_read.qd1");
+        assert_eq!((row.last_rep, row.last_warmup), (2, false));
+        let last = raw.lines().nth(row.last_seq as usize).unwrap();
+        let event: Envelope = serde_json::from_str(last).unwrap();
+        assert!(matches!(event.event, Event::ModuleSample(s) if s.rep == row.last_rep));
+        // Even a valid prefix is unavailable after a missing terminal.
+        let (truncated, _) = raw.trim_end().rsplit_once('\n').unwrap();
+        assert!(verify_reader(&b, truncated.as_bytes()).is_err());
     }
 
     #[test]

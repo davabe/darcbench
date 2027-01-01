@@ -1,6 +1,6 @@
 import { api } from './api';
 import { type CpuScaling, validScaling } from './cpuScaling';
-import { type InterruptedAttempt, validInterruptions } from './interrupted';
+import { type InterruptedAttempt, type InterruptedStream, validInterruptions, validStreams } from './interrupted';
 import { type RunConditions, validConditions } from './runConditions';
 import { type Timeline, validTimeline } from './timeline';
 import { type Variation, validVariation } from './variation';
@@ -47,6 +47,7 @@ export interface SavedReview {
   cpu_scaling?: CpuScaling;
   variation?: Variation;
   interrupted_attempts?: InterruptedAttempt[];
+  interrupted_streams?: InterruptedStream[];
   results: CycleResult[];
 }
 
@@ -125,6 +126,10 @@ function decode(data: SavedReview, runId: string): Review {
   check(metrics === data.metrics);
   if (data.interrupted_attempts !== undefined) {
     check(validInterruptions(data.interrupted_attempts, data.evidence.incomplete_modules, results));
+  }
+  if (data.interrupted_streams !== undefined) {
+    check(data.telemetry_recomputed && validStreams(data.interrupted_streams, data.events,
+      data.evidence.incomplete_modules, data.interrupted_attempts ?? [], results));
   }
   if (data.variation !== undefined) {
     check(validVariation(data.variation, results, data.scoring_model));

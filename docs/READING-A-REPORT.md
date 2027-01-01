@@ -118,6 +118,22 @@ A missing observation leaves the amount of work unknown. The terminal
 summary shows up to eight attempts. The HTML report, recording view
 and `report --diagnostics` include every recognised interruption.
 
+**Interrupted samples** appears in a saved dashboard recording and in
+`report RUN_ID --summary` when a recognised attempt stopped after
+emitting samples. For example, a memory limit can fall between two
+operations. A run with zero completed metrics may still have emitted
+four warmups and twenty measured events. The last sequence number
+points to the corresponding line in `events.ndjson` (add one for a
+text editor). The repetition index starts at zero for each metric
+and includes warmups. A zero value can indicate a failed invocation.
+
+Use `darcbench verify bundle.json --events events.ndjson --json` for
+the full list. The summary displays up to eight streams. A missing row
+does not establish that the agent did no work. The bundle by itself
+cannot establish this history. An interrupted run remains invalid even
+when every recorded observation can be checked. See the
+[resource limit tests](experiments/2026-12-30-cgroup-limits.md).
+
 **Check PostgreSQL dispatch delay.** Compare the read-only and read/write
 phases separately. A scheduled latency of 50 ms with 35 ms of lag means
 that the transaction waited 35 ms to start and took another 15 ms to

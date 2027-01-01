@@ -69,6 +69,10 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Start a CLI run with `--local-control` to use `status --live` and
   `cancel RUN_ID` from a second terminal under the same Linux account.
   Both commands support JSON and leave the signed evidence format unchanged.
+- Locate the last sample before a failure or cancellation. The checked
+  recording and terminal summary count retained events separately from
+  measured results. Paired `verify --json` includes every recognised stream
+  that stopped after emitting samples.
 - Select a saved metric or use `report --samples MODULE/METRIC --cycle 0`.
   The checked view explains which attempts counted, flags unusual values
   and shows the median after omitting each measured repetition in turn.

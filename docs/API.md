@@ -378,6 +378,16 @@ time and fatal flag are preserved.
   be smaller than `evidence.incomplete_modules`. An absent record cannot
   establish that an attempt cost nothing. The same field is available in
   `report --diagnostics`.
+- Optional `interrupted_streams` lists failed and cancelled attempts
+  that emitted at least one sample under a recognised schedule. Each
+  entry carries `module`, `cycle`, `status`, `warmup_events`, `measured_events`,
+  `zero_values`, `last_seq`, `last_metric`, `last_rep` and `last_warmup`.
+  `last_seq` locates the last sample in the checked log. `last_rep` is
+  zero-based within its series, including warmups. Count zero values
+  across both kinds of event. A zero may represent a failed invocation.
+  Join with `interrupted_attempts` on module and cycle. One attempt can
+  have both kinds of evidence. Neither contributes to `results`.
+  The paired CLI check exposes the same rows in `event_log.interrupted_streams`.
 - Optional `variation` reports the model's `scored_cycle`, overall
   `median_cv` and `categories`. Each row identifies a `category`, its
   `included_in_stability` policy and recognised `keys` seen in completed

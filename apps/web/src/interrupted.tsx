@@ -17,6 +17,66 @@ function count(n: number, max: number = Number.MAX_SAFE_INTEGER) {
   return Number.isSafeInteger(n) && n >= 0 && n <= max;
 }
 
+export interface InterruptedStream {
+  module: string;
+  cycle: number;
+  status: 'failed' | 'cancelled';
+  warmup_events: number;
+  measured_events: number;
+  zero_values: number;
+  last_seq: number;
+  last_metric: string;
+  last_rep: number;
+  last_warmup: boolean;
+}
+
+export function validStreams(rows: InterruptedStream[], events: number, incomplete: number | undefined,
+  details: InterruptedAttempt[], results: CycleResult[]) {
+  if (!Array.isArray(rows) || !rows.length || incomplete === undefined || !count(incomplete)
+    || rows.length > incomplete) return false;
+  const taken = new Set(results.map(result => result.module.id + '/' + result.cycle));
+  const attempts = new Map(details.map(d => [d.module + '/' + d.cycle, d.status]));
+  // Each prefix follows admission and the four lifecycle events. At
+  // least the terminal attempt, final score and both notifications follow.
+  let lower = 7;
+  for (const row of rows) {
+    const key = row.module + '/' + row.cycle;
+    const total = row.warmup_events + row.measured_events;
+    if (taken.has(key) || !count(row.cycle, 0xffff_ffff) || !['failed', 'cancelled'].includes(row.status)
+      || (attempts.has(key) && attempts.get(key) !== row.status)
+      || !['cpu.mixed', 'memory.bandwidth', 'storage.mixed', 'web.static', 'network.transfer',
+        'php.runtime', 'node.runtime'].includes(row.module)
+      || !count(row.warmup_events) || !count(row.measured_events) || !count(total, events) || total === 0
+      || !count(row.zero_values, total) || typeof row.last_warmup !== 'boolean'
+      || (row.last_warmup ? row.warmup_events : row.measured_events) === 0
+      || !count(row.last_rep, total - 1) || !count(row.last_seq, events - 5)
+      || row.last_seq < lower + total - 1 || typeof row.last_metric !== 'string'
+      || !/^[a-z0-9][a-z0-9_.-]{0,95}$/i.test(row.last_metric)) return false;
+    taken.add(key);
+    attempts.set(key, row.status);
+    lower = row.last_seq + 6;
+  }
+  return attempts.size <= incomplete;
+}
+
+export function StreamPanel({ rows }: { rows: InterruptedStream[] }) {
+  return (
+    <section className="panel interrupted" aria-labelledby="interrupted-stream-heading">
+      <h2 id="interrupted-stream-heading">Interrupted samples</h2>
+      <p className="muted">The signed event log shows where sampling stopped. These events do not count toward scores.</p>
+      {rows.map(row => (
+        <div key={row.module + '/' + row.cycle}>
+          <h3>{row.module} · cycle {row.cycle} · {row.status}</h3>
+          <p>{row.warmup_events} warmup · {row.measured_events} measured
+            {row.zero_values > 0 && <> · {row.zero_values} zero values, which can indicate failed attempts</>}</p>
+          <p>Last sample #{row.last_seq} · <strong>{row.last_metric}</strong> · rep {row.last_rep}
+            {row.last_warmup ? ' (warmup)' : ' (measured)'}</p>
+        </div>
+      ))}
+    </section>
+  );
+}
+
 function validDetail(row: InterruptedAttempt) {
   switch (row.module) {
     case 'database.oltp': {

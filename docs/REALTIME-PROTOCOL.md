@@ -393,6 +393,13 @@ transfer record. Failed requests may also consume bytes. A worker panic
 can leave the amount unknown. A consistent partial log supplies no
 performance result for the interrupted attempt.
 
+After validating the complete log, a paired check of a current
+recording reports one `event_log.interrupted_streams` row per
+[recognised nonempty interrupted stream](API.md). It preserves the
+counts and last sample location for diagnosis. Earlier versions of the
+reader omit this array. The projection adds no events, changes no signed
+fields and requires no separate replay.
+
 An unknown workload version has no assumed sample schedule.
 These checks detect inconsistent accounts of a run. An operator
 controlling the signing key can still fabricate mutually consistent data.

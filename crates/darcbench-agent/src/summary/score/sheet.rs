@@ -267,6 +267,7 @@ mod tests {
                 telemetry_recomputed: true,
                 bundle_digest: digest,
                 agent_rss_by_cycle: vec![],
+                interrupted_streams: vec![],
             },
         }
     }

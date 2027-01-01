@@ -591,6 +591,65 @@ describe('saved recording', () => {
     },
   );
 
+  const prefix = {
+    module: 'memory.bandwidth', cycle: 0, status: 'failed' as const, warmup_events: 4, measured_events: 20,
+    zero_values: 0, last_seq: 37, last_metric: 'sequential_write.multi', last_rep: 5, last_warmup: false,
+  };
+
+  it('identifies the last signed sample without publishing a performance estimate', async () => {
+    const data = saved('cancelled');
+    data.evidence.incomplete_modules = 1;
+    data.interrupted_streams = [{ ...prefix }];
+    Object.assign(data.interrupted_streams[0]!, { value: 99999, raw: 'PRIVATE' });
+    request.mockResolvedValue(response(data));
+    render(<App />);
+    const panel = await screen.findByRole('region', { name: 'Interrupted samples' });
+    expect(panel.textContent).toContain('4 warmup · 20 measured');
+    expect(panel.textContent).toContain('Last sample #37 · sequential_write.multi · rep 5 (measured)');
+    expect(panel.textContent).toContain('do not count toward scores');
+    expect(panel.textContent).not.toMatch(/99999|PRIVATE/);
+    expect(panel.querySelector('button')).toBeNull();
+  });
+
+  it('keeps partial transport records and sample counts for the same attempt distinct', async () => {
+    const data = saved('failed');
+    data.evidence.incomplete_modules = 1;
+    data.interrupted_attempts = [{ module: 'network.transfer', status: 'failed', cycle: 0,
+      bytes_spent: 348, ceiling_bytes: 536870912, refused_status: 429 }];
+    data.interrupted_streams = [{ ...prefix, module: 'network.transfer', last_metric: 'tcp_connect.mean',
+      warmup_events: 1, measured_events: 0, last_rep: 0, last_warmup: true, zero_values: 1 }];
+    request.mockResolvedValue(response(data));
+    render(<App />);
+    const panel = await screen.findByRole('region', { name: 'Interrupted samples' });
+    expect(panel.textContent).toContain('zero values');
+    expect(panel.textContent).toContain('rep 0 (warmup)');
+    expect(screen.getByRole('region', { name: 'Interrupted attempts' }).textContent).toContain('429');
+  });
+
+  it.each([
+    { warmup_events: -1 }, { measured_events: 0 }, { measured_events: 20.125 }, { zero_values: 25 },
+    { cycle: -1 }, { last_seq: 12 }, { last_seq: 596 }, { last_metric: 'path/PRIVATE' },
+    { last_rep: 24 }, { last_warmup: 1 }, { status: 'completed' }, { module: 'unknown' },
+    { duplicate: true }, { legacy: true }, { contradicts: true }, { overlap: true },
+  ])('refuses invalid interrupted samples %j', async issue => {
+    const data = saved('failed');
+    data.evidence.incomplete_modules = 2;
+    data.interrupted_streams = [{ ...prefix }];
+    Object.assign(data.interrupted_streams[0]!, issue);
+    if ('duplicate' in issue) data.interrupted_streams.push({ ...prefix, last_seq: 111 });
+    if ('legacy' in issue) data.telemetry_recomputed = false;
+    if ('contradicts' in issue) {
+      data.interrupted_streams[0]!.module = 'network.transfer';
+      data.interrupted_attempts = [{ module: 'network.transfer', status: 'cancelled', cycle: 0,
+        bytes_spent: 348, ceiling_bytes: 536870912, refused_status: 429 }];
+    }
+    if ('overlap' in issue) data.interrupted_streams.push({ ...prefix, cycle: 1, last_seq: 42 });
+    request.mockResolvedValue(response(data));
+    render(<App />);
+    expect((await screen.findByRole('alert')).textContent).toMatch(/Recording unavailable/);
+    expect(screen.queryByText('Interrupted samples')).toBeNull();
+  });
+
   it('separates partial work from measured results and never renders raw context', async () => {
     const data = saved('failed');
     data.evidence.incomplete_modules = 4;

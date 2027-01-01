@@ -168,6 +168,7 @@ fn review(
         return Ok(if invalid { 3 } else { 0 });
     }
     interrupted(out, &darcbench_report::interrupted_attempts(b))?;
+    interrupted_streams(out, &verified.interrupted_streams)?;
     if invalid {
         writeln!(out, "Scores withheld. Keep the recording for diagnosis.")?;
         return Ok(3);
@@ -204,6 +205,50 @@ fn review(
     }
     writeln!(out, "Details        report {} --diagnostics", b.run.run_id)?;
     Ok(0)
+}
+
+fn interrupted_streams(
+    out: &mut impl Write,
+    rows: &[darcbench_report::event_log::InterruptedStream],
+) -> io::Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    const LIMIT: usize = 8;
+    writeln!(
+        out,
+        "Interrupted samples   events only, excluded from scoring"
+    )?;
+    for row in rows.iter().take(LIMIT) {
+        writeln!(
+            out,
+            "  {} cycle {} ({:?})   {} warmup, {} measured, {} zero",
+            row.module,
+            row.cycle,
+            row.status,
+            row.warmup_events,
+            row.measured_events,
+            row.zero_values
+        )?;
+        let phase = if row.last_warmup {
+            "warmup"
+        } else {
+            "measured"
+        };
+        writeln!(
+            out,
+            "    Last sample #{}   {} rep {} ({phase})",
+            row.last_seq, row.last_metric, row.last_rep
+        )?;
+    }
+    if rows.len() > LIMIT {
+        writeln!(
+            out,
+            "  {} more streams in verify --events with --json",
+            rows.len() - LIMIT
+        )?;
+    }
+    Ok(())
 }
 
 fn interrupted(
@@ -631,6 +676,34 @@ mod tests {
     }
 
     #[test]
+    fn partial_samples_stay_identifiable_and_outside_estimates() {
+        let rows: Vec<_> = (0..10)
+            .map(|cycle| darcbench_report::event_log::InterruptedStream {
+                module: "memory.bandwidth".parse().unwrap(),
+                cycle,
+                status: darcbench_protocol::metrics::ModuleStatus::Failed,
+                warmup_events: 4,
+                measured_events: 20,
+                zero_values: 0,
+                last_seq: 37 + 100 * u64::from(cycle),
+                last_metric: "sequential_write.multi".into(),
+                last_rep: 5,
+                last_warmup: false,
+            })
+            .collect();
+        let mut out = Vec::new();
+        interrupted_streams(&mut out, &[]).unwrap();
+        assert!(out.is_empty());
+        interrupted_streams(&mut out, &rows).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("excluded from scoring"));
+        assert!(text.contains("4 warmup, 20 measured, 0 zero"));
+        assert!(text.contains("#37   sequential_write.multi rep 5 (measured)"));
+        assert_eq!(text.matches("Last sample").count(), 8);
+        assert!(text.contains("2 more streams in verify"));
+    }
+
+    #[test]
     fn limit_the_terminal_prefix_and_point_to_complete_diagnostics() {
         let row = darcbench_report::InterruptedAttempt {
             cycle: 3,
@@ -723,6 +796,7 @@ mod tests {
             telemetry_recomputed: false,
             bundle_digest: bad.into(),
             agent_rss_by_cycle: vec![],
+            interrupted_streams: vec![],
         };
         let mut out = vec![];
         heading(
