@@ -135,6 +135,11 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Endurance diagnostics
 
+- `report --timeline --external-above PCT` groups adjacent observations
+  above a chosen residual CPU percentage before time window aggregation.
+  The terminal and JSON views include peak times, cycle indices where
+  recorded, coverage and counts across the full verified log. The
+  display filter leaves the run policy and scores unchanged.
 - When a short read of `/proc/cpuinfo` ends in the middle of a frequency
   or processor ID, retry with the full file before reporting MHz.
 - Saved CPU 4.0.0 reports show per-kernel parallel speedup, efficiency

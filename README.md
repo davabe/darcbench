@@ -222,6 +222,7 @@ darcbench report --summary    check the latest completed recording in a terminal
 darcbench report --score      trace the inputs, stability adjustment and cap (add --json for detail)
 darcbench report --sheet      write a checked, printable score summary to stdout as HTML
 darcbench report --timeline   inspect telemetry across the whole recording (add --json for ranges)
+darcbench report --timeline --external-above 4   locate readings above 4% residual CPU
 darcbench report --samples MODULE/METRIC   inspect repetitions for one cycle
 darcbench verify <bundle>     signature + score recomputation
 darcbench connect identity    local public key for optional private enrolment

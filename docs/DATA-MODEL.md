@@ -609,6 +609,32 @@ use tick indices. `first_cycle` and `last_cycle` are the zero-based
 extremes of observed cycle membership, both null if none. Intervening
 cycles may have no observations. Non-cycling runs have no cycle ranges.
 
+To find short peaks inside a wide window, use
+`darcbench report --timeline --external-above 4`. Here `4` selects
+observations above four percent of total host CPU. Choose a finite
+percentage from 0 to 100. The filter compares unrounded observations.
+It leaves the run, scores, safety thresholds, time windows and exit
+policy unchanged.
+
+With this filter, a non-null timeline includes an `external_cpu` object.
+`above_pct` is the selected threshold. `available_ticks` counts readings
+where both host and residual CPU are available. `above_ticks` counts the
+subset strictly above the threshold. Missing values, equal readings
+and readings below the threshold end a group. `total_groups` counts all
+such groups. The `groups` array retains the first 256 in recorded order.
+Use `total_groups - len(groups)` to count omitted groups.
+
+Each group reports inclusive, zero-based telemetry indices `first_tick`
+and `last_tick`, their emission times `first_ms` and `last_ms` since the
+run began, and the largest separation `max_gap_ms` between adjacent
+readings in the group (zero for one reading). `peak_pct`, `peak_tick`
+and `peak_ms` describe the first highest observation. `peak_cycle` is the
+zero-based cycle covering that tick, or null outside the recorded cycle
+ranges. Groups can cross window and cycle boundaries. Gaps remain
+unsampled even when the adjacent readings belong to the same group.
+Residual activity is host-wide. Its timing alone cannot identify a
+process or establish the cause of a slower repetition.
+
 An optional `cycle_rss` compares the agent's sampled resident memory
 across cycles. `cycles` counts the signed windows. `group_cycles` is the
 integer part of `cycles / 3`. For each cycle take the minimum RSS inside

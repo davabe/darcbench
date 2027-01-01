@@ -24,6 +24,7 @@ pub(crate) enum View<'a> {
     },
     Timeline {
         json: bool,
+        external_above: Option<darcbench_report::event_log::ExternalThreshold>,
     },
     Samples {
         selection: &'a crate::samples::Selection,
@@ -118,7 +119,10 @@ fn review(
             let (check, log) = b.verify_recording(events);
             (check, log.map(|summary| (summary, None)))
         }
-        View::Timeline { .. } => (b.verify_offline(), b.recording_timeline(events)),
+        View::Timeline { external_above, .. } => (
+            b.verify_offline(),
+            b.recording_timeline_with_external_cpu(events, external_above),
+        ),
     };
     let (verified, series) = match log {
         Ok(valid) => valid,
@@ -137,7 +141,7 @@ fn review(
     }
     let verdict = check.verdict.state;
     let invalid = verdict == ResultState::Invalid || !b.source_allows_scores();
-    if matches!(view, View::Timeline { json: true }) {
+    if matches!(view, View::Timeline { json: true, .. }) {
         crate::write_json_line(
             out,
             &serde_json::json!({
@@ -925,8 +929,18 @@ mod tests {
             View::Sheet,
             View::Score { json: false },
             View::Score { json: true },
-            View::Timeline { json: false },
-            View::Timeline { json: true },
+            View::Timeline {
+                json: false,
+                external_above: None,
+            },
+            View::Timeline {
+                json: true,
+                external_above: None,
+            },
+            View::Timeline {
+                json: true,
+                external_above: Some("0.5".parse().unwrap()),
+            },
             View::Samples {
                 selection: &selection,
                 cycle: 0,

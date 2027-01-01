@@ -38,7 +38,32 @@ def cycle_memory(bundle: dict, ticks: list[dict]):
                 closing_mib=median(minima[-size:]) / (1 << 20))
 
 
-def check_timeline(directory: Path, view: dict) -> None:
+def external_activity(ticks, assigned, threshold):
+    """Group selected tick indices without using timestamps as array indices."""
+    available = {
+        i: tick.get("cpu_external_busy_pct", 0.0)
+        for i, tick in enumerate(ticks)
+        if not tick.get("cpu_unavailable") and not tick.get("cpu_external_unavailable")
+    }
+    hits = [i for i, pct in available.items() if pct > threshold]
+    starts = [i for i in hits if available.get(i - 1, 0.0) <= threshold]
+    ends = [i for i in hits if available.get(i + 1, 0.0) <= threshold]
+    assert len(starts) == len(ends)
+    groups = []
+    for start, end in zip(starts[:256], ends[:256]):
+        peak = max(range(start, end + 1), key=available.get)
+        times = [t["mono_ms"] for t in ticks[start:end + 1]]
+        groups.append(dict(
+            first_tick=start, last_tick=end, first_ms=times[0], last_ms=times[-1],
+            max_gap_ms=max((b - a for a, b in zip(times, times[1:])), default=0),
+            peak_tick=peak, peak_ms=ticks[peak]["mono_ms"], peak_pct=available[peak],
+            peak_cycle=assigned.get(peak),
+        ))
+    return dict(above_pct=threshold, available_ticks=len(available), above_ticks=len(hits),
+                total_groups=len(starts), groups=groups)
+
+
+def check_timeline(directory: Path, view: dict, external_above=None) -> None:
     if not __debug__:
         raise RuntimeError("assertions required")
     bundle = json.loads((directory / "bundle.json").read_bytes())
@@ -63,6 +88,11 @@ def check_timeline(directory: Path, view: dict) -> None:
         for cycle in bundle["telemetry"].get("cycle_windows", [])
         for index in range(cycle["start"], cycle["end"])
     }
+    if external_above is None:
+        assert "external_cpu" not in actual
+    else:
+        assert 0.0 <= external_above <= 100.0
+        assert actual["external_cpu"] == external_activity(ticks, assigned, external_above)
     starts = [bisect_left(times, start) for start in range(0, max(1, duration), width)]
     ends = [*starts[1:], len(times)]
     assert len(actual["windows"]) == len(starts) <= 96
@@ -96,4 +126,5 @@ def check_timeline(directory: Path, view: dict) -> None:
 
 
 if __name__ == "__main__":
-    check_timeline(Path(sys.argv[1]), json.loads(Path(sys.argv[2]).read_bytes()))
+    check_timeline(Path(sys.argv[1]), json.loads(Path(sys.argv[2]).read_bytes()),
+                   float(sys.argv[3]) if len(sys.argv) == 4 else None)

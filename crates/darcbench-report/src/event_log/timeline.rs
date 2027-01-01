@@ -2,7 +2,10 @@
 //! event was emitted, not by its position in an assumed 1 Hz schedule.
 //! Use signed cycle offsets for attribution. They can skip entire ticks.
 
-use super::{check_stream, Authenticated, Envelope, Event, LogError, VerifiedSummary};
+use super::{
+    check_stream, Authenticated, Envelope, Event, ExternalActivity, ExternalThreshold, LogError,
+    VerifiedSummary,
+};
 use crate::{bundle::CycleWindow, AuthenticatedBundle};
 use darcbench_protocol::events::TelemetryEvent;
 use serde::Serialize;
@@ -172,6 +175,9 @@ pub struct TelemetryTimeline {
     /// Available on complete cycling runs with sufficient RSS coverage.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cycle_rss: Option<CycleRssComparison>,
+    /// Optional detail at the original telemetry resolution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_cpu: Option<ExternalActivity>,
     pub windows: Vec<TimeWindow>,
 }
 
@@ -187,6 +193,7 @@ impl TelemetryTimeline {
             window_ms,
             longest_gap: None,
             cycle_rss: None,
+            external_cpu: None,
             windows: vec![TimeWindow::default(); count],
         }
     }
@@ -220,6 +227,9 @@ impl TelemetryTimeline {
             .first()
             .filter(|c| c.start <= self.ticks)
             .map(|c| c.cycle);
+        if let Some(external) = &mut self.external_cpu {
+            external.observe(self.ticks, ms, cycle, sample);
+        }
         self.windows[i].observe(ms, cycle, sample);
         self.ticks += 1;
     }
@@ -232,15 +242,27 @@ impl AuthenticatedBundle {
         &self,
         reader: impl BufRead,
     ) -> Result<(VerifiedSummary, Option<TelemetryTimeline>), LogError> {
-        self.timeline_and_events(reader, |_, _| {})
+        self.recording_timeline_with_external_cpu(reader, None)
+    }
+
+    /// Select consecutive readings above a display threshold while verifying
+    /// the same recording. No readings are filtered out of the timeline.
+    pub fn recording_timeline_with_external_cpu(
+        &self,
+        reader: impl BufRead,
+        threshold: Option<ExternalThreshold>,
+    ) -> Result<(VerifiedSummary, Option<TelemetryTimeline>), LogError> {
+        self.timeline_and_events(reader, threshold, |_, _| {})
     }
 
     pub(super) fn timeline_and_events(
         &self,
         reader: impl BufRead,
+        threshold: Option<ExternalThreshold>,
         mut retain: impl FnMut(Envelope, &[u8]),
     ) -> Result<(VerifiedSummary, Option<TelemetryTimeline>), LogError> {
         let mut timeline = TelemetryTimeline::new(self.run.duration_ms);
+        timeline.external_cpu = threshold.map(ExternalActivity::new);
         let mut cycles = self.telemetry.cycle_windows.as_slice();
         let mut previous = None;
         let summary = check_stream(Authenticated(self), reader, |entry, line| {
@@ -380,6 +402,52 @@ mod tests {
             serde_json::to_value(darcbench_inventory::TelemetrySnapshot::default()).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn consecutive_external_peaks_cross_time_buckets_and_use_signed_tick_indices() {
+        let mut t = TelemetryTimeline::new(15_000);
+        t.external_cpu = Some(ExternalActivity::new("2.5".parse().unwrap()));
+        let mut cycles: &[CycleWindow] = &[
+            CycleWindow {
+                cycle: 0,
+                start: 1,
+                end: 2,
+            },
+            CycleWindow {
+                cycle: 1,
+                start: 2,
+                end: 4,
+            },
+        ];
+        let mut previous = None;
+        let mut tick = sample();
+        tick.cpu_unavailable = false;
+        tick.cpu_external_unavailable = false;
+        for (ms, pct) in [
+            (0, 3.),
+            (4_999, 4.),
+            (5_000, 6.),
+            (7_001, 2.5),
+            (13_000, 8.),
+        ] {
+            tick.cpu_external_busy_pct = pct;
+            t.observe(ms, &tick, &mut previous, &mut cycles);
+        }
+        assert_eq!(t.ticks, 5);
+        let activity = t.external_cpu.unwrap();
+        assert_eq!(
+            (
+                activity.available_ticks,
+                activity.above_ticks,
+                activity.total_groups
+            ),
+            (5, 4, 2)
+        );
+        assert_eq!(activity.groups[0].peak_cycle, Some(1));
+        assert_eq!(activity.groups[0].peak_ms, 5000);
+        assert_eq!(activity.groups[1].peak_cycle, None);
+        assert_eq!(activity.groups[1].first_tick, 4);
     }
 
     #[test]

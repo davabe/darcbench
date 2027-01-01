@@ -716,6 +716,17 @@ assert view['conditions']==json.load(open('$STATE/diagnostics.json'))['diagnosti
 assert view['run_id']==root.name and view['events']==log['events']
 assert view['timeline']['ticks']==log['telemetry_ticks']
 pathlib.Path('$STATE/timeline.json').write_text(raw)
+filtered=timeline+['--external-above','0.25']
+peaks=call(filtered,0)
+assert 'Residual CPU above 0.25%' in peaks and chr(27) not in peaks
+selected=call(filtered+['--json'],0)
+pathlib.Path('$STATE/timeline-external.json').write_text(selected)
+extra=json.loads(selected)
+assert extra['timeline'].pop('external_cpu')['above_pct']==0.25
+assert extra==view
+for value in ('-1','101','NaN','inf'):
+    call(timeline+['--external-above='+value],2)
+call(['report',root.name,'--external-above','5'],2)
 score=['report',root.name,'--score']
 detail=call(score,0)
 assert detail==call(['report','--score'],0) and root.name in detail
@@ -774,6 +785,7 @@ assert call(sheet,0)==page
 "
 try "timeline agrees with all recorded ticks and signed cycle offsets" \
   python3 -I "$ROOT/scripts/check-timeline.py" "$RUN_DIR" "$STATE/timeline.json"
+  python3 -I "$ROOT/scripts/check-timeline.py" "$RUN_DIR" "$STATE/timeline-external.json" 0.25
 try "repetitions and each omitted median match the signed metric" \
   python3 -I "$ROOT/scripts/check-samples.py" "$RUN_DIR" "$STATE/samples.json"
 try "independent score, ratio, weight and variation checks agree with Quick" \

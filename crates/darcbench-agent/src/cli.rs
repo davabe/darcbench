@@ -446,6 +446,11 @@ pub(crate) enum Command {
         #[arg(long, conflicts_with_all = ["summary", "html", "diagnostics"])]
         timeline: bool,
 
+        /// Group consecutive residual CPU readings strictly above PCT (0 to 100).
+        /// Requires --timeline. Display only. Shows the first 256 groups.
+        #[arg(long, requires = "timeline", value_name = "PCT", conflicts_with_all = ["summary", "html", "diagnostics", "score", "sheet", "samples", "cycle"])]
+        external_above: Option<darcbench_report::event_log::ExternalThreshold>,
+
         /// Check the recording and inspect one metric, e.g. cpu.mixed/integer_sort.multi.
         /// Add --json for exact values. Requires events.ndjson.
         #[arg(long, value_name = "MODULE/METRIC", conflicts_with_all = ["summary", "html", "diagnostics", "timeline"])]
@@ -786,6 +791,63 @@ mod tests {
             let error =
                 Cli::try_parse_from(["darcbench", "report", "--timeline", flag]).unwrap_err();
             assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn an_external_cpu_filter_belongs_only_to_the_timeline() {
+        for flags in [
+            vec!["report", "--timeline", "--external-above", "0"],
+            vec![
+                "report",
+                "saved",
+                "--external-above=4.1",
+                "--timeline",
+                "--json",
+            ],
+            vec!["--json", "report", "--timeline", "--external-above", "100"],
+        ] {
+            let parsed = Cli::try_parse_from(std::iter::once("darcbench").chain(flags))
+                .and_then(Cli::checked_output)
+                .unwrap();
+            assert!(matches!(
+                parsed.command,
+                Some(Command::Report {
+                    timeline: true,
+                    external_above: Some(_),
+                    ..
+                })
+            ));
+        }
+        for flags in [
+            vec!["--external-above=1"],
+            vec!["--external-above=1", "--summary"],
+            vec!["--external-above=1", "--html"],
+            vec!["--external-above=1", "--diagnostics"],
+            vec!["--external-above=1", "--score"],
+            vec!["--external-above=1", "--sheet"],
+            vec!["--external-above=1", "--cycle", "1"],
+            vec!["--external-above=1", "--timeline", "--summary"],
+            vec![
+                "--external-above=1",
+                "--samples",
+                "cpu.mixed/integer_sort.multi",
+            ],
+            vec!["--timeline", "--external-above=-1"],
+            vec!["--timeline", "--external-above=NaN"],
+            vec!["--timeline", "--external-above=100.01"],
+            vec!["--timeline", "--external-above=1", "--external-above=2"],
+            vec!["--timeline", "--external-above"],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["darcbench", "report"]
+                        .into_iter()
+                        .chain(flags.iter().copied())
+                )
+                .is_err(),
+                "{flags:?}"
+            );
         }
     }
 

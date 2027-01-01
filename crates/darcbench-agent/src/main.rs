@@ -247,6 +247,7 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             score,
             sheet,
             timeline,
+            external_above,
             samples,
             cycle,
         }) => {
@@ -268,7 +269,10 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
                 summary::report(
                     &state_dir,
                     run_id,
-                    summary::View::Timeline { json: cli.json },
+                    summary::View::Timeline {
+                        json: cli.json,
+                        external_above,
+                    },
                 )
             } else if summary {
                 summary::report(&state_dir, run_id, summary::View::Summary)

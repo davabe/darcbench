@@ -105,6 +105,56 @@ pub(super) fn print(out: &mut impl Write, timeline: Option<&TelemetryTimeline>) 
             extreme(w.agent_rss_mib, w.ticks, false)
         )?;
     }
+    if let Some(activity) = &t.external_cpu {
+        writeln!(
+            out,
+            "\nResidual CPU above {:?}% (before rounding)",
+            activity.above_pct
+        )?;
+        if activity.available_ticks == 0 {
+            return writeln!(out, "No residual CPU readings available.");
+        }
+        writeln!(
+            out,
+            "{} of {} available readings in {} groups.",
+            activity.above_ticks, activity.available_ticks, activity.total_groups
+        )?;
+        if !activity.groups.is_empty() {
+            writeln!(
+                out,
+                "Adjacent readings grouped by emission time in seconds. Cycles start at 0."
+            )?;
+            writeln!(
+                out,
+                "Activity between readings is unknown. A dash means no recorded cycle."
+            )?;
+            writeln!(
+                out,
+                "   First s     Last s   Count     Peak %     Peak s   Cycle  Max gap s"
+            )?;
+            for g in &activity.groups {
+                let cycle = g.peak_cycle.map_or_else(|| "-".into(), |n| n.to_string());
+                writeln!(
+                    out,
+                    "{:10.3} {:10.3} {:7} {:10.3} {:10.3} {:7} {:10.3}",
+                    g.first_ms as f64 / 1000.,
+                    g.last_ms as f64 / 1000.,
+                    g.last_tick - g.first_tick + 1,
+                    g.peak_pct,
+                    g.peak_ms as f64 / 1000.,
+                    cycle,
+                    g.max_gap_ms as f64 / 1000.
+                )?;
+            }
+        }
+        if activity.total_groups > activity.groups.len() {
+            writeln!(
+                out,
+                "Showing the first {} groups. Totals include all groups.",
+                activity.groups.len()
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -130,6 +180,7 @@ mod tests {
     fn print_cycle_minima_separately_from_bucket_peaks() {
         let t = TelemetryTimeline {
             ticks: 48,
+            external_cpu: None,
             duration_ms: 48_000,
             window_ms: 5_000,
             longest_gap: None,
@@ -159,6 +210,7 @@ mod tests {
         let t = TelemetryTimeline {
             ticks: 2,
             cycle_rss: None,
+            external_cpu: None,
             duration_ms: 10_000,
             window_ms: 5000,
             longest_gap: Some(TickGap {

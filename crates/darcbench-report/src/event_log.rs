@@ -17,12 +17,14 @@ use std::io::{BufRead, Read};
 use crate::evidence::{stream, KernelContract};
 use crate::{bundle::COMPARABILITY_CONTEXT_KEY, Bundle};
 
+mod external;
 mod replay;
 mod tail;
 mod telemetry;
 mod timeline;
 #[cfg(test)]
 use crate::TelemetrySummary;
+pub use external::{ExternalActivity, ExternalGroup, ExternalThreshold};
 pub use replay::{prepare_replay, PreparedReplay};
 pub use tail::RecordingTail;
 #[cfg(test)]
@@ -1138,6 +1140,19 @@ mod tests {
         assert_eq!(series, tail.timeline);
         let series = series.unwrap();
         assert_eq!(series.ticks, total);
+        assert!(serde_json::to_value(&series)
+            .unwrap()
+            .get("external_cpu")
+            .is_none());
+        let threshold = Some("2.5".parse().unwrap());
+        let (filtered, detail) = bundle
+            .recording_timeline_with_external_cpu(raw.as_bytes(), threshold)
+            .unwrap();
+        assert_eq!(verified, filtered);
+        let mut detail = detail.unwrap();
+        let activity = detail.external_cpu.take().unwrap();
+        assert_eq!(activity.above_pct, 2.5);
+        assert_eq!(detail, series);
         let first = series.windows.iter().find(|w| w.ticks > 0).unwrap();
         assert_eq!(first.ticks, total);
         let rss = first.agent_rss_mib.unwrap();
@@ -1156,6 +1171,10 @@ mod tests {
         assert_ne!(altered, raw);
         assert!(matches!(
             bundle.recording_timeline(altered.as_bytes()),
+            Err(LogError::Digest)
+        ));
+        assert!(matches!(
+            bundle.recording_timeline_with_external_cpu(altered.as_bytes(), threshold),
             Err(LogError::Digest)
         ));
         assert!(matches!(

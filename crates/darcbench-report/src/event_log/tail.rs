@@ -53,7 +53,7 @@ impl AuthenticatedBundle {
         let mut preflight = None;
         let mut agent_rss_peak = None;
         let mut agent_rss_missing = false;
-        let (summary, timeline) = self.timeline_and_events(reader, |entry, line| {
+        let (summary, timeline) = self.timeline_and_events(reader, None, |entry, line| {
             match &entry.event {
                 Event::ModuleTelemetry(tick) => {
                     match tick.agent_rss_bytes {
