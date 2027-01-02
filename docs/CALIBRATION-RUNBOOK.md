@@ -240,6 +240,14 @@ python3 scripts/calibration.py "$CAMPAIGN/manifest.csv" \
   --agent "$AGENT" --sha256 "$AGENT_SHA256" >"$CAMPAIGN/screening.json"
 ```
 
+For an internal audit, add `--input-receipts`. The optional `input_receipts`
+object lists the size in bytes and SHA-256 of `bundle.json` and `events.ndjson`
+as supplied to the verifier. There is one list per host alias, in manifest
+order for that host. Item 1 is its first run. The receipts contain no
+directory names. Keep them private because they can link the report to a
+particular recording. They identify the exact files, including whitespace.
+They do not authenticate a host or replace signature verification.
+
 | Exit | Interpretation |
 | --- | --- |
 | 0 | The batch passed the automated checks. Manual review remains mandatory. |
@@ -272,14 +280,29 @@ host medians and their sample CV as a fraction. Only the between-host CV
 is tested against `0.05`. An absent unanchored diagnostic remains visible
 in coverage. A median reported for a rejected anchor is for investigation.
 
-Every anchor also has three descriptive sensitivity checks. The primary
+Every anchor also has four descriptive sensitivity checks. The primary
 estimate and CV use all ten observations per host regardless of these results.
 
 | Field inside `sensitivity` | Interpretation |
 | --- | --- |
 | `omit_one_run_per_host` | Minimum and maximum candidate median after dropping any one reading independently from each host. The remaining nine have the original fifth or sixth ordered reading as their median. |
+| `omit_one_run_cv` | Recalculate between-host CV after leaving out just one run in the entire campaign. Each host contributes one median, including the host with nine values. Report the number of checks, the CV range and which omissions change the 5% decision. |
 | `omit_one_host` | Range of candidate medians after leaving out each host in turn. A smaller campaign cannot replace the declared one. |
 | `late_over_early` | Median of the last five values divided by the median of the first five for each host. A ratio above one means higher raw values, including for latency. |
+
+Use `sensitive_to_one_run` to find the metrics where omitting a single run
+changes the decision at least once, in either direction. In
+`omit_one_run_cv`, `changed_runs` lists the affected one-based run
+numbers by host, in manifest order. `changed` counts those cases,
+`checks` counts every omission, including equal values, and `range`
+gives the minimum and maximum CV as fractions.
+
+For example, ten readings alternating between 94 and 96 on the first host,
+ten 100s on the second and ten 105s on the third give medians 95, 100
+and 105. The full CV is exactly 5%, which passes. Omitting any one of
+the five 96s makes the first median 94 and takes the CV above the limit.
+Investigate those measurements. Keep the primary decision and all the
+original data. An omitted run would leave an incomplete campaign.
 
 These ranges describe the recorded data. They carry no confidence level
 and cannot justify removing an observation.

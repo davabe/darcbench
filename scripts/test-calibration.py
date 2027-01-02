@@ -6,7 +6,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
-from statistics import median
+from statistics import mean, median, stdev
 import subprocess
 import sys
 import tempfile
@@ -279,6 +279,44 @@ class Calibration(unittest.TestCase):
         self.assertEqual(campaign([95, 100, 105])["anchors"][KEY]["sensitivity"]["omit_one_host"],
                          [97.5, 102.5])
 
+    def test_single_run_cv_uses_original_positions_and_preserves_full_screen(self):
+        for edge, passes, changes in (([94, 96], True, [2, 4, 6, 8, 10]),
+                                      ([93, 95], False, [1, 3, 5, 7, 9])):
+            hosts = {"a": edge * 5, "b": [100] * 10, "c": [105] * 10}
+            data = {h: [(h, i, v) for i, v in enumerate(row)] for h, row in hosts.items()}
+            report = tool.analyse(data, {"a": "v1", "b": "v1", "c": "v2"}, SHA,
+                                  lambda row: observation(*row))
+            anchor = report["anchors"][KEY]
+            self.assertEqual(anchor["passes_cv"], passes)
+            self.assertEqual(anchor["host_medians"]["a"], median(edge))
+            self.assertEqual(KEY in report["rejected_by_cv"], not passes)
+            self.assertEqual(report["sensitive_to_one_run"], sorted(POINTS))
+            diagnostic = anchor["sensitivity"]["omit_one_run_cv"]
+            self.assertEqual((diagnostic["checks"], diagnostic["changed"]), (30, 5))
+            self.assertEqual(diagnostic["changed_runs"], {"a": changes})
+            self.assertLessEqual(diagnostic["range"][0], .05)
+            self.assertGreater(diagnostic["range"][1], .05)
+        self.assertEqual(campaign([95, 100, 105])["sensitive_to_one_run"], [])
+
+    def test_single_run_cv_matches_direct_deletion_with_ties_and_more_hosts(self):
+        for n in (3, 4, 7):
+            rows = {h: [90 + ((11 * k + h * 37) % 19) for k in range(10)] for h in range(n)}
+            rows[0] = [95, 95, 95, 103, 95, 103, 95, 95, 103, 103]
+            primary = [median(v) for v in rows.values()]
+            passed = stdev(primary) / mean(primary) <= .05
+            values, changed = [], {}
+            for host, row in rows.items():
+                for i in range(10):
+                    left = {**rows, host: row[:i] + row[i + 1:]}
+                    centers = [median(v) for v in left.values()]
+                    values.append(stdev(centers) / mean(centers))
+                    if (values[-1] <= .05) != passed:
+                        changed.setdefault(host, []).append(i + 1)
+            self.assertEqual(tool.omit_one_run_cv(rows), {
+                "checks": 10 * n, "range": [min(values), max(values)],
+                "changed": sum(len(v) for v in changed.values()), "changed_runs": changed,
+            })
+
     def test_too_few_hosts_rejected_even_without_manifest(self):
         with self.assertRaisesRegex(ValueError, "3\\+ hosts"):
             campaign([99, 101])
@@ -371,6 +409,7 @@ class Calibration(unittest.TestCase):
                 with redirect_stdout(output):
                     self.assertEqual(tool.main(), 0)
                 self.assertEqual(json.loads(output.getvalue())["runs"], 30)
+                self.assertNotIn("input_receipts", json.loads(output.getvalue()))
                 self.assertEqual(run.call_count, 30)
                 argv[-1] = "0" * 64
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
@@ -390,6 +429,46 @@ class Calibration(unittest.TestCase):
                 self.assertEqual(run.call_count, 31)
                 self.assertIn("h0, run 2", err.getvalue())
                 self.assertNotIn(str(root), err.getvalue())
+
+    def test_optional_receipts_use_the_verified_bytes_and_keep_manifest_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agent = root / "agent"
+            agent.write_bytes(b"test agent")
+            manifest = root / "manifest.csv"
+            expected, lines = {}, ["host,vendor,directory"]
+            for i in range(10):
+                for h in ("h2", "h0", "h1"):
+                    vendor = "v1" if h == "h0" else "v2"
+                    folder = root / f"private-path-{h}-{i}"
+                    folder.mkdir()
+                    lines.append(f"{h},{vendor},{folder.name}")
+                    bundle, _ = observation(h, i, 100)
+                    inputs = {"bundle.json": json.dumps(bundle).encode(), "events.ndjson": f"{h} {i}".encode()}
+                    expected.setdefault(h, []).append({
+                        name: {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+                        for name, raw in inputs.items()
+                    })
+                    for name, raw in inputs.items():
+                        (folder / name).write_bytes(raw)
+            manifest.write_text("\n".join(lines) + "\n")
+
+            def check(exe, digest, files):
+                self.assertEqual((exe, digest), (agent.resolve(), SHA))
+                h, step = files["events.ndjson"].decode().split()
+                bundle, result = observation(h, int(step), 100)
+                self.assertEqual(json.loads(files["bundle.json"]), bundle)
+                for name in files:
+                    (root / f"private-path-{h}-{step}" / name).write_bytes(b"replaced")
+                return result
+
+            argv = ["calibration.py", str(manifest), "--agent", str(agent), "--sha256", SHA, "--input-receipts"]
+            output = io.StringIO()
+            with patch.object(sys, "argv", argv), patch.dict(tool.replay, verify=check), redirect_stdout(output):
+                self.assertEqual(tool.main(), 0)
+            self.assertEqual(json.loads(output.getvalue())["input_receipts"], expected)
+            self.assertNotIn("private-path-", output.getvalue())
+            self.assertNotIn(str(root), output.getvalue())
 
     def test_rejected_inputs_do_not_echo_path_or_private_contents(self):
         with tempfile.TemporaryDirectory() as tmp:

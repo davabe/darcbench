@@ -125,6 +125,31 @@ def cv(values):
     return stdev(values) / mean(values)
 
 
+def omit_one_run_cv(series):
+    """Diagnostic only. Drop one reading in the entire campaign, keeping all hosts."""
+    centers = {host: median(row) for host, row in series.items()}
+    passed = cv(centers.values()) <= LIMIT
+    variations, changed = [], {}
+    for host, row in series.items():
+        # After one deletion the nine-run median is the fifth or sixth
+        # original order statistic. Compute each possible CV only once.
+        low, high = sorted(row)[REPEATS // 2 - 1:REPEATS // 2 + 1]
+        choices = {}
+        for value in (low, high):
+            if value not in choices:
+                replacements = {**centers, host: value}
+                choices[value] = cv(replacements.values())
+        for i, value in enumerate(row, 1):
+            alternative = choices[high if value <= low else low]
+            variations.append(alternative)
+            if (alternative <= LIMIT) != passed:
+                changed.setdefault(host, []).append(i)
+    return {
+        "checks": len(variations), "range": [min(variations), max(variations)],
+        "changed": sum(map(len, changed.values())), "changed_runs": changed,
+    }
+
+
 def sensitivity(series):
     """Exact median bounds. Preserve all original readings for the primary estimate."""
     centers = sorted(median(row) for row in series.values())
@@ -134,6 +159,7 @@ def sensitivity(series):
     mid = REPEATS // 2
     return {
         "omit_one_run_per_host": [median(row[i] for row in ordered) for i in (mid - 1, mid)],
+        "omit_one_run_cv": omit_one_run_cv(series),
         "omit_one_host": [median(centers[:-1]), median(centers[1:])],
         "late_over_early": {host: median(row[mid:]) / median(row[:mid]) for host, row in series.items()},
     }
@@ -208,6 +234,8 @@ def analyse(hosts, vendors, sha256, load):
         "different_fingerprints_across_hosts": sorted(
             k for k in versions if len({facts[k] for facts in fingerprints.values()}) > 1),
         "coverage": {key: coverage.get(key, 0) for key in sorted(catalog)},
+        "sensitive_to_one_run": [key for key, row in rows.items()
+                                 if row["sensitivity"]["omit_one_run_cv"]["changed"]],
         "rejected_by_cv": rejected, "anchors": rows,
     }
 
@@ -217,13 +245,28 @@ def main():
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--agent", type=Path, required=True)
     parser.add_argument("--sha256", required=True, help="trusted release executable digest")
+    parser.add_argument("--input-receipts", action="store_true",
+                        help="include sizes and SHA-256 of the verified private file pairs")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         hosts, vendors = manifest(args.manifest)
         agent = args.agent.resolve(strict=True)
         require(replay["kit"]["digest"](agent) == args.sha256, "agent hash mismatch")
-        report = analyse(hosts, vendors, args.sha256, lambda folder: verify(agent, folder, args.sha256))
+        inputs = {}
+
+        def load(folder):
+            if not args.input_receipts:
+                return verify(agent, folder, args.sha256)
+            bundle, result, receipts = recording["identify"](agent, folder, args.sha256, 64, 64)
+            inputs[folder] = receipts
+            return bundle, result
+
+        report = analyse(hosts, vendors, args.sha256, load)
+        if args.input_receipts:
+            report["input_receipts"] = {
+                host: [inputs[folder] for folder in folders] for host, folders in hosts.items()
+            }
         print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
         return 1 if report["rejected_by_cv"] else 0
     except Refusal as error:

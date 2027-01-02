@@ -13,6 +13,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Changed
 
+- Flag reference metrics whose 5% between-host CV decision is sensitive
+  to a single run. Preserve every reading and the original decision.
+  Use `calibration.py --input-receipts` to identify the exact files checked.
 - Compare two copied recordings with `compare --recordings`. Check both
   signed bundles and event logs without installing them in local history.
   Keep the default inventory check unless `--scope cross-host` is explicit.
