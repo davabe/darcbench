@@ -144,6 +144,55 @@ class WindowStudy(unittest.TestCase):
         with self.assertRaises(tool["Refusal"]):
             tool["study"](bundle, checked)
 
+    def test_degraded_cycle_refuses_before_printing_the_table(self):
+        bundle, checked = synthetic((RAM, CPU), 3)
+        item = bundle["modules"][3]
+        item.update(status="degraded", warnings=[dict(code="high_variance", message="private")])
+        for verdict in (bundle["verdict"], checked["verdict"]):
+            verdict["reasons"].append({"unexpected": "private"})
+        with self.assertRaises(tool["Refusal"]) as refusal:
+            tool["study"](bundle, checked)
+        self.assertEqual(str(refusal.exception), "Cycle 1 (zero-based) has a degraded cpu.mixed result. "
+                         "Inspect the module warnings in the original report.")
+        for field, value in [("cycle", True), ("cycle", "private"), ("module", {"id": "private"})]:
+            bad = copy.deepcopy(bundle)
+            bad["modules"][3][field] = value
+            with self.subTest(field=field), self.assertRaises(tool["Refusal"]) as refusal:
+                tool["study"](bad, checked)
+            self.assertEqual(str(refusal.exception), "Incomplete cycle or unexpected module order")
+        checked["signature_valid"] = False
+        with self.assertRaisesRegex(tool["Refusal"], "^Incomplete verification"):
+            tool["study"](bundle, checked)
+
+    def test_metric_listing_uses_only_the_verified_plan(self):
+        argv = ["study", "--agent", "./local", "--sha256", HASH, "private-path", "--list-metrics"]
+        for plan in ((CPU,), (RAM,), (CPU, RAM), (RAM, CPU)):
+            bundle, checked = synthetic(plan)
+            out = io.StringIO()
+            with redirect_stdout(out), patch.object(sys, "argv", argv), \
+                    patch.dict(tool["kit"], identify=lambda *args: (bundle, checked, {})):
+                tool["main"]()
+            expected = []
+            for module in plan:
+                for key, unit in tool["UNITS"][module].items():
+                    label = "lower_is_better" if key == "latency_random.single" else "higher_is_better"
+                    expected.append(f"{module}/{key}\t{unit}\t{label}")
+            self.assertEqual(out.getvalue().splitlines(), sorted(expected))
+        bundle["modules"][-1]["metrics"][-1]["key"] = "private"
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err, \
+                patch.object(sys, "argv", argv), \
+                patch.dict(tool["kit"], identify=lambda *args: (bundle, checked, {})), \
+                self.assertRaises(SystemExit) as exit_info:
+            tool["main"]()
+        self.assertEqual(exit_info.exception.code, 1)
+        self.assertFalse(out.getvalue())
+        self.assertNotIn("private", err.getvalue())
+        for flags in (["--table"], ["--metric", RATE]):
+            with redirect_stderr(io.StringIO()), patch.object(sys, "argv", argv + flags), \
+                    self.assertRaises(SystemExit) as exit_info:
+                tool["main"]()
+            self.assertEqual(exit_info.exception.code, 2)
+
     def test_bad_records(self):
         bundle, checked = synthetic()
         bad = [

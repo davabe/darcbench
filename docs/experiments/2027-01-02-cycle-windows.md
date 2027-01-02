@@ -18,6 +18,10 @@ source checkout, prefix the script name with `scripts/` and set
 python3 -IB study-cycle-windows.py --agent ./darcbench \
   --sha256 "$VERIFIER_SHA256" --table ./recording
 
+# List verified keys, units and directions, one metric per line with tab separators.
+python3 -IB study-cycle-windows.py --agent ./darcbench \
+  --sha256 "$VERIFIER_SHA256" --list-metrics ./recording
+
 # Inspect a single CPU metric. The default table suggests a key from this recording.
 python3 -IB study-cycle-windows.py --agent ./darcbench \
   --sha256 "$VERIFIER_SHA256" --table --metric cpu.mixed/float_matmul.single ./recording
@@ -44,6 +48,13 @@ findings and informational warnings. The original validator can be
 `dbv/0.4.0` or `dbv/0.5.0`. Both versions are reported and the findings
 must match the current validator. The older validator predates the
 storage replay update. These plans contain no storage work.
+
+If a module is degraded, the tool stops and points to the first affected
+module and its zero-based cycle after checking the recording and plan.
+Review that module's warnings in the original report. The check keeps
+the entire recording together. It never silently removes a noisy cycle.
+`--list-metrics` checks the plan and samples before printing any keys.
+Use the first column with `--table --metric`.
 
 The JSON includes the SHA-256 and size of each input in `inputs`. These
 identify the exact bytes copied for verification, including whitespace and

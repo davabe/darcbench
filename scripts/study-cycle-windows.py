@@ -58,6 +58,15 @@ def validate(bundle, checked):
             and names and len(set(names)) == len(names) and set(names) <= UNITS.keys()
             and all(item == {"id": item["id"], "version": "4.0.0"} for item in plan),
             "Expected a completed Custom Endurance run with CPU and/or RAM")
+    # Point to the first affected cycle even if the verdict also records a
+    # problem. Never quote arbitrary warning text, module IDs or indices.
+    for i, module in enumerate(bundle["modules"]):
+        cycle, j = divmod(i, len(plan))
+        require(type(module["cycle"]) is int and module["cycle"] == cycle and module["module"] == plan[j],
+                "Incomplete cycle or unexpected module order")
+        if module["status"] == "degraded":
+            raise Refusal(f"Cycle {cycle} (zero-based) has a degraded {names[j]} result. "
+                          "Inspect the module warnings in the original report.")
     # Some rc.3 CPU/RAM recordings predate the storage replay update.
     # Preserve both versions and require identical findings on replay.
     verdict = checked["verdict"]
@@ -78,12 +87,15 @@ def validate(bundle, checked):
     return plan, cycles
 
 
+def direction(key):
+    return "lower_is_better" if key == "latency_random.single" else "higher_is_better"
+
+
 def metric_samples(metric, name, ctx):
     key = metric["key"]
     samples = metric["samples"]
-    lower = key == "latency_random.single"
     require(key in UNITS[name] and metric["unit"] == UNITS[name][key]
-            and metric["direction"] == ("lower_is_better" if lower else "higher_is_better")
+            and metric["direction"] == direction(key)
             and len(samples) == 6 and metric["summary"]["n"] == 5, "Unexpected metric contract")
     for i, sample in enumerate(samples):
         require(sample["warmup"] is (i == 0) and type(sample["rep"]) is int
@@ -102,11 +114,9 @@ def observations(bundle, checked):
     plan, cycles = validate(bundle, checked)
     values = defaultdict(list)
     for i, module in enumerate(bundle["modules"]):
-        cycle, j = divmod(i, len(plan))
         ctx, metrics = module["context"], module["metrics"]
-        name = plan[j]["id"]
-        require(type(module["cycle"]) is int and module["cycle"] == cycle
-                and module["module"] == plan[j] and module["status"] == "completed"
+        name = plan[i % len(plan)]["id"]
+        require(module["status"] == "completed"
                 and all(w["code"] == "informational" for w in module["warnings"])
                 and ctx["target_rep_ms"] == 200 and ctx["calibration_policy"] == "confirm_threshold_v1"
                 and ctx["sampling"] == dict(base_reps=5, max_reps=5, extended={}, stability_bound=None)
@@ -184,7 +194,8 @@ def count_text(hits, count):
 def table(report, metric=None):
     primary = [r for r in report["windows"] if r["repetitions"] == 5 and not r["gap"] and not r["offset"]]
     first = primary[0]
-    require(metric is None or metric in first["metrics"], "Expected a module/metric present in this recording")
+    require(metric is None or metric in first["metrics"],
+            "Expected a module/metric present in this recording. Use --list-metrics.")
     print(f"{report['cycles']} cycles, {report['metrics']} metrics. Within one recording only.")
     print(f"Validator at recording {report['original_validator']}, at replay {report['replay_validator']}.")
     if report["recorded_agent_sha256"] != report["verifier_sha256"]:
@@ -220,7 +231,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agent", type=Path, required=True, help="trusted local verifier")
     parser.add_argument("--sha256", required=True, help="trusted verifier executable SHA-256")
-    parser.add_argument("--table", action="store_true", help="brief summary instead of full JSON")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--table", action="store_true", help="brief summary instead of full JSON")
+    output.add_argument("--list-metrics", action="store_true", help="verified keys, units and directions")
     parser.add_argument("--metric", metavar="MODULE/KEY", help="show one metric in the table")
     parser.add_argument("directory", type=Path, help="private directory with bundle.json and events.ndjson")
     args = parser.parse_args()
@@ -229,6 +242,12 @@ def main():
     try:
         require(re.fullmatch("[a-f0-9]{64}", args.sha256), "Expected a lowercase SHA-256 digest")
         bundle, checked, inputs = kit["identify"](args.agent.absolute(), args.directory, args.sha256, 128, 256)
+        if args.list_metrics:
+            _, values = observations(bundle, checked)
+            for metric in sorted(values):
+                module, key = metric.split("/")
+                print(metric, UNITS[module][key], direction(key), sep="\t")
+            return
         report = study(bundle, checked)
         report["verifier_sha256"] = args.sha256
         report["inputs"] = inputs
