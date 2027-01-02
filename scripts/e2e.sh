@@ -1826,6 +1826,10 @@ INDEX_A="$(sed -n 1p "$STATE/ids.txt")"; INDEX_B="$(sed -n 2p "$STATE/ids.txt")"
 "$BIN" compare "$INDEX_A" "$INDEX_B" --json > "$STATE/compare.json"
 "$BIN" compare --scope cross-host "$INDEX_A" "$INDEX_B" --json > "$STATE/compare-hosts.json"
 "$BIN" compare "$INDEX_A" "$INDEX_B" --no-color > "$STATE/compare.txt"
+try "exported recordings verify both logs and match history under both scopes" \
+  python3 -IB "$ROOT/scripts/check-recording-pair.py" \
+    "$DARCBENCH_HOME/runs/$INDEX_A" "$DARCBENCH_HOME/runs/$INDEX_B" \
+    "$STATE/compare.json" "$STATE/compare-hosts.json"
 curl -q -fsS -H "@$STATE/auth" "$B/api/v1/runs/$INDEX_A/compare/$INDEX_B" > "$STATE/compare-api.json"
 pycheck "comparison is direction-adjusted and names what it could not match" "
 import json

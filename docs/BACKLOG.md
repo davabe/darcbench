@@ -244,9 +244,10 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       does not carry it; publishing it on the event would remove the
       duplication.
 - [x] ~~Run-to-run comparison view~~ — over `darcbench compare` and
-      `GET /api/v1/runs/{a}/compare/{b}`. **Still open:** *server-to-server*
-      comparison, which needs a second machine's bundle to be importable.
-      The local picker can compare across pages.
+      `GET /api/v1/runs/{a}/compare/{b}`. The local picker can compare
+      across pages. [Server-to-server review](READING-A-REPORT.md#compare-copied-recordings)
+      works from the terminal with two verified recordings. Import into
+      the dashboard remains open.
 - [x] [Inspect individual repetitions](DATA-MODEL.md#individual-repetitions)
       by cycle in a saved recording or from the terminal. Recheck each
       series against the signed recording on demand.

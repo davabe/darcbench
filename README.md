@@ -263,6 +263,10 @@ checks that every selected module finished without degradation. Exit 4
 means verification succeeded and the recording failed the completion check.
 This offline check cannot establish host isolation. For a deliberate
 comparison across inventories use `darcbench compare --scope cross-host <a> <b>`.
+For [two copied recordings](docs/READING-A-REPORT.md#compare-copied-recordings),
+give each folder a `bundle.json` and its matching `events.ndjson` and run
+`darcbench compare --recordings --scope cross-host ./a ./b`. It leaves
+local history untouched.
 
 To keep a series on one executable, pass `--expect-agent-sha256 "$AGENT_SHA256"`
 to both `doctor` and `run`. Use the executable digest from your verified

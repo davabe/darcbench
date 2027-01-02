@@ -276,6 +276,15 @@ range of successes per window from each verified result when available.
 Invalid signatures prevent comparison. Degraded or incomplete modules and
 failed independent checks can make a pair incomparable.
 
+CLI `compare --recordings` adds a `recordings` object only when both
+supplied directories pass recording verification. Its `baseline` and
+`candidate` entries hold the canonical `bundle_digest` checked against
+`report.generated`, the total `events` including both final notifications,
+and `telemetry_recomputed`. A historical recording may lack telemetry
+coverage counters. The digest identifies the canonical result and can
+differ from the SHA-256 of the formatted JSON file. Directory names are
+omitted. No endpoint takes an external path.
+
 ### Live CLI progress
 
 With [local control](OPERATIONS.md#control-from-a-second-terminal),

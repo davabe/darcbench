@@ -224,7 +224,10 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             baseline,
             candidate,
             scope,
-        }) => compare(&cli, &style, &state_dir, &baseline, &candidate, scope),
+            recordings,
+        }) => compare(
+            &cli, &style, &state_dir, &baseline, &candidate, scope, recordings,
+        ),
         Some(Command::Prune {
             older_than_days,
             keep_last,
@@ -1387,68 +1390,83 @@ fn compare(
     cli: &Cli,
     style: &Style,
     state_dir: &std::path::Path,
-    baseline: &str,
-    candidate: &str,
+    baseline: &std::path::Path,
+    candidate: &std::path::Path,
     scope: index::ComparisonScope,
+    recordings: bool,
 ) -> Result<i32> {
-    // Validated before they reach the index, so a malformed argument is a clear
-    // error rather than an empty result that looks like "no such run".
-    for id in [baseline, candidate] {
-        if id.parse::<darcbench_protocol::RunId>().is_err() {
-            noteln!("{}", style.red(&format!("`{id}` is not a run id")));
+    let comparison = if recordings {
+        index::RunIndex::compare_recordings(baseline, candidate, scope)?
+    } else {
+        let [Some(baseline), Some(candidate)] = [baseline, candidate]
+            .map(|path| path.to_str()?.parse::<darcbench_protocol::RunId>().ok())
+        else {
+            noteln!(
+                "{}",
+                style.red("expected two run IDs. Use --recordings for two directories.")
+            );
             return Ok(2);
-        }
-    }
-
-    let _state = artifacts::state_lock(state_dir, false)?;
-    let comparison = {
+        };
+        let _state = artifacts::state_lock(state_dir, false)?;
         let _read = artifacts::archive_lock(state_dir)?;
-        index::RunIndex::compare_saved_with_scope(
+        let Some(comparison) = index::RunIndex::compare_saved_with_scope(
             &state_dir.join("runs"),
-            &baseline.parse()?,
-            &candidate.parse()?,
+            &baseline,
+            &candidate,
             scope,
         )?
-    };
-    let Some(comparison) = comparison else {
-        noteln!(
-            "{}",
-            style.red("one or both runs are not in this state directory")
-        );
-        return Ok(2);
+        else {
+            noteln!(
+                "{}",
+                style.red("one or both runs are not in this state directory")
+            );
+            return Ok(2);
+        };
+        comparison
     };
 
     if cli.json {
-        outln!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "scope": scope,
-                "inventory_changed": comparison.baseline.environment_digest != comparison.candidate.environment_digest,
-                "baseline_inventory": comparison.baseline.environment_digest,
-                "candidate_inventory": comparison.candidate.environment_digest,
-                "baseline": comparison.baseline.run_id,
-                "candidate": comparison.candidate.run_id,
-                "baseline_info": comparison.baseline.comparison_summary(),
-                "candidate_info": comparison.candidate.comparison_summary(),
-                "uncalibrated": comparison.baseline.uncalibrated || comparison.candidate.uncalibrated,
-                "comparable": comparison.comparable,
-                "comparability_status": comparison.comparability_status.as_str(),
-                "incomparable_reasons": comparison.incomparable_reasons,
-                "comparability_unknown_reasons": comparison.comparability_unknown_reasons,
-                "total": {
-                    "baseline": comparison.baseline.total_score,
-                    "candidate": comparison.candidate.total_score,
-                },
-                "web_latency": comparison.web_latency,
-                "metrics": comparison.metric_summaries(),
-                "unmatched": comparison.unmatched,
-            }))?
-        );
+        let mut result = serde_json::json!({
+            "scope": scope,
+            "inventory_changed": comparison.baseline.environment_digest != comparison.candidate.environment_digest,
+            "baseline_inventory": comparison.baseline.environment_digest,
+            "candidate_inventory": comparison.candidate.environment_digest,
+            "baseline": comparison.baseline.run_id,
+            "candidate": comparison.candidate.run_id,
+            "baseline_info": comparison.baseline.comparison_summary(),
+            "candidate_info": comparison.candidate.comparison_summary(),
+            "uncalibrated": comparison.baseline.uncalibrated || comparison.candidate.uncalibrated,
+            "comparable": comparison.comparable,
+            "comparability_status": comparison.comparability_status.as_str(),
+            "incomparable_reasons": comparison.incomparable_reasons,
+            "comparability_unknown_reasons": comparison.comparability_unknown_reasons,
+            "total": {
+                "baseline": comparison.baseline.total_score,
+                "candidate": comparison.candidate.total_score,
+            },
+            "web_latency": comparison.web_latency,
+            "metrics": comparison.metric_summaries(),
+            "unmatched": comparison.unmatched,
+        });
+        if recordings {
+            result["recordings"] = serde_json::to_value(&comparison.recordings)?;
+        }
+        outln!("{}", serde_json::to_string(&result)?);
         return Ok(0);
     }
 
     outln!();
     outln!("  {}  {}", brand(style), style.dim("compare"));
+    for (side, info) in &comparison.recordings {
+        outln!(
+            "    {side} · verified signed bundle and {} events · {}",
+            info.events,
+            info.bundle_digest
+        );
+        if !info.telemetry_recomputed {
+            outln!("    {side} · historical telemetry could not be reconstructed");
+        }
+    }
     match scope {
         index::ComparisonScope::SameHost => {
             outln!("    same-host · requires matching performance inventories")
@@ -1492,7 +1510,12 @@ fn compare(
         index::ComparabilityStatus::Comparable => outln!(
             "  {} {}",
             style.green(&style.invert(" COMPARABLE ")),
-            style.dim("matching inventory and signed workload conditions")
+            style.dim(match scope {
+                index::ComparisonScope::SameHost =>
+                    "matching inventory and signed workload conditions",
+                index::ComparisonScope::CrossHost =>
+                    "matching signed workload conditions across inventories",
+            })
         ),
         index::ComparabilityStatus::Incomparable => {
             outln!(

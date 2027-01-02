@@ -40,7 +40,10 @@ use darcbench_report::{effective_comparability_record, Bundle};
 use rusqlite::{Connection, OptionalExtension};
 
 mod history;
+mod recordings;
+
 pub(crate) use history::HistoryCursor;
+use recordings::{CheckedRun, RecordingInfo, Source};
 
 // Changing this prefix invalidates older projections lazily. The schema
 // remains usable across upgrades and downgrades.
@@ -223,6 +226,8 @@ pub(crate) struct Comparison {
     pub(crate) candidate: IndexedRun,
     pub(crate) metrics: Vec<MetricDelta>,
     pub(crate) web_latency: WebLatencyPair,
+    /// Present only for the CLI's explicit two-directory comparison.
+    pub(crate) recordings: BTreeMap<&'static str, RecordingInfo>,
     /// Metrics present in one run and not the other, named rather than dropped.
     ///
     /// A comparison that silently ignores what it could not line up looks
@@ -867,19 +872,59 @@ impl RunIndex {
             return Ok(None);
         }
         crate::config::validate_directory(runs, true).map_err(std::io::Error::other)?;
+        Self::compare_inputs(
+            [baseline, candidate].map(|id| Source::Saved(runs, id)),
+            scope,
+        )
+    }
+
+    pub(crate) fn compare_recordings(
+        baseline: &Path,
+        candidate: &Path,
+        scope: ComparisonScope,
+    ) -> Result<Comparison, IndexError> {
+        Self::compare_inputs([baseline, candidate].map(Source::Recording), scope)?
+            .ok_or_else(|| std::io::Error::other("missing recording in comparison").into())
+    }
+
+    fn compare_inputs(
+        inputs: [Source<'_>; 2],
+        scope: ComparisonScope,
+    ) -> Result<Option<Comparison>, IndexError> {
         let pair = Self::in_memory()?;
+        let mut ids = [String::new(), String::new()];
+        let mut recordings = BTreeMap::new();
         let mut problems = Vec::new();
         let mut unknown = Vec::new();
         let mut baseline_executable = None;
         let mut candidate_executable = None;
         let mut baseline_paths = std::collections::BTreeMap::new();
         let mut web_latency = WebLatencyPair::default();
-        for (side, id) in [("baseline", baseline), ("candidate", candidate)] {
-            if !runs.join(id.as_str()).try_exists()? {
+        for (i, (side, source)) in ["baseline", "candidate"]
+            .into_iter()
+            .zip(inputs)
+            .enumerate()
+        {
+            let Some(CheckedRun {
+                bundle,
+                validation,
+                recording,
+            }) = source.read(side)?
+            else {
                 return Ok(None);
+            };
+            ids[i] = bundle.run.run_id.as_str().to_owned();
+            if let Some(info) = recording {
+                // Two independent exports could use one ID for different data.
+                // Never let the second projection replace the first in SQLite.
+                if i == 1 && ids[0] == ids[1] {
+                    return Err(std::io::Error::other(
+                        "recordings must have distinct signed run IDs",
+                    )
+                    .into());
+                }
+                recordings.insert(side, info);
             }
-            let bundle = crate::artifacts::read_bundle(runs, id)?;
-            let validation = darcbench_report::verify_offline(&bundle);
             if validation.signature_valid != Some(true) {
                 return Err(
                     std::io::Error::other(format!("the {side} signature is invalid")).into(),
@@ -965,8 +1010,10 @@ impl RunIndex {
                 validation.signature_valid == Some(true),
             )?;
         }
-        let mut comparison = pair.compare_scoped(baseline.as_str(), candidate.as_str(), scope)?;
+        let [baseline, candidate] = ids;
+        let mut comparison = pair.compare_scoped(&baseline, &candidate, scope)?;
         if let Some(view) = &mut comparison {
+            view.recordings = recordings;
             if matches!((&baseline_executable, &candidate_executable), (Some(a), Some(b)) if a != b)
             {
                 problems.push("The signed agent executable hashes differ.".into());
@@ -1197,6 +1244,7 @@ impl RunIndex {
         Ok(Some(Comparison {
             comparable: comparability_status == ComparabilityStatus::Comparable,
             web_latency: WebLatencyPair::default(),
+            recordings: BTreeMap::new(),
             comparability_status,
             incomparable_reasons,
             comparability_unknown_reasons,

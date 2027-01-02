@@ -13,6 +13,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Changed
 
+- Compare two copied recordings with `compare --recordings`. Check both
+  signed bundles and event logs without installing them in local history.
+  Keep the default inventory check unless `--scope cross-host` is explicit.
 - Look up residual CPU peaks in a saved dashboard timeline. Enter a
   threshold to find the matching groups and jump to their time windows.
   The agent checks the complete recording against the open review.

@@ -323,6 +323,13 @@ summary and timeline also hold it through event verification. The dashboard coor
 [saved results](API.md#reading-history-during-a-measurement) with the same
 lock. A busy state requires a new request. No command queues a workload.
 
+For [copied recordings](READING-A-REPORT.md#compare-copied-recordings),
+`compare --recordings` reads the two named directories directly. Like
+`verify`, it does not acquire a lock on an agent's state. Use private,
+unchanging copies outside live history. Both files in each directory must
+be regular files. A symbolic link in place of either file or the selected
+directory is refused. No import, index rebuild or local key is needed.
+
 While a run or cleanup holds the state, `status` skips the archive scan.
 It can show cached rows, including stale ones. An empty cache says nothing
 about which files exist. Check `state_busy` and `history_checked` in

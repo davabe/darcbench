@@ -417,6 +417,36 @@ drawn from them. Even for a comparable pair, run each machine at least twice,
 at different times of day. A difference between two servers means little if it
 is no larger than the difference between two runs of the same server.
 
+### Compare copied recordings
+
+Copy just `bundle.json` and `events.ndjson` from each finished run into
+separate private directories on one review machine. Keep agent keys on
+their original machines. Preserve the originals and check each file's
+transfer checksum. The copies may still identify a host. Work on an idle
+machine with enough memory for the larger recording.
+
+```bash
+# Keep the inventory check for repeated runs on one machine.
+darcbench compare --recordings ./before ./after
+
+# Only allow different inventories when comparing across machines.
+darcbench compare --recordings --scope cross-host ./server-a ./server-b --json
+```
+
+Each argument names a directory. The first is the baseline. Names are
+arbitrary and the signed run IDs must differ. The command checks both
+signatures, reads both event streams through the final notification and
+uses the same comparison rules as the local history. It reports each
+bundle digest and event count. A missing log, mismatch or unreadable input
+stops the command with exit 1 and no comparison on standard output.
+
+Exit 0 means that a comparison was produced. Check `comparability_status`
+and each metric's `change_available` before interpreting a ratio. Only
+cycle zero contributes metric pairs. A verified recording of a failed
+run can explain why a comparison is unavailable. For a separate check of
+every cycle use `verify --events events.ndjson --require-complete bundle.json`
+in each directory. Verify signer identity and executable provenance separately.
+
 ## 6. Will it last?
 
 Use `endurance` to observe the test window. **Window retention** is the part of the

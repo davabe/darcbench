@@ -388,10 +388,13 @@ pub(crate) enum Command {
     /// Ratios account for metric direction. Interpret a change only when
     /// change_available is true. Web latency also requires matching offers.
     Compare {
-        /// The run to measure against.
-        baseline: String,
-        /// The run being judged.
-        candidate: String,
+        /// Baseline run ID, or its directory with --recordings.
+        baseline: std::path::PathBuf,
+        /// Candidate run ID, or its directory with --recordings.
+        candidate: std::path::PathBuf,
+        /// Verify bundle.json and events.ndjson in each directory without opening local history.
+        #[arg(long)]
+        recordings: bool,
         /// Cross-host allows inventory differences. Other evidence checks still apply.
         #[arg(long, value_enum, default_value = "same-host")]
         scope: crate::index::ComparisonScope,
@@ -1010,6 +1013,34 @@ mod tests {
         assert_eq!(preview.duration_minutes, plan.duration_minutes);
         assert!(Cli::try_parse_from(["darcbench", "doctor", "--force"]).is_err());
         assert!(Cli::try_parse_from(["darcbench", "report", "--diagnostics", "--html"]).is_err());
+    }
+
+    #[test]
+    fn comparison_directories_are_explicit_and_keep_non_unicode_paths() {
+        use crate::index::ComparisonScope;
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let path = OsString::from_vec(b"second-\xfe".to_vec());
+        for recordings in [false, true] {
+            let args = ["darcbench", "compare", "first"]
+                .map(OsString::from)
+                .into_iter()
+                .chain([path.clone()])
+                .chain(recordings.then(|| OsString::from("--recordings")));
+            let Some(Command::Compare {
+                baseline,
+                candidate,
+                scope,
+                recordings: supplied,
+            }) = Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected compare")
+            };
+            assert_eq!(supplied, recordings);
+            assert_eq!(baseline, std::path::Path::new("first"));
+            assert_eq!(candidate.as_os_str(), path);
+            assert_eq!(scope, ComparisonScope::SameHost);
+        }
     }
 
     #[test]
