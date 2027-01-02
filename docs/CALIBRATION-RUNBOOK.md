@@ -235,7 +235,10 @@ for examples of what a small sample can miss.
 Use the same trusted executable and SHA-256 as in §3. The script checks
 the digest before each invocation of `verify --events`. It uses private
 copies of both files, a fresh home and a 64 MiB screening limit per file.
-Keep the temporary directory on approved storage.
+Keep the temporary directory on approved storage. Both receipt modes
+release the event buffer and raw bundle before building the Python
+objects. The parser uses the same verified snapshot, even if the
+source directory changes later.
 
 ```bash
 umask 077

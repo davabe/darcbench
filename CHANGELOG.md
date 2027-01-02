@@ -13,6 +13,9 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 ### Changed
 
+- Release the raw event and bundle buffers before expanding large
+  recordings in the offline cycle and calibration tools. Keep the same
+  verification, strict JSON checks and input receipts.
 - Flag reference metrics whose 5% between-host CV decision is sensitive
   to a single run. Preserve every reading and the original decision.
   Report the host count per vendor, the median of vendor medians and

@@ -34,7 +34,11 @@ def finite(text):
 
 
 def decode(data):
-    return json.loads(data.decode("utf-8"), object_pairs_hook=timing["unique"],
+    return decode_text(data.decode("utf-8"))
+
+
+def decode_text(text):
+    return json.loads(text, object_pairs_hook=timing["unique"],
                       parse_constant=finite, parse_float=finite)
 
 

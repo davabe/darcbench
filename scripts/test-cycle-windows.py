@@ -1,6 +1,7 @@
 """Offline fixtures for the Endurance window sensitivity study."""
 from contextlib import redirect_stderr, redirect_stdout
 import copy
+import gc
 import hashlib
 import io
 import json
@@ -10,6 +11,7 @@ import runpy
 import sys
 import tempfile
 import unittest
+import weakref
 from unittest.mock import patch
 
 tool = runpy.run_path(str(Path(__file__).with_name("study-cycle-windows.py")))
@@ -256,6 +258,55 @@ class WindowStudy(unittest.TestCase):
         with self.assertRaises(tool["Refusal"]), redirect_stdout(io.StringIO()) as bad:
             tool["table"](report, "cpu.mixed/unknown")
         self.assertFalse(bad.getvalue())
+
+    def test_private_recording_releases_inputs_before_json_expansion(self):
+        kit = tool["kit"]
+        replay = kit["replay"]
+
+        class Tracked(bytearray):
+            pass
+
+        def read(path, limit):
+            value = Tracked(b'{"ok":true}' if path.name == "bundle.json" else b"events")
+            live[path.name] = weakref.ref(value)
+            return value
+
+        def verify(agent, digest, files):
+            self.assertEqual(set(files), {"bundle.json", "events.ndjson"})
+            self.assertTrue(all(ref() is files[k] for k, ref in live.items()))
+            return {"verified": True}
+
+        original = json.loads
+
+        def parse(text, **options):
+            gc.collect()
+            self.assertEqual(set(live), {"bundle.json", "events.ndjson"})
+            self.assertTrue(all(ref() is None for ref in live.values()))
+            return original(text, **options)
+
+        for method in ("verify", "identify"):
+            live = {}
+            with self.subTest(method=method), patch.dict(replay, read=read, verify=verify), \
+                    patch.object(json, "loads", wraps=parse) as parser:
+                result = kit[method](Path("agent"), Path("."), HASH, 1, 1)
+                parser.assert_called_once()
+                self.assertEqual(result[:2], ({"ok": True}, {"verified": True}))
+
+    def test_private_recording_keeps_strict_utf8_and_json(self):
+        kit = tool["kit"]
+        replay = kit["replay"]
+
+        def read(path, limit):
+            return data if path.name == "bundle.json" else b"events"
+
+        bad = (b'{"a":1,"\\u0061":2}', b'{"x":NaN}', b'1e999', b'\xff',
+               b'\xef\xbb\xbf{}', '{}'.encode("utf-16"), b'{}{}')
+        for method in ("verify", "identify"):
+            for data in bad:
+                with self.subTest(method=method, data=data), \
+                        patch.dict(replay, read=read, verify=lambda *args: {}), \
+                        self.assertRaises((ValueError, replay["kit"]["Stop"])):
+                    kit[method](Path("agent"), Path("."), HASH, 1, 1)
 
     def test_snapshot_hashes_refer_to_the_verified_bytes(self):
         kit = tool["kit"]

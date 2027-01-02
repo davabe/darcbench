@@ -35,9 +35,12 @@ python3 -IB study-cycle-windows.py --agent ./darcbench \
 Python 3.10 or later uses only the standard library. The verifier runs in
 a temporary home on a copy of the two files. No benchmark starts and no
 local history is opened. The review reads up to 128 MiB for the bundle
-and 256 MiB for events. Allow space for both copies and for the decoded
-recording in memory. The verifier has 120 seconds. A refusal exits with a
-nonzero status. Check the exit status before using redirected output.
+and 256 MiB for events. Allow temporary storage for both copies. The
+reader discards the event bytes after verification and hashing. It also
+releases the raw bundle before parsing the decoded UTF-8 text. The text
+and Python objects can still need more RAM than the original files.
+The verifier has 120 seconds. A refusal exits with a nonzero status.
+Check the exit status before using redirected output.
 
 Use a completed Custom run on the Endurance schedule with
 `cpu.mixed@4.0.0`, `memory.bandwidth@4.0.0` or both. At least two cycles
