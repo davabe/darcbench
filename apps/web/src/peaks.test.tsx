@@ -40,7 +40,60 @@ function fixture() {
   return { t, peaks };
 }
 
+function longRecording() {
+  const { t, peaks } = fixture();
+  t.windows = [window(0, 511, 512, 0, 7), window(5000, 5008, 9, 0, 9)];
+  t.ticks = peaks.ticks = 521;
+  t.duration_ms = peaks.duration_ms = 5008;
+  t.longest_gap = { start_ms: 511, end_ms: 5000 };
+  peaks.external_cpu = {
+    above_pct: 3, available_ticks: 521, above_ticks: 261, total_groups: 259,
+    groups: Array.from({ length: 256 }, (_, i) => ({
+      first_tick: 2*i, last_tick: 2*i, peak_tick: 2*i, peak_pct: 7, first_ms: 2*i, last_ms: 2*i,
+      peak_ms: 2*i, peak_cycle: null, max_gap_ms: 0,
+    })),
+    unlisted_maximum: {
+      group_number: 258, group: {
+        first_tick: 514, last_tick: 516, peak_tick: 515, peak_pct: 9, first_ms: 5002, last_ms: 5004,
+        peak_ms: 5003, peak_cycle: null, max_gap_ms: 1,
+      },
+    },
+  };
+  return { t, peaks };
+}
+
 describe('detail bound to the full recording', () => {
+  it('checks the maximum against the original windows and space for skipped groups', () => {
+    const { t, peaks } = longRecording();
+    const valid = (p: Peaks) => matches(p, runId, digest, t, 3);
+    expect(valid(peaks)).toBe(true);
+    for (const edits of [
+      { group_number: 256 }, { group_number: 259 }, { group_number: 258.1 },
+      { group_number: 260 }, { group: null },
+    ]) {
+      const changed = structuredClone(peaks);
+      Object.assign(changed.external_cpu.unlisted_maximum!, edits);
+      expect(valid(changed)).toBe(false);
+    }
+    for (const edits of [
+      { peak_pct: 8.999 }, { peak_pct: 9.001 }, { peak_tick: 516, peak_ms: 5005 },
+      { peak_cycle: 0 }, { first_tick: 513 }, { last_tick: 521 }, { max_gap_ms: 0 },
+    ]) {
+      const changed = structuredClone(peaks);
+      Object.assign(changed.external_cpu.unlisted_maximum!.group, edits);
+      expect(valid(changed)).toBe(false);
+    }
+    const missing = structuredClone(peaks);
+    delete missing.external_cpu.unlisted_maximum;
+    expect(valid(missing)).toBe(false);
+    // An equal earlier reading takes priority, including a tie at the cap.
+    t.windows[0]!.cpu_external_busy_pct!.max = 9;
+    peaks.external_cpu.groups[255]!.peak_pct = 9;
+    expect(valid(peaks)).toBe(false);
+    delete peaks.external_cpu.unlisted_maximum;
+    expect(valid(peaks)).toBe(true);
+  });
+
   it('rejects a mismatched recording, count, range, time, cycle or gap', () => {
     const { t, peaks } = fixture();
     const valid = (p: Peaks) => matches(p, runId, digest, t, 3);
@@ -141,6 +194,28 @@ function submit(value = '3') {
 }
 
 describe('residual CPU query', () => {
+  it('jumps to a later maximum by its true group number without requesting more data', async () => {
+    const { t, peaks } = longRecording();
+    request.mockResolvedValueOnce(Response.json(peaks));
+    show(t);
+    submit();
+    expect(await screen.findByText(/highest reading is in group 258/)).toBeTruthy();
+    const peak = screen.getByLabelText('Peak group') as HTMLSelectElement;
+    const position = screen.getByLabelText('Time window') as HTMLInputElement;
+    expect(peak.options).toHaveLength(257);
+    expect(position.value).toBe('0');
+    fireEvent.click(screen.getByRole('button', { name: 'Highest peak' }));
+    expect(screen.getByRole('status').textContent).toContain('Group 258');
+    expect(screen.getByRole('status').textContent).toContain('3 readings from 5.002 to 5.004 s');
+    expect(peak.value).toBe('257');
+    expect(position.value).toBe('1');
+    expect(screen.queryByRole('button', { name: 'Previous peak' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'First peak' }));
+    expect(peak.value).toBe('0');
+    expect(position.value).toBe('0');
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
   it('does not read until requested and navigates to the exact peak window', async () => {
     const { t, peaks } = fixture();
     request.mockResolvedValueOnce(Response.json(peaks));
@@ -162,6 +237,8 @@ describe('residual CPU query', () => {
     fireEvent.change(screen.getByLabelText('Peak group'), { target: { value: '0' } });
     expect((screen.getByLabelText('Time window') as HTMLInputElement).value).toBe('0');
     expect(request).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Highest peak' }));
+    expect((screen.getByLabelText('Time window') as HTMLInputElement).value).toBe('1');
     fireEvent.click(screen.getByRole('button', { name: 'Hide results' }));
     expect(screen.queryByText(/available readings/)).toBeNull();
   });

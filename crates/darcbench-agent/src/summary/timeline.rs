@@ -119,6 +119,19 @@ pub(super) fn print(out: &mut impl Write, timeline: Option<&TelemetryTimeline>) 
             "{} of {} available readings in {} groups.",
             activity.above_ticks, activity.available_ticks, activity.total_groups
         )?;
+        if let Some(maximum) = &activity.unlisted_maximum {
+            let g = &maximum.group;
+            writeln!(
+                out,
+                "Highest reading {:?}% at {:.3} s in group {} (ticks {} to {}, cycle {}).",
+                g.peak_pct,
+                g.peak_ms as f64 / 1000.,
+                maximum.group_number,
+                g.first_tick,
+                g.last_tick,
+                g.peak_cycle.map_or_else(|| "-".into(), |n| n.to_string())
+            )?;
+        }
         if !activity.groups.is_empty() {
             writeln!(
                 out,

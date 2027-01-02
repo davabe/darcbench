@@ -1,6 +1,6 @@
 //! Optional detail for residual CPU activity within a checked timeline.
-//! Count observations before windowing. Retaining a bounded prefix keeps
-//! memory usage independent of the duration and number of crossings.
+//! Count observations before windowing. Keep a bounded prefix and the
+//! first group containing the highest reading, even in a long recording.
 
 use darcbench_protocol::events::TelemetryEvent;
 use serde::Serialize;
@@ -42,6 +42,28 @@ pub struct ExternalGroup {
     pub peak_cycle: Option<u32>,
 }
 
+impl ExternalGroup {
+    fn extend(&mut self, tick: usize, ms: u64, pct: f64, cycle: Option<u32>) {
+        self.max_gap_ms = self.max_gap_ms.max(ms.saturating_sub(self.last_ms));
+        self.last_ms = ms;
+        self.last_tick = tick;
+        if pct > self.peak_pct {
+            self.peak_pct = pct;
+            self.peak_ms = ms;
+            self.peak_tick = tick;
+            self.peak_cycle = cycle;
+        }
+    }
+}
+
+/// Location of the first global peak when it falls beyond the listed groups.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ExternalMaximum {
+    /// One-based position in recording order, including unlisted groups.
+    pub group_number: usize,
+    pub group: ExternalGroup,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ExternalActivity {
     pub above_pct: f64,
@@ -50,6 +72,13 @@ pub struct ExternalActivity {
     pub total_groups: usize,
     /// First 256 groups, in recorded order. Counts cover the whole log.
     pub groups: Vec<ExternalGroup>,
+    /// Present only if the first highest reading is outside `groups`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unlisted_maximum: Option<ExternalMaximum>,
+    #[serde(skip)]
+    highest_pct: f64,
+    #[serde(skip)]
+    current_tail: Option<ExternalGroup>,
     #[serde(skip)]
     active: bool,
 }
@@ -62,6 +91,9 @@ impl ExternalActivity {
             above_ticks: 0,
             total_groups: 0,
             groups: Vec::new(),
+            unlisted_maximum: None,
+            highest_pct: threshold.0,
+            current_tail: None,
             active: false,
         }
     }
@@ -84,34 +116,50 @@ impl ExternalActivity {
             return;
         }
         self.above_ticks += 1;
+        let higher = pct > self.highest_pct;
+        if higher {
+            self.highest_pct = pct;
+        }
         if !self.active {
             self.active = true;
             self.total_groups += 1;
+            let first = ExternalGroup {
+                first_tick: tick,
+                last_tick: tick,
+                first_ms: ms,
+                last_ms: ms,
+                max_gap_ms: 0,
+                peak_tick: tick,
+                peak_ms: ms,
+                peak_pct: pct,
+                peak_cycle: cycle,
+            };
             if self.total_groups <= MAX_GROUPS {
-                self.groups.push(ExternalGroup {
-                    first_tick: tick,
-                    last_tick: tick,
-                    first_ms: ms,
-                    last_ms: ms,
-                    max_gap_ms: 0,
-                    peak_tick: tick,
-                    peak_ms: ms,
-                    peak_pct: pct,
-                    peak_cycle: cycle,
-                });
+                self.groups.push(first);
+                return;
             }
+            self.current_tail = Some(first);
         } else if self.total_groups <= MAX_GROUPS {
             if let Some(group) = self.groups.last_mut() {
-                group.max_gap_ms = group.max_gap_ms.max(ms.saturating_sub(group.last_ms));
-                group.last_ms = ms;
-                group.last_tick = tick;
-                if pct > group.peak_pct {
-                    group.peak_pct = pct;
-                    group.peak_ms = ms;
-                    group.peak_tick = tick;
-                    group.peak_cycle = cycle;
-                }
+                group.extend(tick, ms, pct, cycle);
             }
+            return;
+        } else if let Some(group) = &mut self.current_tail {
+            group.extend(tick, ms, pct, cycle);
+        }
+
+        // Keep both sides of the maximum. A later group can become the
+        // highest after its first reading. Equal peaks keep the earlier one.
+        if higher
+            || self
+                .unlisted_maximum
+                .as_ref()
+                .is_some_and(|m| m.group_number == self.total_groups)
+        {
+            self.unlisted_maximum = self.current_tail.clone().map(|group| ExternalMaximum {
+                group_number: self.total_groups,
+                group,
+            });
         }
     }
 }
@@ -205,5 +253,65 @@ mod tests {
         assert_eq!(a.groups.len(), 256);
         let g = a.groups.last().unwrap();
         assert_eq!((g.first_tick, g.last_tick, g.peak_pct), (766, 767, 1.));
+        let highest = a.unlisted_maximum.as_ref().unwrap();
+        assert_eq!(highest.group_number, 257);
+        assert_eq!(highest.group.peak_tick, 770);
+        assert_eq!(highest.group.last_tick, 770);
+    }
+
+    #[test]
+    fn the_first_global_peak_keeps_its_complete_group_even_after_overflow() {
+        let mut a = ExternalActivity::new("4".parse().unwrap());
+        for tick in 0..512 {
+            let pct = if tick % 2 == 0 { 75. } else { 4. };
+            a.observe(tick, tick as u64, Some(0), &reading(pct));
+        }
+        let prefix = a.groups.clone();
+        a.observe(512, 512, None, &reading(75.));
+        assert!(a.unlisted_maximum.is_none());
+        assert!(serde_json::to_value(&a)
+            .unwrap()
+            .get("unlisted_maximum")
+            .is_none());
+
+        a.observe(513, 513, None, &reading(76.));
+        a.observe(514, 514, None, &reading(10.));
+        let mut unavailable = reading(100.);
+        unavailable.cpu_external_unavailable = true;
+        a.observe(515, 515, None, &unavailable);
+        let observed = a.unlisted_maximum.as_ref().unwrap();
+        assert_eq!(observed.group_number, 257);
+        assert_eq!(
+            (observed.group.first_tick, observed.group.last_tick),
+            (512, 514)
+        );
+
+        for (offset, (ms, pct)) in [
+            (517, 6.),
+            (520, 87.25),
+            (520, 87.25),
+            (539, 5.),
+            (540, 4.),
+            (541, 87.25),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            a.observe(516 + offset, ms, Some(1 + offset as u32), &reading(pct));
+        }
+        assert_eq!(a.groups, prefix);
+        assert_eq!(a.total_groups, 259);
+        assert_eq!(a.above_ticks, 264);
+        assert_eq!(a.available_ticks, 521);
+        let body = serde_json::to_value(&a).unwrap();
+        assert_eq!(body["unlisted_maximum"]["group_number"], 258);
+        assert_eq!(
+            body["unlisted_maximum"]["group"],
+            serde_json::json!({
+                "first_tick": 516, "last_tick": 519, "first_ms": 517, "last_ms": 539, "max_gap_ms": 19,
+                "peak_tick":517, "peak_ms":520, "peak_pct":87.25, "peak_cycle":2
+            })
+        );
+        assert_eq!(body.as_object().unwrap().len(), 6);
     }
 }

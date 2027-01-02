@@ -26,7 +26,15 @@ export interface Peaks {
     above_ticks: number;
     total_groups: number;
     groups: PeakGroup[];
+    unlisted_maximum?: { group_number: number; group: PeakGroup };
   };
+}
+
+// The extra group keeps its real position. The gap between the prefix
+// and that group can contain thousands of other groups.
+export function highestIndex(data: Peaks['external_cpu']) {
+  if (data.unlisted_maximum) return data.unlisted_maximum.group_number - 1;
+  return data.groups.reduce((best, g, i, all) => g.peak_pct > all[best]!.peak_pct ? i : best, 0);
 }
 
 const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
@@ -42,20 +50,29 @@ export function matches(data: Peaks, runId: string, digest: string, t: Timeline,
   if (data?.schema !== 'darcbench.peaks/1' || data.run_id !== runId || data.bundle_digest !== digest
     || data.ticks !== t.ticks || data.duration_ms !== t.duration_ms
     || !Number.isFinite(above) || above < 0 || above > 100 || data.external_cpu?.above_pct !== above) return false;
-  const { available_ticks, above_ticks, total_groups, groups } = data.external_cpu;
+  const { available_ticks, above_ticks, total_groups, groups, unlisted_maximum: extra } = data.external_cpu;
   if (!count(available_ticks) || !count(above_ticks) || !count(total_groups)
     || above_ticks > available_ticks || total_groups > Math.min(above_ticks, t.ticks - above_ticks + 1)
     || !Array.isArray(groups) || groups.length !== Math.min(total_groups, 256)) return false;
+
+  if (extra !== undefined && (!extra || !extra.group || !count(extra.group_number)
+    || extra.group_number <= groups.length || extra.group_number > total_groups)) return false;
 
   let offset = 0;
   let available = 0;
   let lower = 0;
   let upper = 0;
-  const windows = t.windows.map(w => {
+  let maximum = above;
+  let peakWindow = -1;
+  const windows = t.windows.map((w, i) => {
     const start = offset;
     offset += w.ticks;
     const range = w.cpu_external_busy_pct;
     available += range?.n ?? 0;
+    if (range && range.max > maximum) {
+      maximum = range.max;
+      peakWindow = i;
+    }
     const minHits = range && range.max > above ? (range.min > above ? range.n : 1) : 0;
     const maxHits = range && range.max > above ? (range.min > above ? range.n : range.n - 1) : 0;
     lower += minHits;
@@ -76,7 +93,7 @@ export function matches(data: Peaks, runId: string, digest: string, t: Timeline,
   let time = 0;
   let shown = 0;
   const gap = t.longest_gap ? t.longest_gap.end_ms - t.longest_gap.start_ms : 0;
-  for (const g of groups) {
+  for (const g of extra ? [...groups, extra.group] : groups) {
     if (!g || !locate(g.first_tick, g.first_ms) || !locate(g.last_tick, g.last_ms)
       || g.first_tick <= last + 1 || g.first_tick > g.peak_tick || g.peak_tick > g.last_tick
       || g.first_ms < time || g.first_ms > g.peak_ms || g.peak_ms > g.last_ms) return false;
@@ -103,15 +120,30 @@ export function matches(data: Peaks, runId: string, digest: string, t: Timeline,
     last = g.last_tick;
     time = g.last_ms;
   }
+  if (!groups.length) return above_ticks === 0 && peakWindow < 0;
+  const prefixEnd = groups[groups.length - 1]!.last_tick;
   const omitted = total_groups - groups.length;
+  const first = extra?.group ?? groups[highestIndex(data.external_cpu)]!;
+  if (first.peak_pct !== maximum || windowAt(t, first.peak_ms) !== peakWindow) return false;
+
+  // An unlisted maximum must beat even the earliest tied reading in
+  // the visible prefix. Each skipped group needs a hit and a separator.
+  const before = extra ? extra.group_number - groups.length - 1 : omitted;
+  const after = extra ? total_groups - extra.group_number : 0;
+  if (extra && groups.some(g => g.peak_pct >= first.peak_pct)) return false;
+  const between = (extra ? first.first_tick - 1 : t.ticks) - prefixEnd - 1;
+  const tail = t.ticks - last - 1;
+  if (between < 2 * before || tail < 2 * after) return false;
+  const room = (before ? between - before : 0) + (after ? tail - after : 0);
+  if (above_ticks - shown < before + after || above_ticks - shown > room) return false;
+
   for (const win of windows) {
     if (win.hits > win.maxHits) return false;
-    if (omitted === 0 || win.end <= last + 1) {
-      if (win.hits < win.minHits || (win.minHits > 0 && win.peak < win.range!.max)) return false;
-    }
+    const covered = before + after === 0 || win.end <= prefixEnd + 1
+      || (extra && ((!before && win.end <= first.last_tick + 1) || (!after && win.start >= first.first_tick - 1)));
+    if (covered && (win.hits < win.minHits || (win.minHits > 0 && win.peak < win.range!.max))) return false;
   }
-  if (omitted === 0) return above_ticks === shown;
-  return above_ticks >= shown + omitted && above_ticks - shown + omitted <= t.ticks - last - 1;
+  return true;
 }
 
 export function readPeaks(runId: string, digest: string, t: Timeline, above: number, signal: AbortSignal) {

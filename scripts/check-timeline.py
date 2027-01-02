@@ -49,18 +49,28 @@ def external_activity(ticks, assigned, threshold):
     starts = [i for i in hits if available.get(i - 1, 0.0) <= threshold]
     ends = [i for i in hits if available.get(i + 1, 0.0) <= threshold]
     assert len(starts) == len(ends)
-    groups = []
-    for start, end in zip(starts[:256], ends[:256]):
+
+    def group(start, end):
         peak = max(range(start, end + 1), key=available.get)
         times = [t["mono_ms"] for t in ticks[start:end + 1]]
-        groups.append(dict(
+        return dict(
             first_tick=start, last_tick=end, first_ms=times[0], last_ms=times[-1],
             max_gap_ms=max((b - a for a, b in zip(times, times[1:])), default=0),
             peak_tick=peak, peak_ms=ticks[peak]["mono_ms"], peak_pct=available[peak],
             peak_cycle=assigned.get(peak),
-        ))
-    return dict(above_pct=threshold, available_ticks=len(available), above_ticks=len(hits),
-                total_groups=len(starts), groups=groups)
+        )
+
+    groups = [group(start, end) for start, end in zip(starts[:256], ends[:256])]
+    result = dict(above_pct=threshold, available_ticks=len(available), above_ticks=len(hits),
+                  total_groups=len(starts), groups=groups)
+    if len(starts) > len(groups):
+        highest = max(hits, key=available.get)
+        position = bisect_left(ends, highest)
+        if position >= len(groups):
+            result["unlisted_maximum"] = dict(
+                group_number=position + 1, group=group(starts[position], ends[position])
+            )
+    return result
 
 
 def check_timeline(directory: Path, view: dict, external_above=None) -> None:

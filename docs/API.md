@@ -500,8 +500,11 @@ The JSON response includes `schema` (`darcbench.peaks/1`), `run_id`,
 `bundle_digest`, `ticks`, `duration_ms` and the same bounded
 [`external_cpu` object](DATA-MODEL.md) as
 `report --timeline --external-above PCT --json`. Counts cover the entire
-recording. At most the first 256 groups appear. Adjacent readings can
-span gaps, and a time match cannot identify the source of activity.
+recording. The list contains at most 256 groups in recording order.
+When the highest reading first appears in a later group, the optional
+`unlisted_maximum` field identifies that group separately. Adjacent
+readings can span gaps, and a time match cannot identify the source
+of activity.
 
 An invalid digest or threshold gives `400 invalid_peaks`. Repeated
 or unexpected parameters also give 400. Reopen the review after

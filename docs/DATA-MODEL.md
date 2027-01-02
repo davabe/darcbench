@@ -622,7 +622,15 @@ where both host and residual CPU are available. `above_ticks` counts the
 subset strictly above the threshold. Missing values, equal readings
 and readings below the threshold end a group. `total_groups` counts all
 such groups. The `groups` array retains the first 256 in recorded order.
-Use `total_groups - len(groups)` to count omitted groups.
+Use `total_groups - len(groups)` to count groups outside that array.
+
+If the first occurrence of the highest reading in the entire recording
+falls after those 256 groups, `unlisted_maximum` gives its one-based
+`group_number` and the complete `group` with the fields below. This group
+already contributes to the totals. The field is absent if the highest
+reading appears in the list or no reading exceeds the threshold. Equal
+maxima always select the earliest tick. Older agents may omit the field
+even when a later group contains the highest reading.
 
 Each group reports inclusive, zero-based telemetry indices `first_tick`
 and `last_tick`, their emission times `first_ms` and `last_ms` since the

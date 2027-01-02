@@ -24,7 +24,7 @@ mod telemetry;
 mod timeline;
 #[cfg(test)]
 use crate::TelemetrySummary;
-pub use external::{ExternalActivity, ExternalGroup, ExternalThreshold};
+pub use external::{ExternalActivity, ExternalGroup, ExternalMaximum, ExternalThreshold};
 pub use replay::{prepare_replay, PreparedReplay};
 pub use tail::RecordingTail;
 #[cfg(test)]

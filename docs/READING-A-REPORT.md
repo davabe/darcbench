@@ -246,9 +246,15 @@ reading or one at or below the threshold ends it.
 A dashed line marks a threshold inside the plotted range.
 The dashboard jumps to the first group's peak. Use **Next peak** or the
 group selector to move between windows. A group can cross a window
-boundary. Counts include the full log even when only the first 256
-groups are shown. A gap has no measurements, and even a precise time
-match cannot identify a particular process.
+boundary.
+
+**Highest peak** jumps to the first occurrence of the highest reading
+in the whole recording. The list keeps the first 256 groups. If the
+highest reading first appears later, the dashboard also shows that
+group with its original number. Choose **First peak** to return.
+The terminal identifies this later maximum above the table. Counts
+always include all groups. A gap has no measurements, and even a
+precise time match cannot identify a particular process.
 
 CPU percentages describe counter deltas that can span several intervals.
 A temperature dip and a throughput change in one window do not establish

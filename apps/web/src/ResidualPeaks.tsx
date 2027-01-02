@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { formatMeasurements } from './format';
-import { readPeaks, windowAt, type Peaks } from './peaks';
+import { highestIndex, readPeaks, windowAt, type Peaks } from './peaks';
 import type { Projection } from './projection';
 import type { Timeline } from './timeline';
 
@@ -49,9 +49,14 @@ export function ResidualPeaks({ runId, digest, timeline, index, seek, mark }: Pr
   }
 
   const data = result?.state === 'ready' ? result.data.external_cpu : null;
-  const group = data?.groups[cursor];
+  const extra = data?.unlisted_maximum;
+  const highest = data?.groups.length ? highestIndex(data) : 0;
+  function at(position: number) {
+    return extra && extra.group_number === position + 1 ? extra.group : data?.groups[position];
+  }
+  const group = at(cursor);
   function move(to: number) {
-    const next = data?.groups[to];
+    const next = at(to);
     if (!next) return;
     setCursor(to);
     seek(windowAt(timeline, next.peak_ms));
@@ -82,6 +87,7 @@ export function ResidualPeaks({ runId, digest, timeline, index, seek, mark }: Pr
           {data.above_ticks.toLocaleString()} of {data.available_ticks.toLocaleString()} available readings above {data.above_pct}% ·{' '}
           {data.total_groups.toLocaleString()} {data.total_groups === 1 ? 'group' : 'groups'}.
           {data.total_groups > data.groups.length && ' Showing the first 256 groups.'}
+          {extra && <> The highest reading is in group {extra.group_number}.</>}
         </p>}
         {data && group && <p>
           <strong>Group {cursor + 1} · Peak {formatMeasurements(data.above_pct, group.peak_pct)[1]}%
@@ -96,12 +102,17 @@ export function ResidualPeaks({ runId, digest, timeline, index, seek, mark }: Pr
       </div>
       {data && group && <div className="controls">
         {data.groups.length > 1 && <>
-          <button disabled={cursor === 0} onClick={() => move(cursor - 1)}>Previous peak</button>
+          <button onClick={() => move(highest)}>Highest peak</button>
+          {cursor >= data.groups.length
+            ? <button onClick={() => move(0)}>First peak</button>
+            : <button disabled={cursor === 0} onClick={() => move(cursor - 1)}>Previous peak</button>}
           <select aria-label="Peak group" value={cursor} onChange={e => move(Number(e.target.value))}>
             {data.groups.map((g, i) =>
               <option key={g.first_tick} value={i}>{i + 1} · {g.peak_ms / 1000} s</option>)}
+            {extra && <option value={highest}>{extra.group_number} · {extra.group.peak_ms / 1000} s (highest)</option>}
           </select>
-          <button disabled={cursor === data.groups.length - 1} onClick={() => move(cursor + 1)}>Next peak</button>
+          {cursor < data.groups.length &&
+            <button disabled={cursor === data.groups.length - 1} onClick={() => move(cursor + 1)}>Next peak</button>}
         </>}
         {index !== windowAt(timeline, group.peak_ms) && <button onClick={() => move(cursor)}>Show peak window</button>}
       </div>}

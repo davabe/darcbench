@@ -16,6 +16,8 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Look up residual CPU peaks in a saved dashboard timeline. Enter a
   threshold to find the matching groups and jump to their time windows.
   The agent checks the complete recording against the open review.
+  Both the dashboard and the terminal identify the highest reading
+  even when it occurs after the first 256 groups.
 - Reduce temporary allocations when sampling Linux CPU, thermal, cgroup
   and software RAID state. Read live values on each check and handle
   long records and split lines without truncation.
