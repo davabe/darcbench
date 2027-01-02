@@ -38,6 +38,9 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       initial dispersion alongside the final statistics.
 - [ ] Validate the sampling policy on repeated physical hosts. Extending
       I/O workloads would require separate disk, traffic and runtime budgets.
+      [Adjacent cycle windows](experiments/2027-01-02-cycle-windows.md)
+      test sensitivity within a single CPU or RAM recording. Independent
+      runs on multiple physical hosts are still needed.
 - [ ] Validate alternate working-set rules against measured cache and
       NUMA topology. The current memory plan already records eligible
       cache domains and flags limited coverage. Check both the serial

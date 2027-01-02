@@ -171,6 +171,7 @@ bundle remains a claim by its signer. See [public results](PUBLIC-RESULTS.md).
 
 The Linux archives include `field-study.py`, `verify-field-study.py`,
 `study-field-timing.py`, `check-reference.py`, `FIELD-STUDY.md`,
+`study-cycle-windows.py`, its shared reader `recording.py`, `CYCLE-WINDOWS.md`,
 `COMPONENTS.cdx.json`, `THIRD-PARTY-NOTICES.txt` and
 `RUST-COPYRIGHT.html`. The [inventory generator](../scripts/third-party.py)
 produces a [CycloneDX 1.6](https://cyclonedx.org/docs/1.6/json/) list of

@@ -447,6 +447,18 @@ run can explain why a comparison is unavailable. For a separate check of
 every cycle use `verify --events events.ndjson --require-complete bundle.json`
 in each directory. Verify signer identity and executable provenance separately.
 
+Two completed Quick recordings can have comparable measurements even when
+the global verdict is Partial because Quick omits Web and Network. Conversely,
+a Custom run has no standard comparison contract. On a cycling plan, metric
+pairs describe the opening cycle while totals describe the last complete
+cycle. These restrictions also apply with `--scope cross-host`.
+
+To see how much measurements move within one CPU or RAM recording, use the
+[cycle window study](experiments/2027-01-02-cycle-windows.md). It checks
+the signed bundle and event log and reports counts for several window sizes.
+A change between adjacent windows does not predict repeatability after
+restarting the benchmark.
+
 ## 6. Will it last?
 
 Use `endurance` to observe the test window. **Window retention** is the part of the

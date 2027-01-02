@@ -1181,6 +1181,23 @@ output even for one pass. The [admission experiment](experiments/2026-12-15-endu
 tests the boundary at seven capacities. The profile's logical workload
 write allowance excludes state, logs and report files.
 
+For Endurance, a faster cycle can leave **less** headroom at the same
+elapsed time. More completed cycles mean more retained measurements.
+Treat the preflight peak as a plan. The [cycle
+check](../crates/darcbench-agent/src/evidence_cost.rs) counts completed
+passes and elapsed seconds separately, then budgets for one more pass.
+It adds space for any excess event bytes already logged and tests the
+projected peak against 60% of the initial available memory.
+
+The live check uses current available memory. It charges new evidence
+and the larger of the work buffers and the space to finish, including
+expanding earlier calibration traces. These phases run sequentially.
+It also checks the RAM module's 25% limit after allowing for evidence
+growth, and checks inodes and free space for the results. A recording
+can therefore end before the target even when the last RSS sample was
+below the preflight estimate. Inspect the recorded stop reason before
+making a shorter plan. A sampled RSS value alone cannot explain a stop.
+
 **External traffic.** One network invocation shares a 512 MiB ceiling for
 decrypted HTTP response bytes read by the application across preparation,
 warm-ups, measurement and failures. Each read reserves bytes and returns

@@ -13,34 +13,20 @@ from statistics import mean, median, stdev
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-replay = runpy.run_path(str(Path(__file__).with_name("verify-field-study.py")))
+recording = runpy.run_path(str(Path(__file__).with_name("recording.py")))
+replay = recording["replay"]
+verify = recording["verify"]
+Refusal, require = recording["Refusal"], recording["require"]
 reference = runpy.run_path(str(Path(__file__).with_name("check-reference.py")))
 EVIDENCE_ERRORS = (
     replay["kit"]["Stop"], ValueError, ArithmeticError, TypeError, AttributeError,
     KeyError, IndexError, OSError, RuntimeError, subprocess.SubprocessError,
 )
 REST = 30 * 60 * replay["SECOND"]
-VERSION = "0.3.0-rc.3"
-MODEL = "dbs/0.3.0-dev"
-VALIDATOR = "dbv/0.5.0"
+VERSION, MODEL = recording["VERSION"], recording["MODEL"]
+VALIDATOR, GAPS = recording["VALIDATOR"], recording["GAPS"]
 LIMIT = 0.05
 REPEATS = 10
-GAPS = """
-unknown_contract_modules missing_comparability_records changed_comparability_modules
-cpu_allocation_gaps system_inventory_gaps unresolved_storage_targets
-undersampled_storage_tails unresolved_storage_tails unresolved_cache_latencies
-unresolved_network_paths empty_web_capacity_windows unresolved_web_latencies
-incomplete_modules unattempted_modules
-""".split()
-
-
-class Refusal(ValueError):
-    """Fixed diagnostics that can be shown without exposing private paths or data."""
-
-
-def require(condition, reason):
-    if not condition:
-        raise Refusal(reason)
 
 
 def eligibility(hosts, vendors):
@@ -82,15 +68,6 @@ def manifest(path):
             hosts.setdefault(host, []).append(folder)
     eligibility(hosts, vendors)
     return hosts, vendors
-
-
-def verify(agent, folder, sha256, bundle_mib=64, events_mib=64):
-    files = {
-        "bundle.json": replay["read"](folder / "bundle.json", bundle_mib * replay["MIB"]),
-        "events.ndjson": replay["read"](folder / "events.ndjson", events_mib * replay["MIB"]),
-    }
-    result = replay["verify"](agent, sha256, files)
-    return replay["decode"](files["bundle.json"]), result
 
 
 def measurements(bundle, checked, sha256, versions, catalog, points):

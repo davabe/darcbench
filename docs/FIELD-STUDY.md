@@ -23,6 +23,13 @@ The separate `check-reference.py` tool in the package screens a redacted
 inspection for the much narrower DARC-REF-1 campaign. A dedicated physical
 host outside that specification can still contribute to this field study.
 
+To review one existing Custom Endurance recording, run
+`python3 -IB study-cycle-windows.py --help` inside the extracted package.
+Keep all the Python files together. See `CYCLE-WINDOWS.md` in the
+package for the inputs, verification steps and limits. This check
+uses consecutive cycles within one recording. The five separate
+attempts below answer a different question.
+
 ## Candidate boundaries
 
 0.3.0-rc.1 requires package, die or CPU thermal-zone telemetry. 0.3.0-rc.2

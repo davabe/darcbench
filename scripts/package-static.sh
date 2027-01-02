@@ -46,8 +46,9 @@ else
 fi
 (cd "$out/$name" && sha256sum "${notices[@]}") | cmp - "$root/distribution/$target.sha256"
 install -m 0644 "$root"/{LICENSE,README.md,CHANGELOG.md} "$out/$name/"
-install -m 0644 "$root/scripts/"{field-study,verify-field-study,study-field-timing,check-reference}.py \
+install -m 0644 "$root/scripts/"{field-study,verify-field-study,study-field-timing,check-reference,recording,study-cycle-windows}.py \
     "$root/docs/FIELD-STUDY.md" "$out/$name/"
+install -m 0644 "$root/docs/experiments/2027-01-02-cycle-windows.md" "$out/$name/CYCLE-WINDOWS.md"
 mtime="$(git -C "$root" log -1 --format=%ct)"
 tar --format=ustar --sort=name --mtime="@$mtime" --owner=0 --group=0 --numeric-owner \
     -C "$out" -cf - "$name" | gzip -n -9 > "$out/$name.tar.gz"

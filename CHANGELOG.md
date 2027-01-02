@@ -16,6 +16,11 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Compare two copied recordings with `compare --recordings`. Check both
   signed bundles and event logs without installing them in local history.
   Keep the default inventory check unless `--scope cross-host` is explicit.
+- Check variation between windows of one verified Custom Endurance
+  recording. The [offline study](docs/experiments/2027-01-02-cycle-windows.md)
+  keeps warm-ups out of the measurements and counts unused cycles.
+  In both Linux packages, the summary suggests a metric to inspect with
+  `--table --metric`. The JSON includes digests of the verified input bytes.
 - Reduce the memory needed to record and reopen long runs by sharing
   unchanged settings across cycles. Read large compact JSON exports
   one module at a time, including files redirected from the CLI.
