@@ -384,7 +384,9 @@ pub fn attach_comparability_records(
     declared: &dyn Fn(&darcbench_protocol::ModuleId) -> Vec<String>,
 ) -> Vec<String> {
     let mut missing = Vec::new();
-    for module in modules {
+    for index in 0..modules.len() {
+        let (earlier, rest) = modules.split_at_mut(index);
+        let module = &mut rest[0];
         if module.metrics.is_empty() {
             continue;
         }
@@ -415,6 +417,9 @@ pub fn attach_comparability_records(
                     module
                         .context
                         .insert(COMPARABILITY_CONTEXT_KEY.to_string(), value);
+                    // Compute each record independently before reusing any
+                    // equal settings from the previous cycle.
+                    module.share_repeated_context(earlier);
                 }
                 Err(_) => missing.push(format!("{}/fingerprint", module.module.id)),
             },
@@ -776,6 +781,7 @@ pub struct Bundle {
     /// a bundle written for sharing has identifying fields already removed.
     pub environment: Inventory,
     /// Raw, immutable evidence.
+    #[serde(deserialize_with = "crate::input::read_modules")]
     pub modules: Vec<darcbench_protocol::ModuleResult>,
     /// Derived. Always recomputable from `modules` + the named scoring model.
     pub scores: ScoreCard,
@@ -1391,6 +1397,83 @@ mod comparability_tests {
         assert_eq!(a.fingerprint, b.fingerprint);
         assert_ne!(a.fingerprint, c.fingerprint);
         assert_eq!(a.facts["module.version"], serde_json::json!(1));
+    }
+
+    #[test]
+    fn repeated_records_resolve_every_fact_before_sharing() {
+        use serde_json::json;
+        let meta = BundleMeta::new("0.1.0");
+        let env = json!({});
+        let mut modules: Vec<_> = [8, 8, 16, 16]
+            .into_iter()
+            .enumerate()
+            .map(|(cycle, n)| {
+                let mut m = measured_module(json!({"threads": n}), "1.1.0");
+                m.module.id = ModuleId::new("unit.settings").unwrap();
+                m.cycle = cycle as u32;
+                m
+            })
+            .collect();
+        let keys = |_: &ModuleId| vec!["threads".into()];
+        let mut independent = modules.clone();
+        for m in &mut independent {
+            assert!(
+                attach_comparability_records(std::slice::from_mut(m), &meta, &env, &keys)
+                    .is_empty()
+            );
+        }
+        assert!(attach_comparability_records(&mut modules, &meta, &env, &keys).is_empty());
+        assert_eq!(
+            serde_json::to_vec(&modules).unwrap(),
+            serde_json::to_vec(&independent).unwrap()
+        );
+
+        let shared = |i: usize, j: usize| {
+            std::ptr::eq(
+                &modules[i].context[COMPARABILITY_CONTEXT_KEY],
+                &modules[j].context[COMPARABILITY_CONTEXT_KEY],
+            )
+        };
+        assert!(shared(0, 1) && !shared(1, 2) && shared(2, 3));
+        for m in &modules {
+            let record = bound_comparability_record(m, &meta, &env).unwrap().unwrap();
+            assert_eq!(record.facts["threads"], m.context["threads"]);
+        }
+        modules[0].context["threads"] = json!(1);
+        modules[2].context[COMPARABILITY_CONTEXT_KEY]["facts"]["threads"] = json!(1);
+        for i in [0, 2] {
+            assert!(matches!(
+                bound_comparability_record(&modules[i], &meta, &env),
+                Err(ComparabilityRecordError::FingerprintMismatch)
+            ));
+            assert!(bound_comparability_record(&modules[i + 1], &meta, &env)
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn context_sharing_has_a_bounded_lookback_even_for_unchecked_input() {
+        use serde_json::json;
+        for width in [1, 16, 17, 32] {
+            let row = module(json!({"settings": [1,2]}));
+            let mut previous = vec![row.clone(); width];
+            for m in &mut previous[1..] {
+                m.module.version = "other".to_string();
+            }
+            let mut current = row.clone();
+            current.cycle = 1;
+            current.share_repeated_context(&mut previous);
+            assert_eq!(
+                std::ptr::eq(
+                    &previous[0].context["settings"],
+                    &current.context["settings"]
+                ),
+                width <= 16
+            );
+            assert_eq!(current.context, row.context);
+            assert_eq!(previous[0], row);
+        }
     }
 
     #[test]

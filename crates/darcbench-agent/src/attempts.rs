@@ -16,13 +16,14 @@ impl Attempts {
         self.ordered.push(result);
     }
 
-    pub(crate) fn completed(&mut self, result: ModuleResult, cycling: bool) -> ModuleResult {
+    pub(crate) fn completed(&mut self, mut result: ModuleResult, cycling: bool) -> ModuleResult {
         if cycling
             && matches!(
                 result.module.id.as_str(),
                 cpu_mixed::MODULE_ID | memory_bandwidth::MODULE_ID
             )
         {
+            result.share_repeated_context(&mut self.ordered);
             if let Some((metrics, batches)) = result.context.calibration_size() {
                 // One KiB per timer object and per metric, including the root.
                 let objects = 1_u64
@@ -201,5 +202,46 @@ mod tests {
             assert_eq!(history.scoring_view(), std::slice::from_ref(&original));
             assert_eq!(history.into_results(), vec![original]);
         }
+    }
+
+    #[test]
+    fn repeated_plans_share_storage_only_across_adjacent_matching_results() {
+        let mut history = Attempts::default();
+        let next = |id, cycle| {
+            let mut item = attempt(
+                id,
+                cycle,
+                json!({"k":[{"iterations":1,"elapsed_ms":[-0.0]}]}),
+            );
+            item.context
+                .insert("plan".into(), json!({"bytes": 8192, "nodes": [0,1]}));
+            item
+        };
+        let mut original = Vec::new();
+        for index in [0, 1, 2, 4, 5, 6] {
+            for id in [cpu_mixed::MODULE_ID, memory_bandwidth::MODULE_ID] {
+                let mut result = next(id, index);
+                if index == 5 {
+                    result.module.version = "different".into();
+                }
+                original.push(result.clone());
+                let mut event = history.completed(result, true);
+                event.context["plan"]["bytes"] = json!(0);
+            }
+        }
+        let rows = history.scoring_view();
+        let shared =
+            |a: usize, b: usize| std::ptr::eq(&rows[a].context["plan"], &rows[b].context["plan"]);
+        assert!(shared(0, 2) && shared(0, 4) && shared(1, 5));
+        assert!(!shared(0, 1) && !shared(4, 6) && !shared(6, 8) && !shared(8, 10));
+        assert_eq!(history.restore_bytes(), 12 * 3 * 1024);
+        assert_eq!(
+            serde_json::to_vec(rows).unwrap(),
+            serde_json::to_vec(&original).unwrap()
+        );
+        assert_eq!(
+            darcbench_report::canonical_json(&rows).unwrap(),
+            darcbench_report::canonical_json(&original).unwrap()
+        );
     }
 }

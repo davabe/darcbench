@@ -162,6 +162,26 @@ pub struct ModuleResult {
 }
 
 impl ModuleResult {
+    /// Share identical nested settings with this module in the previous
+    /// cycle. Mutating either result leaves the other one untouched.
+    ///
+    /// Look back at most 16 attempts, enough for the standard module sets.
+    /// A wider plan or a missing predecessor only loses a chance to reuse
+    /// storage. Never infer an execution order or trust a saved cycle index.
+    pub fn share_repeated_context(&mut self, history: &mut [Self]) {
+        let Some(previous) = self.cycle.checked_sub(1) else {
+            return;
+        };
+        if let Some(prior) = history
+            .iter_mut()
+            .rev()
+            .take(16)
+            .find(|m| m.cycle == previous && m.module == self.module)
+        {
+            self.context.share_unchanged(&mut prior.context);
+        }
+    }
+
     pub fn metric(&self, key: &str) -> Option<&Metric> {
         self.metrics.iter().find(|m| m.key == key)
     }

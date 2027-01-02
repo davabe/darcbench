@@ -12,7 +12,8 @@ const PROBES: &str = "calibration_probes";
 
 /// A module's JSON object, including any unknown fields.
 ///
-/// Clones share immutable calibration data. Reading individual traces and
+/// Clones share immutable calibration data and any fields deduplicated by
+/// [`crate::ModuleResult::share_repeated_context`]. Reading individual traces and
 /// serializing the object leave the full JSON tree unallocated. Accessing
 /// the entire timer table through [`Self::get`] builds it on demand.
 /// Indexing a missing key panics, as with [`serde_json::Map`].
@@ -35,6 +36,8 @@ pub struct ModuleContext(BTreeMap<String, Field>);
 #[derive(Debug, Clone)]
 enum Field {
     Plain(Value),
+    // Repeated nested settings stay immutable until the first write.
+    Shared(Arc<Value>),
     Compact(Arc<Probes>),
 }
 
@@ -46,15 +49,46 @@ impl<'de> Deserialize<'de> for ModuleContext {
 
 #[derive(Debug)]
 struct Probes {
-    data: BTreeMap<String, Vec<Batch>>,
+    // Completed traces cannot grow, including on a clone.
+    data: BTreeMap<String, Box<[Batch]>>,
     expanded: OnceLock<Value>,
 }
 
 // Keep the alphabetical order, and retain the original JSON Number variant.
 #[derive(Debug, PartialEq, Serialize)]
 struct Batch {
-    elapsed_ms: Box<[Number]>,
+    elapsed_ms: Elapsed,
     iterations: u64,
+}
+
+// Early probes usually record one floating-point time. Keep its bits
+// inline without converting a signed or unsigned integer to a float.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+enum Elapsed {
+    One([f64; 1]),
+    Exact(Box<[Number]>),
+}
+
+impl Elapsed {
+    fn parse(values: &[Value]) -> Option<Self> {
+        if values.len() == 1 && values[0].is_f64() {
+            return Some(Self::One([values[0].as_f64()?]));
+        }
+        Some(Self::Exact(
+            values
+                .iter()
+                .map(|n| n.as_number().cloned())
+                .collect::<Option<_>>()?,
+        ))
+    }
+
+    fn values(&self) -> Vec<Value> {
+        match self {
+            Self::One([time]) => vec![Value::from(*time)],
+            Self::Exact(xs) => xs.iter().cloned().map(Value::Number).collect(),
+        }
+    }
 }
 
 impl Batch {
@@ -65,10 +99,7 @@ impl Batch {
             return None;
         }
         Some(Self {
-            elapsed_ms: elapsed
-                .iter()
-                .map(|n| n.as_number().cloned())
-                .collect::<Option<_>>()?,
+            elapsed_ms: Elapsed::parse(elapsed)?,
             iterations: batch.get("iterations")?.as_u64()?,
         })
     }
@@ -76,10 +107,7 @@ impl Batch {
     fn value(&self) -> Value {
         Value::Object(
             [
-                (
-                    "elapsed_ms".into(),
-                    Value::Array(self.elapsed_ms.iter().cloned().map(Value::Number).collect()),
-                ),
+                ("elapsed_ms".into(), Value::Array(self.elapsed_ms.values())),
                 ("iterations".into(), Value::from(self.iterations)),
             ]
             .into_iter()
@@ -130,6 +158,26 @@ impl Probes {
     }
 }
 
+// Value equality alone would collapse -0.0 and 0.0. Keep object order
+// and compare floating point bits as well as the original number variant.
+fn same_tree(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(i, j)| same_tree(i, j))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y)
+                    .all(|((k, i), (l, j))| k == l && same_tree(i, j))
+        }
+        (Value::Number(x), Value::Number(y)) => {
+            x == y && x.as_f64().map(f64::to_bits) == y.as_f64().map(f64::to_bits)
+        }
+        _ => a == b,
+    }
+}
+
 impl Field {
     fn new(key: &str, value: Value) -> Self {
         if key == PROBES {
@@ -142,6 +190,7 @@ impl Field {
 
     fn get(&self) -> &Value {
         match self {
+            Self::Shared(v) => v.as_ref(),
             Self::Plain(v) => v,
             Self::Compact(p) => p.expanded.get_or_init(|| p.expand()),
         }
@@ -150,11 +199,15 @@ impl Field {
     fn into_value(self) -> Value {
         match self {
             Self::Plain(v) => v,
+            Self::Shared(v) => Arc::unwrap_or_clone(v),
             Self::Compact(mut p) => Probes::detach(&mut p),
         }
     }
 
     fn get_mut(&mut self) -> &mut Value {
+        if let Self::Shared(value) = self {
+            return Arc::make_mut(value);
+        }
         if let Self::Compact(probes) = self {
             *self = Self::Plain(Probes::detach(probes));
         }
@@ -175,6 +228,7 @@ impl PartialEq for Field {
 impl Serialize for Field {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
+            Self::Shared(v) => v.as_ref().serialize(s),
             Self::Plain(v) => v.serialize(s),
             Self::Compact(p) => p.data.serialize(s),
         }
@@ -187,11 +241,38 @@ impl ModuleContext {
         Self::default()
     }
 
+    /// Let identical arrays and objects share storage across two results.
+    /// Reads, edits and serialization preserve the values in both contexts.
+    /// Calibration traces keep their own representation.
+    pub(crate) fn share_unchanged(&mut self, previous: &mut Self) {
+        for (key, field) in &mut self.0 {
+            let Field::Plain(current) = field else {
+                continue;
+            };
+            if key == PROBES || !matches!(current, Value::Object(_) | Value::Array(_)) {
+                continue;
+            }
+            let Some(old) = previous.0.get_mut(key) else {
+                continue;
+            };
+            let existing = match old {
+                Field::Plain(raw) if same_tree(raw, current) => {
+                    let shared = Arc::new(raw.take());
+                    *old = Field::Shared(Arc::clone(&shared));
+                    shared
+                }
+                Field::Shared(shared) if same_tree(shared, current) => Arc::clone(shared),
+                _ => continue,
+            };
+            *field = Field::Shared(existing);
+        }
+    }
+
     /// Number of traces and total timer records kept in typed form.
     /// Allows conservative headroom for a complete expansion.
     pub fn calibration_size(&self) -> Option<(usize, usize)> {
         if let Field::Compact(p) = self.0.get(PROBES)? {
-            Some((p.data.len(), p.data.values().map(Vec::len).sum()))
+            Some((p.data.len(), p.data.values().map(|v| v.len()).sum()))
         } else {
             None
         }
@@ -201,7 +282,7 @@ impl ModuleContext {
     pub fn calibration_len(&self) -> Option<usize> {
         match self.0.get(PROBES)? {
             Field::Compact(p) => Some(p.data.len()),
-            Field::Plain(v) => Some(v.as_object()?.len()),
+            field => Some(field.get().as_object()?.len()),
         }
     }
 
@@ -209,7 +290,7 @@ impl ModuleContext {
     pub fn calibration_trace(&self, key: &str) -> Option<Cow<'_, Value>> {
         match self.0.get(PROBES)? {
             Field::Compact(p) => Some(Cow::Owned(Probes::trace(p.data.get(key)?))),
-            Field::Plain(v) => Some(Cow::Borrowed(v.get(key)?)),
+            field => Some(Cow::Borrowed(field.get().get(key)?)),
         }
     }
 
@@ -468,6 +549,92 @@ mod tests {
             compare(&result, &source);
             assert_eq!(result.remove(PROBES).unwrap(), source[PROBES]);
             assert!(result.is_empty());
+        }
+    }
+
+    #[test]
+    fn sharing_nested_settings_survives_clones_and_detaches_on_every_mutation() {
+        let mut data = context();
+        data["plan"] = json!({"bytes": 2048, "ratios": [2.1, -0.0]});
+        data["domains"] = json!([{"size": 1024}, {"size": 512}]);
+        let build = || ModuleContext::from(data.as_object().unwrap().clone());
+        let mut a = build();
+        let mut b = build();
+        let mut c = build();
+        b.share_unchanged(&mut a);
+        c.share_unchanged(&mut b);
+        for key in ["plan", "domains"] {
+            assert!(std::ptr::eq(&a[key], &b[key]));
+            assert!(std::ptr::eq(&a[key], &c[key]));
+        }
+        for item in [&a, &b, &c] {
+            compare(item, &data);
+            assert!(matches!(&item.0[PROBES], Field::Compact(p) if p.expanded.get().is_none()));
+        }
+        let copy = b.clone();
+        a["plan"]["bytes"] = json!(64);
+        c.get_mut("domains").unwrap()[1]["size"] = json!(256);
+        assert_eq!(a.remove("domains"), Some(data["domains"].clone()));
+        assert_eq!(
+            c.insert("plan".into(), json!({})),
+            Some(data["plan"].clone())
+        );
+        compare(&b, &data);
+        b.clear();
+        compare(&copy, &data);
+        assert_eq!(Map::from(copy), *data.as_object().unwrap());
+    }
+
+    #[test]
+    fn changes_in_nested_data_keep_their_exact_wire_representation() {
+        let cases = [
+            (json!(-0.0), json!(0.0)),
+            (json!(1), json!(1.0)),
+            (json!(u64::MAX), json!(u64::MAX - 1)),
+            (json!([1, 2]), json!([1])),
+            (json!({"first": 2}), json!({"last": 2})),
+            (json!(false), Value::Null),
+        ];
+        for (left, right) in cases {
+            let x = json!({"data": [null, {"nested": left}]});
+            let y = json!({"data": [null, {"nested": right}]});
+            let mut first = ModuleContext::from(x.as_object().unwrap().clone());
+            let mut duplicate = first.clone();
+            let mut latest = ModuleContext::from(y.as_object().unwrap().clone());
+            latest.share_unchanged(&mut first);
+            duplicate.share_unchanged(&mut first);
+            latest.share_unchanged(&mut duplicate);
+            assert!(std::ptr::eq(&first["data"], &duplicate["data"]));
+            assert!(!std::ptr::eq(&first["data"], &latest["data"]));
+            compare(&first, &x);
+            compare(&duplicate, &x);
+            compare(&latest, &y);
+        }
+    }
+
+    #[test]
+    fn single_timers_round_trip_zero_signs_extremes_and_integer_variants() {
+        for value in [
+            json!(0),
+            json!(0.0),
+            json!(-0.0),
+            json!(i64::MIN),
+            json!(u64::MAX),
+            json!(f64::MAX),
+            json!(f64::from_bits(1)),
+            json!(0.12345678912345678),
+        ] {
+            let data = json!({"calibration_probes":{
+                "one":[{"elapsed_ms":[value],"iterations":u64::MAX}],
+                "many":[{"elapsed_ms":[value, -0.0, u64::MAX],"iterations":1}]
+            }});
+            let ctx = ModuleContext::from(data.as_object().unwrap().clone());
+            assert_eq!(ctx.calibration_size(), Some((2, 2)));
+            compare(&ctx, &data);
+            let encoded = serde_json::to_vec(&ctx).unwrap();
+            let parsed: ModuleContext = serde_json::from_slice(&encoded).unwrap();
+            compare(&parsed, &data);
+            assert_eq!(serde_json::to_vec(&Map::from(parsed)).unwrap(), encoded);
         }
     }
 }

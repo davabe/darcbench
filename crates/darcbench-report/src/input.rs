@@ -16,6 +16,33 @@ use crate::Bundle;
 
 mod file;
 
+/// Keep storage for repeated settings bounded while deserializing an array.
+/// All values are still decoded, including those of unverified documents.
+pub(super) fn read_modules<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Vec<ModuleResult>, D::Error> {
+    struct Results;
+
+    impl<'de> Visitor<'de> for Results {
+        type Value = Vec<ModuleResult>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a sequence")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut modules = Vec::new();
+            while let Some(mut module) = seq.next_element::<ModuleResult>()? {
+                module.share_repeated_context(&mut modules);
+                modules.push(module);
+            }
+            Ok(modules)
+        }
+    }
+
+    input.deserialize_seq(Results)
+}
+
 impl Bundle {
     /// Read a complete bundle with no fields discarded or silently rewritten.
     /// Accept DCJ/1-equivalent spacing, escaping, decimal spelling and key order.

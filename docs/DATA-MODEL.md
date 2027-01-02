@@ -418,12 +418,13 @@ require a newer reader. Keep the original file. The typed
 The private server additionally requires the exact compact redacted encoding.
 
 The local agent reads large regular files with `Bundle::from_json_file`.
-For files of at least 4 MiB it can decode the agent's indented output a
-module at a time, keeping the typed results in memory. It accepts this
-shortcut only if serialising the entire candidate reproduces **every
-byte** on a second pass over the same open file. The reader keeps the
-normal JSON nesting limit. An unusual layout, a module or envelope at
-the 2 MiB working limit, or a byte mismatch triggers the ordinary
+For files of at least 4 MiB it can decode the agent's indented and compact
+JSON one module at a time, keeping the typed results in memory. This
+includes the single trailing line feed that the CLI writes to stdout.
+The reader uses this shortcut only if it reproduces **every byte** on a
+second pass over the same open file, including the line feed if present.
+It keeps the normal JSON nesting limit. An unusual layout, a module or
+envelope at the 2 MiB working limit, or a byte mismatch triggers the ordinary
 `Bundle::from_json` checks. These thresholds limit the optimisation.
 Other encodings can still use more memory. Both readers require a
 separate signature check.
@@ -436,7 +437,16 @@ JSON number, including integer and fractional timers. It keeps unfamiliar
 layouts and additional fields in full. Serialisation reads these arrays
 directly. The verifier can inspect an individual trace without building
 the complete probe table. Reading the entire table as JSON builds it on
-demand. Editing a result leaves other copies unchanged.
+demand.
+
+Long runs often repeat the same nested settings in each cycle. When
+recording attempts or reading a bundle, the agent can share storage for
+equal arrays and objects from the same module and version in the previous
+cycle. It checks at most 16 earlier attempts. It compares the contents
+of each field, including the sign of a floating-point zero. Every attempt
+retains its own calibration traces and measured samples. Editing a shared
+field makes a private copy. The signed output still contains each result
+in full, so memory and file sizes can grow with the number of cycles.
 
 Verification separates the signature, measurement evidence, recomputed
 score card and verdict. `score_card_matched` checks the declared model

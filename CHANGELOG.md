@@ -16,6 +16,10 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 - Compare two copied recordings with `compare --recordings`. Check both
   signed bundles and event logs without installing them in local history.
   Keep the default inventory check unless `--scope cross-host` is explicit.
+- Reduce the memory needed to record and reopen long runs by sharing
+  unchanged settings across cycles. Read large compact JSON exports
+  one module at a time, including files redirected from the CLI.
+  Check the complete file again before using the result.
 - Look up residual CPU peaks in a saved dashboard timeline. Enter a
   threshold to find the matching groups and jump to their time windows.
   The agent checks the complete recording against the open review.
