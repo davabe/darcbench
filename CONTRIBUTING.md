@@ -64,14 +64,24 @@ cargo test --workspace --release --locked
 (cd apps/web && pnpm test && pnpm build)
 ./scripts/check-links.sh
 python3 -I scripts/test-field-study.py
+python3 -I scripts/test-json-timing.py
 python3 -I scripts/test-release-notes.py
 cargo build --locked --release -p darcbench-agent
 ./scripts/check-manifests.sh
+# Isolated Linux host only
+cargo test --locked --release -p darcbench-agent --bin darcbench -- --ignored --test-threads=1 runner::tests::live::
 ./scripts/e2e.sh --require-dashboard
 ```
 
-`--release` matters: `cpu.mixed` calibration in a debug build wastes minutes, and
-debug builds are not comparable anyway.
+Use a dedicated machine for the [live group and end-to-end tests](docs/TEST-STRATEGY.md#running).
+They run real workloads with preflight enabled. For a quick check of the
+agent and report logic without these runs, use
+`cargo test --locked -p darcbench-agent -p darcbench-report`.
+
+On an isolated test VM with `/usr/bin/google-chrome` and the locked
+dashboard dependencies installed, use
+`./scripts/e2e.sh --require-dashboard --browser` for the GNU CI browser
+checks. Run this once in place of the end-to-end command above.
 
 ## Code standards
 

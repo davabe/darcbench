@@ -1,16 +1,16 @@
 # Roadmap
 
-## Candidate status on 22 December 2026
+## Candidate status on 28 December 2026
 
-**0.3.0-rc.2 is ready for controlled field evaluation when the checks
+**0.3.0-rc.3 is in preparation. Start controlled field evaluation only when the checks
 on that exact revision pass.** No public ranking, physical reference,
 production deployment or stable release is implied. Use
 [session continuity](SESSION-CONTINUITY.md) for the next handoff.
 
 | Area | Implemented in the candidate | Remaining decision or evidence |
 | --- | --- | --- |
-| CPU and memory | `cpu.mixed@1.2.1`, `memory.bandwidth@4.0.0`, calibrated work, bounded adaptive sampling, effective CPU allocation, working sets and cache-domain evidence | Compare repeated physical observations across architectures, NUMA placements and ISA eligibility |
-| Storage | `storage.mixed@3.1.3`, descriptor-bound scratch, write limits, supported MD RAID1, QD1 latency ranks and retention sensitivity | Repeat controlled comparisons with fio under matched media, cache, sync and concurrency conditions |
+| CPU and memory | `cpu.mixed@4.0.0`, `memory.bandwidth@4.0.0`, calibrated work, bounded adaptive sampling, effective CPU allocation, working sets and cache-domain evidence | Compare repeated physical observations across architectures, NUMA placements and ISA eligibility |
+| Storage | `storage.mixed@4.0.0`, descriptor-bound scratch, write limits, supported MD RAID1, QD1 latency ranks and retention sensitivity | Repeat controlled comparisons with fio under matched media, cache, sync and concurrency conditions |
 | Network | `network.transfer@4.0.1`, bounded and paced responses, route evidence and explicit failure accounting | Separate route variability from capacity under controlled endpoints and multiple locations |
 | Web and applications | Loopback Web, independent load generation, interpreter CPU observations, service-level evidence, database tails and deployment phases | Compare loopback transfer sensitivity and externally driven service capacity on dedicated hardware |
 | Endurance | Retained cycle windows, incomplete attempts, thermal margins, pressure, CPU and memory allocation checks | Repeat extended tests on provisioned hosts. A declining series alone cannot diagnose credits, cooling or another tenant |
@@ -31,7 +31,7 @@ production deployment or stable release is implied. Use
 4. Qualify the separate [DARC-REF-1 campaign](CALIBRATION-RUNBOOK.md).
    Three matching hosts from at least two vendors must complete ten
    full Deep runs each under approved conditions. The provisional
-   `dbs/0.2.0-dev` model cannot produce a validated public score.
+   `dbs/0.3.0-dev` model cannot produce a validated public score.
 
 ## Historical phase record
 
@@ -286,7 +286,7 @@ hardware lands within the CV targets in BENCHMARK-METHODOLOGY.md.
 **Where the phase stands.** Every deliverable except calibration is now closed.
 Calibration is not close to closing, and no amount of further coding moves it:
 it needs three physical DARC-REF-1-class machines, which is the assumption
-stated at the top of this document. Until then `dbs/0.2.0-dev` reports itself
+stated at the top of this document. Until then `dbs/0.3.0-dev` reports itself
 uncalibrated in every bundle, report and API response, and none of the exit
 criteria above can be met — a `Validated`-eligible total requires a calibrated
 model by definition.

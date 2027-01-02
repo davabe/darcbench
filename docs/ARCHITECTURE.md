@@ -1,6 +1,6 @@
 # DARCBench architecture
 
-This document describes the local `0.3.0-rc.2` Linux candidate. The
+This document describes the local `0.3.0-rc.3` Linux candidate. The
 [architecture decision records](adr/README.md) preserve the decisions and
 trade-offs behind earlier phases.
 
@@ -68,6 +68,23 @@ over allocation, timing and distribution. The workspace forbids unsafe Rust
 in its own crates. The [static build](../scripts/build-static.sh) targets
 Linux musl on x86-64 and arm64 and links bundled SQLite. A normal Cargo build
 uses the selected host target.
+
+The [static linker wrapper](../scripts/static-linker.py) adds an empty,
+retained section with 4 KiB alignment after each of the seven project
+objects in the final agent link. The pinned ThinLTO build produces one
+such object per project crate. Their order stays intact. For example,
+changing the size of an HTTP handler can move the next crate's code by
+a multiple of 4096 bytes while preserving its offset modulo 4096.
+The boundary contains no executable instructions. Ordinary alignment
+padding can increase the file size.
+
+The wrapper reads the link map and checks the input order, occupied code
+ranges, boundaries and start of every subsequent project object. The build
+then compares the digest of the checked executable with Cargo's output.
+A new workspace dependency or compiler can change the object names or
+section layout. Review the map and [tests](../scripts/test-static-linker.py)
+before accepting such a change. Normal Cargo builds, compiler probes and
+the standalone JSON timing example use their usual layout.
 
 `crates/darcbench-agent/build.rs` embeds files from `apps/web/dist`. Without
 a web build the agent serves a built-in console. Both run without a separate

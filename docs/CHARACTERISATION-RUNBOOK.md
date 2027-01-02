@@ -234,5 +234,41 @@ in these settings before comparing trials. Results carry no score.
   unwritable output may leave plain text or no record. Preserve the exit
   status independently. Do not reconstruct a missing observation.
 
+### Check sensitivity to the cache probe size
+
+Use an idle, isolated Linux test host. Read the recorded **Memory working
+sets** table first. Choose a small size, the measured probe size and a
+larger size. Keep the worker count fixed. For a second comparison, change
+only that count. Each invocation runs a single scan series. For example,
+these commands test 512 KiB per worker with eight workers.
+
+```sh
+scripts/build-static.sh --characterise --target x86_64-unknown-linux-musl
+target/x86_64-unknown-linux-musl/release/darcbench-characterise \
+  --profile quick --label scan-01 --cache-read-kib 512 --cache-workers 8 \
+  > scan-01.csv 2> scan-01.ndjson
+printf '%s\n' "$?" > scan-01.exit
+```
+
+The tool also builds for `aarch64-unknown-linux-musl`. Keep its SHA-256
+with the results. Release packages include only the agent. The tool accepts
+32–2048 KiB in 4 KiB steps and 1–8 workers. Both options are required.
+Choose a worker count within the test host's CPU allocation. The diagnostic
+uses ordinary OS placement. The single worker uses the coordinator. Multiple
+workers use separate teams for preparation and timing. The same memory
+admission, 60-second limit and failure reporting apply. The conservative
+budget allows for three buffers per worker even though a read uses one.
+
+Check `context.diagnostic.working_set_source` for `explicit_kib` and
+`working_set_bytes_per_worker` for the exact request. Each repetition
+reports the aggregate MiB/s of `cache_read.single` or `cache_read.multi`.
+Multiply the per-worker size by workers and `effective_passes` to reconstruct
+the bytes scanned. Keep the NDJSON with the CSV. Its explicit size may
+exceed L2. Any change in rate can reflect scheduling, competing threads or
+other factors. The tool cannot establish cache residency, total DRAM traffic
+or the right worker count for a different host. Rotate the order between
+blocks and keep refusals, slow runs and incomplete attempts. Never pool
+these scans with scored agent results or use them to set calibration anchors.
+
 See the [paired observer experiment](experiments/2026-12-15-memory-observer.md)
 for one limit of emulated measurements.

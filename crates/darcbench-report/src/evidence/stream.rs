@@ -12,7 +12,7 @@ use super::{
     contracts,
     io_validation::{storage, web::SHAPES},
     kernel_stream::Kernel,
-    schedule, workers,
+    schedule, workers, KernelContract,
 };
 
 #[derive(Clone, Copy)]
@@ -26,12 +26,14 @@ enum Source {
 
 fn source(m: &ModuleResult) -> Option<Source> {
     Some(match (m.module.id.as_str(), m.module.version.as_str()) {
-        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1") => Source::Kernel(Kernel::Cpu),
-        ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => {
+        ("cpu.mixed", _) if KernelContract::of(&m.module).is_some() => Source::Kernel(Kernel::Cpu),
+        ("memory.bandwidth", _) if KernelContract::of(&m.module).is_some() => {
             Source::Kernel(Kernel::Memory)
         }
-        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => Source::Storage,
-        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2") => Source::Web,
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {
+            Source::Storage
+        }
+        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2" | "2.2.0") => Source::Web,
         ("network.transfer", "3.0.0" | "4.0.0" | "4.0.1") => Source::Network,
         (id, version) => Source::Services(contracts::rules(id, version)?),
     })
@@ -100,7 +102,9 @@ pub(crate) fn matches_attempt(
         // Unknown versions have no frozen stream contract.
         return true;
     };
-    if matches!(source, Source::Storage) && !storage::matches_prefix(samples, profile) {
+    if matches!(source, Source::Storage)
+        && !storage::matches_prefix(samples, profile, &result.module.version)
+    {
         return false;
     }
     if let Source::Kernel(kernel) = source {
@@ -396,6 +400,32 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_storage_obeys_the_original_sizing_policy() {
+        let mut m = crate::evidence::io_tests::storage_v4();
+        let mut events = direct_events(&m);
+        assert!(matches_attempt(&m, Profile::Quick, 1, &events));
+        m.status = ModuleStatus::Cancelled;
+        m.metrics.clear();
+        m.context.clear();
+        // The guard switches at a projection of 25 requests. A
+        // slightly smaller projection can still round up to 25.
+        for i in [12, 24] {
+            let original = events[i].value;
+            for n in [1, 2, 24, 25, 26, 95, 99, 100, 101] {
+                events[i].value = f64::from(n) * 10.0;
+                m.module.version = "3.1.3".into();
+                assert!(matches_attempt(&m, Profile::Quick, 1, &events[..=i]));
+                m.module.version = "4.0.0".into();
+                assert_eq!(
+                    matches_attempt(&m, Profile::Quick, 1, &events[..=i]),
+                    n <= 25 || n >= 100
+                );
+            }
+            events[i].value = original;
+        }
+    }
+
+    #[test]
     fn interrupted_kernels_retain_only_a_possible_prefix_and_constant_work() {
         for id in ["cpu.mixed", "memory.bandwidth"] {
             let mut m = crate::evidence::tests::quick_fixture(id);
@@ -429,7 +459,13 @@ mod tests {
 
     #[test]
     fn only_a_fixed_worker_plan_proves_the_per_worker_batch_after_cancellation() {
-        for id in ["cpu.mixed", "memory.bandwidth"] {
+        for (id, version) in [
+            ("cpu.mixed", "1.2.1"),
+            ("cpu.mixed", "2.0.0"),
+            ("cpu.mixed", "3.0.0"),
+            ("cpu.mixed", "4.0.0"),
+            ("memory.bandwidth", "3.1.2"),
+        ] {
             let mut m = crate::evidence::tests::quick_fixture(id);
             let mut events = direct_events(&m);
             m.metrics.clear();
@@ -444,7 +480,7 @@ mod tests {
                 matches_attempt(m, Profile::Quick, workers, &events[..7])
             };
             assert!(accepts(&m, 2));
-            m.module.version = if id == "cpu.mixed" { "1.2.1" } else { "3.1.2" }.into();
+            m.module.version = version.into();
             assert!(!accepts(&m, 2));
             assert!(accepts(&m, 3));
         }
@@ -537,7 +573,7 @@ mod tests {
         m.status = ModuleStatus::Cancelled;
         m.metrics.clear();
         m.context.clear();
-        for version in ["2.0.0", "3.0.0", "3.0.1", "4.0.0"] {
+        for version in ["2.0.0", "3.0.0", "3.0.1", "4.0.0", "4.0.1"] {
             m.module.version = version.into();
             events[24].duration_ms = 200.0;
             events[24].value = 40_960.0;

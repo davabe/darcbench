@@ -35,6 +35,8 @@ pub struct Rescored {
     started_at: String,
     bundle_digest: String,
     validator_version: String,
+    /// The upload protocol does not carry the external NDJSON event stream.
+    verification_scope: &'static str,
     source_state: ResultState,
     #[serde(flatten)]
     evidence: EvidenceCounts,
@@ -79,6 +81,7 @@ pub fn rescore(bundle: Bundle, target: &ScoringModel) -> Result<Rescored, Reject
         started_at: bundle.run.started_at.to_rfc3339(),
         source_state: checked.verdict.state,
         validator_version: checked.verdict.validator_version,
+        verification_scope: "bundle_only",
         evidence,
         original: bundle.scores,
         rescored: target.score_run(bundle.run.profile, &bundle.modules),

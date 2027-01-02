@@ -52,7 +52,11 @@ use crate::workloads::{cpu_workloads, Workload};
 /// Version 1.1.2 records whether the worker count was fixed by the caller.
 /// Version 1.2.0 records every probe and confirms threshold crossings.
 /// Version 1.2.1 binds runtime instruction checks to comparisons.
-pub const VERSION: &str = "1.2.1";
+/// Version 2.0.0 sizes the JSON output buffer before each encoding.
+/// This changes the timed allocation policy in both worker shapes.
+/// Version 3.0.0 uses a typed API page with borrowed strings on decode.
+/// Version 4.0.0 bounds JSON output and decoded records on each worker stack.
+pub const VERSION: &str = "4.0.0";
 
 const DIRECTION: Direction = Direction::HigherIsBetter;
 
@@ -108,8 +112,7 @@ impl CpuMixed {
                 dependencies: vec![],
                 max_bytes_written: 0,
                 max_network_bytes: 0,
-                cleanup: "None required: the module allocates only heap memory, which is \
-                          released when it returns."
+                cleanup: "None required. Work buffers are dropped when the module returns."
                     .to_string(),
                 validation: vec![
                     "Every worker must complete all calibrated iterations and return the same checksum.".to_string(),

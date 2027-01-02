@@ -11,7 +11,7 @@
 //! Nothing here is advisory-only: a [`PreflightFinding`] with `blocking = true`
 //! stops the run. `--force` can override a *warning*, never a blocker.
 
-use crate::evidence_cost::{pass_count, EvidencePlan, ResultsSpace};
+use crate::evidence_cost::{pass_count, space_detail, EvidencePlan, ResultsSpace};
 use darcbench_inventory::software::{ProductionLikelihood, LISTENER_FIELD};
 use darcbench_inventory::telemetry::CpuThermals;
 use darcbench_inventory::{cpu::CpuQuota, platform::Scope, Inventory};
@@ -78,10 +78,7 @@ impl LoadGuard {
                 "The external load ceiling remains active. CPU quota, affinity or counter scope is uncertain. \
                  System activity can include other workloads outside the available CPUs.",
             ),
-            Self::Unavailable => Some(
-                "The external load ceiling is unavailable. Container scope, CPU affinity or a \
-                 cgroup quota can make system activity an unreliable indicator of contention.",
-            ),
+            Self::Unavailable => Some(darcbench_report::conditions::EXTERNAL_LOAD),
         }
     }
 }
@@ -106,31 +103,44 @@ fn check_space(
         findings.push(PreflightFinding {
             check: "storage.free_space".into(),
             severity: Severity::Error,
-            message: "Cannot confirm the required 2 GiB reserve for agent state.".into(),
+            message: format!(
+                "Cannot confirm the 2 GiB reserve for agent state. {}",
+                space_detail(state_free, u128::from(MIN_FREE_BYTES))
+            ),
             blocking: true,
         });
     }
-    if results_free.is_none_or(|bytes| bytes < MIN_FREE_BYTES.saturating_add(output_bytes)) {
+    let results_required = u128::from(MIN_FREE_BYTES) + u128::from(output_bytes);
+    if results_free.is_none_or(|bytes| u128::from(bytes) < results_required) {
         findings.push(PreflightFinding {
             check: "storage.results_space".into(),
             severity: Severity::Error,
-            message: format!("Cannot confirm a 2 GiB reserve plus {} MiB for retained evidence on the results filesystem.",output_bytes.div_ceil(1<<20)),
+            message: format!(
+                "Cannot confirm the 2 GiB reserve plus {} MiB for evidence on the results filesystem. {}",
+                output_bytes.div_ceil(1 << 20),
+                space_detail(results_free, results_required)
+            ),
             blocking: true,
         });
     }
     if scratch_required == 0 {
         return;
     }
-    let reserve = scratch_required.saturating_add(MIN_FREE_BYTES);
-    if scratch_free.is_none_or(|bytes| bytes < reserve)
-        || storage.is_some_and(|plan| !plan.fits_in(scratch_free))
-    {
+    let reserve = (u128::from(scratch_required) + u128::from(MIN_FREE_BYTES))
+        .max(storage.map_or(0, storage_mixed::Plan::minimum_free_bytes));
+    if scratch_free.is_none_or(|bytes| u128::from(bytes) < reserve) {
+        let share = if storage.is_some() {
+            " The storage fixture may use at most one eighth of free space."
+        } else {
+            ""
+        };
         findings.push(PreflightFinding {
             check: "storage.scratch_space".into(),
             severity: Severity::Error,
             message: format!(
-                "Cannot confirm {} MiB for the selected workloads plus a 2 GiB reserve on the scratch filesystem. The storage fixture also requires at most one eighth of free space.",
-                scratch_required.div_ceil(1 << 20)
+                "Cannot confirm {} MiB for the selected workloads plus a 2 GiB reserve on the scratch filesystem.{share} {}",
+                scratch_required.div_ceil(1 << 20),
+                space_detail(scratch_free, reserve)
             ),
             blocking: true,
         });
@@ -147,6 +157,9 @@ pub(crate) struct PreflightInput<'a> {
     pub(crate) state_dir: Option<&'a std::path::Path>,
     /// Set by `--force`: allows non-blocking warnings to be overridden.
     pub(crate) force: bool,
+    /// CLI-only admission policy. A service or unknown listener state is
+    /// blocking even when ordinary production warnings are acknowledged.
+    pub(crate) require_all: bool,
     /// How long a cycling profile will keep repeating its module set.
     pub(crate) cycle_target: Option<std::time::Duration>,
 }
@@ -158,6 +171,7 @@ pub(crate) fn run(input: &PreflightInput<'_>) -> PreflightCompleted {
         .map(|dir| ResultsSpace::at(&dir.join("runs")))
         .unwrap_or(ResultsSpace {
             free: None,
+            inodes: None,
             memory_backed: true,
         });
     check(input, results)
@@ -418,6 +432,14 @@ fn check(input: &PreflightInput<'_>, results: ResultsSpace) -> PreflightComplete
     }
     // --- disk space --------------------------------------------------------
     if let Some(dir) = input.state_dir {
+        if let Err(limit) = results.check_inodes() {
+            findings.push(PreflightFinding {
+                check: "storage.results_inodes".into(),
+                severity: Severity::Error,
+                message: limit.to_string(),
+                blocking: true,
+            });
+        }
         check_space(
             &mut findings,
             darcbench_inventory::storage::StorageInfo::available_bytes_for_or_ancestor(dir),
@@ -687,7 +709,33 @@ fn check(input: &PreflightInput<'_>, results: ResultsSpace) -> PreflightComplete
         }
     }
 
-    // --- degraded storage ----------------------------------------------------------
+    // A RAID consistency check can consume I/O and CPU with a low load per
+    // worker. Keep the diagnosis independent of the filesystem being timed.
+    if let Some(md) = inventory.storage.md_raid {
+        if md.busy_or_degraded() || md.unknown > 0 {
+            findings.push(PreflightFinding {
+                check: "storage.md_raid".into(),
+                severity: if input.require_all { Severity::Error } else { Severity::Warning },
+                message: format!(
+                    "Linux software RAID has {} array(s) checking, {} synchronising or repairing, {} degraded and {} with incomplete visibility. Wait for maintenance to finish and confirm array health before measuring.",
+                    md.checking, md.rebuilding, md.degraded, md.unknown
+                ),
+                blocking: input.require_all,
+            });
+        }
+        if md.mismatch_reports > 0 {
+            findings.push(PreflightFinding {
+                check: "storage.md_mismatch".into(),
+                severity: Severity::Info,
+                message: format!(
+                    "Linux MD reports a nonzero mismatch counter on {} array(s). Review the array logs separately. This counter alone cannot establish data loss.",
+                    md.mismatch_reports
+                ),
+                blocking: false,
+            });
+        }
+    }
+
     if inventory.storage.complex_stack {
         findings.push(PreflightFinding {
             check: "storage.stack".into(),
@@ -713,7 +761,13 @@ fn check(input: &PreflightInput<'_>, results: ResultsSpace) -> PreflightComplete
     }
 
     // --- risk classification -----------------------------------------------------------
-    let risk = classify(max_safety, production, inventory);
+    let risk =
+        if input.require_all && !idle_host(&inventory.software, incomplete_listeners(inventory)) {
+            findings.push(service_refusal());
+            RiskClass::ProductionRisk
+        } else {
+            classify(max_safety, production, inventory)
+        };
 
     let blocking_present = findings.iter().any(|f| f.blocking);
     let warnings_present = findings.iter().any(|f| f.severity == Severity::Warning);
@@ -730,6 +784,101 @@ fn check(input: &PreflightInput<'_>, results: ResultsSpace) -> PreflightComplete
         estimated_network_bytes,
         estimated_peak_memory_bytes,
         estimated_write_volume_bytes,
+    }
+}
+
+/// A refused run can outlive its event log, for example when the CLI can
+/// only write a bundle to stdout. Include check IDs, never probe output.
+pub(crate) fn refusal_reason(result: &PreflightCompleted) -> String {
+    let mut blocked = Vec::new();
+    for finding in result.findings.iter().filter(|f| f.blocking) {
+        let check = finding.check.as_str();
+        if !blocked.contains(&check) {
+            blocked.push(check);
+        }
+    }
+    let why = if blocked.is_empty() {
+        "production risk warnings".to_owned()
+    } else {
+        blocked.join(", ")
+    };
+    format!("Preflight blocked the run ({why}). Use doctor with the same plan for details.")
+}
+
+fn idle_host(software: &darcbench_inventory::software::SoftwareInfo, incomplete: bool) -> bool {
+    !incomplete
+        && software.production_likelihood == ProductionLikelihood::Unlikely
+        && software.listening_tcp_ports.is_empty()
+        && software.databases.is_empty()
+}
+
+fn service_refusal() -> PreflightFinding {
+    PreflightFinding {
+        check: "system.require_idle".into(),
+        severity: Severity::Error,
+        message: "--require-all requires a dedicated host with complete TCP listener visibility, no TCP listeners (including SSH), no database installations and no production signals. No workloads will run.".into(),
+        blocking: true,
+    }
+}
+
+/// Ordinary runs can preserve results from unrelated modules. Leave
+/// admission unchanged and record only a failed network prerequisite.
+pub(crate) fn network_advisory(
+    result: &mut PreflightCompleted,
+    check: Result<&'static str, String>,
+) {
+    if let Err(detail) = check {
+        result.findings.push(PreflightFinding {
+            check: "network.readiness".into(),
+            severity: Severity::Warning,
+            message: format!(
+                "`network.transfer` {detail} Review the network prerequisites before running."
+            ),
+            blocking: false,
+        });
+    }
+}
+
+/// Probe errors are terminal admission decisions. A failed worker or a lost
+/// probe result must never behave like an empty list of errors.
+pub(crate) fn record_probes(
+    result: &mut PreflightCompleted,
+    modules: &[ModuleId],
+    checks: &[Result<&'static str, String>],
+) {
+    if checks.len() != modules.len() || modules.is_empty() {
+        result.passed = false;
+        result.findings.push(PreflightFinding {
+            check: "modules.require_all".into(),
+            severity: Severity::Error,
+            message: "The prerequisite checks did not finish for every module.".into(),
+            blocking: true,
+        });
+        return;
+    }
+    for (id, check) in modules.iter().zip(checks) {
+        let (severity, detail) = match check {
+            Ok(detail) => (Severity::Info, *detail),
+            Err(detail) => (Severity::Error, detail.as_str()),
+        };
+        result.passed &= check.is_ok();
+        result.findings.push(PreflightFinding {
+            check: "modules.require_all".into(),
+            severity,
+            message: format!("`{id}` {detail}"),
+            blocking: check.is_err(),
+        });
+    }
+    // Discovery can spend seconds waiting for an engine. A service may
+    // have started in that interval. Check again just before admission.
+    if result.passed {
+        let mut gaps = Vec::new();
+        let software = darcbench_inventory::software::SoftwareInfo::collect(&mut gaps);
+        if !idle_host(&software, !gaps.is_empty()) {
+            result.risk = RiskClass::ProductionRisk;
+            result.passed = false;
+            result.findings.push(service_refusal());
+        }
     }
 }
 
@@ -763,7 +912,12 @@ fn classify(
     // Anything above observational on a machine that looks live is a
     // production risk, regardless of the module's own classification.
     if max_safety > SafetyClass::Observational
-        && (production == ProductionLikelihood::Likely || incomplete_listeners(inventory))
+        && (production == ProductionLikelihood::Likely
+            || incomplete_listeners(inventory)
+            || inventory
+                .storage
+                .md_raid
+                .is_some_and(|md| md.busy_or_degraded()))
     {
         return RiskClass::ProductionRisk;
     }
@@ -798,6 +952,7 @@ mod tests {
             params,
             state_dir: Some(state_dir),
             force: false,
+            require_all: false,
             cycle_target: None,
         }
     }
@@ -827,6 +982,7 @@ mod tests {
 
     fn quiet_inventory() -> Inventory {
         let mut inv = Inventory::collect();
+        inv.storage.md_raid = None;
         inv.gaps.retain(|gap| gap.field != LISTENER_FIELD);
         inv.platform.load1 = Some(0.0);
         inv.memory.swap_total_bytes = 0;
@@ -1184,6 +1340,36 @@ mod tests {
     }
 
     #[test]
+    fn results_inodes_are_a_hard_limit_even_with_force_and_plenty_of_bytes() {
+        let inv = quiet_inventory();
+        let registry = Registry::builtin();
+        let modules = [ModuleId::new("web.static").unwrap()];
+        let dir = std::env::temp_dir();
+        let params = quick_params(&dir);
+        let mut plan = input(&inv, &registry, &modules, &dir, &params);
+        plan.force = true;
+        for inodes in [None, Some(0), Some(3), Some(4)] {
+            let result = check(
+                &plan,
+                ResultsSpace {
+                    free: Some(8 << 30),
+                    inodes,
+                    memory_backed: false,
+                },
+            );
+            let blocked = result.findings.iter().any(|f| {
+                f.blocking
+                    && f.check == "storage.results_inodes"
+                    && f.message.contains("4 free inodes")
+            });
+            assert_eq!(blocked, inodes.is_some_and(|n| n < 4));
+            if blocked {
+                assert!(!result.passed);
+            }
+        }
+    }
+
+    #[test]
     fn even_a_single_pass_needs_room_to_commit_the_evidence() {
         let inv = quiet_inventory();
         let registry = Registry::builtin();
@@ -1202,6 +1388,7 @@ mod tests {
             ] {
                 let results = ResultsSpace {
                     free,
+                    inodes: None,
                     memory_backed,
                 };
                 let check = check(&input, results);
@@ -1256,6 +1443,54 @@ mod tests {
             assert!(!short.findings.iter().any(|f| f.check == code));
             assert!(day.findings.iter().any(|f| f.check == code && !f.blocking));
         }
+    }
+
+    #[test]
+    fn refusal_names_each_blocking_check_once_without_copying_probe_text() {
+        let registry = Registry::builtin();
+        let inv = quiet_inventory();
+        let dir = std::env::temp_dir();
+        let mut result = run(&input(&inv, &registry, &[], &dir, &quick_params(&dir)));
+        result.findings.clear();
+        assert!(refusal_reason(&result).contains("production risk"));
+        for (id, blocking) in [("a", true), ("b", false), ("a", true), ("c", true)] {
+            result.findings.push(PreflightFinding {
+                check: id.into(),
+                severity: Severity::Error,
+                message: "/private/probe".into(),
+                blocking,
+            });
+        }
+        let reason = refusal_reason(&result);
+        assert!(reason.contains("(a, c)") && !reason.contains("private"));
+    }
+
+    #[test]
+    fn scratch_message_accounts_for_both_space_limits_when_storage_is_selected() {
+        let gib = 1 << 30;
+        let check = |storage| {
+            let mut findings = Vec::new();
+            check_space(
+                &mut findings,
+                Some(4 * gib),
+                Some(4 * gib),
+                gib,
+                Some(2 * gib),
+                gib,
+                storage,
+            );
+            assert_eq!(findings.len(), 1);
+            findings.remove(0).message
+        };
+        let ordinary = check(None);
+        assert!(ordinary.contains("Required 3072 MiB") && !ordinary.contains("eighth"));
+        let plan = storage_mixed::Plan {
+            fixture_bytes: gib,
+            constrained: true,
+        };
+        let storage = check(Some(plan));
+        assert!(storage.contains("Required 8192 MiB") && storage.contains("one eighth"));
+        assert!(storage.contains("Free 6144 MiB more"));
     }
 
     #[test]
@@ -1626,6 +1861,119 @@ mod tests {
     }
 
     #[test]
+    fn require_all_refuses_listeners_and_uncertainty_even_when_forced() {
+        let registry = Registry::builtin();
+        let modules = [ModuleId::new("cpu.mixed").unwrap()];
+        let dir = std::env::temp_dir();
+        let params = quick_params(&dir);
+        let assess = |inv: &Inventory, strict| {
+            let mut request = input(inv, &registry, &modules, &dir, &params);
+            request.force = true;
+            request.require_all = strict;
+            run(&request)
+        };
+        let refused = |inv: &Inventory| {
+            let strict = assess(inv, true);
+            assert_eq!(strict.risk, RiskClass::ProductionRisk);
+            assert!(!strict.passed);
+            assert!(strict
+                .findings
+                .iter()
+                .any(|f| f.blocking && f.check == "system.require_idle"));
+            assert!(!assess(inv, false)
+                .findings
+                .iter()
+                .any(|f| f.check == "system.require_idle"));
+        };
+        let mut inv = quiet_inventory();
+        assert!(idle_host(&inv.software, false));
+        for port in [5432, 6379, 22, 80, 443, 30577] {
+            inv.software.listening_tcp_ports = vec![port];
+            refused(&inv);
+        }
+        inv.software.listening_tcp_ports.clear();
+        inv.software
+            .databases
+            .push(darcbench_inventory::software::DetectedSoftware {
+                name: "PostgreSQL".into(),
+                evidence: "test".into(),
+            });
+        refused(&inv);
+        inv.software.databases.clear();
+        inv.software.production_likelihood = ProductionLikelihood::Possible;
+        refused(&inv);
+        inv.software.production_likelihood = ProductionLikelihood::Unlikely;
+        inv.gaps.push(darcbench_inventory::Gap {
+            field: LISTENER_FIELD.into(),
+            reason: "test".into(),
+        });
+        refused(&inv);
+    }
+
+    #[test]
+    fn local_network_warning_does_not_change_ordinary_admission() {
+        let registry = Registry::builtin();
+        let modules = [ModuleId::new("network.transfer").unwrap()];
+        let dir = std::env::temp_dir();
+        let mut result = run(&input(
+            &quiet_inventory(),
+            &registry,
+            &modules,
+            &dir,
+            &quick_params(&dir),
+        ));
+        let before = result.findings.len();
+        network_advisory(&mut result, Ok("ready locally"));
+        assert_eq!(result.findings.len(), before);
+        for passed in [true, false] {
+            result.passed = passed;
+            network_advisory(&mut result, Err("No local trust anchors.".into()));
+            assert_eq!(result.passed, passed);
+            let finding = result.findings.pop().unwrap();
+            assert_eq!(finding.check, "network.readiness");
+            assert_eq!(finding.severity, Severity::Warning);
+            assert!(!finding.blocking);
+        }
+        result.passed = true;
+        record_probes(
+            &mut result,
+            &modules,
+            &[Err("No local trust anchors.".into())],
+        );
+        assert!(!result.passed);
+        assert!(result.findings.last().unwrap().blocking);
+    }
+
+    #[test]
+    fn require_all_refuses_a_missing_runtime_or_incomplete_preflight_worker() {
+        let registry = Registry::builtin();
+        let modules = [
+            ModuleId::new("cpu.mixed").unwrap(),
+            ModuleId::new("php.runtime").unwrap(),
+        ];
+        let dir = std::env::temp_dir();
+        for checks in [
+            vec![Ok("native"), Err("no trusted executable".into())],
+            vec![],
+        ] {
+            let mut result = run(&input(
+                &quiet_inventory(),
+                &registry,
+                &modules,
+                &dir,
+                &quick_params(&dir),
+            ));
+            result.passed = true;
+            record_probes(&mut result, &modules, &checks);
+            assert!(!result.passed);
+            assert!(result
+                .findings
+                .iter()
+                .any(|f| f.blocking && f.check == "modules.require_all"));
+        }
+    }
+
+    #[test]
     fn incomplete_listener_coverage_requires_review_before_load() {
         let registry = Registry::builtin();
         let mut inv = quiet_inventory();
@@ -1656,6 +2004,70 @@ mod tests {
             ),
             RiskClass::Safe
         );
+    }
+
+    #[test]
+    fn md_activity_requires_acknowledgement_even_for_a_quiet_cpu_only_plan() {
+        use darcbench_inventory::storage::MdRaid;
+        let registry = Registry::builtin();
+        let mut inv = quiet_inventory();
+        let dir = std::env::temp_dir();
+        let modules = [ModuleId::new("cpu.mixed").unwrap()];
+        let params = ModuleParams::for_profile(Profile::Quick);
+        let idle = MdRaid {
+            arrays: 1,
+            ..MdRaid::default()
+        };
+        for md in [
+            idle,
+            MdRaid {
+                checking: 1,
+                ..idle
+            },
+            MdRaid {
+                rebuilding: 1,
+                ..idle
+            },
+            MdRaid {
+                degraded: 1,
+                ..idle
+            },
+            MdRaid { unknown: 1, ..idle },
+        ] {
+            inv.storage.md_raid = Some(md);
+            let mut plan = input(&inv, &registry, &modules, &dir, &params);
+            let result = run(&plan);
+            assert_eq!(result.passed, !md.busy_or_degraded());
+            assert_eq!(
+                result.risk == RiskClass::ProductionRisk,
+                md.busy_or_degraded()
+            );
+            let finding = |p: &PreflightCompleted| {
+                p.findings
+                    .iter()
+                    .find(|f| f.check == "storage.md_raid")
+                    .map(|f| f.blocking)
+            };
+            assert_eq!(finding(&result), (md != idle).then_some(false));
+            plan.force = true;
+            assert!(run(&plan).passed);
+            plan.require_all = true;
+            let strict = run(&plan);
+            assert_eq!(finding(&strict), (md != idle).then_some(true));
+            assert_eq!(strict.passed, md == idle);
+        }
+        inv.storage.md_raid = Some(MdRaid {
+            mismatch_reports: 1,
+            ..idle
+        });
+        let result = run(&input(&inv, &registry, &modules, &dir, &params));
+        assert!(result.passed);
+        assert!(result
+            .findings
+            .iter()
+            .any(|f| f.check == "storage.md_mismatch"
+                && f.severity == Severity::Info
+                && !f.blocking));
     }
 
     #[test]

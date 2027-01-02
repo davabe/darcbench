@@ -16,22 +16,22 @@ things, and refuses to publish a number it cannot defend.
 
 ## Status
 
-**0.3.0-rc.2 is a Linux release candidate for field testing.**
+**0.3.0-rc.3 is a Linux release candidate for field testing.**
 The measurement engine and offline reports are available for evaluation.
 Physical reference calibration and public ranking remain open.
 
 | | |
 |---|---|
 | ✅ Working | Agent, embedded dashboard, live event streaming, cancellation, eleven modules (`cpu.mixed`, `memory.bandwidth`, `storage.mixed`, `network.transfer`, `web.static`, `php.runtime`, `node.runtime`, `database.oltp`, `database.cache`, `wordpress.site`, `deployment.container`), every profile, scoring pipeline, signed result bundles, HTML/JSON/NDJSON reports, tamper detection, external load-generator mode, reverse-proxy integration |
-| ⚠️ Not calibrated | The scoring model `dbs/0.2.0-dev` has **not** been calibrated against reference hardware. Raw measurements are real; scores are development output |
+| ⚠️ Not calibrated | The scoring model `dbs/0.3.0-dev` has **not** been calibrated against reference hardware. Raw measurements are real; scores are development output |
 | Phase 5 in progress | [Private history](apps/control-plane/PRIVATE.md), agent enrolment, resumable uploads, independent rescoring and offline comparisons |
 | ⏳ Not built yet | Public service, remote run initiation, server verification tiers, public results and leaderboards |
 
-Every score this build produces is flagged `uncalibrated`. A `standard` run on a
-healthy machine completes with every required category measured; it still
-cannot be `Validated`, because that tier needs a calibrated model and a server
-that recomputes the score. That is the correct answer, not a limitation we are
-hiding.
+Scores remain `uncalibrated`. A standard total requires a complete Standard
+or Deep plan with all referenced inputs. It does not establish independent
+validation. The external Network category is diagnostic and has no weight
+in Total. Missing direct application evidence withholds the corresponding
+application score. See the [scoring rules](docs/SCORING-SYSTEM.md).
 
 Default `quick` and `standard-local` avoid external measurement traffic.
 Standard and Deep run [network.transfer](docs/BENCHMARK-METHODOLOGY.md#network).
@@ -66,9 +66,10 @@ DARCBench is built around four commitments:
 3. **Results you can check.** Bundles are Ed25519-signed over canonical JSON.
    The server never trusts a bundle's own verdict — it recomputes every score
    from the raw metrics. Edit a score and both checks fail.
-4. **Safe on a production machine.** No configuration is ever modified. No port
-   is ever taken over. No production database is ever touched. Preflight
-   classifies the risk, shows what the run will cost, and refuses when it should.
+4. **Use an isolated machine.** A run can consume available CPU, memory,
+   storage bandwidth and network capacity. Inspect the plan with `doctor`
+   and check for other tenants and services. Production detection is a
+   heuristic. Even `read-only` applies load and writes result files.
 
 ---
 
@@ -79,6 +80,8 @@ include the dashboard. See [how to verify a field build](docs/RELEASE-STRATEGY.m
 and the [offline CPU and memory study](docs/FIELD-STUDY.md). That study
 requires Python 3.11 or newer. It uses an explicit subset with Standard
 sampling, returns a Custom result and never contacts a measurement service.
+Use the packaged [study verifier](docs/FIELD-STUDY.md#verify-a-complete-study)
+to check all five local recordings before interpreting the summary.
 
 For a source build, install Rust through rustup. Node.js and pnpm are
 optional if you only need the built-in console. Release builds use the
@@ -202,6 +205,7 @@ cargo run --locked --release -p darcbench-rescore -- --html corpus/2026-08/*.jso
 
 ```
 darcbench                     what this is, and what to run next
+darcbench completions <shell> write a completion script for this build
 darcbench doctor              readiness and risk assessment
 darcbench inspect             full system inventory as JSON
 darcbench serve               local dashboard (loopback by default)
@@ -210,8 +214,16 @@ darcbench web-target          host an origin for a load generator on another mac
 darcbench web-drive           drive load against a web-target, with its consent
 darcbench proxy ...           preview / apply / roll back a reverse-proxy config
 darcbench status              recent runs
+darcbench status --live       progress of a CLI run started with --local-control
+darcbench cancel <run_id>     ask that CLI run to stop and save what it measured
 darcbench compare <a> <b>     two runs, metric by metric
-darcbench report [run_id]     stored bundle, or --html
+darcbench report [run_id]     stored bundle, or --html / --diagnostics
+darcbench report --summary    check the latest completed recording in a terminal
+darcbench report --score      trace the inputs, stability adjustment and cap (add --json for detail)
+darcbench report --sheet      write a checked, printable score summary to stdout as HTML
+darcbench report --timeline   inspect telemetry across the whole recording (add --json for ranges)
+darcbench report --timeline --external-above 4   locate readings above 4% residual CPU
+darcbench report --samples MODULE/METRIC   inspect repetitions for one cycle
 darcbench verify <bundle>     signature + score recomputation
 darcbench connect identity    local public key for optional private enrolment
 darcbench connect enrol       redeem an invitation over a Unix socket
@@ -223,15 +235,54 @@ darcbench uninstall           reports what it would remove; --confirm to do it
 Global: `--json`, `--no-color`, `--non-interactive`, `--home <dir>`,
 `--log <level>`.
 
+In Bash, `source <(darcbench completions bash)` enables tab completion
+for the current session. See [shell completion](docs/OPERATIONS.md#shell-completion)
+for Zsh, Fish, Elvish and PowerShell.
+
+For long jobs over SSH, see [control from a second terminal](docs/OPERATIONS.md#control-from-a-second-terminal).
+The [category breakdown](docs/READING-A-REPORT.md) in `report --summary`
+shows the cycle and metric with the widest relative spread in each category.
+Use [the score breakdown](docs/READING-A-REPORT.md#follow-a-score)
+to see how much weight each measured ratio received and which inputs
+are missing from a withheld application score.
+
+To investigate a surprising result, try
+`darcbench report --samples cpu.mixed/integer_sort.multi --cycle 0`.
+The [repetition view](docs/DATA-MODEL.md#individual-repetitions) shows
+which observations counted and how sensitive the median is to any one
+of them. Select a metric name in a saved dashboard recording for the same view.
+
+For unattended checks on a dedicated machine with no TCP listeners, use
+`darcbench doctor --require-all --profile quick` followed by
+`darcbench run --require-all --profile quick`. Default completion can
+include failed modules. See [strict checks](docs/OPERATIONS.md#strict-cli-checks)
+for exit codes and prerequisites.
+
+For an existing recording, `darcbench verify bundle.json --events events.ndjson --require-complete`
+checks that every selected module finished without degradation. Exit 4
+means verification succeeded and the recording failed the completion check.
+This offline check cannot establish host isolation. For a deliberate
+comparison across inventories use `darcbench compare --scope cross-host <a> <b>`.
+For [two copied recordings](docs/READING-A-REPORT.md#compare-copied-recordings),
+give each folder a `bundle.json` and its matching `events.ndjson` and run
+`darcbench compare --recordings --scope cross-host ./a ./b`. It leaves
+local history untouched.
+
+To keep a series on one executable, pass `--expect-agent-sha256 "$AGENT_SHA256"`
+to both `doctor` and `run`. Use the executable digest from your verified
+package. A mismatch or unreadable image stops before planning, including
+with `--force`. See [how to check a build](docs/READING-A-REPORT.md#5-is-server-a-better-than-server-b).
+
 ## Profiles
 
-| Profile | Duration | Purpose | Status |
+| Profile | Nominal duration | Purpose | Status |
 |---|---|---|---|
 | `quick` | 3–6 min | First look at a VPS · makes no outbound connection | ✅ |
-| `standard` | 10–20 min | The comparable score: the five required categories | ✅ |
+| `standard-local` | Varies | Standard sampling on CPU, memory, storage and loopback web, classified Custom | ✅ |
+| `standard` | 10–20 min | Includes external network diagnostics and loopback web | ✅ |
 | `deep` | 30–60 min | Everything, including PHP, Node, databases, WordPress and containers | ✅ |
-| `endurance` | 1 h | Throttling, burst credits, noisy neighbours | ✅ |
-| `read-only` | 4–8 min | Sensitive production hosts | ✅ |
+| `endurance` | 1 h | Observe sustained performance and telemetry | ✅ |
+| `read-only` | 4–8 min | CPU and memory only | ✅ |
 | `web` | 8–15 min | Static, TLS, PHP, Node | ✅ |
 
 A profile with no implemented modules says so and refuses to start, rather than
@@ -242,11 +293,22 @@ a run that cannot measure write throughput, write latency or fsync cost must not
 be able to claim a comparable total.
 
 `endurance` is the only profile that repeats. It runs its module set in cycles
-for an hour, then reports how much of the opening performance survived and
-*why* it did not — thermal throttling, burst credits running out, a noisy
-neighbour, or an honest "the telemetry does not explain this". A three-minute
-benchmark of a burstable instance measures its credit balance rather than the
-instance, and this is the profile that does not.
+for a target hour and reports how much of the opening performance survived.
+Telemetry can suggest possible causes. Attribution needs independent
+evidence. Durations vary with the machine, preparation and extra sampling.
+The dashboard's **Raw measurements** table follows the two latest cycles
+with results. Use **Older** and **Newer** or the slider to inspect earlier
+cycles. **Latest** resumes automatic updates. Live samples stay visible
+while you browse. The signed bundle retains the complete history.
+
+To revisit a saved run, open **History and comparison**. With one finished
+run select **Review recording**. With multiple runs choose **Review baseline**
+or **Review candidate**. The new tab uses the current read-only session
+to check the saved bundle and complete event log. It shows the original
+verdict alongside the local recheck, measurements, cycle changes and
+recent telemetry. Only the compact review goes to the tab. Keep the original
+`events.ndjson` alongside `bundle.json`. Reviewing a long run reads both
+files, so wait until other measurements finish on a busy host.
 
 ---
 
@@ -327,6 +389,8 @@ measurement or scoring is a test that would fail without it.
 cargo fmt --all && cargo clippy --all-targets -- -D warnings && cargo test --workspace --release
 (cd apps/web && pnpm test && pnpm build)
 cargo build --locked --release -p darcbench-agent   # e2e runs this binary, with the dashboard just built
+# Isolated Linux host only
+cargo test --locked --release -p darcbench-agent --bin darcbench -- --ignored --test-threads=1 runner::tests::live::
 ./scripts/e2e.sh
 ```
 

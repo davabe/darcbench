@@ -90,7 +90,6 @@ const IMAGE_LOAD: MetricSpec = MetricSpec::higher("image.load", "MiB/s");
 const STARTUP: MetricSpec = MetricSpec::lower("startup.cold", "ms");
 const HEALTH: MetricSpec = MetricSpec::lower("health.to_serving", "ms");
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<MetricSpec> {
     vec![
         UNCACHED, CACHED, SPEEDUP, IMAGE_SAVE, IMAGE_LOAD, STARTUP, HEALTH,
@@ -136,7 +135,7 @@ const BUILD_TIMEOUT: Duration = Duration::from_secs(600);
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// The allow-list key for the base image the startup phases run.
-const BASE_IMAGE_KEY: &str = "busybox";
+pub(crate) const BASE_IMAGE_KEY: &str = "busybox";
 
 /// Repetitions of the startup measurements.
 ///
@@ -407,7 +406,8 @@ impl BenchmarkModule for DeploymentContainer {
             )
         })?;
 
-        let runtime = Runtime::discover(reporter).map_err(not_measured)?;
+        let runtime =
+            Runtime::for_run(reporter, params.scratch_dir.as_deref()).map_err(not_measured)?;
         let storage = runtime.check_storage(crate::container::space::DEPLOYMENT, Some(scratch))?;
         // Never adopt a context or archive left in a caller's scratch root.
         // A pre-existing Dockerfile or symlink would cross the build boundary.

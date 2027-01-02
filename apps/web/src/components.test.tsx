@@ -13,10 +13,8 @@ describe('MetricTable', () => {
 
   it('preserves the ordering of a narrow median interval across a scale change', () => {
     const m = metric('probe', 1.00001);
-    render(<MetricTable metrics={[{
-      ...m, module: 'clock', cycle: 0,
-      summary: { ...m.summary, min: 0.99999, max: 1.00002, ci95: [0.99999, 1.00002] },
-    }]} />);
+    m.summary = { ...m.summary, min: 0.99999, max: 1.00002, ci95: [0.99999, 1.00002] };
+    render(<MetricTable metrics={[{ ...m, module: 'clock', cycle: 0 }]} />);
     expect(screen.getByText('1.00001')).toBeTruthy();
     expect(screen.getByText('0.99999 – 1.00002')).toBeTruthy();
   });
@@ -74,6 +72,13 @@ describe('ScoreBoard', () => {
 
     expect(screen.getAllByText(/mean weight/)).toHaveLength(1);
     expect(screen.getByText('Nominal 30% · mean weight 100.00%')).toBeTruthy();
+  });
+
+  it('keeps network diagnostics out of both scored weights and facets', () => {
+    render(<ScoreBoard total={500} provisional={false} verdict="partial"
+      categories={[category('network', 12, 0), category('compute', 500, 0.26)]} />);
+    expect(screen.getByText(/Diagnostic only · excluded from Total/)).toBeTruthy();
+    expect(screen.getByText('Nominal 26% · mean weight 100.00%')).toBeTruthy();
   });
 
   it('renormalizes over scored categories as a provisional basket changes', () => {
@@ -142,6 +147,19 @@ describe('Telemetry', () => {
     expect(screen.getByText('Residual CPU')).toBeTruthy();
     expect(screen.queryByText(/benchmark containers/)).toBeNull();
     expect(screen.queryByText(/elevated CPU steal/)).toBeNull();
+  });
+
+  it('distinguishes current agent RSS, an earlier sampled peak and unknown readings', () => {
+    const agent = () => within(screen.getByText('Agent RSS').parentElement!);
+    const { rerender } = render(<Telemetry latest={point()} history={[]} />);
+    expect(agent().getByText('Unavailable')).toBeTruthy();
+    expect(agent().queryByText(/peak/)).toBeNull();
+    rerender(<Telemetry latest={point({ agentRssBytes: 2 ** 23 })} history={[]} agentRssPeakBytes={2 ** 24} />);
+    expect(agent().getByText('8.0 MiB')).toBeTruthy();
+    expect(agent().getByText('Sampled peak 16.0 MiB')).toBeTruthy();
+    rerender(<Telemetry latest={point()} history={[]} agentRssPeakBytes={2 ** 24} agentRssPartial />);
+    expect(agent().getByText('Unavailable')).toBeTruthy();
+    expect(agent().getByText('Sampled peak 16.0 MiB · partial coverage')).toBeTruthy();
   });
 
   it('shows the core-only source and keeps lost coverage visible without a margin', () => {

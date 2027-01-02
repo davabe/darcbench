@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "storage.mixed",
-  "version": "3.1.3",
+  "version": "4.0.0",
   "title": "Mixed storage workloads",
   "purpose": "Measure sequential and random 4 KiB I/O on a private regular file, including single-worker p99 latency and the mean time per 4 KiB write plus data sync. Report logical throughput for one or sixteen synchronous workers.",
   "category": "storage",
@@ -14,7 +14,7 @@
     "kind": "native",
     "crate": "darcbench-modules",
     "entry": "storage_mixed::StorageMixed",
-    "note": "Native synchronous positional I/O. The methodology and differences from fio are documented in docs/experiments/2026-12-15-storage-evidence.md."
+    "note": "Native synchronous positional I/O. See docs/experiments/2026-12-30-storage-calibration.md for the v4 search and docs/experiments/2026-12-15-storage-evidence.md for differences from fio."
   },
   "dependencies": [],
   "max_bytes_written": 2147483648,
@@ -37,7 +37,7 @@
     "note": "The fixture is the smaller of the preferred size and a fraction of free space, rounded down to whole large blocks. Unknown free space yields the minimum and the run is refused, never treated as unlimited."
   },
   "preparation": "Fill every block with a deterministic high-entropy stream, sync the fixture, then read back the first and last 4 KiB. Stamp each 4 KiB write region before timing individual requests. Each workload starts with a sync and up to 64 ramp operations.",
-  "calibration": "Scale whole batches of 1 or 16 operations. All calibration probes share one phase limit per workload. Each ramp and each repetition has its own limit. Per phase, sequential reads cap at 2 GiB and random reads at 131072 operations. Write quotas use the previous 600 MiB/s times target duration, with multipliers of 2 for sequential, 0.25 for random QD1, 1.5 for random QD16, 1 for mixed and 0.25 for write plus data sync. Mixed charges all operations against the write quota.",
+  "calibration": "Start with 16 operations for random QD1 or one operation per worker otherwise. Use the median duration of three equal probes in each step. Grow by 2 to 16 times until reaching a quarter of the target duration or until three doubled probes would exceed the remaining allowance. Scale to the target in whole batches, rounding half up. All calibration probes share one phase limit per workload. Each ramp and each repetition has its own limit. Per phase, sequential reads cap at 2 GiB and random reads at 131072 operations. Write quotas use the previous 600 MiB/s times target duration, with multipliers of 2 for sequential, 0.25 for random QD1, 1.5 for random QD16, 1 for mixed and 0.25 for write plus data sync. Mixed charges all operations against the write quota.",
   "warmup": "Primary metrics retain warm-ups and exclude them from summaries. Derived p99 metrics retain one value per measured repetition.",
   "workloads": [
     {
@@ -172,6 +172,7 @@
     "The fixture must be an unlinked regular file of the expected length. Its first and last 4 KiB blocks must match the generated data before measurement.",
     "Write limits cover preparation, all probes, warm-ups and measurements. The first I/O error aborts the module.",
     "The direct I/O probe requires one full 4 KiB read. A short read aborts the module.",
+    "Use the median of three equal probes per step. Record ramp and probe times in nanoseconds. Request 100 real random QD1 operations when a smaller projection can reach 100 within four target windows.",
     "Each QD1 p99 requires at least 100 operations and a positive nearest rank latency in every measured repetition. Retain unresolved ranks in the observation trace.",
     "For QD1 random reads and writes, record diagnostic p50, p95 and p99.9 at nearest rank from at least 2, 20 and 1000 operations per repetition, respectively. Include ties and exclude warm-ups.",
     "Write workloads report direction-adjusted short-run retention. A ratio below 0.70 raises a validation warning.",
@@ -181,6 +182,7 @@
     "operator cancellation",
     "no scratch directory was provided",
     "the fixture does not fit in the free space reported",
+    "a failed calibration probe or an unmeasurable ramp or probe time",
     "an I/O error during measurement",
     "measurement produced no usable samples"
   ],
@@ -218,7 +220,7 @@
       "latency_fsync.mean": 1.5
     },
     "reference_profile": "DARC-REF-1",
-    "note": "The ten metric keys and weights are unchanged. The storage workload major version changes because calibration, budgets and offset selection changed. Compare only matching workload versions and compatible storage plans."
+    "note": "Version 4 changes calibration and repetition sizing. The ten metric keys, weights, write allowances and offset policy are unchanged from 3.1.3. Compare only matching workload versions and compatible storage plans."
   },
   "licence": "Apache-2.0"
 }

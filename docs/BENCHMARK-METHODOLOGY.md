@@ -1,6 +1,6 @@
 # DARCBench benchmark methodology
 
-This document describes the **local Linux agent 0.3.0-rc.2**. Read it
+This document describes the **local Linux agent 0.3.0-rc.3**. Read it
 alongside the [module catalogue and version rules](BENCHMARK-MODULE-SPEC.md)
 and the [scoring system](SCORING-SYSTEM.md). Historical observations below
 retain the workload definitions used to collect them. This release candidate
@@ -251,6 +251,37 @@ partial cycle can contain a valid observation for one module followed by a
 cancelled attempt with no measurements. That observation remains useful
 even when excluded from retention.
 
+### Performance dips by cycle
+
+An early and a late median can match even if performance fell in between.
+With at least nine complete cycles the report uses the same first third
+as retention, rounded down, as a baseline of at least three observations.
+It compares each later complete cycle separately, including cycles in
+the final third. The ratio is the cycle median divided by the baseline
+median. Invert the ratio for a lower-is-better metric. Count only ratios
+strictly below 0.95. A value of exactly 0.95 ends a streak.
+
+This check covers comparable CPU, memory and storage series with retained
+repetitions and a recognised sampling schedule. A usable value must be
+present in every opening cycle and at least one later cycle. A missing
+later value or an incomplete cycle breaks a streak and contributes
+nothing to the denominator. Count consecutive cycle IDs, without
+interpolation. Report the earliest tie for the lowest ratio and for the
+longest streak. A flag identifies series with a degraded contribution.
+
+Count the same later cycles twice more. For the first count at least
+one measured repetition must fall below the same threshold. For the
+second every measured repetition must fall below it. Include flagged
+repetitions and any extra measurements. Exclude warm-ups. A cycle
+contributes at most once to each count, regardless of its sample size.
+A longer series has more chances to contain one low observation. In a
+single-sample series both checks coincide with the cycle median.
+
+The lowest point and streaks use cycle medians. Neither cycle count nor
+streak length measures elapsed time. Related cycles need not be independent.
+The check does not establish a cause or change the score, verdict, sample
+count or stopping rule.
+
 ### Matching telemetry to cycles
 
 For cycling plans, signed `telemetry.cycle_windows` records the zero-based
@@ -297,7 +328,7 @@ repeated switches. These derived diagnostics leave signed scores unchanged.
 
 ## 3. CPU
 
-[`cpu.mixed` 1.2.1](../benchmarks/cpu/cpu.mixed.json) measures five
+[`cpu.mixed` 4.0.0](../benchmarks/cpu/cpu.mixed.json) measures five
 independent kernels with a single worker and with the effective thread
 count. For each shape divide the work per iteration times iterations per
 worker times workers by elapsed seconds.
@@ -324,6 +355,38 @@ CPU 1.1.1 through 1.2.0 the reader verifies the original fingerprint and
 uses the separately signed map to derive an equivalent comparison key.
 Missing observations leave the comparison unresolved.
 
+Version 2.0.0 changes the JSON output allocation policy. The deterministic
+document is encoded once during setup. For each timed operation each worker
+reserves a new byte vector of that reference length, writes the entire
+document again and parses the pre-encoded reference. The encoder rejects
+a size mismatch or unexpected growth. The output allocation, serialisation,
+parse and destruction are all timed. Growing from a small starting capacity
+could trigger repeated page allocation under the static allocator, making
+equivalent batches run at different rates. See the
+[allocation experiment](experiments/2026-12-29-json-allocation.md).
+
+Version 3.0.0 retains the exact encoded bytes. The encoder uses an owned
+product page and the decoder reads all fields of the independent reference
+into 64 contiguous typed records. String slices borrow the reference. The
+fixed input has no escaped string content requiring a temporary owned copy.
+Missing, extra or mistyped fields and a different record count fail the
+operation. The decoder allocates the record vector once per operation.
+This measures a typed API path. It does not represent the allocation costs
+of constructing a general-purpose JSON tree for an unknown schema.
+
+Version 4.0.0 keeps this schema, input, operation count and byte sequence.
+Each worker reserves 16 KiB on its stack per batch and rewrites exactly
+the reference length on every iteration. An oversized document, a short
+write or an unexpected trailing byte fails the operation. The parser fills
+a fixed array of 64 typed products on the stack and checks the page and
+total. Both shapes time the same code, including scratch initialisation.
+This removes the two large heap requests per iteration from version 3.
+The complete agent still retains evidence as the run progresses.
+
+Keep CPU 1.x, 2.x, 3.x and 4.x results separate. The scoring formula and
+provisional anchors remain unchanged.
+Physical qualification of the new workload needs fresh reference runs.
+
 A common wall interval includes worker creation, launch skew, scratch
 allocation and joins. Workers run independent copies without a start
 barrier or CPU pinning. This measures aggregate throughput. The single
@@ -331,6 +394,41 @@ worker may migrate. Above one worker the reported scaling efficiency is
 the arithmetic mean across kernels of `multi / (single × workers)`. Values
 below 0.5 prompt an informational warning. SMT sharing, quotas, scheduling,
 memory traffic and frequency changes can all affect it.
+
+For `cpu.mixed@4.0.0`, the saved review also pairs **each kernel**
+within each observed cycle. Divide the median timed multi-worker rate by
+the median timed single-worker rate. Report the median of the cycle
+ratios, their observed minimum and maximum, and the median ratio divided
+by the logical worker count. A 2× speedup at four workers gives 50%
+efficiency. This quantity has no upper cap. It does not measure utilization
+or predict performance at other worker counts.
+
+The optional affinity topology gives the number of permitted logical CPUs
+and distinct cores in the reported topology. The same four workers can
+run with four cores available or with two cores and their hardware
+siblings. A quota can further restrict the CPU time available to those
+workers. Keep the allocation with the results. These counts describe
+the scheduler's choices. They cannot establish actual placement, physical
+ownership or hardware topology behind a virtual machine.
+
+Both series need at least three positive timed samples. The review
+requires one result for every observed cycle starting at zero, the same
+worker count above one and consistent CPU settings. Cycling reviews also
+require complete comparison facts for this module. A CPU
+`validation_failed` warning, including a detected allocation change,
+withholds the scaling table. Other degraded CPU cycles stay in the
+description and the review counts them explicitly.
+
+For each sorted series, replace up to one reading with any positive value at fixed sample
+count. Each central rank can move by one place in either direction.
+The lowest possible median equals the median after excluding the two
+largest values from the original series. Excluding the two smallest
+gives the highest. Apply these changes independently to both series in
+each cycle. Divide low multi by high single for the lower bound and
+high multi by low single for the upper bound, then take the median
+across cycles on each side. The resulting interval describes sensitivity
+to these replacements. It has no probability interpretation and never
+changes scoring, validation or the recorded samples.
 
 With the locked `sha2` 0.10.9 defaults the x86 accelerated path checks SHA,
 SSE2, SSSE3 and SSE4.1 together. AArch64 acceleration requires the optional
@@ -382,6 +480,11 @@ the number of allowed logical CPUs sharing it. Any flag degrades the
 module. Incomplete coverage degrades it and withholds the comparison
 fingerprint. The compressed sharing groups enter that fingerprint.
 Earlier contracts remain verifiable without these observations.
+
+A probe equal to the smallest modeled L2 share leaves no space for other
+data under that assumption. The terminal, dashboard and HTML report call
+out equality using the recorded byte counts before any unit conversion.
+Equality has no effect on warnings, eligibility or scoring.
 
 Use `doctor --json` for a preview and `report --diagnostics` for the
 recorded plan by cycle. Changes in available memory can affect sizing
@@ -461,7 +564,7 @@ for one kernel. The normal agent exposes no such override.
 
 ### Storage
 
-[`storage.mixed` 3.1.3](../benchmarks/storage/storage.mixed.json) uses
+[`storage.mixed` 4.0.0](../benchmarks/storage/storage.mixed.json) uses
 a private regular file sized from 292 MiB to 2 GiB on admitted runs.
 The planner clamps the proposed size to at least 64 MiB. A fixture of
 `k` whole MiB must leave at least 2,048 MiB and fit in one eighth of the
@@ -544,6 +647,21 @@ setup and joins. The [Linux synchronization contract](https://man7.org/linux/man
 allows data synchronization to omit some metadata. A write plus data sync
 cannot isolate barrier cost or prove power-loss durability. Ordinary QD1
 write p99 has no per-write sync.
+
+**Repetition sizing in 4.0.0.** Each step times three equal probes and uses
+their median. All probes share one allowance. Stop when the median reaches
+one quarter of the target or the allowance cannot fund three doubled
+probes. Scale to the target in whole synchronous batches. The
+[calibration experiment](experiments/2026-12-30-storage-calibration.md)
+gives the exact steps, rounding and stop conditions.
+
+Before starting warm-ups, request at least 100 operations for a QD1
+random read or write when the last median predicts 100 operations will
+fit within four target windows. Quick can therefore spend more than
+200 ms on a repetition. This is a projection, never a wall-time guarantee.
+A slower projection keeps the shorter count and omits the p99. All
+repetitions use the chosen count. There is no extension or retry after
+observing the measured data. Start a new storage baseline for version 4.
 
 Each measured repetition needs at least 100 observations for a published
 tail. Select one-based rank `ceil(0.99 × N)` in each and report the median
@@ -647,7 +765,10 @@ concurrency throughout that span.
 Each timed metric requires three good measured repetitions. An unusable
 measured download degrades the module even when enough other attempts
 succeed. Inspect all attempts before interpreting the surviving rates.
-The current model scores only `download.single` and `download.multi`.
+The diagnostic Network category uses `download.single` and `download.multi`.
+In `dbs/0.3.0-dev` Network has no influence on Total, including the cap,
+balance and stability calculation. An incomplete network attempt can still
+make a Standard or Deep run partial.
 These application rates include client and service costs. They cannot
 isolate a link bottleneck. Loss, upload and separate IPv4 and IPv6 scores
 are outside this workload. The [TLS design](adr/0011-network-tls-client.md)
@@ -671,7 +792,7 @@ investigation. Retain the observation and its timing evidence.
 
 ### Static web
 
-[`web.static` 2.1.2](../benchmarks/web/web.static.json) starts an HTTP/1.1
+[`web.static` 2.2.0](../benchmarks/web/web.static.json) starts an HTTP/1.1
 origin on `127.0.0.1`. The closed-loop capacity client uses the effective
 thread count clamped to 2–64 connections. It measures 1 KiB keep-alive
 requests, new plaintext and full TLS connections, and 64 KiB and 1 MiB
@@ -732,6 +853,42 @@ overhead. See [load generation](adr/0012-load-generation.md) and the
 
 #### Clock evidence
 
+Starting with 2.2.0 the same process clock also brackets every capacity
+repetition, including warm-ups. The two reads sit outside the existing
+throughput timer. The verifier checks that the elapsed nanoseconds explain
+the reported seconds, then reconstructs CPU percentage from both clock
+deltas. An unavailable CPU delta requires two explicit nulls and a
+metric-specific informational warning. A recorded zero remains distinct
+from a missing reading.
+
+For each of the five shapes, sum process time across **all** measured
+windows and divide by their combined elapsed time. Multiply by 100 to
+express CPU usage relative to one fully occupied core. When every window
+has a positive CPU delta, at least one successful request and no failures,
+also report total CPU microseconds divided by all successful responses.
+This covers client, origin and the remaining process threads. It cannot
+separate memory copying from HTTP processing or estimate user latency.
+The body volume counts successful responses times the fixed object size
+once per response. Protocol bytes and failed transfers are excluded.
+These diagnostics have no score weight.
+
+In a saved dashboard recording, open **HTTP work per response** for the
+cycle you are reading. Two fully occupied logical CPUs add up to 200%.
+The CPU column counts work across threads.
+Latency measures elapsed time for a request at the offered load. Use a
+separate network measurement for bandwidth to another host.
+
+To check sensitivity to local copying, keep the origin, route, HTTP
+header, object size, concurrency, connection policy, buffer size and
+measurement window fixed. Compare a client that reads the complete body
+into a reusable buffer with a client that also copies it into an
+object-sized destination. Check that the compiler retains the copy.
+Track successes, errors, receive calls and process time on each side.
+Alternate the order across fresh processes and compare paired rates
+within a machine. A control that discards data in the kernel changes
+what reaches the application. Its rate cannot replace the throughput
+metric or identify the fraction of time spent copying.
+
 Starting with 2.1.0, each open-loop latency repetition records the
 elapsed window in nanoseconds, including backlog drain, and the
 whole-process CPU delta from
@@ -764,13 +921,13 @@ to the number of responses.
 
 ### PHP and Node.js
 
-[`php.runtime` 2.0.1](../benchmarks/web/php.runtime.json) measures JSON
+[`php.runtime` 2.0.2](../benchmarks/web/php.runtime.json) measures JSON
 encode and decode, array work, template rendering, SHA-256, bcrypt at
 cost 8 and process startup. Record PHP version, CLI SAPI, OPcache and
 thread-safety settings. These CLI measurements cannot predict a production
 FPM pool, a web server integration or an application's cache hit rate.
 
-[`node.runtime` 4.0.0](../benchmarks/web/node.runtime.json) measures JSON
+[`node.runtime` 4.0.1](../benchmarks/web/node.runtime.json) measures JSON
 stringify and parse, server-side rendering, hashing, asynchronous file I/O,
 loading a generated 64-module tree and process startup. The loader clears
 its require cache. Since 4.0.0 the tree is written before the clock starts.
@@ -791,6 +948,19 @@ when the parent observes exit. PHP confirms a probe that would end
 calibration with a second timing, adds a third on disagreement and keeps
 the ordered probe trace.
 
+Since PHP 2.0.2 and Node 4.0.1 the agent samples the direct interpreter's
+resident memory while waiting, starting after 50 ms. It stops the process
+group on a reading above 128 MiB for PHP or 256 MiB for Node and fails the
+module. The same thresholds apply to readiness probes. The installed PHP
+and V8 limits stay unchanged. An observation can add some work to a long
+cold start. The agent never waits for a first observation after exit.
+
+For a completed module, `context.resident_watch` records the threshold in
+bytes, the interval in milliseconds and the counts of successful and
+unavailable readings. A zero count can mean that processes exited quickly.
+The totals exclude the separate readiness probe. Short spikes and other
+processes can go unseen. Run on an isolated machine with spare memory.
+
 ### Databases, WordPress and deployment
 
 The four fixed plans use a [local container runtime](../crates/darcbench-modules/src/container.rs)
@@ -803,6 +973,14 @@ v2 or a combined 1 GiB memory and swap limit on v1. Inspect the actual
 service evidence and the scope of each counter. A local client inside
 the service contributes to its CPU time. Memory peaks can include
 startup and preparation.
+
+MariaDB, WordPress, Valkey and PostgreSQL each have a 90-second
+readiness budget after launch and limit checks. Port connections,
+in-container probes, inspections and pauses share the remaining time.
+Each daemon probe gets at most five seconds. A late readiness reply
+cannot start a measurement. Scheduling, process termination and resource
+cleanup can add wall time. The deployment module times its own readiness
+workload separately.
 
 The agent creates disposable resources. No operator database is accepted
 as a target. Check runtime permissions, image availability, memory,
@@ -832,6 +1010,33 @@ count, mean, population standard deviation, average and maximum lag with
 the independent pgbench summary. An incomplete phase loses all its latency
 metrics. A warning identifies the failure and available rows remain in
 the bundle.
+
+The [pgbench 17 rate schedule](https://www.postgresql.org/docs/17/pgbench.html#PGBENCH-OPTION-RATE)
+can put a transaction behind another transaction on the same client.
+Subtract schedule lag from scheduled latency within each transaction.
+The report computes a second distribution from those paired differences
+and a third from the lags themselves. Use the same p95 rank and sample
+floor in all three. These diagnostics do not change the metrics.
+Total lag divided by total scheduled latency measures the share of
+accumulated latency spent waiting to start. It is distinct from the
+fraction of transactions delayed and from server utilisation.
+
+At a sustained rate of `R` transactions per second, `C` serial clients
+have at most `1000 × C / R` milliseconds on average per transaction
+after dispatch. This necessary condition assumes continuously busy
+clients. It cannot guarantee a delay-free schedule or identify a
+bottleneck. The reported mean lag above 5 ms remains the only
+saturation test for this workload.
+
+An unsuccessful pgbench exit stops the sequence immediately. This also
+applies if pgbench explicitly reports no space left on the device. A
+zero failed-transaction count alone cannot distinguish a successful phase
+from one that lost all clients. Setup and phase errors give the stage,
+exit status when available and a fixed description for that space error.
+Child output can contain database paths and is excluded from these messages.
+An interrupted module may retain earlier confirmed summaries in
+`pgbench_partial` for diagnosis. These carry no scored metrics, cannot
+reconstruct a transaction log and do not authorise a later phase.
 
 The scored **estimated** p95 still uses the printed mean plus 1.645 times
 the printed standard deviation. See the
@@ -898,6 +1103,29 @@ run repeats the checks. Review storage, RAM, network and duration estimates
 even when the risk policy permits a run. A forced acknowledgment can clear
 a warning on a production-risk machine. It cannot clear a blocker.
 
+**Linux software RAID.** A consistency check can consume I/O bandwidth
+even with little load per CPU. The [MD monitor](../crates/darcbench-inventory/src/storage/md.rs)
+reads the [kernel's activity and redundancy counters](https://docs.kernel.org/admin-guide/md.html).
+Checking, rebuilding or degraded arrays raise a production risk for
+workloads, including CPU-only plans. Incomplete visibility raises a
+warning. With `--require-all`, any of these conditions blocks the plan
+even with `--force`. The scope is all visible MD arrays, since CPU, RAM
+and I/O can be shared across filesystems.
+
+For idle arrays with complete coverage, the agent checks again before the
+first module and on each telemetry tick. A change of visible array names,
+loss of coverage, maintenance or degradation requests cancellation. The
+bundle records the stop reason. The monitor cannot see work between ticks,
+arrays hidden by a namespace or a separate hardware controller. It does
+not arm when there was no visible array at inventory time. If the operator
+starts with an existing concern, the bundle discloses the missing guard.
+
+A positive `mismatch_cnt` gets a separate diagnostic. The
+[MD documentation on mismatches](https://man7.org/linux/man-pages/man4/md.4.html)
+explains why the counter alone cannot establish data corruption on a mirror.
+The stricter rules for identifying a comparable RAID1 storage target still
+apply. The benchmark only reads the counters.
+
 **Space and memory.** Check a 2 GiB reserve for state, for results
 including retained evidence and for any required scratch. Unknown
 space fails the corresponding check. The scratch budget combines
@@ -952,6 +1180,23 @@ and checks the results filesystem for a 2 GiB reserve plus expected
 output even for one pass. The [admission experiment](experiments/2026-12-15-endurance-memory.md)
 tests the boundary at seven capacities. The profile's logical workload
 write allowance excludes state, logs and report files.
+
+For Endurance, a faster cycle can leave **less** headroom at the same
+elapsed time. More completed cycles mean more retained measurements.
+Treat the preflight peak as a plan. The [cycle
+check](../crates/darcbench-agent/src/evidence_cost.rs) counts completed
+passes and elapsed seconds separately, then budgets for one more pass.
+It adds space for any excess event bytes already logged and tests the
+projected peak against 60% of the initial available memory.
+
+The live check uses current available memory. It charges new evidence
+and the larger of the work buffers and the space to finish, including
+expanding earlier calibration traces. These phases run sequentially.
+It also checks the RAM module's 25% limit after allowing for evidence
+growth, and checks inodes and free space for the results. A recording
+can therefore end before the target even when the last RSS sample was
+below the preflight estimate. Inspect the recorded stop reason before
+making a shorter plan. A sampled RSS value alone cannot explain a stop.
 
 **External traffic.** One network invocation shares a 512 MiB ceiling for
 decrypted HTTP response bytes read by the application across preparation,
@@ -1103,12 +1348,30 @@ historical evidence stays missing.
 saved bundles and refuses a bad signature. A failed independent check,
 degraded or incomplete module, interrupted run, non-release build or
 Custom result prevents a comparable verdict. It checks agent version,
-target, environment digest, scoring model and calibration status, profiles,
+target, signed executable SHA-256, scoring model and calibration status, profiles,
 cycle duration, scheduled modules, metric coverage, units, directions,
 category contributors, workload majors and signed fingerprints. The
 independent variance limit, required metadata and required contributions
 within the profile also apply. Quick can legitimately omit Network and Web.
 This omission alone does not prevent local comparison of two Quick runs.
+
+The dashboard and CLI default to `same-host`. A differing performance
+inventory digest blocks that comparison. CLI `compare --scope cross-host`
+permits that difference alone and prints both inventory digests. A missing
+or malformed executable hash leaves identity unknown. Different hashes
+conflict even when both builds report the same version. Check published
+artifact provenance separately. Matching inventories cannot identify an
+individual machine.
+
+Code placement can affect timing even for an unchanged kernel. Static
+packages [align adjacent project objects](ARCHITECTURE.md) to reduce
+one source of variation. This does not stabilize offsets within an
+object, guarantee the same generated instructions or control scheduling.
+When evaluating a layout change, hold the toolchain, target and workload
+fixed. Verify the emitted code, alternate the order of complete runs,
+repeat each executable and compare the differences with same-build
+repeats. Record every run, including unstable or interrupted attempts.
+Keep each executable digest separate when establishing reference rates.
 
 A known conflict is `incomparable`. Without a known conflict, insufficient
 verified evidence can leave the status `unknown`. Matching on the available
@@ -1132,7 +1395,7 @@ performance.
 ## 6. Invalidation rules
 
 The [validator](../crates/darcbench-report/src/validate.rs) applies
-`dbv/0.3.0`. For a saved result, offline verification checks the signature,
+`dbv/0.5.0`. For a saved result, offline verification checks the signature,
 [metric evidence](../crates/darcbench-report/src/evidence.rs) and score
 card against the original model. The local verdict produced during a run
 has a different scope. It cannot replace verification of the saved file.

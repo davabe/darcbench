@@ -93,7 +93,18 @@ pub struct ReferenceProfile {
 
 impl ReferenceProfile {
     pub fn get(&self, module_id: &str, metric_key: &str) -> Option<&ReferencePoint> {
-        self.points.get(&format!("{module_id}/{metric_key}"))
+        // Bound temporary storage independently of imported key lengths.
+        // Long custom keys retain the same exact lookup as the public map.
+        let mut key = [0u8; 96];
+        let split = module_id.len();
+        let len = split + 1 + metric_key.len();
+        if len > key.len() {
+            return self.points.get(&format!("{module_id}/{metric_key}"));
+        }
+        key[..split].copy_from_slice(module_id.as_bytes());
+        key[split] = b'/';
+        key[split + 1..len].copy_from_slice(metric_key.as_bytes());
+        self.points.get(std::str::from_utf8(&key[..len]).ok()?)
     }
 }
 
@@ -320,9 +331,9 @@ pub(crate) fn reference_dbs_0_2_0_dev() -> ReferenceProfile {
     // 1 Gbit/s reference port. Payload rates depend on timing, path,
     // provider and client. An interface inventory cannot validate them.
     //
-    // The nominal category weight is 0.08, renormalised over observed
-    // categories. The weakest category may also set the total's upper bound.
-    // Five path metrics had 4 of 7 weight in the previous model. Here they
+    // The downloads define a diagnostic category in dbs/0.3.0-dev.
+    // In dbs/0.2.0-dev that category had weight 0.08 and could cap Total.
+    // Five path metrics had 4 of 7 weight in dbs/0.1.0-dev. Here they
     // remain visible in unreferenced_metrics. The field observations cannot
     // isolate server processing from network and endpoint effects.
     // See docs/FIELD-EVIDENCE.md for a legacy rate above the interface
@@ -795,6 +806,24 @@ pub fn reference_dbs_0_1_0_dev() -> ReferenceProfile {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_preserves_shipped_legacy_and_long_custom_keys() {
+        for mut profile in [provisional_reference(), reference_dbs_0_1_0_dev()] {
+            for (key, point) in &profile.points {
+                let (id, metric) = key.split_once('/').unwrap();
+                assert_eq!(profile.get(id, metric), Some(point));
+            }
+            for length in [0, 89, 90, 91, 96, 512] {
+                let metric = format!("{}é/", "z".repeat(length));
+                let point = profile.points.values().next().unwrap().clone();
+                profile.points.insert(format!("ab/{metric}"), point.clone());
+                assert_eq!(profile.get("ab", &metric), Some(&point));
+                assert_eq!(profile.get("a", &metric), None);
+                assert_eq!(profile.get(&metric, "ab"), None);
+            }
+        }
+    }
 
     #[test]
     fn every_shipped_anchor_is_positive_and_finite() {

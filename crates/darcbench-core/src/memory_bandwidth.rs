@@ -972,11 +972,30 @@ pub struct MemoryDiagnostic {
 }
 
 impl MemoryDiagnostic {
+    /// A raw read at a requested size. The caller supplies the footprint
+    /// independently of the machine's cache sizes. Residency remains unknown.
+    #[cfg(feature = "cache-diagnostic")]
+    pub fn cache_read(kib: u64, workers: u64) -> Result<Self, ModuleError> {
+        if !(32..=2048).contains(&kib) || !kib.is_multiple_of(4) || !(1..=8).contains(&workers) {
+            return Err(ModuleError::Precondition(
+                "cache read needs 32 to 2048 KiB in multiples of 4 and 1 to 8 workers".into(),
+            ));
+        }
+        Ok(Self {
+            access: Access::CacheRead,
+            threads: workers as usize,
+            bytes: kib << 10,
+            min_passes: 1,
+            persistent_workers: false,
+            seed: CORPUS_SEED,
+        })
+    }
+
     /// Reproducible request metadata, even if memory admission fails before
     /// the first allocation. No timing or calibrated work is implied here.
     pub fn settings(self) -> serde_json::Value {
         let shape = if self.threads == 1 { SINGLE } else { MULTI };
-        serde_json::json!({
+        let settings = serde_json::json!({
             "metric": format!("{}.{shape}", self.access.key()),
             "threads": self.threads,
             "persistent_workers": self.persistent_workers,
@@ -985,11 +1004,25 @@ impl MemoryDiagnostic {
             "time_limit_s": DIAGNOSTIC_LIMIT.as_secs(),
             "seed": self.seed.to_string(),
             "unit": self.access.unit(),
-        })
+        });
+        #[cfg(feature = "cache-diagnostic")]
+        if self.access.is_cache_resident() {
+            let mut settings = settings;
+            settings["working_set_source"] = "explicit_kib".into();
+            settings["cache_residency"] = "unknown".into();
+            return settings;
+        }
+        settings
     }
 
     /// Reuse each preparation worker only for the bounded two-worker study.
     pub fn with_persistent_workers(mut self) -> Result<Self, ModuleError> {
+        #[cfg(feature = "cache-diagnostic")]
+        if self.access.is_cache_resident() {
+            return Err(ModuleError::Precondition(
+                "cache read uses fresh workers".into(),
+            ));
+        }
         if self.threads != 2 {
             return Err(ModuleError::Precondition(
                 "persistent workers require a multi-thread metric".into(),
@@ -1235,6 +1268,16 @@ impl MemoryBandwidth {
         control.check()?;
         let threads = params.effective_threads();
         let plan = Plan::sized(&params.facts, threads, diagnostic.map(|d| d.bytes));
+        // An explicit scan can extend beyond L2. The same conservative
+        // three-buffer budget already covers the full requested footprint.
+        #[cfg(feature = "cache-diagnostic")]
+        let plan = match diagnostic {
+            Some(d) if d.access.is_cache_resident() => Plan {
+                cache_bytes: d.bytes,
+                ..plan
+            },
+            _ => plan,
+        };
         plan.validate()?;
         let seed = diagnostic.map_or(CORPUS_SEED, |d| d.seed);
         let mut trace = DiagnosticTrace::default();
@@ -1266,6 +1309,11 @@ impl MemoryBandwidth {
                 plan.multi_contaminated,
             ),
         ] {
+            #[cfg(feature = "cache-diagnostic")]
+            if diagnostic.is_some_and(|d| d.access.is_cache_resident()) {
+                // Neither streaming shape runs in a cache-only experiment.
+                continue;
+            }
             if !contaminated || diagnostic.is_some_and(|d| (shape == "single") != (d.threads == 1))
             {
                 continue;
@@ -1530,7 +1578,11 @@ impl MemoryBandwidth {
 fn cache_cliff(metrics: &[Metric]) -> Option<f64> {
     let cached = metrics.iter().find(|m| m.key == "cache_read.single")?;
     let dram = metrics.iter().find(|m| m.key == "sequential_read.single")?;
-    (dram.value > 0.0).then(|| cached.value / dram.value)
+    if dram.value > 0.0 {
+        Some(cached.value / dram.value)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1806,6 +1858,55 @@ mod tests {
         assert!(matches!(result, Err(ModuleError::Precondition(_))));
         assert!(MemoryDiagnostic::new("latency_random.multi", 32, 1, None).is_err());
         assert!(MemoryDiagnostic::new("cache_read.single", 32, 1, None).is_err());
+    }
+
+    #[cfg(feature = "cache-diagnostic")]
+    #[test]
+    fn explicit_scans_use_the_requested_payload_and_preserve_memory_admission() {
+        let module = MemoryBandwidth::new();
+        let reporter = NullReporter::default();
+        for (kib, workers) in [(32, 1), (384, 2), (512, 4), (2048, 8)] {
+            let diagnostic = MemoryDiagnostic::cache_read(kib, workers).unwrap();
+            let bytes = kib << 10;
+            let required = bytes * workers * PEAK_BUFFERS * BUDGET_DIVISOR;
+            assert!(matches!(
+                module.characterise(Profile::Quick, diagnostic, required - 1, &reporter),
+                Err(ModuleError::Precondition(_))
+            ));
+            assert!(diagnostic.with_persistent_workers().is_err());
+            let mut params = ModuleParams::for_profile(Profile::Quick);
+            params.target_rep_ms = 0; // One pass per repetition for this small fixture.
+            params.facts.available_bytes = Some(required);
+            params.threads = workers as usize;
+            let result = module
+                .run_plan(&params, &reporter, Some(diagnostic))
+                .unwrap();
+            assert_eq!(result.metrics.len(), 1);
+            let metric = &result.metrics[0];
+            let key = if workers == 1 {
+                "cache_read.single"
+            } else {
+                "cache_read.multi"
+            };
+            assert_eq!(metric.key, key);
+            assert_eq!(metric.samples.len(), 6);
+            let context = &result.context;
+            assert_eq!(context["threads"], workers);
+            assert_eq!(context["plan"]["cache_bytes"], bytes);
+            assert_eq!(context["diagnostic"]["working_set_source"], "explicit_kib");
+            assert_eq!(context["diagnostic"]["cache_residency"], "unknown");
+            assert_eq!(context["diagnostic"]["working_set_bytes_per_worker"], bytes);
+            assert_eq!(context["diagnostic"]["effective_passes"], 1);
+            assert!(result
+                .warnings
+                .iter()
+                .all(|w| w.code != WarningCode::MemoryPressure));
+            assert!(context.get("cache_cliff").is_none());
+            for sample in &metric.samples {
+                let mib = sample.value * sample.duration_ms / 1000.0;
+                assert!((mib - (kib * workers) as f64 / 1024.0).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]

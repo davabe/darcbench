@@ -1,5 +1,8 @@
 # Storage evidence for storage.mixed 3.0.0 through 3.1.3
 
+This page describes the v3 sizing policy. For new runs see the
+[storage 4.0.0 calibration and replay](2026-12-30-storage-calibration.md).
+
 2026-12-15 · Source audit, synthetic timing and bounded file tests
 
 **A pass has a hard limit on logical write payload. The QD labels identify synchronous workers. The reported p99 is the median of per-repetition percentiles.** The [implementation](../../crates/darcbench-modules/src/storage_mixed.rs) and [published manifest](../../benchmarks/storage/storage.mixed.json) keep all ten metric keys, units, directions and scoring weights. Version 3 changes calibration, offset selection and work limits. Compare like versions, matching plans, filesystems and I/O modes. The scoring formulas are unchanged.
@@ -236,10 +239,11 @@ selects 99. A final time of 64 ms selects 100. The first two cases
 must retain all five rank observations and withhold the metric. These
 inputs exercise the arithmetic and do not reconstruct the CI timers.
 
-Run the [calibration test](../../crates/darcbench-modules/src/storage_mixed.rs)
-and [signed replay test](../../crates/darcbench-report/src/evidence.rs)
-with `cargo test --locked -p darcbench-modules --lib quick_qd1_keeps`
-and `cargo test --locked -p darcbench-report --lib quick_storage_replays`.
+At [the v3 revision](https://github.com/davabe/darcbench/commit/9f349c6ab101c8e36111c84af52491cc95b3479e)
+run `cargo test --locked -p darcbench-modules --lib quick_qd1_keeps`.
+The current [reader](../../crates/darcbench-report/src/evidence.rs)
+still checks that record with
+`cargo test --locked -p darcbench-report --lib quick_storage_replays`.
 The reader must reject altered ranks and missing warnings for either
 direction. [End-to-end tests](../../scripts/e2e.sh) distinguish a consistent
 partial record from release coverage. The release gate still requires

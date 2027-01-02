@@ -1,3 +1,4 @@
+import { FakeEventSource } from './test/eventSource';
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -32,6 +33,29 @@ function fold(events: DarcEvent[], from: RunView = reduceRunView(initialRunView,
 }
 
 describe('the event fold', () => {
+  it('retains the measured estimates and comparison settings without keeping raw traces', () => {
+    const wire = moduleCompleted(0);
+    const metric = wire.result.metrics[0]!;
+    const estimate = { ...metric.summary, ci95: [81, 103] as [number, number] };
+    const reading = { ...metric, summary: estimate, samples: [{ value: 123 }], detail: 'raw measurements' };
+    wire.result.metrics = [reading];
+    wire.result.context = {
+      threads: 8, plan: { l2_bytes: 123456, scratch: 'fixture data' },
+      calibration_probes: { iterations: [123] },
+    };
+    const view = fold([wire]);
+    const result = view.results[0]!;
+    expect(result.metrics).toEqual([{
+      key: metric.key, direction: metric.direction, unit: metric.unit, value: metric.value,
+      summary: { n: estimate.n, cv: estimate.cv, ci95: estimate.ci95 },
+    }]);
+    expect(result.settings).toContain('123456');
+    expect(result).not.toHaveProperty('context');
+    expect(result.settings).not.toContain('fixture data');
+    expect(wire.result.metrics[0]).toBe(reading);
+    expect(wire.result.context).toHaveProperty('calibration_probes');
+  });
+
   it('follows a run from creation to its verdict', () => {
     const view = fold([
       runCreated(0),
@@ -53,6 +77,25 @@ describe('the event fold', () => {
     expect(view.verdict).toBe('local');
     expect(view.progress).toBe(1);
     expect(view.lastSeq).toBe(6);
+  });
+
+  it('keeps readings but withdraws final arithmetic on interruption or invalidation', () => {
+    const state = fold([runCreated(0), moduleCompleted(1), score(2, true, [category('compute', 927)], 927)]);
+    const done = runCompleted(3);
+    const verdict = { ...done.verdict, state: 'invalid' as const };
+    for (const last of [
+      { ...done, state: 'cancelled' as const },
+      { ...done, state: 'failed' as const },
+      { ...done, verdict },
+      { ...done, type: 'run.invalidated' as const, verdict },
+    ]) {
+      const final = fold([last], state);
+      expect(final.total).toBeNull();
+      expect(final.categories).toEqual([]);
+      expect(final.scoresFinal).toBe(true);
+      expect(final.results).toBe(state.results);
+      expect(state.total).toBe(927);
+    }
   });
 
   // The reconnect guarantee: EventSource resends from Last-Event-ID, and a
@@ -97,6 +140,18 @@ describe('the event fold', () => {
     expect(view.uncalibrated).toBe(true);
   });
 
+  it('clears provisional scores when the final card is absent or the stream skips a frame', () => {
+    const points = [category('compute', 850)];
+    const provisional = fold([score(0, false, points, 800)]);
+    const missing = fold([runCompleted(1)], provisional);
+    expect(missing).toMatchObject({ total: null, categories: [], scoresFinal: false });
+    const gap = fold([sample(2)], provisional);
+    expect(gap).toMatchObject({ total: null, categories: [], incomplete: true });
+    const final = fold([score(3, true, points, 950), runCompleted(4)], gap);
+    expect(final).toMatchObject({ total: null, categories: [], incomplete: true, scoresFinal: true });
+    expect(provisional.total).toBe(800);
+  });
+
   it('keeps gaps in the visible memory and load series independent', () => {
     const missing = { load1: false, memory: false, swap: true };
     const view = fold([
@@ -114,6 +169,29 @@ describe('the event fold', () => {
       cgroupCpus: 2.1, throttledPeriods: 3 });
     const partial = fold([{ ...telemetry(1, 7), cpu_external_unavailable: true }]);
     expect(partial.latest).toMatchObject({ cpuBusy: 7, cpuExternal: null });
+  });
+
+  it('keeps agent RSS independent of host memory and preserves sampled peaks beyond the chart', () => {
+    const first = { ...telemetry(0), agent_rss_bytes: 2048, procfs: { load1: true, memory: false, swap: false } };
+    const view = fold([first]);
+    expect(view.latest).toMatchObject({ memUsed: null, agentRssBytes: 2048 });
+    const later = fold(Array.from({ length: TELEMETRY_WINDOW }, (_, i) =>
+      ({ ...telemetry(i + 1), agent_rss_bytes: 1024 })), view);
+    expect(later.telemetry[0]?.agentRssBytes).toBe(1024);
+    expect(later).toMatchObject({ agentRssPeakBytes: 2048, agentRssMissing: false });
+    const gap = fold([telemetry(TELEMETRY_WINDOW + 1)], later);
+    expect(gap.latest?.agentRssBytes).toBeNull();
+    expect(gap).toMatchObject({ agentRssPeakBytes: 2048, agentRssMissing: true });
+    const next = reduceRunView(gap, { type: 'reset', runId: 'run_y' });
+    expect(next).toMatchObject({ agentRssPeakBytes: null, agentRssMissing: false });
+  });
+
+  it.each([undefined, 0, -1024, 1025, 2 ** 53, NaN])('rejects unavailable or malformed agent RSS (%s)', rss => {
+    const view = fold([{ ...telemetry(0), agent_rss_bytes: rss }]);
+    expect(view.latest?.agentRssBytes).toBeNull();
+    expect(view).toMatchObject({ agentRssPeakBytes: null, agentRssMissing: true });
+    const later = fold([{ ...telemetry(1), agent_rss_bytes: 4096 }], view);
+    expect(later).toMatchObject({ agentRssPeakBytes: 4096, agentRssMissing: true });
   });
 
   it('retains source and alarm flags only on the tick reporting them', () => {
@@ -156,40 +234,6 @@ describe('the event fold', () => {
     expect(next.liveMetrics).not.toBe(initialRunView.liveMetrics);
   });
 });
-
-/** Enough of `EventSource` to drive the hook: named listeners, open, error, close. */
-class FakeEventSource {
-  static CLOSED = 2;
-  readyState = 0;
-  static instances: FakeEventSource[] = [];
-  readonly listeners = new Map<string, ((event: MessageEvent<string>) => void)[]>();
-  onopen: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  onmessage: ((event: MessageEvent<string>) => void) | null = null;
-  closed = false;
-
-  constructor(readonly url: string) {
-    FakeEventSource.instances.push(this);
-  }
-
-  addEventListener(kind: string, listener: (event: MessageEvent<string>) => void) {
-    this.listeners.set(kind, [...(this.listeners.get(kind) ?? []), listener]);
-  }
-
-  close() {
-    this.closed = true;
-  }
-
-  emit(event: DarcEvent) {
-    this.emitRaw(event.type, JSON.stringify(event));
-  }
-
-  emitRaw(kind: string, data: string) {
-    for (const listener of this.listeners.get(kind) ?? []) {
-      listener(new MessageEvent(kind, { data }));
-    }
-  }
-}
 
 describe('useRunStream', () => {
   beforeEach(() => {
@@ -355,6 +399,49 @@ describe('useRunStream', () => {
     expect(hook.result.current.metrics.map((row) => [row.module, row.cycle, row.value])).toEqual([
       ['runtime.node', 0, 1], ['runtime.node', 1, 4], ['runtime.php', 0, 2],
     ]);
+  });
+
+  it('bounds the displayed history and reuses finished rows while samples arrive', () => {
+    const { hook, source } = connected();
+    const count = 1000;
+    act(() => {
+      for (let i = 0; i < count; i++) {
+        const event = moduleCompleted(i);
+        event.result.cycle = i;
+        source.emit(event);
+      }
+      vi.advanceTimersByTime(FLUSH_MS);
+    });
+    const finished = hook.result.current.metrics;
+    expect(finished).toHaveLength(2);
+    expect(finished.map(row => row.cycle)).toEqual([count - 2, count - 1]);
+    expect(hook.result.current.view.results).toHaveLength(count);
+    act(() => {
+      source.emit(sample(count));
+      vi.advanceTimersByTime(FLUSH_MS);
+    });
+    const rows = hook.result.current.metrics;
+    expect(rows.map(row => row.cycle)).toEqual([count - 2, count - 1, null]);
+    expect(rows[0]).toBe(finished[0]);
+    expect(rows[1]).toBe(finished[1]);
+  });
+
+  it('follows the latest measurements again when switching runs', () => {
+    const { hook, source } = connected();
+    function replay(stream: FakeEventSource, runId: string) {
+      for (let cycle = 0; cycle < 3; cycle++) {
+        const event = moduleCompleted(cycle);
+        event.result.cycle = cycle;
+        stream.emit({ ...event, run_id: runId });
+      }
+      vi.advanceTimersByTime(FLUSH_MS);
+    }
+    act(() => replay(source, runCreated(0).run_id));
+    act(() => hook.result.current.cycleWindow!.select(0));
+    expect(hook.result.current.metrics.map(row => row.cycle)).toEqual([0, 1]);
+    act(() => hook.result.current.connect('run_other'));
+    act(() => replay(FakeEventSource.instances.at(-1)!, 'run_other'));
+    expect(hook.result.current.metrics.map(row => row.cycle)).toEqual([1, 2]);
   });
 
   it('ignores foreign frames and flags a missing sequence', () => {

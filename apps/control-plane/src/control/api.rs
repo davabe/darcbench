@@ -1,5 +1,5 @@
 //! No cookies, query tokens, arbitrary file paths or remote commands.
-use super::{access, connect, evidence, history, scope, Service};
+use super::{access, connect, evidence, history, retention, scope, Service};
 use axum::{
     body::{to_bytes, Bytes},
     extract::{Request, State},
@@ -94,6 +94,13 @@ pub(super) fn single_header<'a>(
     Ok(Some(value.to_str().map_err(|_| BAD)?))
 }
 
+fn before_id(headers: &HeaderMap) -> Result<i64, Error> {
+    match single_header(headers, "before-id")? {
+        None => Ok(i64::MAX),
+        Some(value) => value.parse::<i64>().ok().filter(|id| *id > 0).ok_or(BAD),
+    }
+}
+
 /// Receive the request, then finish an upload whether or not anybody is waiting.
 ///
 /// Dropping a half-done request rolls back its rows but cannot recall a file
@@ -101,8 +108,8 @@ pub(super) fn single_header<'a>(
 /// otherwise fill the disk with objects no quota counts. The permit moves
 /// along, so abandoned work still counts towards the concurrency limit.
 ///
-/// The other requests change rows alone and are better undone. Finishing a
-/// rotation would retire a key whose replacement nobody received.
+/// Leave other work cancellable before commit. A deletion interrupted
+/// after committing its intent remains visible and can be resumed.
 async fn accept(app: Arc<Service>, request: Request) -> Reply {
     let permit = app.permits.clone().try_acquire_owned().map_err(|_| BUSY)?;
     let (parts, body) = request.into_parts();
@@ -156,6 +163,20 @@ async fn dispatch(app: &Service, parts: Parts, bytes: Bytes) -> Reply {
         .await?;
     let actor = access::authenticate(&tx, &hash).await?;
     scope(&tx, actor.team).await?;
+    if let ("DELETE", ["runs", run]) = (method, route) {
+        if actor.kind != "owner" {
+            return Err(DENIED);
+        }
+        if !bytes.is_empty() {
+            return Err(BAD);
+        }
+        let seq = retention::prepare(&tx, &actor, &app.objects, run, &parts.headers).await?;
+        tx.commit().await?;
+        let tx = client.transaction().await?;
+        let result = retention::finish(&tx, &actor, &app.objects, run, seq).await?;
+        tx.commit().await?;
+        return Ok(result);
+    }
     let result = match (method, route) {
         ("POST", ["enrol"]) if actor.kind == "invite" => {
             access::redeem(&tx, &actor, token, &bytes).await?
@@ -177,12 +198,22 @@ async fn dispatch(app: &Service, parts: Parts, bytes: Bytes) -> Reply {
             access::grant(&tx, &actor, &bytes, false).await?
         }
         ("POST", ["invites"]) if actor.manage() => access::grant(&tx, &actor, &bytes, true).await?,
-        ("GET", ["principals"]) if actor.manage() => access::list(&tx, &actor).await?,
+        ("GET", ["principals"]) if actor.manage() => {
+            access::list(&tx, &actor, before_id(&parts.headers)?).await?
+        }
         ("DELETE", ["principals", id]) if actor.manage() => {
             access::revoke(&tx, &actor, id.parse().map_err(|_| BAD)?).await?
         }
-        ("GET", ["audit"]) if actor.manage() => access::events(&tx, &actor).await?,
+        ("GET", ["audit"]) if actor.manage() => {
+            access::events(&tx, &actor, before_id(&parts.headers)?).await?
+        }
         ("GET", ["history.html"]) => history::snapshot_rows(&tx, &actor).await?,
+        ("POST", ["revalidate"]) if actor.manage() => {
+            if !bytes.is_empty() {
+                return Err(BAD);
+            }
+            history::revalidate(&tx, &actor).await?
+        }
         ("GET", ["runs"]) => history::runs(&tx, &actor, &parts.headers).await?,
         ("GET", ["runs", run]) => history::detail(&tx, &actor, run).await?,
         ("POST", ["runs", run, "rescore"]) if actor.manage() => {

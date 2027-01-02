@@ -46,12 +46,14 @@ The decision is unchanged; these record what carrying it out settled.*
 
 - The index lives at `<state>/index.db`, a sibling of `runs/` rather than
   something inside it, so the documented run-directory layout is untouched.
-- **Disposability is enforced, not merely intended.** `reconcile` runs at every
-  startup: it indexes bundles the database does not know about and forgets runs
+- **Disposability.** `reconcile` runs at dashboard startup, idle `status` and
+  before pruning. It indexes new or changed bundles and forgets runs
   whose directory has gone. Deleting `index.db` therefore costs a rebuild and
   nothing else, and an operator clearing space with `rm -rf` does not end up
   with a list of runs that no longer exist. An index that cannot be opened at
-  all degrades to an in-memory one; the agent still runs benchmarks.
+  all degrades to an in-memory one. The agent still runs benchmarks.
+  The CLI run path skips archive scans before a measurement. A status poll
+  during a benchmark shows only cached history and labels it as such.
 - Index writes are best-effort and never fail a run. A run that completed,
   scored and signed has done its job, and failing it afterwards because a cache
   of its metadata would not write gets the hierarchy above exactly backwards.

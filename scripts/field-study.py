@@ -19,9 +19,12 @@ import sys
 import time
 from typing import NamedTuple
 
-VERSION = "0.3.0-rc.2"
-MODEL = "dbs/0.2.0-dev"
-WORKLOADS = {"cpu.mixed": ("1.2.1", 10), "memory.bandwidth": ("4.0.0", 13)}
+VERSION = "0.3.0-rc.3"
+MODEL = "dbs/0.3.0-dev"
+SCHEMA = "darcbench.field/2"
+WORKLOADS = {"cpu.mixed": ("4.0.0", 10), "memory.bandwidth": ("4.0.0", 13)}
+MODULE_VERSIONS = {name: version for name, (version, _) in WORKLOADS.items()}
+EXPECTED_MODULES = " and ".join(f"{name}@{version}" for name, version in MODULE_VERSIONS.items())
 PLAN = ["--profile", "standard", "--modules", ",".join(WORKLOADS)]
 SHAPE = ("single_bytes", "multi_bytes_per_thread", "cache_bytes", "peak_alloc_bytes")
 ATTEMPTS = 5
@@ -30,6 +33,7 @@ MIN_FREE = 3 << 30
 # These are additional limits for this supervised field protocol.
 MAX_RUN_SECONDS = 900
 MAX_C = 85
+TARGET_MS = 300
 
 
 class Stop(Exception):
@@ -63,7 +67,7 @@ def check_preflight(preflight):
     for finding in preflight["findings"]:
         code = finding["check"]
         require(not finding["blocking"] and finding["severity"] != "error", "Blocking finding")
-        require(code not in {"system.production", "system.listener_coverage", "system.load",
+        require(code not in {"system.production", "system.listener_coverage", "system.load", "storage.md_raid",
                              "cpu.thermal", "memory.swap"}, "Review host safety")
         if finding["severity"] != "info":
             require(code in {"cpu.governor", "memory.allocation", "environment.load_ceiling"},
@@ -82,6 +86,12 @@ def check_machine(inventory):
     require(system["scope"] in {"bare_metal", "unknown"}, "This study excludes guests")
     require(inventory["software"]["production_likelihood"] == "unlikely",
             "Potential production services")
+    md = inventory.get("storage", {}).get("md_raid")
+    if md is not None:
+        require(isinstance(md, dict) and type(md.get("arrays")) is int and md["arrays"] > 0
+                and all(type(md.get(k)) is int and md[k] == 0
+                        for k in ("checking", "rebuilding", "degraded", "unknown")),
+                "Review Linux software RAID activity or coverage")
     # The operator separately confirms a dedicated physical host. Preserve
     # an unknown firmware classification throughout the report.
     return system["scope"]
@@ -95,6 +105,8 @@ def admit(inspect, doctor, baseline):
             "Wrong distribution")
     require(doctor["profile"] == "custom" and doctor["workload_profile"] == "standard"
             and doctor["modules"] == list(WORKLOADS), "Wrong study plan")
+    require(doctor.get("module_versions") == MODULE_VERSIONS,
+            f"Wrong workload versions in doctor. Expected {EXPECTED_MODULES}")
     check_preflight(doctor["preflight"])
     workers = doctor["effective_cpus"]
     require(0 < workers == doctor["worker_limit"] == doctor["affinity_cpus"]
@@ -145,6 +157,33 @@ def optional_read(path):
         return path.read_text().strip()
     except FileNotFoundError:
         return None
+
+
+def md_snapshot(root=Path("/sys/block"), table=Path("/proc/mdstat")):
+    """Check visible arrays, retaining their identities only in process memory."""
+    try:
+        arrays = []
+        for device in sorted(root.iterdir()):
+            if not device.name.startswith("md"):
+                continue
+            md = device / "md"
+            level = (md / "level").read_text().strip()
+            action = optional_read(md / "sync_action")
+            degraded = optional_read(md / "degraded")
+            plain = level in ("linear", "raid0")
+            require(level and (action == "idle" or (plain and action is None))
+                    and (degraded == "0" or (plain and degraded is None)),
+                    "Linux software RAID is busy, degraded or unreadable")
+            arrays.append((device.name, level))
+        # Membership only. Never use a name from the proc table as a path.
+        proc = optional_read(table)
+        if proc is not None:
+            names = {parts[0] for line in proc.splitlines() if len(parts := line.split()) >= 2
+                     and parts[0].startswith("md") and parts[1] == ":"}
+            require(names == {name for name, _ in arrays}, "Linux software RAID coverage changed")
+        return tuple(arrays)
+    except (OSError, UnicodeError):
+        raise Stop("Cannot check Linux software RAID activity") from None
 
 
 def critical_limit(path):
@@ -331,11 +370,30 @@ def refusal_summary(path, root=Path("/sys/class/hwmon")):
         notes = []
         if preflight.get("risk") == "production_risk":
             notes.append("production risk")
+        # Only fixed labels may reach public CI logs. Messages can contain
+        # private paths, listener details or other machine-specific data.
+        for finding in preflight.get("findings", []):
+            code = finding.get("check")
+            if code in ("system.production", "system.listener_coverage", "system.load", "storage.md_raid"):
+                notes.append(code)
+            elif finding.get("blocking") is True:
+                if code in ("state.directory", "storage.free_space", "storage.results_space",
+                            "storage.results_inodes", "storage.scratch_space", "cpu.thermal", "memory.allocation",
+                            "memory.worker_budget", "run.retained_evidence", "modules.dependencies"):
+                    notes.append(code)
+                else:
+                    notes.append("other blocker")
+        indicators = data.get("production_indicators")
+        if "system.production" in notes and isinstance(indicators, dict):
+            if indicators.get("hosting_panel") is True:
+                notes.append("hosting panel")
+            if indicators.get("service_listener") is True:
+                notes.append("service listener")
         if "cpu_temp_c" in data and data["cpu_temp_c"] is None:
             notes.append("CPU temperature unavailable")
             if core_only_visible(root):
                 notes.append("Intel core channels visible without a package channel")
-        return " (" + ", ".join(notes) + ")" if notes else ""
+        return " (" + ", ".join(dict.fromkeys(notes)) + ")" if notes else ""
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         return ""
 
@@ -364,6 +422,7 @@ def invoke(binary, folder, action, arguments=(), sensors=None):
     status = {"started_unix": time.time(), "exit": None}
     dest = folder / f"{action}.json"
     try:
+        arrays = md_snapshot() if action == "run" else None
         # Never inherit proxy credentials, tokens or an ambient DARCBENCH_HOME.
         with dest.open("xb") as stdout, (folder / f"{action}.stderr").open("xb") as stderr:
             process = subprocess.Popen(
@@ -380,6 +439,7 @@ def invoke(binary, folder, action, arguments=(), sensors=None):
                             reading = observe(sensors)
                             print(json.dumps({"seconds": elapsed, **reading}), file=output, flush=True)
                             check_temperature(reading)
+                            require(md_snapshot() == arrays, "Linux software RAID membership changed")
                             # Account for acquisition and evidence writes before waiting.
                             remaining = MAX_RUN_SECONDS - (time.monotonic() - started)
                             require(remaining > 0, "Study wall time limit reached")
@@ -390,6 +450,7 @@ def invoke(binary, folder, action, arguments=(), sensors=None):
                         # A successful exit between checks cannot waive the deadline.
                         require(time.monotonic() - started < MAX_RUN_SECONDS,
                                 "Study wall time limit reached")
+                        require(md_snapshot() == arrays, "Linux software RAID membership changed")
                 else:
                     process.wait(timeout=120)
             finally:
@@ -428,6 +489,22 @@ def preflight_event(events):
     raise Stop("Missing run preflight")
 
 
+def interior_gap(values):
+    """Largest relative spacing with at least two measurements on each side."""
+    ordered = sorted(values)
+    return max((ordered[i] - ordered[i - 1]) / ordered[i]
+               for i in range(2, len(ordered) - 1))
+
+
+def replacement_range(values):
+    """Exact median bounds if one measurement changes, at fixed sample count."""
+    ordered = sorted(values)
+    # The median is monotone in every observation. To minimise it, replace
+    # a maximum by a minimum. The opposite replacement maximises it.
+    return [statistics.median([ordered[0], *ordered[:-1]]),
+            statistics.median([*ordered[1:], ordered[-1]])]
+
+
 def measure(metric, module, context):
     key = metric["key"]
     samples = metric["samples"]
@@ -442,7 +519,8 @@ def measure(metric, module, context):
             require(math.isfinite(value) and value > 0, "Invalid measured sample")
     measured = samples[2:]
     values = [sample["value"] for sample in measured]
-    median = statistics.median(values)
+    within = spread(values)
+    median = within["median"]
     require(math.isclose(metric["value"], median, rel_tol=1e-12), "Wrong metric median")
     suffix = "iterations" if module == "cpu.mixed" else "passes"
     work = context["calibration"][f"{key}.{suffix}"]
@@ -451,22 +529,36 @@ def measure(metric, module, context):
         "unit": metric["unit"], "direction": metric["direction"], "n": n,
         "median": median, "first_seven": statistics.median(values[:7]),
         "work_per_rep": work, "outliers": len(metric["outliers"]),
+        "warmup_ms": [sample["duration_ms"] for sample in samples[:2]],
+        "within_cv": within["cv"], "within_scaled_relative_mad": within["scaled_relative_mad"],
+        "interior_gap_fraction": interior_gap(values),
+        "median_after_one_replacement": replacement_range(values),
         "duration_ms": statistics.median(sample["duration_ms"] for sample in measured),
     }
 
 
+def check_build(meta, expected_hash, target):
+    require(meta.get("agent_build_hash") == f"sha256:{expected_hash}" and
+            meta.get("agent_version") == VERSION and meta.get("build_profile") == "release" and
+            meta.get("build_target") == target, "Unexpected agent build")
+
+
+def pinned_plan(args):
+    # Check inside each executing process, including after a path replacement
+    # between the preview and collection. Keep the independent file digest.
+    return [*PLAN, "--expect-agent-sha256", args.sha256]
+
+
 def analyse(bundle, doctor, expected_hash, target):
-    meta, run, scores = bundle["meta"], bundle["run"], bundle["scores"]
-    require(meta["agent_build_hash"] == f"sha256:{expected_hash}" and
-            meta["agent_version"] == VERSION and meta["build_profile"] == "release" and
-            meta["build_target"] == target, "Unexpected agent build")
+    run, scores = bundle["run"], bundle["scores"]
+    check_build(bundle["meta"], expected_hash, target)
     require(run["profile"] == "custom" and run["workload_profile"] == "standard"
             and run["state"] == "completed", "Run incomplete or wrong plan")
     require(scores["scoring_model"] == MODEL and scores["uncalibrated"] is True
             and scores["total_is_standard"] is False, "Unexpected score model or status")
-    expected = [{"id": k, "version": v} for k, (v, _) in WORKLOADS.items()]
+    expected = [{"id": k, "version": v} for k, v in MODULE_VERSIONS.items()]
     require(run["modules"] == expected == [m["module"] for m in bundle["modules"]],
-            "Wrong workloads or versions")
+            f"Wrong workloads or versions in bundle. Expected {EXPECTED_MODULES}")
     metrics, comparability, flags = {}, [], {}
     for module in bundle["modules"]:
         name, context = module["module"]["id"], module["context"]
@@ -480,14 +572,15 @@ def analyse(bundle, doctor, expected_hash, target):
                 require(context["plan"][key] == doctor["memory_plan"][key], "Actual plan changed")
         sampling = context["sampling"]
         require((context["target_rep_ms"], sampling["base_reps"], sampling["max_reps"],
-                 sampling["stability_bound"]) == (300, 7, 14, 0.15), "Unexpected sampling plan")
+                 sampling["stability_bound"]) == (TARGET_MS, 7, 14, 0.15), "Unexpected sampling plan")
         comparability.append(context["darcbench.comparability"]["fingerprint"])
         require(len(module["metrics"]) == WORKLOADS[name][1], "Incomplete metrics")
         for metric in module["metrics"]:
             key = name + "." + metric["key"]
             require(key not in metrics, "Duplicate metric")
             metrics[key] = measure(metric, name, context)
-    return {"duration_ms": run["duration_ms"], "flags": flags, "metrics": metrics}, comparability
+    return {"duration_ms": run["duration_ms"], "flags": flags, "metrics": metrics,
+            "module_versions": {m["id"]: m["version"] for m in run["modules"]}}, comparability
 
 
 def spread(values):
@@ -509,14 +602,19 @@ def summarise(runs):
         observations = [run["metrics"][key] for run in runs]
         require(len({(item["unit"], item["direction"]) for item in observations}) == 1,
                 "Metric definition changed")
+        errors = [abs(item["duration_ms"] / TARGET_MS - 1) for item in observations]
+        work = [item["work_per_rep"] for item in observations]
         result[key] = {
             "unit": observations[0]["unit"], "direction": observations[0]["direction"],
             "selected": spread([item["median"] for item in observations]),
             "first_seven": spread([item["first_seven"] for item in observations]),
             "extensions": sum(item["n"] == 14 for item in observations),
             "measured": sum(item["n"] for item in observations),
-            "median_abs_timing_error_fraction": statistics.median(
-                abs(item["duration_ms"] / 300 - 1) for item in observations),
+            "median_abs_timing_error_fraction": statistics.median(errors),
+            "max_abs_timing_error_fraction": max(errors),
+            "median_within_cv": statistics.median(item["within_cv"] for item in observations),
+            "max_within_cv": max(item["within_cv"] for item in observations),
+            "work_per_rep_min": min(work), "work_per_rep_max": max(work),
         }
     return result
 
@@ -527,21 +625,27 @@ def check_signed_thermals(doctor, signed, bundle):
     summary = bundle.get("telemetry", {})
     require(core_declared(signed) == (expected is not None)
             and summary.get("cpu_core_coverage") == expected, "Signed thermal source changed")
+    # The agent can catch peaks between two independent readings, including
+    # on package sensors. A thermal zone need not expose a critical limit.
+    peak, margin = summary.get("cpu_temp_c_max"), summary.get("cpu_critical_margin_c_min")
+    samples = summary.get("samples", 0)
+    require(samples > 0 and peak is not None and 0 < peak < MAX_C,
+            "Missing or unsafe signed CPU temperature")
+    if expected is not None or doctor.get("cpu_critical_margin_c") is not None:
+        require(margin is not None and summary.get("cpu_critical_margin_samples") == samples,
+                "Incomplete signed CPU margins")
+    require(margin is None or (math.isfinite(margin) and margin > 5),
+            "Unsafe signed CPU margin")
     if expected is not None:
-        require(summary["samples"] > 0
-                and summary["cpu_critical_margin_samples"] == summary["samples"]
-                and summary.get("cpu_critical_margin_partial", False) is False,
+        require(summary.get("cpu_critical_margin_partial", False) is False,
                 "Incomplete signed core readings")
-        peak, margin = summary.get("cpu_temp_c_max"), summary.get("cpu_critical_margin_c_min")
-        require(peak is not None and 0 < peak < MAX_C and margin is not None
-                and math.isfinite(margin) and margin > 5, "Unsafe signed core readings")
 
 
 def collect(args, folder, doctor, sensors, scope):
     directory = folder.parent / "state/runs"
     before = set(directory.glob("run_*"))
     try:
-        output = invoke(args.binary, folder, "run", PLAN, sensors)
+        output = invoke(args.binary, folder, "run", pinned_plan(args), sensors)
     finally:
         # Retain and verify terminal evidence even on cancellation or refusal.
         new = set(directory.glob("run_*")) - before
@@ -579,7 +683,8 @@ def study(args, report):
         print(f"Checking readiness for attempt {number}.", flush=True)
         require(digest(args.binary) == args.sha256, "Binary digest mismatch")
         inspection = invoke(args.binary, folder, "inspect")
-        doctor = invoke(args.binary, folder, "doctor", PLAN)
+        doctor = invoke(args.binary, folder, "doctor", pinned_plan(args))
+        check_build(doctor, args.sha256, args.target)
         scope = admit(inspection, doctor, baseline)
         if baseline is None:
             baseline = doctor
@@ -664,7 +769,8 @@ def main():
     except OSError:
         parser.error("Cannot create a new study directory")
     report = {
-        "schema": "darcbench.field/1", "label": args.label or secrets.token_hex(6),
+        "schema": SCHEMA, "label": args.label or secrets.token_hex(6),
+        "module_versions": MODULE_VERSIONS,
         "version": VERSION, "commit": args.commit, "target": args.target,
         "agent_sha256": args.sha256, "mode": "collect" if args.collect else "preview",
         "status": "incomplete", "runs": [],

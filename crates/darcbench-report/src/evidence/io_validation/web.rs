@@ -2,7 +2,10 @@
 
 use super::*;
 use serde::Serialize;
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
+
+mod capacity;
+pub use capacity::{capacity_diagnostics, WebCapacity, WebCapacityShape};
 
 const SMALL: &str = "requests.small_keepalive";
 const MEAN: &str = "latency.small_mean";
@@ -145,35 +148,45 @@ impl Latency {
                 n as f64 / self.achieved_rate_per_s * 1000.0
             });
         }
-        let ns = row.get("window_ns")?.as_u64()?;
-        let window = Duration::from_nanos(ns).as_secs_f64();
-        if ns == 0 || self.achieved_rate_per_s != n as f64 / window {
+        let window = clock_window(module, MEAN, row)?.as_secs_f64();
+        if self.achieved_rate_per_s != n as f64 / window {
             return None;
-        }
-        let cpu = row.get("process_cpu_ns")?;
-        if cpu.is_null() {
-            if !self.process_cpu_pct.is_null()
-                || !module.warnings.iter().any(|w| {
-                    w.code == WarningCode::Informational && w.metric_key.as_deref() == Some(MEAN)
-                })
-            {
-                return None;
-            }
-        } else {
-            let used = Duration::from_nanos(cpu.as_u64()?).as_secs_f64();
-            if self.process_cpu_pct.as_f64()? != used / window * 100.0 {
-                return None;
-            }
         }
         Some(window * 1000.0)
     }
+}
+
+/// CPU and wall reads are separate clocks. A missing CPU delta must be
+/// explicit and explained for the affected metric, even on a warm-up.
+fn clock_window(module: &ModuleResult, key: &str, row: &Value) -> Option<Duration> {
+    let window = Duration::from_nanos(row.get("window_ns")?.as_u64()?);
+    if window.is_zero() {
+        return None;
+    }
+    let cpu = row.get("process_cpu_ns")?;
+    let pct = row.get("process_cpu_pct")?;
+    if cpu.is_null() {
+        if !pct.is_null()
+            || !module.warnings.iter().any(|w| {
+                w.code == WarningCode::Informational && w.metric_key.as_deref() == Some(key)
+            })
+        {
+            return None;
+        }
+    } else {
+        let used = Duration::from_nanos(cpu.as_u64()?).as_secs_f64();
+        if pct.as_f64()? != used / window.as_secs_f64() * 100.0 {
+            return None;
+        }
+    }
+    Some(window)
 }
 
 pub(in crate::evidence) fn supported(module: &ModuleResult) -> bool {
     module.module.id.as_str() == "web.static"
         && matches!(
             module.module.version.as_str(),
-            "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2"
+            "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2" | "2.2.0"
         )
 }
 
@@ -258,8 +271,10 @@ pub(super) fn check(plan: &Plan<'_>) -> Result<f64> {
     if ctx.get("tls_resumption").and_then(Value::as_bool) != Some(false) {
         return Err(("", "context.tls_resumption"));
     }
-    if matches!(m.module.version.as_str(), "2.1.0" | "2.1.1" | "2.1.2")
-        && ctx.get("process_cpu_clock").and_then(Value::as_str) != Some("CLOCK_PROCESS_CPUTIME_ID")
+    if matches!(
+        m.module.version.as_str(),
+        "2.1.0" | "2.1.1" | "2.1.2" | "2.2.0"
+    ) && ctx.get("process_cpu_clock").and_then(Value::as_str) != Some("CLOCK_PROCESS_CPUTIME_ID")
     {
         return Err(("", "context.process_cpu_clock"));
     }
@@ -286,18 +301,20 @@ pub(super) fn check(plan: &Plan<'_>) -> Result<f64> {
     let mut elapsed = 0.0;
     let capacity = ctx
         .get("capacity_attempts")
-        .and_then(|v| BTreeMap::<String, Vec<Capacity>>::deserialize(v).ok())
+        .and_then(Value::as_object)
         .filter(|map| map.len() == SHAPES.len())
         .ok_or(CAPACITY)?;
     let mut small = Vec::new();
     for (key, unit, factor) in SHAPES {
         let entries = capacity
             .get(key)
+            .and_then(Value::as_array)
             .filter(|v| v.len() == plan.reps())
             .ok_or(CAPACITY)?;
         let mut series = Vec::new();
         let mut usable = Vec::new();
-        for (i, entry) in entries.iter().enumerate() {
+        for (i, row) in entries.iter().enumerate() {
+            let entry = Capacity::deserialize(row).map_err(|_| (key, CAPACITY.1))?;
             if (entry.rep, entry.warmup) != plan.phase(i)
                 || !fits(phase_ms as f64, entry.seconds * 1000.0)
                 || !fits(entry.seconds * 1000.0, entry.duration_ms)
@@ -324,6 +341,9 @@ pub(super) fn check(plan: &Plan<'_>) -> Result<f64> {
                 duration_ms: entry.duration_ms,
                 value,
             });
+        }
+        if m.module.version == "2.2.0" && WebCapacityShape::collect(m, key, entries).is_none() {
+            return Err((key, CAPACITY.1));
         }
         plan.series(
             key,
@@ -465,7 +485,7 @@ pub(super) fn check(plan: &Plan<'_>) -> Result<f64> {
     }
     for (key, series) in [(MEAN, means), (TAIL, tails)] {
         let usable = series.iter().filter(|s| !s.warmup && s.value > 0.0).count();
-        let unresolved = matches!(m.module.version.as_str(), "2.1.1" | "2.1.2")
+        let unresolved = matches!(m.module.version.as_str(), "2.1.1" | "2.1.2" | "2.2.0")
             && unresolved_web_latencies(m).any(|affected| affected == key);
         plan.series(
             key,

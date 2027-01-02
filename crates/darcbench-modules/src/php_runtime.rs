@@ -67,7 +67,9 @@ use crate::module::{
 use crate::runtime_exec::{self, ScriptFile};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "2.0.1";
+pub const VERSION: &str = "2.0.2";
+/// Admission estimate and sampled resident memory stop threshold.
+pub(crate) const RESIDENT_BYTES: u64 = 128 << 20;
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -81,7 +83,6 @@ impl Workload {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<MetricSpec> {
     WORKLOADS
         .iter()
@@ -121,7 +122,7 @@ const SCRIPT_NAME: &str = "darcbench-php-bench.php";
 ///
 /// Every entry still has to pass the safe-path check before it is used, and
 /// every entry that fails is reported whether or not it was reached first.
-const PHP_CANDIDATES: &[&str] = &[
+pub(crate) const PHP_CANDIDATES: &[&str] = &[
     "/usr/local/bin/php",
     "/usr/bin/php",
     "/usr/bin/php8.4",
@@ -326,7 +327,7 @@ impl BenchmarkModule for PhpRuntime {
     fn estimated_peak_memory_bytes(&self, _params: &ModuleParams) -> u64 {
         // One CLI interpreter at a time. Allow headroom for loaded extensions.
         // The host's own PHP configuration is outside the agent's control.
-        128 << 20
+        RESIDENT_BYTES
     }
 
     fn manifest(&self) -> &ModuleManifest {
@@ -374,8 +375,13 @@ impl BenchmarkModule for PhpRuntime {
             )
         })?;
         let script = ScriptFile::write(scratch, SCRIPT_NAME, BENCH_PHP)?;
-        let invocation =
-            runtime_exec::Invocation::new(&interpreter, &script, INVOCATION_TIMEOUT, reporter);
+        let invocation = runtime_exec::Invocation::new(
+            &interpreter,
+            &script,
+            INVOCATION_TIMEOUT,
+            reporter,
+            RESIDENT_BYTES,
+        );
         let description = invocation.describe(
             &["version", "sapi", "opcache_jit", "memory_limit"],
             &["opcache_enabled", "opcache_loaded", "zts", "debug_build"],
@@ -573,7 +579,7 @@ impl BenchmarkModule for PhpRuntime {
 
         let mut context = serde_json::Map::new();
         context.insert("workload_version".into(), VERSION.into());
-        invocation.record_startup_wait(&mut context, &mut warnings);
+        invocation.record_supervision(&mut context, &mut warnings);
         context.insert(
             "build_target".into(),
             format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS).into(),

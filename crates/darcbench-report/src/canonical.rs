@@ -32,6 +32,56 @@ use serde::Serialize;
 
 pub const CANONICALIZATION: &str = "DCJ/1";
 
+/// SHA-256 sink for long documents and recordings. Both providers hash
+/// the exact same bytes. The workload kernels use their own algorithms.
+pub(crate) struct StreamDigest(
+    #[cfg(feature = "ring-digest")] ring::digest::Context,
+    #[cfg(not(feature = "ring-digest"))] sha2::Sha256,
+);
+
+impl Default for StreamDigest {
+    fn default() -> Self {
+        #[cfg(feature = "ring-digest")]
+        let inner = ring::digest::Context::new(&ring::digest::SHA256);
+        #[cfg(not(feature = "ring-digest"))]
+        let inner = sha2::Sha256::default();
+        Self(inner)
+    }
+}
+
+impl StreamDigest {
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        #[cfg(not(feature = "ring-digest"))]
+        use sha2::Digest;
+        self.0.update(bytes);
+    }
+
+    pub(crate) fn finish(self) -> [u8; 32] {
+        #[cfg(feature = "ring-digest")]
+        {
+            let mut bytes = [0; 32];
+            bytes.copy_from_slice(self.0.finish().as_ref());
+            bytes
+        }
+        #[cfg(not(feature = "ring-digest"))]
+        {
+            use sha2::Digest;
+            self.0.finalize().into()
+        }
+    }
+}
+
+impl std::io::Write for StreamDigest {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum CanonicalError {
     #[error("value could not be serialised: {0}")]
@@ -104,6 +154,24 @@ pub fn canonical_digest<T: Serialize>(value: &T) -> Result<String, CanonicalErro
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_and_one_shot_digests_match_across_buffer_boundaries() {
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        let data: Vec<_> = (0..=255u8).cycle().take(256 * 1024 + 7).collect();
+        for len in [0, 1, 55, 56, 63, 64, 65, 8191, 8192, 8193, data.len()] {
+            let bytes = &data[..len];
+            let reference: [u8; 32] = Sha256::digest(bytes).into();
+            for width in [1, 47, 64, 8192, bytes.len().max(1)] {
+                let mut sink = StreamDigest::default();
+                for chunk in bytes.chunks(width) {
+                    sink.write_all(chunk).unwrap();
+                }
+                assert_eq!(sink.finish(), reference);
+            }
+        }
+    }
 
     #[test]
     fn keys_are_emitted_in_sorted_order() {

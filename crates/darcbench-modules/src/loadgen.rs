@@ -258,8 +258,7 @@ pub struct LoadOutcome {
 impl LoadOutcome {
     /// One core for the entire window represents 100%.
     pub fn process_cpu_pct(&self) -> Option<f64> {
-        let cpu = self.process_cpu?;
-        (!self.elapsed.is_zero()).then(|| cpu.as_secs_f64() / self.elapsed.as_secs_f64() * 100.0)
+        cpu_pct(self.process_cpu, self.elapsed)
     }
 
     /// Report the measured condition. Target rejections can produce the
@@ -333,7 +332,10 @@ pub fn measure_capacity(
 pub(crate) struct CapacitySample {
     pub(crate) completed: u64,
     pub(crate) errors: u64,
-    pub(crate) seconds: f64,
+    pub(crate) elapsed: Duration,
+    /// All threads, including the local origin. CPU reads bracket the same
+    /// worker launch and drain as the throughput window.
+    pub(crate) process_cpu: Option<Duration>,
 }
 
 impl CapacitySample {
@@ -342,7 +344,11 @@ impl CapacitySample {
     }
 
     pub(crate) fn rate(&self) -> f64 {
-        self.completed as f64 / self.seconds.max(f64::MIN_POSITIVE)
+        self.completed as f64 / self.elapsed.as_secs_f64().max(f64::MIN_POSITIVE)
+    }
+
+    pub(crate) fn process_cpu_pct(&self) -> Option<f64> {
+        cpu_pct(self.process_cpu, self.elapsed)
     }
 }
 
@@ -362,6 +368,7 @@ pub(crate) fn capacity_sample(
     }
     let served = AtomicU64::new(0);
     let errors = AtomicU64::new(0);
+    let cpu_start = process_cpu_time();
     let started = Instant::now();
     let deadline = started
         .checked_add(duration)
@@ -393,13 +400,15 @@ pub(crate) fn capacity_sample(
         return Err(ModuleError::Cancelled);
     }
     let elapsed = started.elapsed();
+    let process_cpu = elapsed_cpu(cpu_start, process_cpu_time());
     if elapsed.is_zero() {
         return Err(ModuleError::Workload(
             "capacity clock did not advance".into(),
         ));
     }
     Ok(CapacitySample {
-        seconds: elapsed.as_secs_f64(),
+        elapsed,
+        process_cpu,
         completed: served.load(Ordering::Relaxed),
         errors: errors.load(Ordering::Relaxed),
     })
@@ -674,6 +683,14 @@ pub(crate) fn process_cpu_time() -> Option<Duration> {
 
 fn elapsed_cpu(start: Option<Duration>, end: Option<Duration>) -> Option<Duration> {
     end?.checked_sub(start?)
+}
+
+fn cpu_pct(cpu: Option<Duration>, elapsed: Duration) -> Option<f64> {
+    let cpu = cpu?;
+    if elapsed.is_zero() {
+        return None;
+    }
+    Some(cpu.as_secs_f64() / elapsed.as_secs_f64() * 100.0)
 }
 
 #[cfg(test)]
@@ -1001,7 +1018,7 @@ mod tests {
         let target = LateLaunch(AtomicU64::new(0));
         let sample = capacity_sample(&target, 1, Duration::from_millis(5)).unwrap();
         assert_eq!((sample.completed, sample.errors), (0, 0));
-        assert!(sample.seconds >= 0.005);
+        assert!(sample.elapsed >= Duration::from_millis(5));
         assert_eq!(sample.rate(), 0.0);
         assert!(sample.idle());
         let target = LateLaunch(AtomicU64::new(0));
@@ -1031,7 +1048,10 @@ mod tests {
         assert!(sample.errors > 0);
         assert_eq!(sample.errors, attempts / 2);
         assert_eq!(sample.completed, attempts.div_ceil(2));
-        assert_eq!(sample.rate(), sample.completed as f64 / sample.seconds);
+        assert_eq!(
+            sample.rate(),
+            sample.completed as f64 / sample.elapsed.as_secs_f64()
+        );
     }
 
     #[test]

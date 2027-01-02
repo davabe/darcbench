@@ -128,23 +128,38 @@ pub const WIDE_RATIO: f64 = 1.25;
 /// establish a population model. Callers must exclude warm-ups and withhold
 /// the label across failed attempts or missing observations.
 pub fn separated_band_switches(values: &[f64]) -> Option<usize> {
-    let n = values.len();
-    if n < MIN_SPREAD_SAMPLES || values.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+    if values.len() < MIN_SPREAD_SAMPLES {
         return None;
     }
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
+    let high = separated_band_cutoff(&sorted)?;
+    Some(
+        values
+            .windows(2)
+            .filter(|w| (w[0] >= high) != (w[1] >= high))
+            .count(),
+    )
+}
+
+/// Return the smallest value in the upper band, using the same criteria as
+/// [`separated_band_switches`]. Callers computing other rank statistics can
+/// reuse their sorted sample. Invalid or unordered samples have no cutoff.
+pub fn separated_band_cutoff(sorted: &[f64]) -> Option<f64> {
+    let n = sorted.len();
+    if n < MIN_SPREAD_SAMPLES
+        || sorted[0] <= 0.0
+        || !sorted[n - 1].is_finite()
+        || !sorted.is_sorted()
+    {
+        return None;
+    }
     let support = n.div_ceil(4).max(2);
     for split in support..=n - support {
         let low = sorted[split - 1];
         let high = sorted[split];
         if high / low >= WIDE_RATIO && low / sorted[0] <= 1.15 && sorted[n - 1] / high <= 1.15 {
-            return Some(
-                values
-                    .windows(2)
-                    .filter(|w| (w[0] >= high) != (w[1] >= high))
-                    .count(),
-            );
+            return Some(high);
         }
     }
     None
@@ -626,6 +641,24 @@ mod tests {
         assert!(checked > 100, "the sweep must actually cover something");
     }
     use super::*;
+
+    #[test]
+    fn ranked_band_cutoff_rejects_unordered_and_nonpositive_samples() {
+        assert_eq!(
+            separated_band_cutoff(&[10., 10., 10., 12.5, 12.5]),
+            Some(12.5)
+        );
+        assert_eq!(separated_band_cutoff(&[10., 10., 10., 12.4, 12.4]), None);
+        assert_eq!(separated_band_cutoff(&[10., 10., 9.99, 15., 15.]), None);
+        for value in [0., -1., f64::NAN, f64::INFINITY] {
+            for index in 0..6 {
+                let mut sample = [10., 10., 10., 20., 20., 20.];
+                sample[index] = value;
+                assert_eq!(separated_band_cutoff(&sample), None);
+                assert_eq!(separated_band_switches(&sample), None);
+            }
+        }
+    }
 
     #[test]
     fn separated_bands_keep_order_and_require_support_on_both_sides() {

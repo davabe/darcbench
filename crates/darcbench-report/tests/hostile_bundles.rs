@@ -176,10 +176,17 @@ fn no_single_edit_to_a_signed_result_is_accepted_or_crashes_a_reader() {
         .map_or(DEFAULT_STRIDE, |raw| {
             raw.parse().expect("a positive stride")
         });
+    assert!(stride > 0, "DARCBENCH_HOSTILE_STRIDE must be positive");
     let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/2026-08");
     let mut documents = Vec::new();
-    for entry in std::fs::read_dir(corpus).unwrap() {
-        let path = entry.unwrap().path();
+    // Sampling every nth edit must visit the same fields regardless of
+    // the filesystem's directory enumeration order.
+    let mut files: Vec<_> = std::fs::read_dir(corpus)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    files.sort_unstable();
+    for path in files {
         if path.extension().is_some_and(|kind| kind == "json") {
             let raw = std::fs::read(&path).unwrap();
             Bundle::from_json(&raw).unwrap().verify_signature().unwrap();
@@ -198,9 +205,11 @@ fn no_single_edit_to_a_signed_result_is_accepted_or_crashes_a_reader() {
             }
         }
     }
+    let generated = cases.len();
     let cases: Vec<_> = cases.into_iter().step_by(stride).collect();
     let key = AgentKey::generate().unwrap();
     let next = AtomicUsize::new(0);
+    let exercised = AtomicUsize::new(0);
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
     let broken: Vec<String> = std::thread::scope(|scope| {
         let threads: Vec<_> = (0..workers)
@@ -213,6 +222,7 @@ fn no_single_edit_to_a_signed_result_is_accepted_or_crashes_a_reader() {
                         let Some(edited) = apply(&documents[*index], path, edit) else {
                             continue;
                         };
+                        exercised.fetch_add(1, Ordering::Relaxed);
                         let fault = catch_unwind(AssertUnwindSafe(|| judge(&edited, path, &key)))
                             .unwrap_or_else(|_| Some("a reader panicked".into()));
                         if let Some(fault) = fault {
@@ -229,11 +239,16 @@ fn no_single_edit_to_a_signed_result_is_accepted_or_crashes_a_reader() {
             .flat_map(|thread| thread.join().unwrap())
             .collect()
     });
+    let applied = exercised.load(Ordering::Relaxed);
+    eprintln!(
+        "Generated {generated} edits, selected {} at stride {stride}, applied {applied}, skipped {} unchanged or empty cases",
+        cases.len(), cases.len() - applied
+    );
     assert!(
         broken.is_empty(),
         "{} of {} edits broke a promise:\n{}",
         broken.len(),
-        cases.len(),
+        applied,
         broken
             .iter()
             .take(40)
@@ -241,5 +256,6 @@ fn no_single_edit_to_a_signed_result_is_accepted_or_crashes_a_reader() {
             .collect::<Vec<_>>()
             .join("\n")
     );
-    assert!(cases.len() > 500, "the corpus shrank to {}", cases.len());
+    assert!(cases.len() > 500, "only {} edits selected", cases.len());
+    assert!(applied > 0, "no edits exercised a reader");
 }

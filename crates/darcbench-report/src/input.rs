@@ -14,6 +14,35 @@ use serde_json::{Map, Number, Value};
 
 use crate::Bundle;
 
+mod file;
+
+/// Keep storage for repeated settings bounded while deserializing an array.
+/// All values are still decoded, including those of unverified documents.
+pub(super) fn read_modules<'de, D: Deserializer<'de>>(
+    input: D,
+) -> Result<Vec<ModuleResult>, D::Error> {
+    struct Results;
+
+    impl<'de> Visitor<'de> for Results {
+        type Value = Vec<ModuleResult>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a sequence")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut modules = Vec::new();
+            while let Some(mut module) = seq.next_element::<ModuleResult>()? {
+                module.share_repeated_context(&mut modules);
+                modules.push(module);
+            }
+            Ok(modules)
+        }
+    }
+
+    input.deserialize_seq(Results)
+}
+
 impl Bundle {
     /// Read a complete bundle with no fields discarded or silently rewritten.
     /// Accept DCJ/1-equivalent spacing, escaping, decimal spelling and key order.
@@ -114,8 +143,8 @@ impl<'de> Visitor<'de> for EventValue {
 }
 
 /// Compare in place without allocating another potentially large document.
-/// A different spelling falls through to the order-independent check below.
-fn matches_agent_encoding(bundle: &Bundle, bytes: &[u8]) -> bool {
+/// A different spelling requires the caller's general JSON path.
+pub(crate) fn matches_agent_encoding(value: &impl serde::Serialize, bytes: &[u8]) -> bool {
     struct Compare<'a>(&'a [u8]);
 
     impl Write for Compare<'_> {
@@ -131,9 +160,9 @@ fn matches_agent_encoding(bundle: &Bundle, bytes: &[u8]) -> bool {
 
     let mut output = Compare(bytes);
     let result = if bytes.starts_with(b"{\n") {
-        serde_json::to_writer_pretty(&mut output, bundle)
+        serde_json::to_writer_pretty(&mut output, value)
     } else {
-        serde_json::to_writer(&mut output, bundle)
+        serde_json::to_writer(&mut output, value)
     };
     result.is_ok() && output.0.is_empty()
 }
@@ -260,6 +289,59 @@ mod tests {
             r#"{"a":1e999}"#,
         ] {
             assert!(event_value(invalid.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn signed_calibration_timers_survive_both_read_paths_and_reject_duplicates() {
+        let key = crate::signing::AgentKey::generate().expect("keygen");
+        let mut original = Bundle::from_json(ORIGINAL.as_bytes()).expect("historical input");
+        original.environment.redact_for_signing();
+        let trace = serde_json::json!({
+            "test.metric":[{"iterations":1,"elapsed_ms":[-0.0,1.0,u64::MAX]}]
+        });
+        original.modules[0]
+            .context
+            .insert("calibration_probes".into(), trace);
+        original.sign(&key).expect("signed");
+        let digest = original.digest().expect("digest");
+        let encoded = serde_json::to_string(&original).expect("compact");
+        let sorted = serde_json::to_value(&original).expect("sorted");
+        for bytes in [
+            encoded.as_bytes().to_vec(),
+            serde_json::to_vec_pretty(&original).expect("pretty"),
+            serde_json::to_vec(&sorted).expect("ordered"),
+            encoded
+                .replace("test.metric", r"test\u002emetric")
+                .into_bytes(),
+        ] {
+            let parsed = Bundle::from_json(&bytes).expect("preserved");
+            assert_eq!(parsed.modules[0].context.calibration_size(), Some((1, 1)));
+            parsed.verify_signature().expect("signature");
+            assert_eq!(parsed.digest().expect("digest"), digest);
+            assert_eq!(
+                serde_json::to_string(&parsed).expect("same fields"),
+                encoded
+            );
+        }
+        let changed = encoded.replacen("[-0.0,1.0,", "[0.0,1.0,", 1);
+        assert_ne!(changed, encoded);
+        let different = Bundle::from_json(changed.as_bytes()).expect("valid shape");
+        assert!(different.verify_signature().is_err());
+        for (field, replacement) in [
+            (
+                r#""elapsed_ms":[-0.0"#,
+                r#""elapsed\u005fms":[],"elapsed_ms":[-0.0"#,
+            ),
+            (r#""test.metric":["#, r#""test.metric":[],"test.metric":["#),
+            (
+                r#""calibration_probes":{"#,
+                r#""calibration_probes":{},"calibration_probes":{"#,
+            ),
+        ] {
+            let duplicate = encoded.replacen(field, replacement, 1);
+            assert_ne!(duplicate, encoded);
+            assert!(Bundle::from_json(duplicate.as_bytes()).is_err());
         }
     }
 

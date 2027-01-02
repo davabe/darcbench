@@ -101,7 +101,13 @@ const FALLBACK: &str = include_str!("../ui/fallback.html");
 
 /// Route the fallback console loads its script from.
 const FALLBACK_SCRIPT_ROUTE: &str = "/__darcbench/fallback.js";
-const FALLBACK_SCRIPT: &str = include_str!("../ui/fallback.js");
+// Ship a single same-origin module even without a JavaScript toolchain.
+// The full dashboard imports this same frame reader through Vite.
+const FALLBACK_SCRIPT: &str = concat!(
+    include_str!("../ui/live.mjs"),
+    "\n",
+    include_str!("../ui/fallback.js")
+);
 
 #[cfg(test)]
 // In tests, `unwrap`/`expect` panicking *is* the failure signal.

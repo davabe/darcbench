@@ -14,9 +14,11 @@
 //! is itself a fact worth recording, and because half-written state is worse
 //! than a clearly-labelled incomplete result.
 
+pub(crate) mod control;
+
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::index::RunIndex;
@@ -25,6 +27,7 @@ use crate::preflight::LoadGuard;
 use darcbench_inventory::cpu::{CpuAllocation, CpuBudget, CpuInfo, CpuQuota};
 #[cfg(test)]
 use darcbench_inventory::platform::Scope;
+use darcbench_inventory::storage::{MdMonitor, StorageInfo};
 use darcbench_inventory::{Inventory, TelemetrySampler, TelemetrySnapshot};
 use darcbench_modules::module::{InterpreterEvent, ModuleReporter};
 use darcbench_modules::{MachineFacts, ModuleError, ModuleOutput, ModuleParams, Registry};
@@ -38,7 +41,8 @@ use darcbench_protocol::{
     ModuleId, ModuleRef, Profile, ResultState, RunId, RunState, RunSummary, ENDURANCE_MAX_MINUTES,
     ENDURANCE_MIN_MINUTES, PROTOCOL_VERSION,
 };
-use darcbench_report::bundle::{Bundle, BundleMeta, CycleWindow, RunRecord, TelemetrySummary};
+use darcbench_report::bundle::{Bundle, BundleMeta, CycleWindow, RunRecord};
+use darcbench_report::telemetry_series::TelemetrySeries;
 use darcbench_report::{validate_bundle, AgentKey};
 use darcbench_scoring::{ProvisionalScores, ScoringModel};
 use tokio::sync::{broadcast, watch};
@@ -68,13 +72,12 @@ const TELEMETRY_INTERVAL_MS: u64 = 1000;
 /// * `digest` is a running SHA-256 over the *canonical* (DCJ/1) form, which is
 ///   what a signature can be checked against independently of formatting.
 ///
-/// Retaining serialised bytes rather than `Envelope` values is deliberate:
-/// it is the smaller of the two, it is exactly what gets written, and it makes
-/// the memory cost of a long run proportional to the file it produces. The
-/// stream includes every sample and result, so cost varies by cycle rate.
+/// Keep the exact wire bytes in memory. On multi-cycle runs, compact
+/// completed blocks between passes. Capacity planning always uses the
+/// uncompressed size, including every sample and result.
 #[derive(Debug)]
 struct EventRecord {
-    ndjson: Vec<u8>,
+    ndjson: crate::event_bytes::EventBytes,
     digest: sha2::Sha256,
     failed: bool,
 }
@@ -83,37 +86,31 @@ impl EventRecord {
     fn new() -> Self {
         use sha2::Digest;
         Self {
-            ndjson: Vec::new(),
+            ndjson: Default::default(),
             digest: sha2::Sha256::new(),
             failed: false,
         }
     }
 
-    fn append(&mut self, envelope: &Envelope) {
+    /// Only a complete transport line with a canonical counterpart can
+    /// advance the digest. Any failure still prevents publication.
+    fn append_line(
+        &mut self,
+        value: &impl serde::Serialize,
+    ) -> Result<(), darcbench_report::canonical::CanonicalError> {
         use sha2::Digest;
-        // A failure here is a bug in the event types, not a runtime condition,
-        // and dropping the event from the record while it stays in the replay
-        // buffer would be the one outcome worse than either. Both encodings are
-        // therefore attempted independently and a failure is loud.
-        match serde_json::to_vec(envelope) {
-            Ok(bytes) => {
-                self.ndjson.extend_from_slice(&bytes);
-                self.ndjson.push(b'\n');
-            }
-            Err(error) => {
-                self.failed = true;
-                tracing::error!(%error, seq = envelope.seq, "event could not be encoded");
-            }
-        }
-        match darcbench_report::canonical_json(envelope) {
-            Ok(bytes) => {
-                self.digest.update(&bytes);
-                self.digest.update(b"\n");
-            }
-            Err(error) => {
-                self.failed = true;
-                tracing::error!(%error, seq = envelope.seq, "event could not be canonicalised");
-            }
+        let bytes = self
+            .ndjson
+            .append_line(value)
+            .inspect_err(|_| self.failed = true)?;
+        self.digest.update(&bytes);
+        self.digest.update(b"\n");
+        Ok(())
+    }
+
+    fn append(&mut self, envelope: &Envelope) {
+        if let Err(error) = self.append_line(envelope) {
+            tracing::error!(%error, seq = envelope.seq, "event could not be encoded");
         }
     }
 
@@ -135,6 +132,20 @@ impl EventRecord {
 /// a latency optimisation for the runs a dashboard is likely to be looking at,
 /// not a correctness requirement.
 const RETAINED_RUNS_IN_MEMORY: usize = 8;
+
+/// A few long recordings dwarf eight ordinary runs. Charge the size of
+/// the published JSON as a cheap proxy, without serializing the graph
+/// again. This bounds the cache weight, not process RSS.
+const RETAINED_BUNDLE_BYTES: u64 = 16 << 20;
+
+pub(crate) type StoredReplay = darcbench_report::event_log::PreparedReplay<std::fs::File>;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StoredReplayError {
+    UnknownRun,
+    PrivateDiagnostic,
+    LogUnavailable,
+}
 
 /// Cycles an endurance run completes before the duration target may end it.
 ///
@@ -264,6 +275,15 @@ fn allocation_change(initial: &CpuAllocation, live: &CpuAllocation) -> Option<Wa
     })
 }
 
+fn md_change(monitor: Option<&MdMonitor>) -> Option<Warning> {
+    let monitor = monitor?;
+    (!monitor.remains_idle()).then(|| Warning {
+        code: WarningCode::ValidationFailed,
+        message: "Linux software RAID activity, redundancy or visibility changed. The watchdog stopped the run. Check the arrays before measuring again.".into(),
+        metric_key: None,
+    })
+}
+
 /// A read spans several files. Keep the identity of the specific attempt
 /// that was active at its start, even if the next cycle repeats the ID.
 struct TelemetryScope {
@@ -341,7 +361,7 @@ impl Watchdog {
         handle: &RunHandle,
         snapshot: TelemetrySnapshot,
         scope: Option<TelemetryScope>,
-        allocation_changed: Option<Warning>,
+        environment_changed: Option<Warning>,
     ) -> bool {
         // Match a contention observation to the same module through the
         // warning and event writes. No system reads happen under this lock.
@@ -354,7 +374,7 @@ impl Watchdog {
         let verdict =
             match self.check_sample(handle, &snapshot, epoch, active.is_some(), scope.is_none()) {
                 abort @ Some(WatchdogVerdict::Abort(_)) => abort,
-                other => allocation_changed.map(WatchdogVerdict::Abort).or(other),
+                other => environment_changed.map(WatchdogVerdict::Abort).or(other),
             };
         if scope.is_some() || verdict.is_some() || self.consecutive_hot > 0 {
             handle.record_telemetry(active.cloned(), snapshot);
@@ -559,8 +579,36 @@ pub(crate) enum RunError {
     InvalidPlan { code: &'static str, message: String },
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error(transparent)]
+    CommitSpace(#[from] crate::evidence_cost::CommitSpace),
     #[error("{0}")]
     Internal(String),
+}
+
+impl RunError {
+    /// Keep the earlier reason (a guard or refusal) separate from the
+    /// publication failure. Do not copy raw I/O errors into a shared bundle.
+    fn publication_failure(&self, previous: Option<&str>) -> String {
+        let mut message = String::from("The signed run artifacts could not be saved.");
+        match self {
+            Self::CommitSpace(limit) => message.push_str(&format!(" {limit}")),
+            Self::Io(error) => match error.kind() {
+                std::io::ErrorKind::StorageFull => {
+                    message.push_str(" The results filesystem ran out of space.");
+                }
+                std::io::ErrorKind::QuotaExceeded => {
+                    message.push_str(" The results filesystem quota was exceeded.");
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if let Some(reason) = previous {
+            message.push(' ');
+            message.push_str(reason);
+        }
+        message
+    }
 }
 
 /// A named preset expands before any event or signed record is produced.
@@ -596,6 +644,7 @@ pub(crate) const STANDARD_LOCAL_MODULES: [&str; 4] = [
 /// Custom without losing the workload's repetition policy or duration.
 #[derive(Debug)]
 pub(crate) struct RunPlan {
+    require_all: bool,
     profile: Profile,
     workload: Profile,
     modules: Vec<ModuleId>,
@@ -604,12 +653,34 @@ pub(crate) struct RunPlan {
 
 impl RunPlan {
     pub(crate) fn from_cli(args: crate::cli::PlanArgs) -> Result<Self, RunError> {
-        Self::from_selection(
+        if let Some(expected) = args.expect_agent_sha256 {
+            // Check the executing image, even if the path used for a preceding
+            // doctor invocation now refers to another build. This is distinct
+            // from the preflight findings that --force can acknowledge.
+            let actual = BundleMeta::new(AGENT_VERSION).agent_build_hash;
+            if actual.as_deref() != Some(&expected) {
+                return Err(RunError::InvalidPlan {
+                    code: "agent.executable",
+                    message: if actual.is_some() {
+                        "agent SHA-256 differs from --expect-agent-sha256".into()
+                    } else {
+                        "cannot read the agent executable to check --expect-agent-sha256".into()
+                    },
+                });
+            }
+        }
+        let mut plan = Self::from_selection(
             &Registry::builtin(),
             args.profile,
             args.modules,
             args.duration_minutes,
-        )
+        )?;
+        plan.require_all = args.require_all;
+        Ok(plan)
+    }
+
+    pub(crate) fn require_all(&self) -> bool {
+        self.require_all
     }
 
     pub(crate) fn from_selection(
@@ -727,6 +798,7 @@ impl RunPlan {
             params,
             state_dir,
             force,
+            require_all: self.require_all,
             cycle_target: self.cycle_target,
         })
     }
@@ -752,7 +824,16 @@ impl RunPlan {
     ) -> (darcbench_protocol::events::PreflightCompleted, ModuleParams) {
         let state_dir = crate::config::planned_state_dir(state_dir).ok();
         let params = self.parameters(registry, state_dir, inventory);
-        let result = self.preflight(registry, state_dir, inventory, &params, false, thermals);
+        let mut result = self.preflight(registry, state_dir, inventory, &params, false, thermals);
+        if self.require_all && result.passed {
+            let checks = darcbench_modules::prerequisites::check(&self.modules, || false);
+            crate::preflight::record_probes(&mut result, &self.modules, &checks);
+        } else if !self.require_all && result.estimated_network_bytes > 0 {
+            crate::preflight::network_advisory(
+                &mut result,
+                darcbench_modules::prerequisites::network(),
+            );
+        }
         (result, params)
     }
     pub(crate) fn resolve(
@@ -830,6 +911,7 @@ impl RunPlan {
         }
 
         Ok(Self {
+            require_all: false,
             profile: if custom { Profile::Custom } else { workload },
             workload,
             modules,
@@ -846,6 +928,45 @@ impl RunPlan {
 struct AttemptWarnings {
     contention: Option<Warning>,
     allocation: Option<Warning>,
+}
+
+/// Only the standalone JSON command has no live clients. Choose before
+/// dispatch, since an empty subscriber list cannot rule out a late viewer.
+#[derive(Clone, Copy)]
+pub(crate) enum EventDelivery {
+    Live,
+    LogOnly,
+}
+
+struct LiveEvents {
+    // The replay window, channel and any reconnecting viewers refer to
+    // one immutable frame. A snapshot never clones its strings or payload.
+    replay: VecDeque<Arc<Envelope>>,
+    /// Closed by the terminal event, leaving the replay window available.
+    sender: Option<broadcast::Sender<Arc<Envelope>>>,
+}
+
+/// Store pass number and completed module count together. A reader
+/// must not pair the previous count with the new pass at a boundary.
+#[derive(Default)]
+struct PassProgress(AtomicU64);
+
+impl PassProgress {
+    fn begin(&self, cycle: u32) {
+        self.0
+            .store(u64::from(cycle.saturating_add(1)) << 32, Ordering::Relaxed);
+    }
+
+    fn complete_module(&self) {
+        // Each module occurs at most once per pass.
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn read(&self) -> (Option<u32>, u32) {
+        let value = self.0.load(Ordering::Relaxed);
+        let pass = (value >> 32) as u32;
+        ((pass != 0).then_some(pass), value as u32)
+    }
 }
 
 /// Live state of one run.
@@ -866,30 +987,27 @@ pub(crate) struct RunHandle {
     /// cheap from the blocking module threads.
     state: watch::Sender<RunState>,
     state_rx: watch::Receiver<RunState>,
-    /// Replay buffer, oldest first. A `VecDeque` rather than a `Vec` because
-    /// eviction happens on *every* event once the buffer is full, and
-    /// `Vec::remove(0)` shifts all 4096 entries each time.
-    events: RwLock<VecDeque<Envelope>>,
-    /// True once the replay buffer has dropped events.
-    truncated: AtomicBool,
+    /// This lock orders all emissions, including runs without a replay window.
+    events: RwLock<Option<LiveEvents>>,
     /// The full stream until publication, including failed saves.
     record: Mutex<EventRecord>,
     /// Set only when the bundle has reached its final path. A later prune
     /// and a write that failed before publication have different semantics.
     published: std::sync::OnceLock<std::fs::Metadata>,
+    /// An unindexed result would lose its dashboard summary on eviction.
+    indexed: AtomicBool,
     /// A sync error after publication cannot change a signed outcome.
     durability_unconfirmed: AtomicBool,
-    // Drop the live channel on the terminal event even while the handle
-    // remains available for replay. Reconnecting at the final ID gets EOF.
-    tx: Mutex<Option<broadcast::Sender<Envelope>>>,
     /// Workers poll this one-way flag inside measured loops. There are no
     /// async waiters or child tokens on a run. The separate server shutdown
     /// token still wakes async waiters.
     cancelled: AtomicBool,
-    results: Mutex<Vec<ModuleResult>>,
-    completed_in_cycle: AtomicU32,
-    telemetry: Mutex<Vec<TelemetrySnapshot>>,
-    bundle: RwLock<Option<Bundle>>,
+    results: Mutex<crate::attempts::Attempts>,
+    progress: PassProgress,
+    telemetry: Mutex<TelemetrySeries>,
+    /// Published exactly once. Readers borrow the immutable result, including
+    /// all retained samples, for the lifetime of this handle.
+    bundle: OnceLock<Bundle>,
     current_module: RwLock<Option<Arc<ModuleId>>>,
     /// Why the watchdog stopped the run, if it did.
     stopped_because: RwLock<Option<String>>,
@@ -915,13 +1033,30 @@ impl std::fmt::Debug for RunHandle {
 }
 
 impl RunHandle {
+    #[cfg(test)]
     fn new(
         id: RunId,
         profile: Profile,
         modules: Vec<ModuleRef>,
         cycle_target: Option<Duration>,
     ) -> Arc<Self> {
-        let (tx, _) = broadcast::channel(REPLAY_BUFFER);
+        Self::with_delivery(id, profile, modules, cycle_target, EventDelivery::Live)
+    }
+
+    fn with_delivery(
+        id: RunId,
+        profile: Profile,
+        modules: Vec<ModuleRef>,
+        cycle_target: Option<Duration>,
+        delivery: EventDelivery,
+    ) -> Arc<Self> {
+        let live = match delivery {
+            EventDelivery::Live => Some(LiveEvents {
+                replay: VecDeque::new(),
+                sender: Some(broadcast::channel(REPLAY_BUFFER).0),
+            }),
+            EventDelivery::LogOnly => None,
+        };
         let (state, state_rx) = watch::channel(RunState::Created);
         Arc::new(Self {
             id,
@@ -933,17 +1068,16 @@ impl RunHandle {
             seq: AtomicU64::new(0),
             state,
             state_rx,
-            events: RwLock::new(VecDeque::new()),
-            truncated: AtomicBool::new(false),
+            events: RwLock::new(live),
             record: Mutex::new(EventRecord::new()),
             published: std::sync::OnceLock::new(),
+            indexed: AtomicBool::new(false),
             durability_unconfirmed: AtomicBool::new(false),
-            tx: Mutex::new(Some(tx)),
             cancelled: AtomicBool::new(false),
-            results: Mutex::new(Vec::new()),
-            completed_in_cycle: AtomicU32::new(0),
-            telemetry: Mutex::new(Vec::new()),
-            bundle: RwLock::new(None),
+            results: Mutex::default(),
+            progress: PassProgress::default(),
+            telemetry: Mutex::default(),
+            bundle: OnceLock::new(),
             current_module: RwLock::new(None),
             stopped_because: RwLock::new(None),
             attempt_warnings: Mutex::new(AttemptWarnings::default()),
@@ -1013,16 +1147,10 @@ impl RunHandle {
             .map(|g| g.clone())
             .unwrap_or_default();
         if self.interpreter.incomplete() {
-            guards.push(
-                "Live interpreter CPU accounting was incomplete. Residual CPU is unavailable across affected intervals.".to_string(),
-            );
+            guards.push(darcbench_report::conditions::INTERPRETER_CPU.to_string());
         }
         if self.load_epoch() > 0 {
-            guards.push(
-                "The runtime load ceiling was suspended for container workloads. CPU intervals \
-                 overlapping those workloads cannot distinguish their cost from other activity."
-                    .to_string(),
-            );
+            guards.push(darcbench_report::conditions::CONTAINER_LOAD.to_string());
         }
         guards
     }
@@ -1031,7 +1159,7 @@ impl RunHandle {
         self.telemetry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(snapshot.clone());
+            .record(&snapshot);
         self.emit(Event::ModuleTelemetry(Box::new(TelemetryEvent {
             module,
             cpu_busy_pct: snapshot.cpu_busy_pct,
@@ -1045,6 +1173,7 @@ impl RunHandle {
             cpu_iowait_pct: snapshot.cpu_iowait_pct,
             procfs: snapshot.procfs,
             load1: snapshot.load1,
+            agent_rss_bytes: snapshot.agent_rss_bytes,
             mem_used_bytes: snapshot.mem_used_bytes,
             mem_total_bytes: snapshot.mem_total_bytes,
             swap_used_bytes: snapshot.swap_used_bytes,
@@ -1164,21 +1293,39 @@ impl RunHandle {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Envelope> {
-        self.tx
-            .lock()
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<Arc<Envelope>> {
+        self.events
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
+            .and_then(|live| live.sender.as_ref())
             .map_or_else(|| broadcast::channel(1).1, broadcast::Sender::subscribe)
+    }
+
+    /// A completed, published run can fill gaps from the checked file.
+    /// Leave active runs and unpublished failures on the live path.
+    pub(crate) fn needs_recording(&self, after: Option<u64>) -> bool {
+        if !self.state().is_terminal() || self.published.get().is_none() {
+            return false;
+        }
+        let needed = after.map_or(0, |seq| seq.saturating_add(1));
+        let events = self
+            .events
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        events
+            .as_ref()
+            .and_then(|live| live.replay.front())
+            .is_none_or(|first| needed < first.seq)
     }
 
     /// Events with `seq > after`, for replay after a reconnect.
     ///
-    /// Returns `None` when the requested position has already fallen out of
-    /// the buffer: the client must refetch rather than be given a gap it
-    /// cannot detect.
-    pub(crate) fn events_since(&self, after: Option<u64>) -> Option<Vec<Envelope>> {
-        let events = self.events.read().ok()?;
+    /// Returns `None` if replay was disabled or the requested position fell
+    /// out of the buffer. A client must be able to distinguish gaps from EOF.
+    pub(crate) fn events_since(&self, after: Option<u64>) -> Option<Vec<Arc<Envelope>>> {
+        let live = self.events.read().ok()?;
+        let events = &live.as_ref()?.replay;
         match after {
             None => Some(events.iter().cloned().collect()),
             Some(after) => {
@@ -1187,9 +1334,7 @@ impl RunHandle {
                 // would panic a debug build and wrap to 0 in a release one.
                 let needed = after.saturating_add(1);
                 let first_available = events.front().map(|e| e.seq);
-                if self.truncated.load(Ordering::Relaxed)
-                    && first_available.is_some_and(|first| needed < first)
-                {
+                if first_available.is_some_and(|first| needed < first) {
                     return None;
                 }
                 // The buffer is ordered by `seq` (see `emit`), so the resume
@@ -1200,8 +1345,8 @@ impl RunHandle {
         }
     }
 
-    pub(crate) fn bundle(&self) -> Option<Bundle> {
-        self.bundle.read().ok().and_then(|b| b.clone())
+    pub(crate) fn bundle(&self) -> Option<&Bundle> {
+        self.bundle.get()
     }
 
     pub(crate) fn durability_unconfirmed(&self) -> bool {
@@ -1211,23 +1356,18 @@ impl RunHandle {
     pub(crate) fn summary(&self) -> RunSummary {
         // Results move into the signed bundle at finalisation. Keep live
         // progress stable during that handoff without scanning earlier cycles.
-        let progress = completion_share(
-            self.completed_in_cycle.load(Ordering::Relaxed) as usize,
-            self.modules.len(),
-        );
-        // Read the three fields that are needed straight out of the stored
-        // bundle rather than cloning it. A bundle carries the full inventory,
-        // every metric and every per-repetition sample, and `list()` calls this
-        // once per run the agent has ever executed.
+        let (_, completed) = self.progress.read();
+        let progress = completion_share(completed as usize, self.modules.len());
         let (finished_at, total_score, result_state) = self
-            .bundle
-            .read()
-            .ok()
-            .and_then(|slot| {
-                slot.as_ref()
-                    .map(|b| (b.run.finished_at, b.scores.total, b.verdict.state))
+            .bundle()
+            .map(|b| {
+                (
+                    Some(b.run.finished_at),
+                    b.scores.total.filter(|_| b.source_allows_scores()),
+                    Some(b.verdict.state),
+                )
             })
-            .map_or((None, None, None), |(f, t, s)| (Some(f), t, Some(s)));
+            .unwrap_or_default();
         RunSummary {
             run_id: self.id.clone(),
             profile: self.profile,
@@ -1261,7 +1401,11 @@ impl RunHandle {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let envelope = self.envelope(self.seq.load(Ordering::Relaxed), event);
-        self.publish(&mut events, envelope);
+        self.record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .append(&envelope);
+        self.dispatch(&mut events, envelope);
     }
 
     fn envelope(&self, seq: u64, event: Event) -> Envelope {
@@ -1275,46 +1419,25 @@ impl RunHandle {
         }
     }
 
-    fn publish(&self, events: &mut VecDeque<Envelope>, envelope: Envelope) {
+    /// Called under the emission lock after the envelope has been recorded.
+    /// A successful commit already wrote its two terminal events to disk.
+    fn dispatch(&self, events: &mut Option<LiveEvents>, envelope: Envelope) {
         self.seq.store(envelope.seq + 1, Ordering::Relaxed);
-        // The permanent record is appended to here, inside the same critical
-        // section that allocates `seq`, so the file on disk and the digest carry
-        // events in exactly the order the sequence numbers claim.
-        //
-        // It is a *separate* structure from the replay buffer below, and that
-        // separation is the point. The replay buffer is bounded because a
-        // reconnecting browser only needs recent history; the record is the
-        // audit log and must be complete. Deriving `events.ndjson` and
-        // `events_digest` from the bounded buffer worked only for as long as no
-        // profile emitted more than REPLAY_BUFFER events - which the endurance
-        // profile does after about an hour, at which point the log would have
-        // begun at a nonzero sequence number while `event_count` went on
-        // claiming the whole stream.
-        {
-            let mut record = self
-                .record
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            record.append(&envelope);
+        let Some(live) = events else {
+            return;
+        };
+        if live.replay.len() >= REPLAY_BUFFER {
+            live.replay.pop_front();
         }
-
-        if events.len() >= REPLAY_BUFFER {
-            events.pop_front();
-            self.truncated.store(true, Ordering::Relaxed);
+        // A new subscriber cannot join between the count and queue insertion.
+        let terminal = envelope.event.is_stream_terminal();
+        let envelope = Arc::new(envelope);
+        if let Some(tx) = live.sender.as_ref().filter(|tx| tx.receiver_count() > 0) {
+            let _ = tx.send(Arc::clone(&envelope));
         }
-        events.push_back(envelope.clone());
-        // A send error only means nobody is listening right now, which is
-        // normal: the event is already in the replay buffer.
-        let mut sender = self
-            .tx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(tx) = sender.as_ref() {
-            let terminal = envelope.event.is_stream_terminal();
-            let _ = tx.send(envelope);
-            if terminal {
-                *sender = None;
-            }
+        live.replay.push_back(envelope);
+        if terminal {
+            live.sender = None;
         }
     }
 
@@ -1401,6 +1524,29 @@ impl RunRegistry {
     fn active(&self) -> Option<&Arc<RunHandle>> {
         self.handles.iter().find(|run| !run.state().is_terminal())
     }
+
+    /// Keep the newest published results that fit. Only the registry's
+    /// reference is released. An existing caller can still finish its read.
+    fn limit_published(&mut self, mut bytes: u64) {
+        let handles = &mut self.handles;
+        let mut slots = RETAINED_RUNS_IN_MEMORY;
+        handles.reverse();
+        handles.retain(|run| {
+            let Some(file) = run.published.get().filter(|_| run.state().is_terminal()) else {
+                return true;
+            };
+            // Preserve the original count policy for warnings or summaries
+            // which the index cannot reproduce. They still consume slots.
+            let can_reload = run.indexed.load(Ordering::Acquire) && !run.durability_unconfirmed();
+            if slots == 0 || (can_reload && file.len() > bytes) {
+                return false;
+            }
+            slots -= 1;
+            bytes = bytes.saturating_sub(file.len());
+            true
+        });
+        handles.reverse();
+    }
 }
 
 /// The rename made this identity visible. Only failures *before* that
@@ -1483,6 +1629,12 @@ impl RunManager {
         RunIndex::compare_saved(&self.state_dir.join("runs"), baseline, candidate)
     }
 
+    /// A dashboard history check can occupy a whole logical CPU. The agent's
+    /// own work is excluded from estimates of outside CPU contention.
+    pub(crate) fn history_lock(&self) -> std::io::Result<std::fs::File> {
+        crate::artifacts::history_lock(&self.state_dir)
+    }
+
     /// A separate CLI can prune a published run while this server is idle.
     /// Never revive a removed or replaced bundle from the replay cache.
     /// A run whose commit failed is still recoverable in memory.
@@ -1505,33 +1657,20 @@ impl RunManager {
         saved.len() == now.len() && saved.modified().ok() == now.modified().ok()
     }
 
+    pub(crate) fn is_published(&self, run: &RunHandle) -> bool {
+        run.published.get().is_some() && self.visible(run)
+    }
+
     pub(crate) fn bundle_metadata(&self, id: &RunId) -> Option<std::fs::Metadata> {
-        let root = self.state_dir.join("runs");
-        crate::config::validate_directory(&root, true).ok()?;
-        let dir = root.join(id.as_str());
-        crate::config::validate_directory(&dir, true).ok()?;
-        crate::config::regular_file_metadata(&dir.join("bundle.json")).ok()
+        crate::artifacts::bundle_metadata(&self.state_dir.join("runs"), id)
     }
 
     /// Drop stale handles first, then keep a bounded set for fast replay.
     /// Active work and unpublished failures still depend on the registry.
-    fn evict_replayable(&self, runs: &mut Vec<Arc<RunHandle>>) {
-        runs.retain(|run| !run.state().is_terminal() || self.visible(run));
-        let replayable =
-            |run: &Arc<RunHandle>| run.state().is_terminal() && run.published.get().is_some();
-        let mut evictable = runs.iter().filter(|r| replayable(r)).count();
-        if evictable <= RETAINED_RUNS_IN_MEMORY {
-            return;
-        }
-        // `retain` visits in insertion order, so the oldest go first.
-        runs.retain(|run| {
-            if evictable > RETAINED_RUNS_IN_MEMORY && replayable(run) {
-                evictable -= 1;
-                false
-            } else {
-                true
-            }
-        });
+    fn evict_replayable(&self, runs: &mut RunRegistry) {
+        runs.handles
+            .retain(|run| !run.state().is_terminal() || self.visible(run));
+        runs.limit_published(RETAINED_BUNDLE_BYTES);
     }
 
     /// Where a run's artifacts were written.
@@ -1551,29 +1690,58 @@ impl RunManager {
     /// Reading the bundle back is what `reconcile` already does at startup, and
     /// it is the hierarchy ADR-0005 sets: the bundles are the source of truth,
     /// the index is a cache over them, and memory is a cache over that.
-    pub(crate) fn stored_bundle(&self, id: &RunId) -> Option<Bundle> {
+    pub(crate) fn stored_bundle(
+        &self,
+        id: &RunId,
+    ) -> Option<darcbench_report::AuthenticatedBundle> {
         crate::artifacts::read_signed_bundle(&self.state_dir.join("runs"), id).ok()
     }
 
-    /// The recorded event log for a run this process did not execute.
-    ///
-    /// Strict: a line that will not parse yields `None` for the whole log
-    /// rather than a shorter one. The SSE contract is that a client is never
-    /// handed an undetectable gap, and silently skipping a malformed record
-    /// would break exactly that - the caller reports the log as unreadable
-    /// instead.
-    pub(crate) fn stored_events(&self, id: &RunId) -> Option<Vec<Envelope>> {
-        let runs = self.state_dir.join("runs");
-        let bundle = crate::artifacts::read_bundle(&runs, id).ok()?;
-        let bytes = crate::artifacts::read_file(&runs, id, "events.ndjson").ok()?;
-        let raw = std::str::from_utf8(&bytes).ok()?;
-        match darcbench_report::event_log::verify(&bundle, raw) {
-            Ok(log) => Some(log.events),
-            Err(error) => {
-                tracing::warn!(%id, %error, "stored event log rejected");
-                None
+    /// Open the private, checked regular file for this run, even if its tail
+    /// is still buffered in the live agent.
+    pub(crate) fn stored_log(&self, id: &RunId) -> std::io::Result<std::fs::File> {
+        crate::artifacts::open_file(&self.state_dir.join("runs"), id, "events.ndjson")
+    }
+
+    /// A reconnect needs only the unseen events. A gap or corruption anywhere
+    /// in the recorded log still makes the entire replay unavailable.
+    pub(crate) fn stored_replay(
+        &self,
+        id: &RunId,
+        after: Option<u64>,
+    ) -> Result<StoredReplay, StoredReplayError> {
+        // Keep one authenticated snapshot for privacy, replay and errors.
+        // Reopening the path on failure could classify a replacement file.
+        let bundle = self
+            .stored_bundle(id)
+            .ok_or(StoredReplayError::UnknownRun)?;
+        // Rewriting a module.failed envelope would change the signed prefix.
+        // Withhold the entire replay, including requests after the failure.
+        if bundle.has_private_diagnostic() {
+            return Err(StoredReplayError::PrivateDiagnostic);
+        }
+        let file = self
+            .stored_log(id)
+            .map_err(|_| StoredReplayError::LogUnavailable)?;
+        bundle.prepare_replay(file, after).map_err(|error| {
+            tracing::warn!(%id, %error, "stored event log rejected");
+            StoredReplayError::LogUnavailable
+        })
+    }
+
+    #[cfg(test)]
+    fn stored_events(&self, id: &RunId, after: Option<u64>) -> Option<Vec<Envelope>> {
+        let mut events = Vec::new();
+        let mut replay = self.stored_replay(id, after).ok()?;
+        while let Some(batch) = replay
+            .next_batch(|_, _, json| serde_json::from_str::<Envelope>(json))
+            .ok()?
+        {
+            for event in batch {
+                events.push(event.ok()?);
             }
         }
+        Some(events)
     }
 
     /// Brings the index back into agreement with the bundles on disk.
@@ -1589,6 +1757,7 @@ impl RunManager {
                 indexed = outcome.indexed.len(),
                 forgotten = outcome.forgotten.len(),
                 unreadable = outcome.unreadable.len(),
+                invalid_keys = outcome.invalid_keys,
                 total = self.index.count().unwrap_or(0),
                 "run index reconciled against the bundles on disk"
             ),
@@ -1612,6 +1781,35 @@ impl RunManager {
             .iter()
             .find(|r| &r.id == id && self.visible(r))
             .cloned()
+    }
+
+    /// Reconnect without opening the index or probing old files. Also
+    /// identify signed failures which have no second copy on disk.
+    pub(crate) fn live_overview(&self) -> (Option<RunSummary>, Vec<RunId>) {
+        let runs = self
+            .runs
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = runs
+            .active()
+            .map(|run| run.summary())
+            .filter(|run| !run.state.is_terminal());
+        // The signed failure is available immediately before run.completed.
+        // A reader can see that event before the terminal state notification.
+        // Test the bundle first. Successful publication sets the file stamp
+        // before installing it, including on a directory sync warning.
+        let unsaved = runs
+            .handles
+            .iter()
+            .rev()
+            .filter(|run| {
+                run.bundle()
+                    .is_some_and(|b| b.run.state == RunState::Failed)
+                    && run.published.get().is_none()
+            })
+            .map(|run| run.id.clone())
+            .collect();
+        (active, unsaved)
     }
 
     pub(crate) fn list(&self) -> Vec<RunSummary> {
@@ -1662,13 +1860,22 @@ impl RunManager {
         plan: RunPlan,
         force: bool,
     ) -> Result<Arc<RunHandle>, RunError> {
+        self.start_with_delivery(plan, force, EventDelivery::Live)
+    }
+
+    pub(crate) fn start_with_delivery(
+        self: &Arc<Self>,
+        plan: RunPlan,
+        force: bool,
+        delivery: EventDelivery,
+    ) -> Result<Arc<RunHandle>, RunError> {
         let refs: Vec<ModuleRef> = plan
             .modules
             .iter()
             .filter_map(|id| self.registry.get(id).map(|m| m.manifest().module_ref()))
             .collect();
         let id = RunId::try_new().map_err(|e| RunError::Internal(e.to_string()))?;
-        let handle = RunHandle::new(id, plan.profile, refs, plan.cycle_target);
+        let handle = RunHandle::with_delivery(id, plan.profile, refs, plan.cycle_target, delivery);
 
         // Claim the single-run slot atomically. Checking `active()` under a read
         // lock and inserting under a later write lock would let two concurrent
@@ -1688,7 +1895,7 @@ impl RunManager {
             let lease = crate::artifacts::operation_lock(&self.state_dir)
                 .map_err(|error| RunError::Busy(error.to_string()))?;
             runs.handles.push(handle.clone());
-            self.evict_replayable(&mut runs.handles);
+            self.evict_replayable(&mut runs);
             lease
         };
 
@@ -1696,7 +1903,15 @@ impl RunManager {
         let task_handle = handle.clone();
         tokio::spawn(async move {
             let _lease = lease;
-            manager.execute(task_handle, plan, force).await;
+            manager.execute(task_handle.clone(), plan, force).await;
+            // A long run may be the last request for hours. Trim now,
+            // keeping our own reference until the registry is unlocked.
+            manager
+                .runs
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .limit_published(RETAINED_BUNDLE_BYTES);
+            drop(task_handle);
         });
 
         Ok(handle)
@@ -1717,14 +1932,17 @@ impl RunManager {
 
         // --- preflight ---------------------------------------------------
         handle.set_state(RunState::Preflight);
-        handle.emit(Event::PreflightStarted(PreflightStarted {
+        let mut started = PreflightStarted {
             checks: vec![
                 "modules.selected".into(),
                 "modules.known".into(),
                 "state.directory".into(),
                 "storage.free_space".into(),
                 "storage.results_space".into(),
+                "storage.results_inodes".into(),
                 "storage.scratch_space".into(),
+                "storage.md_raid".into(),
+                "storage.md_mismatch".into(),
                 "system.load".into(),
                 "system.production".into(),
                 "memory.swap".into(),
@@ -1743,10 +1961,26 @@ impl RunManager {
                 "environment.cgroup_cpu".into(),
                 "process.privileges".into(),
             ],
-        }));
+        };
+        if plan
+            .modules
+            .iter()
+            .any(|id| id.as_str() == darcbench_modules::network_transfer::MODULE_ID)
+        {
+            started.checks.push("network.egress".into());
+            if !plan.require_all {
+                started.checks.push("network.readiness".into());
+            }
+        }
+        if plan.require_all {
+            started
+                .checks
+                .extend(["system.require_idle".into(), "modules.require_all".into()]);
+        }
+        handle.emit(Event::PreflightStarted(started));
 
         let sampler = TelemetrySampler::new();
-        let preflight = plan.preflight(
+        let mut preflight = plan.preflight(
             &self.registry,
             state_dir,
             &inventory,
@@ -1754,6 +1988,23 @@ impl RunManager {
             force,
             sampler.cpu_thermals(),
         );
+        if plan.require_all && preflight.passed {
+            // A local daemon can take seconds to answer. Keep signal handling
+            // live and include probe failures in the signed preflight event.
+            let ids = plan.modules.clone();
+            let active = handle.clone();
+            let checks = tokio::task::spawn_blocking(move || {
+                darcbench_modules::prerequisites::check(&ids, || active.is_cancelled())
+            })
+            .await
+            .unwrap_or_default();
+            crate::preflight::record_probes(&mut preflight, &plan.modules, &checks);
+        } else if !plan.require_all && preflight.estimated_network_bytes > 0 {
+            let check = tokio::task::spawn_blocking(darcbench_modules::prerequisites::network)
+                .await
+                .unwrap_or_else(|_| Err("Local readiness check did not finish.".into()));
+            crate::preflight::network_advisory(&mut preflight, check);
+        }
         let passed = preflight.passed;
         let mut write_budget = plan.cycle_target.and_then(|_| {
             let storage = plan
@@ -1778,11 +2029,27 @@ impl RunManager {
             // Keep test failures actionable without logging the inventory,
             // exact capacities, service names, paths or free-form messages.
             eprintln!("Preflight refused the test run (risk {:?})", preflight.risk);
+            if preflight
+                .findings
+                .iter()
+                .any(|f| f.check == "system.production")
+            {
+                eprintln!(
+                    "Production indicators hosting_panel={} service_listener={}",
+                    !inventory.software.panels.is_empty(),
+                    inventory.software.has_service_listener()
+                );
+            }
             for finding in &preflight.findings {
                 eprintln!(
                     "{} {:?} blocking={}",
                     finding.check, finding.severity, finding.blocking
                 );
+            }
+        }
+        if !passed {
+            if let Ok(mut reason) = handle.stopped_because.write() {
+                reason.get_or_insert_with(|| crate::preflight::refusal_reason(&preflight));
             }
         }
         handle.emit(Event::PreflightCompleted(preflight));
@@ -1805,6 +2072,8 @@ impl RunManager {
         let working = scratch.join(handle.id.as_str());
         if let Err(error) = crate::config::ensure_private_directory(&scratch)
             .and_then(|()| crate::config::create_private_directory(&working))
+            .and_then(|()| std::fs::File::open(&scratch)?.sync_all())
+            .and_then(|()| std::fs::File::open(&self.state_dir)?.sync_all())
         {
             tracing::error!(%error, "could not prepare isolated scratch directory");
             #[cfg(test)]
@@ -1831,6 +2100,7 @@ impl RunManager {
                 handle.clone(),
                 allocation.clone(),
                 LoadGuard::for_inventory(&inventory),
+                &inventory.storage,
                 sampler,
             )
             .await;
@@ -1867,17 +2137,25 @@ impl RunManager {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .ndjson
-                    .len() as u64;
+                    .len();
                 let results = self.state_dir.join("runs");
+                let restore_bytes = handle
+                    .results
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .restore_bytes();
                 if let Err(reason) = evidence.check_next(
                     cycle,
                     started.elapsed(),
-                    logged,
+                    crate::evidence_cost::Retained {
+                        logged,
+                        restore_bytes,
+                    },
                     initial_memory,
                     darcbench_inventory::platform::available_memory_now(),
                     crate::evidence_cost::ResultsSpace::at(&results),
                 ) {
-                    handle.stop_with_reason(reason);
+                    handle.stop_with_reason(&reason);
                     break;
                 }
             }
@@ -1894,6 +2172,19 @@ impl RunManager {
                     *reason = Some(darcbench_report::bundle::WRITE_ALLOWANCE_SPENT.into());
                 }
                 break;
+            }
+            if cycle > 0 {
+                // Outside timed modules and telemetry windows, only once the
+                // uncompressed record has passed the next-cycle space checks.
+                handle
+                    .record
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .ndjson
+                    .seal();
+                if handle.is_cancelled() {
+                    break;
+                }
             }
             let window_start = handle.cycle_target.map(|_| handle.telemetry_count());
             let progress = self
@@ -1921,6 +2212,7 @@ impl RunManager {
             if let Some(budget) = &mut write_budget {
                 if let Ok(results) = handle.results.lock() {
                     if let Some(result) = results
+                        .scoring_view()
                         .iter()
                         .rev()
                         .take_while(|r| r.cycle == cycle)
@@ -1979,10 +2271,6 @@ impl RunManager {
                 handle.stop_with_reason("The watchdog stopped unexpectedly.");
             }
         }
-        if let Err(error) = std::fs::remove_dir(&working) {
-            tracing::warn!(%error, "retaining non-empty or inaccessible run scratch");
-        }
-
         let final_state = if handle.is_cancelled() {
             RunState::Cancelled
         } else if failed {
@@ -1999,6 +2287,13 @@ impl RunManager {
             cycle_windows,
         )
         .await;
+        // Leave the run ID discoverable until the final directory exists.
+        // Never remove a non-empty scratch directory or its recovery labels.
+        if handle.published.get().is_some() {
+            if let Err(error) = std::fs::remove_dir(&working) {
+                tracing::warn!(%error, "retaining non-empty or inaccessible run scratch");
+            }
+        }
     }
 
     /// Runs the module set once, appending each result tagged with `cycle`.
@@ -2012,7 +2307,7 @@ impl RunManager {
         cpu: &CpuInfo,
     ) -> bool {
         let mut progress = false;
-        handle.completed_in_cycle.store(0, Ordering::Relaxed);
+        handle.progress.begin(cycle);
         let total = handle.modules.len() as u32;
         for (index, planned) in handle.modules.iter().enumerate() {
             let module_id = &planned.id;
@@ -2076,24 +2371,25 @@ impl RunManager {
             // An interrupted module is still an observed attempt. Keep the
             // timing and any contention even when it produced no final metrics.
             // In-flight samples remain in the signed event prefix.
-            let incomplete = |status, error, warnings, context| {
-                let mut results = handle
-                    .results
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                results.push(ModuleResult {
-                    module: module_ref.clone(),
-                    status,
-                    cycle,
-                    started_at,
-                    finished_at,
-                    duration_ms,
-                    metrics: Vec::new(),
-                    warnings,
-                    error,
-                    context,
-                });
-            };
+            let incomplete =
+                |status, error, warnings, context: serde_json::Map<String, serde_json::Value>| {
+                    let mut results = handle
+                        .results
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    results.push_incomplete(ModuleResult {
+                        module: module_ref.clone(),
+                        status,
+                        cycle,
+                        started_at,
+                        finished_at,
+                        duration_ms,
+                        metrics: Vec::new(),
+                        warnings,
+                        error,
+                        context: context.into(),
+                    });
+                };
 
             match outcome {
                 Ok(Ok(mut output)) => {
@@ -2124,14 +2420,14 @@ impl RunManager {
                         metrics: output.metrics,
                         warnings: output.warnings,
                         error: None,
-                        context: output.context,
+                        context: output.context.into(),
                     };
-                    handle
+                    let result = handle
                         .results
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(result.clone());
-                    handle.completed_in_cycle.fetch_add(1, Ordering::Relaxed);
+                        .completed(result, handle.cycle_target.is_some());
+                    handle.progress.complete_module();
                     handle.emit(Event::ModuleCompleted(Box::new(ModuleCompletedEvent {
                         result,
                     })));
@@ -2186,24 +2482,30 @@ impl RunManager {
         handle: Arc<RunHandle>,
         allocation: CpuAllocation,
         guard: LoadGuard,
+        storage: &StorageInfo,
         mut sampler: TelemetrySampler,
     ) -> Option<tokio::task::JoinHandle<()>> {
         let mut watchdog = Watchdog::new(guard);
+        let md = MdMonitor::for_storage(storage);
         if let Ok(mut guards) = handle.guards_not_enforced.write() {
             *guards = watchdog.disclosures();
+            if storage.md_raid.is_some() && md.is_none() {
+                guards.push(darcbench_report::conditions::MD_RAID.into());
+            }
         }
         // Finish the first observation before queuing any module. Temperatures
         // are meaningful even though CPU and I/O need two counter readings.
         let baseline = tokio::task::spawn_blocking(move || {
             let first = sampler.sample();
-            (sampler, first)
+            let change = md_change(md.as_ref());
+            (sampler, first, md, change)
         })
         .await;
-        let Ok((mut sampler, first)) = baseline else {
+        let Ok((mut sampler, first, md, change)) = baseline else {
             handle.stop_with_reason("The watchdog could not establish its initial observation.");
             return None;
         };
-        if !watchdog.observe(&handle, first, None, None) {
+        if !watchdog.observe(&handle, first, None, change) {
             return None;
         }
         Some(tokio::spawn(async move {
@@ -2221,8 +2523,9 @@ impl RunManager {
                     return;
                 }
                 let started = handle.telemetry_scope();
-                let snapshot = tokio::task::block_in_place(|| {
-                    sampler.sample_with_interpreter(&handle.interpreter)
+                let (snapshot, storage_change) = tokio::task::block_in_place(|| {
+                    let tick = sampler.sample_with_interpreter(&handle.interpreter);
+                    (tick, md_change(md.as_ref()))
                 });
                 let change = if handle.cycle_target.is_some() {
                     allocation_change(&allocation, &sampler.cpu_allocation())
@@ -2235,7 +2538,7 @@ impl RunManager {
                     }
                     None
                 };
-                if !watchdog.observe(&handle, snapshot, Some(started), change) {
+                if !watchdog.observe(&handle, snapshot, Some(started), storage_change.or(change)) {
                     return;
                 }
                 // A heartbeat every 10 s lets a client distinguish "nothing is
@@ -2259,12 +2562,13 @@ impl RunManager {
                 .results
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let attempts = results.scoring_view();
             provisional
-                .event(&self.model, handle.profile, &results)
+                .event(&self.model, handle.profile, attempts)
                 .unwrap_or_else(|| {
                     tracing::error!("unexpected result order during live scoring");
                     self.model
-                        .score_run(handle.profile, &results)
+                        .score_run(handle.profile, attempts)
                         .to_event(true)
                 })
         };
@@ -2287,7 +2591,8 @@ impl RunManager {
                 .results
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        )
+        .into_results();
         let card = self.model.score_run(handle.profile, &results);
 
         // The sampler has joined. Release its working series before signing.
@@ -2299,15 +2604,7 @@ impl RunManager {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
-            let mut summary = TelemetrySummary::from_samples(&t);
-            summary.cycle_windows = cycle_windows;
-            let diagnosis = darcbench_report::diagnosis::diagnose_cycles(
-                card.sustained.as_ref(),
-                &results,
-                &t,
-                &summary.cycle_windows,
-            );
-            (summary, diagnosis)
+            t.finish(card.sustained.as_ref(), &results, cycle_windows)
         };
 
         handle.emit(Event::ScoreFinal(card.to_event(false)));
@@ -2399,16 +2696,13 @@ impl RunManager {
                          Durability is unconfirmed. Copy the artifacts to reliable storage."
                     );
                 }
-                *handle
-                    .bundle
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bundle);
+                handle.bundle.get_or_init(|| bundle);
                 let mut events = handle
                     .events
                     .write()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 for envelope in tail {
-                    handle.publish(&mut events, envelope);
+                    handle.dispatch(&mut events, envelope);
                 }
                 // The visible record now replaces this full copy. Keep the
                 // bounded replay queue for viewers already following the run.
@@ -2416,7 +2710,7 @@ impl RunManager {
                     .record
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .ndjson = Vec::new();
+                    .ndjson = Default::default();
                 handle.set_state(state);
             }
             Err(error) => {
@@ -2425,15 +2719,12 @@ impl RunManager {
                 // original run succeeded or announcing a nonexistent report.
                 bundle.run.state = RunState::Failed;
                 bundle.run.stopped_because =
-                    Some("The signed run artifacts could not be saved.".into());
+                    Some(error.publication_failure(bundle.run.stopped_because.as_deref()));
                 bundle.signature = None;
                 bundle.verdict = validate_bundle(&bundle, false).verdict;
                 let failed = Self::completed(&bundle, event_count);
                 if bundle.sign(&self.key).is_ok() {
-                    *handle
-                        .bundle
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bundle);
+                    handle.bundle.get_or_init(|| bundle);
                 }
                 handle.emit(failed);
                 handle.set_state(RunState::Failed);
@@ -2463,9 +2754,6 @@ impl RunManager {
     /// The signed prefix includes score.final. The last two log entries
     /// reference the signed bundle and therefore lie outside that prefix.
     fn persist(&self, handle: &RunHandle, bundle: &Bundle) -> Result<PublishedRun, RunError> {
-        use crate::artifacts::write_new;
-        use std::io::Write;
-
         let runs = self.state_dir.join("runs");
         crate::config::ensure_private_directory(&runs)?;
         let logged_bytes = {
@@ -2476,7 +2764,7 @@ impl RunManager {
             if record.failed || handle.seq.load(Ordering::Relaxed) != bundle.run.event_count {
                 return Err(RunError::Internal("event stream is incomplete".into()));
             }
-            record.ndjson.len() as u64
+            record.ndjson.len()
         };
         let digest = bundle
             .digest()
@@ -2492,20 +2780,46 @@ impl RunManager {
         let dir = runs.join(format!(".{}.partial", handle.id));
         let final_dir = self.run_dir(&handle.id);
         crate::config::create_private_directory(&dir)?;
-        let published = {
-            let file = crate::config::new_private_file(&dir.join("bundle.json"))?;
-            let mut writer = std::io::BufWriter::new(file);
-            serde_json::to_writer_pretty(&mut writer, bundle).map_err(std::io::Error::other)?;
-            writer.flush()?;
-            writer.get_ref().sync_all()?;
-            writer.get_ref().metadata()?
-        };
-        let bytes = published.len();
-        if bytes != expected {
-            return Err(RunError::Internal(
-                "serialized bundle size changed during commit".into(),
-            ));
+        let (published, tail) = Self::stage_files(&dir, handle, bundle, html, digest, expected)?;
+        std::fs::File::open(&dir)?.sync_all()?;
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            renameat_with(CWD, &dir, CWD, &final_dir, RenameFlags::NOREPLACE)
+                .map_err(std::io::Error::from)?;
         }
+        #[cfg(not(target_os = "linux"))]
+        std::fs::rename(dir, &final_dir)?;
+        // No errors may escape after the rename. Another reader could
+        // already have verified this signature and its terminal log.
+        let _ = handle.published.set(published);
+        let sync_error = self.sync_runs(&runs).err();
+        // The SQLite index is a recoverable cache of the committed bundle.
+        // Bind the projection to the file we wrote, even if another
+        // process has already replaced the path since publication.
+        match self.index.record(bundle, handle.published.get()) {
+            Ok(indexed) => handle.indexed.store(indexed, Ordering::Release),
+            Err(error) => {
+                tracing::warn!(%error, "the next reconciliation will retry indexing this run")
+            }
+        }
+        Ok(PublishedRun { tail, sync_error })
+    }
+
+    /// Write the signed bundle only after both companion files are durable.
+    /// If either fails, an interrupted directory cannot offer a self-contained
+    /// success record while the caller receives a signed failure.
+    fn stage_files(
+        dir: &std::path::Path,
+        handle: &RunHandle,
+        bundle: &Bundle,
+        html: String,
+        digest: String,
+        expected: u64,
+    ) -> Result<(std::fs::Metadata, [Envelope; 2]), RunError> {
+        use crate::artifacts::write_new;
+        use std::io::Write;
+
         let first = bundle.run.event_count;
         let tail = [
             handle.envelope(
@@ -2513,7 +2827,7 @@ impl RunManager {
                 Event::ReportGenerated(ReportGenerated {
                     formats: vec!["json".into(), "html".into()],
                     bundle_sha256: digest,
-                    bytes,
+                    bytes: expected,
                 }),
             ),
             handle.envelope(first + 1, Self::completed(bundle, first + 1)),
@@ -2529,31 +2843,28 @@ impl RunManager {
                 return Err(RunError::Internal("event stream is incomplete".into()));
             }
             let mut file = crate::config::new_private_file(&dir.join("events.ndjson"))?;
-            file.write_all(&record.ndjson)?;
+            record.ndjson.write_to(&mut file)?;
             for event in &tail {
-                serde_json::to_writer(&mut file, event).map_err(std::io::Error::other)?;
+                serde_json::to_writer(&mut file, event).map_err(std::io::Error::from)?;
                 file.write_all(b"\n")?;
             }
             file.sync_all()?;
         }
-        std::fs::File::open(&dir)?.sync_all()?;
-        #[cfg(target_os = "linux")]
-        {
-            use rustix::fs::{renameat_with, RenameFlags, CWD};
-            renameat_with(CWD, &dir, CWD, &final_dir, RenameFlags::NOREPLACE)
-                .map_err(std::io::Error::from)?;
+        let published = {
+            let file = crate::config::new_private_file(&dir.join("bundle.json"))?;
+            let mut writer = std::io::BufWriter::new(file);
+            serde_json::to_writer_pretty(&mut writer, bundle).map_err(std::io::Error::from)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+            writer.get_ref().metadata()?
+        };
+        let bytes = published.len();
+        if bytes != expected {
+            return Err(RunError::Internal(
+                "serialized bundle size changed during commit".into(),
+            ));
         }
-        #[cfg(not(target_os = "linux"))]
-        std::fs::rename(dir, &final_dir)?;
-        // No errors may escape after the rename. Another reader could
-        // already have verified this signature and its terminal log.
-        let _ = handle.published.set(published);
-        let sync_error = self.sync_runs(&runs).err();
-        // The SQLite index is a recoverable cache of the committed bundle.
-        if let Err(error) = self.index.record(bundle, &final_dir.join("bundle.json")) {
-            tracing::warn!(%error, "the next reconciliation will retry indexing this run");
-        }
-        Ok(PublishedRun { tail, sync_error })
+        Ok((published, tail))
     }
 
     fn sync_runs(&self, runs: &std::path::Path) -> std::io::Result<()> {
@@ -2734,6 +3045,8 @@ fn completion_share(completed: usize, planned: usize) -> f64 {
 mod tests {
     use super::*;
 
+    mod live;
+
     fn manager() -> Arc<RunManager> {
         let dir = std::env::temp_dir().join(format!(
             "darcbench-runner-{}",
@@ -2765,11 +3078,37 @@ mod tests {
     }
 
     impl RunManager {
+        pub(crate) fn trim_test_cache(&self, bytes: u64) {
+            self.runs.write().unwrap().limit_published(bytes);
+        }
+
         /// A run in progress that nothing drives, for tests of its observers.
         pub(crate) fn open_test_run(&self) -> Arc<RunHandle> {
             let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Quick, vec![], None);
             self.runs.write().unwrap().handles.push(handle.clone());
             handle
+        }
+
+        /// Persist a signed refusal with one event larger than a replay batch.
+        pub(crate) async fn publish_large_test_log(&self) -> RunId {
+            rejected_run_with_delivery(self, EventDelivery::LogOnly)
+                .await
+                .id
+                .clone()
+        }
+
+        /// Model a finished run with just the last two frames still cached.
+        pub(crate) async fn publish_short_window(&self) -> RunId {
+            let handle = finalise_rejected_run(self).await;
+            {
+                let mut events = handle.events.write().unwrap();
+                let live = events.as_mut().unwrap();
+                let remove = live.replay.len() - 2;
+                live.replay.drain(..remove);
+            }
+            let id = handle.id.clone();
+            self.runs.write().unwrap().handles.push(handle);
+            id
         }
 
         /// Publish an owned, signed record through the same rename and index
@@ -2794,7 +3133,7 @@ mod tests {
             bundle.run.events_digest = handle.record.lock().unwrap().digest_so_far();
             bundle.sign(&self.key).unwrap();
             self.persist(&handle, &bundle).unwrap();
-            *handle.bundle.write().unwrap() = Some(bundle);
+            assert!(handle.bundle.set(bundle).is_ok());
             handle.set_state(RunState::Completed);
             self.runs.write().unwrap().handles.push(handle);
             id
@@ -2837,7 +3176,7 @@ mod tests {
         assert!(handle.published.get().is_none());
         assert!(manager.visible(&handle));
         let failed = handle.bundle().expect("recoverable failure evidence");
-        assert!(!handle.record.lock().unwrap().ndjson.is_empty());
+        assert!(handle.record.lock().unwrap().ndjson.len() > 0);
         assert_eq!(failed.run.state, RunState::Failed);
         assert_eq!(failed.verdict.state, ResultState::Invalid);
         failed.verify_signature().unwrap();
@@ -2850,6 +3189,36 @@ mod tests {
         assert!(matches!(&events.last().unwrap().event,
             Event::RunCompleted(end) if end.state == RunState::Failed));
         std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_companion_file_cannot_leave_a_signed_success_in_staging() {
+        let manager = manager();
+        let id = manager.publish_test_run(0);
+        let bundle = manager.stored_bundle(&id).unwrap();
+        let handle = RunHandle::new(id, bundle.run.profile, bundle.run.modules.clone(), None);
+        for name in ["report.html", "events.ndjson", "bundle.json"] {
+            let stage = manager.state_dir.join(format!("test-stage-{name}"));
+            crate::config::create_private_directory(&stage).unwrap();
+            let occupied = stage.join(name);
+            crate::artifacts::write_new(&occupied, b"sentinel").unwrap();
+            let result = RunManager::stage_files(
+                &stage,
+                &handle,
+                &bundle,
+                "html".into(),
+                bundle.digest().unwrap(),
+                bundle.pretty_json_len().unwrap(),
+            );
+            assert!(
+                matches!(result,Err(RunError::Io(e)) if e.kind()==std::io::ErrorKind::AlreadyExists)
+            );
+            assert_eq!(std::fs::read(&occupied).unwrap(), b"sentinel");
+            if name != "bundle.json" {
+                assert!(!stage.join("bundle.json").exists());
+            }
+        }
+        std::fs::remove_dir_all(manager.state_dir.clone()).unwrap();
     }
 
     #[test]
@@ -3160,6 +3529,36 @@ mod tests {
     }
 
     #[test]
+    fn publication_failures_expose_only_known_capacity_reasons_and_keep_prior_stops() {
+        use std::io::{Error, ErrorKind};
+
+        for (kind, expected) in [
+            (ErrorKind::StorageFull, "ran out of space"),
+            (ErrorKind::QuotaExceeded, "quota was exceeded"),
+            (ErrorKind::PermissionDenied, "could not be saved"),
+        ] {
+            let reason = RunError::Io(Error::new(kind, "/private/name"))
+                .publication_failure(Some("Thermal guard."));
+            assert!(reason.contains(expected) && reason.ends_with("Thermal guard."));
+            assert!(!reason.contains("/private"));
+        }
+        assert_eq!(
+            RunError::Internal("private input".into()).publication_failure(None),
+            "The signed run artifacts could not be saved."
+        );
+        let limit = crate::evidence_cost::ResultsSpace {
+            free: Some(crate::preflight::MIN_FREE_BYTES),
+            inodes: None,
+            memory_backed: false,
+        }
+        .check_commit(1, 1, 1, 0)
+        .unwrap_err();
+        let reason = RunError::from(limit).publication_failure(None);
+        assert!(reason.contains("Results filesystem"));
+        assert!(reason.contains("Free 2 MiB more"));
+    }
+
+    #[test]
     fn later_cycles_stop_on_lost_headroom_without_resizing_the_workload() {
         assert_eq!(memory_planning_bytes(128 << 20, 0), 120 << 20);
         assert_eq!(memory_planning_bytes(1 << 30, 0), 960 << 20);
@@ -3185,17 +3584,44 @@ mod tests {
     }
 
     async fn finalise_rejected_run(manager: &RunManager) -> Arc<RunHandle> {
-        let handle = RunHandle::new(RunId::try_new().unwrap(), Profile::Custom, vec![], None);
+        rejected_run_with_delivery(manager, EventDelivery::Live).await
+    }
+
+    async fn rejected_run_with_delivery(
+        manager: &RunManager,
+        delivery: EventDelivery,
+    ) -> Arc<RunHandle> {
+        let inventory = Inventory::collect();
+        let environment_digest = inventory.performance_digest();
+        let handle = RunHandle::with_delivery(
+            RunId::try_new().unwrap(),
+            Profile::Custom,
+            vec![],
+            None,
+            delivery,
+        );
         handle.emit(Event::RunCreated(RunCreated {
             profile: handle.profile,
             modules: handle.modules.clone(),
             agent_version: AGENT_VERSION.into(),
             scoring_model: manager.model.version.clone(),
-            environment_digest: "test".into(),
+            environment_digest: environment_digest.clone(),
         }));
+        // Exercise both successful publication and failed persistence with
+        // multiple sealed blocks, a partial line and an uncompressed suffix.
+        let large = matches!(delivery, EventDelivery::LogOnly);
         handle.emit(Event::PreflightStarted(PreflightStarted {
-            checks: vec!["modules.selected".into()],
+            checks: vec![if large {
+                "x".repeat(524_288)
+            } else {
+                "modules.selected".into()
+            }],
         }));
+        if large {
+            let mut record = handle.record.lock().unwrap();
+            record.ndjson.seal();
+            assert!((record.ndjson.retained_bytes() as u64) < record.ndjson.len());
+        }
         handle.emit(Event::PreflightCompleted(
             darcbench_protocol::events::PreflightCompleted {
                 risk: darcbench_protocol::events::RiskClass::Unsupported,
@@ -3212,13 +3638,72 @@ mod tests {
             .finalise(
                 &handle,
                 Profile::Deep,
-                Inventory::collect(),
-                "test".into(),
+                inventory,
+                environment_digest,
                 RunState::Failed,
                 Vec::new(),
             )
             .await;
         handle
+    }
+
+    #[tokio::test]
+    async fn log_only_commit_persists_both_terminal_events_without_a_replay_copy() {
+        let manager = manager();
+        let handle = rejected_run_with_delivery(&manager, EventDelivery::LogOnly).await;
+        let bundle = handle.bundle().unwrap();
+        assert!(std::ptr::eq(bundle, handle.bundle().unwrap()));
+        assert_eq!(bundle, &*manager.stored_bundle(&handle.id).unwrap());
+        bundle.verify_signature().unwrap();
+        let events = manager.stored_events(&handle.id, None).unwrap();
+        assert_eq!(events.len() as u64, bundle.run.event_count + 2);
+        assert!(matches!(
+            events[events.len() - 2].event,
+            Event::ReportGenerated(_)
+        ));
+        assert!(events.last().unwrap().event.is_stream_terminal());
+        assert_eq!(handle.last_seq() + 1, events.len() as u64);
+        assert_eq!(handle.summary().finished_at, Some(bundle.run.finished_at));
+        let record = handle.record.lock().unwrap();
+        assert_eq!(record.ndjson.retained_bytes(), 0);
+        assert_eq!(record.digest_so_far(), bundle.run.events_digest);
+        assert!(handle.events_since(None).is_none());
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn log_only_failed_save_keeps_the_record_and_never_claims_publication() {
+        let manager = manager();
+        // A regular file in place of the runs directory forces a save error.
+        let runs = manager.state_dir.join("runs");
+        if runs.is_dir() {
+            std::fs::remove_dir(&runs).unwrap();
+        }
+        crate::artifacts::write_new(&runs, b"sentinel").unwrap();
+        let handle = rejected_run_with_delivery(&manager, EventDelivery::LogOnly).await;
+        assert_eq!(handle.state(), RunState::Failed);
+        assert!(handle.published.get().is_none());
+        assert!(!manager.is_published(&handle));
+        assert_eq!(std::fs::read(runs).unwrap(), b"sentinel");
+        let bundle = handle.bundle().unwrap();
+        bundle.verify_signature().unwrap();
+        let record = handle.record.lock().unwrap();
+        let events: Vec<Envelope> = record
+            .ndjson
+            .restored()
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).unwrap())
+            .collect();
+        assert_eq!(events.len() as u64, bundle.run.event_count + 1);
+        assert!(events
+            .iter()
+            .enumerate()
+            .all(|(n, e)| e.seq == n as u64 && !matches!(e.event, Event::ReportGenerated(_))));
+        assert!(
+            matches!(&events.last().unwrap().event, Event::RunCompleted(e) if e.state==RunState::Failed)
+        );
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
     }
 
     #[tokio::test]
@@ -3233,12 +3718,18 @@ mod tests {
         assert_eq!(live.signature, saved.signature);
         assert_eq!(handle.state(), saved.run.state);
         assert!(handle.summary().durability_unconfirmed);
+        assert!(manager.is_published(&handle));
         assert_eq!(
             serde_json::to_value(handle.summary()).unwrap()["durability_unconfirmed"],
             true
         );
-        let events = manager.stored_events(&handle.id).unwrap();
-        assert_eq!(handle.events_since(None).unwrap(), events);
+        let events = manager.stored_events(&handle.id, None).unwrap();
+        assert!(handle
+            .events_since(None)
+            .unwrap()
+            .iter()
+            .map(AsRef::as_ref)
+            .eq(&events));
         assert_eq!(manager.index().count().unwrap(), 1);
         let restarted = RunManager::new(manager.state_dir.clone(), manager.key.clone());
         restarted.reconcile_index();
@@ -3247,6 +3738,31 @@ mod tests {
             restarted.stored_bundle(&handle.id).unwrap().signature,
             saved.signature
         );
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stored_replay_resumes_from_a_checked_file() {
+        let manager = manager();
+        let handle = finalise_rejected_run(&manager).await;
+        let events = handle.events_since(None).unwrap();
+        let last = events.last().unwrap().seq;
+        let resume = |after| manager.stored_events(&handle.id, Some(after));
+        assert_eq!(
+            resume(last - 1).unwrap().as_slice(),
+            std::slice::from_ref(events.last().unwrap().as_ref())
+        );
+        assert!(resume(last).unwrap().is_empty());
+
+        // A link to the same valid bytes must still fail the state directory
+        // checks, even when there are no events left to return.
+        let path = manager.run_dir(&handle.id).join("events.ndjson");
+        let other = path.with_extension("saved");
+        std::fs::hard_link(&path, &other).unwrap();
+        assert!(resume(last).is_none());
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(resume(last).is_none());
         std::fs::remove_dir_all(&manager.state_dir).unwrap();
     }
 
@@ -3260,10 +3776,15 @@ mod tests {
             .get("durability_unconfirmed")
             .is_none());
         let events = manager
-            .stored_events(&handle.id)
+            .stored_events(&handle.id, None)
             .expect("valid recorded failure");
-        assert_eq!(handle.events_since(None).unwrap(), events);
-        assert_eq!(handle.record.lock().unwrap().ndjson.capacity(), 0);
+        assert!(handle
+            .events_since(None)
+            .unwrap()
+            .iter()
+            .map(AsRef::as_ref)
+            .eq(&events));
+        assert_eq!(handle.record.lock().unwrap().ndjson.retained_bytes(), 0);
         let bundle = manager.stored_bundle(&handle.id).unwrap();
         let persisted = manager.run_dir(&handle.id).join("bundle.json");
         assert_eq!(
@@ -3272,7 +3793,7 @@ mod tests {
         );
         assert_eq!(
             std::fs::read(persisted).unwrap(),
-            serde_json::to_vec_pretty(&bundle).unwrap()
+            serde_json::to_vec_pretty(&*bundle).unwrap()
         );
         assert_eq!(bundle.run.workload_profile, Some(Profile::Deep));
         assert_eq!(bundle.run.event_count + 2, events.len() as u64);
@@ -3322,8 +3843,12 @@ mod tests {
                 .join("\n");
             std::fs::write(&path, log).unwrap();
             assert!(
-                manager.stored_events(&handle.id).is_none(),
+                manager.stored_events(&handle.id, None).is_none(),
                 "changed {field}"
+            );
+            assert!(
+                manager.stored_events(&handle.id, Some(u64::MAX)).is_none(),
+                "changed {field} before the cursor"
             );
         }
         std::fs::remove_dir_all(&manager.state_dir).unwrap();
@@ -3500,48 +4025,6 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_quick_cpu_subset_produces_a_signed_custom_bundle() {
-        let manager = manager();
-        let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), None)
-            .await
-            .expect("run should start");
-
-        assert_eq!(handle.state(), RunState::Completed);
-
-        let bundle = handle.bundle().expect("bundle");
-        assert_eq!(bundle.modules.len(), 1);
-        assert_eq!(bundle.modules[0].metrics.len(), 10, "cpu.mixed");
-        bundle
-            .verify_signature()
-            .expect("the bundle must be signed and verifiable");
-        assert!(bundle.run.comparability_not_recorded.is_empty());
-        assert!(
-            darcbench_report::bundle::verified_comparability_record(&bundle.modules[0])
-                .expect("valid comparability record")
-                .is_some()
-        );
-
-        // Compute score exists; total is not standard because only one
-        // category was measured.
-        assert!(bundle
-            .scores
-            .category(darcbench_scoring::CategoryKey::Compute)
-            .is_some());
-        assert!(!bundle.scores.total_is_standard);
-        assert!(
-            bundle.scores.uncalibrated,
-            "the shipped model is not calibrated"
-        );
-        assert_eq!(bundle.run.profile, Profile::Custom);
-        assert_eq!(bundle.run.workload_profile, Some(Profile::Quick));
-        assert_eq!(bundle.verdict.state, ResultState::Custom);
-        assert!(!bundle.verdict.state.is_rankable());
-
-        let _ = std::fs::remove_dir_all(&manager.state_dir);
-    }
-
     /// Returns metrics measured earlier, in place of measuring anything.
     struct Recorded {
         manifest: darcbench_modules::ModuleManifest,
@@ -3588,6 +4071,29 @@ mod tests {
         Arc::new(manager)
     }
 
+    #[tokio::test]
+    async fn require_all_signs_a_refusal_before_the_first_module_even_when_forced() {
+        // A loopback service on an arbitrary port is enough to refuse admission.
+        // The registry replays recorded data should admission ever regress.
+        let _listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let manager = recorded_manager("cpu.mixed", None);
+        let mut plan =
+            RunPlan::resolve(manager.registry(), Profile::Quick, one_module(), None).unwrap();
+        plan.require_all = true;
+        let handle = manager.start(plan, true).unwrap();
+        handle.wait_for_terminal().await;
+        assert_eq!(handle.state(), RunState::Failed);
+        let bundle = manager.stored_bundle(&handle.id).unwrap();
+        bundle.verify_signature().unwrap();
+        assert!(bundle.modules.is_empty());
+        let events = manager.stored_events(&handle.id, None).unwrap();
+        assert!(events.iter().any(|e| matches!(&e.event, Event::PreflightCompleted(p)
+            if !p.passed && p.findings.iter().any(|f| f.blocking && f.check == "system.require_idle")
+        )));
+        assert!(!events.iter().any(|e| e.kind().starts_with("module.")));
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
     /// A fast disk reaches the write allowance long before the clock. Two
     /// complete cycles are still a result. One cycle cannot show retention.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3622,7 +4128,7 @@ mod tests {
             );
             // The verifier has to accept the early end. It still rejects the
             // recorded metrics, which belong to an older workload version.
-            let checked = darcbench_report::verify_offline(&bundle);
+            let checked = darcbench_report::verify_offline(bundle);
             assert_ne!(checked.evidence.unwrap_err().field, "run.duration_ms");
             assert_eq!(
                 bundle.scores.sustained.is_some(),
@@ -3630,136 +4136,6 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&manager.state_dir);
         }
-    }
-
-    /// The endurance profile is the only one that repeats, and repeating is the
-    /// entire mechanism: a decline that takes forty minutes to appear cannot be
-    /// seen by measuring harder for three.
-    ///
-    /// Run with the shortest permitted target against one cheap module, so the
-    /// test exercises the cycle loop, the cycle tagging and the retention
-    /// computation without spending an hour. The minimum-cycles rule is what
-    /// makes that possible: the run completes two cycles even though the target
-    /// elapses during the first.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_cycling_run_repeats_its_modules_and_measures_what_it_retained() {
-        let manager = manager();
-        let handle = manager
-            .run_to_completion(
-                Profile::Endurance,
-                one_module(),
-                Some(ENDURANCE_MIN_MINUTES),
-            )
-            .await
-            .expect("run should start");
-
-        let bundle = handle.bundle().expect("bundle");
-        assert_eq!(
-            handle.state(),
-            RunState::Completed,
-            "stopped after {} ms with {} attempts, reason {:?}",
-            bundle.run.duration_ms,
-            bundle.modules.len(),
-            bundle.run.stopped_because
-        );
-        assert!(
-            bundle.modules.len() >= MIN_ENDURANCE_CYCLES as usize,
-            "a cycling run must complete at least {MIN_ENDURANCE_CYCLES} cycles, got {}",
-            bundle.modules.len()
-        );
-        let cycles: Vec<u32> = bundle.modules.iter().map(|m| m.cycle).collect();
-        assert_eq!(
-            cycles,
-            (0..bundle.modules.len() as u32).collect::<Vec<_>>(),
-            "cycles must be tagged in order; without the tag the same module id \
-             appears repeatedly with no way to compare the passes"
-        );
-
-        let sustained = bundle
-            .scores
-            .sustained
-            .as_ref()
-            .expect("a cycling run must report what it retained");
-        assert_eq!(sustained.cycles, bundle.modules.len());
-        assert_eq!(
-            sustained.scored_cycle,
-            bundle.modules.len() as u32 - 1,
-            "the published figures are the sustained ones, not the opening burst"
-        );
-        assert!(
-            sustained.retention > 0.0 && sustained.retention.is_finite(),
-            "got {}",
-            sustained.retention
-        );
-        assert!(!sustained.by_metric.is_empty());
-
-        let diagnosis = bundle
-            .sustained_diagnosis
-            .as_ref()
-            .expect("a cycling run must explain its retention, including when nothing went wrong");
-        assert!(!diagnosis.explanation.is_empty());
-        let windows = &bundle.telemetry.cycle_windows;
-        assert_eq!(windows.len(), cycles.len());
-        let mut end = 0;
-        for (cycle, window) in cycles.iter().zip(windows) {
-            assert_eq!(*cycle, window.cycle);
-            assert!(end <= window.start && window.start <= window.end);
-            assert!(window.end <= bundle.telemetry.samples);
-            end = window.end;
-        }
-        let history = manager
-            .stored_events(&handle.id)
-            .expect("signed event stream");
-        let projections: Vec<_> = history
-            .iter()
-            .filter_map(|e| match &e.event {
-                Event::ScoreProvisional(score) => Some(score),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(projections.len(), bundle.modules.len());
-        for (i, score) in projections.into_iter().enumerate() {
-            let expected = manager
-                .model()
-                .score_run(bundle.run.profile, &bundle.modules[..=i]);
-            assert_eq!(score, &expected.to_event(true));
-        }
-        let ticks = history
-            .iter()
-            .filter(|event| matches!(event.event, Event::ModuleTelemetry(_)))
-            .count();
-        assert_eq!(ticks, bundle.telemetry.samples);
-        assert_eq!(handle.summary().progress, 1.0);
-        assert_eq!(handle.telemetry.lock().unwrap().capacity(), 0);
-        assert_eq!(handle.results.lock().unwrap().capacity(), 0);
-        assert_eq!(handle.record.lock().unwrap().ndjson.capacity(), 0);
-        assert_eq!(manager.stored_bundle(&handle.id).unwrap(), bundle);
-
-        let _ = std::fs::remove_dir_all(&manager.state_dir);
-    }
-
-    /// Every other profile runs once, and must be completely unaffected by the
-    /// machinery above.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_non_cycling_run_stays_a_single_pass_with_no_retention_claim() {
-        let manager = manager();
-        let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), None)
-            .await
-            .expect("run should start");
-
-        let bundle = handle.bundle().expect("bundle");
-        assert_eq!(bundle.modules.len(), 1);
-        assert_eq!(bundle.modules[0].cycle, 0);
-        assert!(
-            bundle.scores.sustained.is_none(),
-            "a run that was never given time to decline has not shown that it would not"
-        );
-        assert!(bundle.sustained_diagnosis.is_none());
-        assert!(bundle.telemetry.cycle_windows.is_empty());
-        assert!(bundle.run.stopped_because.is_none());
-
-        let _ = std::fs::remove_dir_all(&manager.state_dir);
     }
 
     #[test]
@@ -3881,6 +4257,57 @@ mod tests {
         assert!(temperature.cpu_unavailable && temperature.cpu_external_unavailable);
         assert!(temperature.disk_unavailable && temperature.net_unavailable);
         assert_eq!(temperature.cpu_critical_margin_c, Some(0.0));
+    }
+
+    #[test]
+    fn lost_array_visibility_stops_before_work_or_on_a_later_tick() {
+        use darcbench_inventory::storage::MdRaid;
+        let mut storage = StorageInfo {
+            devices: vec![],
+            mounts: vec![],
+            complex_stack: true,
+            stack_indicators: vec![],
+            md_raid: None,
+        };
+        assert!(MdMonitor::for_storage(&storage).is_none());
+        assert!(md_change(None).is_none());
+        let idle = MdRaid {
+            arrays: 1,
+            ..MdRaid::default()
+        };
+        for status in [
+            MdRaid {
+                checking: 1,
+                ..idle
+            },
+            MdRaid { unknown: 1, ..idle },
+        ] {
+            storage.md_raid = Some(status);
+            assert!(MdMonitor::for_storage(&storage).is_none());
+        }
+        // No possible live snapshot can match a visible array with no device.
+        storage.md_raid = Some(idle);
+        let monitor = MdMonitor::for_storage(&storage).unwrap();
+        for baseline in [true, false] {
+            let handle = watchdog_handle();
+            let mut watchdog = Watchdog::for_scope(Scope::BareMetal);
+            let snapshot = TelemetrySnapshot {
+                cpu_unavailable: true,
+                cpu_external_unavailable: true,
+                ..Default::default()
+            };
+            let scope = (!baseline).then(|| handle.telemetry_scope());
+            assert!(!watchdog.observe(&handle, snapshot, scope, md_change(Some(&monitor))));
+            assert!(handle.is_cancelled());
+            assert!(handle
+                .stopped_because
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .contains("RAID"));
+            assert_eq!(handle.telemetry_count(), 1);
+        }
     }
 
     #[test]
@@ -4582,6 +5009,7 @@ mod tests {
                 swap: true,
             }),
             load1: 2.25,
+            agent_rss_bytes: Some(8 << 30),
             mem_used_bytes: 18 << 30,
             mem_total_bytes: 32 << 30,
             swap_used_bytes: 123 << 20,
@@ -4599,7 +5027,7 @@ mod tests {
             ..Default::default()
         };
         handle.record_telemetry(Some(ModuleId::new("storage.mixed").unwrap()), tick);
-        let bytes = handle.record.lock().unwrap().ndjson.len() as u64;
+        let bytes = handle.record.lock().unwrap().ndjson.len();
         let plan = crate::evidence_cost::EvidencePlan::default();
         let allowance = plan.cost(1, 1).output - plan.cost(1, 0).output;
         assert!(
@@ -4615,46 +5043,6 @@ mod tests {
             cpu_external_busy_pct: pct,
             ..Default::default()
         }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn event_stream_is_gapless_and_terminates() {
-        let manager = manager();
-        let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), None)
-            .await
-            .expect("run");
-
-        let events = handle.events_since(None).expect("events");
-        assert!(events.len() > 20, "only {} events", events.len());
-        for (index, event) in events.iter().enumerate() {
-            assert_eq!(event.seq, index as u64, "sequence numbers must be gapless");
-            assert_eq!(event.protocol, PROTOCOL_VERSION);
-            assert_eq!(event.run_id, handle.id);
-        }
-        assert!(events.first().is_some_and(|e| e.kind() == "run.created"));
-        assert!(events.last().is_some_and(|e| e.event.is_stream_terminal()));
-
-        // The ordered lifecycle a client depends on.
-        let kinds: Vec<&str> = events.iter().map(|e| e.kind()).collect();
-        for expected in [
-            "run.created",
-            "run.preflight.started",
-            "run.preflight.completed",
-            "module.started",
-            "module.sample",
-            "module.completed",
-            "score.provisional",
-            "score.final",
-            "run.completed",
-        ] {
-            assert!(
-                kinds.contains(&expected),
-                "missing `{expected}` in {kinds:?}"
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&manager.state_dir);
     }
 
     /// Exercise both interruption paths with an in-memory worker. Holding
@@ -4695,6 +5083,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_expensive_history_read_prevents_admitting_another_measurement() {
+        let manager = manager();
+        let lease = manager.history_lock().unwrap();
+        assert!(matches!(
+            manager.start(quick_plan(&manager), false),
+            Err(RunError::Busy(_))
+        ));
+        assert!(manager.list().is_empty());
+        drop(lease);
+        assert!(crate::artifacts::operation_lock(&manager.state_dir).is_ok());
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn shutdown_signal_stops_admission_and_waits_for_finalization() {
         let result = interrupted_run(std::future::ready(()), std::future::pending()).await;
         assert_eq!(result, None);
@@ -4728,261 +5130,6 @@ mod tests {
         std::fs::remove_dir_all(&manager.state_dir).unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn only_one_run_may_be_active_at_a_time() {
-        let manager = manager();
-        let first = manager
-            .start(quick_plan(&manager), false)
-            .expect("first run");
-        let second = manager.start(quick_plan(&manager), false);
-        assert!(matches!(second, Err(RunError::AlreadyRunning(_))));
-
-        first.cancel();
-        while !first.state().is_terminal() {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        // Once the first is terminal, a new run is allowed again.
-        let third = manager.start(quick_plan(&manager), false);
-        assert!(third.is_ok());
-        if let Ok(handle) = third {
-            handle.cancel();
-            while !handle.state().is_terminal() {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-        }
-
-        let _ = std::fs::remove_dir_all(&manager.state_dir);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn cancellation_produces_a_terminal_invalid_bundle() {
-        let manager = manager();
-        let handle = manager.start(quick_plan(&manager), false).expect("run");
-
-        // Wait for the run to actually reach `Running` rather than sleeping a
-        // fixed interval and hoping. The fixed 400 ms this replaces was enough
-        // on an idle machine and not enough under the full suite, where dozens
-        // of tests compete for the same cores: preflight had not finished, the
-        // cancel landed on a run that was still in `Preflight`, and the test
-        // failed for a reason that had nothing to do with what it tests.
-        //
-        // Cancelling from `Preflight` is a legitimate thing to do and reaches a
-        // different path; this test is about cancelling work in progress, so it
-        // says so instead of timing it.
-        let deadline = Instant::now() + std::time::Duration::from_secs(30);
-        let started = || {
-            handle
-                .events
-                .read()
-                .unwrap()
-                .iter()
-                .any(|e| matches!(e.event, Event::ModuleStarted(_)))
-        };
-        while !started() && !handle.state().is_terminal() && Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(started(), "cancellation requires a module in progress");
-        assert_eq!(
-            handle.state(),
-            RunState::Running,
-            "run never reached Running, so this would not be testing cancellation of work"
-        );
-        handle.note_contention(&Warning {
-            code: WarningCode::ExternalLoad,
-            message: "Controlled contention during a cancelled attempt".into(),
-            metric_key: None,
-        });
-        handle.cancel();
-
-        // A liveness bound, not a performance assertion: it exists so a run
-        // that never terminates fails the test instead of hanging it, and it
-        // costs nothing when the run terminates promptly. Generous because
-        // finalising - signing, rendering, writing - competes with the rest of
-        // the suite for the same cores, and this failed at 30 s having reached
-        // `Finalizing`, which is the run working correctly and slowly.
-        let deadline = Instant::now() + std::time::Duration::from_secs(120);
-        while !handle.state().is_terminal() && Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-
-        assert_eq!(
-            handle.state(),
-            RunState::Cancelled,
-            "a cancelled run must reach a terminal state"
-        );
-        let bundle = handle
-            .bundle()
-            .expect("a cancelled run still produces a bundle");
-        assert_eq!(bundle.verdict.state, ResultState::Invalid);
-        bundle.verify_signature().expect("signed cancellation");
-        let attempt = bundle.modules.last().expect("cancelled attempt");
-        assert_eq!(attempt.status, ModuleStatus::Cancelled);
-        assert_eq!(attempt.cycle, 0);
-        assert_eq!(handle.summary().progress, 0.0);
-        assert!(attempt.metrics.is_empty());
-        assert!(attempt.error.is_none());
-        assert!(attempt
-            .warnings
-            .iter()
-            .any(|w| w.code == WarningCode::ExternalLoad));
-        assert!(darcbench_report::verify_offline(&bundle).evidence.is_ok());
-        assert!(bundle
-            .verdict
-            .reasons
-            .contains(&darcbench_protocol::VerdictReason::Interrupted));
-        // Cancellation must not corrupt the event stream.
-        let events = handle.events_since(None).expect("events");
-        assert!(events.last().is_some_and(|e| e.event.is_stream_terminal()));
-
-        let _ = std::fs::remove_dir_all(&manager.state_dir);
-    }
-
-    /// A run that reports itself terminal must already have its artifacts on
-    /// disk.
-    ///
-    /// Regression: the terminal state was published before `events.ndjson` was
-    /// written, so anything that waits for completion and then reads the run
-    /// directory - `darcbench run`, and the Phase 5 uploader - could observe a
-    /// finished run with a missing event log.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn artifacts_are_written_under_the_run_directory() {
-        let manager = manager();
-        let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), None)
-            .await
-            .expect("run");
-
-        let dir = manager.state_dir.join("runs").join(handle.id.as_str());
-        for name in ["bundle.json", "report.html", "events.ndjson"] {
-            let path = dir.join(name);
-            assert!(path.exists(), "{} was not written", path.display());
-            assert!(std::fs::metadata(&path)
-                .map(|m| m.len() > 0)
-                .unwrap_or(false));
-        }
-
-        // The persisted bundle must verify after being read back from disk.
-        let raw = std::fs::read_to_string(dir.join("bundle.json")).expect("read");
-        let reloaded: Bundle = serde_json::from_str(&raw).expect("parse");
-        reloaded
-            .verify_signature()
-            .expect("persisted bundle must verify");
-
-        let _ = std::fs::remove_dir_all(&manager.state_dir);
-    }
-
-    /// A completed run must be listable without opening its bundle, and the
-    /// index must agree with what is on disk.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_completed_run_is_indexed_and_survives_a_new_manager() {
-        let manager = manager();
-        let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), None)
-            .await
-            .expect("run");
-
-        let indexed = manager
-            .index()
-            .get(handle.id.as_str())
-            .expect("index query")
-            .expect("the run that just finished must be in the index");
-        assert_eq!(indexed.profile, Profile::Custom.as_str());
-        assert_eq!(
-            indexed.bundle_digest,
-            handle.bundle().and_then(|b| b.digest().ok()).unwrap(),
-            "the index must name the bundle it indexed"
-        );
-
-        // The point of `reconcile`: a second process, with its own index,
-        // rebuilds the same history from the bundles alone. This is also the
-        // regression the merged run list depends on - a fresh `serve` used to
-        // report zero runs next to a directory full of them.
-        let second = Arc::new(RunManager::new(
-            manager.state_dir.clone(),
-            manager.key.clone(),
-        ));
-        assert!(
-            second.list().is_empty(),
-            "a new manager has executed no runs of its own"
-        );
-        second.reconcile_index();
-        let rebuilt = second
-            .index()
-            .list(10)
-            .expect("list")
-            .into_iter()
-            .map(|run| run.run_id)
-            .collect::<Vec<_>>();
-        assert_eq!(rebuilt, vec![handle.id.to_string()]);
-
-        let _ = std::fs::remove_dir_all(&manager.state_dir);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn persisted_event_log_contains_the_terminal_event() {
-        // Regression: the event log used to be written inside `persist`, which
-        // runs before `run.completed` is emitted, so the file on disk was
-        // missing the terminal event and a consumer replaying from it could
-        // never tell the run had finished.
-        let manager = manager();
-        let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), None)
-            .await
-            .expect("run");
-        let path = manager
-            .state_dir
-            .join("runs")
-            .join(handle.id.as_str())
-            .join("events.ndjson");
-
-        let raw = std::fs::read_to_string(&path).expect("event log");
-        let events: Vec<darcbench_protocol::Envelope> = raw
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("valid envelope"))
-            .collect();
-
-        assert!(!events.is_empty());
-        for (index, event) in events.iter().enumerate() {
-            assert_eq!(event.seq, index as u64, "persisted log must be gapless");
-        }
-        let last = events.last().expect("last");
-        assert!(
-            last.event.is_stream_terminal(),
-            "persisted log must end with a terminal event, ended with `{}`",
-            last.kind()
-        );
-
-        // `final_seq` must account for every event, including itself.
-        let in_memory = handle.events_since(None).expect("events");
-        assert_eq!(
-            events.len(),
-            in_memory.len(),
-            "disk log must match the in-memory stream"
-        );
-
-        let _ = std::fs::remove_dir_all(&manager.state_dir);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn replay_returns_only_newer_events() {
-        let manager = manager();
-        let handle = manager
-            .run_to_completion(Profile::Quick, one_module(), None)
-            .await
-            .expect("run");
-        let all = handle.events_since(None).expect("all");
-        let after_five = handle.events_since(Some(5)).expect("subset");
-        assert_eq!(after_five.len(), all.len() - 6);
-        assert!(after_five.iter().all(|e| e.seq > 5));
-
-        let _ = std::fs::remove_dir_all(&manager.state_dir);
-    }
-
-    /// The single-run guard must hold under concurrent starts.
-    ///
-    /// Regression: the check used a read lock that was released before the
-    /// write lock that inserted the handle, so two simultaneous requests could
-    /// both see an idle agent and both spawn a CPU-saturating benchmark.
     /// The registry must shed finished runs, and must not shed the two kinds
     /// that would become unanswerable if it did.
     #[test]
@@ -4990,18 +5137,17 @@ mod tests {
         let manager = manager();
         crate::config::ensure_private_directory(&manager.state_dir.join("runs")).unwrap();
 
-        let push = |state: RunState, with_bundle: bool| {
+        let push = |state: RunState, bytes: Option<u64>| {
             let handle =
                 RunHandle::new(RunId::try_new().expect("id"), Profile::Quick, vec![], None);
             handle.set_state(state);
-            if with_bundle {
+            if let Some(bytes) = bytes {
                 let dir = manager.run_dir(&handle.id);
                 crate::config::create_private_directory(&dir).expect("run dir");
-                crate::artifacts::write_new(&dir.join("bundle.json"), b"{}").expect("bundle");
-                handle
-                    .published
-                    .set(std::fs::metadata(dir.join("bundle.json")).unwrap())
-                    .unwrap();
+                let file = crate::config::new_private_file(&dir.join("bundle.json")).unwrap();
+                file.set_len(bytes).unwrap();
+                handle.published.set(file.metadata().unwrap()).unwrap();
+                handle.indexed.store(true, Ordering::Release);
             }
             manager
                 .runs
@@ -5015,22 +5161,24 @@ mod tests {
         // Old, finished, and readable from disk: the only kind that may go.
         let mut evictable = Vec::new();
         for _ in 0..(RETAINED_RUNS_IN_MEMORY * 2) {
-            evictable.push(push(RunState::Completed, true));
+            evictable.push(push(RunState::Completed, Some(2)));
         }
+        let oversized = push(RunState::Completed, Some(RETAINED_BUNDLE_BYTES + 1));
         // Finished but wrote no bundle - a failure whose detail lives only here.
-        let bundleless = push(RunState::Failed, false);
+        let bundleless = push(RunState::Failed, None);
         // Still running: memory is authoritative for it.
-        let live = push(RunState::Running, false);
+        let live = push(RunState::Running, None);
 
         {
             let mut runs = manager.runs.write().expect("registry");
-            manager.evict_replayable(&mut runs.handles);
+            manager.evict_replayable(&mut runs);
         }
 
         assert!(
             manager.get(&live).is_some(),
             "a run in flight must never be evicted"
         );
+        assert!(manager.get(&oversized).is_none());
         assert!(
             manager.get(&bundleless).is_some(),
             "a finished run with no bundle on disk has nothing to fall back to"
@@ -5057,35 +5205,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&manager.state_dir);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-    async fn concurrent_starts_cannot_both_win_the_single_run_slot() {
+    #[test]
+    fn replay_budget_includes_the_exact_boundary_and_preserves_order() {
         let manager = manager();
-        let mut tasks = Vec::new();
-        for _ in 0..16 {
-            let manager = manager.clone();
-            tasks.push(tokio::task::spawn_blocking(move || {
-                manager.start(quick_plan(&manager), false).is_ok()
-            }));
-        }
-
-        let mut accepted = 0;
-        for task in tasks {
-            if task.await.unwrap_or(false) {
-                accepted += 1;
-            }
-        }
+        let oldest = manager.publish_test_run(60);
+        let middle = manager.publish_test_run(30);
+        let newest = manager.publish_test_run(0);
+        let reader = manager.get(&oldest).unwrap();
+        let newest_size = manager.bundle_metadata(&newest).unwrap().len();
+        let sum = newest_size + manager.bundle_metadata(&middle).unwrap().len();
+        let cached = || {
+            manager
+                .list()
+                .into_iter()
+                .map(|row| row.run_id)
+                .collect::<Vec<_>>()
+        };
+        manager.trim_test_cache(sum);
+        assert_eq!(cached(), [newest.clone(), middle]);
+        assert!(manager.get(&oldest).is_none());
         assert_eq!(
-            accepted, 1,
-            "exactly one concurrent start may be accepted, got {accepted}"
+            reader.bundle().unwrap().digest().unwrap(),
+            manager.stored_bundle(&oldest).unwrap().digest().unwrap()
         );
-        assert_eq!(
-            manager.list().len(),
-            1,
-            "a rejected start must not leave a run behind"
-        );
+        manager.trim_test_cache(sum - 1);
+        assert_eq!(cached(), [newest]);
+        manager.trim_test_cache(newest_size - 1);
+        assert!(cached().is_empty());
+        assert_eq!(manager.index().count().unwrap(), 3);
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
+    }
 
-        manager.shutdown().await;
-        let _ = std::fs::remove_dir_all(&manager.state_dir);
+    #[tokio::test]
+    async fn replay_budget_preserves_summaries_an_index_cannot_recover() {
+        let mut manager = manager();
+        manager.fail_runs_sync.store(true, Ordering::Relaxed);
+        let warning = manager.publish_short_window().await;
+        assert!(manager.get(&warning).unwrap().durability_unconfirmed());
+        manager.fail_runs_sync.store(false, Ordering::Relaxed);
+        let normal = manager.publish_short_window().await;
+        manager.trim_test_cache(0);
+        assert!(manager.get(&normal).is_none());
+        assert!(manager.index().get(normal.as_str()).unwrap().is_some());
+        Arc::get_mut(&mut manager).unwrap().index = RunIndex::unavailable();
+        let fallback = manager.publish_short_window().await;
+        let live = manager.open_test_run();
+        let lost = manager.open_test_run();
+        lost.set_state(RunState::Failed);
+        manager.trim_test_cache(0);
+        assert!(
+            manager
+                .get(&warning)
+                .unwrap()
+                .summary()
+                .durability_unconfirmed
+        );
+        assert!(manager.get(&fallback).unwrap().bundle().is_some());
+        assert!(manager.get(&live.id).is_some());
+        assert!(manager.get(&lost.id).is_some());
+        std::fs::remove_dir_all(&manager.state_dir).unwrap();
     }
 
     #[test]
@@ -5096,7 +5274,7 @@ mod tests {
         std::fs::remove_dir_all(manager.run_dir(&deleted)).unwrap();
         {
             let mut runs = manager.runs.write().unwrap();
-            manager.evict_replayable(&mut runs.handles);
+            manager.evict_replayable(&mut runs);
             assert_eq!(runs.handles.len(), 1);
             assert_eq!(runs.handles[0].id, kept);
         }
@@ -5119,6 +5297,138 @@ mod tests {
             manager.list().is_empty(),
             "a rejected request must not create a run"
         );
+    }
+
+    #[test]
+    fn log_only_is_gapless_beyond_the_live_replay_limit() {
+        use sha2::Digest;
+        let handle = RunHandle::with_delivery(
+            RunId::try_new().unwrap(),
+            Profile::Quick,
+            vec![],
+            None,
+            EventDelivery::LogOnly,
+        );
+        assert!(handle.events.read().unwrap().is_none());
+        assert!(matches!(
+            handle.subscribe().try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+        let n = REPLAY_BUFFER + 17;
+        for i in 0..n {
+            handle.emit(Event::Heartbeat(Heartbeat {
+                state: RunState::Running,
+                last_seq: i.saturating_sub(1) as u64,
+            }));
+        }
+        assert!(handle.events_since(None).is_none());
+        assert!(handle.events_since(Some(0)).is_none());
+        assert_eq!(handle.last_seq() + 1, n as u64);
+        let mut record = handle.record.lock().unwrap();
+        assert!(!record.failed);
+        record.ndjson.seal();
+        assert!((record.ndjson.retained_bytes() as u64) < record.ndjson.len());
+        let mut digest = sha2::Sha256::new();
+        let restored = record.ndjson.restored();
+        let mut lines = restored.split(|&b| b == b'\n');
+        for i in 0..n {
+            let e: Envelope = serde_json::from_slice(lines.next().unwrap()).unwrap();
+            assert_eq!(e.seq, i as u64);
+            digest.update(darcbench_report::canonical_json(&e).unwrap());
+            digest.update(b"\n");
+        }
+        assert_eq!(lines.next(), Some(&[][..]));
+        assert_eq!(lines.next(), None);
+        assert_eq!(
+            record.digest_so_far(),
+            format!("sha256:{}", hex::encode(digest.finalize()))
+        );
+    }
+
+    #[test]
+    fn subscribers_and_reconnects_share_the_frame_until_the_last_viewer_leaves() {
+        let handle = watchdog_handle();
+        let mut first = handle.subscribe();
+        let mut second = handle.subscribe();
+        handle.emit_test_events(1);
+        let snapshot = handle.events_since(None).unwrap();
+        let another = handle.events_since(None).unwrap();
+        let live = first.try_recv().unwrap();
+        let delayed = second.try_recv().unwrap();
+        assert!(Arc::ptr_eq(&snapshot[0], &another[0]));
+        assert!(Arc::ptr_eq(&snapshot[0], &live));
+        assert!(Arc::ptr_eq(&live, &delayed));
+        let saved = Arc::downgrade(&live);
+        drop((live, first, second, another, snapshot));
+        // A slow reader can still finish after the window moves on.
+        handle.emit_test_events(REPLAY_BUFFER + 1);
+        assert!(handle.events_since(Some(0)).is_none());
+        assert_eq!(delayed.seq, 0);
+        assert!(
+            matches!(&delayed.event, Event::ModuleWarning(e) if e.warning.message.len() == 1024)
+        );
+        drop(delayed);
+        assert!(saved.upgrade().is_none());
+    }
+
+    #[test]
+    fn an_unobserved_terminal_event_moves_into_replay_and_closes_the_stream() {
+        use sha2::Digest;
+
+        let handle = watchdog_handle();
+        let validator_version = "fixture".to_string();
+        let allocation = validator_version.as_ptr();
+        handle.emit(Event::RunCompleted(RunCompleted {
+            state: RunState::Cancelled,
+            verdict: darcbench_protocol::Verdict {
+                state: ResultState::Invalid,
+                reasons: vec![],
+                validator_version,
+            },
+            duration_ms: 1,
+            modules_completed: 0,
+            modules_failed: 0,
+            final_seq: 0,
+        }));
+
+        let events = handle.events.read().unwrap();
+        let envelope = events.as_ref().unwrap().replay.back().unwrap().as_ref();
+        assert!(matches!(
+            &envelope.event,
+            Event::RunCompleted(done) if done.verdict.validator_version.as_ptr() == allocation
+        ));
+        assert!(matches!(
+            handle.subscribe().try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+
+        let record = handle.record.lock().unwrap();
+        let mut wire = serde_json::to_vec(envelope).unwrap();
+        wire.push(b'\n');
+        assert_eq!(record.ndjson.restored(), wire);
+        let mut canonical = darcbench_report::canonical_json(envelope).unwrap();
+        canonical.push(b'\n');
+        assert_eq!(
+            record.digest_so_far(),
+            format!("sha256:{}", hex::encode(sha2::Sha256::digest(canonical)))
+        );
+    }
+
+    #[test]
+    fn an_encoding_error_discards_only_the_partial_line_and_blocks_publication() {
+        let mut record = EventRecord::new();
+        record.append_line(&1).unwrap();
+        let before = record.digest_so_far();
+        // Successful wire encoding followed by a canonical range error.
+        assert!(record.append_line(&u128::MAX).is_err());
+        assert_eq!(record.digest_so_far(), before);
+        // A tuple key fails after the opening brace has reached the writer.
+        let invalid = std::collections::BTreeMap::from([((1, 2), 3)]);
+        assert!(record.append_line(&invalid).is_err());
+        assert_eq!(record.digest_so_far(), before);
+        record.append_line(&4).unwrap();
+        assert_eq!(record.ndjson.restored(), b"1\n4\n");
+        assert!(record.failed);
     }
 
     /// Subscribing before snapshotting the backlog must leave no gap.
@@ -5195,8 +5505,8 @@ mod tests {
     /// Mirrors the SSE handler's merge: replay the backlog, then take live
     /// events strictly newer than the last replayed one.
     fn collect(
-        backlog: &[darcbench_protocol::Envelope],
-        live: &mut tokio::sync::broadcast::Receiver<darcbench_protocol::Envelope>,
+        backlog: &[Arc<Envelope>],
+        live: &mut broadcast::Receiver<Arc<Envelope>>,
     ) -> Vec<u64> {
         let highest_replayed = backlog.last().map(|e| e.seq);
         let mut seen: Vec<u64> = backlog.iter().map(|e| e.seq).collect();
@@ -5237,12 +5547,12 @@ mod tests {
         // The replay buffer is *supposed* to have dropped its prefix.
         let replayable = handle.events_since(None).expect("events");
         assert_eq!(replayable.len(), REPLAY_BUFFER);
-        assert!(handle.truncated.load(Ordering::Relaxed));
+        assert_eq!(replayable[0].seq, (overflow - REPLAY_BUFFER) as u64);
 
         // The record must not have.
         let record = handle.record.lock().expect("record");
-        let lines: Vec<&[u8]> = record
-            .ndjson
+        let restored = record.ndjson.restored();
+        let lines: Vec<&[u8]> = restored
             .split(|b| *b == b'\n')
             .filter(|l| !l.is_empty())
             .collect();

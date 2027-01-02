@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::{
     close_positive,
     kernel_stream::{BANDWIDTH, GRANULE, MAX_BATCH, MAX_BYTES, STEPS},
-    InconsistentMetric,
+    InconsistentMetric, KernelContract,
 };
 
 mod domains;
@@ -50,10 +50,10 @@ impl Plan<'_> {
         threads: u64,
         inventory: Option<&Inventory>,
         workload: Profile,
-        version: &str,
+        contract: KernelContract,
     ) -> Result<(), &'static str> {
         let budget = self.budget_bytes.ok_or(PLAN)?;
-        let evidence = if version == "4.0.0" {
+        let evidence = if contract == KernelContract::EvidenceReserve {
             Some(self.evidence_reserve_bytes.filter(|v| *v > 0).ok_or(PLAN)?)
         } else {
             None
@@ -99,6 +99,7 @@ impl Plan<'_> {
     fn verify(
         &self,
         m: &ModuleResult,
+        contract: KernelContract,
         threads: u64,
         inventory: Option<&Inventory>,
     ) -> Result<(), &'static str> {
@@ -142,8 +143,7 @@ impl Plan<'_> {
                 .filter(|w| {
                     w.metric_key.is_none()
                         && w.code == code
-                        && (!matches!(m.module.version.as_str(), "3.1.2" | "4.0.0")
-                            || !domains::domain_warning(&w.message))
+                        && (!contract.domains() || !domains::domain_warning(&w.message))
                 })
                 .count()
         };
@@ -231,15 +231,14 @@ pub(super) fn check(
         .get("plan")
         .and_then(|p| Plan::deserialize(p).ok())
         .ok_or_else(|| mismatch(PLAN))?;
-    plan.verify(module, threads, inventory).map_err(mismatch)?;
-    if matches!(
-        module.module.version.as_str(),
-        "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0"
-    ) {
-        plan.check_sizing(threads, inventory, workload, &module.module.version)
+    let contract = KernelContract::of(&module.module).ok_or_else(|| mismatch("module.version"))?;
+    plan.verify(module, contract, threads, inventory)
+        .map_err(mismatch)?;
+    if contract.fixed() {
+        plan.check_sizing(threads, inventory, workload, contract)
             .map_err(mismatch)?;
     }
-    if matches!(module.module.version.as_str(), "3.1.2" | "4.0.0") {
+    if contract.domains() {
         domains::check(module, &plan, threads, inventory).map_err(mismatch)?;
     }
     let single = plan.single_bytes;
@@ -341,7 +340,14 @@ mod tests {
         plan.multi_bytes_per_thread = 1_511_424;
         plan.multi_bytes_aggregate = 3_022_848;
         plan.peak_alloc_bytes = 9_080_832;
-        let check = |p: &Plan<'_>| p.check_sizing(2, Some(&b.environment), Profile::Quick, "4.0.0");
+        let check = |p: &Plan<'_>| {
+            p.check_sizing(
+                2,
+                Some(&b.environment),
+                Profile::Quick,
+                KernelContract::EvidenceReserve,
+            )
+        };
         check(&plan)?;
         plan.budget_bytes = Some((available - available / 16) / 4);
         if check(&plan).is_ok() {

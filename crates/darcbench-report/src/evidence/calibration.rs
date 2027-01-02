@@ -1,7 +1,7 @@
 //! Frozen search and timing contracts. Recompute the batch from the signed
 //! probes without calling the producer or inferring any old missing timers.
 
-use super::{schedule, ModuleResult, Profile};
+use super::{schedule, KernelContract, ModuleResult, Profile};
 
 /// Independently reconstruct a confirmed batch and account for
 /// the full elapsed time of all probes, including discarded extremes.
@@ -41,11 +41,7 @@ pub(super) fn confirmed_batch(probes: &serde_json::Value, target: f64) -> Option
 }
 
 pub(super) fn confirmed_kernel(m: &ModuleResult) -> bool {
-    matches!(
-        (m.module.id.as_str(), m.module.version.as_str()),
-        ("cpu.mixed", "1.2.0" | "1.2.1")
-            | ("memory.bandwidth", "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0")
-    )
+    KernelContract::of(&m.module).is_some_and(KernelContract::confirmed)
 }
 
 /// An absent batch leaves the iteration count unknown. The clock then
@@ -63,16 +59,18 @@ pub(super) fn runtime_batch(
     key: &str,
     workload: Profile,
 ) -> Option<RuntimeCalibration> {
-    let (count, elapsed_ms) = match (m.module.id.as_str(), m.module.version.as_str(), key) {
-        ("php.runtime", "1.1.0" | "2.0.0" | "2.0.1", _) if key != "startup.cold" => {
-            super::contracts::php_batch(
-                m.context.get("calibration")?.get(key)?,
-                schedule(workload).2 as f64,
-            )
-        }
-        ("node.runtime", "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0", "async.fileio") => {
-            super::contracts::node_batch(m, workload)
-        }
+    let id = m.module.id.as_str();
+    if !super::RuntimeContract::lookup(id, &m.module.version)
+        .is_some_and(super::RuntimeContract::calibrated)
+    {
+        return Some(RuntimeCalibration::default());
+    }
+    let (count, elapsed_ms) = match (id, key) {
+        ("php.runtime", _) if key != "startup.cold" => super::contracts::php_batch(
+            m.context.get("calibration")?.get(key)?,
+            schedule(workload).2 as f64,
+        ),
+        ("node.runtime", "async.fileio") => super::contracts::node_batch(m, workload),
         _ => return Some(RuntimeCalibration::default()),
     }?;
     Some(RuntimeCalibration {
@@ -88,7 +86,7 @@ pub(crate) fn calibration_floor_ms(m: &ModuleResult, key: &str, workload: Profil
         ("php.runtime" | "node.runtime", _) => {
             return Some(runtime_batch(m, key, workload)?.elapsed_ms);
         }
-        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2")
+        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2" | "2.2.0")
             if key == "latency.small_mean" =>
         {
             let probes = m.context.get("latency_probes")?.as_array()?.len();
@@ -97,11 +95,11 @@ pub(crate) fn calibration_floor_ms(m: &ModuleResult, key: &str, workload: Profil
                 .contains(&probes)
                 .then_some(phase as f64 * probes as f64);
         }
-        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {
             return super::io_validation::storage::calibration_floor_ms(m, key, workload);
         }
-        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1") => "iterations",
-        ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => "passes",
+        ("cpu.mixed", _) if KernelContract::of(&m.module).is_some() => "iterations",
+        ("memory.bandwidth", _) if KernelContract::of(&m.module).is_some() => "passes",
         _ => return Some(0.0),
     };
     let count = m
@@ -111,8 +109,8 @@ pub(crate) fn calibration_floor_ms(m: &ModuleResult, key: &str, workload: Profil
         .as_u64()?;
     let target = schedule(workload).2 as f64;
     if confirmed_kernel(m) {
-        let trace = m.context.get("calibration_probes")?.get(key)?;
-        let (selected, elapsed) = confirmed_batch(trace, target)?;
+        let trace = m.context.calibration_trace(key)?;
+        let (selected, elapsed) = confirmed_batch(&trace, target)?;
         return (selected == count && elapsed.is_finite()).then_some(elapsed);
     }
     Some(if (1..1 << 24).contains(&count) {

@@ -18,7 +18,12 @@
   var runId = null;
   var source = null;
   var lastSeq = -1;
+  var incomplete = false;
+  var finalLabel = null;
+  var calibrated = false;
+  var unsaved = [];
   var metrics = new Map();
+  var metricsTimer = null;
   var preview = null;
   var busy = false;
   var apiRoot = "./api/v1";
@@ -96,7 +101,8 @@
     return ready
       .then(function () { return api(apiRoot + "/meta"); })
       .then(function (meta) {
-        if (!meta.scoring_calibrated) {
+        calibrated = meta.scoring_calibrated === true;
+        if (!calibrated) {
           var banner = $("calibration");
           if (banner) { banner.hidden = false; }
           setText(
@@ -123,15 +129,26 @@
         });
         var firstAvailable = data.profiles.find(function (p) { return p.available; });
         if (firstAvailable) { select.value = firstAvailable.key; }
-        return api(apiRoot + "/runs");
+        return api(apiRoot + "/runs?view=active");
       })
       .then(function (data) {
         $("readonly").hidden = Boolean(token);
+        unsaved = unsavedRunIds(data);
         var active = data.runs.find(function (run) {
           return ["created", "preflight", "running", "finalizing"].includes(run.state);
         });
         if (active) {
           runId = active.run_id;
+          // An active custom plan need not be available for a new run.
+          var picker = $("profile");
+          if (!Array.from(picker.options).some(function (option) { return option.value === active.profile; })) {
+            var current = document.createElement("option");
+            current.id = "active-profile";
+            current.value = active.profile;
+            current.textContent = active.profile;
+            current.disabled = true;
+            picker.appendChild(current);
+          }
           $("profile").value = active.profile;
           setState(active.state, "warn");
           listen(runId);
@@ -147,6 +164,7 @@
   // --- run control ---------------------------------------------------------
 
   function controls() {
+    renderUnsaved();
     var option = $("profile").selectedOptions[0];
     var locked = !token || busy || Boolean(runId);
     $("profile").disabled = locked;
@@ -154,6 +172,23 @@
     $("cancel").disabled = !token || !runId || busy;
     $("start").disabled = $("check").disabled || !preview || preview.profile !== $("profile").value ||
       !(preview.passed || (preview.canOverride && $("ack").checked));
+  }
+
+  function renderUnsaved() {
+    var links = $("unsaved-links");
+    $("unsaved").hidden = !unsaved.length;
+    links.replaceChildren();
+    if (!unsaved.length) { return; }
+    if (runId) { links.textContent = "Downloads resume after the current run."; return; }
+    unsaved.forEach(function (id) {
+      var row = document.createElement("p");
+      var link = document.createElement("a");
+      link.href = apiRoot + "/runs/" + encodeURIComponent(id) + "/bundle";
+      link.download = id + ".json";
+      link.textContent = "Download JSON · " + id;
+      row.appendChild(link);
+      links.appendChild(row);
+    });
   }
 
   function resetPreview() {
@@ -255,23 +290,41 @@
 
   function listen(id, retry = true) {
     if (source) { source.close(); }
-    if (retry) { lastSeq = -1; }
+    if (retry) {
+      lastSeq = -1;
+      incomplete = false;
+      finalLabel = null;
+      setText("s-label", "Total (provisional)");
+    }
     // EventSource cannot set headers, so the session cookie authenticates the
     // stream. Streaming is read-only, so cookie auth carries no CSRF risk.
     source = new EventSource(apiRoot + "/runs/" + encodeURIComponent(id) + "/events");
-    source.onmessage = function (event) { handle(JSON.parse(event.data)); };
     var current = source;
+    var reader = liveReader(id);
+    current.onopen = reader.opened;
+    function receive(message) {
+      if (current !== source) { return; }
+      var event = reader.read(message);
+      if (event) { handle(event); }
+    }
+    source.onmessage = receive;
     source.onerror = function () {
       if (source !== current) { return; }
-      if (current.readyState !== EventSource.CLOSED) {
+      if (!reader.needsFreshReplay() && current.readyState !== EventSource.CLOSED) {
         log("stream", "Disconnected. The browser will retry.");
-      } else if (retry) {
+        return;
+      }
+      current.close();
+      if (retry) {
         // An expired cookie and an evicted cursor look the same from here.
         // Renew the session with the token still in memory, then try once.
         (token ? api(apiRoot + "/session", { method: "POST" }) : Promise.resolve())
           .catch(function () {})
           .then(function () { if (source === current) { listen(id, false); } });
       } else {
+        missingScores();
+        retireLive();
+        renderMetrics();
         setState("disconnected", "bad");
         log("stream", "Reopen the agent URL to reconnect.");
       }
@@ -281,14 +334,15 @@
      "module.warning", "module.completed", "module.failed", "module.cancelled",
      "score.provisional", "score.final", "report.generated", "run.completed",
      "run.invalidated", "stream.heartbeat"].forEach(function (kind) {
-      source.addEventListener(kind, function (event) { handle(JSON.parse(event.data)); });
+      source.addEventListener(kind, receive);
     });
   }
 
   function handle(event) {
-    if (event.run_id !== runId || event.protocol !== "darcbench.events/1") { return; }
-    if (!Number.isSafeInteger(event.seq) || event.seq <= lastSeq) { return; }
+    if (event.seq <= lastSeq) { return; }
     if (event.seq !== lastSeq + 1) {
+      incomplete = true;
+      missingScores();
       retireLive();
       renderMetrics();
       log("stream", "Some events are missing. Use the final report for complete results.");
@@ -316,7 +370,7 @@
       case "module.sample":
         if (!event.warmup) {
           storeMetric(event.module, null, event.metric_key, event.value, event.unit, null);
-          renderMetrics();
+          scheduleMetrics();
         }
         var progress = $("progress");
         if (progress) { progress.value = event.module_progress; }
@@ -339,24 +393,23 @@
 
       case "module.completed":
         retireLive(event.result.module.id);
-        event.result.metrics.forEach(function (metric) {
-          storeMetric(event.result.module.id, event.result.cycle ?? 0, metric.key, metric.value,
-            metric.unit, metric.summary.cv);
-        });
-        renderMetrics();
+        rememberResult(event.result);
+        scheduleMetrics();
         log("module.completed", event.result.module.id + " · " + event.result.status);
         break;
 
       case "module.cancelled":
       case "module.failed":
         retireLive(event.module.id);
-        renderMetrics();
+        scheduleMetrics();
         log(event.type, event.module.id + " " + (event.error || ""));
         break;
 
       case "score.provisional":
       case "score.final":
-        renderScores(event);
+        finalLabel = event.type === "score.final"
+          ? (calibrated && !event.uncalibrated ? "Total" : "Total (uncalibrated)") : null;
+        if (!incomplete) { renderScores(event); }
         break;
 
       case "report.generated":
@@ -366,7 +419,14 @@
         break;
 
       case "run.completed":
-        setState(event.state, event.state === "completed" ? "ok" : "bad");
+        if (event.state !== "completed" || event.verdict.state === "invalid") {
+          withholdScores();
+          setState(event.state, "bad");
+        } else {
+          if (incomplete || !finalLabel) { missingScores(); }
+          else { setText("s-label", finalLabel); }
+          setState(event.state, "ok");
+        }
         log("run.completed",
           event.state + " · verdict " + event.verdict.state +
           " · " + event.modules_completed + " completed, " + event.modules_failed + " failed");
@@ -374,9 +434,18 @@
           log("  verdict", typeof reason === "string" ? reason : JSON.stringify(reason));
         });
         finish();
+        if (event.state === "failed") {
+          api(apiRoot + "/runs?view=active").then(function (data) {
+            unsaved = unsavedRunIds(data);
+            renderUnsaved();
+          }).catch(function () {
+            log("error", "Could not check for unsaved results. Reload before stopping the agent.");
+          });
+        }
         break;
 
       case "run.invalidated":
+        withholdScores();
         setState("invalidated", "bad");
         finish();
         break;
@@ -408,6 +477,13 @@
       }
     }
     runId = null;
+    var current = $("active-profile");
+    if (current) { current.remove(); }
+    var picker = $("profile");
+    if (!picker.selectedOptions[0] || picker.selectedOptions[0].disabled) {
+      var available = Array.from(picker.options).find(function (option) { return !option.disabled; });
+      if (available) { picker.value = available.value; }
+    }
     controls();
   }
 
@@ -425,10 +501,39 @@
     });
   }
 
+  // Empty and skipped cycles do not displace the most recent estimates.
+  function rememberResult(result) {
+    if (!result.metrics.length) { return; }
+    var cycle = result.cycle ?? 0;
+    var cycles = new Set([cycle]);
+    metrics.forEach(function (row) {
+      if (row.cycle !== null) { cycles.add(row.cycle); }
+    });
+    if (cycles.size > 2) {
+      var oldest = Math.min(...cycles);
+      if (oldest === cycle) { return; }
+      metrics.forEach(function (row, id) {
+        if (row.cycle === oldest) { metrics.delete(id); }
+      });
+    }
+    result.metrics.forEach(function (metric) {
+      storeMetric(result.module.id, cycle, metric.key, metric.value, metric.unit, metric.summary.cv);
+    });
+  }
+
+  // Never accumulate a queue of samples in a throttled background tab.
+  function scheduleMetrics() {
+    if (metricsTimer === null) { metricsTimer = setTimeout(renderMetrics, 100); }
+  }
+
   function renderMetrics() {
+    if (metricsTimer !== null) {
+      clearTimeout(metricsTimer);
+      metricsTimer = null;
+    }
     var body = $("metrics");
     if (!body) { return; }
-    body.innerHTML = "";
+    var rows = document.createDocumentFragment();
     if (metrics.size === 0) {
       var empty = document.createElement("tr");
       var cell = document.createElement("td");
@@ -436,7 +541,7 @@
       cell.style.color = "var(--dim)";
       cell.textContent = "No results yet.";
       empty.appendChild(cell);
-      body.appendChild(empty);
+      body.replaceChildren(empty);
       return;
     }
     Array.from(metrics.values())
@@ -450,12 +555,26 @@
          metric.cv === null || metric.cv === undefined ? "—" : fmt(metric.cv * 100, 1) + " %"]
           .forEach(function (value, index) {
             var cell = document.createElement("td");
+            if (index === 1 && metric.cycle === null) { cell.className = "live"; }
             if (index === 3 || index === 5) { cell.className = "num"; }
             cell.textContent = value;
             row.appendChild(cell);
           });
-        body.appendChild(row);
+        rows.appendChild(row);
       });
+    body.replaceChildren(rows);
+  }
+
+  function missingScores() {
+    setText("s-total", "—");
+    setText("s-label", "Total");
+    setText("s-categories", "Live scores unavailable. Check the saved report for the final result.");
+  }
+
+  function withholdScores() {
+    setText("s-label", "Total");
+    setText("s-total", "—");
+    setText("s-categories", "Scores withheld. Measurements are for diagnosis only.");
   }
 
   function renderScores(event) {

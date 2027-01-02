@@ -72,7 +72,9 @@ use crate::module::{
 use crate::runtime_exec::{self, Interpreter, ScriptFile};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "4.0.0";
+pub const VERSION: &str = "4.0.1";
+/// Admission estimate and sampled resident memory stop threshold.
+pub(crate) const RESIDENT_BYTES: u64 = 256 << 20;
 const FILE_BYTES: u64 = 4096;
 const FILE_OPS: u64 = 8192;
 const MODULE_TREE_LIMIT: u64 = 64 * 1024;
@@ -89,7 +91,6 @@ impl Workload {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<MetricSpec> {
     WORKLOADS
         .iter()
@@ -123,7 +124,7 @@ const SCRIPT_NAME: &str = "darcbench-node-bench.cjs";
 /// they live under `$HOME` - not a fixed path, and owned by an ordinary user,
 /// so they would fail the safe-path check anyway. Listing them would only turn
 /// a clean "no Node found" into a confusing rejection.
-const NODE_CANDIDATES: &[&str] = &[
+pub(crate) const NODE_CANDIDATES: &[&str] = &[
     "/usr/local/bin/node",
     "/usr/bin/node",
     // Debian shipped the binary as `nodejs` for years and plenty of hosts still
@@ -303,8 +304,13 @@ impl NodeRuntime {
             )
         })?;
         let script = ScriptFile::write(scratch, SCRIPT_NAME, BENCH_JS)?;
-        let invocation =
-            runtime_exec::Invocation::new(interpreter, &script, INVOCATION_TIMEOUT, reporter);
+        let invocation = runtime_exec::Invocation::new(
+            interpreter,
+            &script,
+            INVOCATION_TIMEOUT,
+            reporter,
+            RESIDENT_BYTES,
+        );
         let description = invocation.describe(
             &["version", "v8", "uv", "arch"],
             &["jitless", "pointer_compression"],
@@ -500,7 +506,7 @@ impl NodeRuntime {
 
         let mut context = serde_json::Map::new();
         context.insert("workload_version".into(), VERSION.into());
-        invocation.record_startup_wait(&mut context, &mut warnings);
+        invocation.record_supervision(&mut context, &mut warnings);
         context.insert(
             "build_target".into(),
             format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS).into(),
@@ -553,7 +559,7 @@ impl BenchmarkModule for NodeRuntime {
     fn estimated_peak_memory_bytes(&self, _params: &ModuleParams) -> u64 {
         // One interpreter, including V8, libuv and generated module objects.
         // This is an admission estimate, not a limit on the V8 heap.
-        256 << 20
+        RESIDENT_BYTES
     }
 
     fn manifest(&self) -> &ModuleManifest {

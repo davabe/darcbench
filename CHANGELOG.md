@@ -7,6 +7,255 @@ own [version boundaries](docs/RELEASE-STRATEGY.md).
 
 ## [Unreleased]
 
+## [0.3.0-rc.3] — 2026-12-28
+
+Candidate for isolated evaluation. Scores remain **uncalibrated**.
+
+### Changed
+
+- Release the raw event and bundle buffers before expanding large
+  recordings in the offline cycle and calibration tools. Keep the same
+  verification, strict JSON checks and input receipts.
+- Flag reference metrics whose 5% between-host CV decision is sensitive
+  to a single run. Preserve every reading and the original decision.
+  Report the host count per vendor, the median of vendor medians and
+  the effect of omitting each vendor on the median of the remaining hosts.
+  Use `calibration.py --input-receipts` to identify the exact files checked.
+- Compare two copied recordings with `compare --recordings`. Check both
+  signed bundles and event logs without installing them in local history.
+  Keep the default inventory check unless `--scope cross-host` is explicit.
+- Check variation between windows of one verified Custom Endurance
+  recording. The [offline study](docs/experiments/2027-01-02-cycle-windows.md)
+  keeps warm-ups out of the measurements and counts unused cycles.
+  In both Linux packages, the summary suggests a metric to inspect with
+  `--table --metric`. The JSON includes digests of the verified input bytes.
+- Reduce the memory needed to record and reopen long runs by sharing
+  unchanged settings across cycles. Read large compact JSON exports
+  one module at a time, including files redirected from the CLI.
+  Check the complete file again before using the result.
+- Look up residual CPU peaks in a saved dashboard timeline. Enter a
+  threshold to find the matching groups and jump to their time windows.
+  The agent checks the complete recording against the open review.
+  Both the dashboard and the terminal identify the highest reading
+  even when it occurs after the first 256 groups.
+- Reduce temporary allocations when sampling Linux CPU, thermal, cgroup
+  and software RAID state. Read live values on each check and handle
+  long records and split lines without truncation.
+- Show how the agent's sampled memory changes across complete cycles in
+  `report --timeline` and the saved dashboard. Compare the first and last
+  thirds only when every cycle has sufficient RSS coverage.
+- Check every recorded module and cycle after a run with
+  `verify --events events.ndjson --require-complete bundle.json`. Exit 4
+  distinguishes incomplete work from a verification failure.
+- Run an unscored Linux cache read with an explicit footprint and worker
+  count in `darcbench-characterise`. Build the standalone binary with
+  `scripts/build-static.sh --characterise`.
+- Compare each worker's cache probe with its modeled L2 share in
+  `doctor`, the terminal summary, HTML and saved dashboard. Show exact
+  equality and incomplete cache coverage separately.
+- Identify drops below 95% of the opening level after at least nine
+  complete cycles. The terminal, HTML and saved dashboard show frequency,
+  the weakest median, the longest streak and how often any or all measured
+  repetitions fell below that level. Select the low cycle in the dashboard
+  to inspect its repetitions. Scores are unchanged.
+- Group long HTML reports in sections of up to twelve cycles, keeping
+  all measurements and warnings in the file. Link low points to their
+  cycles and collapse repeated memory plans into exact ranges.
+- Generate shell completions with `darcbench completions` for Bash,
+  Elvish, Fish, PowerShell and Zsh. The agent writes the script to stdout.
+- Stop the PHP or Node process group when a resident memory reading
+  exceeds its admission estimate. Record how many readings succeeded
+  or were unavailable. Short spikes and descendants can go unseen.
+- Prepare one heavy history response at a time per server process. Peak
+  memory falls for simultaneous downloads. Queued requests can take longer.
+- Keep engine output and service logs out of new container errors.
+  Validate reported settings and require one exact WordPress import
+  receipt. For known legacy error formats, keep the original evidence
+  available for local verification and withhold raw export and upload.
+- Browse saved history beyond 200 runs and compare across pages. Reconnecting
+  to a live dashboard no longer requires reading the historical index.
+- Inspect a checked recording with `report --score`. Add `--json` for the
+  ratios and weights behind each score. In a saved dashboard recording,
+  **Explain score** links each input to the selected cycle's repetitions.
+  The independent Python checker
+  can verify that breakdown. Report modes that cannot select a cycle
+  now reject `--cycle`.
+- `dbs/0.3.0-dev` excludes network diagnostics from Total, its stability
+  factor and its weakest-category cap. Application scores require direct
+  workload evidence. Both prior models remain available for verification.
+- Use `doctor --require-all` and `run --require-all` in isolated automation.
+  The normal completion code still allows partial results.
+- Validator `dbv/0.5.0` replays storage calibration. It retains the checks
+  for interrupted pgbench phases introduced in `dbv/0.4.0`. Completed
+  phases from a later failure remain unscored.
+- Treat conventional database and cache ports as production signals.
+  Record recovery labels before launching container workloads.
+- Report Linux software RAID maintenance and degraded arrays before a
+  workload. The watchdog stops if previously idle arrays become busy or
+  lose coverage. The field helper checks independently. Rust callers
+  constructing `StorageInfo` can use `md_raid: None` for older inventories.
+- Local comparisons check the signed executable hash. CLI `compare`
+  defaults to `--scope same-host`. Use `--scope cross-host` to permit
+  differences in the performance inventory.
+- Static Linux packages check the final code layout on x86-64 and arm64.
+  The linker aligns the boundaries between the seven project crates to
+  reduce shifts in unchanged code. Calibration still requires one build.
+- Show the Endurance time target alongside elapsed time and call out
+  unavailable guards in the terminal, saved dashboard and HTML report.
+  Distinguish a storage write budget stop from a timing difference.
+- Review telemetry over the whole recording with `report --timeline`
+  or the saved dashboard. Up to 96 windows retain observed extremes,
+  missing readings, coverage and the first longest interval between ticks.
+  Add `--json` for exact ranges and cycle boundaries.
+- Protect measurements from expensive dashboard history checks on the
+  same state directory. CLI `compare` and `report` take a shared lock
+  while reading managed bundles. The dashboard still follows live events
+  and accepts cancellation. A busy reader can retry after the run.
+- Skip history rebuilds before a CLI measurement. While the state is
+  busy, `status` labels cached results and defers archive checks until
+  the next idle request. Dashboard startup also respects the run lock.
+- Start a CLI run with `--local-control` to use `status --live` and
+  `cancel RUN_ID` from a second terminal under the same Linux account.
+  Both commands support JSON and leave the signed evidence format unchanged.
+- Locate the last sample before a failure or cancellation. The checked
+  recording and terminal summary count retained events separately from
+  measured results. Paired `verify --json` includes every recognised stream
+  that stopped after emitting samples.
+- Select a saved metric or use `report --samples MODULE/METRIC --cycle 0`.
+  The checked view explains which attempts counted, flags unusual values
+  and shows the median after omitting each measured repetition in turn.
+- Saved Web recordings show response counts, body volume, errors, idle
+  windows and CPU work per successful response. The dashboard identifies
+  loopback results in both measurements and comparisons.
+- Reports show variation by category in the selected cycle and locate
+  the highest series CV across all cycles. Select a peak metric in a
+  saved recording to inspect the original repetitions.
+- `doctor` and `run` support `--expect-agent-sha256`. The field kit pins
+  both invocations and checks the release target before starting work.
+  `verify`, `compare`, HTML reports and the dashboard show the signed executable digest.
+- Proxy snippets reach the documented 0644 mode even with a restrictive
+  umask. The private receipt stays at 0600.
+- Private history adds owner deletion, paged audit and principal records,
+  and revalidation. **Upgrade required**. Stop the API and workers, back
+  up PostgreSQL and the object store together, then run
+  `darcbench-control migrate`. See [private operations](apps/control-plane/PRIVATE.md).
+- CI restricts publication of raw results. Post-publication checks verify
+  the release channel on GitHub.
+- The CPU and memory field kit checks signed package temperature peaks
+  and critical margins after each run. It records warm-up durations and
+  separates within-run variability from shifts across five runs.
+  The packaged `verify-field-study.py` replays all five signed recordings
+  and checks the order, measurements and summary in the unsigned report.
+  The [terminal review](docs/FIELD-STUDY.md#review-sensitivity-in-a-terminal)
+  identifies medians sensitive to a single observation.
+- The packaged `check-reference.py` flags conflicts with DARC-REF-1 before
+  a Deep run. The [offline campaign review](docs/CALIBRATION-RUNBOOK.md)
+  checks recorded scratch and worker placement, preserves nanosecond rest
+  boundaries and shows sensitivity to individual runs and hosts.
+- A [standalone Linux experiment](docs/experiments/2026-12-28-json-timing.md)
+  compares elapsed and thread CPU time for fixed batches of JSON work.
+  It reports clock overruns in nanoseconds and parts per million while
+  continuing to withhold comparisons on inconsistent batches.
+  It is excluded from the distributed agent and scoring model.
+- An [offline CPU study](docs/experiments/2026-12-30-build-sensitivity.md)
+  verifies four private observations from two executables and reports
+  sensitivity to build, run order and single measurements.
+
+### Endurance diagnostics
+
+- `report --timeline --external-above PCT` groups adjacent observations
+  above a chosen residual CPU percentage before time window aggregation.
+  The terminal and JSON views include peak times, cycle indices where
+  recorded, coverage and counts across the full verified log. The
+  display filter leaves the run policy and scores unchanged.
+- When a short read of `/proc/cpuinfo` ends in the middle of a frequency
+  or processor ID, retry with the full file before reporting MHz.
+- Saved CPU 4.0.0 reports show per-kernel parallel speedup, efficiency
+  and the effect of changing one timed observation per series per cycle.
+  The terminal summary shows the range across kernels. The report and
+  doctor distinguish eligible logical CPUs from the cores they span.
+  CPU validation failures withhold speedup and other degraded CPU
+  cycles remain visible.
+- The standalone JSON diagnostic compares monotonic, raw and thread
+  clocks, keeps the original timing gate and stops if monitored Linux MD
+  arrays change state. Its analyser continues to read earlier traces.
+- `report --summary` checks a saved recording and shows its local verdict,
+  evidence coverage, spread, retention and telemetry in a terminal.
+  Invalid runs keep their verdict with scores withheld.
+- Stored CLI and dashboard reports reuse signature verification for the
+  same immutable bundle. The CLI streams compact or indented JSON. The
+  local API encodes one module at a time outside the async request loop.
+- The dashboard compares the first and last complete cycles and shows
+  the agent's sampled resident memory independently of system memory.
+  Signed reports and event verification retain the observed RSS range,
+  exact endpoint coverage and sample count.
+- The offline field review adds `--drift` to show changes in run order,
+  including intermediate excursions. No measurements are discarded.
+- The agent writes directly into the event log buffer and avoids cloning
+  events for absent subscribers. Cancellation and replay retain their
+  original evidence requirements.
+- The event writer reuses encoded values when computing the canonical
+  digest. The log keeps its original bytes and the independent verifier
+  still reconstructs the full canonical document.
+- `run --json` skips the live replay queue and broadcast channel. The CLI
+  streams output and the optional export from the immutable signed result.
+  Browser sessions retain reconnect support, including `serve --json`.
+- Endurance compacts complete log blocks in memory between cycles. The
+  saved NDJSON and space checks still use the full uncompressed record.
+  Computing the bundle digest now streams the canonical document.
+- Stored SSE replay checks the entire recording and indexes the requested
+  range. Each batch is checked again before delivery. Published runs can
+  recover events evicted from the live buffer without restarting the server.
+  Browse two measured cycles at a time alongside incoming samples.
+- The history panel opens a read-only recording in a separate tab, even
+  with a single saved run. The agent checks every event and reproduces the
+  score card before returning compact estimates for browsing and cycle
+  comparisons. The tab shows both the original and local verdicts and
+  keeps the whole-run sampled memory peak. The bundle keeps all raw
+  observations. Authenticated full SSE replay remains available.
+- Read large local result files a module at a time when the complete
+  serialised bundle matches the open file exactly. Other JSON layouts
+  retain the ordinary compatibility and ambiguity checks.
+- CPU and memory calibration batches stay compact during Endurance, final
+  scoring and offline verification. The agent still reserves headroom for
+  expanding all traces. Signed JSON is unchanged. In Rust, convert existing
+  JSON maps with `.into()` when constructing `ModuleResult.context`.
+- The agent updates the telemetry summary once per tick, retaining only
+  the observations needed for diagnosis. The saved log still carries
+  every reading for independent verification.
+- CLI verification and stored replay now check telemetry incrementally.
+  They keep per-cycle RSS ranges and compact diagnosis inputs for sustained
+  runs, and can check a single pass without retaining its tick history.
+  `verify --events` authenticates the bundle once and reuses the locally
+  computed digest after matching the terminal report event.
+- Web capacity windows now record elapsed and process CPU time. The
+  HTML report and diagnostics show the payload volume, CPU coverage
+  and CPU work per successful response. Scoring weights stay unchanged.
+- The PostgreSQL workload identifies the failing pgbench stage and
+  reports an explicit space error without including database paths or
+  command output. Earlier confirmed phases remain diagnostic only.
+- The terminal summary, diagnostics, HTML and saved run view separate
+  retained observations from scored results for interrupted PostgreSQL,
+  cache, deployment and network workloads.
+
+### Workloads
+
+JSON serialisation writes the entire document into a bounded worker buffer.
+The parser reads all 64 records into a fixed array, borrowing strings from
+the reference. Both buffers live on the worker stack. These changes affect
+timed work. Start a new baseline for runs containing CPU. Historical 1.x,
+2.x and 3.x results still verify. The field kit checks versions before load.
+
+Start a new baseline for storage as well. Each calibration step now uses
+three equal probes and signs all timings. Random QD1 can request 100 real
+operations within a bounded projection. Slow projections can still withhold
+p99. Phase limits, scoring and release coverage requirements are unchanged.
+
+- `cpu.mixed@4.0.0`, `memory.bandwidth@4.0.0`, `storage.mixed@4.0.0`
+- `network.transfer@4.0.1`, `web.static@2.2.0`, `php.runtime@2.0.2`
+- `node.runtime@4.0.1`, `database.oltp@2.1.0`, `database.cache@2.2.0`
+- `wordpress.site@2.0.1`, `deployment.container@3.1.0`
+
 ## [0.3.0-rc.2] — 2026-12-22
 
 A correction release after an audit of every crate, the dashboard and the

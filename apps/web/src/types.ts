@@ -190,6 +190,8 @@ export type DarcEvent =
       load1: number;
       mem_used_bytes: number;
       mem_total_bytes: number;
+      /** Resident memory of the agent process alone, if observed. */
+      agent_rss_bytes?: number;
       swap_used_bytes: number;
       cpu_freq_mhz: number | null;
       cpu_temp_c: number | null;
@@ -292,11 +294,14 @@ export interface RunListEntry {
   progress: number;
   total_score?: number | null;
   result_state?: ResultState | null;
+  durability_unconfirmed?: boolean;
 }
 
 /** The `baseline` / `candidate` side of a comparison, as the agent reports it. */
 export interface ComparedRun {
   run_id: string;
+  /** Signed producer claim. Older agents may omit it. */
+  agent_build_hash?: string | null;
   profile: string;
   workload_profile: string | null;
   cycle_target_minutes: number | null;
@@ -387,7 +392,14 @@ export interface Inventory {
     instruction_sets: string[];
   };
   memory: { total_bytes: number; available_bytes: number; swap_total_bytes: number };
-  storage: { complex_stack: boolean; stack_indicators: string[] };
+  storage: {
+    complex_stack: boolean;
+    stack_indicators: string[];
+    md_raid?: {
+      arrays: number; checking: number; rebuilding: number; degraded: number;
+      unknown: number; mismatch_reports?: number;
+    };
+  };
   software: { production_likelihood: string; production_signals: string[] };
   gaps: { field: string; reason: string }[];
 }

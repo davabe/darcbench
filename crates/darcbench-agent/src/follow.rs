@@ -39,7 +39,7 @@ pub(crate) async fn plain(handle: Arc<RunHandle>, style: &Style) -> io::Result<(
     let backlog = handle.events_since(None).unwrap_or_default();
 
     let mut state = Progress::default();
-    for envelope in &backlog {
+    for envelope in backlog {
         state.fold(&envelope.event, envelope.seq, style, &mut out)?;
     }
 

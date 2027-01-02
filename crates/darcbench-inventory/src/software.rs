@@ -54,7 +54,7 @@ pub enum ProductionLikelihood {
     Unlikely,
     /// Some server software, web content or incomplete listener coverage.
     Possible,
-    /// Hosting panel and/or public web server actively listening.
+    /// Hosting panel or a listener on a conventional web, database or cache port.
     Likely,
 }
 
@@ -180,6 +180,14 @@ const FIREWALLS: &[(&str, &[&str])] = &[
     ),
 ];
 
+// A listener alone does not identify the service. These conventional ports
+// warrant the same conservative treatment as an occupied HTTP(S) port.
+fn service_ports(ports: &[u16]) -> impl Iterator<Item = u16> + '_ {
+    [80, 443, 3306, 5432, 6379, 11211, 27017]
+        .into_iter()
+        .filter(|p| ports.contains(p))
+}
+
 impl SoftwareInfo {
     pub fn collect(gaps: &mut Vec<Gap>) -> Self {
         let listeners = listening_ports();
@@ -198,11 +206,10 @@ impl SoftwareInfo {
         for panel in &panels {
             signals.push(format!("hosting panel detected: {}", panel.name));
         }
-        for port in [80u16, 443] {
-            if listening_tcp_ports.contains(&port) {
-                signals.push(format!("port {port} has an active listener"));
-            }
+        for port in service_ports(&listening_tcp_ports) {
+            signals.push(format!("port {port} has an active listener"));
         }
+        let strong_signal = !signals.is_empty();
         for server in &web_servers {
             signals.push(format!("web server installed: {}", server.name));
         }
@@ -215,9 +222,7 @@ impl SoftwareInfo {
             }
         }
 
-        let production_likelihood = if !panels.is_empty()
-            || (listening_tcp_ports.contains(&443) || listening_tcp_ports.contains(&80))
-        {
+        let production_likelihood = if strong_signal {
             ProductionLikelihood::Likely
         } else if listeners.gap.is_some() || !web_servers.is_empty() || !signals.is_empty() {
             ProductionLikelihood::Possible
@@ -236,6 +241,13 @@ impl SoftwareInfo {
             production_likelihood,
             production_signals: signals,
         }
+    }
+
+    /// True for a conventional web, database or cache listener. Diagnostic
+    /// callers can disclose the reason without exposing the port or guessing
+    /// which service owns it. Missing coverage remains a separate finding.
+    pub fn has_service_listener(&self) -> bool {
+        service_ports(&self.listening_tcp_ports).next().is_some()
     }
 
     /// True when `port` already has a listener, so the agent must not try to
@@ -363,6 +375,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn conventional_database_and_cache_listeners_are_strong_signals() {
+        let services = [80, 443, 3306, 5432, 6379, 11211, 27017];
+        assert_eq!(service_ports(&services).collect::<Vec<_>>(), services);
+        assert_eq!(service_ports(&[22, 8080, 5432]).collect::<Vec<_>>(), [5432]);
+        assert_eq!(service_ports(&[]).count(), 0);
+    }
+
+    #[test]
     fn software_detection_runs_and_is_read_only() {
         let mut gaps = Vec::new();
         let s = SoftwareInfo::collect(&mut gaps);
@@ -417,7 +437,7 @@ mod tests {
 
     #[test]
     fn port_occupancy_lookup() {
-        let info = SoftwareInfo {
+        let mut info = SoftwareInfo {
             panels: vec![],
             web_servers: vec![],
             container_runtimes: vec![],
@@ -430,6 +450,11 @@ mod tests {
         };
         assert!(info.port_is_occupied(443));
         assert!(!info.port_is_occupied(7842));
+        assert!(info.has_service_listener());
+        info.listening_tcp_ports = vec![22, 7842];
+        assert!(!info.has_service_listener());
+        info.listening_tcp_ports.push(6379);
+        assert!(info.has_service_listener());
     }
 
     #[test]

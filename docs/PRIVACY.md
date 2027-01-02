@@ -28,6 +28,37 @@ The redaction scope is thread-local. Explicit exposure and a Reveal scope
 are available to local inventory consumers. Arbitrary strings and nested
 workload data have no automatic privacy classification.
 
+### Container diagnostics
+
+The local engine can report private paths, command lines and service
+messages. The agent no longer requests container logs for failed readiness
+checks. For failed launches and commands it reports the operation and
+exit status. It accepts only the expected response shapes for engine
+and service versions, settings and WordPress import receipts. A malformed
+response cannot become a version or a configuration fact by default.
+
+If a service exits during readiness, the agent can report the terminal
+state, exit code and elapsed time. A separate, successful inspection
+with an unambiguous true `OOMKilled` flag can add a memory warning.
+Exit 137 alone cannot establish the cause. WordPress prefixes startup
+errors with a fixed step so the database, web and WP-CLI failures can
+be distinguished without a service log.
+
+Older recordings may include excerpts in a signed module failure. The
+reader recognises the error formats used for failed engine queries,
+launches, readiness and WordPress import checks. For those recordings
+it withholds raw JSON export, recorded SSE and private upload. Offline
+verification still uses the original files. The dashboard replaces the
+message in its summary. No original bytes change. An older client might
+send data before a new history service rejects it, so upgrade the client
+before using private upload.
+
+This check covers known message formats. It cannot identify arbitrary
+secrets in historical settings, custom modules, version suffixes or free
+text. Review the files locally before sharing any result. See the
+[service failure experiment](experiments/2026-12-30-container-diagnostics.md)
+for the checks on new and historical recordings.
+
 ### Historical files
 
 All six [August 2026 originals](../corpus/2026-08/README.md) contain
@@ -42,6 +73,41 @@ and refuses private upload of any file with either kind of data. Redacted
 presentations change the visible fields. Keep the original privately for
 verification.
 
+### Required review before publication
+
+Keep new runs, reports and event logs outside the repository. Use synthetic
+fixtures for new tests. Before pushing, stage the intended changes, inspect
+the staged files locally and run the same offline checks as CI.
+
+```bash
+python3 -I scripts/test-corpus.py
+python3 -I scripts/check-corpus.py
+```
+
+The [guard](../scripts/check-corpus.py) pins the six originals and their
+README by path and SHA-256 as of `d74de04`. It checks the working tree and
+Git index under `corpus/`. Elsewhere it checks staged artifact names and
+looks for the set of field names emitted by the signed bundle writer.
+Renamed archives, encoded data, excerpts, arbitrary text and older commits
+can escape detection. CI runs after a push, when disclosure may already have
+occurred. Never attach rejected files to a public issue or CI log.
+
+Before another release or redistribution, the maintainer must record a
+private review of the legacy files, including permission for continued
+publication, exposure through identifiers and free text, and the decision
+to retain or withdraw each file. A matching digest establishes continuity
+of bytes only. Review changes to the guard and workflow separately.
+
+To withdraw a file, replace affected regression inputs with synthetic
+fixtures first. Search for `corpus/2026-08` and the filename across the
+workspace, including Rust compile-time includes. Remove the original and
+its entry in `PINNED` together. Update the archive documentation and its
+digest after review, or remove the directory and leave `PINNED` empty for
+full retirement. Update links and rerun the checks and workspace tests.
+Never repin a changed result. Deleting a file from the current tree leaves
+copies in history, forks, caches and existing releases. Coordinate any
+further removal privately through the [security process](../SECURITY.md).
+
 ## Cloud metadata
 
 Inventory discovery infers the cloud platform from DMI strings. It does
@@ -52,6 +118,13 @@ not query instance metadata services for platform or account information.
 A run ID contains a `run_` prefix and 128 random bits. The ID alone is
 independent of the host. Signed bundles also contain a stable public key
 and key ID. Runs signed by the same installation can be linked.
+
+The printable score sheet omits the run ID, inventory, paths, timestamps,
+warning text and keys. It retains performance data, workload, duration,
+warning counts and the complete bundle digest. Anyone with a matching
+recording can link the two. The dashboard's sheet URL includes the run ID
+and digest. Disable browser print headers and footers and inspect the
+resulting PDF, including its metadata, before sharing it.
 
 The SHA-256 `environment_digest` groups performance-relevant facts including
 device names and models, CPU topology and flags, available affinity and
@@ -101,7 +174,9 @@ fields, verifies the signature and checks the installation key. It sends
 a compact redacted representation over a local Unix socket. The service
 retains the submitted evidence, operator-provided labels, public keys,
 credential hashes, job results and an audit of committed changes. Uploading
-a bundle does not create a public page. An offline export can disclose
+a bundle does not create a public page. A team owner can delete a completed
+run and its job history. Audit records and existing backup or export copies
+remain subject to their own retention policies. An offline export can disclose
 results and identifiers to anyone with access to the file.
 
 Public sharing, account deletion rules and any later use of aggregate

@@ -1,28 +1,37 @@
-# Suggested ownership. Areas where a mistake is expensive and hard to detect.
+# The repository owner handles routing until independent maintainers join. Areas where a mistake is expensive and hard to detect.
 #
 # These paths need a reviewer who understands the invariants, not just the diff:
 # a plausible-looking change to the scoring model or the verification path can
 # be wrong in a way that only shows up as quietly incorrect published results.
 
-/crates/darcbench-scoring/    @darcbench/methodology
-/crates/darcbench-protocol/   @darcbench/methodology
+/crates/darcbench-scoring/    @davabe
+/crates/darcbench-protocol/   @davabe
 # The shared measurement engine: a change here moves numbers in both
 # product lines at once.
-/crates/darcbench-core/       @darcbench/methodology
+/crates/darcbench-core/       @davabe
 # The instrument calibration depends on: what it measures and how it
 # reports is a methodology question, not a tooling one.
-/crates/darcbench-characterise/ @darcbench/methodology
-/crates/darcbench-modules/    @darcbench/methodology
-/docs/SCORING-SYSTEM.md       @darcbench/methodology
-/docs/BENCHMARK-METHODOLOGY.md @darcbench/methodology
+/crates/darcbench-characterise/ @davabe
+/crates/darcbench-modules/    @davabe
+/docs/SCORING-SYSTEM.md       @davabe
+/docs/BENCHMARK-METHODOLOGY.md @davabe
 
-/crates/darcbench-report/src/signing.rs   @darcbench/security
-/crates/darcbench-report/src/canonical.rs @darcbench/security
-/crates/darcbench-report/src/validate.rs  @darcbench/security
-/crates/darcbench-agent/src/server.rs     @darcbench/security
-/crates/darcbench-agent/src/config.rs     @darcbench/security
-/crates/darcbench-inventory/src/redact.rs @darcbench/security
-/docs/THREAT-MODEL.md                     @darcbench/security
-/SECURITY.md                              @darcbench/security
+/crates/darcbench-report/src/signing.rs   @davabe
+/crates/darcbench-report/src/canonical.rs @davabe
+/crates/darcbench-report/src/validate.rs  @davabe
+/crates/darcbench-agent/src/server.rs     @davabe
+/crates/darcbench-agent/src/config.rs     @davabe
+/crates/darcbench-inventory/src/redact.rs @davabe
+/docs/THREAT-MODEL.md                     @davabe
+/SECURITY.md                              @davabe
 
-/docs/adr/                    @darcbench/architecture
+/docs/adr/                    @davabe
+
+# Distribution and persisted history also require review.
+/.github/workflows/          @davabe
+/apps/control-plane/         @davabe
+/CODEOWNERS                  @davabe
+/corpus/                     @davabe
+/docs/PRIVACY.md             @davabe
+/scripts/check-corpus.py     @davabe
+/scripts/test-corpus.py      @davabe

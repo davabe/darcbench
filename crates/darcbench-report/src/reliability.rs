@@ -5,17 +5,31 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use darcbench_protocol::{
     metrics::{ModuleStatus, WarningCode},
-    stats::{separated_band_switches, MIN_SPREAD_SAMPLES as MIN_SERIES, WIDE_RATIO},
-    Direction, Metric, ModuleResult, Profile,
+    stats::{separated_band_cutoff, MIN_SPREAD_SAMPLES as MIN_SERIES, WIDE_RATIO},
+    Direction, ModuleResult, Profile,
 };
 use darcbench_scoring::{sustained, CategoryKey, ScoringModel};
 use serde::{Deserialize, Serialize};
 
 use crate::Bundle;
 
+mod dips;
+pub use dips::{CycleDips, CycleRange, DipSeries, MIN_CYCLES_FOR_DIPS};
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PerformanceDiagnostics {
+    pub conditions: crate::RunConditions,
+    /// Retained observations are separate from every collection of metrics.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_attempts: Vec<crate::InterruptedAttempt>,
+    /// Published series CVs, separate from retention and the variation of
+    /// medians over time. The source scoring model determines membership.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variation: Option<darcbench_scoring::Variation>,
     pub across_cycles: bool,
+    /// Per-kernel parallel speedup at the observed logical worker count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_scaling: Option<crate::CpuScaling>,
     /// All observed cycle indices, including partial cycles.
     pub observed_cycles: usize,
     /// Modules whose verified comparison facts changed between cycles.
@@ -26,6 +40,9 @@ pub struct PerformanceDiagnostics {
     pub retention_cycles: Option<usize>,
     /// Uncapped geometric mean over the scorer's observed metric set.
     pub aggregate_retention: Option<f64>,
+    /// Post-opening observations, independent of closing-window retention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycle_dips: Option<CycleDips>,
     /// Plan coverage and observations by cycle, including failed attempts.
     pub cycles: Vec<CycleDiagnostics>,
     pub missing_modules: Vec<String>,
@@ -47,12 +64,21 @@ pub struct CycleDiagnostics {
     pub external_load_modules: Vec<String>,
     /// The nearest-rank sample sizes, including shapes below the reporting floor.
     pub storage_tails: Vec<StorageTail>,
+    /// Full search decisions from storage 4.0. Missing clocks stay missing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub storage_calibration: Vec<StorageCalibration>,
     /// Both estimates when the storage screen and report use different widths.
     pub storage_write_windows: Vec<StorageWriteWindows>,
     /// Sizes apply to one stream. A copy uses two and a triad uses three.
     pub memory_plan: Option<MemoryPlan>,
+    /// Whole-process CPU and successful payload volume by capacity shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_capacity: Option<crate::WebCapacity>,
     /// Open-loop load and order statistics, only when recorded.
     pub web_latency: Option<crate::WebLatency>,
+    /// Per-transaction decomposition of validated pgbench 17 latency phases.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pgbench_timing: Vec<crate::PgbenchTiming>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -79,10 +105,42 @@ pub struct CacheReview {
 }
 
 impl MemoryPlan {
+    /// A single plan for a checked recording. Keep per-cycle diagnostics
+    /// when the memory contract, sizing inputs or domain coverage changed.
+    /// Interrupted attempts supply no measurements and do not vote.
+    pub fn common(modules: &[ModuleResult]) -> Option<Self> {
+        let mut memory = modules.iter().filter(|m| {
+            m.module.id.as_str() == "memory.bandwidth"
+                && matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
+        });
+        let first = memory.next()?;
+        let plan = Self::recorded(first)?;
+        let keys = [
+            "threads",
+            "plan",
+            "calibration_policy",
+            "isa_dispatch",
+            "cache_domains",
+            "cache_review",
+        ];
+        if !plan.domain_check_supported
+            || memory.any(|m| {
+                m.module.version != first.module.version
+                    || keys
+                        .iter()
+                        .any(|&k| m.context.get(k) != first.context.get(k))
+            })
+        {
+            return None;
+        }
+        Some(plan)
+    }
+
     fn recorded(module: &ModuleResult) -> Option<Self> {
         let context = &module.context;
         let p = context.get("plan")?;
-        let domain_check_supported = matches!(module.module.version.as_str(), "3.1.2" | "4.0.0");
+        let domain_check_supported = crate::evidence::KernelContract::of(&module.module)
+            .is_some_and(crate::evidence::KernelContract::domains);
         // Never fill gaps in an older result with the reader's local caches.
         let cache_review = context
             .get("cache_review")
@@ -113,6 +171,22 @@ pub struct StorageWriteWindows {
     pub opposite_directions: bool,
     /// Whether the two estimates disagree on being strictly below 70%.
     pub threshold_disagreement: bool,
+}
+
+/// The replayed sizing decision for one primary storage shape.
+/// Setup time includes the ramp and every probe, excluding the initial sync.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StorageCalibration {
+    pub key: &'static str,
+    pub target_ms: u64,
+    pub probe_count: usize,
+    pub final_probe_operations: u64,
+    pub final_probe_elapsed_ns: [u64; 3],
+    pub projected_operations: u64,
+    pub operations_per_repetition: u64,
+    pub selection: &'static str,
+    pub budget_limited: bool,
+    pub setup_ns: u64,
 }
 
 /// Ranks refer to positions in the sorted sample. Ties can make the number
@@ -262,6 +336,10 @@ pub enum Separation {
 type Point = (usize, f64);
 
 fn median(mut values: Vec<f64>) -> Option<f64> {
+    median_in_place(&mut values)
+}
+
+fn median_in_place(values: &mut [f64]) -> Option<f64> {
     values.sort_by(f64::total_cmp);
     let mid = values.len() / 2;
     let high = *values.get(mid)?;
@@ -278,38 +356,38 @@ fn ratio(a: f64, b: f64) -> Option<f64> {
     (r.is_finite() && r > 0.0).then_some(r)
 }
 
-fn spread(points: &[Point]) -> Option<SeriesSpread> {
+// Within-cycle screens never use the median adjacent ratio. Sort once
+// for the rank statistics and locate transitions in the original sequence.
+fn ranked_spread(
+    points: &[Point],
+    sorted: &mut Vec<f64>,
+    unknown_positions: bool,
+) -> Option<SeriesSpread> {
     let n = points.len();
     if n < 2 {
         return None;
     }
-    let mut sorted: Vec<_> = points.iter().map(|p| p.1).collect();
-    // Gaps can hide arbitrarily many transitions. Report spread without a
-    // temporal label in that case. Classify before sorting the observations.
-    let separation = if points
-        .windows(2)
-        .all(|w| w[0].0.checked_add(1) == Some(w[1].0))
-    {
-        separated_band_switches(&sorted).map(|count| match count {
-            1 => Separation::SingleTransition,
-            _ => Separation::RepeatedSwitches,
-        })
-    } else {
-        None
-    };
+    sorted.clear();
+    sorted.extend(points.iter().map(|p| p.1));
     sorted.sort_by(f64::total_cmp);
-    let adjacent_ratio = median(
-        points
-            .windows(2)
-            .filter_map(|w| {
-                let [(i, a), (j, b)] = [w[0], w[1]];
-                (i.checked_add(1) == Some(j))
-                    .then(|| ratio(a.max(b), a.min(b)))
-                    .flatten()
-            })
-            .collect(),
-    );
     let trim = n / 4;
+    let separation = separated_band_cutoff(sorted)
+        .filter(|_| {
+            !unknown_positions
+                && points
+                    .windows(2)
+                    .all(|w| w[0].0.checked_add(1) == Some(w[1].0))
+        })
+        .map(|high| {
+            let switches = points
+                .windows(2)
+                .filter(|w| (w[0].1 >= high) != (w[1].1 >= high))
+                .count();
+            match switches {
+                1 => Separation::SingleTransition,
+                _ => Separation::RepeatedSwitches,
+            }
+        });
     Some(SeriesSpread {
         full_ratio: ratio(sorted[n - 1], sorted[0])?,
         middle_ratio: if n >= MIN_SERIES {
@@ -317,16 +395,23 @@ fn spread(points: &[Point]) -> Option<SeriesSpread> {
         } else {
             None
         },
-        adjacent_ratio,
+        adjacent_ratio: None,
         separation,
     })
 }
 
 fn located_spread(points: &[Point], unknown_positions: bool) -> Option<SeriesSpread> {
-    let mut result = spread(points)?;
-    if unknown_positions {
-        result.adjacent_ratio = None;
-        result.separation = None;
+    let mut scratch = Vec::new();
+    let mut result = ranked_spread(points, &mut scratch, unknown_positions)?;
+    if !unknown_positions {
+        scratch.clear();
+        scratch.extend(points.windows(2).filter_map(|w| {
+            let [(i, a), (j, b)] = [w[0], w[1]];
+            (i.checked_add(1) == Some(j))
+                .then(|| ratio(a.max(b), a.min(b)))
+                .flatten()
+        }));
+        result.adjacent_ratio = median_in_place(&mut scratch);
     }
     Some(result)
 }
@@ -367,25 +452,22 @@ fn cycle_windows(complete: &[u32], points: &[Point]) -> Option<WindowCoverage> {
         return None;
     }
     let width = sustained::retention_window_width(complete.len());
-    let observed = |cycle: &u32| {
-        points
-            .binary_search_by_key(&(*cycle as usize), |p| p.0)
-            .is_ok()
-    };
-    let opening_successes = complete
-        .iter()
-        .take(width)
-        .copied()
-        .filter(observed)
-        .count();
-    let closing_successes = complete
-        .iter()
-        .rev()
-        .take(width)
-        .copied()
-        .filter(observed)
-        .count();
-    if opening_successes + closing_successes == 0 && !complete.iter().any(observed) {
+    // Both lists are ordered. Count a cycle once even if a malformed
+    // input repeats its metric. A missing middle differs from no overlap.
+    let mut observations = points.iter().peekable();
+    let mut opening_successes = 0;
+    let mut closing_successes = 0;
+    let mut overlap = false;
+    for (index, &cycle) in complete.iter().enumerate() {
+        let cycle = cycle as usize;
+        while observations.next_if(|p| p.0 < cycle).is_some() {}
+        if observations.peek().is_some_and(|p| p.0 == cycle) {
+            overlap = true;
+            opening_successes += usize::from(index < width);
+            closing_successes += usize::from(index >= complete.len() - width);
+        }
+    }
+    if !overlap {
         // A metric seen only outside complete cycles never entered this basket.
         return None;
     }
@@ -418,13 +500,18 @@ fn short_retention(
     points: &[Point],
     windows: &WindowCoverage,
     direction: Direction,
+    scratch: &mut Vec<f64>,
 ) -> Option<f64> {
     let width = windows.width;
     if points.len() < MIN_SERIES || !windows.complete() {
         return None;
     }
-    let opening = median(points.iter().take(width).map(|p| p.1).collect())?;
-    let closing = median(points.iter().rev().take(width).map(|p| p.1).collect())?;
+    scratch.clear();
+    scratch.extend(points.iter().take(width).map(|p| p.1));
+    let opening = median_in_place(scratch)?;
+    scratch.clear();
+    scratch.extend(points.iter().rev().take(width).map(|p| p.1));
+    let closing = median_in_place(scratch)?;
     performance_ratio(opening, closing, direction)
 }
 
@@ -433,7 +520,7 @@ fn storage_write_windows(module: &ModuleResult) -> impl Iterator<Item = StorageW
     // the signed screening ratio. Wider windows are an unscored sensitivity
     // check. Keep the same direction and original measurement order.
     let ratios = match (module.module.id.as_str(), module.module.version.as_str()) {
-        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {
             module.context.get("short_run_retention_ratio")
         }
         _ => None,
@@ -461,7 +548,8 @@ fn storage_write_windows(module: &ModuleResult) -> impl Iterator<Item = StorageW
         {
             return None;
         }
-        let diagnostic_ratio = short_retention(&values, &diagnostic, metric.direction)?;
+        let diagnostic_ratio =
+            short_retention(&values, &diagnostic, metric.direction, &mut Vec::new())?;
         Some(StorageWriteWindows {
             key: metric.key.clone(),
             repetitions: values.len(),
@@ -498,7 +586,7 @@ fn storage_tails(module: &ModuleResult) -> impl Iterator<Item = StorageTail> + '
         let diagnostic = |level: u64, minimum| {
             if !matches!(
                 module.module.version.as_str(),
-                "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3"
+                "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0"
             ) || operations_per_repetition < minimum
             {
                 return None;
@@ -538,27 +626,36 @@ fn cycle_diagnostics(
     modules: &[&ModuleResult],
     planned: &BTreeSet<&str>,
     complete_for_retention: bool,
+    profile: Profile,
 ) -> CycleDiagnostics {
     let mut missing = planned.clone();
     let mut cancelled = BTreeSet::new();
     let mut failed = BTreeSet::new();
     let mut load = BTreeSet::new();
     let mut tails = Vec::new();
+    let mut calibration = Vec::new();
     let mut write_windows = Vec::new();
     let mut memory_plan = None;
+    let mut web_capacity = None;
     let mut web_latency = None;
+    let mut pgbench_timing = Vec::new();
     for module in modules {
         let id = module.module.id.as_str();
         match module.status {
             ModuleStatus::Completed | ModuleStatus::Degraded => {
                 missing.remove(id);
                 tails.extend(storage_tails(module));
+                calibration.extend(crate::evidence::storage_calibration(module, profile));
                 write_windows.extend(storage_write_windows(module));
                 if id == "memory.bandwidth" {
                     memory_plan = MemoryPlan::recorded(module);
                 }
                 if id == "web.static" {
+                    web_capacity = crate::evidence::capacity_diagnostics(module);
                     web_latency = crate::evidence::latency_diagnostics(module);
+                }
+                if id == "database.oltp" {
+                    pgbench_timing = crate::pgbench_timing_diagnostics(module);
                 }
             }
             ModuleStatus::Cancelled => {
@@ -585,9 +682,12 @@ fn cycle_diagnostics(
         failed_modules: failed.into_iter().collect(),
         external_load_modules: load.into_iter().collect(),
         storage_tails: tails,
+        storage_calibration: calibration,
         storage_write_windows: write_windows,
         memory_plan,
+        web_capacity,
         web_latency,
+        pgbench_timing,
     }
 }
 
@@ -601,7 +701,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
     }
     let planned: BTreeSet<_> = bundle.run.modules.iter().map(|m| m.id.as_str()).collect();
     let mut missing = planned.clone();
-    let mut groups: BTreeMap<String, Vec<(&ModuleResult, &Metric)>> = BTreeMap::new();
+    let mut groups: BTreeMap<(&str, &str), Vec<_>> = BTreeMap::new();
     for module in &bundle.modules {
         cycles.entry(module.cycle).or_default().push(module);
         if !matches!(
@@ -611,10 +711,12 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             continue;
         }
         let id = module.module.id.as_str();
-        for metric in &module.metrics {
+        if !module.metrics.is_empty() {
             missing.remove(id);
+        }
+        for metric in &module.metrics {
             groups
-                .entry(format!("{id}/{}", metric.key))
+                .entry((id, &metric.key))
                 .or_default()
                 .push((module, metric));
         }
@@ -624,7 +726,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         || cycles.keys().any(|cycle| *cycle != 0);
     // Reuse the scorer's exact complete-cycle windows for retention. Spread
     // also shows measured points in cycles that missed a different module.
-    let sustained = sustained::analyse(&bundle.modules);
+    let (complete, sustained) = sustained::analyse_with_cycles(&bundle.modules);
     let coverage = crate::evidence::comparison_coverage(bundle);
     let aggregate_comparable = coverage.as_ref().is_ok_and(|c| {
         c.changed.is_empty()
@@ -636,9 +738,12 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             && c.idle_web.is_empty()
             && c.unresolved_web.is_empty()
     });
-    let complete = sustained::complete_cycles(&bundle.modules);
-    let mut metrics = Vec::new();
-    for (key, mut entries) in groups {
+    let mut metrics = Vec::with_capacity(groups.len());
+    let mut dip_rows = Vec::new();
+    let mut scratch = Vec::new();
+    let mut values = Vec::new();
+    for ((id, name), mut entries) in groups {
+        let key = format!("{id}/{name}");
         entries.sort_by_key(|(module, _)| module.cycle);
         let (first, metric) = entries[0];
         let anchor = model
@@ -667,7 +772,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             && entries
                 .windows(2)
                 .all(|pair| pair[0].0.cycle != pair[1].0.cycle);
-        let mut points = Vec::new();
+        let mut points = Vec::with_capacity(if across_cycles { entries.len() } else { 0 });
         let mut usable_samples = 0;
         let mut failed_samples = 0;
         let mut unlocated_failures = 0;
@@ -676,9 +781,12 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         let mut within_cycle_signals = 0;
         let mut within_retention = Vec::new();
         let mut degraded_cycles = 0;
-        for (module, current) in entries {
+        let mut full_counts = true;
+        for &(module, current) in &entries {
             let prior_failures = failed_samples;
-            degraded_cycles += usize::from(module.status == ModuleStatus::Degraded);
+            if module.status == ModuleStatus::Degraded {
+                degraded_cycles += 1;
+            }
             summary_only_series += usize::from(current.samples.is_empty());
             let (missing, positions) = crate::evidence::service_attempts(module, current);
             let unknown = missing != 0 && positions.is_none();
@@ -686,7 +794,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 unlocated_failures += missing;
             }
             failed_samples += missing;
-            let mut values = Vec::new();
+            values.clear();
             // A partial HTTP response set measures only survivors. Preserve all
             // windows in the cycle detail but leave a gap at the original
             // position when estimating a change in service latency.
@@ -728,6 +836,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 }
             }
             usable_samples += values.len();
+            full_counts &= !values.is_empty() && values.len() == current.summary.n;
             if across_cycles {
                 if current.value.is_finite() && current.value > 0.0 && current.summary.n > 0 {
                     points.push((module.cycle as usize, current.value));
@@ -735,18 +844,21 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 if values.len() >= MIN_SERIES {
                     within_cycles_checked += 1;
                     within_cycle_signals += usize::from(
-                        located_spread(&values, unknown).is_some_and(|s| s.needs_review()),
+                        ranked_spread(&values, &mut scratch, unknown)
+                            .is_some_and(|s| s.needs_review()),
                     );
                     if consistent_series && !unknown {
                         if let Some(ratio) = short_windows(&values, failed_samples - prior_failures)
-                            .and_then(|w| short_retention(&values, &w, current.direction))
+                            .and_then(|w| {
+                                short_retention(&values, &w, current.direction, &mut scratch)
+                            })
                         {
                             within_retention.push(ratio);
                         }
                     }
                 }
             } else {
-                points = values;
+                points = std::mem::take(&mut values);
             }
         }
         let unknown_positions = !across_cycles && unlocated_failures > 0;
@@ -766,7 +878,7 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
             } else {
                 short_windows
                     .as_ref()
-                    .and_then(|w| short_retention(&points, w, metric.direction))
+                    .and_then(|w| short_retention(&points, w, metric.direction, &mut scratch))
             };
         let before_first_complete = complete.first().and_then(|&first_cycle| {
             let &(earliest, _) = points.first()?;
@@ -786,12 +898,39 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                 performance_ratio(baseline, value, metric.direction)?,
             ))
         });
+        // Only the cycle-safe workloads have replayable per-cycle samples.
+        // A summary-only result cannot support a link to its repetitions.
+        if across_cycles
+            && consistent_series
+            && full_counts
+            && failed_samples == 0
+            && matches!(id, "cpu.mixed" | "memory.bandwidth" | "storage.mixed")
+            && crate::evidence::stream::sequential(first)
+        {
+            let readings = entries.into_iter().filter_map(|(module, current)| {
+                (current.value.is_finite() && current.value > 0.0).then_some(dips::Reading {
+                    cycle: module.cycle,
+                    median: current.value,
+                    samples: &current.samples,
+                    degraded: module.status == ModuleStatus::Degraded,
+                })
+            });
+            dip_rows.extend(dips::screen(
+                &key,
+                &complete,
+                readings,
+                metric.direction,
+                &mut scratch,
+            ));
+        }
         metrics.push(MetricDiagnostics {
             key,
             category: anchor.map(|a| a.category),
             consistent_series,
             observations: if across_cycles {
-                points.iter().map(|p| p.0).collect::<BTreeSet<_>>().len()
+                // Entries were sorted above. Invalid duplicates still count once.
+                usize::from(!points.is_empty())
+                    + points.windows(2).filter(|w| w[0].0 != w[1].0).count()
             } else {
                 usable_samples
             },
@@ -822,6 +961,9 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         });
     }
 
+    // Preserve the order of the published keys, including category ties.
+    // For example "cpu.mixed/x" precedes "cpu/x" in the combined spelling.
+    metrics.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     let comparable = sustained.as_ref().filter(|_| {
         aggregate_comparable
             && metrics
@@ -895,7 +1037,14 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
         });
     }
     PerformanceDiagnostics {
+        conditions: bundle.run.conditions(),
+        interrupted_attempts: crate::interrupted_attempts(bundle),
+        variation: model.as_ref().and_then(|m| m.variation(&bundle.modules)),
         across_cycles,
+        cpu_scaling: coverage
+            .as_ref()
+            .ok()
+            .and_then(|c| crate::evidence::scaling(bundle, c)),
         observed_cycles: cycles.len(),
         changed_modules: coverage
             .as_ref()
@@ -917,10 +1066,12 @@ pub fn performance_diagnostics(bundle: &Bundle) -> PerformanceDiagnostics {
                     &modules,
                     &planned,
                     complete.binary_search(&index).is_ok(),
+                    bundle.run.workload_profile.unwrap_or(bundle.run.profile),
                 )
             })
             .collect(),
         aggregate_retention: comparable.map(|s| s.retention),
+        cycle_dips: CycleDips::from_rows(&complete, dip_rows),
         retention_cycles: sustained.map(|s| s.cycles),
         missing_modules: missing.into_iter().map(str::to_owned).collect(),
         categories,
@@ -935,7 +1086,7 @@ mod tests {
     use crate::bundle::CycleWindow;
     use crate::diagnosis::{diagnose_cycles, SustainedSignal};
     use darcbench_inventory::TelemetrySnapshot;
-    use darcbench_protocol::{stats::summarize, MetricSample};
+    use darcbench_protocol::{stats::summarize, Metric, MetricSample};
 
     const CORPUS: [&str; 6] = [
         include_str!("../../../corpus/2026-08/run_091150b5bd82f17a78f8b500771d65c8.json"),
@@ -960,6 +1111,42 @@ mod tests {
         metric.summary = summarize(values).expect("series");
         metric.value = metric.summary.median;
         metric.outliers.clear();
+    }
+
+    #[test]
+    fn one_memory_plan_requires_unchanged_measurements_and_domains() {
+        use crate::evidence::contract_tests::fixture;
+        let cpu = fixture("cpu.mixed");
+        let mut memory = fixture("memory.bandwidth");
+        let mut rows = vec![cpu];
+        assert_eq!(MemoryPlan::common(&rows), None);
+        rows.push(memory.clone());
+        let plan = MemoryPlan::common(&rows).unwrap();
+        assert!(plan.cache_review.is_none());
+        memory.cycle += 1;
+        memory.status = ModuleStatus::Completed;
+        rows.push(memory.clone());
+        assert_eq!(MemoryPlan::common(&rows).as_ref(), Some(&plan));
+        for key in [
+            "cache_domains",
+            "cache_review",
+            "threads",
+            "plan",
+            "calibration_policy",
+        ] {
+            let mut changed = rows.clone();
+            changed[2]
+                .context
+                .insert(key.to_string(), serde_json::json!("changed"));
+            assert_eq!(MemoryPlan::common(&changed), None, "{key}");
+            changed[2].status = ModuleStatus::Failed;
+            assert_eq!(MemoryPlan::common(&changed).as_ref(), Some(&plan));
+        }
+        rows[2].module.version = "3.1.2".into();
+        assert_eq!(MemoryPlan::common(&rows), None);
+        assert!(MemoryPlan::common(&rows[2..]).is_some());
+        rows[2].module.version = "3.1.1".into();
+        assert_eq!(MemoryPlan::common(&rows[2..]), None);
     }
 
     fn fixture() -> Bundle {
@@ -1290,6 +1477,68 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_order_uses_the_full_key_and_counts_each_cycle_once() {
+        let mut b = fixture();
+        b.run.profile = Profile::Endurance;
+        let mut m = b.modules[0].clone();
+        m.metrics.truncate(1);
+        let metric = &mut m.metrics[0];
+        metric.key = "a/b".to_owned();
+        series(metric, &[10., 10., 10., 20., 20.]);
+        b.modules.clear();
+        for (id, cycle) in [
+            ("cpu", u32::MAX),
+            ("cpu.mixed", 0),
+            ("cpu", 2),
+            ("cpu.mixed.ax", 1),
+            ("cpu", 2),
+        ] {
+            m.module.id = id.parse().unwrap();
+            m.cycle = cycle;
+            b.modules.push(m.clone());
+        }
+        let d = performance_diagnostics(&b);
+        assert_eq!(
+            d.metrics.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(),
+            ["cpu.mixed.ax/a/b", "cpu.mixed/a/b", "cpu/a/b"]
+        );
+        assert_eq!(d.metrics[2].observations, 2);
+        assert_eq!(d.metrics[2].usable_samples, 15);
+        assert!(!d.metrics[2].consistent_series);
+        assert!(d.metrics[2].retention.is_none());
+    }
+
+    #[test]
+    fn within_cycle_scratch_preserves_gaps_and_does_not_reuse_old_values() {
+        let mut scratch = Vec::new();
+        for (n, changed, gap, unknown) in [
+            (120, true, false, false),
+            (5, false, false, false),
+            (7, true, true, false),
+            (5, true, false, true),
+            (5, true, false, false),
+        ] {
+            let points = (0..n)
+                .map(|i| {
+                    let high = i >= n / 2;
+                    (
+                        i + usize::from(gap && high),
+                        if high && changed { 2. } else { 1. },
+                    )
+                })
+                .collect::<Vec<_>>();
+            let ranked = ranked_spread(&points, &mut scratch, unknown).unwrap();
+            let complete = located_spread(&points, unknown).unwrap();
+            assert_eq!(ranked.needs_review(), changed);
+            assert_eq!(ranked.separation.is_some(), changed && !gap && !unknown);
+            assert_eq!(ranked.separation, complete.separation);
+            assert_eq!(ranked.middle_ratio, complete.middle_ratio);
+            assert_eq!(ranked.full_ratio, complete.full_ratio);
+            assert_eq!(complete.adjacent_ratio.is_some(), !unknown);
+        }
+    }
+
+    #[test]
     fn window_coverage_respects_partial_cycle_numbers_and_middle_gaps() {
         let complete = [1, 3, 4, 5, 8, 11];
         let points = |ids: &[usize]| ids.iter().map(|&i| (i, 1.0)).collect::<Vec<_>>();
@@ -1306,6 +1555,14 @@ mod tests {
             .unwrap()
             .complete());
         assert!(!cycle_windows(&complete, &points(&[5])).unwrap().complete());
+        assert_eq!(
+            cycle_windows(&complete, &points(&[1, 1, 11, 11])),
+            Some(WindowCoverage {
+                width: 2,
+                opening_successes: 1,
+                closing_successes: 1
+            })
+        );
         assert!(cycle_windows(&[1], &points(&[1])).is_none());
     }
 
@@ -1372,6 +1629,78 @@ mod tests {
         b.modules.pop();
         let d = performance_diagnostics(&b);
         assert!(d.aggregate_retention.is_none() && d.metrics[0].aggregate_without_metric.is_none());
+    }
+
+    #[test]
+    fn a_recovered_middle_drop_is_independent_of_retention_and_requires_comparable_samples() {
+        let mut b = cycle_fixture(1);
+        let base = b.modules.pop().unwrap();
+        for cycle in (0..12).rev() {
+            let mut module = base.clone();
+            module.cycle = cycle;
+            module.metrics.truncate(2);
+            let first = if (5..=6).contains(&cycle) { 75. } else { 100. };
+            let second = if cycle == 7 { 50. } else { 100. };
+            series(&mut module.metrics[0], &[first; 5]);
+            series(&mut module.metrics[1], &[second; 5]);
+            b.modules.push(module);
+        }
+        let report = performance_diagnostics(&b);
+        assert_eq!(report.aggregate_retention, Some(1.));
+        let dips = report.cycle_dips.unwrap();
+        assert_eq!((dips.opening_cycles, dips.later_cycles), (4, 8));
+        assert_eq!(dips.affected().len(), 2);
+        assert_eq!(dips.rows[0].longest, Some(CycleRange { first: 5, last: 6 }));
+        assert_eq!(dips.rows[1].worst_ratio, 0.5);
+        b.modules[0].metrics[1].samples.clear();
+        assert_eq!(
+            performance_diagnostics(&b).cycle_dips.unwrap().rows.len(),
+            1
+        );
+        b.modules[0].metrics[0].unit = "different".into();
+        assert!(performance_diagnostics(&b).cycle_dips.is_none());
+    }
+
+    #[test]
+    fn distinguish_a_low_repetition_from_a_low_median_and_a_wholly_low_cycle() {
+        let mut b = cycle_fixture(1);
+        let base = b.modules.pop().unwrap();
+        for cycle in 0..9 {
+            let mut module = base.clone();
+            module.cycle = cycle;
+            module.metrics.truncate(1);
+            let metric = &mut module.metrics[0];
+            let data: &[f64] = match cycle {
+                3 => &[94., 95., 95., 101., 102.],
+                4 => &[80., 85., 94., 95., 100.],
+                5 => &[92., 93., 94., 92., 94., 91., 92.],
+                _ => &[100.; 5],
+            };
+            series(metric, data);
+            metric.samples.insert(
+                0,
+                MetricSample {
+                    rep: 0,
+                    value: if cycle == 5 { 115. } else { 70. },
+                    duration_ms: 1.,
+                    warmup: true,
+                },
+            );
+            b.modules.push(module);
+        }
+        let dips = performance_diagnostics(&b).cycle_dips.unwrap();
+        let row = &dips.rows[0];
+        assert_eq!(
+            (
+                row.checked,
+                row.any_rep_below,
+                row.below,
+                row.all_reps_below
+            ),
+            (6, 3, 2, 1)
+        );
+        b.modules[5].metrics[0].samples.pop();
+        assert!(performance_diagnostics(&b).cycle_dips.is_none());
     }
 
     #[test]
@@ -1476,7 +1805,8 @@ mod tests {
             short_retention(
                 &points,
                 &short_windows(&points, 0).unwrap(),
-                Direction::LowerIsBetter
+                Direction::LowerIsBetter,
+                &mut Vec::new(),
             ),
             Some(0.5)
         );
@@ -1564,7 +1894,7 @@ mod tests {
         assert_eq!(series.separation, None);
         assert!(series.needs_review());
         let points = [(0, 50.), (2, 100.), (4, 50.), (6, 100.), (8, 50.)];
-        let gapped = spread(&points).unwrap();
+        let gapped = located_spread(&points, false).unwrap();
         assert_eq!(gapped.adjacent_ratio, None);
         assert_eq!(gapped.separation, None);
     }

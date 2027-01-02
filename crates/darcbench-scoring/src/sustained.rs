@@ -89,7 +89,7 @@ impl SustainedOutcome {
 /// This can differ from coverage of the requested plan. A module which
 /// never completed or degraded is absent from the observed set.
 pub fn complete_cycles(modules: &[ModuleResult]) -> Vec<u32> {
-    let mut by_cycle: BTreeMap<u32, BTreeSet<&str>> = BTreeMap::new();
+    let mut members = Vec::with_capacity(modules.len());
     // What a complete cycle looks like: every module that produced a scoreable
     // result in *any* cycle.
     //
@@ -113,19 +113,19 @@ pub fn complete_cycles(modules: &[ModuleResult]) -> Vec<u32> {
         ) {
             continue;
         }
-        expected.insert(module.module.id.as_str());
-        by_cycle
-            .entry(module.cycle)
-            .or_default()
-            .insert(module.module.id.as_str());
+        let id = module.module.id.as_str();
+        expected.insert(id);
+        members.push((module.cycle, id));
     }
-    if expected.is_empty() {
-        return Vec::new();
-    }
-    by_cycle
-        .into_iter()
-        .filter(|(_, present)| *present == expected)
-        .map(|(cycle, _)| cycle)
+    // Every group is a subset of the observed union. Once duplicates
+    // are gone its length determines completeness. Sort by cycle first
+    // so sparse, unordered and repeated input cannot change the result.
+    members.sort_unstable();
+    members.dedup();
+    members
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter(|group| group.len() == expected.len())
+        .map(|group| group[0].0)
         .collect()
 }
 
@@ -145,12 +145,12 @@ pub fn scoring_cycle(modules: &[ModuleResult]) -> u32 {
 }
 
 /// Median of a slice, which the caller has not sorted.
-fn median(values: &[f64]) -> Option<f64> {
+fn median(values: &mut [f64]) -> Option<f64> {
     if values.is_empty() {
         return None;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
+    let sorted = values;
+    sorted.sort_unstable_by(f64::total_cmp);
     let n = sorted.len();
     Some(if n % 2 == 1 {
         sorted[n / 2]
@@ -165,61 +165,67 @@ fn median(values: &[f64]) -> Option<f64> {
 /// `endurance`, or when too few cycles completed for a comparison to mean
 /// anything.
 pub fn analyse(modules: &[ModuleResult]) -> Option<SustainedOutcome> {
+    analyse_with_cycles(modules).1
+}
+
+/// Return both the ordered complete cycles and their retention. A cycle
+/// can be complete even if its metric values cannot support a ratio.
+pub fn analyse_with_cycles(modules: &[ModuleResult]) -> (Vec<u32>, Option<SustainedOutcome>) {
     let cycles = complete_cycles(modules);
+    let outcome = retention(modules, &cycles);
+    (cycles, outcome)
+}
+
+struct Windows {
+    direction: Direction,
+    opening: Vec<f64>,
+    closing: Vec<f64>,
+}
+
+fn retention(modules: &[ModuleResult], cycles: &[u32]) -> Option<SustainedOutcome> {
     if cycles.len() < MIN_CYCLES_FOR_RETENTION {
         return None;
     }
 
-    // One series per metric, ordered by cycle.
-    let mut series: BTreeMap<String, Vec<(u32, f64, Direction)>> = BTreeMap::new();
-    let eligible: BTreeSet<u32> = cycles.iter().copied().collect();
+    let window = retention_window_width(cycles.len());
+    let mut series: BTreeMap<(&str, &str), Windows> = BTreeMap::new();
     for module in modules {
-        if !eligible.contains(&module.cycle) {
-            continue;
-        }
         if !matches!(
             module.status,
             ModuleStatus::Completed | ModuleStatus::Degraded
         ) {
             continue;
         }
+        let Ok(position) = cycles.binary_search(&module.cycle) else {
+            continue;
+        };
         for metric in &module.metrics {
             if !metric.value.is_finite() || metric.value <= 0.0 {
                 continue;
             }
-            series
-                .entry(format!("{}/{}", module.module.id.as_str(), metric.key))
-                .or_default()
-                .push((module.cycle, metric.value, metric.direction));
+            // Preserve the direction of the first eligible observation
+            // even when the middle of a series arrives first. Only the
+            // endpoint windows contribute values to the two medians.
+            let values = series
+                .entry((module.module.id.as_str(), metric.key.as_str()))
+                .or_insert_with(|| Windows {
+                    direction: metric.direction,
+                    opening: Vec::new(),
+                    closing: Vec::new(),
+                });
+            if position < window {
+                values.opening.push(metric.value);
+            } else if position >= cycles.len() - window {
+                values.closing.push(metric.value);
+            }
         }
     }
 
-    // A third at each end rather than a single first-and-last pair. One cycle
-    // is five repetitions, so its median still carries real noise, and reading
-    // a run's whole trajectory off two of them would make the headline finding
-    // hostage to whichever background task happened to wake up during cycle 0.
-    // This is the same window `storage.mixed` already uses for its steady-state
-    // ratio, kept identical on purpose.
-    let window = retention_window_width(cycles.len());
-    let opening: BTreeSet<u32> = cycles.iter().take(window).copied().collect();
-    let closing: BTreeSet<u32> = cycles.iter().rev().take(window).copied().collect();
-
     let mut by_metric: BTreeMap<String, f64> = BTreeMap::new();
-    for (key, points) in series {
-        // Only metrics measured in both windows: one that appeared halfway
-        // through has nothing to be compared against.
-        let direction = points.first().map(|(_, _, d)| *d)?;
-        let first: Vec<f64> = points
-            .iter()
-            .filter(|(c, _, _)| opening.contains(c))
-            .map(|(_, v, _)| *v)
-            .collect();
-        let last: Vec<f64> = points
-            .iter()
-            .filter(|(c, _, _)| closing.contains(c))
-            .map(|(_, v, _)| *v)
-            .collect();
-        let (Some(first), Some(last)) = (median(&first), median(&last)) else {
+    for ((module, metric), mut values) in series {
+        let direction = values.direction;
+        let (Some(first), Some(last)) = (median(&mut values.opening), median(&mut values.closing))
+        else {
             continue;
         };
         if first <= 0.0 || last <= 0.0 {
@@ -234,7 +240,7 @@ pub fn analyse(modules: &[ModuleResult]) -> Option<SustainedOutcome> {
             Direction::LowerIsBetter => first / last,
         };
         if retained.is_finite() && retained > 0.0 {
-            by_metric.insert(key, retained);
+            by_metric.insert(format!("{module}/{metric}"), retained);
         }
     }
 
@@ -300,6 +306,72 @@ mod tests {
             error: None,
             context: Default::default(),
         }
+    }
+
+    #[test]
+    fn sparse_reordered_and_repeated_modules_use_the_complete_observed_set() {
+        // All availability masks for two modules across four sparse
+        // cycles. Repeating one success never replaces the other one.
+        let ids = ["cpu.mixed", "memory.bandwidth"];
+        let cycles = [0, 3, 1_000_000, u32::MAX];
+        for code in 0u32..256 {
+            let masks: Vec<_> = (0..4).map(|i| (code >> (2 * i)) & 3).collect();
+            let observed = masks.iter().fold(0, |all, m| all | m);
+            let expected: Vec<_> = cycles
+                .iter()
+                .zip(&masks)
+                .filter_map(|(&cycle, &present)| {
+                    (observed != 0 && present == observed).then_some(cycle)
+                })
+                .collect();
+            let mut modules = Vec::new();
+            for (&cycle, &mask) in cycles.iter().zip(&masks).rev() {
+                for (bit, id) in ids.iter().enumerate() {
+                    let mut module = result(id, cycle, &[]);
+                    if mask & (1 << bit) == 0 {
+                        module.status = ModuleStatus::Failed;
+                    } else if bit == 0 {
+                        module.status = ModuleStatus::Degraded;
+                        modules.push(module.clone());
+                    }
+                    modules.push(module);
+                }
+            }
+            let (complete, outcome) = analyse_with_cycles(&modules);
+            assert_eq!(complete, expected);
+            assert!(outcome.is_none());
+            assert_eq!(
+                scoring_cycle(&modules),
+                expected.last().copied().unwrap_or(0)
+            );
+        }
+    }
+
+    #[test]
+    fn middle_observation_preserves_direction_and_endpoint_medians_ignore_the_middle() {
+        let modules: Vec<_> = [
+            (3, 100.0),
+            (4, 4.0),
+            (0, 1.0),
+            (5, 8.0),
+            (1, 5.0),
+            (2, 200.0),
+        ]
+        .into_iter()
+        .map(|(cycle, value)| {
+            let direction = if cycle == 3 {
+                Direction::LowerIsBetter
+            } else {
+                Direction::HigherIsBetter
+            };
+            result("cpu.mixed", cycle, &[("part/one", value, direction)])
+        })
+        .collect();
+        let (cycles, outcome) = analyse_with_cycles(&modules);
+        assert_eq!(cycles, [0, 1, 2, 3, 4, 5]);
+        // Preserve the original arithmetic even if a later independent
+        // check must reject the contradictory directions.
+        assert_eq!(outcome.unwrap().by_metric["cpu.mixed/part/one"], 0.5);
     }
 
     /// A single-pass run has nothing to compare, and must say so rather than

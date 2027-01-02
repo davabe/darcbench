@@ -106,11 +106,12 @@ use darcbench_protocol::metrics::{Metric, Warning, WarningCode};
 use darcbench_protocol::stats::Summary;
 use darcbench_protocol::ModuleId;
 
-use crate::container::{ContainerError, Image, Runtime, Sandbox, POSTGRES_DATA_DIR};
+use crate::container::{disclosure, ContainerError, Image, Runtime, Sandbox, POSTGRES_DATA_DIR};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
     RepetitionPolicy, SafetyClass,
 };
+use crate::runtime_exec::Output;
 
 /// Workload-definition version. Major bump = results are not comparable.
 pub const VERSION: &str = "2.1.0";
@@ -155,7 +156,6 @@ const PHASES: [PhaseMetrics; 2] = [
     },
 ];
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<MetricSpec> {
     PHASES
         .iter()
@@ -164,7 +164,7 @@ pub(crate) fn metric_specs() -> Vec<MetricSpec> {
 }
 
 /// The allow-list key for the image this module needs.
-const IMAGE_KEY: &str = "postgres";
+pub(crate) const IMAGE_KEY: &str = "postgres";
 
 /// Database and superuser the sandbox is created with.
 ///
@@ -461,6 +461,30 @@ fn new_output() -> ModuleOutput {
         metrics: Vec::new(),
         warnings: Vec::new(),
         context,
+    }
+}
+
+/// At most four numeric summaries. Keep them outside the success path so
+/// cancellation or a cleanup error can still explain how far pgbench got.
+/// Never copy child output, per-transaction logs or service configuration.
+#[derive(Default)]
+struct CompletedPhases(std::collections::BTreeMap<&'static str, BenchResult>);
+
+impl CompletedPhases {
+    fn remember(&mut self, key: &'static str, summary: BenchResult, output: &ModuleOutput) {
+        // Admission already checked all counters and, for a scheduled phase,
+        // reconciled the complete transaction log with the summary.
+        if output.metric(key).is_some() {
+            self.0.insert(key, summary);
+        }
+    }
+
+    fn attach(self, error: ModuleError) -> ModuleError {
+        if self.0.is_empty() {
+            error
+        } else {
+            error.with_evidence("pgbench_partial", serde_json::json!(self.0))
+        }
     }
 }
 
@@ -806,7 +830,7 @@ impl BenchmarkModule for DatabaseOltp {
 
     fn run(
         &self,
-        _params: &ModuleParams,
+        params: &ModuleParams,
         reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
         let image = Image::from_allow_list(IMAGE_KEY).ok_or_else(|| {
@@ -826,7 +850,8 @@ impl BenchmarkModule for DatabaseOltp {
         // and this one exists to make the failure legible.
         image.reference().map_err(not_measured)?;
 
-        let runtime = Runtime::discover(reporter).map_err(not_measured)?;
+        let runtime =
+            Runtime::for_run(reporter, params.scratch_dir.as_deref()).map_err(not_measured)?;
         runtime.ensure_image_present(image).map_err(not_measured)?;
         runtime.probe_limits(image)?;
 
@@ -837,21 +862,28 @@ impl BenchmarkModule for DatabaseOltp {
         ];
         let sandbox = Sandbox::launch(&runtime, image, runtime.id(), &env).map_err(not_measured)?;
 
-        let outcome = self.measure(&sandbox).and_then(|mut output| {
-            sandbox.record_resources(IMAGE_KEY, &mut output)?;
-            Ok(output)
-        });
+        let mut completed = CompletedPhases::default();
+        let outcome = self
+            .measure(&sandbox, &mut completed)
+            .and_then(|mut output| {
+                sandbox.record_resources(IMAGE_KEY, &mut output)?;
+                Ok(output)
+            });
         drop(sandbox);
-        runtime.finish(outcome)
+        runtime
+            .finish(outcome)
+            .map_err(|error| completed.attach(error))
     }
 }
 
 impl DatabaseOltp {
     /// Everything after the container is up. Split out so the container's
     /// lifetime is visible in one place in [`BenchmarkModule::run`].
-    fn measure(&self, sandbox: &Sandbox<'_>) -> Result<ModuleOutput, ModuleError> {
-        let seconds = PHASE_SECONDS.to_string();
-
+    fn measure(
+        &self,
+        sandbox: &Sandbox<'_>,
+        completed: &mut CompletedPhases,
+    ) -> Result<ModuleOutput, ModuleError> {
         let build = sandbox
             .exec(
                 &[
@@ -869,35 +901,13 @@ impl DatabaseOltp {
                 BUILD_TIMEOUT,
             )
             .map_err(not_measured)?;
-        if !build.succeeded() {
-            return Err(ModuleError::Precondition(format!(
-                "the dataset could not be built, so there is nothing to measure: {}",
-                first_line(&format!("{}{}", build.stderr, build.stdout))
-            )));
-        }
+        check_pgbench(None, &build)?;
 
-        let mut output = new_output();
-        for phase in &PHASES {
-            let args = self.phase_args(
-                phase.select_only,
-                &THROUGHPUT_CLIENTS.to_string(),
-                &seconds,
-                None,
-            );
-            let result = self.run_phase(sandbox, &args)?;
-            phase.record_throughput(&mut output, &result);
-        }
-        for phase in &PHASES {
-            let args = self.phase_args(
-                phase.select_only,
-                &LATENCY_CLIENTS.to_string(),
-                &seconds,
-                Some(&LATENCY_RATE.to_string()),
-            );
-            let result = self.run_phase(sandbox, &args)?;
-            let trace = phase.read_trace(sandbox)?;
-            phase.record_latency(&mut output, &result, &trace);
-        }
+        let mut output = self.phases(
+            completed,
+            |key, args| self.run_phase(sandbox, key, args),
+            |phase| phase.read_trace(sandbox),
+        )?;
 
         let context = &mut output.context;
         context.extend(self.disclosure(sandbox));
@@ -919,20 +929,52 @@ impl DatabaseOltp {
         );
         Ok(output)
     }
+
+    fn phases(
+        &self,
+        completed: &mut CompletedPhases,
+        mut run: impl FnMut(&'static str, &[String]) -> Result<BenchResult, ModuleError>,
+        mut read_trace: impl FnMut(&PhaseMetrics) -> Result<latency::Trace, ModuleError>,
+    ) -> Result<ModuleOutput, ModuleError> {
+        let seconds = PHASE_SECONDS.to_string();
+        let mut output = new_output();
+        for phase in &PHASES {
+            let args = self.phase_args(
+                phase.select_only,
+                &THROUGHPUT_CLIENTS.to_string(),
+                &seconds,
+                None,
+            );
+            let result = run(phase.tps.key, &args)?;
+            phase.record_throughput(&mut output, &result);
+            completed.remember(phase.tps.key, result, &output);
+        }
+        for phase in &PHASES {
+            let args = self.phase_args(
+                phase.select_only,
+                &LATENCY_CLIENTS.to_string(),
+                &seconds,
+                Some(&LATENCY_RATE.to_string()),
+            );
+            let result = run(phase.mean.key, &args)?;
+            let trace = read_trace(phase)?;
+            phase.record_latency(&mut output, &result, &trace);
+            completed.remember(phase.mean.key, result, &output);
+        }
+        Ok(output)
+    }
+
     fn run_phase(
         &self,
         sandbox: &Sandbox<'_>,
+        key: &'static str,
         args: &[String],
     ) -> Result<BenchResult, ModuleError> {
         let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = sandbox
             .exec(&borrowed, EXEC_TIMEOUT)
             .map_err(not_measured)?;
-        if !output.succeeded() {
-            return Err(ModuleError::Workload(
-                "pgbench exited unsuccessfully, discarding its partial summary".into(),
-            ));
-        }
+        check_pgbench(Some(key), &output)?;
         Ok(parse_pgbench(&output.stdout, &output.stderr))
     }
 
@@ -943,27 +985,28 @@ impl DatabaseOltp {
     /// scale factors or PostgreSQL versions are not comparable, and the
     /// comparison layer can only refuse if it is told.
     fn disclosure(&self, sandbox: &Sandbox<'_>) -> serde_json::Map<String, serde_json::Value> {
-        let ask = |argv: &[&str]| -> String {
+        let ask = |key: &str, argv: &[&str]| -> String {
             sandbox
                 .exec(argv, Duration::from_secs(30))
                 .ok()
-                .filter(|output| output.succeeded())
-                .map(|output| output.stdout.trim().to_string())
-                .filter(|value| !value.is_empty())
+                .and_then(|output| disclosure::postgres(key, &output).map(str::to_owned))
                 .unwrap_or_else(|| "unknown".to_string())
         };
         let setting = |name: &str| -> String {
             let sql = format!("SHOW {name};");
-            ask(&[
-                "psql",
-                "-U",
-                DB_USER,
-                "-h",
-                "127.0.0.1",
-                "-tAc",
-                &sql,
-                DB_NAME,
-            ])
+            ask(
+                name,
+                &[
+                    "psql",
+                    "-U",
+                    DB_USER,
+                    "-h",
+                    "127.0.0.1",
+                    "-tAc",
+                    &sql,
+                    DB_NAME,
+                ],
+            )
         };
 
         let mut context = serde_json::Map::new();
@@ -971,7 +1014,7 @@ impl DatabaseOltp {
             ("postgres_version".to_string(), setting("server_version")),
             (
                 "pgbench_version".to_string(),
-                ask(&["pgbench", "--version"]),
+                ask("pgbench", &["pgbench", "--version"]),
             ),
             // The three settings that decide whether a commit survives a power
             // cut. Recorded, never changed.
@@ -1041,12 +1084,31 @@ fn single(value: f64) -> Summary {
     }
 }
 
-fn first_line(text: &str) -> String {
-    text.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("no output")
-        .to_string()
+/// Never quote database paths, queries, client output or runtime text in a
+/// signed error. A full data directory can abort all clients and still print
+/// a zero failed-transaction count. Stop before parsing that partial summary.
+fn check_pgbench(key: Option<&'static str>, output: &Output) -> Result<(), ModuleError> {
+    let no_space = output.stderr.lines().any(|line| {
+        line.starts_with("pgbench: error:") && line.ends_with(": No space left on device")
+    });
+    if output.succeeded() && !no_space {
+        return Ok(());
+    }
+    let stage = key.unwrap_or("dataset setup");
+    let status = output
+        .status
+        .map_or_else(|| "no exit code".to_string(), |code| format!("exit {code}"));
+    let detail = if no_space {
+        " pgbench reported no space left on device."
+    } else {
+        ""
+    };
+    let message = format!("pgbench stopped during {stage} ({status}).{detail}");
+    Err(if key.is_some() {
+        ModuleError::Workload(message)
+    } else {
+        ModuleError::Precondition(message)
+    })
 }
 
 #[cfg(test)]

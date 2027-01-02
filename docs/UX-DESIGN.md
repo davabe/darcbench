@@ -77,19 +77,28 @@ There is no spinner competing for the CPU under test.
 
 ## Responsive and remote
 
-Fluid grids with `minmax()`; tables scroll horizontally inside their own
-container so the page body never does; the layout collapses cleanly at 640px.
-
-For slow links: the bundle is ~220 KB, there are no webfonts, no images and no
-external requests at all. The SSE stream is the only ongoing traffic, and it
-reconnects with replay rather than restarting.
+Fluid grids with `minmax()` keep the dashboard within the viewport. Wide
+tables scroll inside their own container. The agent serves all assets
+locally. The live SSE stream can resume after the last received event.
 
 ## The fallback console
 
-When the React bundle was not built, the agent serves a small vanilla console.
-It is a *functional fallback*, not a second dashboard: start, watch, cancel,
-read results. It builds DOM with `textContent` rather than HTML strings, and
-loads its script from its own route so CSP needs no `unsafe-inline`.
+When the React bundle is absent, the agent serves a small console for
+starting, watching and cancelling runs. It builds DOM with `textContent`
+and loads its script from its own route. Joining an active custom run
+does not offer that plan as a choice for a new run.
+
+The console shows the last two cycles with measurements plus the latest
+live sample per metric. A single 100 ms timer groups table updates.
+Terminal events flush the remaining changes immediately. On a narrow
+screen the value, unit and variation appear under the metric name.
+The signed JSON bundle retains every recorded cycle. See the
+[browser measurements](experiments/2026-12-30-history.md#built-in-console).
+
+Both consoles keep live scores provisional until the terminal verdict.
+After a gap they direct the operator to the full report. An interrupted
+or invalid run loses its displayed scores. A completed run still labels
+scores from an uncalibrated model.
 
 ## Reports
 
@@ -101,7 +110,7 @@ that someone read it. Print styles switch to a light theme.
 
 Plain, specific, never reassuring about something we do not know.
 
-> **Provisional scoring model.** `dbs/0.2.0-dev` has not been calibrated against
+> **Provisional scoring model.** `dbs/0.3.0-dev` has not been calibrated against
 > a physical DARC-REF-1 reference machine — its reference values are declared
 > targets, not measurements. The raw measurements below are real and
 > reproducible; the scores derived from them are development output.

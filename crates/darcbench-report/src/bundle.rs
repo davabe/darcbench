@@ -1,5 +1,7 @@
 //! The result bundle format (`darcbench.bundle/1`).
 
+pub(crate) mod totals;
+
 use darcbench_inventory::Inventory;
 use darcbench_protocol::{
     ModuleRef, Profile, ResultState, RunId, RunState, Verdict, BUNDLE_SCHEMA_VERSION,
@@ -45,13 +47,11 @@ pub struct BundleMeta {
     /// `None` when the executable cannot be read, for example when access
     /// to `/proc/self/exe` is restricted.
     ///
-    /// **Not a comparability key, deliberately.** Comparability still turns on
-    /// `agent_version` and `build_target`. A hash changes on every rebuild, so
-    /// keying on it would make two runs from a contributor's own working tree
-    /// incomparable with each other - true in the strictest sense, useless in
-    /// practice, and noise that would bury the gaps that matter. Once released
-    /// binaries are the norm rather than the exception, the hash is the stronger
-    /// key and this should be revisited.
+    /// Saved-run comparisons require matching executable hashes in addition
+    /// to compatible version, target and workload settings. Even linking the
+    /// same workload object into two builds can change measured throughput.
+    /// Missing or malformed claims leave executable identity unknown. Keep
+    /// the original field intact for signature and legacy bundle verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_build_hash: Option<String>,
 }
@@ -85,6 +85,19 @@ fn agent_build_hash() -> Option<String> {
 }
 
 impl BundleMeta {
+    /// Accept only the canonical digest spelling emitted by the agent.
+    /// Displaying this claim does not authenticate a release or its signer.
+    pub fn reported_executable_hash(&self) -> Option<&str> {
+        self.agent_build_hash.as_deref().filter(|hash| {
+            hash.strip_prefix("sha256:").is_some_and(|hex| {
+                hex.len() == 64
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+        })
+    }
+
     pub fn new(agent_version: &str) -> Self {
         Self {
             schema: BUNDLE_SCHEMA_VERSION.to_string(),
@@ -371,7 +384,9 @@ pub fn attach_comparability_records(
     declared: &dyn Fn(&darcbench_protocol::ModuleId) -> Vec<String>,
 ) -> Vec<String> {
     let mut missing = Vec::new();
-    for module in modules {
+    for index in 0..modules.len() {
+        let (earlier, rest) = modules.split_at_mut(index);
+        let module = &mut rest[0];
         if module.metrics.is_empty() {
             continue;
         }
@@ -402,6 +417,9 @@ pub fn attach_comparability_records(
                     module
                         .context
                         .insert(COMPARABILITY_CONTEXT_KEY.to_string(), value);
+                    // Compute each record independently before reusing any
+                    // equal settings from the previous cycle.
+                    module.share_repeated_context(earlier);
                 }
                 Err(_) => missing.push(format!("{}/fingerprint", module.module.id)),
             },
@@ -457,7 +475,7 @@ pub fn bound_comparability_record(
     if contract.is_some_and(|required| {
         required
             .iter()
-            .any(|key| nested_fact(key).is_some() && module.context.contains_key(*key))
+            .any(|key| nested_fact(key).is_some() && module.context.contains_key(key))
     }) {
         return Err(ComparabilityRecordError::Malformed);
     }
@@ -593,6 +611,9 @@ pub struct TelemetrySummary {
     pub cpu_steal_pct_mean: f64,
     pub cpu_iowait_pct_mean: f64,
     pub load1_max: f64,
+    /// Reporting only. Independent of the host and cgroup memory budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_rss: Option<AgentRss>,
     pub mem_used_bytes_max: u64,
     pub swap_used_bytes_max: u64,
     pub cpu_freq_mhz_first: Option<f64>,
@@ -612,24 +633,54 @@ pub struct TelemetrySummary {
     pub psi_cpu_some_avg10_max: Option<f64>,
 }
 
+/// Process RSS at telemetry ticks. Endpoints correspond to the scheduled
+/// ticks even when the first or last reading is unavailable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRss {
+    pub samples: usize,
+    pub min_bytes: u64,
+    pub max_bytes: u64,
+    pub first_bytes: Option<u64>,
+    pub last_bytes: Option<u64>,
+}
+
+impl AgentRss {
+    fn fits(self, ticks: usize) -> bool {
+        if ticks == 0
+            || self.samples == 0
+            || self.samples > ticks
+            || self.min_bytes == 0
+            || self.min_bytes > self.max_bytes
+            || !self.min_bytes.is_multiple_of(1024)
+            || !self.max_bytes.is_multiple_of(1024)
+            || (ticks == 1 && self.first_bytes != self.last_bytes)
+        {
+            return false;
+        }
+        let ends = [self.first_bytes, self.last_bytes];
+        let values = ends.into_iter().take(ticks.min(2)).flatten();
+        if !values
+            .clone()
+            .all(|n| (self.min_bytes..=self.max_bytes).contains(&n) && n.is_multiple_of(1024))
+        {
+            return false;
+        }
+        // Reserve a distinct interior observation for each extremum that
+        // is absent from the endpoint ticks. Missing endpoints stay missing.
+        let endpoints = values.count();
+        let needed = usize::from(!ends.contains(&Some(self.min_bytes)))
+            + usize::from(
+                self.min_bytes != self.max_bytes && !ends.contains(&Some(self.max_bytes)),
+            );
+        (endpoints + needed..=endpoints + ticks.saturating_sub(2)).contains(&self.samples)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcfsSamples {
     pub load1: usize,
     pub memory: usize,
     pub swap: usize,
-}
-
-impl ProcfsSamples {
-    fn collect(samples: &[darcbench_inventory::TelemetrySnapshot]) -> Option<Self> {
-        let mut counts = Self::default();
-        for sample in samples {
-            let reading = sample.procfs?;
-            counts.load1 += usize::from(reading.load1);
-            counts.memory += usize::from(reading.memory);
-            counts.swap += usize::from(reading.swap);
-        }
-        Some(counts)
-    }
 }
 
 /// Observed cgroup v2 subtree deltas. An unreadable optional counter in any
@@ -653,29 +704,6 @@ impl CgroupCpuSummary {
             && self.intervals <= samples
             && self.elapsed_usec >= self.intervals as u64
             && self.elapsed_usec / 1000 <= duration_ms
-    }
-
-    fn collect(samples: &[darcbench_inventory::TelemetrySnapshot]) -> Option<Self> {
-        let mut intervals = samples.iter().filter_map(|s| s.cgroup_cpu);
-        let first = intervals.next()?;
-        let mut total = Self {
-            intervals: 1,
-            elapsed_usec: first.elapsed_usec,
-            usage_usec: first.usage_usec,
-            periods: first.periods,
-            throttled_periods: first.throttled_periods,
-            throttled_usec: first.throttled_usec,
-        };
-        let add = |a: Option<u64>, b: Option<u64>| a?.checked_add(b?);
-        for interval in intervals {
-            total.intervals += 1;
-            total.elapsed_usec = total.elapsed_usec.checked_add(interval.elapsed_usec)?;
-            total.usage_usec = total.usage_usec.checked_add(interval.usage_usec)?;
-            total.periods = add(total.periods, interval.periods);
-            total.throttled_periods = add(total.throttled_periods, interval.throttled_periods);
-            total.throttled_usec = add(total.throttled_usec, interval.throttled_usec);
-        }
-        (total.elapsed_usec > 0).then_some(total)
     }
 }
 
@@ -722,100 +750,11 @@ impl TelemetrySummary {
 
     /// Builds a summary from a telemetry series.
     pub fn from_samples(samples: &[darcbench_inventory::TelemetrySnapshot]) -> Self {
-        if samples.is_empty() {
-            return Self::default();
+        let mut summary = totals::Totals::default();
+        for tick in samples {
+            summary.observe(tick);
         }
-        // The CPU percentages are aggregated over the ticks that actually read
-        // `/proc/stat`. A failed read leaves placeholder zeroes in the snapshot,
-        // and averaging those in would report a machine as quieter than it was
-        // observed to be - on the same figures that justify a degraded verdict.
-        // Load, memory and swap each have independent coverage.
-        let cpu: Vec<&darcbench_inventory::TelemetrySnapshot> =
-            samples.iter().filter(|s| !s.cpu_unavailable).collect();
-        // Both fold to 0.0 rather than to the identity when no tick was
-        // readable: `fold(NEG_INFINITY, max)` over an empty set yields
-        // `-inf`, which DCJ/1 refuses to canonicalise, so a host that could
-        // not read `/proc/stat` once would produce a bundle that cannot be
-        // signed.
-        let cpu_mean = |f: fn(&darcbench_inventory::TelemetrySnapshot) -> f64| -> f64 {
-            if cpu.is_empty() {
-                return 0.0;
-            }
-            cpu.iter().map(|s| f(s)).sum::<f64>() / cpu.len() as f64
-        };
-        let cpu_max = |f: fn(&darcbench_inventory::TelemetrySnapshot) -> f64| -> f64 {
-            cpu.iter().map(|s| f(s)).fold(0.0_f64, f64::max)
-        };
-
-        Self {
-            samples: samples.len(),
-            cycle_windows: Vec::new(),
-            cpu_samples: Some(cpu.len()),
-            cpu_external_samples: Some(cpu.iter().filter(|s| !s.cpu_external_unavailable).count()),
-            procfs_samples: ProcfsSamples::collect(samples),
-            cgroup_cpu: CgroupCpuSummary::collect(samples),
-            cpu_busy_pct_mean: cpu_mean(|s| s.cpu_busy_pct),
-            cpu_external_busy_pct_max: cpu_max(|s| {
-                if s.cpu_external_unavailable {
-                    0.0
-                } else {
-                    s.cpu_external_busy_pct
-                }
-            }),
-            cpu_steal_pct_max: cpu_max(|s| s.cpu_steal_pct),
-            cpu_steal_pct_mean: cpu_mean(|s| s.cpu_steal_pct),
-            cpu_iowait_pct_mean: cpu_mean(|s| s.cpu_iowait_pct),
-            load1_max: samples
-                .iter()
-                .filter(|s| s.procfs.is_none_or(|r| r.load1))
-                .map(|s| s.load1)
-                .reduce(f64::max)
-                .unwrap_or(0.0),
-            mem_used_bytes_max: samples
-                .iter()
-                .filter(|s| s.procfs.is_none_or(|r| r.memory))
-                .map(|s| s.mem_used_bytes)
-                .max()
-                .unwrap_or(0),
-            swap_used_bytes_max: samples
-                .iter()
-                .filter(|s| s.procfs.is_none_or(|r| r.swap))
-                .map(|s| s.swap_used_bytes)
-                .max()
-                .unwrap_or(0),
-            cpu_freq_mhz_first: samples.first().and_then(|s| s.cpu_freq_mhz),
-            cpu_freq_mhz_last: samples.last().and_then(|s| s.cpu_freq_mhz),
-            cpu_temp_c_max: samples
-                .iter()
-                .filter_map(|s| s.cpu_temp_c)
-                .fold(None, |acc: Option<f64>, v| {
-                    Some(acc.map_or(v, |a| a.max(v)))
-                }),
-            cpu_critical_margin_c_min: samples
-                .iter()
-                .filter_map(|s| s.cpu_critical_margin_c)
-                .reduce(f64::min),
-            cpu_critical_margin_samples: Some(
-                samples
-                    .iter()
-                    .filter(|s| s.cpu_critical_margin_c.is_some())
-                    .count(),
-            ),
-            cpu_critical_margin_partial: samples.iter().any(|s| s.cpu_critical_margin_partial),
-            cpu_core_coverage: samples.iter().filter_map(|s| s.cpu_core_coverage).reduce(
-                |mut total, reading| {
-                    total.alarm |= reading.alarm;
-                    total.at_max |= reading.at_max;
-                    total
-                },
-            ),
-            psi_cpu_some_avg10_max: samples
-                .iter()
-                .filter_map(|s| s.psi_cpu_some_avg10)
-                .fold(None, |acc: Option<f64>, v| {
-                    Some(acc.map_or(v, |a| a.max(v)))
-                }),
-        }
+        summary.finish()
     }
 
     /// Fractional clock drop between the first and last observation.
@@ -842,6 +781,7 @@ pub struct Bundle {
     /// a bundle written for sharing has identifying fields already removed.
     pub environment: Inventory,
     /// Raw, immutable evidence.
+    #[serde(deserialize_with = "crate::input::read_modules")]
     pub modules: Vec<darcbench_protocol::ModuleResult>,
     /// Derived. Always recomputable from `modules` + the named scoring model.
     pub scores: ScoreCard,
@@ -881,6 +821,44 @@ impl Serialize for CanonicalModules<'_> {
         }
         seq.end()
     }
+}
+
+/// Older producers copied service logs or CLI output into these messages.
+/// Match the source of the text, including errors wrapped by cleanup. A
+/// signature authenticates the original string but cannot make it public.
+/// This recognises specific historical templates, not arbitrary secrets.
+pub fn legacy_container_diagnostic(id: &str, message: &str) -> bool {
+    if !matches!(
+        id,
+        "database.cache" | "database.oltp" | "deployment.container" | "wordpress.site"
+    ) {
+        return false;
+    }
+    if message.contains("nothing was measured. It said: ")
+        || message.contains("is installed but its daemon did not answer: ")
+        || message.contains(
+            "the fixture was not imported, so the site is not the one this module measures: ",
+        )
+        || message.contains("or reported checksum ")
+    {
+        return true;
+    }
+    // The old Start variant also carried the static missing-image hint.
+    // It contains a pinned catalogue reference, with no child output.
+    let Some((_, detail)) = message.split_once(" failed to start the container: ") else {
+        return false;
+    };
+    let pinned = detail
+        .strip_prefix("preload ")
+        .and_then(|s| s.strip_suffix(" on the local runtime before running this module. Automatic downloads are disabled"))
+        .and_then(|s| s.split_once("@sha256:"));
+    !pinned.is_some_and(|(name, digest)| {
+        matches!(
+            name,
+            "postgres" | "valkey/valkey" | "busybox" | "mariadb" | "wordpress"
+        ) && digest.len() == 64
+            && digest.bytes().all(|c| c.is_ascii_hexdigit())
+    })
 }
 
 impl Bundle {
@@ -934,7 +912,9 @@ impl Bundle {
                 return false;
             }
         }
-        if !t.plausible_procfs()
+        if t.agent_rss
+            .is_some_and(|rss| !current || !rss.fits(t.samples))
+            || !t.plausible_procfs()
             || (current && !t.plausible_cpu())
             || (current
                 && self.run.state == RunState::Completed
@@ -975,10 +955,11 @@ impl Bundle {
     /// adding a member to the schema requires an explicit encoding decision.
     /// The signed payload always includes a diagnosis (possibly null). The
     /// stored document omits both absent optional fields.
-    fn canonical_document(
+    fn write_canonical_document(
         &self,
         document: Document,
-    ) -> Result<Vec<u8>, crate::canonical::CanonicalError> {
+        writer: impl std::io::Write,
+    ) -> Result<(), crate::canonical::CanonicalError> {
         use crate::canonical::canonical_value;
         use serde::ser::{SerializeMap, Serializer};
         let Self {
@@ -992,8 +973,7 @@ impl Bundle {
             telemetry,
             verdict,
         } = self;
-        let mut bytes = Vec::new();
-        let mut serializer = serde_json::Serializer::new(&mut bytes);
+        let mut serializer = serde_json::Serializer::new(writer);
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("environment", &canonical_value(environment)?)?;
         map.serialize_entry("meta", &canonical_value(meta)?)?;
@@ -1012,8 +992,43 @@ impl Bundle {
         map.serialize_entry("telemetry", &canonical_value(telemetry)?)?;
         map.serialize_entry("verdict", &canonical_value(verdict)?)?;
         map.end()?;
+        Ok(())
+    }
+
+    /// Ed25519 signing and verification need a contiguous message.
+    fn canonical_document(
+        &self,
+        document: Document,
+    ) -> Result<Vec<u8>, crate::canonical::CanonicalError> {
+        let mut bytes = Vec::new();
+        self.write_canonical_document(document, &mut bytes)?;
         Ok(bytes)
     }
+
+    /// Keep recognised historical service diagnostics local. Module failures
+    /// are repeated in the signed prefix of the corresponding event log.
+    pub fn has_private_diagnostic(&self) -> bool {
+        self.modules.iter().any(|m| {
+            m.error
+                .as_deref()
+                .is_some_and(|message| legacy_container_diagnostic(m.module.id.as_str(), message))
+        })
+    }
+
+    /// Encode a complete local API response in DCJ/1 order, one module at
+    /// a time. A bundle requiring redaction cannot be served under its
+    /// original signature. This encoding does not verify that signature
+    /// or grant permission to publish a result.
+    pub fn redacted_json(&self) -> Result<Option<Vec<u8>>, crate::canonical::CanonicalError> {
+        if self.environment.has_private_mount_data() || self.has_private_diagnostic() {
+            return Ok(None);
+        }
+        darcbench_inventory::redact::with_policy(
+            darcbench_inventory::RedactionPolicy::Redact,
+            || self.canonical_document(Document::FullBundle).map(Some),
+        )
+    }
+
     /// Signs the bundle in place.
     pub fn sign(&mut self, key: &AgentKey) -> Result<(), SigningError> {
         // New signatures must survive ordinary serialization even when the
@@ -1049,12 +1064,22 @@ impl Bundle {
     /// included. This is the identifier used for deduplication and replay
     /// detection.
     pub fn digest(&self) -> Result<String, crate::canonical::CanonicalError> {
+        use serde::ser::Error as _;
+        // Batch small JSON writes without retaining the entire document.
         // Preserve the identity of historical evidence without exporting it.
-        use sha2::{Digest, Sha256};
-        let bytes = darcbench_inventory::redact::with_legacy_mounts(|| {
-            self.canonical_document(Document::FullBundle)
+        let mut writer = std::io::BufWriter::new(crate::canonical::StreamDigest::default());
+        darcbench_inventory::redact::with_legacy_mounts(|| {
+            self.write_canonical_document(Document::FullBundle, &mut writer)
         })?;
-        Ok(format!("sha256:{}", hex::encode(Sha256::digest(bytes))))
+        let hasher = writer.into_inner().map_err(serde_json::Error::custom)?;
+        Ok(format!("sha256:{}", hex::encode(hasher.finish())))
+    }
+
+    /// A recorded interruption or invalidation rules out displaying scores,
+    /// even if their arithmetic is reproducible. Readers of saved files also
+    /// need to check the signature, evidence, score card and local verdict.
+    pub fn source_allows_scores(&self) -> bool {
+        self.run.state == RunState::Completed && self.verdict.state != ResultState::Invalid
     }
 
     /// Result state a purely local bundle is entitled to claim.
@@ -1375,6 +1400,83 @@ mod comparability_tests {
     }
 
     #[test]
+    fn repeated_records_resolve_every_fact_before_sharing() {
+        use serde_json::json;
+        let meta = BundleMeta::new("0.1.0");
+        let env = json!({});
+        let mut modules: Vec<_> = [8, 8, 16, 16]
+            .into_iter()
+            .enumerate()
+            .map(|(cycle, n)| {
+                let mut m = measured_module(json!({"threads": n}), "1.1.0");
+                m.module.id = ModuleId::new("unit.settings").unwrap();
+                m.cycle = cycle as u32;
+                m
+            })
+            .collect();
+        let keys = |_: &ModuleId| vec!["threads".into()];
+        let mut independent = modules.clone();
+        for m in &mut independent {
+            assert!(
+                attach_comparability_records(std::slice::from_mut(m), &meta, &env, &keys)
+                    .is_empty()
+            );
+        }
+        assert!(attach_comparability_records(&mut modules, &meta, &env, &keys).is_empty());
+        assert_eq!(
+            serde_json::to_vec(&modules).unwrap(),
+            serde_json::to_vec(&independent).unwrap()
+        );
+
+        let shared = |i: usize, j: usize| {
+            std::ptr::eq(
+                &modules[i].context[COMPARABILITY_CONTEXT_KEY],
+                &modules[j].context[COMPARABILITY_CONTEXT_KEY],
+            )
+        };
+        assert!(shared(0, 1) && !shared(1, 2) && shared(2, 3));
+        for m in &modules {
+            let record = bound_comparability_record(m, &meta, &env).unwrap().unwrap();
+            assert_eq!(record.facts["threads"], m.context["threads"]);
+        }
+        modules[0].context["threads"] = json!(1);
+        modules[2].context[COMPARABILITY_CONTEXT_KEY]["facts"]["threads"] = json!(1);
+        for i in [0, 2] {
+            assert!(matches!(
+                bound_comparability_record(&modules[i], &meta, &env),
+                Err(ComparabilityRecordError::FingerprintMismatch)
+            ));
+            assert!(bound_comparability_record(&modules[i + 1], &meta, &env)
+                .unwrap()
+                .is_some());
+        }
+    }
+
+    #[test]
+    fn context_sharing_has_a_bounded_lookback_even_for_unchecked_input() {
+        use serde_json::json;
+        for width in [1, 16, 17, 32] {
+            let row = module(json!({"settings": [1,2]}));
+            let mut previous = vec![row.clone(); width];
+            for m in &mut previous[1..] {
+                m.module.version = "other".to_string();
+            }
+            let mut current = row.clone();
+            current.cycle = 1;
+            current.share_repeated_context(&mut previous);
+            assert_eq!(
+                std::ptr::eq(
+                    &previous[0].context["settings"],
+                    &current.context["settings"]
+                ),
+                width <= 16
+            );
+            assert_eq!(current.context, row.context);
+            assert_eq!(previous[0], row);
+        }
+    }
+
+    #[test]
     fn attached_fingerprints_are_verified_and_never_overwrite_context() {
         let meta = BundleMeta::new("0.1.0");
         let environment = serde_json::json!({ "platform": { "architecture": "x86_64" } });
@@ -1442,10 +1544,16 @@ mod tests {
             .clone()
             .expect("the test binary is readable, so a hash must be produced");
         assert!(hash.starts_with("sha256:"), "{hash}");
+        assert_eq!(meta.reported_executable_hash(), Some(hash.as_str()));
 
         // It must be the hash of *this* executable, not an arbitrary constant.
-        let path = std::env::current_exe().expect("current_exe");
-        let bytes = std::fs::read(path).expect("read self");
+        // A second build can replace the test executable while the tests
+        // run. On Linux the pathname may even name a different file.
+        #[cfg(target_os = "linux")]
+        let bytes = std::fs::read("/proc/self/exe").expect("read self");
+        #[cfg(not(target_os = "linux"))]
+        let bytes =
+            std::fs::read(std::env::current_exe().expect("current_exe")).expect("read self");
         assert_eq!(
             hash,
             format!("sha256:{}", hex::encode(Sha256::digest(&bytes)))
@@ -1468,6 +1576,26 @@ mod tests {
             .remove("agent_build_hash");
         let restored: BundleMeta = serde_json::from_value(value).expect("older bundle must parse");
         assert_eq!(restored.agent_build_hash, None);
+        assert_eq!(restored.reported_executable_hash(), None);
+    }
+
+    #[test]
+    fn malformed_or_unprefixed_claims_are_preserved_but_never_displayed() {
+        let mut meta = BundleMeta::new("0.1.0-test");
+        for value in [
+            "0".repeat(64),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}", "g".repeat(64)),
+            format!("sha256:{}", "0".repeat(63)),
+            format!("sha256:{}\n", "a".repeat(64)),
+        ] {
+            meta.agent_build_hash = Some(value.clone());
+            assert_eq!(meta.reported_executable_hash(), None);
+            assert_eq!(
+                serde_json::to_value(&meta).unwrap()["agent_build_hash"],
+                value
+            );
+        }
     }
 
     #[test]
@@ -1853,6 +1981,17 @@ mod tests {
                     b.canonical_document(Document::FullBundle).unwrap(),
                     canonical_json(&b).unwrap()
                 );
+                if b.environment.has_private_mount_data() {
+                    assert!(!signed);
+                    assert!(b.redacted_json().unwrap().is_none());
+                } else {
+                    let previous = serde_json::to_vec(&serde_json::to_value(&b).unwrap()).unwrap();
+                    assert_eq!(b.redacted_json().unwrap(), Some(previous));
+                }
+                let expected = darcbench_inventory::redact::with_legacy_mounts(|| {
+                    crate::canonical::canonical_digest(&b).unwrap()
+                });
+                assert_eq!(b.digest().unwrap(), expected);
                 if let Some(sig) = &b.signature {
                     assert_eq!(&key.sign(&original).unwrap(), sig);
                     crate::signing::verify(&original, sig).unwrap();
@@ -1920,6 +2059,64 @@ mod tests {
     }
 
     #[test]
+    fn historical_service_output_can_be_verified_but_not_reexported() {
+        let mut bundle = sample_bundle();
+        let key = AgentKey::generate().unwrap();
+        let error = "precondition not met: the container started and then exited with status exited (0) after 1s, so nothing was measured. It said: private-marker";
+        bundle.modules.push(
+            serde_json::from_value(serde_json::json!({
+                "module": {"id": "database.cache", "version": "2.2.0"},
+                "status": "failed", "duration_ms": 1,
+                "started_at": bundle.run.started_at, "finished_at": bundle.run.finished_at,
+                "metrics": [], "error": error
+            }))
+            .unwrap(),
+        );
+        bundle.sign(&key).unwrap();
+        let digest = bundle.digest().unwrap();
+        assert!(bundle.has_private_diagnostic());
+        assert!(bundle.redacted_json().unwrap().is_none());
+        assert_eq!(bundle.modules[0].error.as_deref(), Some(error));
+        assert_eq!(bundle.digest().unwrap(), digest);
+        bundle.verify_signature().unwrap();
+        bundle.modules[0].error = Some("engine version query failed with exit code 1".into());
+        assert!(!bundle.has_private_diagnostic());
+        assert!(bundle.verify_signature().is_err());
+    }
+
+    #[test]
+    fn recognises_historical_failure_templates_inside_cleanup_errors() {
+        for (module, message) in [
+            ("database.oltp", "so nothing was measured. It said: private-marker"),
+            ("database.cache", "docker is installed but its daemon did not answer: private-marker"),
+            ("deployment.container", "docker failed to start the container: private-marker"),
+            ("wordpress.site", "the fixture was not imported, so the site is not the one this module measures: private-marker"),
+            ("wordpress.site", "2 and 5, or reported checksum private-marker against abc"),
+        ] {
+            let wrapped = format!("workload failed: {message}. Cleanup was not confirmed.");
+            assert!(legacy_container_diagnostic(module, &wrapped));
+            assert!(!legacy_container_diagnostic("cpu.mixed", &wrapped));
+        }
+        let preload = format!(
+            "docker failed to start the container: preload wordpress@sha256:{} on the local runtime before running this module. Automatic downloads are disabled",
+            "a".repeat(64)
+        );
+        for unsafe_name in ["private-marker", "wordpress/private", "wordpress extra"] {
+            assert!(legacy_container_diagnostic(
+                "wordpress.site",
+                &preload.replace("wordpress", unsafe_name)
+            ));
+        }
+        for safe in [
+            preload.as_str(),
+            "docker could not launch the container. detached launch failed with exit code 125",
+            "WP-CLI did not return a unique valid fixture receipt.",
+        ] {
+            assert!(!legacy_container_diagnostic("wordpress.site", safe));
+        }
+    }
+
+    #[test]
     fn an_unsigned_bundle_fails_verification() {
         assert!(sample_bundle().verify_signature().is_err());
     }
@@ -1945,6 +2142,11 @@ mod tests {
                 network_backed: true,
             });
         assert!(bundle.environment.has_private_mount_data());
+        assert!(
+            with_policy(RedactionPolicy::Reveal, || bundle.redacted_json())
+                .unwrap()
+                .is_none()
+        );
         with_legacy_mounts(|| bundle.sign(&key)).expect("sign");
         assert!(!bundle.environment.has_private_mount_data());
         let safe = serde_json::to_string(&bundle).expect("serialize");
@@ -1955,6 +2157,12 @@ mod tests {
         );
         with_policy(RedactionPolicy::Reveal, || {
             assert_eq!(serde_json::to_string(&bundle).expect("local"), safe);
+            let json = bundle.redacted_json().unwrap().unwrap();
+            assert!(!std::str::from_utf8(&json).unwrap().contains("alice"));
+            Bundle::from_json(&json)
+                .unwrap()
+                .verify_signature()
+                .unwrap();
             bundle.verify_signature().expect("verify");
         });
         let mut reloaded: Bundle = serde_json::from_str(&safe).expect("read");

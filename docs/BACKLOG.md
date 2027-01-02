@@ -25,9 +25,10 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       measured. Verified on real runs: jitter CV 0.80 then 0.90, and
       `network.transfer` is no longer a verdict reason.
 
-- [ ] **Per-category stability**, replacing the single median-CV multiplier. The
-      current model can under-weight one very unstable subsystem inside an
-      otherwise steady run.
+- [x] Report variation by category, including the peak series in
+      earlier and partial cycles. See [the reading guide](READING-A-REPORT.md).
+- [ ] Evaluate a per-category stability multiplier on a physical corpus.
+      A single median can hide one highly variable subsystem.
 - [ ] **Validate category weights against real application benchmarks.** They are
       currently reasoned, not fitted. Any change is a scoring major bump.
 - [ ] **Fit `cv_ceiling` and `weak_link_cap_factor` to a real corpus.** Both are
@@ -37,6 +38,9 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       initial dispersion alongside the final statistics.
 - [ ] Validate the sampling policy on repeated physical hosts. Extending
       I/O workloads would require separate disk, traffic and runtime budgets.
+      [Adjacent cycle windows](experiments/2027-01-02-cycle-windows.md)
+      test sensitivity within a single CPU or RAM recording. Independent
+      runs on multiple physical hosts are still needed.
 - [ ] Validate alternate working-set rules against measured cache and
       NUMA topology. The current memory plan already records eligible
       cache domains and flags limited coverage. Check both the serial
@@ -117,11 +121,11 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       positional, so an invisible row shifts it and `--keep-last 2` would keep
       one; deleting a benchmark result has no undo, and the index rebuilds from
       the bundles on the next start.
-- [ ] Resource limits on child processes for the runtime modules. `rlimits` need
-      `Command::pre_exec`, which is `unsafe`, and the workspace forbids it - so
-      `php.runtime` bounds its children by wall clock only. A PHP whose
-      `memory_limit` is `-1` can still be asked for more memory than the machine
-      has. Needs a vetted wrapper crate or the privileged helper below.
+- [ ] Hard limits for the entire process group of interpreter workloads.
+      [RSS supervision](adr/0013-executing-a-discovered-runtime.md) now
+      stops the group on observed excess in the direct PHP or Node child.
+      Short spikes and descendants remain a risk. Evaluate delegated
+      cgroups with cleanup and compatibility tests on restricted hosts.
 - [x] ~~The Web category's basket differs depending on whether PHP is installed:
       `php.runtime` roughly doubles the metric weight in it, and contributes
       nothing on a machine without PHP.~~ `CategoryOutcome` now publishes
@@ -156,24 +160,23 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 - [ ] Optional fio adapter for `storage.mixed`, as a cross-check against the
       native implementation and as a route to io_uring queue depths. See the
       Phase 2 note in [ROADMAP.md](ROADMAP.md) for why native came first.
-- [ ] **Keep `database.oltp` results when its tmpfs fills.** PostgreSQL data
-      and WAL share a 512 MiB tmpfs. By estimate, not measurement, the scale 10
-      dataset takes about 324 MiB and default settings can retain about
-      528 MiB of WAL before a size-triggered checkpoint. A host sustaining
-      roughly 14,000 read-write transactions per second for the 20 s phase
-      could run out of space. `run_phase` then returns an error and the whole
-      module is lost, including the `read.tps` already measured.
-      Reproduce it on a fast host with a container runtime first. Then choose
-      between a larger tmpfs, which raises the declared memory budget, and a
-      lower `max_wal_size`, which changes the measured work and needs a major
-      version. Separately, stop at the first failed phase, keep the earlier
-      metrics and withhold the rest with a warning that carries the first
-      error line. Never measure later phases on a server that has just
-      recovered from a crash.
-- [ ] The last calibration probe of `storage.mixed` can be cut to a few
-      operations when it meets the write limit. The repetition length is then
-      extrapolated from a very short interval. Set a minimum probe size with
-      the next change that already needs a new workload version.
+- [x] **Keep evidence when pgbench stops.** Completed phase summaries survive
+      as unscored observations. Reports can identify the stage, exit status
+      and an explicit out-of-space diagnostic without copying server output.
+      See the [isolated interruption test](experiments/2026-12-30-pgbench-interruption.md).
+- [ ] **Measure natural WAL pressure on a fast host.** Data and WAL share a
+      512 MiB tmpfs. Record free space, WAL growth and checkpoint timing
+      during an unmodified run under the existing memory limit. Injected
+      pressure cannot establish a throughput threshold. A larger tmpfs
+      affects the declared budget and a different checkpoint policy would
+      require a new workload version. Keep both fixed pending measurements.
+- [x] **Avoid extrapolating from a tiny final storage probe.** Version
+      4.0.0 reserves three equal probes per step. Stop before the remaining
+      phase allowance would prevent doubling the previous probe size.
+      [Replay the recorded decisions](experiments/2026-12-30-storage-calibration.md).
+- [ ] Characterize the frequency and wall-time cost of the QD1 floor on
+      rotational, flash and remote storage. Include short projections and
+      incomplete runs. Keep the first attempts in the analysis.
 - [ ] `storage.mixed` reaches queue depth with one thread per outstanding
       operation. `io_uring` would be cheaper and would let depths above ~32 be
       measured without the scheduler dominating, but needs either `unsafe` or a
@@ -183,8 +186,8 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 
 - [x] ~~SQLite run index replacing the directory scan; retention and pruning.~~
       Bundles remain the source of truth; the index is rebuilt from them at
-      startup by `reconcile`. **Still open:** pagination for the run list, which
-      is bounded at 200 rows today, and the fleet-scale queries Phase 7 wants.
+      startup by `reconcile`. The [saved view](API.md) pages by exact finish
+      time and run ID. Fleet-scale queries remain open for Phase 7.
 - [x] ~~**A fresh `serve` lists runs it cannot open.**~~ `get_run`, `get_bundle`,
       `get_report` and `stream_events` resolved only through `RunManager::get`,
       which searches the in-memory `runs` vector - populated solely by runs
@@ -199,7 +202,9 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       it parses strictly, so an undecodable record is reported as
       `event_log_unreadable` rather than silently shortening the replay.
       `cancel` answers `run_finished`, whichever process ran it.
-- [ ] `darcbench status` / `cancel` against a *running* agent over a Unix socket.
+- [x] [Control a CLI run](OPERATIONS.md#control-from-a-second-terminal)
+      with `status --live` and `cancel RUN_ID` over an opt-in Linux Unix
+      socket. Dashboard runs keep their authenticated HTTP controls.
 - [x] Interrupted runs are named by `status` and at `serve` startup, with
       the stage reached and the paths left behind. A run in progress in
       another process is never mistaken for one.
@@ -208,19 +213,17 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       Runtime checks still apply when the actual workload starts.
 - [ ] Privileged helper separated from the unprivileged HTTP process, for the
       Phase 2+ modules that need capabilities.
-- [ ] Shell completions.
+- [x] [Shell completion](OPERATIONS.md#shell-completion) generated from the
+      command parser and compiled module registry.
 - [ ] Plan a compatibility window for removing legacy query credentials
       from the [read API](API.md). The current dashboard uses a fragment
       for generated tokens, sends a bearer header to open a session and
       uses a read-only cookie for EventSource. Legacy query credentials
       can still reach proxy access logs.
-- [ ] `EventRecord::append` encodes every event twice and allocates a
-      `serde_json::Value` tree for the second: once with `to_vec` for the NDJSON
-      log, then again through `canonical_json`, which goes via `to_value` before
-      re-serialising. An endurance run emits thousands of events, and this
-      module's own doc comment argues that the observer's cost is charged to the
-      measurement. A canonical serialiser that writes straight to the hasher
-      would remove the intermediate tree and one of the two encodings.
+- [x] Reuse the encoded values of ordinary events for the canonical
+      digest. The log preserves transport order and the old encoder
+      handles oversized or unusual objects. The independent reader
+      checks every event, including fields it does not recognise.
 - [ ] Evaluate streaming `EventRecord::ndjson` to private storage during a
       run. Preflight budgets for the retained record and the manager bounds
       resident completed runs. A streaming design must preserve order,
@@ -244,34 +247,50 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       does not carry it; publishing it on the event would remove the
       duplication.
 - [x] ~~Run-to-run comparison view~~ — over `darcbench compare` and
-      `GET /api/v1/runs/{a}/compare/{b}`. **Still open:** *server-to-server*
-      comparison, which needs a second machine's bundle to be importable, and
-      pagination of the run list, bounded at 200 rows today.
-- [ ] Raw metric explorer with per-repetition drill-down.
-- [ ] Consider an additional local print view. Private history already
-      provides an offline comparator and printable score sheet.
+      `GET /api/v1/runs/{a}/compare/{b}`. The local picker can compare
+      across pages. [Server-to-server review](READING-A-REPORT.md#compare-copied-recordings)
+      works from the terminal with two verified recordings. Import into
+      the dashboard remains open.
+- [x] [Inspect individual repetitions](DATA-MODEL.md#individual-repetitions)
+      by cycle in a saved recording or from the terminal. Recheck each
+      series against the signed recording on demand.
+- [x] [Print a checked score sheet](READING-A-REPORT.md#print-a-score-sheet)
+      from the local dashboard or the terminal without a history service.
 - [ ] Settings: telemetry rate, theme, redaction preference.
-- [ ] Automated Playwright tests in CI; today browser verification is manual.
+- [x] [Playwright in CI](TEST-STRATEGY.md#running) checks the embedded
+      recording view, session boundary and selected series on the GNU
+      end-to-end job at mobile and desktop widths.
 
 ## Testing
 
-- [ ] Extend end-to-end failure coverage across low space, missing
-      prerequisites, occupied ports, failed container or database startup,
-      invalid WordPress provisioning and unavailable network services.
-      Include post-failure cleanup and retention of partial evidence.
+- [x] Exercise [limited free space and inodes](experiments/2026-12-30-publication.md)
+      in a disposable guest, including exhaustion after measurement starts.
+- [x] Exercise [offline network and missing runtime prerequisites](experiments/2026-12-30-network-readiness.md)
+      with both ordinary and strict admission, as root and an ordinary user.
+- [x] Exercise bound and listening ports in [the packaged CLI tests](../scripts/e2e.sh).
+      Check both the incumbent and the absence of new agent state.
+      The [service failure trials](experiments/2026-12-30-container-diagnostics.md)
+      cover failed cache and database startup, invalid WordPress
+      provisioning, cleanup and retention of partial evidence.
 - [x] ~~`scripts/e2e.sh` never fetches a per-run endpoint for a run it did not
       start inside the serving process~~ - which is why the `serve` defect above
       survived 45 green checks. It now asserts that `serve` returns the summary,
       bundle and report of a run made by an earlier process, that the replayed
       event stream matches `events.ndjson` line for line and ends on
       `run.completed`, and that cancelling a finished run is still refused.
-- [ ] Root vs non-root test matrix.
+- [x] Extend root and ordinary-user coverage to
+      [live interpreter admission and memory failures](experiments/2026-12-30-runtime-memory.md)
+      during description, calibration, measurement and cold starts.
 - [x] Add a native arm64 CI job for the Linux candidate archive.
 - [x] Slow-SSE-client test with a consumer that stops reading.
 - [x] Tampered bundles. Rather than stored fixtures, a test edits every
       kind of value in the published corpus and requires each edit to be
-      rejected. `DARCBENCH_HOSTILE_STRIDE=1` tries all 146,517.
-- [ ] Coverage measurement (`cargo-llvm-cov`).
+      rejected. The sorted corpus makes every 97th selection reproducible.
+      `DARCBENCH_HOSTILE_STRIDE=1` selects all 146,517 candidates. In the
+      six-file corpus, 144,931 change an input and 1,586 have no effect.
+      Run with `-- --nocapture` to see both counts.
+- [x] [Measure Rust unit coverage](TEST-STRATEGY.md#rust-unit-coverage)
+      with the pinned toolchain. Keep full workload checks separate.
 - [ ] Collect [repeated CPU and memory measurements](FIELD-STUDY.md)
       from at least five distinct physical machines, separating the
       diverse survey from the reference calibration.
@@ -291,8 +310,10 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 - [ ] Repeatable, dated scraping process for plan metadata.
 - [ ] Decide whether the Phase 4 OLTP workload is TPC-C-derived at all; if so,
       apply the HammerDB naming discipline in full.
-- [ ] Review published academic work on benchmark reproducibility for the
-      calibration procedure.
+- [x] Review published academic work on benchmark reproducibility for the
+      calibration procedure. The [design review](experiments/2027-01-02-reference-design.md)
+      distinguishes repeated runs, hosts and providers. The screen reports
+      sensitivity to provider grouping. Physical calibration remains open.
 
 ## Documentation
 
@@ -342,18 +363,13 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
       on hosts without `cpufreq`, re-read all of `/proc/cpuinfo` — whose cost
       the kernel scales with core count~~ — both sources resolved once; per-tick
       cost down ~40%.
-- [x] ~~`RunManager::runs` grows without bound: every run this agent has executed
-      keeps its bundle, replay buffer and telemetry series in memory for the
-      lifetime of the process.~~ Unblocked by the per-run endpoints gaining a
-      disk fallback: a finished run is now fully answerable from its run
-      directory, so the registry can shed it. `evict_replayable` keeps the
-      newest eight and drops the rest, under two rules that make it safe rather
-      than merely cheap - never a run in flight, and never a run whose bundle is
-      not on disk, since a failure that wrote no bundle has nothing to fall back
-      to and is exactly the run an operator most wants the detail of.
-- [ ] `ReferenceProfile::get` formats a `"<module>/<metric>"` key per lookup.
-      Negligible at the current metric count; revisit if a profile ever carries
-      hundreds of anchors.
+- [x] Bound the cache of published runs by count and by bundle size.
+      [History](API.md) describes the disk fallback, exceptions for
+      warnings and unavailable indexes and the separate lifetime of
+      active runs and unpublished failures.
+- [x] Avoid formatting an owned reference key for each shipped metric.
+      Long custom keys remain supported. The [score comparison](experiments/2026-12-30-sustained-scoring.md)
+      also covers complete-cycle selection and retention windows.
 - [ ] `memory.bandwidth` builds its permutation with two full-size arrays (the
       visit order, then the next-pointers). Peak construction memory is twice
       the chase working set, which the 3-buffer budget already covers, but a

@@ -320,6 +320,18 @@ td.alert {
  * rule below and the table still reads correctly - which is the test.
  */
 
+.executable-digest {
+  overflow-wrap: anywhere;
+}
+
+.executable-digest summary {
+  cursor: pointer;
+}
+
+.executable-digest code {
+  user-select: all;
+}
+
 .delta {
   display: inline-flex;
   gap: 0.45rem;
@@ -349,6 +361,39 @@ td.alert {
 
 .delta-flat .delta-value {
   color: var(--dim);
+}
+
+.drift-list {
+  margin: 0.75rem 0 0;
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.drift-list > div {
+  display: grid;
+  grid-template-columns: 2.5fr 1fr 1fr 1.15fr;
+  gap: 0.5rem 1rem;
+  align-items: center;
+  padding: 0.5rem 0;
+  border-top: 1px solid var(--line);
+}
+
+.drift-list dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.drift-list dt span,
+.drift-list dd:not(.drift-change) span {
+  display: block;
+  font-size: 0.75rem;
+  color: var(--dim);
+}
+
+.drift-change .delta {
+  flex-wrap: wrap;
+  row-gap: 0;
 }
 
 /* Applied to `.tile-value` on the total-change tile, where the sign and the
@@ -399,6 +444,91 @@ td.alert {
   font-size: 0.7rem;
   letter-spacing: 0.12em;
   text-transform: uppercase;
+}
+
+.controls select {
+  max-width: 100%;
+}
+
+.timeline {
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.residual-peaks {
+  margin-top: 1rem;
+  border-top: 1px solid var(--line);
+  padding-top: 1rem;
+}
+
+.residual-peaks input {
+  width: 7rem;
+  max-width: 100%;
+  padding: 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: inherit;
+  color: var(--fg);
+  background: var(--panel-2);
+}
+
+.timeline-fit {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.timeline-chart {
+  position: relative;
+  margin-bottom: 0.8rem;
+}
+
+.timeline-cursor {
+  position: absolute;
+  top: calc(100% + 2px);
+  border-right: 0.34rem solid transparent;
+  border-left: 0.34rem solid transparent;
+  border-bottom: 0.4rem solid var(--fg);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.timeline svg {
+  display: block;
+  width: 100%;
+  height: 9rem;
+  background: linear-gradient(transparent calc(50% - 0.5px), var(--line) 50%, transparent calc(50% + 0.5px)),
+    var(--panel-2);
+  cursor: pointer;
+}
+
+.timeline svg g:hover rect:first-of-type {
+  stroke: var(--fg);
+  stroke-width: 2;
+}
+
+.timeline-scale {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.3rem 1rem;
+  margin: 0.3rem 0 0.7rem;
+  font-size: 0.8rem;
+  color: var(--dim);
+}
+
+.timeline .controls {
+  font-size: 0.86rem;
+}
+
+@media (max-width: 665px) {
+  .timeline-key span:nth-child(2) {
+    order: 1;
+    width: 100%;
+  }
 }
 
 button,
@@ -476,9 +606,22 @@ progress {
   border-color: var(--bad);
 }
 
+.recording-id {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.75rem;
+}
+
+.recording-id code {
+  min-width: 0;
+  font-size: clamp(0.66rem, 3.2vw, 0.86rem);
+}
+
 .artifacts {
   margin: 0.75rem 0 0;
   font-size: 0.85rem;
+  overflow-wrap: anywhere;
 }
 
 /* --- risk / findings ------------------------------------------------------ */
@@ -550,8 +693,423 @@ progress {
 
 /* --- tables ---------------------------------------------------------------- */
 
+.cycle-browser {
+  margin-top: 0.75rem;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.cycle-browser input {
+  flex: 1 1 8rem;
+  accent-color: var(--cyan);
+}
+
 .table-scroll {
   overflow-x: auto;
+}
+
+.sample-trigger {
+  padding: 0.15rem;
+  background: transparent;
+  border-color: transparent;
+  text-decoration: underline dotted var(--cyan);
+  text-underline-offset: 0.24em;
+}
+
+.saved-score {
+  margin-top: 1rem;
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+
+.saved-score > button {
+  color: var(--cyan);
+  min-height: 2.75rem;
+}
+
+.saved-score p {
+  margin-block: 0.65rem;
+}
+
+.score-notice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem 1rem;
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.score-caution {
+  border-inline-start: 3px solid var(--warn);
+  padding-inline-start: 0.7rem;
+}
+
+.score-stages {
+  padding: 0;
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr));
+  gap: 1px;
+  background: var(--line);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.score-stages li {
+  color: var(--dim);
+  padding: 0.85rem 1rem;
+  background: var(--panel-2);
+  font-size: 0.8rem;
+}
+
+.score-stages strong {
+  display: block;
+  margin-top: 0.3rem;
+  color: var(--fg);
+  font: 600 1.2rem/1.2 ui-monospace, monospace;
+}
+
+.score-stages li:last-child strong {
+  color: var(--cyan);
+}
+
+.saved-score summary {
+  border-top: 1px solid var(--line);
+  padding: 0.88rem 0;
+  cursor: pointer;
+}
+
+.saved-score summary:hover {
+  color: var(--cyan);
+}
+
+.score-bar {
+  width: calc(100% - 1.6rem);
+  display: inline-grid;
+  vertical-align: middle;
+  align-items: center;
+  gap: 0.55rem 1rem;
+  grid-template-columns: 8rem 7rem 1fr 9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.score-bar strong,
+.score-bar span:last-child {
+  text-align: right;
+}
+
+.score-bar > span:nth-child(3) {
+  height: 0.45rem;
+  border-radius: 0.45rem;
+  background: var(--line);
+}
+
+.score-bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--cyan);
+}
+
+.score-bar span:last-child,
+.score-direction {
+  font-size: 0.8rem;
+  color: var(--dim);
+}
+
+.score-direction {
+  display: block;
+  padding: 0.15rem;
+  font-weight: 400;
+}
+
+.score-group .sample-trigger {
+  min-height: 2rem;
+  max-width: 100%;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.score-group .diagnostic-table {
+  margin-bottom: 1rem;
+}
+
+.score-applications dl {
+  display: grid;
+  gap: 1rem;
+}
+
+.score-applications dt {
+  font-weight: 600;
+  margin-bottom: 0.3rem;
+}
+
+.score-applications dd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.32rem 1.2rem;
+  margin: 0;
+  color: var(--dim);
+}
+
+.score-applications code {
+  color: var(--fg);
+}
+
+@media (min-width: 951px) {
+  .score-group table {
+    table-layout: fixed;
+  }
+
+  .score-group :is(th, td) {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .score-group thead th:first-child {
+    width: 29%;
+  }
+
+  .score-group thead th:nth-child(2),
+  .score-group thead th:nth-child(3) {
+    width: 15%;
+  }
+}
+
+@media (max-width: 720px) {
+  .score-bar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 0.5rem;
+  }
+
+  .score-group .sample-trigger {
+    min-height: 2.75rem;
+  }
+
+  .score-group .diagnostic-table tbody tr {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 450px) {
+  .score-stages li {
+    display: flex;
+    gap: 0.5rem;
+    justify-content: space-between;
+    align-items: center;
+    padding: 0.75rem;
+  }
+
+  .score-stages strong {
+    font-size: 1rem;
+    margin: 0;
+  }
+}
+
+.variation .sample-trigger {
+  max-width: 100%;
+  min-height: 1.6rem;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: inherit;
+}
+
+@media (max-width: 950px) {
+  .variation .diagnostic-table tbody tr {
+    grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(0, 2.4fr);
+  }
+}
+
+@media (max-width: 700px) {
+  .variation .diagnostic-table tbody tr {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 480px) {
+  .variation > p:first-of-type {
+    font-size: 0.9rem;
+  }
+
+  .variation .diagnostic-table tbody tr {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .variation .diagnostic-table td:nth-child(2),
+  .variation .diagnostic-table td:last-child {
+    grid-column: 1 / -1;
+  }
+
+  .variation .diagnostic-table td:nth-child(2) .diagnostic-field {
+    display: inline;
+    margin-right: 0.5rem;
+  }
+}
+
+.variation .sample-flag {
+  display: block;
+  font-size: 0.8rem;
+}
+
+.samples-dialog {
+  width: min(54rem, calc(100% - 1.5rem));
+  max-width: none;
+  max-height: 88dvh;
+  margin: auto;
+  padding: 0 clamp(0.85rem, 3vw, 1.6rem) 1.2rem;
+  color: var(--fg);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+
+.samples-dialog::backdrop {
+  background: rgb(3 6 14 / 78%);
+}
+
+.samples-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--panel);
+  padding-block: 0.85rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.samples-head h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.sample-median strong {
+  color: var(--cyan);
+  font-size: 1.15em;
+  font-variant-numeric: tabular-nums;
+}
+
+.sample-values :is(th, td) {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.sample-flag {
+  color: var(--warn);
+}
+
+.sample-help {
+  margin-bottom: 0.65rem;
+}
+
+.sample-help summary {
+  font-size: 0.85rem;
+  color: var(--cyan);
+  cursor: pointer;
+}
+.sample-track {
+  position: relative;
+  display: block;
+  height: 0.35rem;
+  margin-block: 0.35rem 0.1rem;
+  background: var(--line);
+}
+
+.sample-track span {
+  display: block;
+  height: 100%;
+  background: var(--dim);
+}
+
+.measured .sample-track span {
+  background: var(--cyan);
+}
+
+.sample-track i {
+  position: absolute;
+  inset-block: -0.16rem;
+  border-left: 2px solid var(--fg);
+  box-shadow: 0 0 0 1px var(--panel);
+  transform: translateX(-1px);
+}
+
+.web-capacity,
+.phase-timing {
+  border-block-start: 1px solid var(--line);
+  padding: 0.65rem 0;
+}
+
+.web-capacity summary,
+.phase-timing summary {
+  cursor: pointer;
+  color: var(--cyan);
+  font-size: 0.9rem;
+}
+
+.diagnostic-table th[scope="row"] {
+  font: inherit;
+  color: inherit;
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+/* Uppercasing the micro sign turns µs into ΜS. Preserve unit casing. */
+.diagnostic-table th[scope="col"] {
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: 0.75rem;
+}
+
+.diagnostic-field {
+  display: none;
+}
+
+@media (max-width: 950px) {
+  .diagnostic-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .diagnostic-table table,
+  .diagnostic-table tbody {
+    display: block;
+  }
+
+  .diagnostic-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 7rem), 1fr));
+    gap: 0.5rem;
+    padding: 0.85rem 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .diagnostic-table th[scope="row"] {
+    grid-column: 1 / -1;
+    font-weight: 650;
+  }
+
+  .diagnostic-table tbody :is(th, td) {
+    text-align: left;
+    padding: 0;
+    border: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .diagnostic-field {
+    display: block;
+    color: var(--dim);
+    font-size: 0.75rem;
+  }
 }
 
 table {
@@ -592,7 +1150,7 @@ th {
 .kv {
   display: grid;
   gap: 0.5rem 1.5rem;
-  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr));
   margin: 0;
 }
 
@@ -605,6 +1163,29 @@ th {
 
 .kv dd {
   margin: 0.1rem 0 0;
+  overflow-wrap: anywhere;
+}
+
+.interrupted > div {
+  margin-top: 0.85rem;
+  border-top: 1px solid var(--line);
+  padding-top: 0.85rem;
+  overflow-wrap: anywhere;
+  font-size: 0.88rem;
+}
+
+.interrupted h3 {
+  margin: 0 0 0.55rem;
+  color: #ffdca8;
+  font-size: 0.9rem;
+}
+
+.interrupted > div p {
+  margin: 0;
+}
+
+.interrupted p + dl {
+  margin-top: 0.85rem;
 }
 
 /* --- log --------------------------------------------------------------------- */
@@ -659,9 +1240,29 @@ th {
   .radar-layout {
     grid-template-columns: 1fr;
   }
+
+  .drift-list > div {
+    grid-template-columns: repeat(3, 1fr);
+    column-gap: 0.45rem;
+  }
+
+  .drift-list dt {
+    grid-column: 1 / -1;
+  }
+
+  .drift-list dd:not(.drift-change) {
+    text-align: left;
+  }
+
+  .drift-change .delta {
+    display: grid;
+  }
 }
 
 @media (max-width: 640px) {
+  .cycle-browser input {
+    flex-basis: 100%;
+  }
   .shell {
     padding: 1.25rem 0.9rem 3rem;
   }
@@ -671,6 +1272,9 @@ th {
   th,
   td {
     white-space: normal;
+  }
+  .raw-measurements :is(th, td) {
+    white-space: nowrap;
   }
 }
 

@@ -1,7 +1,7 @@
 {
   "schema": "darcbench.module/1",
   "id": "php.runtime",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "title": "PHP runtime",
   "purpose": "Measure how fast this machine runs PHP: JSON, arrays, templating, hashing and interpreter start-up, against the interpreter the operator installed, with its version, SAPI and OPcache state disclosed.",
   "category": "web",
@@ -28,7 +28,8 @@
     "safe_path_check": "The resolved binary and every ancestor directory must be owned by uid 0 and must not be group- or world-writable. Checking only the file is the classic mistake: whoever can write the directory can replace what is in it. A path that fails is skipped and the reason is reported to the operator, because a binary a non-root user can replace is a privilege-escalation path independently of this benchmark.",
     "environment": "Cleared, not filtered. PHP reads PHP_INI_SCAN_DIR and Node reads NODE_OPTIONS; both turn an environment variable into code execution, and a filter is a list of the ones somebody thought of. The working directory is set to / so nothing can reach a relative path.",
     "script": "Created O_EXCL|O_NOFOLLOW with its mode set at creation, in a scratch directory that is refused if anyone but its owner can write it. A root interpreter pointed at somebody else's script is root code execution just as surely as somebody else's interpreter is.",
-    "not_implemented": "Resource limits on the child. Setting rlimits needs Command::pre_exec, which is unsafe, and unsafe_code = \"forbid\" is workspace-wide - so the child is bounded by wall clock only. Recorded in docs/BACKLOG.md rather than left implied.",
+    "resident_watch": "Checks the direct interpreter every 50 ms while waiting. Observed RSS above 128 MiB stops the process group. Records available and missed observations. Short spikes and descendants can escape observation.",
+    "not_implemented": "Hard per-process or group memory limits. See docs/BACKLOG.md.",
     "timeout_s": 120,
     "note": "The adversary is a2, a local unprivileged user - not the operator, who controls the machine anyway. Shared and reseller hosting is the common case in this market and the agent is frequently run as root."
   },

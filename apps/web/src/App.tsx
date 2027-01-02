@@ -10,7 +10,9 @@ import {
   Telemetry,
 } from './components';
 import { RunComparisonPanel } from './comparison';
+import { CycleDriftPanel } from './cycleDrift';
 import { CategoryBalancePanel } from './radar';
+import { Recording } from './recording';
 import type { AgentMeta, Inventory, MemoryCapacity, PreflightCompleted, ProfileInfo } from './types';
 import { useRunStream } from './useRunStream';
 
@@ -40,6 +42,11 @@ function memoryLimit(capacity?: MemoryCapacity): string {
 }
 
 export default function App() {
+  const runId = new URLSearchParams(window.location.hash.slice(1)).get('recording');
+  return runId === null ? <Dashboard /> : <Recording key={runId} runId={runId} />;
+}
+
+function Dashboard() {
   const [phase, setPhase] = useState<Phase>('connecting');
   const [error, setError] = useState<string | null>(null);
   const [meta, setMeta] = useState<AgentMeta | null>(null);
@@ -51,8 +58,9 @@ export default function App() {
   const [preview, setPreview] = useState<PreflightCompleted | null>(null);
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [unsaved, setUnsaved] = useState<string[]>([]);
 
-  const { view, metrics, connect } = useRunStream();
+  const { view, metrics, cycleWindow, connect } = useRunStream();
 
   useEffect(() => {
     let cancelled = false;
@@ -66,18 +74,19 @@ export default function App() {
           // otherwise a failed exchange would leave no way back in.
           scrubUrl();
         }
-        const [agentMeta, profileList, inv, runs] = await Promise.all([
+        const [agentMeta, profileList, inv, overview] = await Promise.all([
           api.meta(),
           api.profiles(),
           api.inventory(),
-          api.runs(),
+          api.liveOverview(),
         ]);
         if (cancelled) return;
         setMeta(agentMeta);
         setProfiles(profileList);
         setInventory(inv.inventory);
         setCapacity(inv.memory_capacity);
-        const active = runs.find((run) => ['created', 'preflight', 'running', 'finalizing'].includes(run.state));
+        setUnsaved(overview.unsaved);
+        const active = overview.runs.find((run) => ['created', 'preflight', 'running', 'finalizing'].includes(run.state));
         const firstAvailable = profileList.find((p) => p.available);
         setCanControl(Boolean(token));
         if (active) connect(active.run_id);
@@ -102,6 +111,18 @@ export default function App() {
   }, [connect]);
 
   const running = ['created', 'preflight', 'running', 'finalizing'].includes(view.state);
+
+  // A failed measurement may still be saved. Only the agent knows which
+  // signed bundles will disappear on shutdown.
+  useEffect(() => {
+    if (view.state !== 'failed') return;
+    let stale = false;
+    api.liveOverview().then(
+      overview => { if (!stale) setUnsaved(overview.unsaved); },
+      () => { if (!stale) setError('Could not check for unsaved results. Reload before stopping the agent.'); },
+    );
+    return () => { stale = true; };
+  }, [view.state, view.runId]);
 
   // Joining a live run can select a plan the picker never offers, such as
   // `custom`. Once it ends, a select showing one profile while the state holds
@@ -182,6 +203,18 @@ export default function App() {
 
       {meta && !meta.scoring_calibrated && <CalibrationBanner model={meta.scoring_model} />}
 
+      {unsaved.length > 0 && (
+        <section className="banner" role="alert" aria-label="Unsaved results">
+          <strong>Results in memory only.</strong> The agent could not save these failed runs.
+          {' '}Download the diagnostic JSON before stopping the agent. The full event log is unavailable.
+          {running ? <p>Downloads resume after the current run.</p> : unsaved.map(id => (
+            <p className="artifacts" key={id}>
+              <a href={api.bundleUrl(id)} download={`${id}.json`}>Download JSON · {id}</a>
+            </p>
+          ))}
+        </section>
+      )}
+
       {error && (
         <div className="banner banner-error" role="alert">
           {error}
@@ -251,6 +284,17 @@ export default function App() {
           {inventory.software.production_signals.length > 0 && (
             <p className="muted">
               Production signals include {inventory.software.production_signals.join(', ')}.
+            </p>
+          )}
+          {inventory.storage?.md_raid && (
+            <p className="muted">
+              Linux software RAID at inventory time · {inventory.storage.md_raid.arrays} visible
+              {' · '}{inventory.storage.md_raid.checking} checking
+              {' · '}{inventory.storage.md_raid.rebuilding} synchronising or repairing
+              {' · '}{inventory.storage.md_raid.degraded} degraded
+              {' · '}{inventory.storage.md_raid.unknown} with incomplete coverage
+              {inventory.storage.md_raid.mismatch_reports
+                ? ` · ${inventory.storage.md_raid.mismatch_reports} with reported mismatches` : ''}
             </p>
           )}
         </section>
@@ -337,7 +381,7 @@ export default function App() {
         </div>
 
         {view.incomplete && (
-          <p className="banner" role="alert">Some events are missing. Use the final report for complete results.</p>
+          <p className="banner" role="alert">Some events are missing. The measurements below may be incomplete.</p>
         )}
         <progress value={view.progress} max={1} aria-label="Module progress" />
         {view.currentModule && (
@@ -366,16 +410,24 @@ export default function App() {
         <RiskPanel check={view.preflight} heading={`Run preflight · ${view.profile ?? view.runId}`} />
       )}
 
-      <ScoreBoard
-        total={view.total}
-        categories={view.categories}
-        provisional={!view.scoresFinal}
-        verdict={view.verdict}
-        // While this is true the scoreboard animates nothing: the machine
-        // under the page is being measured, and the reveal is saved for the
-        // moment it goes idle again.
-        runActive={running}
-      />
+      {finished && (view.state !== 'completed' || view.verdict === 'invalid') ? (
+        <p className="banner banner-error" role="status">
+          Scores withheld. Measurements are for diagnosis only.
+        </p>
+      ) : view.streamClosed || view.incomplete || (finished && !view.scoresFinal) ? (
+        <p className="banner" role="status">
+          Live scores unavailable. Check the saved report for the final result.
+        </p>
+      ) : (
+        <ScoreBoard
+          total={view.total}
+          categories={view.categories}
+          provisional={!finished}
+          uncalibrated={view.uncalibrated || meta?.scoring_calibrated !== true}
+          verdict={view.verdict}
+          runActive={running}
+        />
+      )}
 
       {/* Immediately under the scores it decomposes, and above the live
           telemetry: the shape of the machine is a conclusion about the run,
@@ -383,9 +435,16 @@ export default function App() {
           score event has arrived. */}
       <CategoryBalancePanel categories={view.categories} total={view.total} />
 
-      <Telemetry latest={view.latest} history={view.telemetry} />
+      <Telemetry
+        latest={view.latest}
+        history={view.telemetry}
+        agentRssPeakBytes={view.agentRssPeakBytes}
+        agentRssPartial={view.incomplete || view.agentRssMissing}
+      />
 
-      <MetricTable metrics={metrics} />
+      <CycleDriftPanel results={view.results} incomplete={view.incomplete} />
+
+      <MetricTable metrics={metrics} cycleWindow={cycleWindow} />
 
       {/* Below this run's own measurements, because it is about a different
           question: not what this machine did, but what changed since last time.

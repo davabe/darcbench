@@ -10,11 +10,26 @@ use darcbench_protocol::events::{
 };
 use darcbench_protocol::metrics::ModuleStatus;
 use darcbench_protocol::{Profile, RunState};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, Read};
 
-use crate::evidence::stream;
-use crate::{bundle::COMPARABILITY_CONTEXT_KEY, Bundle, TelemetrySummary};
+use crate::evidence::{stream, KernelContract};
+use crate::{bundle::COMPARABILITY_CONTEXT_KEY, Bundle};
+
+mod external;
+mod replay;
+mod tail;
+mod telemetry;
+mod timeline;
+#[cfg(test)]
+use crate::TelemetrySummary;
+pub use external::{ExternalActivity, ExternalGroup, ExternalMaximum, ExternalThreshold};
+pub use replay::{prepare_replay, PreparedReplay};
+pub use tail::RecordingTail;
+#[cfg(test)]
+use telemetry::{thermal_stop_consistent, valid_counter_intervals};
+pub use timeline::{CycleRssComparison, ObservedRange, TelemetryTimeline, TickGap, TimeWindow};
 
 // A corrupt stream without a newline must not consume the entire log in
 // one allocation. This applies per envelope, independently of run duration.
@@ -65,44 +80,131 @@ pub struct VerifiedLog {
 pub struct VerifiedSummary {
     pub events: usize,
     pub telemetry_recomputed: bool,
+    /// Computed locally from the signed bundle and matched to report.generated.
+    pub bundle_digest: String,
+    /// Derived only after verifying the entire log and its signed windows.
+    pub agent_rss_by_cycle: Vec<CycleRss>,
+    /// Non-empty, schedule-checked sample prefixes outside completed results.
+    pub interrupted_streams: Vec<InterruptedStream>,
 }
 
-/// Check a stream with an optional need for later replay. No events are
-/// returned to callers until the entire signed prefix and terminal pair pass.
+/// Locate a failed or cancelled attempt's last sample in the signed log.
+/// Counts describe emitted events. A zero can mark a failed invocation.
+/// No values from this prefix are estimates or inputs to the score.
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub struct InterruptedStream {
+    pub module: darcbench_protocol::ModuleId,
+    pub cycle: u32,
+    pub status: ModuleStatus,
+    pub warmup_events: usize,
+    pub measured_events: usize,
+    pub zero_values: usize,
+    pub last_seq: u64,
+    pub last_metric: String,
+    pub last_rep: u32,
+    pub last_warmup: bool,
+}
+
+/// A window with missing ticks stays in place. The sampled range describes
+/// all agent activity during this cycle, including retained evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct CycleRss {
+    pub cycle: u32,
+    pub ticks: usize,
+    pub observed: Option<crate::bundle::AgentRss>,
+}
+
+/// Verify an in-memory log for full replay.
 pub fn verify(bundle: &Bundle, raw: &str) -> Result<VerifiedLog, LogError> {
+    verify_replay(bundle, raw.as_bytes(), None)
+}
+
+/// Verify the entire log while retaining only events after the last ID the
+/// client received. Even an empty replay requires a valid signed prefix and
+/// both terminal notifications before it can be returned.
+pub fn verify_replay(
+    bundle: &Bundle,
+    reader: impl BufRead,
+    after: Option<u64>,
+) -> Result<VerifiedLog, LogError> {
     let mut events = Vec::new();
-    let summary = check_stream(bundle, raw.as_bytes(), |event| events.push(event))?;
+    let summary = check_stream(Authenticated::new(bundle)?, reader, |event, _| {
+        if after.is_none_or(|id| event.seq > id) {
+            events.push(event);
+        }
+    })?;
     Ok(VerifiedLog {
         events,
         telemetry_recomputed: summary.telemetry_recomputed,
     })
 }
 
-/// The CLI needs only a verdict. Retain the telemetry for diagnosis and the
-/// observations from the current attempt. Do not materialise the whole log.
+/// The CLI needs only a verdict. Fold counters on arrival and keep only the
+/// inputs to the signed diagnosis and the current attempt's observations.
 pub fn verify_reader(
     bundle: &Bundle,
     reader: impl std::io::BufRead,
 ) -> Result<VerifiedSummary, LogError> {
-    check_stream(bundle, reader, drop)
+    check_stream(Authenticated::new(bundle)?, reader, |_, _| {})
+}
+
+/// Check the bundle and its event stream together. Both results are
+/// independent of rank eligibility. A signature failure stops the reader
+/// before its first read, even for a historical or interrupted run.
+pub fn verify_recording(
+    bundle: &Bundle,
+    reader: impl BufRead,
+) -> (crate::ValidationOutcome, Result<VerifiedSummary, LogError>) {
+    let outcome = crate::verify_offline(bundle);
+    let log = if outcome.signature_valid == Some(true) {
+        check_stream(Authenticated(bundle), reader, |_, _| {})
+    } else {
+        Err(LogError::Signature)
+    };
+    (outcome, log)
+}
+
+impl crate::AuthenticatedBundle {
+    /// Check a log against this exact immutable bundle. The signed prefix,
+    /// terminal digest, telemetry and score checks still run on every call.
+    pub fn verify_recording(
+        &self,
+        reader: impl BufRead,
+    ) -> (crate::ValidationOutcome, Result<VerifiedSummary, LogError>) {
+        let outcome = self.verify_offline();
+        let log = check_stream(Authenticated(self), reader, |_, _| {});
+        (outcome, log)
+    }
+}
+
+/// The immutable borrow binds the signature check to the exact content
+/// that the reader will use. Callers cannot supply a verdict or a digest.
+struct Authenticated<'a>(&'a Bundle);
+
+impl<'a> Authenticated<'a> {
+    fn new(bundle: &'a Bundle) -> Result<Self, LogError> {
+        bundle.verify_signature().map_err(|_| LogError::Signature)?;
+        Ok(Self(bundle))
+    }
 }
 
 fn check_stream(
-    bundle: &Bundle,
+    Authenticated(bundle): Authenticated<'_>,
     mut reader: impl std::io::BufRead,
-    mut retain: impl FnMut(Envelope),
+    mut retain: impl FnMut(Envelope, &[u8]),
 ) -> Result<VerifiedSummary, LogError> {
-    bundle.verify_signature().map_err(|_| LogError::Signature)?;
     let prefix = usize::try_from(bundle.run.event_count).map_err(|_| LogError::Count)?;
     let expected = prefix.checked_add(2).ok_or(LogError::Count)?;
     if prefix == 0 {
         return Err(LogError::Count);
     }
     let current = bundle.run.workload_profile.is_some();
-    let mut digest = Sha256::new();
-    let mut samples = Vec::new();
+    let mut digest = crate::canonical::StreamDigest::default();
+    let mut review = telemetry::Review::default();
+    let mut ticks = 0;
     let mut attempts = Attempts::default();
     let mut semantic = Ok(());
+    let mut bundle_digest = None;
     let mut previous = 0;
     let mut line = Vec::new();
     let mut encoded = Vec::new();
@@ -147,11 +249,12 @@ fn check_stream(
             return Err(LogError::Event(count));
         }
         previous = event.mono_ms;
-        if let Event::ModuleTelemetry(_) = &event.event {
-            // The wire format flattens all fields of a TelemetrySnapshot.
-            let tick = serde_json::from_slice::<TelemetrySnapshot>(&line).map_err(invalid)?;
-            if samples.len() < bundle.telemetry.samples {
-                samples.push(tick);
+        if let Event::ModuleTelemetry(sample) = &event.event {
+            if ticks < bundle.telemetry.samples {
+                if current {
+                    review.observe(bundle, ticks, &TelemetrySnapshot::from(sample.as_ref()));
+                }
+                ticks += 1;
             } else if semantic.is_ok() {
                 semantic = Err(LogError::Telemetry);
             }
@@ -163,198 +266,53 @@ fn check_stream(
                 semantic = attempts.observe(bundle, &event);
             }
             if i >= prefix - 1 {
-                semantic = semantic.and_then(|()| check_end(bundle, &event, i, prefix));
+                semantic = semantic
+                    .and_then(|()| check_end(bundle, &event, i, prefix, &mut bundle_digest));
             }
         }
-        retain(event);
+        retain(event, &line);
     }
     if count != expected {
         return Err(LogError::Count);
     }
-    if format!("sha256:{}", hex::encode(digest.finalize())) != bundle.run.events_digest {
+    if format!("sha256:{}", hex::encode(digest.finish())) != bundle.run.events_digest {
         return Err(LogError::Digest);
     }
     semantic?;
-    if samples.len() != bundle.telemetry.samples || !bundle.telemetry_consistent() {
+    if ticks != bundle.telemetry.samples || !bundle.telemetry_consistent() {
         return Err(LogError::Telemetry);
     }
-    if current {
+    let agent_rss_by_cycle = if current {
         let mut declarations = attempts
             .preflight
             .iter()
             .flat_map(|(_, preflight)| &preflight.findings)
             .filter(|finding| finding.check == "cpu.core_channels");
         let cores = declarations.next().is_some_and(|finding| !finding.blocking);
-        if declarations.next().is_some() {
-            return Err(LogError::Telemetry);
-        }
-        if samples.iter().any(|s| match s.cpu_core_coverage {
-            Some(c) => !cores || bundle.environment.cpu.physical_cores != Some(c.channels),
-            None => cores,
-        }) {
+        if declarations.next().is_some() || !review.matches_core_source(cores) {
             return Err(LogError::Telemetry);
         }
         attempts.finish(bundle)?;
-        let mut summary = TelemetrySummary::from_samples(&samples);
-        summary
-            .cycle_windows
-            .clone_from(&bundle.telemetry.cycle_windows);
-        if summary != bundle.telemetry
-            || !valid_counter_intervals(&samples)
-            || !thermal_stop_consistent(&samples, bundle.run.state)
-        {
-            return Err(LogError::Telemetry);
-        }
-        let diagnosis = crate::diagnosis::diagnose_cycles(
-            bundle.scores.sustained.as_ref(),
-            &bundle.modules,
-            &samples,
-            &summary.cycle_windows,
-        );
-        if diagnosis != bundle.sustained_diagnosis {
-            return Err(LogError::Diagnosis);
-        }
-    }
+        review.finish(bundle)?
+    } else {
+        Vec::new()
+    };
     Ok(VerifiedSummary {
+        agent_rss_by_cycle,
+        interrupted_streams: attempts.interrupted_streams,
+        bundle_digest: bundle_digest.ok_or(LogError::Terminal)?,
         events: count,
         telemetry_recomputed: current,
     })
 }
 
-/// Check the process share independently in seconds. The producer uses
-/// checked integer cross-products to avoid rounding at guard thresholds.
-fn valid_cpu_time(sample: &TelemetrySnapshot) -> bool {
-    let Some(t) = sample.cpu_time else {
-        return sample.cpu_external_unavailable;
-    };
-    if sample.cpu_interval_ticks.is_none()
-        || sample.cpu_external_unavailable
-        || t.elapsed_ns == 0
-        || t.online_cpus == 0
-        || t.ticks_per_second == 0
-        || t.total_ticks == 0
-        || t.busy_ticks
-            .checked_add(t.steal_ticks)
-            .and_then(|v| v.checked_add(t.iowait_ticks))
-            .is_none_or(|v| v > t.total_ticks)
-    {
-        return false;
-    }
-    let pct = |ticks| 100.0 * ticks as f64 / t.total_ticks as f64;
-    let busy = pct(t.busy_ticks);
-    let capacity = t.elapsed_ns as f64 * 1e-9 * f64::from(t.online_cpus);
-    let own = t.process_ticks as f64 / f64::from(t.ticks_per_second);
-    let residual = (busy - 100.0 * own / capacity).max(0.0);
-    // Absolute error in percentage points. Subtraction near zero makes
-    // a relative tolerance unsuitable.
-    let same = |a: f64, b: f64| (a - b).abs() <= 128.0 * f64::EPSILON * 100.0;
-    same(sample.cpu_busy_pct, busy)
-        && same(sample.cpu_iowait_pct, pct(t.iowait_ticks))
-        && same(sample.cpu_steal_pct, pct(t.steal_ticks))
-        && same(sample.cpu_external_busy_pct, residual)
-}
-
-/// The sampler takes a baseline before the first recorded tick. A delta
-/// can bridge missing reads but cannot extend across a successful reading.
-/// Older events omit the span. A counter reset can also start a fresh
-/// baseline on a tick that did not itself supply a percentage.
-fn valid_counter_intervals(samples: &[TelemetrySnapshot]) -> bool {
-    let mut missed = 0u32;
-    let has_procfs = samples.first().is_some_and(|s| s.procfs.is_some());
-    // Legacy streams omit every interval. Once a clock is supplied it
-    // must account for every available residual in the same stream.
-    let hz = samples
-        .iter()
-        .find_map(|s| s.cpu_time.map(|t| t.ticks_per_second));
-    for sample in samples {
-        if sample.procfs.is_some() != has_procfs {
-            return false;
-        }
-        if let Some(observed) = sample.procfs {
-            if !sample.load1.is_finite()
-                || sample.load1 < 0.0
-                || (!observed.load1 && sample.load1 != 0.0)
-                || observed.memory != (sample.mem_total_bytes > 0)
-                || (!observed.swap && sample.swap_used_bytes != 0)
-            {
-                return false;
-            }
-        }
-        if hz.is_some()
-            && (!valid_cpu_time(sample)
-                || sample
-                    .cpu_time
-                    .is_some_and(|t| Some(t.ticks_per_second) != hz))
-        {
-            return false;
-        }
-        let busy = sample.cpu_busy_pct;
-        let residual = sample.cpu_external_busy_pct;
-        let steal = sample.cpu_steal_pct;
-        let wait = sample.cpu_iowait_pct;
-        let rates = [busy, residual, steal, wait];
-        if rates.iter().any(|v| !(0.0..=100.0).contains(v))
-            || busy + steal + wait > 100.0 * (1.0 + 8.0 * f64::EPSILON)
-            || residual > busy
-            || (sample.cpu_unavailable && rates.iter().any(|&v| v != 0.0))
-            || (sample.cpu_external_unavailable && residual != 0.0)
-            || sample.mem_used_bytes > sample.mem_total_bytes
-        {
-            return false;
-        }
-        if (sample.disk_unavailable
-            && (sample.disk_read_bytes_per_s != 0 || sample.disk_write_bytes_per_s != 0))
-            || (sample.net_unavailable
-                && (sample.net_rx_bytes_per_s != 0 || sample.net_tx_bytes_per_s != 0))
-        {
-            return false;
-        }
-        if let Some(span) = sample.cpu_interval_ticks {
-            if span == 0 || sample.cpu_unavailable || span > missed.saturating_add(1) {
-                return false;
-            }
-        }
-        missed = if sample.cpu_unavailable {
-            missed.saturating_add(1)
-        } else {
-            0
-        };
-    }
-    true
-}
-
-/// The sampler exits at the first abort. A worker may finish an invocation
-/// before seeing cancellation, but there cannot be another watchdog tick.
-/// These are the thresholds of the signed workload-profile producer.
-fn thermal_stop_consistent(samples: &[TelemetrySnapshot], state: RunState) -> bool {
-    let mut hot = 0;
-    for (index, sample) in samples.iter().enumerate() {
-        if sample.cpu_temp_c.is_some_and(|temp| temp >= 100.0) {
-            hot += 1;
-        } else {
-            hot = 0;
-        }
-        let core_stop = sample.cpu_core_coverage.is_some_and(|coverage| {
-            coverage.must_stop(
-                sample.cpu_temp_c,
-                sample.cpu_critical_margin_c,
-                sample.cpu_critical_margin_partial,
-                false,
-            )
-        });
-        if core_stop
-            || hot == 30
-            || sample
-                .cpu_critical_margin_c
-                .is_some_and(|margin| margin <= 0.0)
-        {
-            return index + 1 == samples.len() && state != RunState::Completed;
-        }
-    }
-    true
-}
-
-fn check_end(bundle: &Bundle, event: &Envelope, i: usize, prefix: usize) -> Result<(), LogError> {
+fn check_end(
+    bundle: &Bundle,
+    event: &Envelope,
+    i: usize,
+    prefix: usize,
+    bundle_digest: &mut Option<String>,
+) -> Result<(), LogError> {
     if i < prefix {
         return match &event.event {
             Event::ScoreFinal(score) if *score == bundle.scores.to_event(false) => Ok(()),
@@ -365,13 +323,15 @@ fn check_end(bundle: &Bundle, event: &Envelope, i: usize, prefix: usize) -> Resu
         let Event::ReportGenerated(report) = &event.event else {
             return Err(LogError::Terminal);
         };
-        if report.bundle_sha256 != bundle.digest().map_err(|_| LogError::Terminal)?
+        let computed = bundle.digest().map_err(|_| LogError::Terminal)?;
+        if report.bundle_sha256 != computed
             || (bundle.run.workload_profile.is_some()
                 && (report.formats != ["json", "html"]
                     || report.bytes != bundle.pretty_json_len().map_err(|_| LogError::Terminal)?))
         {
             return Err(LogError::Terminal);
         }
+        *bundle_digest = Some(computed);
     } else if !matches!(&event.event, Event::RunCompleted(end) if matches_terminal(bundle, end, i, event.mono_ms))
     {
         return Err(LogError::Terminal);
@@ -498,6 +458,8 @@ struct Attempts {
     cgroup_elapsed_usec: u64,
     preflight: Option<(u64, PreflightCompleted)>,
     samples: Vec<ModuleSampleEvent>,
+    last_sample_seq: u64,
+    interrupted_streams: Vec<InterruptedStream>,
     sample_limit: Option<usize>,
     sample_clock: Option<SampleClock>,
 }
@@ -632,6 +594,7 @@ impl Attempts {
                         return Err(LogError::Attempts);
                     }
                     self.samples.push(sample.clone());
+                    self.last_sample_seq = event.seq;
                 }
                 matches!(self.stage, Stage::Measuring(_))
                     && current.is_some_and(|r| r.module.id == sample.module)
@@ -707,6 +670,26 @@ impl Attempts {
                         )
                     {
                         return Err(LogError::Attempts);
+                    }
+                }
+                // Only a known schedule populates samples. Its checks above
+                // bind every key to the producing revision. Never copy an
+                // arbitrary metric label from an unknown or legacy stream.
+                if valid && stream::interrupted(result) {
+                    if let Some(last) = self.samples.last() {
+                        let warmups = self.samples.iter().filter(|s| s.warmup).count();
+                        self.interrupted_streams.push(InterruptedStream {
+                            module: result.module.id.clone(),
+                            cycle: result.cycle,
+                            status: result.status,
+                            warmup_events: warmups,
+                            measured_events: self.samples.len() - warmups,
+                            zero_values: self.samples.iter().filter(|s| s.value == 0.0).count(),
+                            last_seq: self.last_sample_seq,
+                            last_metric: last.metric_key.clone(),
+                            last_rep: last.rep,
+                            last_warmup: last.warmup,
+                        });
                     }
                 }
                 self.samples.clear();
@@ -798,14 +781,14 @@ impl Attempts {
         matches.then_some(()).ok_or(LogError::Attempts)
     }
 
-    fn finish(self, bundle: &Bundle) -> Result<(), LogError> {
+    fn finish(&self, bundle: &Bundle) -> Result<(), LogError> {
         if !crate::evidence::cycle_count_matches(bundle) {
             return Err(LogError::Telemetry);
         }
         if !matches!(self.stage, Stage::Idle) || self.completed != bundle.modules.len() {
             return Err(LogError::Attempts);
         }
-        let (_, preflight) = self.preflight.ok_or(LogError::Preflight)?;
+        let (_, preflight) = self.preflight.as_ref().ok_or(LogError::Preflight)?;
         // V1 allows streams without live projections. A partial sequence
         // cannot count as a faithful record of the live calculation.
         if self.projections != 0
@@ -820,8 +803,8 @@ impl Attempts {
         {
             return Err(LogError::Provisional);
         }
-        check_disclosed_resources(bundle, &preflight)?;
-        check_storage_budget(bundle, &preflight)
+        check_disclosed_resources(bundle, preflight)?;
+        check_storage_budget(bundle, preflight)
     }
 }
 
@@ -849,10 +832,7 @@ fn check_disclosed_resources(
     crate::evidence::check_reservation(bundle, Some(preflight)).map_err(|_| LogError::Preflight)?;
     for m in &bundle.modules {
         if m.module.id.as_str() == "memory.bandwidth"
-            && matches!(
-                m.module.version.as_str(),
-                "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0"
-            )
+            && KernelContract::of(&m.module).is_some()
             && matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
         {
             let peak = m
@@ -900,7 +880,7 @@ fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Resu
         m.id.as_str() == "storage.mixed"
             && matches!(
                 m.version.as_str(),
-                "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3"
+                "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0"
             )
     }) else {
         return Ok(());
@@ -934,9 +914,9 @@ fn check_storage_budget(bundle: &Bundle, preflight: &PreflightCompleted) -> Resu
         let seconds = match (m.id.as_str(), m.version.as_str()) {
             // Each shape budgets eight 200 ms phases. Memory adds a
             // second per shape, storage adds fixture fill at 600 MiB/s.
-            ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1") => 16,
-            ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => 34,
-            ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
+            ("cpu.mixed", _) if KernelContract::of(m).is_some() => 16,
+            ("memory.bandwidth", _) if KernelContract::of(m).is_some() => 34,
+            ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {
                 13 + (fixture >> 20).div_ceil(600)
             }
             _ => return None,
@@ -1051,6 +1031,230 @@ mod tests {
         PreflightFinding, ReportGenerated, RiskClass, RunCreated, Severity,
     };
     use darcbench_scoring::ScoringModel;
+
+    fn rss_tick(agent_rss_bytes: Option<u64>) -> Event {
+        let sample = TelemetrySnapshot {
+            agent_rss_bytes,
+            ..Default::default()
+        };
+        Event::ModuleTelemetry(
+            serde_json::from_value(serde_json::to_value(sample).unwrap()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn agent_rss_single_tick_and_unreadable_cycle_keep_their_boundaries() {
+        use crate::bundle::AgentRss;
+
+        let mut b = endurance_bundle(2);
+        b.telemetry.cycle_windows[0].end = 1;
+        b.telemetry.cycle_windows[1].start = 1;
+        b.telemetry.cycle_windows[1].end = 3;
+        let (mut b, log) = signed_stream(b, &[preflight()], |events| {
+            events.insert(7, (0, rss_tick(Some(8192))));
+            let last = events
+                .iter()
+                .rposition(|(_, event)| matches!(event, Event::ModuleStarted(_)))
+                .unwrap();
+            let ms = events[last].0;
+            events.splice(
+                last + 1..last + 1,
+                [(ms, rss_tick(None)), (ms, rss_tick(None))],
+            );
+        });
+        let single = AgentRss {
+            samples: 1,
+            min_bytes: 8192,
+            max_bytes: 8192,
+            first_bytes: Some(8192),
+            last_bytes: Some(8192),
+        };
+        let checked = verify_reader(&b, log.as_bytes()).unwrap();
+        assert_eq!(
+            checked.agent_rss_by_cycle,
+            [
+                CycleRss {
+                    cycle: 0,
+                    ticks: 1,
+                    observed: Some(single)
+                },
+                CycleRss {
+                    cycle: 1,
+                    ticks: 2,
+                    observed: None
+                },
+            ]
+        );
+        let whole_run = AgentRss {
+            last_bytes: None,
+            ..single
+        };
+        assert_eq!(b.telemetry.agent_rss, Some(whole_run));
+        // Even without a log, three observations cannot fit when the last
+        // tick is missing, nor can one reading cover two different ticks.
+        for impossible in [
+            AgentRss {
+                samples: 3,
+                ..whole_run
+            },
+            single,
+        ] {
+            b.telemetry.agent_rss = Some(impossible);
+            assert!(!b.telemetry_consistent());
+        }
+    }
+
+    #[test]
+    fn a_saved_review_checks_discarded_ticks_and_keeps_the_peak_before_the_chart() {
+        let mut b = endurance_bundle(2);
+        let total = 201;
+        b.telemetry.cycle_windows[0].end = total;
+        b.telemetry.cycle_windows[1].start = total;
+        b.telemetry.cycle_windows[1].end = total;
+        let (b, raw) = signed_stream(b, &[preflight()], |events| {
+            events.splice(
+                7..7,
+                (0..total).map(|i| {
+                    (
+                        0,
+                        rss_tick(match i {
+                            0 => Some(8192),
+                            1 => None,
+                            _ => Some(1024),
+                        }),
+                    )
+                }),
+            );
+        });
+        let bundle = crate::AuthenticatedBundle::try_from(b).unwrap();
+        let tail = bundle.recording_tail(raw.as_bytes()).unwrap();
+        assert_eq!(
+            tail.summary,
+            verify_reader(&bundle, raw.as_bytes()).unwrap()
+        );
+        assert_eq!(tail.telemetry.len(), 180);
+        assert_eq!(tail.agent_rss_peak, Some(8192));
+        assert!(tail.agent_rss_missing);
+        let (verified, series) = bundle.recording_timeline(raw.as_bytes()).unwrap();
+        assert_eq!(verified, tail.summary);
+        assert_eq!(series, tail.timeline);
+        let series = series.unwrap();
+        assert_eq!(series.ticks, total);
+        assert!(serde_json::to_value(&series)
+            .unwrap()
+            .get("external_cpu")
+            .is_none());
+        let threshold = Some("2.5".parse().unwrap());
+        let (filtered, detail) = bundle
+            .recording_timeline_with_external_cpu(raw.as_bytes(), threshold)
+            .unwrap();
+        assert_eq!(verified, filtered);
+        let mut detail = detail.unwrap();
+        let activity = detail.external_cpu.take().unwrap();
+        assert_eq!(activity.above_pct, 2.5);
+        assert_eq!(detail, series);
+        let first = series.windows.iter().find(|w| w.ticks > 0).unwrap();
+        assert_eq!(first.ticks, total);
+        let rss = first.agent_rss_mib.unwrap();
+        assert_eq!(rss.n, total - 1);
+        assert_eq!(rss.max, 8. / 1024.);
+        assert_eq!(rss.min, 1. / 1024.);
+        assert_eq!(first.first_cycle, Some(0));
+        assert_eq!(first.last_cycle, Some(0));
+        assert_eq!(first.cycle_ticks, total);
+        assert_eq!(tail.preflight, Some(preflight()));
+        assert!(tail
+            .milestones
+            .iter()
+            .all(|m| !matches!(m.event, Event::ModuleTelemetry(_) | Event::ModuleSample(_))));
+        let altered = raw.replacen(r#""agent_rss_bytes":8192"#, r#""agent_rss_bytes":4096"#, 1);
+        assert_ne!(altered, raw);
+        assert!(matches!(
+            bundle.recording_timeline(altered.as_bytes()),
+            Err(LogError::Digest)
+        ));
+        assert!(matches!(
+            bundle.recording_timeline_with_external_cpu(altered.as_bytes(), threshold),
+            Err(LogError::Digest)
+        ));
+        assert!(matches!(
+            bundle.recording_tail(altered.as_bytes()),
+            Err(LogError::Digest)
+        ));
+    }
+
+    #[test]
+    fn agent_rss_coverage_is_recomputed_from_the_signed_ticks() {
+        let stream = |rss: [Option<u64>; 3]| {
+            let mut b = endurance_bundle(2);
+            b.telemetry.cycle_windows[0].end = 3;
+            b.telemetry.cycle_windows[1].start = 3;
+            b.telemetry.cycle_windows[1].end = 3;
+            make_signed_stream(b, &[preflight()], |events| {
+                events.splice(7..7, rss.map(|value| (0, rss_tick(value))));
+            })
+        };
+        let (mut b, log) = stream([None, Some(8192), Some(4096)]);
+        assert!(verify(&b, &log).unwrap().telemetry_recomputed);
+        let checked = verify_reader(&b, log.as_bytes()).unwrap();
+        assert_eq!(
+            checked.agent_rss_by_cycle,
+            vec![
+                CycleRss {
+                    cycle: 0,
+                    ticks: 3,
+                    observed: b.telemetry.agent_rss
+                },
+                CycleRss {
+                    cycle: 1,
+                    ticks: 0,
+                    observed: None
+                },
+            ]
+        );
+        let measured = b.telemetry.agent_rss.as_mut().unwrap();
+        assert_eq!(measured.samples, 2);
+        assert_eq!(measured.first_bytes, None);
+        assert_eq!(measured.last_bytes, Some(4096));
+        measured.max_bytes = 16384;
+        // Keep both the signature and the terminal report descriptor valid
+        // to isolate the discrepancy in the telemetry summary.
+        let check_changed = |candidate: &mut Bundle| {
+            candidate
+                .sign(&crate::AgentKey::generate().unwrap())
+                .unwrap();
+            let mut lines: Vec<_> = log.lines().map(str::to_owned).collect();
+            let line = &mut lines[candidate.run.event_count as usize];
+            let mut envelope: Envelope = serde_json::from_str(line).unwrap();
+            let Event::ReportGenerated(report) = &mut envelope.event else {
+                unreachable!()
+            };
+            report.bundle_sha256 = candidate.digest().unwrap();
+            report.bytes = serde_json::to_vec_pretty(&candidate).unwrap().len() as u64;
+            *line = serde_json::to_string(&envelope).unwrap();
+            assert!(matches!(
+                verify(candidate, &lines.join("\n")),
+                Err(LogError::Telemetry)
+            ));
+        };
+        check_changed(&mut b);
+        b.telemetry.agent_rss = None;
+        check_changed(&mut b);
+        for invalid in [0, 4097] {
+            let (bad, events) = stream([Some(1024), Some(invalid), Some(8192)]);
+            assert!(matches!(verify(&bad, &events), Err(LogError::Telemetry)));
+        }
+        let (old, events) = stream([None, None, None]);
+        assert!(!serde_json::to_value(&old.telemetry)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("agent_rss"));
+        assert!(verify_reader(&old, events.as_bytes())
+            .unwrap()
+            .agent_rss_by_cycle
+            .is_empty());
+    }
 
     #[test]
     fn signed_replay_distinguishes_missing_procfs_fields_from_observed_zeroes() {
@@ -1330,6 +1534,102 @@ mod tests {
                 elapsed_ns: 1_000_000_000,
             }),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn typed_observation_matches_the_flat_wire_including_legacy_defaults() {
+        use darcbench_protocol::events::{CgroupCpuInterval, CoreCoverage, ProcfsReadings};
+
+        let mut rich = timed_tick();
+        rich.cpu_critical_margin_partial = true;
+        rich.cpu_critical_margin_c = Some(2.0);
+        rich.cpu_core_coverage = Some(CoreCoverage {
+            channels: 4,
+            alarm: true,
+            at_max: false,
+        });
+        rich.cpu_temp_c = Some(71.0);
+        rich.cpu_freq_mhz = Some(1500.0);
+        rich.agent_rss_bytes = Some(65536);
+        rich.procfs = Some(ProcfsReadings {
+            memory: true,
+            load1: true,
+            swap: true,
+        });
+        rich.load1 = -0.0;
+        rich.mem_total_bytes = u64::MAX;
+        rich.mem_used_bytes = (1 << 54) + 1;
+        rich.swap_used_bytes = 4096;
+        rich.cgroup_cpu = Some(CgroupCpuInterval {
+            elapsed_usec: 99,
+            usage_usec: 33,
+            periods: Some(12),
+            throttled_periods: Some(3),
+            throttled_usec: None,
+        });
+        rich.psi_cpu_some_avg10 = Some(7.75);
+        rich.psi_mem_some_avg10 = Some(1.125);
+        rich.psi_io_some_avg10 = Some(2.875);
+        rich.disk_read_bytes_per_s = 18;
+        rich.disk_write_bytes_per_s = 22;
+        rich.net_rx_bytes_per_s = 93;
+        rich.net_tx_bytes_per_s = 74;
+        let missing = TelemetrySnapshot {
+            cpu_unavailable: true,
+            cpu_external_unavailable: true,
+            net_unavailable: true,
+            disk_unavailable: true,
+            ..Default::default()
+        };
+        let mut legacy = serde_json::to_value(TelemetrySnapshot::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, v| !v.is_null() && !v.is_boolean() && k != "cpu_external_busy_pct");
+        let mut current = serde_json::to_value(rich).unwrap();
+        current["module"] = "cpu.mixed".into();
+        current["future_field"] = serde_json::json!({"version": 2});
+        for mut value in [current, legacy, serde_json::to_value(missing).unwrap()] {
+            value["type"] = "module.telemetry".into();
+            let line = serde_json::to_vec(&value).unwrap();
+            let by_wire: TelemetrySnapshot = serde_json::from_slice(&line).unwrap();
+            let event = serde_json::from_value(crate::input::event_value(&line).unwrap()).unwrap();
+            let Event::ModuleTelemetry(body) = event else {
+                panic!("wrong event")
+            };
+            let projection = TelemetrySnapshot::from(body.as_ref());
+            assert_eq!(
+                serde_json::to_vec(&projection).unwrap(),
+                serde_json::to_vec(&by_wire).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn missing_residuals_do_not_choose_or_reset_the_clock_mode() {
+        let missing = TelemetrySnapshot {
+            cpu_external_unavailable: true,
+            ..Default::default()
+        };
+        let legacy = TelemetrySnapshot::default();
+        assert!(valid_counter_intervals(&[
+            missing.clone(),
+            timed_tick(),
+            missing.clone()
+        ]));
+        assert!(valid_counter_intervals(&[
+            missing.clone(),
+            legacy.clone(),
+            missing.clone()
+        ]));
+        for (first, last) in [(legacy.clone(), timed_tick()), (timed_tick(), legacy)] {
+            assert!(!valid_counter_intervals(&[
+                missing.clone(),
+                first,
+                missing.clone(),
+                last
+            ]));
         }
     }
 
@@ -1777,8 +2077,17 @@ mod tests {
 
     #[test]
     fn v4_cancelled_before_storage_still_binds_the_fill_time_to_the_signed_footprint() {
-        use crate::evidence::{contract_tests::fixture, io_tests::quick_bundle};
-        let mut b = quick_bundle(fixture("cpu.mixed"));
+        for cpu_version in ["1.2.1", "2.0.0", "3.0.0", "4.0.0"] {
+            check_cancelled_storage_footprint(cpu_version);
+        }
+    }
+
+    fn check_cancelled_storage_footprint(cpu_version: &str) {
+        use crate::evidence::{
+            contract_tests::{cpu_fixture, fixture},
+            io_tests::quick_bundle,
+        };
+        let mut b = quick_bundle(cpu_fixture(cpu_version));
         b.modules.push(fixture("memory.bandwidth"));
         b.run.modules.push(b.modules[1].module.clone());
         b.run.modules.push(fixture("storage.mixed").module);
@@ -1888,6 +2197,159 @@ mod tests {
     }
 
     #[test]
+    fn prepared_replay_matches_every_selected_envelope_across_batch_boundaries() {
+        use std::io::Cursor;
+        let (bundle, raw) = signed_stream(endurance_bundle(2), &[preflight()], |_| {});
+        let authenticated = crate::AuthenticatedBundle::try_from(bundle.clone()).unwrap();
+        let expected = verify(&bundle, &raw).unwrap().events;
+        assert!(expected.len() > 128);
+        let ordered = expected
+            .iter()
+            .map(|event| serde_json::to_string(event).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for text in [raw.clone(), raw.trim_end().replace('\n', "\r\n"), ordered] {
+            for after in [
+                None,
+                Some(0),
+                Some(126),
+                Some(127),
+                Some(128),
+                Some(u64::MAX),
+            ] {
+                let mut reader = Cursor::new(format!("prefix{text}").into_bytes());
+                reader.set_position(6);
+                let mut checked = authenticated.prepare_replay(reader.clone(), after).unwrap();
+                let mut replay = prepare_replay(&bundle, reader, after).unwrap();
+                let mut actual = Vec::new();
+                while let Some(batch) = replay
+                    .next_batch(|seq, kind, json| {
+                        let event: Envelope = serde_json::from_str(json).unwrap();
+                        assert_eq!(event.seq, seq);
+                        assert_eq!(event.kind(), kind);
+                        assert_eq!(serde_json::to_string(&event).unwrap(), json);
+                        event
+                    })
+                    .unwrap()
+                {
+                    assert!(!batch.is_empty() && batch.len() <= 128);
+                    let same = checked
+                        .next_batch(|_, _, json| serde_json::from_str::<Envelope>(json).unwrap())
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(same, batch);
+                    actual.extend(batch);
+                }
+                assert!(replay.next_batch(|_, _, _| ()).unwrap().is_none());
+                assert!(checked.next_batch(|_, _, _| ()).unwrap().is_none());
+                assert!(actual
+                    .iter()
+                    .eq(expected.iter().filter(|e| after.is_none_or(|a| e.seq > a))));
+            }
+        }
+        for after in [None, Some(u64::MAX)] {
+            let tampered = raw.replacen(r#""seq":0"#, r#""seq":0,"extra":true"#, 1);
+            assert!(matches!(
+                authenticated.prepare_replay(Cursor::new(tampered.as_bytes()), after),
+                Err(LogError::Digest)
+            ));
+            assert!(matches!(
+                prepare_replay(&bundle, Cursor::new(tampered), after),
+                Err(LogError::Digest)
+            ));
+            let missing_tail = raw
+                .lines()
+                .take(expected.len() - 1)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(matches!(
+                authenticated.prepare_replay(Cursor::new(missing_tail.as_bytes()), after),
+                Err(LogError::Count)
+            ));
+            assert!(matches!(
+                prepare_replay(&bundle, Cursor::new(missing_tail), after),
+                Err(LogError::Count)
+            ));
+        }
+    }
+
+    #[test]
+    fn replay_never_forwards_extra_fields_from_an_unsigned_notification() {
+        let (bundle, raw) = signed_stream(endurance_bundle(2), &[preflight()], |_| {});
+        let envelopes = verify(&bundle, &raw).unwrap().events;
+        let mut ordered: Vec<_> = envelopes
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect();
+        let expected = ordered.last().unwrap().clone();
+        let last = ordered.last_mut().unwrap();
+        assert_eq!(last.pop(), Some('}'));
+        last.push_str(r#","extra":"private value"}"#);
+        let mut replay = prepare_replay(
+            &bundle,
+            std::io::Cursor::new(ordered.join("\r\n")),
+            Some(bundle.run.event_count),
+        )
+        .unwrap();
+        let frames = replay
+            .next_batch(|_, _, json| json.to_owned())
+            .unwrap()
+            .unwrap();
+        assert_eq!(frames, [expected]);
+    }
+
+    #[test]
+    fn combined_verification_binds_only_this_bundle_and_checks_the_terminal_digest() {
+        let (mut b, raw) = signed_stream(endurance_bundle(2), &[preflight()], |_| {});
+        let digest = b.digest().unwrap();
+        let (expected, event) = verify_recording(&b, raw.as_bytes());
+        let owned = crate::AuthenticatedBundle::try_from(b.clone()).unwrap();
+        let (rechecked, replay) = owned.verify_recording(raw.as_bytes());
+        assert_eq!(rechecked, expected);
+        assert_eq!(replay, event);
+        assert_eq!(expected, crate::verify_offline(&b));
+        assert_eq!(event, verify_reader(&b, raw.as_bytes()));
+        assert_eq!(
+            owned.recording_tail(raw.as_bytes()).unwrap().summary,
+            *event.as_ref().unwrap()
+        );
+        assert_eq!(event.unwrap().bundle_digest, digest);
+        let altered = raw.replace(&digest, "different report");
+        let changed = raw.replacen(r#""seq":0"#, r#""seq":0,"other":true"#, 1);
+        for (data, reason) in [
+            (altered.as_bytes(), LogError::Terminal),
+            (changed.as_bytes(), LogError::Digest),
+            (&[][..], LogError::Count),
+        ] {
+            let (checked, log) = verify_recording(&b, data);
+            assert_eq!(checked, expected);
+            let (rechecked, replay) = owned.verify_recording(data);
+            assert_eq!(rechecked, expected);
+            assert_eq!(replay, log);
+            assert_eq!(owned.recording_tail(data).err().as_ref(), Some(&reason));
+            assert_eq!(log, Err(reason));
+        }
+
+        b.run.event_count += 1;
+        for unsigned in [false, true] {
+            if unsigned {
+                b.signature = None;
+            }
+            assert!(crate::AuthenticatedBundle::try_from(b.clone()).is_err());
+            let mut unread = std::io::Cursor::new(raw.as_bytes());
+            let (checked, events) = verify_recording(&b, &mut unread);
+            assert_eq!(checked.signature_valid, Some(false));
+            assert_eq!(events, Err(LogError::Signature));
+            assert_eq!(verify_reader(&b, &mut unread), Err(LogError::Signature));
+            assert_eq!(
+                verify_replay(&b, &mut unread, None).unwrap_err(),
+                LogError::Signature
+            );
+            assert_eq!(unread.position(), 0);
+        }
+    }
+
+    #[test]
     fn duplicate_keys_do_not_replay_as_the_original_event() {
         let (bundle, raw) = signed_stream(endurance_bundle(2), &[preflight()], |_| {});
         let original = verify_reader(&bundle, raw.as_bytes()).unwrap();
@@ -1932,6 +2394,34 @@ mod tests {
             Err(LogError::TooLarge(1))
         );
         assert!(reader.get_ref().limit() > 0);
+    }
+
+    #[test]
+    fn resumed_replay_retains_only_the_tail_but_checks_the_whole_log() {
+        let (bundle, raw) = signed_stream(endurance_bundle(2), &[preflight()], |_| {});
+        let full = verify(&bundle, &raw).unwrap();
+        let last = full.events.len() - 1;
+        for index in [0, last / 2, last - 2, last - 1, last] {
+            let reader = std::io::BufReader::with_capacity(113, raw.as_bytes());
+            let replay = verify_replay(&bundle, reader, Some(full.events[index].seq)).unwrap();
+            assert_eq!(replay.events, full.events[index + 1..]);
+            assert_eq!(replay.telemetry_recomputed, full.telemetry_recomputed);
+        }
+        let empty = verify_replay(&bundle, raw.as_bytes(), Some(u64::MAX)).unwrap();
+        assert_eq!(empty.events.capacity(), 0);
+
+        // A field missing from the typed envelope still contributes to the
+        // digest, even when the client already has the entire signed prefix.
+        let changed = raw.replacen(r#""seq":0"#, r#""seq":0,"extension":true"#, 1);
+        assert_eq!(
+            verify_replay(&bundle, changed.as_bytes(), Some(bundle.run.event_count)).unwrap_err(),
+            LogError::Digest
+        );
+        let truncated = raw.trim_end().rsplit_once('\n').unwrap().0;
+        assert_eq!(
+            verify_replay(&bundle, truncated.as_bytes(), Some(u64::MAX)).unwrap_err(),
+            LogError::Count
+        );
     }
 
     #[test]
@@ -2163,6 +2653,67 @@ mod tests {
             });
             assert_eq!(replay.map(|_| ()), Err(LogError::Attempts));
         }
+    }
+
+    #[test]
+    fn only_a_checked_interrupted_stream_reports_its_last_observation() {
+        // Keep one full cycle before the interruption. The scheduled
+        // samples from its completed attempts must never enter the count.
+        let mut b = endurance_bundle(2);
+        b.run.state = RunState::Cancelled;
+        b.modules.truncate(4);
+        let attempt = &mut b.modules[3];
+        attempt.status = ModuleStatus::Cancelled;
+        attempt.metrics.clear();
+        attempt.warnings.clear();
+        attempt.context.clear();
+        let (empty, raw) = signed_stream(b.clone(), &[preflight()], |_| {});
+        assert!(verify_reader(&empty, raw.as_bytes())
+            .unwrap()
+            .interrupted_streams
+            .is_empty());
+
+        let (b, raw) = signed_stream(b, &[preflight()], |events| {
+            let i = events
+                .iter()
+                .rposition(|(_, e)| matches!(e, Event::ModuleStarted(_)))
+                .unwrap();
+            let start = events[i].0;
+            let samples = (0..3).map(|rep| {
+                (
+                    start + (1 + u64::from(rep)) * 250,
+                    Event::ModuleSample(ModuleSampleEvent {
+                        module: "storage.mixed".parse().unwrap(),
+                        metric_key: "sequential_read.qd1".into(),
+                        unit: "MiB/s".into(),
+                        rep,
+                        value: 100.0,
+                        warmup: rep == 0,
+                        duration_ms: 250.0,
+                        module_progress: 0.01,
+                    }),
+                )
+            });
+            events.splice(i + 1..i + 1, samples);
+        });
+        let checked =
+            verify_reader(&b, std::io::BufReader::with_capacity(37, raw.as_bytes())).unwrap();
+        assert_eq!(checked.interrupted_streams.len(), 1);
+        let row = &checked.interrupted_streams[0];
+        assert_eq!(row.module.as_str(), "storage.mixed");
+        assert_eq!((row.cycle, row.status), (1, ModuleStatus::Cancelled));
+        assert_eq!(
+            (row.warmup_events, row.measured_events, row.zero_values),
+            (1, 2, 0)
+        );
+        assert_eq!(row.last_metric, "sequential_read.qd1");
+        assert_eq!((row.last_rep, row.last_warmup), (2, false));
+        let last = raw.lines().nth(row.last_seq as usize).unwrap();
+        let event: Envelope = serde_json::from_str(last).unwrap();
+        assert!(matches!(event.event, Event::ModuleSample(s) if s.rep == row.last_rep));
+        // Even a valid prefix is unavailable after a missing terminal.
+        let (truncated, _) = raw.trim_end().rsplit_once('\n').unwrap();
+        assert!(verify_reader(&b, truncated.as_bytes()).is_err());
     }
 
     #[test]

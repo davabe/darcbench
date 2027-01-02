@@ -19,7 +19,7 @@ use crate::bundle::Bundle;
 use crate::{evidence, EvidenceCounts, InconsistentMetric};
 
 /// Version of this ruleset. Bundles record which validator judged them.
-pub const VALIDATOR_VERSION: &str = "dbv/0.3.0";
+pub const VALIDATOR_VERSION: &str = "dbv/0.5.0";
 
 /// Maximum coefficient of variation tolerated before a module's contribution
 /// is considered too noisy for a comparable score.
@@ -48,11 +48,62 @@ pub struct ValidationOutcome {
 /// Recheck the signature and the original score card without issuing a
 /// server verdict. A local caller lacks that authority even after calibration.
 pub fn verify_offline(bundle: &Bundle) -> ValidationOutcome {
-    let mut outcome = validate_bundle(bundle, true);
+    offline_verdict(validate_bundle(bundle, true))
+}
+
+fn offline_verdict(mut outcome: ValidationOutcome) -> ValidationOutcome {
     if outcome.verdict.state.is_rankable() {
         outcome.verdict.state = ResultState::SelfReported;
     }
     outcome
+}
+
+/// A typed bundle with a checked signature. This says nothing about the
+/// measurements, their reproducibility or the identity of the signer.
+/// For external files, parse with [`Bundle::from_json`] before conversion.
+///
+/// The value owns the exact verified contents. Borrow it for subsequent
+/// checks, or consume it to recover a mutable bundle with no proof attached.
+///
+/// ```compile_fail
+/// fn edit(mut checked: darcbench_report::AuthenticatedBundle) {
+///     checked.scores.total = Some(1.0);
+/// }
+/// ```
+pub struct AuthenticatedBundle(Bundle);
+
+impl TryFrom<Bundle> for AuthenticatedBundle {
+    type Error = crate::SigningError;
+
+    fn try_from(bundle: Bundle) -> Result<Self, Self::Error> {
+        bundle.verify_signature()?;
+        Ok(Self(bundle))
+    }
+}
+
+impl std::ops::Deref for AuthenticatedBundle {
+    type Target = Bundle;
+
+    fn deref(&self) -> &Bundle {
+        &self.0
+    }
+}
+
+impl AuthenticatedBundle {
+    pub fn into_inner(self) -> Bundle {
+        self.0
+    }
+
+    /// Recompute the evidence, score and local verdict on this signed input.
+    pub fn verify_offline(&self) -> ValidationOutcome {
+        offline_verdict(assess(Source::Authenticated(self)))
+    }
+}
+
+enum Source<'a> {
+    Local(&'a Bundle),
+    Strict(&'a Bundle),
+    Authenticated(&'a AuthenticatedBundle),
 }
 
 /// Applies the ruleset to a bundle.
@@ -62,6 +113,18 @@ pub fn verify_offline(bundle: &Bundle) -> ValidationOutcome {
 /// `SelfReported` only for calibrated standard totals. The agent calls it
 /// with `false` during a run and uses [`verify_offline`] to check a file.
 pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome {
+    assess(if server_side {
+        Source::Strict(bundle)
+    } else {
+        Source::Local(bundle)
+    })
+}
+
+fn assess(source: Source<'_>) -> ValidationOutcome {
+    let bundle = match source {
+        Source::Local(b) | Source::Strict(b) => b,
+        Source::Authenticated(b) => &b.0,
+    };
     let mut reasons: Vec<VerdictReason> = Vec::new();
     let mut fatal = false;
 
@@ -238,7 +301,11 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
     let mut mismatch_field = evidence.err().map(|issue| issue.to_string());
     let mut recomputed_scores = None;
 
-    let signature_valid = server_side.then(|| bundle.verify_signature().is_ok());
+    let signature_valid = match source {
+        Source::Local(_) => None,
+        Source::Strict(b) => Some(b.verify_signature().is_ok()),
+        Source::Authenticated(_) => Some(true),
+    };
     if let Some(valid) = signature_valid {
         if !valid {
             reasons.push(VerdictReason::SignatureInvalid);
@@ -309,7 +376,7 @@ pub fn validate_bundle(bundle: &Bundle, server_side: bool) -> ValidationOutcome 
         ResultState::Custom
     } else if missing_required || reasons.iter().any(is_partial_reason) {
         ResultState::Partial
-    } else if server_side {
+    } else if signature_valid.is_some() {
         // A matching calculation can still use provisional anchors or a
         // workload version whose complete metric contract is unknown.
         if !authoritative_scores.uncalibrated
@@ -1089,6 +1156,15 @@ mod tests {
                 .verify_signature()
                 .expect("historical signature must remain valid");
             let outcome = validate_bundle(&bundle, true);
+            let authenticated = AuthenticatedBundle::try_from(bundle.clone()).expect("signature");
+            assert_eq!(authenticated.verify_offline(), verify_offline(&bundle));
+            assert_eq!(
+                crate::html::render_authenticated(&authenticated),
+                crate::html::render(&bundle)
+            );
+            let mut changed = authenticated.into_inner();
+            changed.run.duration_ms += 1;
+            assert!(AuthenticatedBundle::try_from(changed).is_err());
             assert_eq!(outcome.signature_valid, Some(true));
             assert_eq!(outcome.recomputation_matched, Some(true));
             assert_eq!(outcome.verdict.state, bundle.verdict.state);

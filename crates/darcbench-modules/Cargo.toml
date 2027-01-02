@@ -42,3 +42,7 @@ darcbench-report.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "json-timing"
+test = true

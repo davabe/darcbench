@@ -53,6 +53,7 @@ pub fn snapshot(rows: &[Value]) -> String {
                 }
             }
             json!({"input":input,"id":result["run_id"],"started":result["started_at"],"status":"processed","state":result["source_state"],
+            "validator":result["validator_version"],
             "a":card(&result["original"]),"b":card(&result["rescored"]),
             "sampled":result["sampled_metrics"],"summaries":result["summary_only_metrics"],
             "checked":result["contract_checked_modules"],"unknown":result["unknown_contract_modules"],

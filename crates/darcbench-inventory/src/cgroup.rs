@@ -4,7 +4,7 @@
 //! alongside another controller on v1. Resolve membership before reading
 //! limits. Only visible ancestors contribute. No paths enter the inventory.
 
-use std::io::{self, BufRead};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use crate::cpu::CpuBudget;
@@ -90,22 +90,22 @@ impl Layout {
     fn current() -> io::Result<Self> {
         // A threaded hierarchy can place the workload coordinator and the
         // process leader under different CPU controllers.
-        Self::for_membership(std::fs::read_to_string("/proc/thread-self/cgroup")?)
+        Self::for_membership(crate::readings::text::<512, _>(
+            "/proc/thread-self/cgroup",
+            str::to_owned,
+        )?)
     }
 
     // Even for a service in a separate mount namespace, resolve the
     // membership against our mounts. Never follow paths through its root.
     fn for_membership(membership: String) -> io::Result<Self> {
         let file = std::fs::File::open("/proc/self/mountinfo")?;
-        let mut reader = io::BufReader::new(file);
-        let mut buf = Vec::new();
         let mut mounts = Vec::new();
-        while reader.read_until(b'\n', &mut buf)? != 0 {
-            if let Some(m) = std::str::from_utf8(&buf).ok().and_then(mount) {
+        crate::readings::lines(file, |line| {
+            if let Some(m) = std::str::from_utf8(line).ok().and_then(mount) {
                 mounts.push(m);
             }
-            buf.clear();
-        }
+        })?;
         Ok(Self { membership, mounts })
     }
 
@@ -193,7 +193,7 @@ impl Hierarchy {
 /// A missing controller file on v2 is normal at the hierarchy root and
 /// when a parent has not enabled delegation. Propagate all other errors.
 fn control(path: &Path) -> io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
+    match crate::readings::text::<256, _>(path, str::to_owned) {
         Ok(s) => Ok(Some(s)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),

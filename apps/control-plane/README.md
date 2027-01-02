@@ -7,6 +7,9 @@ Two entry points share the same validation and scoring code.
   team keys, agent enrolment, resumable uploads, a PostgreSQL queue and an
   [HTTP API](openapi.yaml) bound to a Unix socket. No public service is enabled.
 
+For an existing private instance, [upgrade the schema and revalidate](PRIVATE.md#upgrade-and-revalidate-private-history)
+before using new results. Preserve the database and object store as a pair.
+
 ## Rescore a corpus
 
 From the repository root, run the following command to reproduce the field
@@ -16,7 +19,9 @@ corpus under the current model.
 cargo run --locked --release -p darcbench-rescore -- corpus/2026-08/*.json > scores.ndjson
 ```
 
-Pass `--model dbs/0.1.0-dev` after the separator to select the older model.
+The default model is `dbs/0.3.0-dev`. Network remains a separate diagnostic
+outside its local total. Pass `--model dbs/0.1.0-dev` or
+`--model dbs/0.2.0-dev` after the separator to select a historical model.
 For reproducible batches, pin the target explicitly. An unsupported target
 exits with code 2 before reading inputs.
 
@@ -35,7 +40,8 @@ the file without printing local paths.
 
 - `rescored` includes the signed `original` card, the newly computed `rescored`
   card, the canonical source bundle digest, the run id, the validator version,
-  the independently computed `source_state` and both metric counts.
+  the independently computed `source_state`, `verification_scope` set to
+  `bundle_only` and both metric counts. The worker does not check event logs.
 - `rejected` includes an error code and no score cards. A score mismatch
   identifies the field. An inconsistent metric identifies the zero-based
   module and metric positions in the source arrays.

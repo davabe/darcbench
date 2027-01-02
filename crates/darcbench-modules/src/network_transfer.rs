@@ -68,7 +68,6 @@ const DOWNLOADS: [(MetricSpec, &str, usize); 2] = [
     ),
 ];
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<MetricSpec> {
     [DNS_MEAN, TCP_MEAN, TCP_JITTER, TLS_MEAN, TTFB_MEAN]
         .into_iter()
@@ -364,7 +363,7 @@ fn download_rate(streams: &[Option<Phases>]) -> Option<f64> {
 /// Trust anchors come from the host store - see ADR-0011: a tool running on
 /// someone else's server should trust the CAs that machine's administrator
 /// trusts, not a snapshot baked into the binary.
-fn tls_config() -> Result<Arc<rustls::ClientConfig>, ModuleError> {
+pub(crate) fn tls_config() -> Result<Arc<rustls::ClientConfig>, ModuleError> {
     let mut roots = rustls::RootCertStore::empty();
     let loaded = rustls_native_certs::load_native_certs();
     for certificate in loaded.certs {
@@ -2627,7 +2626,7 @@ mod tests {
         bundle.run.workload_profile = Some(darcbench_protocol::Profile::Quick);
         bundle.run.environment_digest = bundle.environment.performance_digest();
         module.metrics = output.metrics;
-        module.context = output.context;
+        module.context = output.context.into();
         module.warnings = output.warnings;
         align_test_clocks(module);
         module.status = if module.warnings.iter().any(|w| w.code.degrades_result()) {

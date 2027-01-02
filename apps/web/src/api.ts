@@ -15,10 +15,16 @@
  */
 
 import type { AgentMeta, Inventory, MemoryCapacity, PreflightCompleted, ProfileInfo, RunComparison, RunListEntry } from './types';
+import { unsavedRunIds } from '../../../crates/darcbench-agent/ui/live.mjs';
 
 // The proxy strips its mount path upstream. Resolve every endpoint, including
 // SSE and downloads, relative to the page so it stays inside that mount.
 const API = './api/v1';
+export interface HistoryPage {
+  runs: RunListEntry[];
+  next: string | null;
+  skipped: number;
+}
 export const AUTH_HELP = 'Not authenticated. Open the dashboard URL with its private #token= fragment. For a fixed token, add the encoded value yourself.';
 
 export class ApiError extends Error {
@@ -101,17 +107,27 @@ export const api = {
     return data.profiles;
   },
 
-  /**
-   * Every run this agent knows about: the one in flight, and the history.
-   *
-   * The endpoint merges the run manager with the on-disk index, so this is also
-   * the only way to see runs executed by a previous agent process. Bounded
-   * server-side at 200 historical rows; pagination arrives with the fleet views,
-   * so a caller that needs "all of them" does not exist yet.
-   */
-  async runs(): Promise<RunListEntry[]> {
-    const data = await request<{ runs: RunListEntry[] }>(`${API}/runs`);
-    return data.runs;
+  /** Reconnecting to live telemetry should not depend on a working run index. */
+  async liveOverview(): Promise<{ runs: RunListEntry[]; unsaved: string[] }> {
+    const data = await request<{ runs: RunListEntry[] }>(`${API}/runs?view=active`);
+    return { runs: data.runs, unsaved: unsavedRunIds(data) };
+  },
+
+  /** Pass the exact continuation back. Date.parse would lose nanoseconds. */
+  async savedRuns(after?: string): Promise<HistoryPage> {
+    const query = new URLSearchParams({ view: 'saved', limit: '50' });
+    if (after !== undefined) query.set('after', after);
+    const page = await request<HistoryPage>(`${API}/runs?${query}`);
+    if (!page || !Array.isArray(page.runs) || page.runs.length > 50
+      || !Number.isInteger(page.skipped) || page.skipped < 0 || page.skipped + page.runs.length > 50
+      || (page.next !== null && (typeof page.next !== 'string' || page.next === after
+        || page.next.length > 80 || !/^[\dT:.-]+Z~run_[0-9a-f]{32}$/.test(page.next)))
+      || page.runs.some(r => !r || !/^run_[0-9a-f]{32}$/.test(r.run_id)
+        || !['completed', 'cancelled', 'failed'].includes(r.state) || !Number.isFinite(Date.parse(r.finished_at ?? '')))
+      || new Set(page.runs.map(r => r.run_id)).size !== page.runs.length) {
+      throw new Error('The agent returned an invalid history page.');
+    }
+    return page;
   },
 
   /**
@@ -158,5 +174,27 @@ export const api = {
 
   eventsUrl(runId: string): string {
     return `${API}/runs/${encodeURIComponent(runId)}/events`;
+  },
+
+  reviewUrl(runId: string): string {
+    return `${API}/runs/${encodeURIComponent(runId)}/review`;
+  },
+
+  peaksUrl(runId: string, digest: string, above: number): string {
+    const query = new URLSearchParams({ digest, above: String(above) });
+    return `${API}/runs/${encodeURIComponent(runId)}/peaks?${query}`;
+  },
+
+  scoreUrl(runId: string, digest: string): string {
+    return `${API}/runs/${encodeURIComponent(runId)}/score?${new URLSearchParams({ digest })}`;
+  },
+
+  sheetUrl(runId: string, digest: string): string {
+    return `${API}/runs/${encodeURIComponent(runId)}/sheet?${new URLSearchParams({ digest })}`;
+  },
+
+  samplesUrl(runId: string, module: string, metric: string, cycle: number, digest: string): string {
+    const query = new URLSearchParams({ module, metric, cycle: String(cycle), digest });
+    return `${API}/runs/${encodeURIComponent(runId)}/samples?${query}`;
   },
 };

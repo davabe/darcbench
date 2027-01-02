@@ -39,7 +39,7 @@ use darcbench_protocol::metrics::{Metric, Warning, WarningCode};
 use darcbench_protocol::stats::Summary;
 use darcbench_protocol::ModuleId;
 
-use crate::container::{ContainerError, Image, Runtime, Sandbox};
+use crate::container::{disclosure, ContainerError, Image, Runtime, Sandbox};
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
     RepetitionPolicy, SafetyClass,
@@ -61,7 +61,6 @@ impl Shape {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<MetricSpec> {
     SHAPES
         .iter()
@@ -71,7 +70,7 @@ pub(crate) fn metric_specs() -> Vec<MetricSpec> {
 }
 
 /// The allow-list key for the image this module needs.
-const IMAGE_KEY: &str = "valkey";
+pub(crate) const IMAGE_KEY: &str = "valkey";
 
 /// Concurrent clients.
 ///
@@ -552,7 +551,7 @@ impl BenchmarkModule for DatabaseCache {
 
     fn run(
         &self,
-        _params: &ModuleParams,
+        params: &ModuleParams,
         reporter: &dyn ModuleReporter,
     ) -> Result<ModuleOutput, ModuleError> {
         let image = Image::from_allow_list(IMAGE_KEY).ok_or_else(|| {
@@ -566,7 +565,8 @@ impl BenchmarkModule for DatabaseCache {
         // misleading "no container runtime".
         image.reference().map_err(not_measured)?;
 
-        let runtime = Runtime::discover(reporter).map_err(not_measured)?;
+        let runtime =
+            Runtime::for_run(reporter, params.scratch_dir.as_deref()).map_err(not_measured)?;
         runtime.ensure_image_present(image).map_err(not_measured)?;
         runtime.probe_limits(image)?;
 
@@ -781,18 +781,7 @@ impl DatabaseCache {
                     Duration::from_secs(30),
                 )
                 .ok()
-                .filter(|output| output.succeeded())
-                // `CONFIG GET` answers with the name and then the value; the
-                // value is the second line.
-                .and_then(|output| {
-                    output
-                        .stdout
-                        .lines()
-                        .nth(1)
-                        .map(|value| value.trim().to_string())
-                })
-                // An empty "save" is a real configuration with no snapshot schedule.
-                .filter(|value| !value.is_empty() || name == "save")
+                .and_then(|output| disclosure::cache_setting(name, &output).map(str::to_owned))
                 .unwrap_or_else(|| "unknown".to_string())
         };
 
@@ -802,24 +791,7 @@ impl DatabaseCache {
                 Duration::from_secs(30),
             )
             .ok()
-            .filter(|output| output.succeeded())
-            .and_then(|output| {
-                output
-                    .stdout
-                    .lines()
-                    .find_map(|line| {
-                        line.trim()
-                            .strip_prefix("valkey_version:")
-                            .map(str::to_string)
-                    })
-                    .or_else(|| {
-                        output.stdout.lines().find_map(|line| {
-                            line.trim()
-                                .strip_prefix("redis_version:")
-                                .map(str::to_string)
-                        })
-                    })
-            })
+            .and_then(|output| disclosure::cache_version(&output).map(str::to_owned))
             .unwrap_or_else(|| "unknown".to_string());
 
         let mut context = serde_json::Map::new();

@@ -9,11 +9,15 @@
  *  - Motion is opt-out via `prefers-reduced-motion` in the stylesheet.
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 
 import type { CategoryScore, PreflightCompleted, RiskClass } from './types';
-import { metricId, type LogLine, type MetricRow, type TelemetryPoint } from './useRunStream';
+import { metricId, type CycleWindow, type LogLine, type MetricRow, type TelemetryPoint } from './useRunStream';
 import { formatMeasurements } from './format';
+import { SamplesDialog } from './SamplesDialog';
+import type { SavedReview } from './review';
+import { LoopbackNote, WebCapacityDetails, type CycleCapacity } from './webCapacity';
+import { PgbenchDetails, type CycleTiming } from './pgbench';
 
 /**
  * Whether this dashboard may spend anything on decoration right now.
@@ -150,7 +154,7 @@ const RISK_COPY: Record<RiskClass, { label: string; tone: string; detail: string
   production_risk: {
     label: 'Production risk',
     tone: 'bad',
-    detail: 'This machine may be serving live traffic. Running can disrupt services.',
+    detail: 'Running can disrupt live services or compete with maintenance. Review the findings before proceeding.',
   },
   unsupported: { label: 'Unsupported', tone: 'bad', detail: 'This environment cannot be measured.' },
 };
@@ -199,12 +203,14 @@ export function ScoreBoard({
   total,
   categories,
   provisional,
+  uncalibrated = false,
   verdict,
   runActive = false,
 }: {
   total: number | null;
   categories: CategoryScore[];
   provisional: boolean;
+  uncalibrated?: boolean;
   verdict: string | null;
   runActive?: boolean;
 }) {
@@ -220,7 +226,7 @@ export function ScoreBoard({
       <h2 id="scores-heading">Scores</h2>
       <div className={`total-card${motion && total !== null ? ' is-revealed' : ''}`}>
         <div className="tile-label">
-          DARCBench Total {provisional ? '(provisional)' : ''}
+          DARCBench Total {provisional ? '(provisional)' : uncalibrated ? '(uncalibrated)' : ''}
         </div>
         {/*
           The animated value is hidden from assistive technology and a plain,
@@ -283,6 +289,9 @@ function CategoryTile({
         {Math.round(shown ?? category.score)}
       </div>
       <span className="sr-only">{`${category.label} ${Math.round(category.score)}`}</span>
+      {category.key === 'network' && category.weight === 0 && (
+        <div className="muted">Diagnostic only · excluded from Total, stability and cap</div>
+      )}
       {category.weight > 0 && presentWeight > 0 && Number.isFinite(presentWeight) && (
         <div className="muted">
           Nominal {Math.round(category.weight * 100)}% · mean weight{' '}
@@ -319,13 +328,25 @@ const gib = (bytes: number) => bytes > 0 && bytes < 0.05 * 1024 ** 3 ? '<0.1' : 
 export function Telemetry({
   latest,
   history,
+  agentRssPeakBytes,
+  agentRssPartial,
+  recorded = false,
 }: {
   latest: TelemetryPoint | null;
   history: TelemetryPoint[];
+  agentRssPeakBytes?: number | null;
+  agentRssPartial?: boolean;
+  recorded?: boolean;
 }) {
   return (
     <section className="panel" aria-labelledby="telemetry-heading" aria-live="off">
-      <h2 id="telemetry-heading">Live telemetry</h2>
+      <h2 id="telemetry-heading">{recorded ? 'Recorded' : 'Live'} telemetry</h2>
+      {recorded && (
+        <p className="muted">
+          Charts show the last {history.length} {history.length === 1 ? 'reading' : 'readings'}.
+          The sampled agent peak uses all available readings.
+        </p>
+      )}
       <div className="tile-grid">
         <div className="tile">
           <div className="tile-label">CPU busy</div>
@@ -377,6 +398,19 @@ export function Telemetry({
           <div className="tile-value">{latest?.memUsed != null ? `${gib(latest.memUsed)} GiB` : '—'}</div>
           {latest?.memTotal != null && <div className="muted">of {gib(latest.memTotal)} GiB in /proc/meminfo</div>}
         </div>
+        {latest && (
+          <div className="tile">
+            <div className="tile-label">Agent RSS</div>
+            <div className="tile-value">
+              {latest.agentRssBytes == null ? 'Unavailable' : byteEstimate(latest.agentRssBytes)}
+            </div>
+            {agentRssPeakBytes != null && (
+              <div className="muted">
+                Sampled peak {byteEstimate(agentRssPeakBytes)}{agentRssPartial && ' · partial coverage'}
+              </div>
+            )}
+          </div>
+        )}
         <div className="tile">
           <div className="tile-label">CPU clock</div>
           <div className="tile-value">{latest?.freqMhz ? `${Math.round(latest.freqMhz)} MHz` : 'n/a'}</div>
@@ -403,17 +437,81 @@ export function Telemetry({
   );
 }
 
-export function MetricTable({ metrics }: { metrics: MetricRow[] }) {
+function CycleBrowser({ first, second, index, latestIndex, select, recorded }: CycleWindow & { recorded: boolean }) {
+  const label = `Cycles ${first} and ${second}`;
+  const latest = index === latestIndex;
+  return (
+    <div className="controls cycle-browser" role="group" aria-label="Finished measurements">
+      <span aria-live="polite" aria-atomic="true">
+        {label} · {latest ? (recorded ? 'latest pair' : 'following latest') : 'browsing history'}
+      </span>
+      <input
+        type="range" min={0} max={latestIndex} value={index}
+        aria-label="Browse measured cycles" aria-valuetext={label}
+        onChange={event => select(event.currentTarget.valueAsNumber)}
+      />
+      <button disabled={index === 0} onClick={() => select(index - 1)}>Older</button>
+      <button disabled={latest} onClick={() => select(index + 1)}>Newer</button>
+      <button disabled={latest} onClick={() => select(latestIndex)}>Latest</button>
+    </div>
+  );
+}
+
+// A new sample changes only its own row. Leave finished intervals formatted.
+const MeasurementRow = memo(function MeasurementRow({ metric, inspect }: {
+  metric: MetricRow; inspect?: (row: MetricRow) => void;
+}) {
+  const { summary } = metric;
+  const cv = summary?.cv ?? null;
+  const [value, low, high] = formatMeasurements(metric.value, ...(summary?.ci95 ?? []));
+  return (
+    <tr>
+      <td><code>{metric.module}</code></td>
+      <td>{metric.cycle ?? '—'}</td>
+      <td>
+        {inspect && summary && metric.cycle !== null ? (
+          <button type="button" className="sample-trigger" aria-haspopup="dialog"
+            aria-label={`Inspect repetitions for ${metric.module} ${metric.key} cycle ${metric.cycle}`}
+            onClick={() => inspect(metric)}>
+            <code>{metric.key}</code>
+          </button>
+        ) : <code>{metric.key}</code>}
+        {!summary && <span className="pill">live</span>}
+      </td>
+      <td className="num">{value}</td>
+      <td>{metric.unit}</td>
+      <td className="num">{summary?.n ?? '—'}</td>
+      <td className="num">{cv === null ? '—' : `${(cv * 100).toFixed(1)}%`}</td>
+      <td className="num">{summary?.ci95 ? `${low} – ${high}` : '—'}</td>
+    </tr>
+  );
+});
+
+export const MetricTable = memo(function MetricTable({
+  metrics, cycleWindow, webCapacity, pgbench, recorded = false, review,
+}: {
+  metrics: MetricRow[]; cycleWindow?: CycleWindow; webCapacity?: CycleCapacity[];
+  recorded?: boolean; review?: SavedReview; pgbench?: CycleTiming[];
+}) {
+  const [selected, inspect] = useState<MetricRow | null>(null);
   return (
     <section className="panel" aria-labelledby="metrics-heading">
       <h2 id="metrics-heading">Raw measurements</h2>
       <p className="muted">
-        Live values show the latest sample. Finished rows show the median. Median intervals assume
+        {!recorded && 'Live values show the latest sample. '}Finished rows show the median. Median intervals assume
         independent observations and are descriptive for adaptive sampling. Serial dependence
         can reduce coverage substantially.
         Cycle numbers start at zero.
+        {review && metrics.length > 0 && ' Select a metric name to check its individual repetitions.'}
       </p>
-      <div className="table-scroll">
+      {review && selected && (
+        <SamplesDialog review={review} row={selected} dismiss={() => inspect(null)} />
+      )}
+      {cycleWindow && <CycleBrowser {...cycleWindow} recorded={recorded} />}
+      {(!!webCapacity?.length || metrics.some(m => m.module === 'web.static')) && <LoopbackNote />}
+      {webCapacity?.map(item => <WebCapacityDetails key={item.cycle} {...item} />)}
+      {pgbench?.map(item => <PgbenchDetails key={item.cycle} {...item} />)}
+      <div className="table-scroll raw-measurements" role="region" aria-label="Measurement values" tabIndex={0}>
         <table>
           <thead>
             <tr>
@@ -431,46 +529,25 @@ export function MetricTable({ metrics }: { metrics: MetricRow[] }) {
             {metrics.length === 0 && (
               <tr>
                 <td colSpan={8} className="muted">
-                  No measurements yet.
+                  {recorded ? 'No measurements recorded.' : 'No measurements yet.'}
                 </td>
               </tr>
             )}
-            {metrics.map((metric) => {
-              const { summary } = metric;
-              const cv = summary?.cv ?? null;
-              const [value, low, high] = formatMeasurements(metric.value, ...(summary?.ci95 ?? []));
-              return (
-                <tr key={metricId(metric)}>
-                  <td><code>{metric.module}</code></td>
-                  <td>{metric.cycle ?? '—'}</td>
-                  <td>
-                    <code>{metric.key}</code>
-                    {!summary && <span className="pill">live</span>}
-                  </td>
-                  <td className="num">{value}</td>
-                  <td>{metric.unit}</td>
-                  <td className="num">{summary?.n ?? '—'}</td>
-                  <td className="num">
-                    {cv === null ? '—' : `${(cv * 100).toFixed(1)}%`}
-                  </td>
-                  <td className="num">
-                    {summary?.ci95 ? `${low} – ${high}` : '—'}
-                  </td>
-                </tr>
-              );
-            })}
+            {metrics.map(metric => <MeasurementRow key={metricId(metric)} metric={metric}
+              inspect={review ? inspect : undefined} />)}
           </tbody>
         </table>
       </div>
     </section>
   );
-}
+});
 
-export function EventLog({ lines }: { lines: LogLine[] }) {
+export function EventLog({ lines, recordedLimit }: { lines: LogLine[]; recordedLimit?: number }) {
   return (
     <section className="panel" aria-labelledby="log-heading">
       <h2 id="log-heading">Event log</h2>
-      <div className="log" role="log" aria-live="polite">
+      {recordedLimit && <p className="muted">Up to {recordedLimit} recent milestones and warnings.</p>}
+      <div className="log" role="log" aria-live={recordedLimit ? 'off' : 'polite'}>
         {lines.length === 0 && <p className="muted">Nothing yet.</p>}
         {lines.map((line) => (
           <div key={line.seq} className={`log-line log-${line.severity}`}>

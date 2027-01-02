@@ -18,6 +18,7 @@ pub mod cpu;
 pub mod memory;
 pub mod network;
 pub mod platform;
+mod readings;
 pub mod redact;
 pub mod software;
 pub mod storage;
@@ -233,22 +234,6 @@ pub(crate) fn read_into(path: &str, buffer: &mut String) -> bool {
     std::fs::File::open(path)
         .and_then(|mut file| file.read_to_string(buffer))
         .is_ok()
-}
-
-/// Reads at most `limit` bytes from the start of a file.
-///
-/// `/proc/cpuinfo` is rendered lazily by the kernel, one CPU block at a time,
-/// so the cost of reading it to EOF scales with the core count. Where only the
-/// first block is needed, bounding the read makes it constant instead: on a
-/// 64-vCPU host the full file is ~90 KiB of kernel-side formatting for a value
-/// that appears in the first 500 bytes.
-pub(crate) fn read_file_prefix(path: &str, limit: usize) -> Option<String> {
-    use std::io::Read;
-    let mut buffer = vec![0u8; limit];
-    let mut file = std::fs::File::open(path).ok()?;
-    let read = file.read(&mut buffer).ok()?;
-    buffer.truncate(read);
-    String::from_utf8(buffer).ok()
 }
 
 /// Reads a file and parses its trimmed contents.

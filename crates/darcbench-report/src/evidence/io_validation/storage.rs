@@ -1,8 +1,10 @@
-//! Independent storage v3 checks for the plan, logical I/O, operation times
+//! Independent storage v3 and v4 checks for the plan, logical I/O, operation times
 //! and order statistics. Verification never touches the benchmark fixture.
 
 use super::*;
 use darcbench_protocol::events::ModuleSampleEvent;
+
+mod calibration;
 
 const MIB: u64 = 1 << 20;
 const BLOCK: u64 = 4096;
@@ -216,12 +218,15 @@ impl Shape {
         .then_some(ops)
     }
 
-    /// Validate all bounds before replaying the mixed sequence. Only
-    /// the last probe can be clipped to the remaining phase budget.
+    /// Validate all bounds before replaying the mixed sequence. In v3
+    /// only the last probe can be clipped to the remaining phase budget.
     fn probe_floor_ms(&self, c: &Counts, plan: &Plan<'_>) -> Result<f64> {
         let issue = (self.key, COUNTS);
         let ops = c.operations_per_repetition;
         let ramp = self.limit.min(64);
+        let v4 = plan.module.module.version == "4.0.0";
+        // 3*(1 + 2 + ... + 2^15) exceeds the largest quota of 131072.
+        let max_probes = if v4 { 45 } else { 25 };
         if c.synchronous_jobs != self.depth
             || c.ramp_operations != ramp
             || c.phase_operation_limit != self.limit
@@ -229,10 +234,24 @@ impl Shape {
             || ops > self.limit
             || !ops.is_multiple_of(self.depth)
             || c.probe_batches.len() != c.probe_count
-            || !(1..=25).contains(&c.probe_count)
+            || !(1..=max_probes).contains(&c.probe_count)
             || c.measured_write_counts.len() != plan.measured
+            || c.probe_operations > self.limit
+            || c.operations_all_phases != ramp + c.probe_operations + ops * plan.reps() as u64
+            || c.p99_rank != self.tail.map(|_| (99 * ops).div_ceil(100))
+            || c.tail_observations.len()
+                != if self.tail.is_some() {
+                    plan.measured
+                } else {
+                    0
+                }
         {
             return Err(issue);
+        }
+        if v4 {
+            let decision = calibration::replay(self, c, plan)
+                .ok_or((self.key, "context.io_counts.calibration"))?;
+            return Ok(decision.setup_ns as f64 / 1_000_000.0);
         }
         let mut previous = 0;
         let mut probes = 0;
@@ -260,14 +279,6 @@ impl Shape {
         if c.probe_operations != probes
             || c.budget_limited != (ops == self.limit || probes == self.limit)
             || (probes < self.limit && ops > 4 * previous)
-            || c.operations_all_phases != ramp + probes + ops * plan.reps() as u64
-            || c.p99_rank != self.tail.map(|_| (99 * ops).div_ceil(100))
-            || c.tail_observations.len()
-                != if self.tail.is_some() {
-                    plan.measured
-                } else {
-                    0
-                }
         {
             return Err(issue);
         }
@@ -358,7 +369,7 @@ impl Shape {
                 if !fits(t.sum_ms, duration_ms)
                     || (matches!(
                         m.module.version.as_str(),
-                        "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3"
+                        "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0"
                     ) && !t.consistent_quantiles(ops, duration_ms))
                     || !plausible_tail(ops, t.p99_ms, t.less, t.equal, t.sum_ms, duration_ms)
                 {
@@ -381,8 +392,10 @@ impl Shape {
                 true,
                 &tails,
                 ops >= 100
-                    && (!matches!(m.module.version.as_str(), "3.1.1" | "3.1.2" | "3.1.3")
-                        || tails.iter().all(|p| p.value > 0.0)),
+                    && (!matches!(
+                        m.module.version.as_str(),
+                        "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0"
+                    ) || tails.iter().all(|p| p.value > 0.0)),
             )?;
         }
         if self.writes {
@@ -410,7 +423,11 @@ impl Shape {
 
 /// A failed attempt can end at any repetition, including the last.
 /// Derived latency statistics are never a second invocation.
-pub(in crate::evidence) fn matches_prefix(samples: &[ModuleSampleEvent], profile: Profile) -> bool {
+pub(in crate::evidence) fn matches_prefix(
+    samples: &[ModuleSampleEvent],
+    profile: Profile,
+    version: &str,
+) -> bool {
     let (warmups, measured, target_ms) = crate::evidence::schedule(profile);
     let share = crate::evidence::storage_share(target_ms);
     samples
@@ -424,6 +441,11 @@ pub(in crate::evidence) fn matches_prefix(samples: &[ModuleSampleEvent], profile
             let Some(ops) = shape.operations(&series[0]) else {
                 return false;
             };
+            // An unreported trace can still rule out sizes which cannot
+            // occur on either side of the slow-device guard.
+            if version == "4.0.0" && shape.tail.is_some() && (26..100).contains(&ops) {
+                return false;
+            }
             series.iter().enumerate().all(|(rep, s)| {
                 s.metric_key == key
                     && s.unit == shape.unit()
@@ -457,6 +479,35 @@ fn mixed_writes(phase: u64, attempt: usize, ops: u64) -> u64 {
     writes
 }
 
+/// Explain only searches which can be reconstructed. The report also
+/// serves old records, where a probe count cannot recover missing clocks.
+pub(crate) fn storage_calibration(
+    module: &ModuleResult,
+    profile: Profile,
+) -> Vec<crate::StorageCalibration> {
+    if module.module.id.as_str() != "storage.mixed" || module.module.version != "4.0.0" {
+        return Vec::new();
+    }
+    let (warmups, measured, target_ms) = crate::evidence::schedule(profile);
+    let plan = Plan {
+        module,
+        warmups,
+        measured,
+        target_ms,
+    };
+    let share = crate::evidence::storage_share(target_ms);
+    KEYS.iter()
+        .filter_map(|key| {
+            let raw = module.context.get("io_counts")?.get(key)?;
+            calibration::replay(
+                &Shape::new(key, share),
+                &Counts::deserialize(raw).ok()?,
+                &plan,
+            )
+        })
+        .collect()
+}
+
 /// Charge setup before the first emitted sample without running the
 /// mixed write-count reconstruction a second time.
 pub(in crate::evidence) fn calibration_floor_ms(
@@ -483,7 +534,7 @@ pub(in crate::evidence) fn scratch_mount(
 ) -> Result<Option<darcbench_inventory::storage::target::ScratchMount>> {
     use darcbench_inventory::storage::target::ScratchMount;
 
-    if !matches!(module.module.version.as_str(), "3.1.2" | "3.1.3") {
+    if !matches!(module.module.version.as_str(), "3.1.2" | "3.1.3" | "4.0.0") {
         return Ok(None);
     }
     let invalid = ("", "context.scratch_mount");
@@ -515,7 +566,7 @@ pub(in crate::evidence) fn scratch_mount(
     // Explicit nulls distinguish a probe without a device from a malformed
     // producer that failed to record the field at all.
     if mount.filesystem != fs
-        || (mount.is_mirror() && module.module.version != "3.1.3")
+        || (mount.is_mirror() && !matches!(module.module.version.as_str(), "3.1.3" | "4.0.0"))
         || !mount.is_canonical()
         || serde_json::to_value(&mount).as_ref().ok() != Some(raw)
     {
@@ -529,6 +580,11 @@ pub(super) fn check(plan: &Plan<'_>) -> Result<f64> {
     scratch_mount(m)?;
     let ctx = &m.context;
     let p = ctx.get("plan").ok_or(BAD_PLAN)?;
+    if m.module.version == "4.0.0"
+        && p.get("calibration_policy").and_then(Value::as_str) != Some("median_of_three_v1")
+    {
+        return Err(BAD_PLAN);
+    }
     let fixture = p
         .get("fixture_bytes")
         .and_then(Value::as_u64)

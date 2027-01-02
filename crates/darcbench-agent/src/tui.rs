@@ -255,6 +255,7 @@ struct View {
     total: Option<f64>,
     uncalibrated: bool,
     scores_final: bool,
+    scores_withheld: bool,
     risk: Option<String>,
     state: RunState,
     started: Instant,
@@ -292,6 +293,7 @@ impl View {
             total: None,
             uncalibrated: true,
             scores_final: false,
+            scores_withheld: false,
             risk: None,
             state: RunState::Created,
             started: Instant::now(),
@@ -542,10 +544,13 @@ impl View {
             Event::RunCompleted(completed) => {
                 self.metrics.retain(|key, _| key.cycle.is_some());
                 self.state = completed.state;
+                self.scores_withheld = self.state != RunState::Completed
+                    || completed.verdict.state == darcbench_protocol::ResultState::Invalid;
             }
             Event::RunInvalidated(_) => {
                 self.metrics.retain(|key, _| key.cycle.is_some());
                 self.state = RunState::Failed;
+                self.scores_withheld = true;
             }
             _ => {}
         }
@@ -712,8 +717,8 @@ pub(crate) async fn drive(handle: Arc<RunHandle>) -> Result<Outcome> {
     let backlog = handle.events_since(None).unwrap_or_default();
 
     let mut view = View::new(handle.profile);
-    for envelope in &backlog {
-        view.fold(envelope);
+    for envelope in backlog {
+        view.fold(&envelope);
     }
 
     let guard = TerminalGuard::enter()?;
@@ -724,7 +729,7 @@ pub(crate) async fn drive(handle: Arc<RunHandle>) -> Result<Outcome> {
     let mut terminal = ManuallyDrop::new(Terminal::new(CrosstermBackend::new(std::io::stdout()))?);
     terminal.clear()?;
 
-    let mut keys = key_reader();
+    let mut keys = key_reader()?;
     let mut ticker = tokio::time::interval(FRAME);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -759,6 +764,7 @@ pub(crate) async fn drive(handle: Arc<RunHandle>) -> Result<Outcome> {
                 if view.state.is_terminal() || handle.state().is_terminal() {
                     if !view.state.is_terminal() {
                         view.state = handle.state();
+                        view.scores_withheld = handle.bundle().is_none_or(|b| !b.source_allows_scores());
                     }
                     // Draw the settled state before leaving, so the last thing
                     // on screen is the finished run and not the frame before it.
@@ -795,7 +801,7 @@ enum Stream {
 /// Returns once the channel is empty, so the caller can draw one frame that
 /// reflects everything that has arrived rather than one event out of a burst.
 fn drain(
-    events: &mut tokio::sync::broadcast::Receiver<Envelope>,
+    events: &mut tokio::sync::broadcast::Receiver<Arc<Envelope>>,
     handle: &RunHandle,
     view: &mut View,
 ) -> Stream {
@@ -839,28 +845,30 @@ fn is_quit(key: &KeyEvent) -> bool {
 /// `event::read` blocks, so it cannot run on a runtime worker. The thread ends
 /// when the receiver is dropped: the send fails and the loop breaks, which
 /// happens within one poll interval of the dashboard exiting.
-fn key_reader() -> tokio::sync::mpsc::UnboundedReceiver<KeyEvent> {
+fn key_reader() -> std::io::Result<tokio::sync::mpsc::UnboundedReceiver<KeyEvent>> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    std::thread::spawn(move || loop {
-        match event::poll(Duration::from_millis(100)) {
-            Ok(true) => match event::read() {
-                Ok(TermEvent::Key(key)) => {
-                    if tx.send(key).is_err() {
+    std::thread::Builder::new()
+        .name("darcbench-keys".into())
+        .spawn(move || loop {
+            match event::poll(Duration::from_millis(100)) {
+                Ok(true) => match event::read() {
+                    Ok(TermEvent::Key(key)) => {
+                        if tx.send(key).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                },
+                Ok(false) => {
+                    if tx.is_closed() {
                         break;
                     }
                 }
-                Ok(_) => {}
                 Err(_) => break,
-            },
-            Ok(false) => {
-                if tx.is_closed() {
-                    break;
-                }
             }
-            Err(_) => break,
-        }
-    });
-    rx
+        })?;
+    Ok(rx)
 }
 
 // --- rendering -------------------------------------------------------------
@@ -1287,6 +1295,14 @@ fn render_metrics(frame: &mut Frame<'_>, area: Rect, view: &View) {
 }
 
 fn render_scores(frame: &mut Frame<'_>, area: Rect, view: &View) {
+    if view.scores_withheld {
+        frame.render_widget(
+            Paragraph::new("  Scores withheld. Measurements are for diagnosis only.")
+                .block(panel("scores")),
+            area,
+        );
+        return;
+    }
     if view.categories.is_empty() {
         let waiting = if view.uncalibrated {
             "  scores appear as modules complete - this model is uncalibrated"
@@ -1738,6 +1754,41 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn scores_withheld_on_a_terminal_failure_even_after_a_full_frame() {
+        use darcbench_protocol::{events::RunCompleted, ResultState, Verdict};
+        for (state, verdict) in [
+            (RunState::Completed, ResultState::Invalid),
+            (RunState::Cancelled, ResultState::Partial),
+            (RunState::Failed, ResultState::Invalid),
+        ] {
+            let mut view = populated();
+            assert_eq!(view.total, Some(996.0));
+            view.fold(&envelope(
+                1000,
+                Event::RunCompleted(RunCompleted {
+                    state,
+                    verdict: Verdict {
+                        state: verdict,
+                        reasons: vec![],
+                        validator_version: "test".into(),
+                    },
+                    duration_ms: 1000,
+                    modules_completed: 1,
+                    modules_failed: 0,
+                    final_seq: 1000,
+                }),
+            ));
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(110, 4)).unwrap();
+            terminal
+                .draw(|frame| render_scores(frame, frame.area(), &view))
+                .unwrap();
+            let text = as_text(terminal.backend().buffer());
+            assert!(text.contains("Scores withheld"));
+            assert!(!text.contains("996") && !text.contains("1024"));
+        }
     }
 
     #[test]

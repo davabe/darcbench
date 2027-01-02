@@ -2,7 +2,7 @@
 
 This analysis uses STRIDE and the trust boundaries in
 [the architecture](ARCHITECTURE.md). It describes the implementation prepared
-for the local `0.3.0-rc.2` candidate. References to code and tests explain
+for the local `0.3.0-rc.3` candidate. References to code and tests explain
 how to inspect a control. They imply no external audit, approval, deployment
 or execution of a release workflow.
 
@@ -195,6 +195,9 @@ the exception for writing under a server configuration directory.
   The command checks for existing managed files, backups and references.
   It locks the state and configuration directories, writes a recovery
   receipt before moving any original aside and records the backup digest.
+  A gap in the reference scan prevents replacement of an existing file.
+  Status and rollback use the same file checks. Status reports changes
+  to either file without disclosing its contents or modifying the files.
 - The generated prefix is a normalised absolute path with a trailing slash
   and a restricted alphabet. For a non-root prefix the snippet redirects
   the directory URL without its slash using HTTP 308. The proxy removes the
@@ -325,7 +328,7 @@ absent. The release test also hashes the packaged executable independently
 and checks the claim on a run interrupted after replacing a private copy.
 
 Offline and private checks award at most `SelfReported`. Scores under
-`dbs/0.2.0-dev` are uncalibrated. A public service with nonce redemption,
+`dbs/0.3.0-dev` are uncalibrated. A public service with nonce redemption,
 build checks and higher verification tiers is [design work](PUBLIC-RESULTS.md).
 A release artifact attestation alone cannot prevent replay of old results.
 
@@ -355,6 +358,25 @@ report when appropriate. The agent refuses private upload of such a file.
 Review free-form context, warnings, timestamps and hardware details before
 sharing any report. Redaction is not anonymisation. Run IDs are random,
 but the same signing key can link multiple results.
+
+### Local CLI control
+
+`run --local-control` creates a single Linux
+[abstract Unix socket](https://man7.org/linux/man-pages/man7/unix.7.html)
+for one run. Its name is discoverable and carries no file permissions.
+Each end checks the kernel peer UID and compares the visible user namespace
+with its own before exchanging application data. The state directory must
+belong to the account. Treat all processes under that account as trusted.
+They can query progress, request cancellation or impersonate the listener.
+Use a dedicated account for unattended work.
+
+One connection carries one short command. A cancellation requires the
+current full run ID. It can only request a cooperative stop on the handle
+owned by the listener. There is no command to launch work or read files.
+Replies are provisional. Validate the published recording separately.
+The server processes one request at a time with a 500 ms deadline and a
+100 ms pause between connections. Local contention or name squatting can
+still prevent monitoring or startup. Ordinary CLI runs have no such listener.
 
 ### T-DOS-STREAM — Resource exhaustion via slow SSE clients
 

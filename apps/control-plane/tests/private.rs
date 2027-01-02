@@ -34,6 +34,18 @@ fn private_history() {
         )
         .expect("file");
     }
+    // Sign an old diagnostic using the test installation key.
+    let mut old: Bundle =
+        serde_json::from_slice(&fs::read(root.join("small")).expect("small file"))
+            .expect("small fixture");
+    old.modules[0].module.id = darcbench_protocol::ModuleId::new("database.cache").expect("id");
+    old.modules[0].error = Some("nothing was measured. It said: private-marker".into());
+    old.sign(&key).expect("legacy diagnostic signature");
+    fs::write(
+        root.join("private-diagnostic"),
+        serde_json::to_vec(&old).expect("legacy diagnostic JSON"),
+    )
+    .expect("legacy diagnostic file");
     let status = Command::new("python3")
         .arg("-I")
         .arg("tests/private.py")

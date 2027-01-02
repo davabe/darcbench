@@ -8,9 +8,12 @@
 #![cfg_attr(not(test), deny(clippy::print_stdout, clippy::print_stderr))]
 
 mod artifacts;
+mod attempts;
 mod cli;
+mod completions;
 mod config;
 mod connected;
+mod event_bytes;
 mod evidence_cost;
 mod external;
 mod follow;
@@ -19,7 +22,11 @@ mod memory_scope;
 mod preflight;
 mod proxy;
 mod runner;
+mod samples;
 mod server;
+mod status_output;
+mod strict;
+mod summary;
 mod tui;
 mod ui;
 
@@ -32,7 +39,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use darcbench_inventory::{memory::format_bytes as human_bytes, Inventory, RedactionPolicy};
 use darcbench_protocol::RunState;
-use darcbench_report::{verify_offline, AgentKey};
+use darcbench_report::{verify_offline, AgentKey, AuthenticatedBundle, BundleMeta};
 use tokio_util::sync::CancellationToken;
 
 use cli::{noteln, outln, Cli, Command, ProxyCommand, Style};
@@ -40,10 +47,26 @@ use config::{AccessToken, AgentConfig};
 use runner::{RunManager, AGENT_VERSION};
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse()
+        .and_then(Cli::checked_output)
+        .unwrap_or_else(|e| e.exit());
     init_logging(&cli);
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let mut builder = if matches!(
+        cli.command,
+        Some(Command::Run { .. } | Command::Serve { .. })
+    ) {
+        // Module parallelism is chosen separately, from the measured CPU
+        // allocation. The scheduler handles control and monitoring only.
+        let workers = scheduler_workers()
+            .context("cannot start the agent workers. Check process, thread and memory limits")?;
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(workers);
+        builder
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+    };
+    let runtime = builder
         .enable_all()
         .build()
         .context("could not start the async runtime")?;
@@ -56,6 +79,27 @@ fn main() -> Result<()> {
             std::process::exit(1);
         }
     }
+}
+
+/// Tokio can panic when starting a worker or the first blocking task.
+/// Probe the scheduler, workload and watchdog slots together before
+/// opening state. Capacity may still change after the check.
+fn scheduler_workers() -> io::Result<usize> {
+    let parallel = std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+    let gate = std::sync::Mutex::new(());
+    std::thread::scope(|scope| {
+        // Dropping the lock releases all probes, including on early return.
+        let _held = gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let probe = || std::thread::Builder::new().spawn_scoped(scope, || drop(gate.lock()));
+        // One scheduler and two blocking tasks can run concurrently.
+        // A second scheduler is useful when there is room for it.
+        for _ in 0..3 {
+            probe()?;
+        }
+        Ok(if parallel && probe().is_ok() { 2 } else { 1 })
+    })
 }
 
 fn init_logging(cli: &Cli) {
@@ -90,6 +134,7 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             print_welcome(&style, &state_dir);
             Ok(0)
         }
+        Some(Command::Completions { shell }) => completions::print(shell, cli.json),
         Some(Command::Connect(action)) => {
             let output = connected::run(action, &state_dir).await?;
             outln!("{output}");
@@ -119,6 +164,7 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             plan,
             force,
             output,
+            local_control,
         }) => {
             run(
                 &cli,
@@ -127,6 +173,7 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
                 runner::RunPlan::from_cli(plan)?,
                 force,
                 output,
+                local_control,
             )
             .await
         }
@@ -166,11 +213,21 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             seconds,
             connections,
         ),
-        Some(Command::Status { limit }) => status(&cli, &style, &state_dir, limit),
+        Some(Command::Status { live: true, .. }) => {
+            runner::control::request(&state_dir, cli.json, None).await
+        }
+        Some(Command::Cancel { run_id }) => {
+            runner::control::request(&state_dir, cli.json, Some(run_id)).await
+        }
+        Some(Command::Status { limit, .. }) => status(&cli, &style, &state_dir, limit),
         Some(Command::Compare {
             baseline,
             candidate,
-        }) => compare(&cli, &style, &state_dir, &baseline, &candidate),
+            scope,
+            recordings,
+        }) => compare(
+            &cli, &style, &state_dir, &baseline, &candidate, scope, recordings,
+        ),
         Some(Command::Prune {
             older_than_days,
             keep_last,
@@ -189,8 +246,48 @@ async fn dispatch(mut cli: Cli) -> Result<i32> {
             run_id,
             html,
             diagnostics,
-        }) => report(&cli, &state_dir, run_id, html, diagnostics),
-        Some(Command::Verify { path, events }) => verify(&cli, &style, &path, events.as_deref()),
+            summary,
+            score,
+            sheet,
+            timeline,
+            external_above,
+            samples,
+            cycle,
+        }) => {
+            if sheet {
+                summary::report(&state_dir, run_id, summary::View::Sheet)
+            } else if score {
+                summary::report(&state_dir, run_id, summary::View::Score { json: cli.json })
+            } else if let Some(selection) = samples {
+                summary::report(
+                    &state_dir,
+                    run_id,
+                    summary::View::Samples {
+                        selection: &selection,
+                        cycle: cycle.unwrap_or(0),
+                        json: cli.json,
+                    },
+                )
+            } else if timeline {
+                summary::report(
+                    &state_dir,
+                    run_id,
+                    summary::View::Timeline {
+                        json: cli.json,
+                        external_above,
+                    },
+                )
+            } else if summary {
+                summary::report(&state_dir, run_id, summary::View::Summary)
+            } else {
+                report(&cli, &state_dir, run_id, html, diagnostics)
+            }
+        }
+        Some(Command::Verify {
+            path,
+            events,
+            require_complete,
+        }) => verify(&cli, &style, &path, events.as_deref(), require_complete),
         Some(Command::Uninstall { confirm }) => uninstall(&cli, &style, &state_dir, confirm),
     }
 }
@@ -274,7 +371,7 @@ fn print_welcome(style: &Style, state_dir: &std::path::Path) {
     const LABEL: usize = 16;
     for (label, value) in [
         ("agent", AGENT_VERSION.to_string()),
-        ("state", state_dir.display().to_string()),
+        ("state", cli::path_label(state_dir)),
         (
             "scoring model",
             darcbench_scoring::SCORING_MODEL_VERSION.to_string(),
@@ -322,6 +419,7 @@ fn doctor(
     state_dir: &std::path::Path,
     plan: runner::RunPlan,
 ) -> Result<i32> {
+    let build = BundleMeta::new(AGENT_VERSION);
     let inventory = Inventory::collect();
     let registry = darcbench_modules::Registry::builtin();
     let thermals = darcbench_inventory::TelemetrySampler::new().cpu_thermals();
@@ -333,11 +431,24 @@ fn doctor(
         .any(|id| id.as_str() == darcbench_modules::memory_bandwidth::MODULE_ID)
         .then(|| memory_scope::MemoryScope::observe(&inventory.cpu, &params));
     if cli.json {
+        // A prerelease can keep its agent version across workload revisions.
+        // Let offline callers verify the selected contracts before load.
+        let module_versions: std::collections::BTreeMap<_, _> = plan
+            .modules()
+            .iter()
+            .filter_map(|id| {
+                let module = registry.get(id)?;
+                Some((id.as_str(), module.manifest().version.clone()))
+            })
+            .collect();
         outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "agent_version": AGENT_VERSION,
-                "state_dir": state_dir,
+                "agent_build_hash": build.agent_build_hash,
+                "build_target": build.build_target,
+                "build_profile": build.build_profile,
+                "state_dir": artifacts::json_path(state_dir),
                 "ui_bundled": ui::has_bundled_ui(),
                 "scoring_model": darcbench_scoring::SCORING_MODEL_VERSION,
                 "scoring_calibrated": false,
@@ -350,12 +461,19 @@ fn doctor(
                 "effective_cpus": inventory.cpu.logical_cpus,
                 "worker_limit": inventory.cpu.logical_cpus,
                 "affinity_cpus": inventory.cpu.affinity_cpu_count,
+                "affinity_topology": inventory.cpu.affinity_topology(),
                 "proc_stat_cpus": inventory.cpu.proc_stat_cpu_count,
                 "cgroup_cpu_quota": inventory.platform.cgroup_cpu_limit,
                 "cgroup_cpu_budgets": inventory.platform.cgroup_cpu_budgets,
                 "memory_capacity": inventory.memory_capacity(),
                 "memory_plan": memory_plan,
+                "md_raid": inventory.storage.md_raid,
+                "production_indicators": {
+                    "hosting_panel": !inventory.software.panels.is_empty(),
+                    "service_listener": inventory.software.has_service_listener(),
+                },
                 "modules": plan.modules(),
+                "module_versions": module_versions,
                 "preflight": result,
                 "gaps": inventory.gaps,
             }))?
@@ -376,7 +494,13 @@ fn doctor(
 
     outln!("  {}", heading(style, "AGENT"));
     row("version", AGENT_VERSION);
-    row("state directory", &state_dir.display().to_string());
+    row("build target", &build.build_target);
+    row("build profile", &build.build_profile);
+    row(
+        "executable",
+        build.agent_build_hash.as_deref().unwrap_or("unavailable"),
+    );
+    row("state directory", &cli::path_label(state_dir));
     row(
         "bundled web UI",
         if ui::has_bundled_ui() {
@@ -401,6 +525,23 @@ fn doctor(
     row("worker limit", &inventory.cpu.logical_cpus.to_string());
     let count = |n: Option<usize>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
     row("affinity cpus", &count(inventory.cpu.affinity_cpu_count));
+    row(
+        "affinity cores",
+        &inventory.cpu.affinity_topology().map_or_else(
+            || "unknown".into(),
+            |t| {
+                format!(
+                    "{} ({})",
+                    t.reported_cores,
+                    if t.includes_siblings {
+                        "includes siblings"
+                    } else {
+                        "one logical CPU per core"
+                    }
+                )
+            },
+        ),
+    );
     row("counter cpus", &count(inventory.cpu.proc_stat_cpu_count));
     row("cpu quota", &inventory.cpu_quota_description());
     row(
@@ -454,6 +595,16 @@ fn doctor(
                 human_bytes(memory.single_bytes),
                 memory.threads,
                 human_bytes(memory.multi_bytes_per_thread)
+            ),
+        );
+        row(
+            "cache probe",
+            &darcbench_report::measurement::cache_probe(
+                memory.cache_bytes,
+                memory
+                    .cache_review
+                    .as_ref()
+                    .map(|r| r.shared_l2_bytes_per_worker),
             ),
         );
         match memory.cache_review {
@@ -611,6 +762,13 @@ async fn serve(
         );
     }
 
+    // The inventory is a snapshot and omits sockets bound before listen().
+    // Win the actual bind before creating a key or reconciling old results.
+    // No request is accepted or URL printed until startup succeeds.
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .with_context(|| format!("could not bind {address}"))?;
+
     config::prepare_state_dir(&state_dir).context("refusing unsafe agent state directory")?;
     let _state = artifacts::state_lock(&state_dir, false)?;
     let key = Arc::new(
@@ -632,11 +790,16 @@ async fn serve(
         non_loopback_requested: !ip.is_loopback(),
     };
     tracing::info!(
-        state_dir = %config.state_dir.display(),
+        state_dir = %cli::path_label(&config.state_dir),
         non_loopback = config.non_loopback_requested,
         "agent configured"
     );
 
+    // Rebuilding a stale index can parse every old bundle in the archive.
+    // Exclude active measurements, then release before serving any clients.
+    let startup = artifacts::history_lock(&state_dir).context(
+        "state busy or unavailable during dashboard startup. Retry after the active operation",
+    )?;
     let manager = Arc::new(RunManager::new(state_dir, key));
     // Once, at startup, before anything can ask for a run list. This is what
     // lets a fresh `serve` show the runs a previous process executed, and what
@@ -646,6 +809,7 @@ async fn serve(
         Ok(found) => warn_interrupted(style, found.as_deref()),
         Err(error) => tracing::warn!(%error, "could not check for interrupted runs"),
     }
+    drop(startup);
     let app = server::router(server::AppState {
         manager: manager.clone(),
         token: access_token,
@@ -654,9 +818,6 @@ async fn serve(
     });
 
     let signal = shutdown_signal().context("could not register dashboard shutdown signals")?;
-    let listener = tokio::net::TcpListener::bind(address)
-        .await
-        .with_context(|| format!("could not bind {address}"))?;
 
     let mut out = io::stdout();
     if cli.json {
@@ -811,6 +972,25 @@ async fn supervise<T>(
     result
 }
 
+/// The CLI can be the last reader of a failed publication. Show the local
+/// diagnosis even when no report exists. Keep partial scores in the evidence.
+fn write_run_outcome(out: &mut impl Write, bundle: &darcbench_report::Bundle) -> io::Result<()> {
+    writeln!(out, "  run          {}", bundle.run.run_id)?;
+    writeln!(out, "  state        {:?}", bundle.run.state)?;
+    writeln!(out, "  verdict      {:?}", bundle.verdict.state)?;
+    if let Some(reason) = &bundle.run.stopped_because {
+        writeln!(
+            out,
+            "  reason       {}",
+            reason.replace(char::is_control, " ")
+        )?;
+    }
+    if !bundle.source_allows_scores() {
+        return writeln!(out, "  Scores withheld for an incomplete or invalid run.");
+    }
+    write_score_summary(out, &bundle.scores)
+}
+
 fn write_score_summary(
     out: &mut impl Write,
     scores: &darcbench_scoring::ScoreCard,
@@ -825,6 +1005,9 @@ fn write_score_summary(
         )?;
     }
     writeln!(out, "  {}", score_notes::coverage(scores))?;
+    if let Some(note) = score_notes::withheld(scores) {
+        writeln!(out, "  {note}")?;
+    }
     for (key, value) in &scores.facets {
         writeln!(out, "  {key:<12} {value:.0}  derived facet")?;
     }
@@ -847,6 +1030,50 @@ fn write_score_summary(
     }
 }
 
+fn write_json_line(
+    writer: impl Write,
+    value: &impl serde::Serialize,
+    pretty: bool,
+) -> io::Result<()> {
+    let mut out = io::BufWriter::new(writer);
+    if pretty {
+        serde_json::to_writer_pretty(&mut out, value)?;
+    } else {
+        serde_json::to_writer(&mut out, value)?;
+    }
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+/// Attempt both outputs independently. If publication and the optional
+/// export both fail, stdout can be the only copy of the signed diagnosis.
+fn emit_run(
+    mut out: impl Write,
+    bundle: &darcbench_report::Bundle,
+    export: Option<artifacts::Export<'_>>,
+    json: bool,
+    style: &Style,
+    published: Option<&std::path::Path>,
+) -> Result<()> {
+    let extra = export.map(|file| file.write_json(bundle)).transpose();
+    if json {
+        write_json_line(out, bundle, false)?;
+    } else {
+        writeln!(out)?;
+        write_run_outcome(&mut out, bundle)?;
+        if let Some(dir) = published {
+            writeln!(out)?;
+            writeln!(
+                out,
+                "  {}",
+                style.dim(&format!("Artifacts: {}/", cli::path_label(dir)))
+            )?;
+        }
+    }
+    extra.context("could not write the additional --output file")?;
+    Ok(())
+}
+
 async fn run(
     cli: &Cli,
     style: &Style,
@@ -854,6 +1081,7 @@ async fn run(
     plan: runner::RunPlan,
     force: bool,
     output: Option<std::path::PathBuf>,
+    local_control: bool,
 ) -> Result<i32> {
     let export = output
         .as_deref()
@@ -867,24 +1095,29 @@ async fn run(
     let _state = artifacts::state_lock(&state_dir, false)?;
     let key = Arc::new(AgentKey::load_or_create(&state_dir.join("agent.key"))?);
     config::mark_state_dir(&state_dir).context("could not mark the agent state directory")?;
+    // The CLI writes this run's row after publication. Reading older
+    // bundles here would warm the machine just before measurement.
+    let startup = artifacts::history_lock(&state_dir)
+        .context("state busy or unavailable before starting the benchmark")?;
     let manager = Arc::new(RunManager::new(state_dir.clone(), key));
-    manager.reconcile_index();
+    drop(startup);
 
-    let dashboard = tui::should_render(style.is_enabled(), cli.no_tui);
+    let dashboard = !cli.json && tui::should_render(style.is_enabled(), cli.no_tui);
 
-    // No banner is printed here. Each of the three paths below already
-    // introduces the run: the dashboard draws its own header, `follow::plain`
-    // prints one from `run.created` - where it can also report the module count
-    // and agent version, which are not known until the run exists - and `--json`
-    // must emit nothing but the bundle. Printing one here as well put the
-    // banner on screen twice for every plain-output run.
-    //
-    // `start` rather than `run_to_completion`: the run has to be observable
-    // while it happens. `run_to_completion` is start-then-await with nothing in
-    // between, which is exactly the silence this replaces.
+    // Plain output and the TUI subscribe after the run has started. Only
+    // the JSON command can promise there will be no readers of the live stream.
+    let delivery = if cli.json {
+        runner::EventDelivery::LogOnly
+    } else {
+        runner::EventDelivery::Live
+    };
+    let require_all = plan.require_all();
+    let control = local_control
+        .then(|| runner::control::bind(&_state))
+        .transpose()?;
     let signal = shutdown_signal().context("could not register benchmark shutdown signals")?;
     let handle = manager
-        .start(plan, force)
+        .start_with_delivery(plan, force, delivery)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let observe = async {
@@ -899,7 +1132,8 @@ async fn run(
         handle.wait_for_terminal().await;
         Ok::<(), anyhow::Error>(())
     };
-    if let Some(result) = supervise(&manager, signal, observe).await {
+    let watched = runner::control::watch(control, &handle, observe);
+    if let Some(result) = supervise(&manager, signal, watched).await {
         result?;
     }
 
@@ -907,33 +1141,22 @@ async fn run(
         .bundle()
         .ok_or_else(|| anyhow::anyhow!("the run finished without producing a bundle"))?;
 
-    if let Some(export) = export {
-        export
-            .write(&serde_json::to_vec_pretty(&bundle)?)
-            .context("could not write the additional --output file")?;
+    let published =
+        (!cli.json && manager.is_published(&handle)).then(|| manager.run_dir(&handle.id));
+    emit_run(
+        io::stdout().lock(),
+        bundle,
+        export,
+        cli.json,
+        style,
+        published.as_deref(),
+    )?;
+    if require_all && cli.json && handle.state() == RunState::Failed && bundle.modules.is_empty() {
+        noteln!("darcbench: no workloads completed. See the run events or use doctor --require-all --json with the same plan for diagnostics.");
     }
-
-    let mut out = io::stdout();
-    if cli.json {
-        writeln!(out, "{}", serde_json::to_string(&bundle)?)?;
-    } else {
-        writeln!(out)?;
-        writeln!(out, "  run          {}", handle.id)?;
-        writeln!(out, "  state        {:?}", handle.state())?;
-        writeln!(out, "  verdict      {:?}", bundle.verdict.state)?;
-        write_score_summary(&mut out, &bundle.scores)?;
-        if manager.run_dir(&handle.id).join("bundle.json").is_file() {
-            writeln!(out)?;
-            writeln!(
-                out,
-                "  {}",
-                style.dim(&format!(
-                    "Artifacts: {}/runs/{}/",
-                    state_dir.display(),
-                    handle.id
-                ))
-            )?;
-        }
+    if require_all && handle.state() == RunState::Completed && strict::check(bundle).is_err() {
+        noteln!("darcbench: --require-all needs a complete result for every requested module in every cycle, without degradation. See the signed report.");
+        return Ok(1);
     }
     Ok(match handle.state() {
         RunState::Completed if !handle.durability_unconfirmed() => 0,
@@ -944,11 +1167,9 @@ async fn run(
 
 /// Opens the run index and brings it into agreement with the bundles on disk.
 ///
-/// Every read-only command does this rather than trusting whatever the index
-/// happened to contain: an operator may have run a benchmark from a different
-/// process, deleted a directory by hand, or be using a machine where the index
-/// was never written. Reconciling first costs one directory listing and makes
-/// the answer describe the disk rather than the database.
+/// Idle status and pruning refresh stale rows. This can require reading
+/// every bundle after a restore. Call only while holding the corresponding
+/// history or operation lease on managed state.
 fn open_reconciled_index(
     style: &Style,
     state_dir: &std::path::Path,
@@ -969,6 +1190,16 @@ fn open_reconciled_index(
     };
     match index.reconcile(&state_dir.join("runs")) {
         Ok(outcome) => {
+            if outcome.invalid_keys != 0 {
+                reconciled = false;
+                noteln!(
+                    "{}",
+                    style.yellow(&format!(
+                        "{} history row(s) have an unreadable run ID. Rebuild the local index before pruning.",
+                        outcome.invalid_keys
+                    ))
+                );
+            }
             if !outcome.unreadable.is_empty() {
                 reconciled = false;
                 // Named because a command that acts on the index - `prune`
@@ -978,7 +1209,7 @@ fn open_reconciled_index(
                 noteln!(
                     "{}",
                     style.yellow(&format!(
-                        "{} run(s) could not be read during the index scan. Affected IDs include {}",
+                        "{} run(s) could not be read or authenticated during the index scan. Affected IDs include {}",
                         outcome.unreadable.len(),
                         outcome.unreadable.join(", ")
                     ))
@@ -1001,6 +1232,12 @@ fn open_reconciled_index(
 /// On stderr, so a listing piped to another tool stays a listing.
 fn warn_interrupted(style: &Style, interrupted: Option<&[artifacts::Interrupted]>) {
     for run in interrupted.unwrap_or_default() {
+        for label in &run.container_labels {
+            noteln!(
+                "{} · check container ownership and activity before cleanup · {label}",
+                run.run_id
+            );
+        }
         noteln!(
             "{}",
             style.yellow(&format!(
@@ -1009,7 +1246,7 @@ fn warn_interrupted(style: &Style, interrupted: Option<&[artifacts::Interrupted]
                 run.stage,
                 run.paths
                     .iter()
-                    .map(|path| path.display().to_string())
+                    .map(|path| cli::path_label(path))
                     .collect::<Vec<_>>()
                     .join(", ")
             ))
@@ -1022,13 +1259,46 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
     // it replaces opened a complete inventory, every metric and every
     // per-repetition sample to read four fields, once per run.
     let mut interrupted = Some(Vec::new());
+    let mut state_busy = false;
+    let mut history_checked = true;
     let runs = if state_dir.try_exists()? {
         let _state = artifacts::state_lock(state_dir, false)?;
         if state_dir.join("agent.key").try_exists()? {
-            let (index, _) = open_reconciled_index(style, state_dir);
-            interrupted = artifacts::interrupted(state_dir)
-                .context("could not check for interrupted runs")?;
-            index.list(limit)?
+            match artifacts::archive_lock(state_dir) {
+                Ok(_read) => {
+                    let (index, checked) = open_reconciled_index(style, state_dir);
+                    history_checked = checked;
+                    interrupted = artifacts::interrupted(state_dir)
+                        .context("could not check for interrupted runs")?;
+                    let runs_dir = state_dir.join("runs");
+                    let mut rows = index.list(limit)?;
+                    // A partial scan or concurrent restore must not bring
+                    // back an older projection of the affected file.
+                    rows.retain(|row| {
+                        let current = row.run_id.parse().is_ok_and(|id| {
+                            artifacts::bundle_metadata(&runs_dir, &id)
+                                .is_some_and(|meta| row.matches_file(&meta))
+                        });
+                        history_checked &= current;
+                        current
+                    });
+                    rows
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    state_busy = true;
+                    history_checked = false;
+                    interrupted = None;
+                    crate::index::RunIndex::cached_runs(
+                        state_dir.join(crate::index::INDEX_FILE),
+                        limit,
+                    )
+                    .unwrap_or_else(|_| {
+                        noteln!("Cached run list unavailable while the agent is busy.");
+                        Vec::new()
+                    })
+                }
+                Err(e) => return Err(e.into()),
+            }
         } else {
             Vec::new()
         }
@@ -1037,34 +1307,37 @@ fn status(cli: &Cli, style: &Style, state_dir: &std::path::Path, limit: usize) -
     };
 
     if cli.json {
-        outln!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "runs": runs.iter().map(|run| serde_json::json!({
-                    "run_id": run.run_id,
-                    "profile": run.profile,
-                    "workload_profile": run.workload_profile,
-                    "cycle_target_minutes": run.cycle_target_minutes,
-                    "run_state": run.run_state,
-                    "uncalibrated": run.uncalibrated,
-                    "build_profile": run.build_profile,
-                    "finished_at": run.finished_at,
-                    "duration_ms": run.duration_ms,
-                    "total_score": run.total_score,
-                    "total_is_standard": run.total_is_standard,
-                    "result_state": run.result_state,
-                    "scoring_model": run.scoring_model,
-                    "environment_digest": run.environment_digest,
-                    "bundle_digest": run.bundle_digest,
-                    "modules": run.modules,
-                })).collect::<Vec<_>>(),
-                // Null means undecidable while another process holds a run.
-                "interrupted": interrupted,
-            }))?
-        );
+        let view = status_output::StatusOutput {
+            history_checked,
+            interrupted: interrupted.as_deref(),
+            runs: &runs,
+            state_busy,
+        };
+        cli::finish_output(write_json_line(io::stdout().lock(), &view, false));
         return Ok(0);
     }
     warn_interrupted(style, interrupted.as_deref());
+
+    if state_busy {
+        outln!(
+            "{}",
+            style.yellow("State busy. Only cached results are shown and they may be stale.")
+        );
+        if runs.is_empty() {
+            outln!("No cached rows available. Retry when the operation has finished.");
+            return Ok(0);
+        }
+    }
+
+    if !history_checked && !state_busy {
+        outln!(
+            "{}",
+            style.yellow("History is incomplete. Check the saved files and retry when idle.")
+        );
+        if runs.is_empty() {
+            return Ok(0);
+        }
+    }
 
     if runs.is_empty() {
         outln!(
@@ -1117,59 +1390,99 @@ fn compare(
     cli: &Cli,
     style: &Style,
     state_dir: &std::path::Path,
-    baseline: &str,
-    candidate: &str,
+    baseline: &std::path::Path,
+    candidate: &std::path::Path,
+    scope: index::ComparisonScope,
+    recordings: bool,
 ) -> Result<i32> {
-    // Validated before they reach the index, so a malformed argument is a clear
-    // error rather than an empty result that looks like "no such run".
-    for id in [baseline, candidate] {
-        if id.parse::<darcbench_protocol::RunId>().is_err() {
-            noteln!("{}", style.red(&format!("`{id}` is not a run id")));
+    let comparison = if recordings {
+        index::RunIndex::compare_recordings(baseline, candidate, scope)?
+    } else {
+        let [Some(baseline), Some(candidate)] = [baseline, candidate]
+            .map(|path| path.to_str()?.parse::<darcbench_protocol::RunId>().ok())
+        else {
+            noteln!(
+                "{}",
+                style.red("expected two run IDs. Use --recordings for two directories.")
+            );
             return Ok(2);
-        }
-    }
-
-    let _state = artifacts::state_lock(state_dir, false)?;
-    let Some(comparison) = index::RunIndex::compare_saved(
-        &state_dir.join("runs"),
-        &baseline.parse()?,
-        &candidate.parse()?,
-    )?
-    else {
-        noteln!(
-            "{}",
-            style.red("one or both runs are not in this state directory")
-        );
-        return Ok(2);
+        };
+        let _state = artifacts::state_lock(state_dir, false)?;
+        let _read = artifacts::archive_lock(state_dir)?;
+        let Some(comparison) = index::RunIndex::compare_saved_with_scope(
+            &state_dir.join("runs"),
+            &baseline,
+            &candidate,
+            scope,
+        )?
+        else {
+            noteln!(
+                "{}",
+                style.red("one or both runs are not in this state directory")
+            );
+            return Ok(2);
+        };
+        comparison
     };
 
     if cli.json {
-        outln!(
-            "{}",
-            serde_json::to_string(&serde_json::json!({
-                "baseline": comparison.baseline.run_id,
-                "candidate": comparison.candidate.run_id,
-                "baseline_info": comparison.baseline.comparison_summary(),
-                "candidate_info": comparison.candidate.comparison_summary(),
-                "uncalibrated": comparison.baseline.uncalibrated || comparison.candidate.uncalibrated,
-                "comparable": comparison.comparable,
-                "comparability_status": comparison.comparability_status.as_str(),
-                "incomparable_reasons": comparison.incomparable_reasons,
-                "comparability_unknown_reasons": comparison.comparability_unknown_reasons,
-                "total": {
-                    "baseline": comparison.baseline.total_score,
-                    "candidate": comparison.candidate.total_score,
-                },
-                "web_latency": comparison.web_latency,
-                "metrics": comparison.metric_summaries(),
-                "unmatched": comparison.unmatched,
-            }))?
-        );
+        let mut result = serde_json::json!({
+            "scope": scope,
+            "inventory_changed": comparison.baseline.environment_digest != comparison.candidate.environment_digest,
+            "baseline_inventory": comparison.baseline.environment_digest,
+            "candidate_inventory": comparison.candidate.environment_digest,
+            "baseline": comparison.baseline.run_id,
+            "candidate": comparison.candidate.run_id,
+            "baseline_info": comparison.baseline.comparison_summary(),
+            "candidate_info": comparison.candidate.comparison_summary(),
+            "uncalibrated": comparison.baseline.uncalibrated || comparison.candidate.uncalibrated,
+            "comparable": comparison.comparable,
+            "comparability_status": comparison.comparability_status.as_str(),
+            "incomparable_reasons": comparison.incomparable_reasons,
+            "comparability_unknown_reasons": comparison.comparability_unknown_reasons,
+            "total": {
+                "baseline": comparison.baseline.total_score,
+                "candidate": comparison.candidate.total_score,
+            },
+            "web_latency": comparison.web_latency,
+            "metrics": comparison.metric_summaries(),
+            "unmatched": comparison.unmatched,
+        });
+        if recordings {
+            result["recordings"] = serde_json::to_value(&comparison.recordings)?;
+        }
+        outln!("{}", serde_json::to_string(&result)?);
         return Ok(0);
     }
 
     outln!();
     outln!("  {}  {}", brand(style), style.dim("compare"));
+    for (side, info) in &comparison.recordings {
+        outln!(
+            "    {side} · verified signed bundle and {} events · {}",
+            info.events,
+            info.bundle_digest
+        );
+        if !info.telemetry_recomputed {
+            outln!("    {side} · historical telemetry could not be reconstructed");
+        }
+    }
+    match scope {
+        index::ComparisonScope::SameHost => {
+            outln!("    same-host · requires matching performance inventories")
+        }
+        index::ComparisonScope::CrossHost => {
+            outln!("    cross-host · differences may include hardware and configuration");
+            outln!(
+                "    baseline inventory  {}",
+                comparison.baseline.environment_digest
+            );
+            outln!(
+                "    candidate inventory {}",
+                comparison.candidate.environment_digest
+            );
+        }
+    }
     outln!();
     for (side, run) in [
         ("baseline ", &comparison.baseline),
@@ -1183,6 +1496,12 @@ fn compare(
             run.scoring_model,
             run.result_state
         );
+        outln!(
+            "              {}",
+            run.agent_build_hash
+                .as_deref()
+                .unwrap_or("executable hash unavailable")
+        );
     }
     outln!();
 
@@ -1191,7 +1510,12 @@ fn compare(
         index::ComparabilityStatus::Comparable => outln!(
             "  {} {}",
             style.green(&style.invert(" COMPARABLE ")),
-            style.dim("matching inventory and signed workload conditions")
+            style.dim(match scope {
+                index::ComparisonScope::SameHost =>
+                    "matching inventory and signed workload conditions",
+                index::ComparisonScope::CrossHost =>
+                    "matching signed workload conditions across inventories",
+            })
         ),
         index::ComparabilityStatus::Incomparable => {
             outln!(
@@ -1478,28 +1802,22 @@ fn report(
 ) -> Result<i32> {
     let bundle = load_bundle(state_dir, run_id)?;
     if html {
-        outln!("{}", darcbench_report::html::render(&bundle));
+        outln!("{}", darcbench_report::html::render_authenticated(&bundle));
     } else if diagnostics {
-        outln!(
-            "{}",
-            serde_json::to_string_pretty(&diagnostic_report(&bundle)?)?
-        );
+        let report = diagnostic_report(&bundle)?;
+        cli::finish_output(write_json_line(io::stdout().lock(), &report, true));
+    } else if bundle.has_private_diagnostic() {
+        anyhow::bail!("the signed result may include private container output. Use --html or --diagnostics for a summary. Verify the original file locally.");
     } else if bundle.environment.has_private_mount_data() {
         anyhow::bail!("the signed legacy bundle includes private mount data or a hardware address. Use --html or --diagnostics for a redacted report. The original file is unchanged.");
-    } else if cli.json {
-        outln!("{}", serde_json::to_string(&bundle)?);
     } else {
-        outln!("{}", serde_json::to_string_pretty(&bundle)?);
+        cli::finish_output(write_json_line(io::stdout().lock(), &*bundle, !cli.json));
     }
     Ok(0)
 }
 
-fn diagnostic_report(bundle: &darcbench_report::Bundle) -> Result<serde_json::Value> {
-    let checked = verify_offline(bundle);
-    anyhow::ensure!(
-        checked.signature_valid == Some(true),
-        "invalid bundle signature"
-    );
+fn diagnostic_report(bundle: &AuthenticatedBundle) -> Result<serde_json::Value> {
+    let checked = bundle.verify_offline();
     checked
         .evidence
         .context("inconsistent measurement evidence")?;
@@ -1518,21 +1836,24 @@ fn diagnostic_report(bundle: &darcbench_report::Bundle) -> Result<serde_json::Va
     }))
 }
 
-fn load_bundle(
-    state_dir: &std::path::Path,
-    run_id: Option<String>,
-) -> Result<darcbench_report::Bundle> {
+fn load_bundle(state_dir: &std::path::Path, run_id: Option<String>) -> Result<AuthenticatedBundle> {
     let _state = artifacts::state_lock(state_dir, false)?;
+    let _read = artifacts::archive_lock(state_dir)?;
     let runs_dir = state_dir.join("runs");
     if let Some(raw) = run_id {
         return Ok(artifacts::read_signed_bundle(&runs_dir, &raw.parse()?)?);
     }
 
+    latest_bundle(&runs_dir)
+}
+
+// Caller holds the state lock for the entire search.
+fn latest_bundle(runs_dir: &std::path::Path) -> Result<AuthenticatedBundle> {
     // Restoring or copying a run changes filesystem timestamps. The signed
     // finish time is independent of the cache and retains nanosecond precision.
-    config::validate_directory(&runs_dir, true)?;
-    let mut newest: Option<darcbench_report::Bundle> = None;
-    for entry in std::fs::read_dir(&runs_dir)? {
+    config::validate_directory(runs_dir, true)?;
+    let mut newest: Option<AuthenticatedBundle> = None;
+    for entry in std::fs::read_dir(runs_dir)? {
         let Ok(id) = entry?
             .file_name()
             .to_string_lossy()
@@ -1540,7 +1861,7 @@ fn load_bundle(
         else {
             continue;
         };
-        let Ok(bundle) = artifacts::read_signed_bundle(&runs_dir, &id) else {
+        let Ok(bundle) = artifacts::read_signed_bundle(runs_dir, &id) else {
             noteln!("warning: skipping unreadable or unverified run {id}");
             continue;
         };
@@ -1562,24 +1883,37 @@ fn verify(
     style: &Style,
     path: &std::path::Path,
     events: Option<&std::path::Path>,
+    require_complete: bool,
 ) -> Result<i32> {
-    let raw = std::fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
-    let bundle = darcbench_report::Bundle::from_json(&raw)
-        .with_context(|| format!("{} is not a valid bundle", path.display()))?;
+    anyhow::ensure!(
+        !require_complete || events.is_some(),
+        "--require-complete requires --events"
+    );
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("could not read {}", cli::path_label(path)))?;
+    let bundle = darcbench_report::Bundle::from_json_file(file)
+        .with_context(|| format!("{} is not a valid bundle", cli::path_label(path)))?;
 
-    drop(raw);
-    let outcome = verify_offline(&bundle);
-    let log = if let Some(events) = events {
+    let (outcome, log) = if let Some(events) = events {
         let file = std::fs::File::open(events)
-            .with_context(|| format!("could not read {}", events.display()))?;
-        Some(darcbench_report::event_log::verify_reader(
-            &bundle,
-            std::io::BufReader::new(file),
-        ))
+            .with_context(|| format!("could not read {}", cli::path_label(events)))?;
+        let (outcome, log) =
+            darcbench_report::event_log::verify_recording(&bundle, std::io::BufReader::new(file));
+        (outcome, Some(log))
     } else {
-        None
+        (verify_offline(&bundle), None)
     };
     let signature_ok = outcome.signature_valid == Some(true);
+    let verified = signature_ok
+        && log.as_ref().is_none_or(Result::is_ok)
+        && outcome.verdict.state != darcbench_protocol::ResultState::Invalid;
+    // Never report a completion policy result from an invalid recording.
+    let completion =
+        (require_complete && verified).then(|| strict::check_recording(&bundle, &outcome));
+    let producer = bundle
+        .meta
+        .reported_executable_hash()
+        .filter(|_| signature_ok);
     let evidence = match outcome.evidence {
         Ok(counts) => {
             let mut fields = serde_json::to_value(counts)?;
@@ -1590,31 +1924,48 @@ fn verify(
     };
 
     if cli.json {
+        let mut report = serde_json::json!({
+            "path": artifacts::json_path(path),
+            "signature_valid": signature_ok,
+            "agent_build_hash": producer,
+            "evidence": evidence,
+            "event_log": log.as_ref().map(|result| match result {
+                Ok(log) => serde_json::json!({
+                    "consistent": true,
+                    "events": log.events,
+                    "signed_prefix": bundle.run.event_count,
+                    "telemetry_recomputed": log.telemetry_recomputed,
+                    "telemetry_ticks": bundle.telemetry.samples,
+                    "agent_rss": bundle.telemetry.agent_rss.filter(|_| log.telemetry_recomputed),
+                    "agent_rss_by_cycle": log.agent_rss_by_cycle,
+                    "interrupted_streams": log.interrupted_streams,
+                }),
+                Err(error) => serde_json::json!({"consistent": false, "error": error.to_string()}),
+            }),
+            "scores_recomputed_match": outcome.recomputation_matched,
+            "score_mismatch_field": outcome.mismatch_field,
+            "score_card_matched": outcome.score_card.map(|card| card.is_ok()),
+            "score_card_mismatch_field": outcome.score_card.and_then(Result::err),
+            "verdict": outcome.verdict,
+            "digest": match &log {
+                Some(Ok(checked)) => Some(checked.bundle_digest.clone()),
+                _ => bundle.digest().ok(),
+            },
+        });
+        if require_complete {
+            report["completion"] = match completion {
+                Some(result) => {
+                    serde_json::json!({"passed": result.is_ok(), "failure": result.err()})
+                }
+                None => serde_json::Value::Null,
+            };
+        }
+        outln!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
         outln!(
             "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "path": path,
-                "signature_valid": signature_ok,
-                "evidence": evidence,
-                "event_log": log.as_ref().map(|result| match result {
-                    Ok(log) => serde_json::json!({
-                        "consistent": true,
-                        "events": log.events,
-                        "signed_prefix": bundle.run.event_count,
-                        "telemetry_recomputed": log.telemetry_recomputed,
-                    }),
-                    Err(error) => serde_json::json!({"consistent": false, "error": error.to_string()}),
-                }),
-                "scores_recomputed_match": outcome.recomputation_matched,
-                "score_mismatch_field": outcome.mismatch_field,
-                "score_card_matched": outcome.score_card.map(|card| card.is_ok()),
-                "score_card_mismatch_field": outcome.score_card.and_then(Result::err),
-                "verdict": outcome.verdict,
-                "digest": bundle.digest().ok(),
-            }))?
+            style.bold(&format!("Verifying {}", cli::path_label(path)))
         );
-    } else {
-        outln!("{}", style.bold(&format!("Verifying {}", path.display())));
         outln!(
             "  signature        {}",
             if signature_ok {
@@ -1622,6 +1973,10 @@ fn verify(
             } else {
                 style.red("INVALID")
             }
+        );
+        outln!(
+            "  signed agent     {}",
+            producer.unwrap_or("hash unavailable")
         );
         outln!(
             "  score recompute  {}",
@@ -1705,15 +2060,42 @@ fn verify(
         }
         if let Some(log) = &log {
             match log {
-                Ok(verified) => outln!(
-                    "  event log        {} signed events and 2 notifications checked, {}",
-                    bundle.run.event_count,
-                    if verified.telemetry_recomputed {
-                        "telemetry recomputed"
-                    } else {
-                        "legacy telemetry count checked"
+                Ok(verified) => {
+                    outln!(
+                        "  event log        {} signed events and 2 notifications checked, {}",
+                        bundle.run.event_count,
+                        if verified.telemetry_recomputed {
+                            "telemetry recomputed"
+                        } else {
+                            "legacy telemetry count checked"
+                        }
+                    );
+                    if !verified.interrupted_streams.is_empty() {
+                        outln!(
+                            "  interrupted      {} sample streams, excluded from scoring (see --json)",
+                            verified.interrupted_streams.len()
+                        );
                     }
-                ),
+                    if let Some(rss) = bundle
+                        .telemetry
+                        .agent_rss
+                        .filter(|_| verified.telemetry_recomputed)
+                    {
+                        outln!(
+                            "  agent RSS        {} to {} observed ({}/{} ticks)",
+                            human_bytes(rss.min_bytes),
+                            human_bytes(rss.max_bytes),
+                            rss.samples,
+                            bundle.telemetry.samples
+                        );
+                        if !verified.agent_rss_by_cycle.is_empty() {
+                            outln!(
+                                "                   {} cycle windows available with --json",
+                                verified.agent_rss_by_cycle.len()
+                            );
+                        }
+                    }
+                }
                 Err(error) => outln!("  event log        {}", style.red(&error.to_string())),
             }
         }
@@ -1721,23 +2103,27 @@ fn verify(
         for reason in &outcome.verdict.reasons {
             outln!("    - {reason:?}");
         }
+        if require_complete {
+            match completion {
+                None => outln!("  completion       unchecked (verification failed)"),
+                Some(Ok(())) => outln!("  completion       all selected work completed"),
+                Some(Err(reason)) => outln!("  completion       {reason}"),
+            }
+        }
     }
 
-    Ok(
-        if signature_ok
-            && log.as_ref().is_none_or(Result::is_ok)
-            && outcome.verdict.state != darcbench_protocol::ResultState::Invalid
-        {
-            0
-        } else {
-            3
-        },
-    )
+    Ok(if !verified {
+        3
+    } else if matches!(completion, Some(Err(_))) {
+        4
+    } else {
+        0
+    })
 }
 
 fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: bool) -> Result<i32> {
     let removed = artifacts::uninstall(state_dir, confirm)
-        .with_context(|| format!("could not safely uninstall {}", state_dir.display()))?;
+        .with_context(|| format!("could not safely uninstall {}", cli::path_label(state_dir)))?;
     let note = "Uninstall removes verified local state only. Review proxy status and roll back any managed proxy first.";
     if cli.json {
         outln!(
@@ -1751,7 +2137,7 @@ fn uninstall(cli: &Cli, style: &Style, state_dir: &std::path::Path, confirm: boo
     } else {
         outln!("{}", style.bold("DARCBench uninstall"));
         outln!("  {note}");
-        outln!("  {}", state_dir.display());
+        outln!("  {}", cli::path_label(state_dir));
         if removed {
             outln!("  {}", style.green("Removed."));
         } else if !state_dir.try_exists()? {
@@ -1773,6 +2159,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn json_line_matches_both_formats_and_preserves_write_and_flush_failures() {
+        let value = serde_json::json!({"data":"ñ\n".repeat(32_768),"completed":true});
+        struct Broken {
+            on_write: bool,
+        }
+        impl std::io::Write for Broken {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.on_write {
+                    Err(std::io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(bytes.len())
+                }
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        }
+        for (pretty, mut expected) in [
+            (false, serde_json::to_vec(&value).unwrap()),
+            (true, serde_json::to_vec_pretty(&value).unwrap()),
+        ] {
+            let mut bytes = Vec::new();
+            write_json_line(&mut bytes, &value, pretty).unwrap();
+            expected.push(b'\n');
+            assert_eq!(bytes, expected);
+            for on_write in [false, true] {
+                assert_eq!(
+                    write_json_line(Broken { on_write }, &value, pretty)
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::BrokenPipe
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_ignored_signal_mask_is_read_from_the_right_line() {
         let status = "Name:\tdarcbench\nSigBlk:\t0000000000000001\n\
                       SigIgn:\t0000000000001000\nSigCgt:\t0000000000000001\n";
@@ -1790,12 +2213,14 @@ mod tests {
         ))
         .unwrap();
         let key = AgentKey::generate().unwrap();
-        assert!(diagnostic_report(&original).is_ok());
+        assert!(
+            diagnostic_report(&AuthenticatedBundle::try_from(original.clone()).unwrap()).is_ok()
+        );
         let mut b = original.clone();
         b.run.state = RunState::Cancelled;
-        assert!(diagnostic_report(&b).is_err());
+        assert!(AuthenticatedBundle::try_from(b.clone()).is_err());
         b.sign(&key).unwrap();
-        let report = diagnostic_report(&b).unwrap();
+        let report = diagnostic_report(&AuthenticatedBundle::try_from(b).unwrap()).unwrap();
         assert_eq!(report["verdict"]["state"], "invalid");
         assert!(report["diagnostics"]["cycles"].is_array());
         for change in ["telemetry", "score", "unknown"] {
@@ -1806,7 +2231,10 @@ mod tests {
                 _ => b.scores.scoring_model = "dbs/unknown".into(),
             }
             b.sign(&key).unwrap();
-            assert!(diagnostic_report(&b).is_err(), "{change}");
+            assert!(
+                diagnostic_report(&AuthenticatedBundle::try_from(b).unwrap()).is_err(),
+                "{change}"
+            );
         }
     }
 
@@ -1885,6 +2313,69 @@ mod tests {
     }
 
     #[test]
+    fn a_late_export_failure_preserves_the_json_or_plain_terminal_result() {
+        let bundle: darcbench_report::Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        let root =
+            std::env::temp_dir().join(darcbench_protocol::RunId::try_new().unwrap().as_str());
+        config::create_private_directory(&root).unwrap();
+        for json in [false, true] {
+            let path = root.join(format!("extra-{json}.json"));
+            let export = artifacts::Export::plan(&root.join("state"), &path).unwrap();
+            std::fs::write(&path, b"occupied").unwrap();
+            let mut out = Vec::new();
+            let err = emit_run(
+                &mut out,
+                &bundle,
+                Some(export),
+                json,
+                &Style::new(false),
+                None,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("--output"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"occupied");
+            if json {
+                let mut expected = Vec::new();
+                write_json_line(&mut expected, &bundle, false).unwrap();
+                assert_eq!(out, expected);
+            } else {
+                let text = String::from_utf8(out).unwrap();
+                assert!(text.contains(bundle.run.run_id.as_str()));
+                assert!(!text.contains("Artifacts:"));
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn run_output_keeps_the_reason_but_suppresses_unusable_scores() {
+        let mut bundle: darcbench_report::Bundle = serde_json::from_str(include_str!(
+            "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
+        ))
+        .unwrap();
+        let render = |bundle: &darcbench_report::Bundle| {
+            let mut out = Vec::new();
+            write_run_outcome(&mut out, bundle).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(render(&bundle).contains("Provisional scores"));
+        bundle.run.stopped_because = Some("Failed to save.\n\x1b[2J".into());
+        for state in [RunState::Cancelled, RunState::Failed, RunState::Completed] {
+            bundle.run.state = state;
+            if state == RunState::Completed {
+                bundle.verdict.state = darcbench_protocol::ResultState::Invalid;
+            }
+            let text = render(&bundle);
+            assert!(text.contains("Failed to save.  [2J"));
+            assert!(text.contains("Scores withheld"));
+            assert!(!text.contains("total ") && !text.contains("Provisional"));
+        }
+    }
+
+    #[test]
     fn terminal_summary_keeps_grade_coverage_and_stability_evidence_separate() {
         let bundle: darcbench_report::Bundle = serde_json::from_str(include_str!(
             "../../../corpus/2026-08/run_90e392e0cc87c9c5c6dac6d50d38010a.json"
@@ -1904,6 +2395,9 @@ mod tests {
             .score_run(darcbench_protocol::Profile::Custom, &[]);
         let text = render(&empty);
         assert!(text.contains("No stability estimate"));
+        assert!(text.contains("Insufficient evidence to score WordPress Hosting"));
+        assert!(!text.contains("Next.js"));
+        assert!(!measured.contains("Insufficient evidence to score"));
         assert!(text.contains("total        n/a"));
         assert!(!text.contains("factor"));
         empty.total = Some(400.0);

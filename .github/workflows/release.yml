@@ -224,3 +224,28 @@ jobs:
             --notes-file notes/notes.md \
             "${flags[@]}" \
             dist/*.tar.gz dist/SHA256SUMS dist/AGENT-BUILD-HASHES
+
+      - name: Verify the published channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=false
+          if [[ "$VERSION" == *-* ]]; then
+            prerelease=true
+          fi
+          # GitHub's tag and Latest reads may lag release creation.
+          verify_channel() {
+            gh api "repos/$GH_REPO/releases/tags/$TAG" |
+              jq -e --arg tag "$TAG" --argjson expected "$prerelease" \
+                '.tag_name == $tag and .draft == false and .prerelease == $expected' || return 1
+            if [[ "$prerelease" == true ]]; then
+              gh api "repos/$GH_REPO/releases/latest" |
+                jq -e --arg tag "$TAG" '.tag_name != $tag and .prerelease == false' || return 1
+            fi
+          }
+          for delay in 0 2 5 10 20; do
+            sleep "$delay"
+            if verify_channel; then exit 0; fi
+          done
+          echo "::error::Published release channel did not match $TAG. Inspect the release before announcing it."
+          exit 1

@@ -1,5 +1,27 @@
 # Session continuity
 
+## 2026-12-29 | CPU baseline reset
+
+- The pending RC3 now uses `cpu.mixed@4.0.0`. A matching agent version
+  alone cannot identify the JSON workload. Check the executable hash
+  and `doctor --json` module versions before starting a fresh series.
+- See the [JSON allocation experiment](experiments/2026-12-29-json-allocation.md).
+  Preserve 1.x, 2.x and 3.x results and keep private traces out of the repository.
+
+## 2026-12-28 | 0.3.0-rc.3 under review
+
+- The [candidate](../CHANGELOG.md) is pending review. No publication,
+  field qualification, independent reviewer or reference calibration is implied.
+- Keep the five-host [field study](FIELD-STUDY.md) separate from
+  [reference calibration](CALIBRATION-RUNBOOK.md). Collect new runs with
+  one verified executable. Validate predictions on independent application
+  workloads before using composites for purchasing decisions.
+- Operators must stop the private API and workers, back up the database and
+  object store together and [migrate](../apps/control-plane/PRIVATE.md)
+  before switching binaries. Revalidate stored results after upgrades.
+- The six signed historical originals require a separate publication review.
+  Preserve their bytes. New machine evidence stays private by default.
+
 ## 2026-12-22 | 0.3.0-rc.2
 
 A correction release. The [release notes](../CHANGELOG.md) list the audit
@@ -34,7 +56,7 @@ qualification. No reference calibration or public ranking is claimed.
 - `dbs/0.2.0-dev` remains provisional. Keep the six historical
   [signed originals](../corpus/2026-08/) unmodified. Verify them under
   their original model before inspecting any alternative weights.
-- The current CPU and memory study uses `cpu.mixed@1.2.1` and
+- The initial CPU and memory study used `cpu.mixed@1.2.1` and
   `memory.bandwidth@4.0.0`. Use the [offline study](FIELD-STUDY.md) for
   five separate physical hosts. Record workload versions and comparability
   fingerprints. Never mix the old first-touch variants or a diagnostic

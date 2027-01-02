@@ -87,7 +87,36 @@ pub struct CacheLevel {
     pub shared_by: Option<usize>,
 }
 
+/// Visible topology of the permitted CPU set. No individual CPU IDs or
+/// claims about which CPUs the scheduler actually used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct AffinityTopology {
+    pub allowed_cpus: usize,
+    pub reported_cores: usize,
+    pub includes_siblings: bool,
+}
+
 impl CpuInfo {
+    /// Keep unknown and historical topology separate from a measured set
+    /// containing a single logical CPU per core. Quotas limit time, so the
+    /// worker plan can be smaller than either of the two counts.
+    pub fn affinity_topology(&self) -> Option<AffinityTopology> {
+        let ids = self.affinity_cpu_ids.as_ref()?;
+        let allowed_cpus = self.affinity_cpu_count?;
+        let reported_cores = self.physical_cores?;
+        let includes_siblings = self.smt_enabled?;
+        (allowed_cpus == ids.len()
+            && ids.windows(2).all(|pair| pair[0] < pair[1])
+            && (1..=allowed_cpus).contains(&self.logical_cpus)
+            && (1..=allowed_cpus).contains(&reported_cores)
+            && includes_siblings == (allowed_cpus > reported_cores))
+            .then_some(AffinityTopology {
+                allowed_cpus,
+                reported_cores,
+                includes_siblings,
+            })
+    }
+
     pub fn collect(gaps: &mut Vec<Gap>) -> Self {
         let affinity_cpu_ids = affinity();
         if affinity_cpu_ids.is_none() {
@@ -292,7 +321,11 @@ impl CpuAllocation {
 }
 
 fn affinity() -> Option<Vec<usize>> {
-    affinity_from_status(read_file("/proc/thread-self/status").as_deref())
+    crate::readings::text::<4096, _>("/proc/thread-self/status", |s| {
+        affinity_from_status(Some(s))
+    })
+    .ok()
+    .flatten()
 }
 
 pub(crate) fn frequency_cpu() -> Option<usize> {
@@ -358,15 +391,28 @@ fn processor_block(cpuinfo: &str, cpu: usize) -> Option<&str> {
 }
 
 pub(crate) fn cpuinfo_mhz(cpu: usize) -> Option<f64> {
-    // Preserve the cheap first-block read on hosts that allow CPU 0.
+    // The kernel generates cpuinfo on demand. One bounded read normally
+    // supplies the first CPU block. Only use it for CPU 0, with the original
+    // whole-file fallback on a short or undecodable prefix.
     if cpu == 0 {
-        if let Some(mhz) = crate::read_file_prefix("/proc/cpuinfo", 4096)
-            .and_then(|prefix| parse_cpuinfo_mhz(&prefix, cpu))
+        let mut prefix = [0; 4096];
+        if let Some(mhz) = std::fs::File::open("/proc/cpuinfo")
+            .ok()
+            .and_then(|mut f| std::io::Read::read(&mut f, &mut prefix).ok())
+            .and_then(|n| std::str::from_utf8(&prefix[..n]).ok())
+            .and_then(|data| prefix_mhz(data, cpu))
         {
             return Some(mhz);
         }
     }
     parse_cpuinfo_mhz(&read_file("/proc/cpuinfo")?, cpu)
+}
+
+/// A read of procfs can end anywhere, including inside the number.
+/// Parse only terminated lines and let the caller retry with the full file.
+fn prefix_mhz(input: &str, cpu: usize) -> Option<f64> {
+    let (complete, _) = input.rsplit_once('\n')?;
+    parse_cpuinfo_mhz(complete, cpu)
 }
 
 fn parse_cpuinfo_mhz(cpuinfo: &str, cpu: usize) -> Option<f64> {
@@ -550,6 +596,45 @@ mod tests {
     }
 
     #[test]
+    fn affinity_topology_separates_reported_cores_from_the_worker_budget() {
+        let mut cpu = CpuInfo::collect(&mut Vec::new());
+        cpu.logical_cpus = 1;
+        cpu.affinity_cpu_ids = Some(vec![1, 3, 9, 11]);
+        cpu.affinity_cpu_count = Some(4);
+        cpu.physical_cores = Some(2);
+        cpu.smt_enabled = Some(true);
+        let full = cpu.affinity_topology().unwrap();
+        assert_eq!(
+            (
+                full.allowed_cpus,
+                full.reported_cores,
+                full.includes_siblings
+            ),
+            (4, 2, true)
+        );
+        cpu.logical_cpus = 4;
+        assert_eq!(cpu.affinity_topology(), Some(full));
+        cpu.physical_cores = Some(4);
+        assert!(cpu.affinity_topology().is_none());
+        cpu.smt_enabled = Some(false);
+        assert!(!cpu.affinity_topology().unwrap().includes_siblings);
+        for bad in [None, Some(0), Some(5)] {
+            cpu.physical_cores = bad;
+            assert!(cpu.affinity_topology().is_none());
+        }
+        cpu.physical_cores = Some(4);
+        for bad in [
+            None,
+            Some(vec![1, 3]),
+            Some(vec![3, 3, 9, 11]),
+            Some(vec![3, 1, 9, 11]),
+        ] {
+            cpu.affinity_cpu_ids = bad;
+            assert!(cpu.affinity_topology().is_none());
+        }
+    }
+
+    #[test]
     fn sparse_affinity_and_quota_are_independent() {
         let ids = affinity_from_status(Some("Cpus_allowed_list:\t8-9,24,40\n")).unwrap();
         assert_eq!(ids, [8, 9, 24, 40]);
@@ -612,6 +697,23 @@ mod tests {
             (None, None)
         );
         assert_eq!(topology(&[], |_| None), (None, None));
+    }
+
+    #[test]
+    fn a_short_cpuinfo_read_cannot_report_only_the_leading_digits() {
+        let input = "processor : 0\ncpu MHz : 2399.807\nmodel name : example\n";
+        let complete = input.find("model name").unwrap();
+        for end in 0..=input.len() {
+            let expected = (end >= complete).then_some(2399.807);
+            assert_eq!(prefix_mhz(&input[..end], 0), expected, "end {end}");
+        }
+        let reordered = "cpu MHz : 1200\nprocessor : 0";
+        assert_eq!(prefix_mhz(reordered, 0), None);
+        assert_eq!(prefix_mhz(&format!("{reordered}\n"), 0), Some(1200.));
+        assert_eq!(prefix_mhz(input, 1), None);
+        // Only a bounded prefix needs the terminator. At EOF the last
+        // complete value can legitimately be missing a newline.
+        assert_eq!(parse_cpuinfo_mhz(&input[..complete - 1], 0), Some(2399.807));
     }
 
     #[test]

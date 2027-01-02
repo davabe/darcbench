@@ -187,6 +187,44 @@ impl Registry {
     }
 }
 
+/// Check all expected keys and physical units, including diagnostic metrics
+/// that have no score weight. The same declarations drive the catalogue test.
+pub fn has_complete_metrics(result: &darcbench_protocol::ModuleResult) -> bool {
+    let Some(specs) = emitted(result.module.id.as_str()) else {
+        return false;
+    };
+    !specs.is_empty()
+        && specs.len() == result.metrics.len()
+        && specs.iter().all(|(key, unit, direction)| {
+            result
+                .metric(key)
+                .is_some_and(|metric| metric.unit == *unit && metric.direction == *direction)
+        })
+}
+
+fn emitted(id: &str) -> Option<Vec<(String, &'static str, darcbench_protocol::Direction)>> {
+    let specs = match id {
+        "cpu.mixed" => return Some(CpuMixed::metric_specs()),
+        "memory.bandwidth" => return Some(MemoryBandwidth::metric_specs()),
+        "storage.mixed" => crate::storage_mixed::metric_specs(),
+        "network.transfer" => crate::network_transfer::metric_specs(),
+        "web.static" => crate::web_static::metric_specs(),
+        "php.runtime" => crate::php_runtime::metric_specs(),
+        "node.runtime" => crate::node_runtime::metric_specs(),
+        "database.oltp" => crate::database_oltp::metric_specs(),
+        "database.cache" => crate::database_cache::metric_specs(),
+        "wordpress.site" => crate::wordpress_site::metric_specs(),
+        "deployment.container" => crate::deployment_container::metric_specs(),
+        _ => return None,
+    };
+    Some(
+        specs
+            .into_iter()
+            .map(|s| (s.key.to_owned(), s.unit, s.direction))
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 // In tests, `unwrap`/`expect` panicking *is* the failure signal.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
@@ -373,27 +411,6 @@ mod tests {
         }
     }
 
-    fn emitted(id: &str) -> Vec<(String, &'static str, darcbench_protocol::Direction)> {
-        let specs = match id {
-            "cpu.mixed" => return CpuMixed::metric_specs(),
-            "memory.bandwidth" => return MemoryBandwidth::metric_specs(),
-            "storage.mixed" => crate::storage_mixed::metric_specs(),
-            "network.transfer" => crate::network_transfer::metric_specs(),
-            "web.static" => crate::web_static::metric_specs(),
-            "php.runtime" => crate::php_runtime::metric_specs(),
-            "node.runtime" => crate::node_runtime::metric_specs(),
-            "database.oltp" => crate::database_oltp::metric_specs(),
-            "database.cache" => crate::database_cache::metric_specs(),
-            "wordpress.site" => crate::wordpress_site::metric_specs(),
-            "deployment.container" => crate::deployment_container::metric_specs(),
-            _ => panic!("missing emitted metric contract for {id}"),
-        };
-        specs
-            .into_iter()
-            .map(|s| (s.key.to_owned(), s.unit, s.direction))
-            .collect()
-    }
-
     #[test]
     fn documented_metrics_match_every_producer_without_running_it() {
         use darcbench_protocol::Direction;
@@ -422,7 +439,7 @@ mod tests {
             assert!(checked.insert(id.clone()), "duplicate manifest {id}");
 
             let mut actual = BTreeMap::new();
-            for (key, unit, direction) in emitted(&doc.id) {
+            for (key, unit, direction) in emitted(&doc.id).unwrap() {
                 assert!(
                     actual.insert(key.clone(), (unit, direction)).is_none(),
                     "duplicate emitted key {id}/{key}"

@@ -1,0 +1,22 @@
+{
+  "anchor": 1000.0,
+  "categories": [
+    ["compute", "Compute Score", 0.26],
+    ["memory", "Memory Score", 0.12],
+    ["storage", "Storage Score", 0.2],
+    ["network", "Network (diagnostic)", 0.0],
+    ["web", "Web Score", 0.18],
+    ["database", "Database Score", 0.12],
+    ["deployment", "Deployment Score", 0.04]
+  ],
+  "module_weights": [
+    ["wordpress_hosting", "WordPress Hosting", [["cpu.mixed", 0.2], ["storage.mixed", 0.2], ["wordpress.site", 0.55], ["memory.bandwidth", 0.05]]],
+    ["database_server", "Database Server", [["storage.mixed", 0.35], ["database.oltp", 0.17127659574468082], ["database.cache", 0.17872340425531913], ["memory.bandwidth", 0.2], ["cpu.mixed", 0.1]]],
+    ["static_media_server", "Static / Media Server", [["storage.mixed", 0.3], ["web.static", 0.2], ["cpu.mixed", 0.1]]],
+    ["build_server", "Build Server", [["cpu.mixed", 0.45], ["storage.mixed", 0.25], ["memory.bandwidth", 0.2], ["deployment.container", 0.1]]],
+    ["general_purpose_vps", "General Purpose VPS", [["cpu.mixed", 0.3], ["memory.bandwidth", 0.15], ["storage.mixed", 0.25], ["web.static", 0.15]]]
+  ],
+  "version": "dbs/0.3.0-dev",
+  "parameters_from": "dbs/0.2.0-dev",
+  "required": ["compute", "memory", "storage", "network", "web"]
+}

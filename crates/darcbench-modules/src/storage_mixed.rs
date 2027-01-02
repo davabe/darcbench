@@ -58,7 +58,7 @@ use darcbench_protocol::metrics::{Direction, Metric, MetricSample, Warning, Warn
 use darcbench_protocol::stats::{metric_outlier_indices, outlier_indices, summarize};
 use darcbench_protocol::ModuleId;
 
-use crate::harness::{calibrate_with, try_time_reps};
+use crate::harness::try_time_reps;
 use crate::module::{
     BenchmarkModule, ModuleError, ModuleManifest, ModuleOutput, ModuleParams, ModuleReporter,
     RepetitionPolicy, SafetyClass,
@@ -67,7 +67,7 @@ use crate::workloads::{SplitMix64, CORPUS_SEED};
 use darcbench_inventory::storage::{memory_filesystem, target::ScratchMount, StorageInfo};
 
 /// Workload-definition version. Major bump = results are not comparable.
-pub const VERSION: &str = "3.1.3";
+pub const VERSION: &str = "4.0.0";
 
 /// The module's identifier, validated against the [`ModuleId`] grammar by a
 /// unit test in this file.
@@ -169,7 +169,6 @@ struct Workload {
 const TAIL_UNIT: &str = "ms";
 const TAIL_DIRECTION: Direction = Direction::LowerIsBetter;
 
-#[cfg(test)]
 pub(crate) fn metric_specs() -> Vec<crate::registry::MetricSpec> {
     use crate::registry::MetricSpec;
     let mut metrics = Vec::new();
@@ -622,10 +621,23 @@ impl Plan {
     pub fn fits_in(self, free_bytes: Option<u64>) -> bool {
         fits_space(self.fixture_bytes, free_bytes)
     }
+
+    /// Minimum free space for this fixture, including both safety rules.
+    pub fn minimum_free_bytes(self) -> u128 {
+        minimum_free_bytes(self.fixture_bytes)
+    }
+}
+
+fn minimum_free_bytes(bytes: u64) -> u128 {
+    if bytes == 0 {
+        return 0;
+    }
+    let bytes = u128::from(bytes);
+    (bytes * u128::from(FREE_SPACE_DIVISOR)).max(bytes + u128::from(FREE_MARGIN))
 }
 
 fn fits_space(bytes: u64, free: Option<u64>) -> bool {
-    free.is_some_and(|n| bytes <= n / FREE_SPACE_DIVISOR && bytes <= n.saturating_sub(FREE_MARGIN))
+    free.is_some_and(|n| u128::from(n) >= minimum_free_bytes(bytes))
 }
 
 fn peak_memory_bytes(fixture_bytes: u64, memory_backed: bool) -> u64 {
@@ -727,63 +739,14 @@ fn write_share(target_ms: u64) -> u64 {
     (ASSUMED_WRITE_MIB_S << 20).saturating_mul(target_ms) / 1000
 }
 
-struct Calibration {
-    operations: u64,
-    probe_ops: u64,
-    probes: u32,
-    limited: bool,
-}
+mod calibration;
+use calibration::calibrate_batches;
 
-fn calibrate_batches(
-    workload: &Workload,
-    target_ms: u64,
-    reporter: &dyn ModuleReporter,
-    mut probe: impl FnMut(u32, u64) -> io::Result<f64>,
-) -> Result<Calibration, ModuleError> {
-    let depth = workload.queue_depth as u64;
-    let limit = workload.operation_limit(target_ms);
-    if limit < depth {
-        return Err(ModuleError::Precondition(
-            "storage operation budget is empty".into(),
-        ));
-    }
-    let mut probes = 0;
-    let mut remaining = limit;
-    let mut error = None;
-    let batches = calibrate_with(target_ms, reporter, |batches| {
-        let requested = batches * depth;
-        let actual = requested.min(remaining);
-        let elapsed = probe(probes, actual);
-        remaining -= actual;
-        probes += 1;
-        match elapsed {
-            Ok(ms) if remaining == 0 => {
-                // Stop the search. Extrapolate from the actual number of
-                // batches even if only a partial probe budget remained.
-                (ms * requested as f64 / actual as f64).max(target_ms as f64 / 4.0)
-            }
-            Ok(ms) => ms,
-            Err(problem) => {
-                error = Some(problem);
-                f64::MAX
-            }
-        }
-    })?;
-    if reporter.is_cancelled() {
-        return Err(ModuleError::Cancelled);
-    }
-    if let Some(error) = error {
-        return Err(ModuleError::Workload(format!(
-            "{} calibration: {error}",
-            workload.key
-        )));
-    }
-    Ok(Calibration {
-        operations: (batches * depth).min(limit),
-        probe_ops: limit - remaining,
-        probes,
-        limited: batches * depth >= limit || remaining == 0,
-    })
+fn elapsed_ns(start: Instant) -> io::Result<u64> {
+    u64::try_from(start.elapsed().as_nanos())
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| io::Error::other("storage clock outside the nanosecond range"))
 }
 
 /// QD16 is a target of sixteen synchronous jobs, at most one outstanding
@@ -1101,6 +1064,8 @@ impl StorageMixed {
                     "Write limits cover preparation, all probes, warm-ups and measurements. The \
                      first I/O error aborts the module.".into(),
                     "The direct I/O probe requires one full 4 KiB read. A short read aborts the module.".into(),
+                    "Use the median of three equal probes per step. Record ramp and probe times in nanoseconds. \
+                     Request 100 real random QD1 operations when a smaller projection can reach 100 within four target windows.".into(),
                     "Each QD1 p99 requires at least 100 operations and a positive nearest rank latency \
                      in every measured repetition. Retain unresolved ranks in the observation trace.".into(),
                     "For QD1 random reads and writes, record diagnostic p50, p95 and p99.9 at \
@@ -1206,13 +1171,11 @@ impl BenchmarkModule for StorageMixed {
                 plan.fixture_bytes >> 20,
             )));
         }
-        if params.measured_reps < 5
-            || WORKLOADS
-                .iter()
-                .any(|w| w.operation_limit(params.target_rep_ms) == 0)
+        if params.measured_reps < 5 || WORKLOADS.iter().any(|w| !w.can_probe(params.target_rep_ms))
         {
             return Err(ModuleError::Precondition(
-                "storage needs five repetitions and a positive operation budget".into(),
+                "storage needs five repetitions and enough operations for three equal probes"
+                    .into(),
             ));
         }
         let fixture = Fixture::create(scratch, plan.fixture_bytes, reporter).map_err(|e| {
@@ -1254,6 +1217,7 @@ impl BenchmarkModule for StorageMixed {
                     workload.key
                 ))
             })?;
+            let ramp = Instant::now();
             let mut totals = batch(Phase::Ramp, 0).run(ramp_ops).map_err(|error| {
                 if reporter.is_cancelled() {
                     ModuleError::Cancelled
@@ -1261,15 +1225,18 @@ impl BenchmarkModule for StorageMixed {
                     ModuleError::Workload(format!("{} ramp: {error}", workload.key))
                 }
             })?;
+            let ramp_ns = elapsed_ns(ramp).map_err(|error| {
+                ModuleError::Workload(format!("{} ramp: {error}", workload.key))
+            })?;
             let mut probe_batches = Vec::new();
             let calibration_plan =
                 calibrate_batches(workload, params.target_rep_ms, reporter, |probe, ops| {
                     let started = Instant::now();
                     let done = batch(Phase::Probe, probe).run(ops)?;
-                    let ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let ns = elapsed_ns(started)?;
                     probe_batches.push(done.ops);
                     totals.add(done);
-                    Ok(ms)
+                    Ok(ns)
                 })?;
             let ops = calibration_plan.operations;
             calibration.insert(format!("{}.operations", workload.key), ops.into());
@@ -1340,7 +1307,10 @@ impl BenchmarkModule for StorageMixed {
                 serde_json::json!({
                     "synchronous_jobs": workload.queue_depth,
                     "ramp_operations": ramp_ops,
-                    "probe_count": calibration_plan.probes,
+                    "ramp_elapsed_ns": ramp_ns,
+                    "probe_count": calibration_plan.elapsed_ns.len(),
+                    "probe_elapsed_ns": calibration_plan.elapsed_ns,
+                    "repetition_selection": calibration_plan.selection,
                     "probe_operations": calibration_plan.probe_ops,
                     "probe_batches": probe_batches,
                     "tail_observations": tail_observations,
@@ -1506,6 +1476,7 @@ impl BenchmarkModule for StorageMixed {
                 "offset_policy": "interleaved_stripes_with_replacement",
                 "durability_operation": "random_write_4k_then_fdatasync",
                 "tail_statistic": "median_of_repetition_nearest_rank_p99",
+                "calibration_policy": "median_of_three_v1",
                 "minimum_tail_operations": MIN_LATENCY_SAMPLES,
                 "target_rep_ms": params.target_rep_ms,
                 "warmup_reps": params.warmup_reps,
@@ -1750,6 +1721,39 @@ mod tests {
     // --- sizing ------------------------------------------------------------
 
     #[test]
+    fn minimum_free_space_matches_share_and_reserve_even_at_exact_boundaries() {
+        for bytes in [
+            0,
+            1,
+            MIN_FIXTURE_BYTES,
+            PREFERRED_FIXTURE_BYTES,
+            u64::MAX / 8,
+            u64::MAX,
+        ] {
+            let plan = Plan {
+                fixture_bytes: bytes,
+                constrained: false,
+            };
+            let needed = plan.minimum_free_bytes();
+            for space in [
+                0,
+                1,
+                u128::from(u64::MAX),
+                needed.saturating_sub(1),
+                needed,
+                needed + 1,
+            ] {
+                if let Ok(free) = u64::try_from(space) {
+                    let expected = bytes <= free / FREE_SPACE_DIVISOR
+                        && bytes <= free.saturating_sub(FREE_MARGIN);
+                    assert_eq!(plan.fits_in(Some(free)), expected);
+                }
+            }
+            assert!(!plan.fits_in(None));
+        }
+    }
+
+    #[test]
     fn unknown_free_space_is_treated_as_constrained_not_unlimited() {
         let unknown = Plan::for_free_space(None);
         assert_eq!(unknown.fixture_bytes, MIN_FIXTURE_BYTES);
@@ -1832,37 +1836,6 @@ mod tests {
     }
 
     #[test]
-    fn quick_qd1_keeps_the_calibrated_count_on_both_sides_of_the_p99_floor() {
-        let target = ModuleParams::for_profile(Profile::Quick).target_rep_ms;
-        let shapes: Vec<_> = WORKLOADS
-            .iter()
-            .filter(|w| w.latency_key.is_some())
-            .collect();
-        assert_eq!(shapes.len(), 2);
-        for shape in shapes {
-            for (last_ms, expected) in [(67.5, 95), (64.65, 99), (64.0, 100)] {
-                // Synthetic probe times. Do not pad a short series to
-                // satisfy the release coverage check.
-                let mut probes = Vec::new();
-                let plan =
-                    calibrate_batches(shape, target, &NullReporter::default(), |index, ops| {
-                        probes.push(ops);
-                        Ok([2.0, 32.0, last_ms][index as usize])
-                    })
-                    .unwrap();
-                assert_eq!(probes, [1, 16, 32]);
-                assert_eq!(plan.probe_ops, 49);
-                assert_eq!(plan.operations, expected, "{}", shape.key);
-                assert!(!plan.limited);
-                assert_eq!(
-                    tail_summary(plan.operations, 5, &[0.5; 5]).is_ok(),
-                    expected >= 100
-                );
-            }
-        }
-    }
-
-    #[test]
     fn calibration_and_all_phases_fit_the_previous_profile_envelopes() {
         let module = StorageMixed::new();
         for (profile, mib) in [
@@ -1887,7 +1860,7 @@ mod tests {
                     |_, ops| {
                         assert!(ops > 0 && ops.is_multiple_of(depth));
                         probe_ops += ops;
-                        Ok(0.0) // an infinitely fast synthetic device
+                        Ok(1) // one nanosecond per synthetic batch
                     },
                 )
                 .unwrap();

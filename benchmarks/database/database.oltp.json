@@ -200,7 +200,7 @@
       "read.latency_estimated_p95": 0.5
     },
     "reference_profile": "DARC-REF-1",
-    "note": "dbs/0.2.0-dev keeps six reference targets. Each estimated p95 carries half the weight of its mean. Observed p50, p95 and p99 are diagnostic and have no score weight. The reference has yet to be measured on DARC-REF-1. See docs/SCORING-SYSTEM.md."
+    "note": "dbs/0.3.0-dev keeps six reference targets. Each estimated p95 carries half the weight of its mean. Observed p50, p95 and p99 are diagnostic and have no score weight. The reference has yet to be measured on DARC-REF-1. See docs/SCORING-SYSTEM.md."
   },
   "licence": "Apache-2.0"
 }

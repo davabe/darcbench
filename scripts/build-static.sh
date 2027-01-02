@@ -13,7 +13,9 @@
 # release must be buildable by a contributor who cannot install packages, and
 # pinning the compiler pins the generated code for the C half of the binary.
 #
-# Usage:  scripts/build-static.sh [--check] [--target <triple>]
+# Usage:  scripts/build-static.sh [--check] [--json-timing | --characterise] [--target <triple>]
+#           --json-timing   build the private JSON timing probe
+#           --characterise  build the standalone measurement tool
 #           --check   verify the toolchain and exit without building
 #           --target  x86_64-unknown-linux-musl (default) or
 #                     aarch64-unknown-linux-musl
@@ -25,10 +27,15 @@
 set -euo pipefail
 
 CHECK_ONLY=0
+PROGRAM=agent
 TARGET="x86_64-unknown-linux-musl"
 while [ $# -gt 0 ]; do
     case "$1" in
         --check) CHECK_ONLY=1 ;;
+        --json-timing|--characterise)
+            [ "$PROGRAM" = agent ] || { echo "select only one diagnostic" >&2; exit 2; }
+            PROGRAM="${1#--}"
+            ;;
         --target)
             [ $# -ge 2 ] || { echo "--target needs a value" >&2; exit 2; }
             TARGET="$2"
@@ -110,17 +117,8 @@ fi
 
 mkdir "$SHIM_DIR"
 export DARCBENCH_ZIG="$ZIG_DIR/zig" DARCBENCH_ZIG_TARGET="$ZIG_TARGET"
-cat > "$SHIM" <<'SHIM_BODY'
-#!/usr/bin/env python3
-"""Translate cc-rs target spelling without embedding shell paths in Python."""
-import os, sys
-# rustc requests a linker optimization that Zig 0.16 explicitly ignores.
-# Translate just that option. Preserve compiler -O levels and all diagnostics.
-args = [a for a in sys.argv[1:] if not a.startswith("--target=") and a != "-Wl,-O1"]
-zig = os.environ["DARCBENCH_ZIG"]
-os.execv(zig, [zig, "cc", "-target", os.environ["DARCBENCH_ZIG_TARGET"], *args])
-SHIM_BODY
-chmod +x "$SHIM"
+unset DARCBENCH_AGENT_BOUNDARY
+install -m 0700 "$ROOT/scripts/static-linker.py" "$SHIM"
 
 # Proves the shim links a static binary before a five-minute build depends on
 # it. A toolchain that is subtly wrong is much cheaper to find here.
@@ -160,9 +158,50 @@ say "building $TARGET"
 # `--locked`: a static binary is what gets published and what calibration runs,
 # so it is built from the committed lockfile, never from whatever the registry
 # would resolve today.
-cargo build --release --locked --target-dir "$ROOT/target" --target "$TARGET" -p darcbench-agent
+if [ "$PROGRAM" = json-timing ]; then
+    # Match the agent's libc, link mode and allocator. Never collect on the builder.
+    build=(-p darcbench-modules --example json-timing)
+    BIN="$ROOT/target/$TARGET/release/examples/json-timing"
+    smoke=--check
+elif [ "$PROGRAM" = characterise ]; then
+    build=(-p darcbench-characterise)
+    BIN="$ROOT/target/$TARGET/release/darcbench-characterise"
+    smoke=--help
+else
+    # An empty retained input section rounds up the location of the next
+    # crate's code. No runtime instructions, dispatch or benchmark branches.
+    export DARCBENCH_AGENT_BOUNDARY="$probe/boundary.o"
+    cat > "$probe/boundary.s" <<'ASM'
+.section .text.darcbench_boundary,"axR",%progbits
+.balign 4096
+.section .note.GNU-stack,"",%progbits
+ASM
+    "$DARCBENCH_ZIG" cc -target "$ZIG_TARGET" -c "$probe/boundary.s" -o "$DARCBENCH_AGENT_BOUNDARY"
+    build=(-p darcbench-agent)
+    BIN="$ROOT/target/$TARGET/release/darcbench"
+    smoke=--version
+fi
+cargo build --release --locked --target-dir "$ROOT/target" --target "$TARGET" "${build[@]}"
 
-BIN="$ROOT/target/$TARGET/release/darcbench"
+if [ "$PROGRAM" = agent ]; then
+    [ -s "$probe/checked.sha256" ] || {
+        echo "missing static agent link map check" >&2
+        exit 1
+    }
+    expected="$(cat "$probe/checked.sha256")"
+    [[ "$expected" == "$(sha256sum < "$BIN" | cut -d' ' -f1)" ]] || {
+        echo "the static agent does not match the checked link map" >&2
+        exit 1
+    }
+    say "verified 4 KiB code boundaries for all seven project crates"
+    if ! read -r count layout rest < "$probe/core-layout" ||
+        [[ ! "$count" =~ ^[1-9][0-9]*$ || ! "$layout" =~ ^[0-9a-f]{64}$ || -n "$rest" ]]; then
+        echo "missing or malformed kernel layout digest" >&2
+        exit 1
+    fi
+    printf 'darcbench-core-layout/1 target=%s sections=%s sha256=%s\n' "$TARGET" "$count" "$layout"
+fi
+
 file -b -- "$BIN" | grep -q "statically linked" || {
     echo "the built binary is not statically linked" >&2
     exit 1
@@ -186,7 +225,7 @@ import sys
 binary = Path(sys.argv[1]).read_bytes()
 for path in sys.argv[2:]:
     if os.fsencode(path) + b"/" in binary:
-        raise SystemExit("the static agent contains a local build path")
+        raise SystemExit("the static binary contains a local build path")
 PY
 
 # The hash goes in the bundle as `agent_build_hash`, so it is the thing that
@@ -197,5 +236,5 @@ sha256sum "$BIN"
 # The binary is only run when it can be: an arm64 build on an x86-64 host is
 # checked by `file` above and executed by whoever has the hardware (or qemu).
 if [ "$ARCH" = "$(uname -m)" ]; then
-    "$BIN" --version
+    "$BIN" "$smoke"
 fi

@@ -1,7 +1,7 @@
 # Benchmark module specification
 
 This specification describes the eleven built-in Linux workloads in the local
-`0.3.0-rc.2` agent. The [Rust interface](../crates/darcbench-core/src/module.rs)
+`0.3.0-rc.3` agent. The [Rust interface](../crates/darcbench-core/src/module.rs)
 is compiled into the agent. The [registry](../crates/darcbench-modules/src/registry.rs)
 selects trusted implementations by ID. A JSON file describes a workload and
 cannot install or replace code.
@@ -10,14 +10,14 @@ cannot install or replace code.
 
 | Contract | RC identifier | What it governs |
 |---|---|---|
-| Agent | `0.3.0-rc.2` | Build, orchestration and local interfaces |
+| Agent | `0.3.0-rc.3` | Build, orchestration and local interfaces |
 | Catalogue | `darcbench.module/1` | Published workload manifests |
 | Workload | Three numeric components per module | The experiment behind each metric |
 | Event stream | `darcbench.events/1` | Live run events |
 | Signed evidence | `darcbench.bundle/1` | Stored run, modules, environment and scores |
 | Workload conditions | `darcbench.comparability/1` | Canonical per-module fingerprint |
-| Scoring | `dbs/0.2.0-dev` | Current provisional reference values, weights and aggregation |
-| Validation | `dbv/0.3.0` | Evidence checks and verdict rules |
+| Scoring | `dbs/0.3.0-dev` | Current provisional reference values, weights and aggregation |
+| Validation | `dbv/0.5.0` | Evidence checks and verdict rules |
 
 The Rust trait has no stable binary plug-in ABI. Changing a workload does
 not automatically change the bundle schema or the scoring model. Preserve
@@ -63,13 +63,13 @@ PostgreSQL also retains the underlying scheduled transactions in context.
 
 | Workload | Version | Policy | Safety class | Space | Metrics | Bound |
 |---|---|---|---|---:|---:|---:|
-| [`cpu.mixed`](../benchmarks/cpu/cpu.mixed.json) | 1.2.1 | Adaptive | `compute_intensive` | 0 | 10 | 0.15 |
+| [`cpu.mixed`](../benchmarks/cpu/cpu.mixed.json) | 4.0.0 | Adaptive | `compute_intensive` | 0 | 10 | 0.15 |
 | [`memory.bandwidth`](../benchmarks/memory/memory.bandwidth.json) | 4.0.0 | Adaptive | `compute_intensive` | 0 | 13 | 0.15 |
-| [`storage.mixed`](../benchmarks/storage/storage.mixed.json) | 3.1.3 | Profiled | `writes_temporary_files` | 2 GiB | 10 | 0.20 |
+| [`storage.mixed`](../benchmarks/storage/storage.mixed.json) | 4.0.0 | Profiled | `writes_temporary_files` | 2 GiB | 10 | 0.20 |
 | [`network.transfer`](../benchmarks/network/network.transfer.json) | 4.0.1 | Profiled | `uses_network` | 0 | 7 | 0.30 |
-| [`web.static`](../benchmarks/web/web.static.json) | 2.1.2 | Profiled | `provisions_services` | 0 | 7 | 0.20 |
-| [`php.runtime`](../benchmarks/web/php.runtime.json) | 2.0.1 | Profiled | `provisions_services` | 64 KiB | 7 | 0.20 |
-| [`node.runtime`](../benchmarks/web/node.runtime.json) | 4.0.0 | Profiled | `provisions_services` | 1 MiB | 7 | 0.20 |
+| [`web.static`](../benchmarks/web/web.static.json) | 2.2.0 | Profiled | `provisions_services` | 0 | 7 | 0.20 |
+| [`php.runtime`](../benchmarks/web/php.runtime.json) | 2.0.2 | Profiled | `provisions_services` | 64 KiB | 7 | 0.20 |
+| [`node.runtime`](../benchmarks/web/node.runtime.json) | 4.0.1 | Profiled | `provisions_services` | 1 MiB | 7 | 0.20 |
 | [`database.oltp`](../benchmarks/database/database.oltp.json) | 2.1.0 | Fixed | `provisions_services` | 0 | 12 | 0.15 |
 | [`database.cache`](../benchmarks/database/database.cache.json) | 2.2.0 | Fixed | `provisions_services` | 0 | 6 | 0.15 |
 | [`wordpress.site`](../benchmarks/wordpress/wordpress.site.json) | 2.0.1 | Fixed | `provisions_services` | 350 MiB | 5 | 0.20 |
@@ -170,12 +170,26 @@ module status. A degrading warning can leave useful metrics and exclude a run
 from direct comparison. Keep raw stderr, credentials, private paths and
 identifying host data out of these fields.
 
+The same rules apply to errors, as the runner writes them to both
+`module.failed` and the signed result. Report a fixed operation and a
+checked exit code. Never attach service logs or an arbitrary first line.
+Parse each successful external response against the requested fact.
+Missing or ambiguous facts must remain unknown. For an example see
+[container disclosures](../crates/darcbench-modules/src/container/disclosure.rs).
+
 Workloads own their temporary resources on success, error and cancellation.
 Use exclusive private paths, bounded subprocess lifetimes, vetted binaries
 and fixed arguments. Never build a shell command from operator input. Report
 cleanup failures. Forced termination and blocked kernel calls can delay or
 prevent cleanup. See [runtime discovery](adr/0013-executing-a-discovered-runtime.md)
 and [module isolation](adr/0006-module-isolation.md).
+
+For `php.runtime` 2.0.2 and `node.runtime` 4.0.1, signed module context
+includes `resident_watch`. Each field is an unsigned integer. The verifier
+checks `interval_ms` (50) and `limit_bytes` (128 MiB for PHP, 256 MiB for
+Node). The sum of `observations` and `unavailable` times the interval must
+fit within the module duration. The counts describe the supervisor's
+coverage. They never enter a metric or comparison key.
 
 ## Metric conventions
 
@@ -238,13 +252,16 @@ whether the *whole runs* compare.
 Version 1.1.0 introduced the adaptive schedule and 1.1.2 recorded the
 worker selection policy. Version 1.2.0 confirms calibration probes and retains the
 five workload definitions and both thread shapes. Version 1.2.1 also
-binds the runtime feature map to the fingerprint. The compiled manifest
+binds the runtime feature map to the fingerprint. Version 2.0.0 changes
+the timed allocation of the JSON output in both shapes. Version 3.0.0
+uses a typed document and borrows strings when decoding. Version 4.0.0
+moves both JSON buffers onto each worker's stack. The compiled manifest
 exposes the following subset of fields.
 
 ```json
 {
   "id": "cpu.mixed",
-  "version": "1.2.1",
+  "version": "4.0.0",
   "repetition_policy": "adaptive_cpu_memory",
   "safety_class": "compute_intensive",
   "dependencies": [],
@@ -255,7 +272,7 @@ exposes the following subset of fields.
 }
 ```
 
-The signed `module.version` fact is 1. CPU instruction dispatch,
+The signed `module.version` fact records the major version, 4. CPU instruction dispatch,
 thread placement and background activity still require interpretation. See
 the [CPU evidence study](experiments/2026-12-15-cpu-evidence.md).
 

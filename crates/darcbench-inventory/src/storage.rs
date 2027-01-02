@@ -14,7 +14,38 @@ use serde::{Deserialize, Serialize, Serializer};
 use crate::redact::{legacy_mounts, REDACTED};
 use crate::{read_file, read_parse, Gap};
 
+mod md;
 pub mod target;
+pub use md::{MdMonitor, MdRaid};
+
+/// A transient admission check. These counters are intentionally absent
+/// from the environment digest and the stored inventory.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WriteCapacity {
+    pub bytes: Option<u64>,
+    /// Some filesystems report no fixed limit. A zero total on those
+    /// filesystems does not mean that the next file cannot be created.
+    pub inodes: Option<u64>,
+}
+
+impl WriteCapacity {
+    pub fn at(path: &Path) -> Option<Self> {
+        let stat = rustix::fs::statvfs(path).ok()?;
+        Some(Self::from_counts(
+            stat.f_bavail,
+            stat.f_frsize,
+            stat.f_files,
+            stat.f_favail,
+        ))
+    }
+
+    fn from_counts(blocks: u64, size: u64, files: u64, free: u64) -> Self {
+        Self {
+            bytes: blocks.checked_mul(size),
+            inodes: (files > 0).then_some(free),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageInfo {
@@ -24,6 +55,10 @@ pub struct StorageInfo {
     /// found. Such a stack must be disclosed alongside any storage score.
     pub complex_stack: bool,
     pub stack_indicators: Vec<String>,
+    /// Current activity on visible Linux MD arrays. Absent on older
+    /// inventories and when this machine exposes no MD arrays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md_raid: Option<MdRaid>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,8 +291,19 @@ impl StorageInfo {
         let mounts = collect_mounts(Path::new(MOUNT_TABLE), gaps);
 
         let mut indicators = Vec::new();
-        if read_file("/proc/mdstat").is_some_and(|s| s.lines().any(|l| l.starts_with("md"))) {
+        let md_raid = md::collect(
+            Path::new("/sys/block"),
+            &devices,
+            read_file("/proc/mdstat").as_deref(),
+        );
+        if let Some(md) = md_raid {
             indicators.push("software RAID (mdraid) active".into());
+            if md.unknown > 0 {
+                gaps.push(Gap {
+                    field: "storage.md_raid".into(),
+                    reason: "Incomplete Linux MD activity or redundancy information".into(),
+                });
+            }
         }
         if devices.iter().any(|d| d.transport == "dm") {
             indicators.push("device-mapper / LVM present".into());
@@ -278,6 +324,7 @@ impl StorageInfo {
         Self {
             complex_stack: !indicators.is_empty(),
             stack_indicators: indicators,
+            md_raid,
             devices,
             mounts,
         }
@@ -295,8 +342,7 @@ impl StorageInfo {
     /// `None` means "could not determine", which callers MUST treat as unsafe
     /// rather than as unlimited.
     pub fn available_bytes_for(path: &std::path::Path) -> Option<u64> {
-        let stat = rustix::fs::statvfs(path).ok()?;
-        stat.f_bavail.checked_mul(stat.f_frsize)
+        WriteCapacity::at(path)?.bytes
     }
 
     /// Free space for `path`, falling back to its nearest existing ancestor.
@@ -589,6 +635,7 @@ mod tests {
             mounts: parse_mounts(raw).map(|(_, mount)| mount).collect(),
             complex_stack: true,
             stack_indicators: vec![],
+            md_raid: None,
         };
         assert_eq!(storage.mounts.len(), 5);
         assert!(storage.mounts.iter().all(|m| !m.is_private()));
@@ -662,6 +709,17 @@ mod tests {
         assert_eq!(classify_transport("vda", "/nonexistent"), "virtio");
         assert_eq!(classify_transport("md0", "/nonexistent"), "md");
         assert_eq!(classify_transport("sda", "/nonexistent"), "unknown");
+    }
+
+    #[test]
+    fn a_zero_inode_limit_differs_from_a_depleted_pool() {
+        assert_eq!(WriteCapacity::from_counts(2, 1024, 0, 0).inodes, None);
+        let full = WriteCapacity::from_counts(2, 1024, 42, 0);
+        assert_eq!(full.inodes, Some(0));
+        assert_eq!(full.bytes, Some(2048));
+        let overflow = WriteCapacity::from_counts(u64::MAX, 4096, 42, 9);
+        assert_eq!(overflow.bytes, None);
+        assert_eq!(overflow.inodes, Some(9));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use darcbench_protocol::RunId;
-use darcbench_report::{AgentKey, Bundle};
+use darcbench_report::{AgentKey, AuthenticatedBundle, Bundle};
 
 use crate::config;
 use crate::index::INDEX_FILE;
@@ -34,13 +34,40 @@ pub(crate) fn state_lock(root: &Path, exclusive: bool) -> io::Result<File> {
 }
 
 pub(crate) fn operation_lock(root: &Path) -> io::Result<File> {
+    marker_lock(root, true)
+}
+
+/// Share the marker only for the expensive work of opening a saved result.
+/// A run or prune can then use the same exclusion across agent processes.
+pub(crate) fn history_lock(root: &Path) -> io::Result<File> {
+    marker_lock(root, false)
+}
+
+/// Older archives and a copy containing only runs can be read without
+/// creating managed state. An existing marker must be a regular file.
+pub(crate) fn archive_lock(root: &Path) -> io::Result<Option<File>> {
+    match fs::symlink_metadata(root.join(config::STATE_MARKER)) {
+        Ok(_) => history_lock(root).map(Some),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn marker_lock(root: &Path, exclusive: bool) -> io::Result<File> {
     let path = root.join(config::STATE_MARKER);
     config::validate_regular_file(&path).map_err(io::Error::other)?;
     let file = File::open(path)?;
-    file.try_lock().map_err(|e| {
-        io::Error::other(format!(
-            "another run or pruning operation owns this state: {e}"
-        ))
+    let result = if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    result.map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "a run, history read or pruning operation owns this state",
+        ),
+        std::fs::TryLockError::Error(error) => error,
     })?;
     Ok(file)
 }
@@ -118,44 +145,64 @@ impl<'a> Export<'a> {
         Ok(())
     }
 
-    pub(crate) fn write(self, data: &[u8]) -> io::Result<()> {
+    pub(crate) fn write_json(self, value: &impl serde::Serialize) -> io::Result<()> {
         use rustix::fs::{openat, Mode, OFlags};
+        // Check that the bundle can be encoded before creating the destination.
+        // Unlinking a failed export by name could remove a replacement file.
+        serde_json::to_writer(io::sink(), value)?;
         self.check_parent()?;
-        let mut file = File::from(openat(
+        let file = File::from(openat(
             &self.directory,
             self.name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?);
-        file.write_all(data)?;
-        file.sync_all()
+        let mut writer = io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, value)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()
     }
 }
 
-pub(crate) fn read_file(runs: &Path, id: &RunId, name: &str) -> io::Result<Vec<u8>> {
+/// Check the path without reading potentially large evidence files.
+pub(crate) fn bundle_metadata(runs: &Path, id: &RunId) -> Option<fs::Metadata> {
+    config::validate_directory(runs, true).ok()?;
+    let dir = runs.join(id.as_str());
+    config::validate_directory(&dir, true).ok()?;
+    config::regular_file_metadata(&dir.join("bundle.json")).ok()
+}
+
+/// Pin the checked file so a replay can read it incrementally.
+pub(crate) fn open_file(runs: &Path, id: &RunId, name: &str) -> io::Result<File> {
+    use rustix::fs::{open, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt;
+
     config::validate_directory(runs, true).map_err(io::Error::other)?;
     let dir = runs.join(id.as_str());
     config::validate_directory(&dir, true).map_err(io::Error::other)?;
-    let file = dir.join(name);
-    config::validate_regular_file(&file).map_err(io::Error::other)?;
-    fs::read(file)
+    let path = dir.join(name);
+    let checked = config::regular_file_metadata(&path).map_err(io::Error::other)?;
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+    let file = File::from(open(&path, flags, Mode::empty())?);
+    let opened = file.metadata()?;
+    if (opened.dev(), opened.ino()) != (checked.dev(), checked.ino()) {
+        return Err(invalid("run file changed while opening"));
+    }
+    Ok(file)
 }
 
 pub(crate) fn read_bundle(runs: &Path, id: &RunId) -> io::Result<Bundle> {
-    let raw = read_file(runs, id, "bundle.json")?;
-    let bundle = Bundle::from_json(&raw)?;
+    let bundle = Bundle::from_json_file(open_file(runs, id, "bundle.json")?)?;
     if &bundle.run.run_id != id {
         return Err(invalid(format!("run id does not match directory {id}")));
     }
     Ok(bundle)
 }
 
-pub(crate) fn read_signed_bundle(runs: &Path, id: &RunId) -> io::Result<Bundle> {
-    let bundle = read_bundle(runs, id)?;
-    bundle
-        .verify_signature()
-        .map_err(|_| invalid("the stored result has an invalid signature"))?;
-    Ok(bundle)
+pub(crate) fn read_signed_bundle(runs: &Path, id: &RunId) -> io::Result<AuthenticatedBundle> {
+    AuthenticatedBundle::try_from(read_bundle(runs, id)?)
+        .map_err(|_| invalid("the stored result has an invalid signature"))
 }
 
 pub(crate) struct RunFiles {
@@ -188,7 +235,7 @@ impl RunFiles {
         }
         // If a write fails mid-removal, keep the signed evidence until last.
         files.sort_by_key(|file| file.ends_with("bundle.json"));
-        Ok((Self { dir, files, bytes }, bundle))
+        Ok((Self { dir, files, bytes }, bundle.into_inner()))
     }
 
     pub(crate) fn remove(self) -> io::Result<()> {
@@ -201,16 +248,33 @@ impl RunFiles {
     }
 }
 
+/// Unix permits arbitrary non-NUL bytes in paths. A lossy replacement
+/// could point at a different file when the operator recovers a run.
+pub(crate) fn json_path(path: &Path) -> serde_json::Value {
+    use std::os::unix::ffi::OsStrExt;
+    match path.to_str() {
+        Some(text) => text.into(),
+        None => serde_json::json!({"unix_bytes_hex": hex::encode(path.as_os_str().as_bytes())}),
+    }
+}
+
+fn json_paths<S: serde::Serializer>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(paths.iter().map(|path| json_path(path)))
+}
+
 /// Work left behind by a process that stopped before committing its result.
 ///
 /// Nothing here is evidence. The signed bundle appears with one rename, so
 /// a directory in this list never reached that point.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub(crate) struct Interrupted {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) container_labels: Vec<String>,
+    #[serde(serialize_with = "json_paths")]
+    pub(crate) paths: Vec<PathBuf>,
     pub(crate) run_id: String,
     /// `measuring` or `committing`, whichever the leftovers prove.
     pub(crate) stage: &'static str,
-    pub(crate) paths: Vec<PathBuf>,
 }
 
 fn partial_run_id(name: &str) -> Option<RunId> {
@@ -220,7 +284,7 @@ fn partial_run_id(name: &str) -> Option<RunId> {
         .ok()
 }
 
-fn leftovers(root: &Path) -> io::Result<Vec<Interrupted>> {
+fn leftovers(root: &Path, inspect_markers: bool) -> io::Result<Vec<Interrupted>> {
     let runs = root.join("runs");
     let mut found: std::collections::BTreeMap<String, Interrupted> = Default::default();
     // Commits first. A partial commit is the later stage of the same run.
@@ -248,15 +312,32 @@ fn leftovers(root: &Path) -> io::Result<Vec<Interrupted>> {
             if runs.join(id.as_str()).try_exists()? {
                 continue;
             }
-            found
-                .entry(id.to_string())
-                .or_insert_with(|| Interrupted {
-                    run_id: id.to_string(),
-                    stage,
-                    paths: Vec::new(),
-                })
-                .paths
-                .push(entry.path());
+            let record = found.entry(id.to_string()).or_insert_with(|| Interrupted {
+                run_id: id.to_string(),
+                stage,
+                paths: Vec::new(),
+                container_labels: Vec::new(),
+            });
+            record.paths.push(entry.path());
+            if inspect_markers && stage == "measuring" && entry.file_type()?.is_dir() {
+                config::validate_directory(&entry.path(), true).map_err(io::Error::other)?;
+                let children = match fs::read_dir(entry.path()) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    result => result?,
+                };
+                for file in children {
+                    let file = file?;
+                    let Ok(name) = file.file_name().into_string() else {
+                        continue;
+                    };
+                    if darcbench_modules::container::recovery_label(&name).is_some()
+                        && file.file_type()?.is_file()
+                    {
+                        record.container_labels.push(name);
+                    }
+                }
+                record.container_labels.sort();
+            }
         }
     }
     Ok(found.into_values().collect())
@@ -265,19 +346,24 @@ fn leftovers(root: &Path) -> io::Result<Vec<Interrupted>> {
 /// Runs that stopped without a result. `None` when another process owns the
 /// operation lock, because its live run looks exactly like an abandoned one.
 ///
-/// The lock is only probed when something was found, so a status poll on a
-/// clean state directory can never make a starting run see it as busy.
+/// A shared history reader already excludes all changes to these markers.
+/// The second read must coexist with a status or dashboard startup lease.
 pub(crate) fn interrupted(root: &Path) -> io::Result<Option<Vec<Interrupted>>> {
-    let before = leftovers(root)?;
+    let before = leftovers(root, false)?;
     if before.is_empty() {
         return Ok(Some(before));
     }
-    if operation_lock(root).is_err() {
-        return Ok(None);
-    }
-    // A run listed above could have finished before the probe. One that
-    // started after it is absent from the first listing.
-    let after = leftovers(root)?;
+    let _read = match history_lock(root) {
+        Ok(guard) => guard,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        // An old state directory with no operation marker cannot attest
+        // whether a leftover still belongs to an active process.
+        Err(_) if !root.join(config::STATE_MARKER).try_exists()? => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // Inspect marker files only while holding the lock. A run listed
+    // above may have completed and retired its scratch directory.
+    let after = leftovers(root, true)?;
     Ok(Some(
         after
             .into_iter()
@@ -428,7 +514,7 @@ mod tests {
         let old = parent.join("old");
         fs::rename(&dir, &old).unwrap();
         symlink(&root, &dir).unwrap();
-        assert!(export.write(b"data").is_err());
+        assert!(export.write_json(&true).is_err());
         assert!(!root.join("out.json").exists());
         assert!(!old.join("out.json").exists());
         fs::remove_file(&dir).unwrap();
@@ -436,17 +522,56 @@ mod tests {
         let export = Export::plan(&root, &path).unwrap();
         symlink(root.join("absent"), &path).unwrap();
         assert!(Export::plan(&root, &path).is_err());
-        assert!(export.write(b"data").is_err());
+        assert!(export.write_json(&true).is_err());
         assert!(path.is_symlink());
         fs::remove_file(&path).unwrap();
-        Export::plan(&root, &path).unwrap().write(b"data").unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"data");
+        Export::plan(&root, &path)
+            .unwrap()
+            .write_json(&true)
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"true");
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o077, 0);
         assert!(Export::plan(&root, &path).is_err());
         assert!(uninstall(&root, true).unwrap());
-        assert_eq!(fs::read(&path).unwrap(), b"data");
+        assert_eq!(fs::read(&path).unwrap(), b"true");
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
+        fs::remove_dir(parent).unwrap();
+    }
+
+    #[test]
+    fn exports_match_pretty_json_across_buffer_flushes() {
+        let root = state();
+        let parent = root.parent().unwrap();
+        let path = parent.join("out.json");
+        let value = serde_json::json!({
+            "measurements": vec![("A\nB", 1.25); 1024],
+            "complete": true,
+        });
+        Export::plan(&root, &path)
+            .unwrap()
+            .write_json(&value)
+            .unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            serde_json::to_vec_pretty(&value).unwrap()
+        );
+        fs::remove_file(path).unwrap();
+        assert!(uninstall(&root, true).unwrap());
+        fs::remove_dir(parent).unwrap();
+    }
+
+    #[test]
+    fn invalid_json_does_not_create_an_export() {
+        let root = state();
+        let parent = root.parent().unwrap();
+        let path = parent.join("out.json");
+        let invalid_keys = std::collections::BTreeMap::from([((1, 2), true)]);
+        let export = Export::plan(&root, &path).unwrap();
+        let error = export.write_json(&invalid_keys).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!path.exists());
+        assert!(uninstall(&root, true).unwrap());
         fs::remove_dir(parent).unwrap();
     }
 
@@ -458,13 +583,26 @@ mod tests {
         assert!(uninstall(&root, true).is_err());
         let operation = operation_lock(&root).unwrap();
         assert!(operation_lock(&root).is_err());
+        assert_eq!(
+            history_lock(&root).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(archive_lock(&root).is_err());
         drop(operation);
+        let first = history_lock(&root).unwrap();
+        let second = archive_lock(&root).unwrap().unwrap();
+        assert!(operation_lock(&root).is_err());
+        drop(first);
+        assert!(operation_lock(&root).is_err());
+        drop(second);
         assert!(operation_lock(&root).is_ok());
         drop(reader);
         assert!(!uninstall(&root, false).unwrap());
         assert!(root.join("agent.key").exists());
         assert!(uninstall(&root, true).unwrap());
         assert!(!root.exists());
+        assert!(archive_lock(root.parent().unwrap()).unwrap().is_none());
+        assert!(!root.parent().unwrap().join(config::STATE_MARKER).exists());
         fs::remove_dir(root.parent().unwrap()).unwrap();
     }
 
@@ -488,7 +626,15 @@ mod tests {
         config::create_private_directory(&runs.join(ids[2].as_str())).unwrap();
         config::create_private_directory(&scratch.join("not-a-run")).unwrap();
 
+        let label = "com.getdarc.darcbench.run=0123456789abcdef0123456789abcdef";
+        let marker = scratch.join(ids[0].as_str()).join(label);
+        write_new(&marker, &[]).unwrap();
+        let reader = history_lock(&root).unwrap();
         let found = interrupted(&root).unwrap().unwrap();
+        drop(reader);
+        let first = found.iter().find(|r| r.run_id == ids[0].as_str()).unwrap();
+        assert_eq!(first.container_labels, [label]);
+        fs::remove_file(marker).unwrap();
         assert_eq!(found.len(), 2, "{found:?}");
         let stage = |id: &RunId| {
             found

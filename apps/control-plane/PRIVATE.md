@@ -3,8 +3,8 @@
 This preview is for trusted local operators with a dedicated PostgreSQL
 database and a private directory on one machine. HTTP runs over a Unix
 socket. The service has no TCP listener. Do not expose it via a public proxy.
-The [API contract](openapi.yaml) describes 15 paths. This preview keeps
-history and rescoring private. The local `0.3.0-rc.2` preparation adds no
+The [API contract](openapi.yaml) describes 16 paths. This preview keeps
+history and rescoring private. The local `0.3.0-rc.3` preparation adds no
 public upload route, leaderboard or verification tier.
 
 ## Try it without a production database
@@ -59,8 +59,10 @@ darcbench-control provision --org Example --team Lab --owner lead > "$DARC_STATE
 darcbench-control serve --socket "$SOCK" --objects "$DARC_STATE/objects"
 ```
 
-`init` creates [schema 1](migrations/001.sql) once in a transaction. Other
-commands check the schema version on connection. Provision another team
+`init` creates the [base schema](migrations/001.sql) then applies the
+[versioned jobs migration](migrations/002.sql). Each step has its own
+transaction. Use `migrate` to finish an interrupted upgrade from schema 1.
+Service commands require schema 2 on connection. Provision another team
 with the same organisation label to reuse the organisation. A duplicate
 team fails. The account that can issue these database commands is a trusted
 administrator. Keep the returned owner credential private.
@@ -73,7 +75,9 @@ In a second shell with the same environment run the queue consumer. Omitting
 with `FOR UPDATE SKIP LOCKED`. Interrupting it before commit leaves the job
 pending. With `--watch`, a database error is logged and the round is retried
 on a fresh connection. A job for a scoring model this build does not know
-stays queued for a worker that does. A unique key binds each result to a team, canonical digest and model.
+stays queued for a worker that supports it. A worker claims only jobs with its
+own validator version. A unique key binds each result to a team, canonical
+digest, scoring model and validator version.
 
 ```bash
 darcbench-control work --objects "$DARC_STATE/objects" --watch
@@ -88,6 +92,65 @@ Check the object path before starting the worker. The directory has no
 database identifier. Selecting a different, valid directory can quarantine
 queued jobs as missing objects. The recovery procedure below also applies
 after correcting that path.
+
+## Upgrade and revalidate private history
+
+For an existing database, stop **all old API and worker processes** before
+changing schema. A worker with a live database connection may have already
+checked its schema. Back up the database and the matching private objects
+together. Complete any pending deletions first. Verify the backup and run
+the following command as the service database owner.
+
+```bash
+darcbench-control migrate
+```
+
+The migration keeps forced team isolation active. It preserves completed
+cards and their recorded validator versions. Older failures and results
+without a recorded version receive `legacy-unknown`. Existing unfinished
+schema 1 jobs adopt the installed validator. A retry on schema 2 is a no-op.
+If migration fails, keep the services stopped and check the database error
+before retrying. For rollback, restore the paired backup with its matching
+binaries.
+
+### Rehearse a paired restore
+
+Use a dedicated backup administrator able to read all teams under forced
+row-level security. Keep that privilege away from the service account.
+With API and workers stopped, capture a full PostgreSQL dump and a copy
+of the same private object directory. Protect both copies and retain the
+matching application version, database role definitions and quota settings.
+Restore to a separate empty database and directory with private permissions.
+Check file bytes, ownership and modes, then run the matching service
+against the restored pair on an isolated socket. Verify team access, audit
+history, run details and storage usage. Process a new scoring job on the
+copy to exercise the object reader. Secure or dispose of the rehearsal
+environment because restored credentials and evidence remain sensitive.
+
+The [private integration test](../../scripts/check-private.sh) rehearses
+this with `pg_dump` and `pg_restore` in a temporary, socket-only cluster.
+It restores into a second database in that cluster, reusing the test
+roles. A separate drill is needed for loss of the entire cluster or host.
+
+### Queue the current model and validator
+
+After a successful upgrade, start the new API and worker. For any model
+or validator change, check `GET /v1/runs` and the HTML snapshot. A run with
+no job for the current pair has status `needs_validation`. Its earlier jobs
+remain in `GET /v1/runs/{run}`. An owner or operator can use the
+`owner_request` function below with the appropriate credential.
+
+```bash
+owner_request --request POST http://localhost/v1/revalidate
+```
+
+That request queues up to 100 missing pairs for the selected team. Repeat
+until `created` is zero, then wait for processing. Neither completed nor
+rejected jobs are overwritten. Use `POST /v1/runs/{run}/rescore` with
+`{"model":"dbs/0.2.0-dev"}` to request another supported model under
+the installed validator. A queued job explicitly targeting a different
+validator still requires a compatible worker. Drain queues before changing
+versions.
 
 ## Recover a lost team owner key
 
@@ -151,12 +214,21 @@ The invitation expires after 15 minutes and works once. The proof signs
 the domain-separated ticket digest with the registered Ed25519 key. The
 agent checks that no fields are lost during parsing, verifies its signature
 and serialises the bundle with redaction enabled. A historical signature
-covering private mount details can still be
-verified locally. The agent refuses to upload that bundle, since changing
-the signed fields would invalidate it. Cancellation can still address an
+covering private mount details or a recognised
+[historical container diagnostic](../../docs/PRIVACY.md#container-diagnostics)
+can still be verified locally. The agent refuses to upload that bundle,
+since changing the signed fields would invalidate it. The service also
+rejects known diagnostic templates at final admission. Update the client
+first to keep those bytes off the server. Cancellation can still address an
 old transfer by its hash. Review free-form warnings and context before
 uploading. Redaction cannot identify sensitive prose. Each upload requires
 an explicit action for one file.
+
+The service receives only the compact signed bundle. New job results carry
+`verification_scope: "bundle_only"`. Keep `bundle.json` and `events.ndjson`
+together in a separate private archive before pruning local state.
+[Verify the pair](../../docs/OPERATIONS.md#artifacts) after a restore.
+The service cannot reconstruct the event log from its database or objects.
 
 ### Storage and interrupted transfers
 
@@ -195,11 +267,48 @@ without a derived score. A missing or altered object produces
 from backup and POST the same model to the run's rescore path. The retry
 cannot replace a completed score card.
 
+### Delete a final run
+
+Decide which final runs to retain, who can approve removal and which backups
+and exports must be kept separately. There is no automatic expiry for final
+runs. Review the run ID, receipt time, agent and `seq` in `GET /v1/runs`
+and check all model and validator jobs in `GET /v1/runs/{run}`.
+
+Only the team owner may request permanent deletion of one final run.
+Supply the reviewed ID as `RUN_ID` and the exact sequence as `SEQ`.
+The following command removes the signed object, all derived jobs and
+the run record. Keep an independent archive when evidence must survive.
+
+```bash
+owner_request --request DELETE --header "Confirm-Seq: ${SEQ:?}" \
+    "http://localhost/v1/runs/${RUN_ID:?}"
+```
+
+A missing confirmation is rejected. HTTP 409 can mean a stale sequence,
+unfinished job, or missing or mismatched object. Restore the correct
+private object before the first deletion attempt if necessary. Rejected
+jobs are final. A later upload of identical bytes gets a different
+sequence and requires fresh approval.
+
+A committed `run.delete_requested` audit entry makes the intent durable.
+The run now shows as `deleting` and cannot be read, compared or rescored.
+Quota remains charged until the private file is unlinked, its directory
+is synced and the final transaction records `run.deleted`. The audit log
+retains the actor, run ID and sequence. This operation does not remove
+copies in backups, exports or agent state.
+
+If the response is lost, review the listing and audit log. Resume a run
+in `deleting` state by repeating the same DELETE with the same sequence.
+Use the original directory on the same device and inode. This also handles
+an interruption between unlink and commit. A changed directory identity
+blocks resumption. Restore the original mount or recover from the paired
+pre-deletion backup before attempting further changes.
+
 ## Access and data boundaries
 
 | Grant | Capabilities |
 |---|---|
-| Owner | Operator rights plus adding and revoking human members |
+| Owner | Operator rights plus adding and revoking human members and deleting final runs |
 | Operator | Reader rights plus invitations, agent revocation, audit and rescoring |
 | Reader | Own identity, history, run details, offline HTML and comparisons |
 | Invitation | Redeem for the specified public key only |
@@ -211,7 +320,9 @@ self-service owner recovery in this preview. The database holds token hashes.
 Revoking an operator also revokes outstanding invitations they issued.
 Previously enrolled agents have independent credentials and can be revoked
 separately. The audit log records committed changes without bearer tokens.
-Reads and rejected attempts are outside the log.
+Reads and rejected API attempts are outside the log. Page through `GET /v1/audit`
+(100 records) or `GET /v1/principals` (200 records) by passing the last
+`id` in a `Before-Id` header. Pages are ordered by descending ID.
 
 Each credential selects exactly one team. The service checks roles and team
 ids in queries. PostgreSQL additionally forces row-level policies on uploads,
@@ -231,7 +342,7 @@ have a 4 KiB body limit. The upload validator permits at most 2,048 modules,
 128 metrics per module and 256 samples per metric. A worker sweeps inactive uploads after
 24 hours. The agent's local input limit is 16 MiB before compact encoding.
 The offline batch reader has a separate 32 MiB limit. History pages
-return at most 50 current-model jobs ordered by receipt. Pass the last
+return at most 50 runs ordered by receipt, including runs waiting for a current job. Pass the last
 `seq` as `Before-Seq` to page backwards. The HTML export contains up to 50
 records. The database query projects the two cards, category scores, metric
 counts, state, time, identifiers and failure codes used by the view.
@@ -258,14 +369,15 @@ The API returns `rankable: false`.
 The service publishes mode `0400` files with an exclusive rename and syncs the
 directory before the database commit. A filesystem without exclusive rename
 gets a hard link instead, followed by removal of the staging name. An upload
-that has arrived in full is finished even if its client disconnects. Other
-requests are undone, so a lost connection never retires a key whose
-replacement did not arrive. A failed commit can still leave an orphan. Reuse
+that has arrived in full is finished even if its client disconnects. Most other changes roll back on a disconnect before commit. A connection
+lost after a rotation commits can leave the caller without the replacement
+key. Recover the owner or have an authorised operator issue a new credential.
+Check the audit trail before retrying an interrupted deletion. A failed commit can still leave an orphan. Reuse
 requires identical bytes. Both reuse and worker reads require an owned regular
 file with one link, mode `0400` or `0600`, the expected size and at most
 8 MiB. Check those properties on restored backups.
 The worker rechecks the transfer hash, run ID and canonical digest before
 validation and rescoring. Back up both the database and the object root.
-The preview has no object deletion, automatic retention policy for completed
-runs, remote TLS transport, S3 backend or remote run execution.
+The preview has no scheduled retention for completed runs, remote TLS
+transport, S3 backend or remote run execution.
 Restrict access to trusted users and monitor disk use.

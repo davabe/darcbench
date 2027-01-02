@@ -2,7 +2,7 @@
 //! The module list is frozen before preflight, even if a later attempt
 //! never starts. Changing the producer forecast requires a new contract.
 
-use super::InconsistentMetric;
+use super::{InconsistentMetric, KernelContract};
 use crate::Bundle;
 use darcbench_protocol::{events::PreflightCompleted, metrics::ModuleStatus, Profile};
 
@@ -34,18 +34,28 @@ impl Forecast {
         // estimate excludes its 1..=4 seconds of initial fixture writes.
         for m in &run.modules {
             let (times, reps, costs) = match (m.id.as_str(), m.version.as_str()) {
-                ("cpu.mixed", "1.2.1") => ([16, 54, 135, 33], adaptive, [40, 48, 80]),
-                ("memory.bandwidth", "4.0.0") => ([34, 84, 189, 56], adaptive, [62, 74, 113]),
-                ("storage.mixed", "3.1.3") => {
+                ("cpu.mixed", _) if KernelContract::of(m) == Some(KernelContract::CpuDispatch) => {
+                    ([16, 54, 135, 33], adaptive, [40, 48, 80])
+                }
+                ("memory.bandwidth", _)
+                    if KernelContract::of(m) == Some(KernelContract::EvidenceReserve) =>
+                {
+                    ([34, 84, 189, 56], adaptive, [62, 74, 113])
+                }
+                ("storage.mixed", "3.1.3" | "4.0.0") => {
                     plan.storage = true;
                     ([13, 27, 64, 27], regular, [72, 40, 96])
                 }
                 ("network.transfer", "4.0.0" | "4.0.1") => {
                     ([122, 183, 262, 183], regular, [96, 64, 128])
                 }
-                ("web.static", "2.1.1" | "2.1.2") => ([21, 29, 69, 29], regular, [96, 64, 128]),
-                ("php.runtime", "2.0.1") => ([44, 65, 113, 65], regular, [96, 64, 128]),
-                ("node.runtime", "3.0.1" | "4.0.0") => ([39, 60, 107, 60], regular, [96, 64, 128]),
+                ("web.static", "2.1.1" | "2.1.2" | "2.2.0") => {
+                    ([21, 29, 69, 29], regular, [96, 64, 128])
+                }
+                ("php.runtime", "2.0.1" | "2.0.2") => ([44, 65, 113, 65], regular, [96, 64, 128]),
+                ("node.runtime", "3.0.1" | "4.0.0" | "4.0.1") => {
+                    ([39, 60, 107, 60], regular, [96, 64, 128])
+                }
                 ("database.cache", "2.2.0") => ([100; 4], 6, [96, 64, 128]),
                 ("database.oltp", "2.1.0") => ([200; 4], 6, [640, 640, 128]),
                 ("deployment.container", "3.1.0") => ([200; 4], 6, [96, 64, 128]),
@@ -129,7 +139,7 @@ pub(crate) fn check_reservation(
     let mut frozen = None;
     for (module_index, m) in bundle.modules.iter().enumerate() {
         if m.module.id.as_str() != "memory.bandwidth"
-            || m.module.version != "4.0.0"
+            || KernelContract::of(&m.module) != Some(KernelContract::EvidenceReserve)
             || !matches!(m.status, ModuleStatus::Completed | ModuleStatus::Degraded)
         {
             continue;

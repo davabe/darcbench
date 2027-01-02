@@ -38,10 +38,11 @@
  *    finding.
  */
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, ApiError, AUTH_HELP } from './api';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { api, ApiError, AUTH_HELP, type HistoryPage } from './api';
 import type { ComparedRun, MetricDelta, RunComparison, RunListEntry, RunState, WebOffer } from './types';
 import { formatMeasurements } from './format';
+import { LoopbackNote } from './webCapacity';
 
 /**
  * Run states that can appear in the picker.
@@ -89,15 +90,20 @@ function formatTimestamp(iso: string | null | undefined): string {
   return Number.isNaN(parsed.getTime()) ? iso : parsed.toLocaleString();
 }
 
-/**
- * Enough of a run id to tell two runs apart in a dropdown.
- *
- * Twelve characters is `run_` plus eight hex digits. The full 32-hex id is
- * always shown against the comparison itself, so this is a label, never an
- * identifier: nothing is ever selected or requested by the short form.
- */
-function shortRunId(runId: string): string {
-  return runId.length > 12 ? `${runId.slice(0, 12)}…` : runId;
+// On narrow screens only the beginning of an option may be visible. Use
+// a unique eight-digit end when the usual prefix collides. If both ends
+// repeat, put the option number before the full ID. Only labels change.
+function pickerNames(runs: RunListEntry[]) {
+  const counts = new Map<string, number>();
+  const parts = (id: string) => [id.slice(0, 12) + '…', '…' + id.slice(-8)];
+  for (const row of runs) {
+    for (const key of parts(row.run_id)) counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return new Map(runs.map((run, index) => {
+    const id = run.run_id;
+    const unique = parts(id).find(key => counts.get(key) === 1);
+    return [id, id.length <= 12 ? id : unique ?? `#${index + 1} · ${id}`];
+  }));
 }
 
 /**
@@ -109,14 +115,15 @@ function shortRunId(runId: string): string {
  * of run it is would be the picker withholding the one fact that changes how
  * its answer should be read.
  */
-function pickerLabel(run: RunListEntry): string {
+function pickerLabel(run: RunListEntry, name: string): string {
   const when = formatTimestamp(run.finished_at ?? run.created_at);
   const score =
-    run.total_score === null || run.total_score === undefined
+    run.state !== 'completed' || run.result_state === 'invalid' || run.total_score == null
       ? 'no score'
       : `${Math.round(run.total_score)}`;
   const state = (run.result_state ?? run.state).replace(/_/g, ' ');
-  return `${shortRunId(run.run_id)} · ${run.profile} · ${when} · ${score} · ${state}`;
+  const sync = run.durability_unconfirmed ? ' · storage sync unconfirmed' : '';
+  return `${name} · ${run.profile} · ${when} · ${score} · ${state}${sync}`;
 }
 
 interface ChangeReading {
@@ -135,11 +142,9 @@ interface ChangeReading {
  * correctly by everyone and "1.12" is not - the same call the CLI's `compare`
  * makes, and deliberately the same arithmetic, so the two agree to the digit.
  *
- * The direction is the agent's, not ours. `ratio` arrives direction-adjusted:
- * above 1.0 means the candidate did better whether the metric counts throughput
- * or latency. Nothing here inspects the metric to decide which way is up,
- * because that decision has already been made once, correctly, by the code that
- * knows each metric's declared direction.
+ * Both the agent's run comparison and the dashboard's cycle comparison
+ * supply a direction-adjusted ratio. Above 1.0 means better performance
+ * whether the metric counts throughput or latency.
  *
  * The word is derived from the *rounded* percentage rather than from the raw
  * ratio, so a change that displays as `0.0%` is never captioned "better". A
@@ -147,7 +152,7 @@ interface ChangeReading {
  * finding, and printing it as one would be the UI manufacturing a signal out of
  * float noise.
  */
-function readChange(ratio: number): ChangeReading {
+export function readChange(ratio: number): ChangeReading {
   const percent = Math.round((ratio - 1) * 1000) / 10;
   if (percent > 0) {
     return { percent, text: `+${percent.toFixed(1)}%`, word: 'better', toneClass: 'delta-better' };
@@ -166,7 +171,7 @@ function readChange(ratio: number): ChangeReading {
  * and to a reader who cannot distinguish `--ok` from `--bad` - so the sign and
  * the word carry the meaning and the colour only reinforces it.
  */
-function ChangeCell({ reading }: { reading: ChangeReading }) {
+export function ChangeCell({ reading }: { reading: ChangeReading }) {
   return (
     <span className={`delta ${reading.toneClass}`}>
       <span className="delta-value">{reading.text}</span>
@@ -208,10 +213,14 @@ function tally(metrics: MetricDelta[], comparable: boolean): ComparisonTally {
   };
 }
 
+function displayedTotal(run: ComparedRun) {
+  return run.result_state === 'invalid' ? null : run.total_score;
+}
+
 /** The tile describing the total score, when there is one to describe. */
 function TotalChangeTile({ comparison }: { comparison: RunComparison }) {
-  const baseline = comparison.baseline.total_score;
-  const candidate = comparison.candidate.total_score;
+  const baseline = displayedTotal(comparison.baseline);
+  const candidate = displayedTotal(comparison.candidate);
 
   // A total is missing whenever a run produced no score - an invalid run, or one
   // whose modules all failed. Saying so is the finding; printing a change
@@ -252,11 +261,12 @@ function TotalChangeTile({ comparison }: { comparison: RunComparison }) {
 }
 
 function RunTile({ role, run }: { role: string; run: ComparedRun }) {
+  const total = displayedTotal(run);
   const workload = run.workload_profile && run.workload_profile !== run.profile;
   return (
     <div className="tile">
       <div className="tile-label">{role}</div>
-      <div className="tile-value">{run.total_score === null ? '—' : Math.round(run.total_score)}</div>
+      <div className="tile-value">{total === null ? '—' : Math.round(total)}</div>
       <div className="muted">
         {run.profile}{workload && ` · ${run.workload_profile}`}
         {run.cycle_target_minutes != null && ` · ${run.cycle_target_minutes} min target`}
@@ -264,9 +274,17 @@ function RunTile({ role, run }: { role: string; run: ComparedRun }) {
       </div>
       <div className="muted">
         {run.scoring_model}{run.uncalibrated && ' · provisional'}
-        {run.total_score !== null && !run.total_is_standard && ' · nonstandard total'}
+        {total !== null && !run.total_is_standard && ' · nonstandard total'}
       </div>
       <div className="muted">Offline verdict · {run.result_state}</div>
+      {run.agent_build_hash ? (
+        <details className="muted executable-digest">
+          <summary>Agent SHA-256 · {run.agent_build_hash.slice(7, 19)}…</summary>
+          <code>{run.agent_build_hash}</code>
+        </details>
+      ) : (
+        <div className="muted">Agent SHA-256 unavailable</div>
+      )}
       <div className="muted">
         <code>{run.run_id}</code>
       </div>
@@ -354,6 +372,7 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
         <TotalChangeTile comparison={comparison} />
       </div>
 
+      {comparison.metrics.some(m => m.module === 'web.static') && <LoopbackNote />}
       <WebLatencyOffers comparison={comparison} />
 
       <p className="muted">
@@ -446,6 +465,22 @@ function ComparisonResult({ comparison }: { comparison: RunComparison }) {
 /** The selected pair, and which half of it the operator picked by hand. */
 const EMPTY_PAIR = { baselineId: '', candidateId: '', baselineChosen: false, candidateChosen: false };
 
+// Keep only the visible page and the two selected summaries. Going back
+// reads the page again so a prune can remove a row between visits.
+type HistoryView = HistoryPage & {
+  trail: string[];
+  retained: RunListEntry[];
+  moving: boolean;
+};
+
+function ReviewLink({ id, label }: { id: string; label: string }) {
+  return (
+    <a href={`./#recording=${encodeURIComponent(id)}`} target="_blank" rel="noreferrer">
+      {label}
+    </a>
+  );
+}
+
 export interface RunComparisonPanelProps {
   /**
    * The id of a run that has just reached a terminal state, or `null`.
@@ -469,7 +504,10 @@ export interface RunComparisonPanelProps {
 export const RunComparisonPanel = memo(function RunComparisonPanel({
   completedRunId,
 }: RunComparisonPanelProps) {
-  const [runs, setRuns] = useState<Loadable<RunListEntry[]>>({ status: 'loading' });
+  const [runs, setRuns] = useState<Loadable<HistoryView>>({ status: 'loading' });
+  const [turning, setTurning] = useState(false);
+  const [pageError, setPageError] = useState('');
+  const historyTicket = useRef(0);
   const [{ baselineId, candidateId }, setPair] = useState(EMPTY_PAIR);
   const [comparison, setComparison] = useState<Loadable<RunComparison>>({ status: 'idle' });
   const [reloads, setReloads] = useState(0);
@@ -484,15 +522,17 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
   const requestTicket = useRef(0);
 
   useEffect(() => {
-    let cancelled = false;
+    const ticket = ++historyTicket.current;
+    setTurning(false);
+    setPageError('');
     setRuns({ status: 'loading' });
     (async () => {
       try {
-        const list = await api.runs();
-        if (cancelled) return;
-        setRuns({ status: 'ready', value: list });
+        const page = await api.savedRuns();
+        if (ticket !== historyTicket.current) return;
+        setRuns({ status: 'ready', value: { ...page, trail: [], retained: [], moving: false } });
       } catch (caught) {
-        if (cancelled) return;
+        if (ticket !== historyTicket.current) return;
         setRuns({
           status: 'failed',
           message: describeFailure(caught, 'Could not load the run history.'),
@@ -500,57 +540,90 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
       }
     })();
     return () => {
-      cancelled = true;
+      historyTicket.current++;
     };
     // Refetched when a run finishes - the history has just gained a row - and
     // when the operator asks. Never on a timer: the list is not live data and
     // polling it would be the console spending the machine's CPU on itself.
   }, [completedRunId, reloads]);
 
-  // Newest first, by the time the run ended where there is one. A run still in
-  // flight has no `finished_at`, so it falls back to when it was created, which
-  // keeps it at the top where it belongs.
+  // Stable sorting preserves the index order within each millisecond.
   const selectable = useMemo(() => {
     if (runs.status !== 'ready') return [];
     const endedAt = (run: RunListEntry) => Date.parse(run.finished_at ?? run.created_at) || 0;
-    return runs.value
+    return [...runs.value.runs, ...runs.value.retained]
       .filter((run) => COMPARABLE_STATES.includes(run.state))
       .sort((left, right) => endedAt(right) - endedAt(left));
   }, [runs]);
+
+  const page = runs.status === 'ready' ? runs.value : null;
+  const names = useMemo(() => pickerNames(selectable), [selectable]);
+  async function move(older: boolean) {
+    if (!page || turning) return;
+    if (older ? !page.next : !page.trail.length) return;
+    const ticket = ++historyTicket.current;
+    const trail = older ? [...page.trail, page.next!] : page.trail.slice(0, -1);
+    setTurning(true);
+    setPageError('');
+    try {
+      const next = await api.savedRuns(trail.at(-1));
+      if (ticket !== historyTicket.current) return;
+      if (next.next && trail.includes(next.next)) throw new Error('Refresh the history to restart navigation.');
+      const present = new Set(next.runs.map(run => run.run_id));
+      const retained = selectable.filter(run => !present.has(run.run_id)
+        && (run.run_id === baselineId || run.run_id === candidateId));
+      setRuns({ status: 'ready', value: { ...next, trail, retained, moving: true } });
+    } catch (caught) {
+      if (ticket === historyTicket.current) setPageError(describeFailure(caught, 'Could not load this page.'));
+    } finally {
+      if (ticket === historyTicket.current) setTurning(false);
+    }
+  }
+
+  function resetPair() {
+    if (!page) return;
+    setPair(EMPTY_PAIR);
+    setRuns({ status: 'ready', value: { ...page, retained: [], moving: false } });
+  }
 
   // Default to the two most recent runs, candidate newest: "did the thing I
   // just did make it worse" is the question this panel is opened with. Only a
   // selection the operator made survives a refresh. Keeping an automatic one
   // would answer that question about the run before the one that just ended.
-  useEffect(() => {
+  // Commit the pair before the page buttons become interactive. A fast
+  // first click must carry the same IDs the dropdowns already display.
+  useLayoutEffect(() => {
     if (selectable.length === 0) return;
     setPair((current) => {
-      const kept = (id: string, chosen: boolean) =>
-        chosen && selectable.some((run) => run.run_id === id);
-      const candidateChosen = kept(current.candidateId, current.candidateChosen);
-      const baselineChosen = kept(current.baselineId, current.baselineChosen);
-      const baseline = baselineChosen ? current.baselineId : null;
-      const candidate = candidateChosen
+      const keep = (id: string, chosen: boolean) =>
+        (page?.moving || chosen) && selectable.some((run) => run.run_id === id);
+      const keepCandidate = keep(current.candidateId, current.candidateChosen);
+      // A one-row page starts with the same ID on both sides. Offer the
+      // first distinct baseline as soon as the next page supplies one.
+      const keepBaseline = keep(current.baselineId, current.baselineChosen)
+        && (current.baselineChosen || current.baselineId !== current.candidateId);
+      const baseline = keepBaseline ? current.baselineId : null;
+      const candidate = keepCandidate
         ? current.candidateId
         : (selectable.find((run) => run.run_id !== baseline) ?? selectable[0])?.run_id ?? '';
       return {
         candidateId: candidate,
-        candidateChosen,
+        candidateChosen: keepCandidate && current.candidateChosen,
         baselineId:
           baseline ??
           (selectable.find((run) => run.run_id !== candidate) ?? selectable[0])?.run_id ??
           '',
-        baselineChosen,
+        baselineChosen: keepBaseline && current.baselineChosen,
       };
     });
-  }, [selectable]);
+  }, [page, selectable]);
 
   // A refresh can replace the contents of either bundle without changing
   // its run ID. Discard both displayed and pending results on each reload.
-  useEffect(() => {
+  useLayoutEffect(() => {
     requestTicket.current += 1;
     setComparison({ status: 'idle' });
-  }, [baselineId, candidateId, completedRunId, reloads]);
+  }, [baselineId, candidateId, completedRunId, reloads, page]);
 
   const compare = useCallback(async () => {
     if (!baselineId || !candidateId || baselineId === candidateId) return;
@@ -576,11 +649,37 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
   const reload = useCallback(() => setReloads((count) => count + 1), []);
 
   const sameRunSelected = baselineId !== '' && baselineId === candidateId;
-  const canCompare = baselineId !== '' && candidateId !== '' && !sameRunSelected;
+  const canCompare = baselineId !== '' && candidateId !== '' && !sameRunSelected && !turning;
+  const paged = page && Boolean(page.trail.length || page.next || page.retained.length || page.skipped);
 
   return (
     <section className="panel" aria-labelledby="comparison-heading">
       <h2 id="comparison-heading">History and comparison</h2>
+
+      {page && paged && (
+        <>
+          <nav aria-label="Saved run pages" className="controls">
+            <button onClick={() => void move(false)} disabled={turning || !page.trail.length}>Newer runs</button>
+            <button onClick={() => void move(true)} disabled={turning || !page.next}>Older runs</button>
+            <span className="muted" role="status">
+              {turning ? 'Reading history…' : `Page ${page.trail.length + 1} · ${page.runs.length} on this page`}
+            </span>
+            {page.retained.length > 0 && (
+              <button disabled={turning} onClick={resetPair}>Use this page only</button>
+            )}
+          </nav>
+          {page.retained.length > 0 && <p className="muted">
+            The pickers also include {page.retained.length} from another page. Refresh history to recheck saved runs.
+          </p>}
+          {page.skipped > 0 && <p className="muted">
+            Skipped {page.skipped} unavailable {page.skipped === 1 ? 'entry' : 'entries'} on this page.
+          </p>}
+          {pageError && <div className="banner banner-error" role="alert">{pageError}</div>}
+        </>
+      )}
+      {selectable.some(run => run.durability_unconfirmed) && <p className="banner" role="alert">
+        The agent could not confirm a storage sync. Copy the affected evidence before restarting.
+      </p>}
 
       {runs.status === 'loading' && <p className="muted">Reading the run history…</p>}
 
@@ -596,9 +695,7 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
       {runs.status === 'ready' && selectable.length === 0 && (
         <>
           <p className="muted">
-            No finished runs recorded yet. A run joins the history when its result bundle is
-            written, so the first comparison becomes possible after two runs have completed on this
-            machine.
+            {paged ? 'No finished runs available on this page.' : 'No finished runs recorded yet. Save two runs to compare measurements.'}
           </p>
           <button onClick={reload}>Refresh history</button>
         </>
@@ -607,11 +704,13 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
       {runs.status === 'ready' && selectable.length === 1 && (
         <>
           <p className="muted">
-            One finished run recorded, <code>{selectable[0]?.run_id}</code>, and a comparison needs
-            two. Run the same profile again — after a change worth measuring — and this panel will
-            line the two up metric by metric.
+            {paged ? 'One run available here' : 'One finished run recorded'}, <code>{selectable[0]?.run_id}</code>.
+            {paged ? ' You can keep this run while changing pages.' : ' Finish a second run to compare measurements.'}
           </p>
-          <button onClick={reload}>Refresh history</button>
+          <div className="controls">
+            <ReviewLink id={selectable[0]!.run_id} label="Review recording" />
+            <button onClick={reload}>Refresh history</button>
+          </div>
         </>
       )}
 
@@ -621,6 +720,7 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
             <label htmlFor="comparison-baseline">Baseline</label>
             <select
               id="comparison-baseline"
+              disabled={turning}
               value={baselineId}
               onChange={(event) => {
                 const baselineId = event.target.value;
@@ -628,8 +728,8 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
               }}
             >
               {selectable.map((run) => (
-                <option key={run.run_id} value={run.run_id}>
-                  {pickerLabel(run)}
+                <option key={run.run_id} value={run.run_id} title={run.run_id}>
+                  {pickerLabel(run, names.get(run.run_id)!)}
                 </option>
               ))}
             </select>
@@ -637,6 +737,7 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
             <label htmlFor="comparison-candidate">Candidate</label>
             <select
               id="comparison-candidate"
+              disabled={turning}
               value={candidateId}
               onChange={(event) => {
                 const candidateId = event.target.value;
@@ -644,8 +745,8 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
               }}
             >
               {selectable.map((run) => (
-                <option key={run.run_id} value={run.run_id}>
-                  {pickerLabel(run)}
+                <option key={run.run_id} value={run.run_id} title={run.run_id}>
+                  {pickerLabel(run, names.get(run.run_id)!)}
                 </option>
               ))}
             </select>
@@ -670,6 +771,20 @@ export const RunComparisonPanel = memo(function RunComparisonPanel({
                     : 'not compared yet'}
             </span>
           </div>
+
+          {baselineId && candidateId && (
+            <>
+              <p className="artifacts">
+                <ReviewLink id={baselineId} label={sameRunSelected ? 'Review recording' : 'Review baseline'} />
+                {!sameRunSelected && <> · <ReviewLink id={candidateId} label="Review candidate" /></>}
+              </p>
+              <details className="muted executable-digest">
+                <summary>Selected run IDs</summary>
+                <p>Baseline <code>{baselineId}</code></p>
+                <p>Candidate <code>{candidateId}</code></p>
+              </details>
+            </>
+          )}
 
           {sameRunSelected && (
             <p className="muted">

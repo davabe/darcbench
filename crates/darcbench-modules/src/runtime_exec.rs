@@ -41,6 +41,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+mod resident;
+pub(crate) use resident::Watch as ResidentWatch;
+
 /// Why a candidate interpreter was not used.
 ///
 /// Reported rather than swallowed: "no PHP found" and "PHP found at a path a
@@ -428,14 +431,17 @@ pub(crate) struct Invocation<'a> {
     timeout: Duration,
     reporter: &'a dyn ModuleReporter,
     timed_out: AtomicBool,
+    resident: ResidentWatch,
     startup_waits: AtomicU8,
 }
 
 // The fixed-repetition harness checks the reporter between attempts. A
-// timeout must stop the module there, even if many repetitions remain.
+// timeout or excess RSS must stop the module there, even on a warmup.
 impl ModuleReporter for Invocation<'_> {
     fn is_cancelled(&self) -> bool {
-        self.timed_out.load(Ordering::Relaxed) || self.reporter.is_cancelled()
+        self.timed_out.load(Ordering::Relaxed)
+            || self.resident.exceeded()
+            || self.reporter.is_cancelled()
     }
 
     fn sample(
@@ -463,6 +469,7 @@ impl<'a> Invocation<'a> {
         script: &'a ScriptFile,
         timeout: Duration,
         reporter: &'a dyn ModuleReporter,
+        resident_bytes: u64,
     ) -> Self {
         Self {
             interpreter,
@@ -470,6 +477,7 @@ impl<'a> Invocation<'a> {
             timeout,
             reporter,
             timed_out: AtomicBool::new(false),
+            resident: ResidentWatch::new(resident_bytes),
             startup_waits: AtomicU8::new(0),
         }
     }
@@ -484,13 +492,14 @@ impl<'a> Invocation<'a> {
         }
     }
 
-    pub(crate) fn record_startup_wait(
+    pub(crate) fn record_supervision(
         &self,
         context: &mut serde_json::Map<String, serde_json::Value>,
         warnings: &mut Vec<Warning>,
     ) {
         let method = self.startup_wait_method();
         context.insert("startup_wait_method".into(), method.into());
+        context.insert("resident_watch".into(), self.resident.summary());
         if method == "mixed" {
             let warning = Warning {
                 code: WarningCode::ValidationFailed,
@@ -540,6 +549,12 @@ impl<'a> Invocation<'a> {
                 "runtime timed out during `{key}`"
             )));
         }
+        if self.resident.exceeded() {
+            return Err(ModuleError::Workload(format!(
+                "runtime exceeded the {} MiB resident memory threshold during `{key}`",
+                self.resident.limit_bytes >> 20,
+            )));
+        }
         outcome
     }
 
@@ -569,10 +584,15 @@ impl<'a> Invocation<'a> {
             &args,
             self.timeout,
             self.reporter,
+            &self.resident,
             (action == "noop").then_some(&self.startup_waits),
         )
         .map_err(|error| match error {
             ExecError::Cancelled => ModuleError::Cancelled,
+            ExecError::ResidentLimit { limit_bytes } => failure(&format!(
+                "exceeded the {} MiB resident memory threshold",
+                limit_bytes >> 20,
+            )),
             ExecError::Timeout { .. } => {
                 self.timed_out.store(true, Ordering::Relaxed);
                 failure("timed out")
@@ -763,7 +783,9 @@ pub enum ExecError {
     },
     #[error("`{path}` did not finish within {seconds}s and was killed")]
     Timeout { path: String, seconds: u64 },
-    #[error("could not read the output of `{path}`: {source}")]
+    #[error("runtime exceeded its resident memory threshold of {limit_bytes} bytes")]
+    ResidentLimit { limit_bytes: u64 },
+    #[error("could not complete child I/O for `{path}`: {source}")]
     Read {
         path: String,
         #[source]
@@ -865,15 +887,27 @@ pub fn run_with_stdin(
     execute(interpreter, args, input, timeout, None, None, None)
 }
 
+#[derive(Clone, Copy)]
+struct Checks<'a> {
+    resident: &'a ResidentWatch,
+    startup_waits: Option<&'a AtomicU8>,
+}
+
 /// A cancellable child gets a private process group. Non-workload callers
 /// such as proxy validators retain their original process semantics.
-fn run_cancellable(
+pub(crate) fn run_cancellable(
     interpreter: &Interpreter,
     args: &[&str],
     timeout: Duration,
     reporter: &dyn ModuleReporter,
+    resident: &ResidentWatch,
     startup_waits: Option<&AtomicU8>,
 ) -> Result<Output, ExecError> {
+    if resident.exceeded() {
+        return Err(ExecError::ResidentLimit {
+            limit_bytes: resident.limit_bytes,
+        });
+    }
     execute(
         interpreter,
         args,
@@ -881,7 +915,10 @@ fn run_cancellable(
         timeout,
         Some(reporter),
         None,
-        startup_waits,
+        Some(Checks {
+            resident,
+            startup_waits,
+        }),
     )
 }
 
@@ -937,12 +974,14 @@ fn execute(
     timeout: Duration,
     reporter: Option<&dyn ModuleReporter>,
     client: Option<ContainerClient<'_>>,
-    startup_waits: Option<&AtomicU8>,
+    checks: Option<Checks<'_>>,
 ) -> Result<Output, ExecError> {
     if reporter.is_some_and(ModuleReporter::is_cancelled) {
         return Err(ExecError::Cancelled);
     }
-    let path = interpreter.path.display().to_string();
+    // Errors can outlive a session in the signed evidence. Keep the
+    // resolved target private just as we do for successful invocations.
+    let path = interpreter.reported_path().to_owned();
     let started = Instant::now();
 
     let mut command = Command::new(&interpreter.path);
@@ -990,29 +1029,28 @@ fn execute(
         }
     });
 
-    // Before the readers, because a child that fills its output pipe while
-    // waiting for input would otherwise deadlock against a writer that has not
-    // started. Detached rather than joined: if the child never reads, the
-    // thread dies with the pipe when the child is killed, and the timeout below
-    // is what bounds this function either way.
-    if let Some(bytes) = input {
-        if let Some(mut pipe) = child.stdin.take() {
-            let owned = bytes.to_vec();
-            std::thread::spawn(move || {
-                use std::io::Write;
-                // Both errors are expected and neither is actionable: a child
-                // that exited early gives `EPIPE`, and one that never read
-                // gives nothing. The failure surfaces as the command's own
-                // non-zero status, which the caller already checks.
-                let _ = pipe.write_all(&owned);
-                let _ = pipe.flush();
-                // Dropped here, which is the EOF the child is waiting for.
-            });
+    let pipes = match ChildPipes::start(&mut child, input) {
+        Ok(pipes) => pipes,
+        Err(source) => {
+            // A missing worker must never look like an empty pipe. Use the
+            // same ownership checks and bounded teardown as an expired child.
+            if isolated {
+                let _ = wait_for_group(
+                    &mut child,
+                    reporter,
+                    started,
+                    Duration::ZERO,
+                    &path,
+                    checks,
+                    observation,
+                );
+            } else {
+                let _ = child.kill();
+                reap(&mut child);
+            }
+            return Err(ExecError::Read { path, source });
         }
-    }
-
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
+    };
 
     if isolated {
         let status = wait_for_group(
@@ -1021,15 +1059,12 @@ fn execute(
             started,
             timeout,
             &path,
-            startup_waits,
+            checks,
             observation,
         )?;
-        return Ok(Output {
-            status,
-            stdout: collect(stdout, "stdout"),
-            stderr: collect(stderr, "stderr"),
-            elapsed: started.elapsed(),
-        });
+        return pipes
+            .finish(status, started)
+            .map_err(|source| ExecError::Read { path, source });
     }
 
     // Polled rather than waited on, because `wait` has no timeout and a
@@ -1056,8 +1091,6 @@ fn execute(
         }
     }
 
-    let stdout = collect(stdout, "stdout");
-    let stderr = collect(stderr, "stderr");
     if timed_out {
         return Err(ExecError::Timeout {
             path,
@@ -1065,12 +1098,9 @@ fn execute(
         });
     }
     let status = child.try_wait().ok().flatten().and_then(|s| s.code());
-    Ok(Output {
-        stdout,
-        stderr,
-        status,
-        elapsed: started.elapsed(),
-    })
+    pipes
+        .finish(status, started)
+        .map_err(|source| ExecError::Read { path, source })
 }
 
 const PIDFD_POLL: u8 = 1;
@@ -1115,12 +1145,14 @@ fn wait_for_group(
     started: Instant,
     timeout: Duration,
     path: &str,
-    startup_waits: Option<&AtomicU8>,
+    checks: Option<Checks<'_>>,
     mut observation: Option<InterpreterObservation<'_>>,
 ) -> Result<Option<i32>, ExecError> {
     use rustix::process::{kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
     let pid = Pid::from_child(child);
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    let mut next_read = resident::INTERVAL;
+    let startup_waits = checks.and_then(|c| c.startup_waits);
     // Only cold starts include the supervisor's wait in the measured value.
     let mut pidfd = startup_waits.and_then(|_| startup_pidfd(pid));
     let mut methods = 0;
@@ -1143,15 +1175,29 @@ fn wait_for_group(
                 break Err(ExecError::Cancelled)
             }
             Ok(Some(status)) => break Ok(status.exit_status()),
-            Ok(None) if started.elapsed() >= timeout => {
-                break Err(ExecError::Timeout {
-                    path: path.into(),
-                    seconds: timeout.as_secs(),
-                });
-            }
-            Ok(None) if startup_waits.is_none() => std::thread::sleep(CANCEL_INTERVAL),
             Ok(None) => {
-                let remaining = timeout.saturating_sub(started.elapsed());
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
+                    break Err(ExecError::Timeout {
+                        path: path.into(),
+                        seconds: timeout.as_secs(),
+                    });
+                }
+                if let Some(check) = checks.filter(|_| elapsed >= next_read) {
+                    if check.resident.check(child.id()) {
+                        break Err(ExecError::ResidentLimit {
+                            limit_bytes: check.resident.limit_bytes,
+                        });
+                    }
+                    next_read = elapsed.saturating_add(resident::INTERVAL);
+                    // Recheck exit, cancellation and deadline after filesystem I/O.
+                    continue;
+                }
+                let remaining = timeout.saturating_sub(elapsed);
+                if startup_waits.is_none() {
+                    std::thread::sleep(remaining.min(CANCEL_INTERVAL));
+                    continue;
+                }
                 if let Some(fd) = &pidfd {
                     match poll_startup_exit(fd, remaining) {
                         Ok(()) => methods |= PIDFD_POLL,
@@ -1216,50 +1262,101 @@ impl CapturedOutput {
     }
 }
 
-/// Starts a thread reading one stream to end, so the child never blocks on a
-/// full pipe.
-///
-/// Memory remains bounded even if the child writes indefinitely. Once the
-/// retained prefix is full, the thread keeps draining into a fixed-size buffer
-/// and discards each chunk. This preserves child liveness without letting a
-/// verbose interpreter or container exhaust the host's memory.
-fn drain<R: std::io::Read + Send + 'static>(
-    stream: Option<R>,
-) -> Option<std::sync::mpsc::Receiver<CapturedOutput>> {
-    let mut stream = stream?;
+type PipeResult<T> = std::sync::mpsc::Receiver<std::io::Result<T>>;
+
+/// Every configured pipe needs its own worker. Running a writer or a
+/// reader inline could block the supervisor before it checks its deadline.
+struct ChildPipes {
+    input: Option<PipeResult<()>>,
+    stdout: PipeResult<CapturedOutput>,
+    stderr: PipeResult<CapturedOutput>,
+}
+
+impl ChildPipes {
+    fn start(child: &mut std::process::Child, input: Option<&[u8]>) -> std::io::Result<Self> {
+        let missing = || std::io::Error::other("missing child pipe");
+        let input = if let Some(bytes) = input {
+            let mut pipe = child.stdin.take().ok_or_else(missing)?;
+            let owned = bytes.to_vec();
+            Some(pipe_worker(move || {
+                use std::io::Write;
+                pipe.write_all(&owned)?;
+                pipe.flush()
+            })?)
+        } else {
+            None
+        };
+        let stdout = child.stdout.take().ok_or_else(missing)?;
+        let stderr = child.stderr.take().ok_or_else(missing)?;
+        Ok(Self {
+            input,
+            stdout: pipe_worker(move || drain(stdout))?,
+            stderr: pipe_worker(move || drain(stderr))?,
+        })
+    }
+
+    fn finish(self, status: Option<i32>, started: Instant) -> std::io::Result<Output> {
+        // A failed command can close stdin immediately. Preserve that exit
+        // status and its diagnostics. For a successful exit require the
+        // entire input to have reached the pipe and both readers to see EOF.
+        if let (Some(0), Some(input)) = (status, self.input) {
+            receive_pipe(input)?;
+        }
+        Ok(Output {
+            stdout: receive_pipe(self.stdout)?.render("stdout"),
+            stderr: receive_pipe(self.stderr)?.render("stderr"),
+            status,
+            elapsed: started.elapsed(),
+        })
+    }
+}
+
+fn pipe_worker<T: Send + 'static>(
+    task: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<PipeResult<T>> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("darcbench-child-io".into())
         .spawn(move || {
-            let mut prefix = Vec::with_capacity(MAX_CAPTURED_OUTPUT_BYTES);
-            let mut total_bytes = 0u64;
-            let mut chunk = [0u8; 16 * 1024];
-            loop {
-                let read = match std::io::Read::read(&mut stream, &mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => read,
-                };
-                total_bytes = total_bytes.saturating_add(read as u64);
-                let retained = (MAX_CAPTURED_OUTPUT_BYTES - prefix.len()).min(read);
-                prefix.extend_from_slice(&chunk[..retained]);
-            }
-            // A send failure means the receiver gave up waiting, which is the
-            // abandoned-reader case and needs nothing further.
-            let _ = sender.send(CapturedOutput {
-                prefix,
-                total_bytes,
-            });
-        })
-        .ok()?;
-    Some(receiver)
+            // The supervisor may already have killed the child or given up.
+            let _ = sender.send(task());
+        })?;
+    Ok(receiver)
 }
 
-/// Takes whatever a reader produced, waiting only briefly.
-fn collect(receiver: Option<std::sync::mpsc::Receiver<CapturedOutput>>, stream: &str) -> String {
+fn receive_pipe<T>(receiver: PipeResult<T>) -> std::io::Result<T> {
+    use std::sync::mpsc::RecvTimeoutError;
     receiver
-        .and_then(|receiver| receiver.recv_timeout(DRAIN_GRACE).ok())
-        .map(|captured| captured.render(stream))
-        .unwrap_or_default()
+        .recv_timeout(DRAIN_GRACE)
+        .map_err(|error| match error {
+            RecvTimeoutError::Timeout => {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "child pipe did not close")
+            }
+            RecvTimeoutError::Disconnected => std::io::Error::other("child I/O worker stopped"),
+        })?
+}
+
+/// Keep consuming once the prefix is full so the child cannot deadlock on
+/// a full pipe. Small replies need only the first chunk of storage.
+fn drain(mut stream: impl std::io::Read) -> std::io::Result<CapturedOutput> {
+    let mut chunk = [0u8; 16 * 1024];
+    let mut prefix = Vec::with_capacity(chunk.len());
+    let mut total_bytes = 0u64;
+    loop {
+        let read = match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+            Ok(read) => read,
+        };
+        total_bytes = total_bytes.saturating_add(read as u64);
+        let retained = (MAX_CAPTURED_OUTPUT_BYTES - prefix.len()).min(read);
+        prefix.extend_from_slice(&chunk[..retained]);
+    }
+    Ok(CapturedOutput {
+        prefix,
+        total_bytes,
+    })
 }
 
 /// Waits for a killed child, but not forever.
@@ -1315,7 +1412,8 @@ mod tests {
             r#"echo '{"kind":"error","message":"private-message"}'"#,
         ] {
             let script = ScriptFile::write(&dir, "probe", body).unwrap();
-            let invocation = Invocation::new(&shell, &script, Duration::from_secs(2), &reporter);
+            let invocation =
+                Invocation::new(&shell, &script, Duration::from_secs(2), &reporter, u64::MAX);
             for error in [
                 invocation.describe(&["version"], &[]).unwrap_err(),
                 invocation
@@ -1345,7 +1443,8 @@ mod tests {
             esac
         "#;
         let script = ScriptFile::write(&dir, "probe", body).unwrap();
-        let invocation = Invocation::new(&shell, &script, Duration::from_secs(2), &reporter);
+        let invocation =
+            Invocation::new(&shell, &script, Duration::from_secs(2), &reporter, u64::MAX);
         let description = invocation.describe(&["version"], &["zts"]).unwrap();
         assert_eq!(description["version"], "1.2.3");
         assert!(invocation.describe(&["version"], &["missing"]).is_err());
@@ -1365,7 +1464,8 @@ mod tests {
         let (shell, dir) = runtime_fixture();
         let script = ScriptFile::write(&dir, "probe", r#"echo '{"kind":"noop"}'"#).unwrap();
         let reporter = NullReporter::default();
-        let invocation = Invocation::new(&shell, &script, Duration::from_secs(2), &reporter);
+        let invocation =
+            Invocation::new(&shell, &script, Duration::from_secs(2), &reporter, u64::MAX);
         let (value, elapsed) = invocation.cold_start();
         assert!(value > 0.0);
         assert_eq!(value * f64::from(COLD_STARTS), elapsed);
@@ -1394,7 +1494,13 @@ mod tests {
         params.warmup_reps = 0;
         for measured in [1, 4] {
             params.measured_reps = measured;
-            let invocation = Invocation::new(&shell, &script, Duration::from_millis(80), &reporter);
+            let invocation = Invocation::new(
+                &shell,
+                &script,
+                Duration::from_millis(80),
+                &reporter,
+                u64::MAX,
+            );
             let mut attempts = 0;
             let result = invocation.repetitions(&params, "startup.cold", "ms", 0.0, 1.0, |_| {
                 attempts += 1;
@@ -1406,7 +1512,8 @@ mod tests {
             );
         }
         params.measured_reps = 1;
-        let invocation = Invocation::new(&shell, &script, Duration::from_secs(1), &reporter);
+        let invocation =
+            Invocation::new(&shell, &script, Duration::from_secs(1), &reporter, u64::MAX);
         let result = invocation.repetitions(&params, "test", "ms", 0.0, 1.0, |_| {
             reporter.cancel();
             (0.0, 0.0)
@@ -1417,11 +1524,48 @@ mod tests {
     }
 
     #[test]
+    fn resident_stop_prevents_further_repetitions_and_cold_starts() {
+        let (shell, dir) = runtime_fixture();
+        let script = ScriptFile::write(&dir, "probe", "exec /bin/sleep 2").unwrap();
+        let mut params = ModuleParams::for_profile(darcbench_protocol::Profile::Quick);
+        params.warmup_reps = 0;
+        for measured in [1, 4] {
+            params.measured_reps = measured;
+            let reporter = Supervision::default();
+            let invocation = Invocation::new(&shell, &script, Duration::from_secs(1), &reporter, 1);
+            let mut attempts = 0;
+            let result = invocation.repetitions(&params, "startup.cold", "ms", 0.0, 1.0, |_| {
+                attempts += 1;
+                invocation.cold_start()
+            });
+            assert_eq!(attempts, 1);
+            assert!(matches!(result, Err(ModuleError::Workload(message))
+                if message.contains("resident memory") && !message.contains('/')));
+            assert!(matches!(
+                invocation.describe(&[], &[]),
+                Err(ModuleError::Precondition(_))
+            ));
+            assert_eq!(invocation.resident.summary()["observations"], 1);
+            assert!(matches!(
+                reporter.events.lock().unwrap().as_slice(),
+                [
+                    InterpreterEvent::Started(_),
+                    InterpreterEvent::Reaping,
+                    InterpreterEvent::Finished
+                ]
+            ));
+        }
+        drop(script);
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn runtime_contract_retains_failed_attempts_but_summarizes_only_valid_measurements() {
         let (shell, dir) = runtime_fixture();
         let script = ScriptFile::write(&dir, "probe", "").unwrap();
         let reporter = NullReporter::default();
-        let invocation = Invocation::new(&shell, &script, Duration::from_secs(1), &reporter);
+        let invocation =
+            Invocation::new(&shell, &script, Duration::from_secs(1), &reporter, u64::MAX);
         let mut params = ModuleParams::for_profile(darcbench_protocol::Profile::Quick);
         params.warmup_reps = 1;
         params.measured_reps = 6;
@@ -1532,7 +1676,8 @@ mod tests {
         "#,
         )
         .unwrap();
-        for mode in ["timeout", "cancel", "success"] {
+        let modes = ["timeout", "cancel", "resident", "success"];
+        for mode in modes {
             let reporter = Supervision::default();
             let ready = script.directory.join(format!("child.{mode}.ready"));
             let timeout = if mode == "timeout" {
@@ -1555,6 +1700,7 @@ mod tests {
                     &[script.path.to_str().unwrap(), mode],
                     timeout,
                     &reporter,
+                    &ResidentWatch::new(if mode == "resident" { 1 } else { u64::MAX }),
                     Some(&AtomicU8::new(0)),
                 )
             });
@@ -1570,11 +1716,15 @@ mod tests {
             match mode {
                 "timeout" => assert!(matches!(result, Err(ExecError::Timeout { .. }))),
                 "cancel" => assert!(matches!(result, Err(ExecError::Cancelled))),
+                "resident" => assert!(matches!(
+                    result,
+                    Err(ExecError::ResidentLimit { limit_bytes: 1 })
+                )),
                 _ => assert!(result.unwrap().succeeded()),
             }
         }
         std::thread::sleep(Duration::from_millis(600));
-        for mode in ["timeout", "cancel", "success"] {
+        for mode in modes {
             assert!(
                 !script
                     .directory
@@ -1591,15 +1741,22 @@ mod tests {
     fn runtime_contract_stops_before_spawn_and_uses_only_private_container_configuration() {
         let reporter = Supervision::default();
         let missing = Interpreter {
-            path: "/nonexistent".into(),
+            path: "/nonexistent/private-marker".into(),
         };
         assert!(matches!(
-            run_cancellable(&missing, &[], Duration::from_secs(1), &reporter, None),
-            Err(ExecError::Spawn { .. })
+            run_cancellable(&missing, &[], Duration::from_secs(1), &reporter, &ResidentWatch::new(u64::MAX), None),
+            Err(ExecError::Spawn { path, .. }) if path == "[redacted]"
         ));
         reporter.cancel.cancel();
         assert!(matches!(
-            run_cancellable(&missing, &[], Duration::from_secs(1), &reporter, None),
+            run_cancellable(
+                &missing,
+                &[],
+                Duration::from_secs(1),
+                &reporter,
+                &ResidentWatch::new(u64::MAX),
+                None
+            ),
             Err(ExecError::Cancelled)
         ));
         assert!(reporter.events.lock().unwrap().is_empty());
@@ -1877,6 +2034,57 @@ mod tests {
         assert_large_stream_is_bounded("2", "stderr");
     }
 
+    #[test]
+    fn interrupted_reads_resume_but_a_read_error_never_becomes_eof() {
+        use std::io::{Error, ErrorKind, Read};
+        struct Reader(u8);
+        impl Read for Reader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(ErrorKind::Interrupted.into()),
+                    2 => {
+                        buf[0] = b'x';
+                        Ok(1)
+                    }
+                    _ => Err(Error::other("incomplete pipe")),
+                }
+            }
+        }
+
+        assert!(matches!(drain(Reader(0)), Err(e) if e.kind() == ErrorKind::Other));
+        let empty = drain(std::io::empty()).unwrap();
+        assert_eq!(empty.total_bytes, 0);
+        assert!(empty.render("stdout").is_empty());
+        let (send, recv) = std::sync::mpsc::channel::<std::io::Result<()>>();
+        drop(send);
+        assert!(receive_pipe(recv).is_err());
+    }
+
+    #[test]
+    fn incomplete_input_prevents_success_but_preserves_a_failed_command() {
+        let (shell, _) = runtime_fixture();
+        let input = vec![b'x'; 2 * 1024 * 1024];
+        let invoke = |script: &str| {
+            run_with_stdin(
+                &shell,
+                &["-c", script],
+                Some(&input),
+                Duration::from_secs(10),
+            )
+        };
+        let complete = invoke("wc -c").unwrap();
+        assert!(complete.succeeded());
+        assert_eq!(complete.stdout.trim(), input.len().to_string());
+        assert!(matches!(
+            invoke("exec 0<&-; echo ok"),
+            Err(ExecError::Read { source, .. }) if source.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+        let failed = invoke("exec 0<&-; echo failure >&2; exit 37").unwrap();
+        assert_eq!(failed.status, Some(37));
+        assert_eq!(failed.stderr.trim(), "failure");
+    }
+
     /// A pipe reaches EOF when every write end closes, including one a
     /// grandchild inherited - so "the child exited" does not bound the read.
     #[test]
@@ -1897,9 +2105,10 @@ mod tests {
             "an orphan held the agent for {:?}",
             started.elapsed()
         );
-        // Whatever it returns, it must return promptly. The output may be lost,
-        // which is the accepted trade.
-        let _ = output;
+        assert!(matches!(
+            output,
+            Err(ExecError::Read { source, .. }) if source.kind() == std::io::ErrorKind::TimedOut
+        ));
     }
 
     /// The rejection list is a security advisory, so it must not stop at the

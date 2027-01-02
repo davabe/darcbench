@@ -23,11 +23,33 @@ pub use interpreter::InterpreterCpu;
 use std::path::{Path, PathBuf};
 
 use darcbench_protocol::events::{
-    CgroupCpuInterval, CoreCoverage, CpuTimeInterval, ProcfsReadings,
+    CgroupCpuInterval, CoreCoverage, CpuTimeInterval, ProcfsReadings, TelemetryEvent,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::read_into;
+
+/// Resident bytes from Linux `/proc/<pid>/status`. The literal unit `kB` means KiB.
+/// Missing, duplicate, malformed and overflowing readings return `None`.
+pub fn resident_bytes(status: &str) -> Option<u64> {
+    let mut readings = status
+        .lines()
+        .filter_map(|line| line.strip_prefix("VmRSS:"));
+    let mut fields = readings.next()?.split_ascii_whitespace();
+    let digits = fields.next()?;
+    if !digits.bytes().all(|c| c.is_ascii_digit())
+        || fields.next()? != "kB"
+        || fields.next().is_some()
+        || readings.next().is_some()
+    {
+        return None;
+    }
+    digits
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+        .filter(|n| *n > 0)
+}
 
 /// One telemetry observation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -47,6 +69,10 @@ pub struct TelemetrySnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub procfs: Option<ProcfsReadings>,
     pub load1: f64,
+    /// Agent process resident bytes at this tick. Includes shared pages
+    /// and runtime overhead. Child processes and other tasks are excluded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_rss_bytes: Option<u64>,
     pub mem_used_bytes: u64,
     pub mem_total_bytes: u64,
     pub swap_used_bytes: u64,
@@ -106,6 +132,44 @@ pub struct TelemetrySnapshot {
     pub disk_write_bytes_per_s: u64,
     pub net_rx_bytes_per_s: u64,
     pub net_tx_bytes_per_s: u64,
+}
+
+/// Project an already decoded wire event without parsing its JSON twice.
+/// The module belongs to the envelope's attempt, not to the observation.
+impl From<&TelemetryEvent> for TelemetrySnapshot {
+    fn from(event: &TelemetryEvent) -> Self {
+        Self {
+            cpu_busy_pct: event.cpu_busy_pct,
+            cpu_external_busy_pct: event.cpu_external_busy_pct,
+            cpu_steal_pct: event.cpu_steal_pct,
+            cpu_iowait_pct: event.cpu_iowait_pct,
+            procfs: event.procfs,
+            load1: event.load1,
+            agent_rss_bytes: event.agent_rss_bytes,
+            mem_used_bytes: event.mem_used_bytes,
+            mem_total_bytes: event.mem_total_bytes,
+            swap_used_bytes: event.swap_used_bytes,
+            cpu_freq_mhz: event.cpu_freq_mhz,
+            cpu_temp_c: event.cpu_temp_c,
+            cpu_critical_margin_c: event.cpu_critical_margin_c,
+            cpu_critical_margin_partial: event.cpu_critical_margin_partial,
+            cpu_core_coverage: event.cpu_core_coverage,
+            psi_cpu_some_avg10: event.psi_cpu_some_avg10,
+            psi_io_some_avg10: event.psi_io_some_avg10,
+            psi_mem_some_avg10: event.psi_mem_some_avg10,
+            cpu_unavailable: event.cpu_unavailable,
+            cpu_external_unavailable: event.cpu_external_unavailable,
+            cpu_interval_ticks: event.cpu_interval_ticks,
+            cpu_time: event.cpu_time,
+            cgroup_cpu: event.cgroup_cpu,
+            disk_unavailable: event.disk_unavailable,
+            net_unavailable: event.net_unavailable,
+            disk_read_bytes_per_s: event.disk_read_bytes_per_s,
+            disk_write_bytes_per_s: event.disk_write_bytes_per_s,
+            net_rx_bytes_per_s: event.net_rx_bytes_per_s,
+            net_tx_bytes_per_s: event.net_tx_bytes_per_s,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -382,9 +446,12 @@ impl TelemetrySampler {
     /// Current CPU frequency in MHz, from the source resolved at construction.
     fn current_mhz(&self) -> Option<f64> {
         match &self.frequency {
-            FrequencySource::Cpufreq(path) => crate::read_parse::<f64>(path)
-                .filter(|khz| khz.is_finite() && *khz > 0.0)
-                .map(|khz| khz / 1000.0),
+            FrequencySource::Cpufreq(path) => {
+                crate::readings::text::<256, _>(path, |s| s.trim().parse::<f64>().ok())
+                    .ok()?
+                    .filter(|khz| khz.is_finite() && *khz > 0.0)
+                    .map(|khz| khz / 1000.0)
+            }
             FrequencySource::CpuInfo(cpu) => crate::cpu::cpuinfo_mhz(*cpu),
             FrequencySource::Unavailable => None,
         }
@@ -508,6 +575,9 @@ impl TelemetrySampler {
             None
         };
         snapshot.load1 = load1.unwrap_or(0.0);
+        if read_into("/proc/self/status", &mut self.buffer) {
+            snapshot.agent_rss_bytes = resident_bytes(&self.buffer);
+        }
 
         // Only the four fields a snapshot carries, parsed in place. The full
         // `MemoryInfo` collector reads two extra files and allocates two owned
@@ -599,17 +669,15 @@ fn resolve_thermal_zones() -> Vec<ThermalSource> {
 }
 
 fn valid_millicelsius(path: &Path, minimum: i32) -> Option<i32> {
-    std::fs::read_to_string(path)
-        .ok()?
-        .trim()
-        .parse::<i32>()
+    crate::readings::text::<128, _>(path, |s| s.trim().parse::<i32>().ok())
         .ok()
+        .flatten()
         .filter(|v| (minimum..=150_000).contains(v))
 }
 
 fn optional_flag(path: &Path, expected: &str) -> bool {
-    match std::fs::read_to_string(path) {
-        Ok(raw) => raw.trim() == expected,
+    match crate::readings::text::<128, _>(path, |s| s.trim() == expected) {
+        Ok(matches) => matches,
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
 }
@@ -630,7 +698,7 @@ impl ThermalSource {
             } => {
                 // hwmon numbers can be reused after a device disappears.
                 let unchanged = |path: &Path, expected: &str| {
-                    std::fs::read_to_string(path).is_ok_and(|v| v.trim() == expected)
+                    crate::readings::text::<256, _>(path, |v| v.trim() == expected).unwrap_or(false)
                 };
                 if !unchanged(driver, expected_driver)
                     || !unchanged(label, expected_label)
@@ -1170,6 +1238,28 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
         assert!(sampler.cpu_thermals().cpu_critical_margin_partial);
         assert_eq!(sampler.cpu_temperature(), None);
+    }
+
+    #[test]
+    fn agent_rss_is_optional_and_counts_only_unambiguous_resident_kib() {
+        assert_eq!(
+            resident_bytes("VmSize: 10 kB\nVmRSS:\t8 kB\nRssAnon: 3 kB"),
+            Some(8192)
+        );
+        for bad in [
+            "",
+            "VmRSS: 0 kB",
+            "VmRSS: 1 MB",
+            "VmRSS: -1 kB",
+            "VmRSS: +1 kB",
+            "VmRSS: 4 kB extra",
+            "VmRSS: 8 kB\nVmRSS: 4 kB",
+            "VmRSS: 18014398509481984 kB",
+        ] {
+            assert_eq!(resident_bytes(bad), None);
+        }
+        let value = serde_json::to_value(TelemetrySnapshot::default()).unwrap();
+        assert!(value.get("agent_rss_bytes").is_none());
     }
 
     #[test]

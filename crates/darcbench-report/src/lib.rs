@@ -16,6 +16,7 @@
 
 pub mod bundle;
 pub mod canonical;
+pub mod conditions;
 pub mod diagnosis;
 pub mod event_log;
 mod evidence;
@@ -25,21 +26,26 @@ pub mod measurement;
 pub mod reliability;
 pub mod score_notes;
 pub mod signing;
+pub mod telemetry_series;
 pub mod transfer;
 pub mod validate;
 
 pub use bundle::{Bundle, BundleMeta, RunRecord, TelemetrySummary};
 pub use canonical::{canonical_json, CANONICALIZATION};
+pub use conditions::{GuardLimit, RunConditions, StopNotice};
 pub use diagnosis::{diagnose, SustainedCause, SustainedDiagnosis};
 pub use evidence::{
-    comparison_fields, effective_comparability_record,
-    latency_diagnostics as web_latency_diagnostics, measured_network_paths, EvidenceCounts,
-    InconsistentMetric, NetworkPath, WebLatency, WebTail, WebWindow,
+    capacity_diagnostics as web_capacity_diagnostics, comparison_fields, cpu_scaling_diagnostics,
+    effective_comparability_record, interrupted_attempts,
+    latency_diagnostics as web_latency_diagnostics, measured_network_paths,
+    pgbench_timing_diagnostics, CpuScaling, EvidenceCounts, InconsistentMetric, InterruptedAttempt,
+    InterruptedDetail, KernelScaling, NetworkPath, PgbenchP95, PgbenchPhase, PgbenchStop,
+    PgbenchTiming, RepetitionRole, WebCapacity, WebCapacityShape, WebLatency, WebTail, WebWindow,
 };
 pub use reliability::{
-    performance_diagnostics, CacheReview, CategoryDiagnostics, CycleDiagnostics, MemoryPlan,
-    MetricDiagnostics, PerformanceDiagnostics, Separation, SeriesSpread, StorageTail,
-    StorageWriteWindows,
+    performance_diagnostics, CacheReview, CategoryDiagnostics, CycleDiagnostics, CycleDips,
+    CycleRange, DipSeries, MemoryPlan, MetricDiagnostics, PerformanceDiagnostics, Separation,
+    SeriesSpread, StorageCalibration, StorageTail, StorageWriteWindows,
 };
 pub use signing::{AgentKey, Signature, SigningError};
-pub use validate::{validate_bundle, verify_offline, ValidationOutcome};
+pub use validate::{validate_bundle, verify_offline, AuthenticatedBundle, ValidationOutcome};

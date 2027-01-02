@@ -53,6 +53,7 @@ pub mod network_endpoints;
 pub mod network_transfer;
 pub mod node_runtime;
 pub mod php_runtime;
+pub mod prerequisites;
 pub mod registry;
 mod request_io;
 pub mod runtime_exec;

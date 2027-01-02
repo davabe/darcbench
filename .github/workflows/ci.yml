@@ -36,7 +36,8 @@ env:
 jobs:
   rust:
     name: Rust
-    runs-on: ubuntu-latest
+    # Use the same image as the native x86-64 archive tests.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -69,18 +70,48 @@ jobs:
 
       # Release, not debug: cpu.mixed calibration in a debug build wastes
       # minutes, and debug builds are not comparable anyway.
-      - name: Compile the release tests before checking load
-        run: cargo test --workspace --release --locked --no-run
-      - name: Check Linux runner load
-        run: |
-          python3 -I scripts/test-ci-load.py
-          python3 -I scripts/check-ci-load.py
+      - name: Test the CI load check
+        run: python3 -I scripts/test-ci-load.py
+      - name: Check unit coverage accounting on fixtures
+        run: python3 -IB scripts/test-unit-coverage.py
+      - name: Test the static linker and map checks
+        run: python3 -I scripts/test-static-linker.py
       - name: Test
         env:
-          # Several agent tests saturate all visible CPUs. Competing tests
-          # can trip the same load checks we need to exercise in isolation.
+          # Kernel and memory smoke tests compete for shared resources.
           RUST_TEST_THREADS: "1"
-        run: cargo test --workspace --release --locked
+        run: |
+          # A preliminary --no-run can still be followed by a rebuild when
+          # apps/web/dist is absent. Cargo invokes this runner after linking,
+          # immediately before each native test binary in its crate directory.
+          runner="$RUNNER_TEMP/run-after-build"
+          cat > "$runner" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [[ -n "${CI_LIVE_AGENT:-}" ]]; then
+            exec "$GITHUB_WORKSPACE/scripts/ci-loopback.sh" rust "$CI_LIVE_AGENT" "$@"
+          fi
+          python3 -I "$GITHUB_WORKSPACE/scripts/check-ci-load.py"
+          exec "$@"
+          SH
+          chmod 0700 "$runner"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$runner"
+          cargo test --workspace --release --locked
+
+      - name: Require the live agent tests on the isolated runner
+        shell: bash
+        run: |
+          # Run only this group of opt-in tests. The other ignored tests
+          # require specific host hardware, services or database fixtures.
+          set -euo pipefail
+          cargo build --release --locked -p darcbench-agent --bin darcbench
+          export CI_LIVE_AGENT="$GITHUB_WORKSPACE/target/release/darcbench"
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$RUNNER_TEMP/run-after-build"
+          cargo test --locked --release -p darcbench-agent --bin darcbench -- \
+            --ignored --test-threads=1 --color never --format pretty runner::tests::live:: \
+            | tee "$RUNNER_TEMP/live-results"
+          # A stale filter succeeds with zero tests. Require every live case.
+          [[ "$(grep -c '^test runner::tests::live::.* \.\.\. ok$' "$RUNNER_TEMP/live-results")" -ge 11 ]]
 
   # The cross-platform ratchet (ADR-0015).
   #
@@ -218,7 +249,8 @@ jobs:
 
   e2e:
     name: End-to-end
-    runs-on: ubuntu-latest
+    # Keep live GNU tests on the same image as Rust and the native x86-64 archive.
+    runs-on: ubuntu-24.04
     needs: [web]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -243,11 +275,22 @@ jobs:
       - name: Module manifests match the compiled registry
         run: ./scripts/check-manifests.sh
 
-      - name: Check Linux runner load
-        run: python3 -I scripts/check-ci-load.py
+      # Use Chrome from the hosted image and the locked driver. The actual
+      # browser runs only inside the same network namespace as the agent.
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          package_json_file: apps/web/package.json
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.20.0
+      - name: Install locked browser driver
+        working-directory: apps/web
+        run: |
+          /usr/bin/google-chrome --version
+          pnpm install --frozen-lockfile --ignore-scripts
 
-      - name: End-to-end
-        run: DARCBENCH_EXPECTED_TARGET=x86_64-unknown-linux-gnu ./scripts/e2e.sh --require-dashboard
+      - name: End-to-end on loopback only
+        run: ./scripts/ci-loopback.sh e2e "$PWD/target/release/darcbench" x86_64-unknown-linux-gnu --browser
 
       - name: Private history with temporary PostgreSQL
         run: ./scripts/check-private.sh
@@ -329,14 +372,26 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      - name: Keep new run artifacts out of the public repository
+        run: |
+          python3 -I scripts/test-corpus.py
+          python3 -I scripts/test-archive-replay.py
+          python3 -I scripts/check-corpus.py
+
       # A script rather than an inline block, so a contributor can run the same
       # check before pushing. It also covers what the inline version did not:
       # the ADRs under docs/adr/, CONTRIBUTING.md, SECURITY.md, and the
       # repository paths this codebase names in its doc comments.
       - name: Every documented path exists
         run: ./scripts/check-links.sh
-      - name: Test the offline field protocol
-        run: python3 -I scripts/test-field-study.py
+      - name: Test the offline field and calibration protocols
+        run: |
+          python3 -I scripts/test-field-study.py
+          python3 -IB scripts/test-build-drift.py
+          python3 -IB scripts/test-cycle-windows.py
+          python3 -I scripts/test-json-timing.py
+          python3 -IB scripts/test-calibration.py
+          python3 -IB scripts/test-score.py
       - name: Validate prerelease metadata before tagging
         id: metadata
         env:
@@ -383,6 +438,19 @@ jobs:
           test -z "$(find apps/web/dist -type l -print -quit)"
           rustup show
           ./scripts/build-static.sh --target "$TARGET"
+
+      # Exercise the same allocator path as the agent without collecting
+      # machine traces or including the lab probe in the release archive.
+      - name: Compile the standalone JSON diagnostic
+        run: ./scripts/build-static.sh --target "$TARGET" --json-timing
+
+      - name: Build the standalone characterisation tool without collecting measurements
+        run: |
+          agent="target/$TARGET/release/darcbench"
+          before=$(sha256sum < "$agent")
+          ./scripts/build-static.sh --target "$TARGET" --characterise
+          test "$before" = "$(sha256sum < "$agent")"
+          test -x "target/$TARGET/release/darcbench-characterise"
 
       - name: Package the static agent and verify its inventory
         run: |
@@ -443,22 +511,24 @@ jobs:
           jq -e --arg version "$VERSION" \
             '.agent_version == $version and .ui_bundled == true and .scoring_calibrated == false' \
             doctor.json > /dev/null
-      - name: Check Linux runner load
-        run: python3 -I scripts/check-ci-load.py
+      - name: Check historical signatures and scores with the extracted executable
+        run: python3 -I scripts/check-archive-replay.py record "$DARCBENCH_BIN" dist/archive-replay.sha256
 
       - name: Exercise the packaged offline field preview
-        run: python3 -I scripts/check-field-preview.py "$DARCBENCH_BIN" "$GITHUB_SHA"
+        run: ./scripts/ci-loopback.sh preview "$DARCBENCH_BIN" "$GITHUB_SHA"
 
       - name: Exercise the shipped agent end to end
         run: |
           ./scripts/check-manifests.sh
-          DARCBENCH_EXPECTED_TARGET="$TARGET" ./scripts/e2e.sh --require-dashboard
+          ./scripts/ci-loopback.sh e2e "$DARCBENCH_BIN" "$TARGET"
 
       - name: Record the native test for this target
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: tested-${{ matrix.target }}
-          path: dist/${{ matrix.target }}.sha256
+          path: |
+            dist/${{ matrix.target }}.sha256
+            dist/archive-replay.sha256
           if-no-files-found: error
 
   candidate:

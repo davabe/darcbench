@@ -1,6 +1,6 @@
 //! Command-line interface.
 //!
-//! Every command supports `--json` for machine consumption and `--no-color`
+//! Commands support `--json` for machine consumption and `--no-color`
 //! for logs and CI. Human output is decorated; JSON output is never decorated,
 //! never interleaved with progress text, and is a single well-formed document
 //! on stdout so `darcbench run --json | jq` works.
@@ -8,6 +8,15 @@
 use clap::{Parser, Subcommand};
 
 use crate::config::DEFAULT_PORT;
+
+/// Preserve readable paths as-is. Escape raw bytes and terminal controls
+/// instead of losing the distinction between two different filenames.
+pub(crate) fn path_label(path: &std::path::Path) -> String {
+    match path.to_str() {
+        Some(text) if !text.chars().any(char::is_control) => text.to_owned(),
+        _ => format!("{path:?}"),
+    }
+}
 
 /// Print a line of a command's answer.
 ///
@@ -39,7 +48,13 @@ pub(crate) use noteln;
 
 pub(crate) fn print_line(line: std::fmt::Arguments<'_>) {
     use std::io::Write;
-    if let Err(error) = writeln!(std::io::stdout(), "{line}") {
+    finish_output(writeln!(std::io::stdout(), "{line}"));
+}
+
+/// Use the same exit status and quiet pipe handling for streamed reports.
+pub(crate) fn finish_output(result: std::io::Result<()>) {
+    use std::io::Write;
+    if let Err(error) = result {
         if error.kind() != std::io::ErrorKind::BrokenPipe {
             let _ = writeln!(std::io::stderr(), "darcbench: could not print: {error}");
         }
@@ -87,7 +102,7 @@ pub(crate) struct Cli {
     /// DARCBENCH_HOME sets it too.
     // Read in `config::default_state_dir`, where an empty value means unset.
     // Clap would reject it before dispatching any command.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, value_hint = clap::ValueHint::DirPath)]
     pub(crate) home: Option<std::path::PathBuf>,
 
     /// Log verbosity: error, warn, info, debug, trace.
@@ -167,8 +182,21 @@ pub(crate) enum ProxyCommand {
         server: String,
     },
 
-    /// Report whether a DARCBench proxy configuration is installed.
+    /// Check the staged snippet and backup against their receipt. Use verify for live syntax.
     Status,
+}
+
+/// Accept a checksum from sha256sum or a digest copied from bundle metadata.
+fn expected_agent_sha256(value: &str) -> Result<String, &'static str> {
+    let hex = value.strip_prefix("sha256:").unwrap_or(value);
+    if hex.len() != 64
+        || !hex
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err("expected 64 lowercase hexadecimal digits with an optional sha256: prefix");
+    }
+    Ok(format!("sha256:{hex}"))
 }
 
 /// The same workload arguments are accepted by the planner and the executor.
@@ -186,10 +214,29 @@ pub(crate) struct PlanArgs {
     /// Endurance cycle target in minutes. A duration override is custom.
     #[arg(long)]
     pub(crate) duration_minutes: Option<u32>,
+
+    /// Require this executable's SHA-256 before planning or starting work.
+    /// Use 64 lowercase hexadecimal digits, optionally prefixed with sha256:.
+    /// An unreadable or different executable stops even a forced run.
+    #[arg(long, value_name = "DIGEST", value_parser = expected_agent_sha256, value_hint = clap::ValueHint::Other)]
+    pub(crate) expect_agent_sha256: Option<String>,
+
+    /// Require an isolated host without TCP listeners (including SSH),
+    /// database installations or production signals. Probe selected local
+    /// interpreters and container images. Fail if any module is degraded
+    /// or incomplete. The --force flag cannot bypass these requirements.
+    #[arg(long)]
+    pub(crate) require_all: bool,
 }
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
+    /// Write a shell completion script to stdout. No files are installed.
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
+
     /// Opt in to a private history service over a local Unix socket.
     #[command(subcommand)]
     Connect(crate::connected::Action),
@@ -218,7 +265,7 @@ pub(crate) enum Command {
         /// Reuse a fixed access token instead of generating one per start.
         /// Supply at least 32 printable ASCII bytes without surrounding
         /// whitespace. Startup output omits configured credentials.
-        #[arg(long, env = "DARCBENCH_TOKEN", hide_env_values = true)]
+        #[arg(long, env = "DARCBENCH_TOKEN", hide_env_values = true, value_hint = clap::ValueHint::Other)]
         token: Option<String>,
 
         /// Read one fixed bearer of up to 4096 bytes from a private
@@ -238,8 +285,14 @@ pub(crate) enum Command {
 
         /// Write an additional bundle to a new file in an existing directory
         /// outside the managed agent state. Existing paths are refused.
+        /// A late export error returns 1 and keeps the primary output on stdout.
         #[arg(long)]
         output: Option<std::path::PathBuf>,
+
+        /// Let this Linux user inspect or cancel this CLI run from another
+        /// terminal with the same state directory. Off by default.
+        #[arg(long)]
+        local_control: bool,
     },
 
     /// Host a benchmark origin for a load generator on another machine, and
@@ -278,7 +331,7 @@ pub(crate) enum Command {
     WebDrive {
         /// Pass "-" to read one private ticket from stdin. Direct values
         /// appear in process listings and shell history.
-        #[arg(long, env = "DARCBENCH_TICKET", hide_env_values = true)]
+        #[arg(long, env = "DARCBENCH_TICKET", hide_env_values = true, value_hint = clap::ValueHint::Other)]
         ticket: String,
 
         /// Limit the run to requests.small_keepalive, connections.per_request,
@@ -318,19 +371,33 @@ pub(crate) enum Command {
     /// Show the most recent runs.
     Status {
         /// How many runs to list.
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 20, conflicts_with = "live")]
         limit: usize,
+
+        /// Read the current CLI run started with --local-control.
+        #[arg(long)]
+        live: bool,
     },
+
+    /// Request cancellation of one CLI run started with --local-control.
+    /// Always use the full ID from status --live. A stopped run is invalid.
+    Cancel { run_id: darcbench_protocol::RunId },
 
     /// Compare two runs metric by metric.
     ///
     /// Ratios account for metric direction. Interpret a change only when
     /// change_available is true. Web latency also requires matching offers.
     Compare {
-        /// The run to measure against.
-        baseline: String,
-        /// The run being judged.
-        candidate: String,
+        /// Baseline run ID, or its directory with --recordings.
+        baseline: std::path::PathBuf,
+        /// Candidate run ID, or its directory with --recordings.
+        candidate: std::path::PathBuf,
+        /// Verify bundle.json and events.ndjson in each directory without opening local history.
+        #[arg(long)]
+        recordings: bool,
+        /// Cross-host allows inventory differences. Other evidence checks still apply.
+        #[arg(long, value_enum, default_value = "same-host")]
+        scope: crate::index::ComparisonScope,
     },
 
     /// Apply a retention policy to the stored runs.
@@ -353,7 +420,7 @@ pub(crate) enum Command {
         confirm: bool,
     },
 
-    /// Print a stored result bundle or its HTML report.
+    /// Read a saved result, summary, score breakdown, print sheet, repetitions, timeline or HTML.
     Report {
         /// Run id. Defaults to the most recent completed run.
         run_id: Option<String>,
@@ -365,6 +432,38 @@ pub(crate) enum Command {
         /// Print derived performance diagnostics as JSON, separate from the signed bundle.
         #[arg(long, conflicts_with = "html")]
         diagnostics: bool,
+
+        /// Check the recording and display a compact terminal report. Requires events.ndjson.
+        #[arg(long, conflicts_with_all = ["html", "diagnostics", "json"])]
+        summary: bool,
+
+        /// Reproduce a completed score from its recording. Add --json for exact ratios.
+        #[arg(long, conflicts_with_all = ["summary", "html", "diagnostics", "timeline", "samples"])]
+        score: bool,
+
+        /// Emit a printable HTML score sheet after checking the bundle and events.ndjson.
+        #[arg(long, conflicts_with_all = ["summary", "score", "html", "diagnostics", "timeline", "samples", "cycle", "json"])]
+        sheet: bool,
+
+        /// Check the full recording and show time windows. Add --json for all ranges.
+        #[arg(long, conflicts_with_all = ["summary", "html", "diagnostics"])]
+        timeline: bool,
+
+        /// Group consecutive residual CPU readings strictly above PCT (0 to 100).
+        /// Requires --timeline. Display only. Shows the first 256 groups.
+        #[arg(long, requires = "timeline", value_name = "PCT", conflicts_with_all = ["summary", "html", "diagnostics", "score", "sheet", "samples", "cycle"])]
+        external_above: Option<darcbench_report::event_log::ExternalThreshold>,
+
+        /// Check the recording and inspect one metric, e.g. cpu.mixed/integer_sort.multi.
+        /// Add --json for exact values. Requires events.ndjson.
+        #[arg(long, value_name = "MODULE/METRIC", conflicts_with_all = ["summary", "html", "diagnostics", "timeline"])]
+        samples: Option<crate::samples::Selection>,
+
+        /// Select a zero-based cycle for --samples. Defaults to cycle 0.
+        // Clap can waive a requirement if another flag excludes the
+        // required argument. Never accept a silently ignored cycle.
+        #[arg(long, requires = "samples", conflicts_with_all = ["summary", "score", "html", "diagnostics", "timeline"])]
+        cycle: Option<u32>,
     },
 
     /// Verify a stored bundle's signature and revalidate it.
@@ -375,6 +474,12 @@ pub(crate) enum Command {
         /// Also check a local events.ndjson against the signed bundle.
         #[arg(long)]
         events: Option<std::path::PathBuf>,
+
+        /// Require every selected module and metric in every cycle, without
+        /// degradation or early stop. Exit 4 for a verified recording that
+        /// fails this policy. Requires --events. Does not check host isolation.
+        #[arg(long, requires = "events")]
+        require_complete: bool,
     },
 
     /// Describe what an uninstall would remove, and optionally do it.
@@ -462,6 +567,26 @@ pub(crate) fn pad(decorated: &str, plain: &str, width: usize) -> String {
     format!("{decorated}{}", " ".repeat(width.saturating_sub(visible)))
 }
 
+impl Cli {
+    // Clap propagates global options given before the subcommand after it
+    // has checked the subcommand's own conflicts. Cover both argument orders.
+    pub(crate) fn checked_output(self) -> Result<Self, clap::Error> {
+        use clap::CommandFactory;
+        if self.json {
+            let mode = match self.command {
+                Some(Command::Report { summary: true, .. }) => "--summary",
+                Some(Command::Report { sheet: true, .. }) => "--sheet",
+                _ => return Ok(self),
+            };
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                format!("{mode} cannot be used with --json"),
+            ));
+        }
+        Ok(self)
+    }
+}
+
 #[cfg(test)]
 // In tests, `unwrap`/`expect` panicking *is* the failure signal.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic_in_result_fn)]
@@ -472,6 +597,288 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn live_state_is_explicit_and_only_an_exact_id_can_request_a_stop() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("darcbench").chain(args.iter().copied()))
+        };
+        assert!(matches!(
+            parse(&["run"]).unwrap().command,
+            Some(Command::Run {
+                local_control: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["run", "--local-control", "--json"])
+                .unwrap()
+                .command,
+            Some(Command::Run {
+                local_control: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&["status", "--live"]).unwrap().command,
+            Some(Command::Status { live: true, .. })
+        ));
+        assert!(parse(&["status", "--live", "--limit", "1"]).is_err());
+        assert!(parse(&["cancel"]).is_err());
+        for id in [
+            "latest",
+            "..",
+            "run_123",
+            "run_FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        ] {
+            assert!(parse(&["cancel", id]).is_err());
+        }
+        assert!(parse(&["cancel", "run_00000000000000000000000000000000"]).is_ok());
+    }
+
+    #[test]
+    fn repetition_selection_is_exact_and_exclusive() {
+        let choice = "cpu.mixed/integer_sort.multi";
+        for args in [
+            vec!["report", "--samples", choice],
+            vec![
+                "report",
+                "run",
+                "--samples",
+                choice,
+                "--cycle",
+                "19",
+                "--json",
+            ],
+            vec!["--json", "report", "--samples", choice],
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("darcbench").chain(args))
+                .and_then(Cli::checked_output)
+                .unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(Command::Report {
+                    samples: Some(_),
+                    ..
+                })
+            ));
+        }
+        for invalid in [
+            "",
+            "/metric",
+            "cpu.mixed/",
+            "cpu.mixed",
+            "bad id/x",
+            "a/b/c",
+            "a/..",
+            "a/abc\n",
+            "a/\u{1b}[4m",
+            "a/k*=x",
+        ] {
+            assert!(Cli::try_parse_from(["darcbench", "report", "--samples", invalid]).is_err());
+        }
+        for other in [
+            "--timeline",
+            "--summary",
+            "--diagnostics",
+            "--html",
+            "--score",
+        ] {
+            assert!(
+                Cli::try_parse_from(["darcbench", "report", other, "--samples", choice]).is_err()
+            );
+        }
+        assert!(Cli::try_parse_from(["darcbench", "report", "--cycle", "9"]).is_err());
+        for mode in [
+            "--score",
+            "--summary",
+            "--timeline",
+            "--diagnostics",
+            "--html",
+        ] {
+            let error =
+                Cli::try_parse_from(["darcbench", "report", "--cycle", "9", mode]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        for i in ["-1", "4294967296", "3.5"] {
+            assert!(Cli::try_parse_from([
+                "darcbench",
+                "report",
+                "--samples",
+                choice,
+                "--cycle",
+                i
+            ])
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn printable_sheet_is_a_standalone_output() {
+        for args in [
+            vec!["report", "--sheet"],
+            vec!["report", "my-run", "--sheet"],
+        ] {
+            let parsed = Cli::try_parse_from(std::iter::once("darcbench").chain(args))
+                .and_then(Cli::checked_output)
+                .unwrap();
+            assert!(matches!(
+                parsed.command,
+                Some(Command::Report { sheet: true, .. })
+            ));
+        }
+        for args in [
+            vec!["--json", "report", "--sheet"],
+            vec!["report", "--sheet", "--json"],
+            vec!["report", "--sheet", "--summary"],
+            vec!["report", "--score", "--sheet"],
+            vec!["report", "--sheet", "--html"],
+            vec!["report", "--sheet", "--diagnostics"],
+            vec!["report", "--timeline", "--sheet"],
+            vec![
+                "report",
+                "--sheet",
+                "--samples",
+                "cpu.mixed/crypto_sha256.single",
+            ],
+            vec!["report", "--cycle", "0", "--sheet"],
+        ] {
+            let err = Cli::try_parse_from(std::iter::once("darcbench").chain(args))
+                .and_then(Cli::checked_output)
+                .unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn score_has_its_own_terminal_and_json_modes() {
+        for args in [
+            vec!["report", "--score"],
+            vec!["report", "my-run", "--score", "--json"],
+            vec!["--json", "report", "--score"],
+        ] {
+            let parsed = Cli::try_parse_from(std::iter::once("darcbench").chain(args.clone()))
+                .and_then(Cli::checked_output)
+                .unwrap();
+            assert_eq!(parsed.json, args.contains(&"--json"));
+            assert!(matches!(
+                parsed.command,
+                Some(Command::Report { score: true, .. })
+            ));
+        }
+        for flag in ["--summary", "--html", "--diagnostics", "--timeline"] {
+            let error = Cli::try_parse_from(["darcbench", "report", "--score", flag]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+        assert!(Cli::try_parse_from(["darcbench", "report", "--score", "--cycle", "1"]).is_err());
+    }
+
+    #[test]
+    fn timeline_has_its_own_terminal_and_json_modes() {
+        for args in [
+            vec!["report", "--timeline"],
+            vec!["report", "my-run", "--timeline", "--json"],
+            vec!["--json", "report", "--timeline"],
+        ] {
+            let parsed = Cli::try_parse_from(std::iter::once("darcbench").chain(args.clone()))
+                .and_then(Cli::checked_output)
+                .unwrap();
+            assert_eq!(parsed.json, args.contains(&"--json"));
+            assert!(matches!(
+                parsed.command,
+                Some(Command::Report { timeline: true, .. })
+            ));
+        }
+        for flag in ["--summary", "--html", "--diagnostics"] {
+            let error =
+                Cli::try_parse_from(["darcbench", "report", "--timeline", flag]).unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn an_external_cpu_filter_belongs_only_to_the_timeline() {
+        for flags in [
+            vec!["report", "--timeline", "--external-above", "0"],
+            vec![
+                "report",
+                "saved",
+                "--external-above=4.1",
+                "--timeline",
+                "--json",
+            ],
+            vec!["--json", "report", "--timeline", "--external-above", "100"],
+        ] {
+            let parsed = Cli::try_parse_from(std::iter::once("darcbench").chain(flags))
+                .and_then(Cli::checked_output)
+                .unwrap();
+            assert!(matches!(
+                parsed.command,
+                Some(Command::Report {
+                    timeline: true,
+                    external_above: Some(_),
+                    ..
+                })
+            ));
+        }
+        for flags in [
+            vec!["--external-above=1"],
+            vec!["--external-above=1", "--summary"],
+            vec!["--external-above=1", "--html"],
+            vec!["--external-above=1", "--diagnostics"],
+            vec!["--external-above=1", "--score"],
+            vec!["--external-above=1", "--sheet"],
+            vec!["--external-above=1", "--cycle", "1"],
+            vec!["--external-above=1", "--timeline", "--summary"],
+            vec![
+                "--external-above=1",
+                "--samples",
+                "cpu.mixed/integer_sort.multi",
+            ],
+            vec!["--timeline", "--external-above=-1"],
+            vec!["--timeline", "--external-above=NaN"],
+            vec!["--timeline", "--external-above=100.01"],
+            vec!["--timeline", "--external-above=1", "--external-above=2"],
+            vec!["--timeline", "--external-above"],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["darcbench", "report"]
+                        .into_iter()
+                        .chain(flags.iter().copied())
+                )
+                .is_err(),
+                "{flags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_report_summary_has_one_output_mode() {
+        for args in [
+            vec!["report", "--summary"],
+            vec!["report", "my-run", "--summary"],
+        ] {
+            let parsed = Cli::try_parse_from(std::iter::once("darcbench").chain(args))
+                .and_then(Cli::checked_output)
+                .unwrap();
+            assert!(matches!(
+                parsed.command,
+                Some(Command::Report { summary: true, .. })
+            ));
+        }
+        for args in [
+            ["report", "--summary", "--json"],
+            ["--json", "report", "--summary"],
+            ["report", "--diagnostics", "--summary"],
+            ["report", "--summary", "--html"],
+        ] {
+            let error = Cli::try_parse_from(std::iter::once("darcbench").chain(args))
+                .and_then(Cli::checked_output)
+                .unwrap_err();
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
     }
 
     #[test]
@@ -514,6 +921,46 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
         assert!(!error.to_string().contains(&secret));
+    }
+
+    #[test]
+    fn a_pinned_plan_checks_the_running_agent_before_loading_modules() {
+        let actual = darcbench_report::BundleMeta::new(crate::AGENT_VERSION)
+            .agent_build_hash
+            .unwrap();
+        let raw = actual.strip_prefix("sha256:").unwrap();
+        for action in ["doctor", "run"] {
+            let parse = |digest: &str| {
+                Cli::try_parse_from(["darcbench", action, "--expect-agent-sha256", digest])
+            };
+            for bad in [
+                "",
+                "sha256:",
+                &raw[..63],
+                &"A".repeat(64),
+                &format!("{raw}0"),
+                &format!("sha256:{actual}"),
+                &format!("{raw}\n"),
+            ] {
+                assert!(parse(bad).is_err(), "{bad:?}");
+            }
+            let plan = |digest: &str| {
+                let args = match parse(digest).unwrap().command {
+                    Some(Command::Doctor(args) | Command::Run { plan: args, .. }) => args,
+                    _ => unreachable!(),
+                };
+                crate::runner::RunPlan::from_cli(args)
+            };
+            assert!(plan(raw).is_ok());
+            assert!(plan(&actual).is_ok());
+            assert!(matches!(
+                plan(&"0".repeat(64)),
+                Err(crate::runner::RunError::InvalidPlan {
+                    code: "agent.executable",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
@@ -566,6 +1013,78 @@ mod tests {
         assert_eq!(preview.duration_minutes, plan.duration_minutes);
         assert!(Cli::try_parse_from(["darcbench", "doctor", "--force"]).is_err());
         assert!(Cli::try_parse_from(["darcbench", "report", "--diagnostics", "--html"]).is_err());
+    }
+
+    #[test]
+    fn comparison_directories_are_explicit_and_keep_non_unicode_paths() {
+        use crate::index::ComparisonScope;
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let path = OsString::from_vec(b"second-\xfe".to_vec());
+        for recordings in [false, true] {
+            let args = ["darcbench", "compare", "first"]
+                .map(OsString::from)
+                .into_iter()
+                .chain([path.clone()])
+                .chain(recordings.then(|| OsString::from("--recordings")));
+            let Some(Command::Compare {
+                baseline,
+                candidate,
+                scope,
+                recordings: supplied,
+            }) = Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected compare")
+            };
+            assert_eq!(supplied, recordings);
+            assert_eq!(baseline, std::path::Path::new("first"));
+            assert_eq!(candidate.as_os_str(), path);
+            assert_eq!(scope, ComparisonScope::SameHost);
+        }
+    }
+
+    #[test]
+    fn completion_policy_is_explicit_and_requires_a_recording() {
+        let start = ["darcbench", "verify", "bundle.json"];
+        assert!(Cli::try_parse_from(start.into_iter().chain(["--require-complete"])).is_err());
+        for expected in [false, true] {
+            let args = start
+                .into_iter()
+                .chain(["--events", "events.ndjson", "--json"])
+                .chain(expected.then_some("--require-complete"));
+            let Some(Command::Verify {
+                require_complete, ..
+            }) = Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("expected verification");
+            };
+            assert_eq!(require_complete, expected);
+        }
+        for cmd in ["doctor", "run", "report"] {
+            assert!(Cli::try_parse_from(["darcbench", cmd, "--require-complete"]).is_err());
+        }
+    }
+
+    #[test]
+    fn require_all_is_opt_in_for_the_two_plan_commands() {
+        for command in ["doctor", "run"] {
+            for expected in [false, true] {
+                let args = ["darcbench", command]
+                    .into_iter()
+                    .chain(expected.then_some("--require-all"));
+                let plan = match Cli::try_parse_from(args).unwrap().command {
+                    Some(Command::Doctor(args) | Command::Run { plan: args, .. }) => args,
+                    _ => panic!("expected a plan"),
+                };
+                assert_eq!(
+                    crate::runner::RunPlan::from_cli(plan)
+                        .unwrap()
+                        .require_all(),
+                    expected
+                );
+            }
+        }
+        assert!(Cli::try_parse_from(["darcbench", "serve", "--require-all"]).is_err());
     }
 
     #[test]

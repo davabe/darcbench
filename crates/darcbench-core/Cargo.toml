@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+# Only the standalone characterisation tool accepts explicit cache scans.
+# Keep this path out of the static agent's measurement engine.
+cache-diagnostic = []
+
 # Nothing here may depend on an operating system. That is the whole point of the
 # crate boundary (ADR-0015): the server line and the client line share one
 # measurement engine, and the compiler is what keeps it that way. `rustix`,

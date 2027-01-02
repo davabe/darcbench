@@ -6,16 +6,30 @@ mod cache;
 mod calibration;
 pub(crate) use calibration::calibration_floor_ms;
 use calibration::{confirmed_batch, confirmed_kernel};
+mod interrupted;
+pub use interrupted::{
+    interrupted_attempts, InterruptedAttempt, InterruptedDetail, PgbenchPhase, PgbenchStop,
+};
+pub(crate) use io_validation::storage::storage_calibration;
 pub(crate) use io_validation::web::unresolved_web_latencies;
-pub use io_validation::web::{latency_diagnostics, WebLatency, WebTail, WebWindow};
+pub use io_validation::web::{
+    capacity_diagnostics, latency_diagnostics, WebCapacity, WebCapacityShape, WebLatency, WebTail,
+    WebWindow,
+};
 mod deployment;
+mod kernel_contract;
+pub(crate) use kernel_contract::KernelContract;
 mod kernel_stream;
 mod memory;
 pub(crate) use memory::check_reservation;
 mod network;
 pub use network::paths::{measured_network_paths, NetworkPath};
 mod oltp;
+pub use oltp::{pgbench_timing_diagnostics, PgbenchP95, PgbenchTiming};
 mod sandbox;
+mod scaling;
+pub(crate) use scaling::scaling;
+pub use scaling::{cpu_scaling_diagnostics, CpuScaling, KernelScaling};
 pub(crate) mod stream;
 mod summary;
 mod wordpress;
@@ -25,6 +39,35 @@ use darcbench_protocol::{
     metrics::ModuleStatus, stats::summary_matches_samples, Metric, ModuleResult, Profile,
 };
 use darcbench_scoring::ScoringModel;
+
+/// Participation in the measured summary is independent of outlier flags.
+/// In particular, some producers retain a zero for an unsuccessful attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepetitionRole {
+    Warmup,
+    Unsuccessful,
+    Measured,
+}
+
+fn uses_failure_markers(id: &str) -> bool {
+    matches!(
+        id,
+        "network.transfer" | "web.static" | "php.runtime" | "node.runtime"
+    )
+}
+
+impl RepetitionRole {
+    pub fn of(id: &str, sample: &darcbench_protocol::MetricSample) -> Self {
+        if sample.warmup {
+            Self::Warmup
+        } else if sample.value <= 0.0 && uses_failure_markers(id) {
+            Self::Unsuccessful
+        } else {
+            Self::Measured
+        }
+    }
+}
 
 /// Only sampled metrics were independently reconstructed from repetitions.
 /// These public counters also form the common JSON projection used by
@@ -211,7 +254,7 @@ pub(crate) fn storage_tail_rows(
     module: &ModuleResult,
 ) -> impl Iterator<Item = (&'static str, &serde_json::Value)> {
     let counts = match (module.module.id.as_str(), module.module.version.as_str()) {
-        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {
             module.context.get("io_counts")
         }
         _ => None,
@@ -448,26 +491,46 @@ pub(crate) fn comparison_coverage(
     Ok(coverage)
 }
 
+/// Version gates shared by the signed summary, partial streams and replay.
+/// A new runtime has to opt into the whole evidence contract in one place.
+/// Memory reservation forecasts remain frozen separately for each plan.
+#[derive(Clone, Copy)]
+enum RuntimeContract {
+    Legacy,
+    Calibration,
+    StartupWait,
+    ResidentWatch(u64),
+}
+
+impl RuntimeContract {
+    fn lookup(id: &str, version: &str) -> Option<Self> {
+        Some(match (id, version) {
+            ("php.runtime", "1.0.1" | "1.0.2") | ("node.runtime", "1.0.1") => Self::Legacy,
+            ("php.runtime", "1.1.0") | ("node.runtime", "2.0.0") => Self::Calibration,
+            ("php.runtime", "2.0.0" | "2.0.1") | ("node.runtime", "3.0.0" | "3.0.1" | "4.0.0") => {
+                Self::StartupWait
+            }
+            ("php.runtime", "2.0.2") => Self::ResidentWatch(128 << 20),
+            ("node.runtime", "4.0.1") => Self::ResidentWatch(256 << 20),
+            _ => return None,
+        })
+    }
+
+    fn calibrated(self) -> bool {
+        !matches!(self, Self::Legacy)
+    }
+
+    fn startup_wait(self) -> bool {
+        matches!(self, Self::StartupWait | Self::ResidentWatch(_))
+    }
+}
+
 /// Immutable fact lists from the first signed workload-profile contract.
 /// Cross-checked against the published manifests in the contract suite.
 /// Older and unrecognised versions have no complete comparison contract.
 pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'static str]> {
     let keys: &[&str] = match (id, version) {
-        ("cpu.mixed", "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1") => {
-            const KEYS: &[&str] = &[
-                "module.version",
-                "platform.architecture",
-                "agent.build_target",
-                "threads",
-                "calibration_policy",
-                "isa_dispatch",
-            ];
-            match version {
-                "1.2.1" => KEYS,
-                "1.2.0" => &KEYS[..5],
-                _ => &KEYS[..4],
-            }
-        }
+        ("cpu.mixed", _) => KernelContract::lookup(id, version)?.cpu_keys(),
         ("database.cache", "2.0.0" | "2.1.0" | "2.2.0") => {
             const KEYS: &[&str] = &[
                 "valkey_image",
@@ -506,36 +569,14 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 &KEYS[..5]
             }
         }
-        ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => {
-            const KEYS: &[&str] = &[
-                "module.version",
-                "platform.architecture",
-                "agent.build_target",
-                "threads",
-                "plan.single_bytes",
-                "plan.multi_bytes_per_thread",
-                "plan.llc_bytes",
-                "plan.cache_bytes",
-                "plan.llc_assumed",
-                "plan.l2_assumed",
-                "plan.l2_bytes",
-                "calibration_policy",
-                "cache_domains",
-            ];
-            match version {
-                "3.0.0" => &KEYS[..10],
-                "3.0.1" => &KEYS[..11],
-                "3.1.0" | "3.1.1" => &KEYS[..12],
-                _ => KEYS,
-            }
-        }
+        ("memory.bandwidth", _) => KernelContract::lookup(id, version)?.memory_keys(),
         ("network.transfer", "3.0.0" | "4.0.0" | "4.0.1") => &[
             "module.version",
             "agent.build_target",
             "endpoints",
             "ipv6_available",
         ],
-        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
+        ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {
             const KEYS: &[&str] = &[
                 "module.version",
                 "agent.build_target",
@@ -544,45 +585,44 @@ pub(crate) fn comparability_keys(id: &str, version: &str) -> Option<&'static [&'
                 "plan.direct_io",
                 "scratch_mount",
             ];
-            if matches!(version, "3.1.2" | "3.1.3") {
+            if matches!(version, "3.1.2" | "3.1.3" | "4.0.0") {
                 KEYS
             } else {
                 &KEYS[..5]
             }
         }
-        ("node.runtime", "2.0.0") => &[
-            "module.version",
-            "agent.build_target",
-            "node.version",
-            "node.v8",
-            "node.jitless",
-        ],
-        ("node.runtime", "3.0.0" | "3.0.1" | "4.0.0") => &[
-            "module.version",
-            "agent.build_target",
-            "node.version",
-            "node.v8",
-            "node.jitless",
-            "startup_wait_method",
-        ],
-        ("php.runtime", "1.0.1" | "1.0.2" | "1.1.0") => &[
-            "module.version",
-            "agent.build_target",
-            "php.version",
-            "php.sapi",
-            "php.opcache_enabled",
-            "php.zts",
-        ],
-        ("php.runtime", "2.0.0" | "2.0.1") => &[
-            "module.version",
-            "agent.build_target",
-            "php.version",
-            "php.sapi",
-            "php.opcache_enabled",
-            "php.zts",
-            "startup_wait_method",
-        ],
-        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2") => &[
+        ("node.runtime", _) => {
+            const KEYS: &[&str] = &[
+                "module.version",
+                "agent.build_target",
+                "node.version",
+                "node.v8",
+                "node.jitless",
+                "startup_wait_method",
+            ];
+            match RuntimeContract::lookup(id, version)? {
+                RuntimeContract::Legacy => return None,
+                RuntimeContract::Calibration => &KEYS[..5],
+                RuntimeContract::StartupWait | RuntimeContract::ResidentWatch(_) => KEYS,
+            }
+        }
+        ("php.runtime", _) => {
+            const KEYS: &[&str] = &[
+                "module.version",
+                "agent.build_target",
+                "php.version",
+                "php.sapi",
+                "php.opcache_enabled",
+                "php.zts",
+                "startup_wait_method",
+            ];
+            if RuntimeContract::lookup(id, version)?.startup_wait() {
+                KEYS
+            } else {
+                &KEYS[..6]
+            }
+        }
+        ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2" | "2.2.0") => &[
             "module.version",
             "agent.build_target",
             "connections",
@@ -897,10 +937,6 @@ fn check(
 
             // These producers retain unsuccessful attempts as zero. Every
             // successful measured repetition counts, including outliers.
-            let positive_only = matches!(
-                id,
-                "network.transfer" | "web.static" | "php.runtime" | "node.runtime"
-            );
             if metric.samples.iter().any(|s| {
                 !s.value.is_finite()
                     || s.value < 0.0
@@ -912,7 +948,7 @@ fn check(
             let values: Vec<_> = metric
                 .samples
                 .iter()
-                .filter(|s| !s.warmup && (!positive_only || s.value > 0.0))
+                .filter(|s| RepetitionRole::of(id, s) == RepetitionRole::Measured)
                 .map(|s| s.value)
                 .collect();
             // The four producers using failed-attempt markers withhold a
@@ -922,7 +958,7 @@ fn check(
             } else {
                 darcbench_protocol::stats::summarize(&values).as_ref() == Some(summary)
             };
-            if (positive_only && values.len() < 3) || !matches {
+            if (uses_failure_markers(id) && values.len() < 3) || !matches {
                 return Err(mismatch("summary"));
             }
             counts.sampled_metrics += 1;
@@ -941,6 +977,13 @@ fn check(
                 module_index,
                 metric_index: 0,
                 field: "context.cache_trace",
+            });
+        }
+        if (id, version) == ("database.oltp", "2.1.0") && !oltp::partial_consistent(module) {
+            return Err(InconsistentMetric {
+                module_index,
+                metric_index: 0,
+                field: "context.pgbench_partial",
             });
         }
         if (id, version) == ("deployment.container", "3.1.0") && !deployment::consistent(module) {
@@ -973,18 +1016,20 @@ fn check(
             });
         }
         let io_evidence = match (id, version) {
-            ("cpu.mixed", "1.1.0" | "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1") => {
+            ("cpu.mixed", _)
+                if version == "1.1.0" || KernelContract::of(&module.module).is_some() =>
+            {
                 check_sampling(module, module_index, profile, workload_profile)?;
                 check_cpu_work(module, module_index)?;
                 Ok(())
             }
-            ("memory.bandwidth", "3.0.0" | "3.0.1" | "3.1.0" | "3.1.1" | "3.1.2" | "4.0.0") => {
+            ("memory.bandwidth", _) if KernelContract::of(&module.module).is_some() => {
                 check_sampling(module, module_index, profile, workload_profile)?;
                 memory::check(module, module_index, inventory, workload)?;
                 Ok(())
             }
-            ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2")
-            | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3") => {
+            ("web.static", "2.0.0" | "2.0.1" | "2.1.0" | "2.1.1" | "2.1.2" | "2.2.0")
+            | ("storage.mixed", "3.0.0" | "3.1.0" | "3.1.1" | "3.1.2" | "3.1.3" | "4.0.0") => {
                 io_validation::check(module, profile, workload_profile)
             }
             _ => {
@@ -1133,6 +1178,7 @@ pub(crate) fn service_attempts(
 /// its specific calculation. Keep these rules independent of the mutable
 /// catalogue and of the code producing the evidence.
 mod contracts {
+    use super::RuntimeContract;
     use super::{
         close_positive, schedule, InconsistentMetric, Metric, ModuleResult, ModuleStatus, Profile,
     };
@@ -1188,7 +1234,7 @@ mod contracts {
                 ("download.single", "Mbit/s", Higher, Network),
                 ("download.multi", "Mbit/s", Higher, Network),
             ],
-            ("node.runtime", "1.0.1" | "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0") => &[
+            ("node.runtime", _) if RuntimeContract::lookup(id, version).is_some() => &[
                 ("json.stringify", "ops/s", Higher, Runtime),
                 ("json.parse", "ops/s", Higher, Runtime),
                 ("ssr.render", "ops/s", Higher, Runtime),
@@ -1197,7 +1243,7 @@ mod contracts {
                 ("module.load", "ops/s", Higher, Runtime),
                 ("startup.cold", "ms", Lower, Runtime),
             ],
-            ("php.runtime", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1") => &[
+            ("php.runtime", _) if RuntimeContract::lookup(id, version).is_some() => &[
                 ("json.encode", "ops/s", Higher, Runtime),
                 ("json.decode", "ops/s", Higher, Runtime),
                 ("array.ops", "ops/s", Higher, Runtime),
@@ -1268,18 +1314,14 @@ mod contracts {
     /// Cold start has no script checksum. For these checked workloads a
     /// wrong checksum already made that invocation fail and stream zero.
     pub(super) fn can_disagree(module: &ModuleResult, key: &str) -> bool {
-        !matches!(
-            (key, module.module.version.as_str()),
-            ("startup.cold", _)
-                | (
-                    "async.fileio" | "module.load",
-                    "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0"
-                )
-                | (
-                    "hash.password",
-                    "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1"
-                )
-        )
+        match key {
+            "startup.cold" | "hash.password" => false,
+            "async.fileio" | "module.load" => {
+                !RuntimeContract::lookup(module.module.id.as_str(), module.module.version.as_str())
+                    .is_some_and(RuntimeContract::calibrated)
+            }
+            _ => true,
+        }
     }
 
     /// A failed script streams zero. Other invocations keep the calibrated
@@ -1341,10 +1383,8 @@ mod contracts {
                         .and_then(serde_json::Value::as_u64)
                         == Some(8);
                 }
-                ("hash.password", "1.0.1" | "1.0.2" | "1.1.0" | "2.0.0" | "2.0.1") => {
-                    ("bcrypt_cost", 8, "bcrypt_check", 60 + 256 * 48 + 56)
-                }
-                ("module.load", "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0") => {
+                ("hash.password", _) => ("bcrypt_cost", 8, "bcrypt_check", 60 + 256 * 48 + 56),
+                ("module.load", _) if !can_disagree(module, &metric.key) => {
                     ("module_tree_size", 64, "module_load_check", 64 * 48)
                 }
                 _ => return true,
@@ -1445,6 +1485,28 @@ mod contracts {
             n = ((n as f64 * growth) as u64).min(FILE_OPS);
         }
         None
+    }
+
+    fn resident_watch(module: &ModuleResult, limit: u64) -> bool {
+        let Some(watch) = module
+            .context
+            .get("resident_watch")
+            .and_then(|v| v.as_object())
+        else {
+            return false;
+        };
+        let number = |key: &str| watch.get(key).and_then(|v| v.as_u64());
+        // There is only one child at a time. The first observation for
+        // each invocation is due after one complete interval.
+        let minimum = number("observations")
+            .zip(number("unavailable"))
+            .and_then(|(a, b)| a.checked_add(b))
+            .and_then(|reads| reads.checked_mul(50));
+        watch.len() == 4
+            && number("interval_ms") == Some(50)
+            && number("limit_bytes") == Some(limit)
+            && module.duration_ms.is_finite()
+            && minimum.is_some_and(|ms| ms as f64 <= module.duration_ms * (1.0 + 1e-12))
     }
 
     fn node_file_budget(module: &ModuleResult, workload: Profile) -> bool {
@@ -1627,10 +1689,8 @@ mod contracts {
         {
             return Err(issue(0, "cache.duration"));
         }
-        if matches!(
-            (id, version),
-            ("node.runtime", "3.0.0" | "3.0.1" | "4.0.0") | ("php.runtime", "2.0.0" | "2.0.1")
-        ) {
+        let contract = RuntimeContract::lookup(id, version);
+        if contract.is_some_and(RuntimeContract::startup_wait) {
             let valid = match module
                 .context
                 .get("startup_wait_method")
@@ -1645,17 +1705,18 @@ mod contracts {
                 return Err(issue(0, "context.startup_wait_method"));
             }
         }
-        if matches!(
-            (id, version),
-            ("node.runtime", "2.0.0" | "3.0.0" | "3.0.1" | "4.0.0")
-        ) && !node_file_budget(module, workload)
-        {
-            return Err(issue(0, "context.async_fileio"));
+        if let Some(RuntimeContract::ResidentWatch(limit)) = contract {
+            if !resident_watch(module, limit) {
+                return Err(issue(0, "context.resident_watch"));
+            }
         }
-        if matches!((id, version), ("php.runtime", "1.1.0" | "2.0.0" | "2.0.1"))
-            && !php_calibration(module, workload, rules)
-        {
-            return Err(issue(0, "context.calibration"));
+        if contract.is_some_and(RuntimeContract::calibrated) {
+            if id == "node.runtime" && !node_file_budget(module, workload) {
+                return Err(issue(0, "context.async_fileio"));
+            }
+            if id == "php.runtime" && !php_calibration(module, workload, rules) {
+                return Err(issue(0, "context.calibration"));
+            }
         }
         if !paired(module)
             || rules.iter().any(|&(key, _, _, kind)| {
@@ -1739,11 +1800,7 @@ fn check_sampling(
             .get("calibration_policy")
             .and_then(Value::as_str)
             != Some("confirm_threshold_v1")
-            || module
-                .context
-                .get("calibration_probes")
-                .and_then(Value::as_object)
-                .is_none_or(|p| p.len() != module.metrics.len()))
+            || module.context.calibration_len() != Some(module.metrics.len()))
     {
         return Err(mismatch("context.calibration_probes"));
     }
@@ -1760,20 +1817,8 @@ fn check_sampling(
     {
         return Err(mismatch("context.sampling"));
     }
-    if matches!(
-        module.module.version.as_str(),
-        "1.1.1"
-            | "1.1.2"
-            | "1.2.0"
-            | "1.2.1"
-            | "3.0.0"
-            | "3.0.1"
-            | "3.1.0"
-            | "3.1.1"
-            | "3.1.2"
-            | "4.0.0"
-    ) && module.context.get("target_rep_ms").and_then(Value::as_u64) != Some(target_ms)
-    {
+    let timed = KernelContract::of(&module.module).is_some();
+    if timed && module.context.get("target_rep_ms").and_then(Value::as_u64) != Some(target_ms) {
         return Err(mismatch("context.target_rep_ms"));
     }
     let extended = policy
@@ -1832,19 +1877,7 @@ fn check_sampling(
         if metric.outliers != metric_outlier_indices(indexed, 3.5) {
             return Err(mismatch("outliers"));
         }
-        if matches!(
-            module.module.version.as_str(),
-            "1.1.1"
-                | "1.1.2"
-                | "1.2.0"
-                | "1.2.1"
-                | "3.0.0"
-                | "3.0.1"
-                | "3.1.0"
-                | "3.1.1"
-                | "3.1.2"
-                | "4.0.0"
-        ) {
+        if timed {
             use darcbench_protocol::metrics::WarningCode;
             let warned = |code| {
                 module.status == ModuleStatus::Degraded
@@ -1896,7 +1929,8 @@ fn close_positive(rate: f64, expected: f64) -> bool {
         && (rate - expected).abs() <= 1e-12 * expected
 }
 
-/// The v1 CPU workload defines a fixed amount of work per iteration.
+/// CPU v1 through v4 credit the same units per iteration. Implementation
+/// changes across majors require separate baselines.
 /// Recover each rate independently, including warm-ups, using the measured
 /// common window. This checks arithmetic, not whether the work actually ran.
 fn check_cpu_work(module: &ModuleResult, module_index: usize) -> Result<(), InconsistentMetric> {
@@ -1930,11 +1964,9 @@ fn check_cpu_work(module: &ModuleResult, module_index: usize) -> Result<(), Inco
         return Err(mismatch("metrics"));
     }
 
-    if matches!(
-        module.module.version.as_str(),
-        "1.1.1" | "1.1.2" | "1.2.0" | "1.2.1"
-    ) && context.get("timing").and_then(|v| v.as_str())
-        != Some("wall_clock_including_worker_launch_and_join")
+    if KernelContract::of(&module.module).is_some()
+        && context.get("timing").and_then(|v| v.as_str())
+            != Some("wall_clock_including_worker_launch_and_join")
     {
         return Err(mismatch("context.timing"));
     }
@@ -2184,7 +2216,7 @@ mod io_validation {
 pub(crate) mod contract_tests {
     use super::{
         contracts::{rules, Observation::*},
-        io_tests::{clock_web_fixture, constant, inspect, result, warn},
+        io_tests::{constant, inspect, result, warn},
         tests::frozen_fixture,
         *,
     };
@@ -2321,7 +2353,7 @@ pub(crate) mod contract_tests {
     fn confirmed_fixture(id: &str) -> ModuleResult {
         let mut m = frozen_fixture(id);
         let (version, suffix) = if id == "cpu.mixed" {
-            ("1.2.1", "iterations")
+            ("4.0.0", "iterations")
         } else {
             ("3.1.1", "passes")
         };
@@ -2350,6 +2382,15 @@ pub(crate) mod contract_tests {
         m
     }
 
+    /// The CPU baselines share the same signed evidence layout.
+    pub(crate) fn cpu_fixture(version: &str) -> ModuleResult {
+        let mut cpu = confirmed_fixture("cpu.mixed");
+        cpu.module.version = version.into();
+        cpu.context
+            .insert("workload_version".into(), version.into());
+        cpu
+    }
+
     pub(crate) fn fixture(id: &str) -> ModuleResult {
         match id {
             "cpu.mixed" => return confirmed_fixture(id),
@@ -2369,21 +2410,16 @@ pub(crate) mod contract_tests {
                 m.warnings.last_mut().unwrap().message = "Cache domain coverage is incomplete. The agent cannot establish the available cache capacity.".into();
                 return m;
             }
-            "web.static" => {
-                let mut m = clock_web_fixture();
-                m.module.version = "2.1.2".into();
-                m.context.insert("workload_version".into(), json!("2.1.2"));
-                return m;
-            }
-            "storage.mixed" => return io_tests::bound_storage_at(100, "3.1.3"),
+            "web.static" => return io_tests::capacity_web_fixture(),
+            "storage.mixed" => return io_tests::storage_v4(),
             _ => {}
         }
         let mut module = result(
             id,
             match id {
                 "database.cache" => "2.0.0",
-                "php.runtime" => "2.0.1",
-                "node.runtime" => "4.0.0",
+                "php.runtime" => "2.0.2",
+                "node.runtime" => "4.0.1",
                 _ => "1.0.1",
             },
         );
@@ -2391,6 +2427,14 @@ pub(crate) mod contract_tests {
             module
                 .context
                 .insert("startup_wait_method".into(), json!("pidfd_poll"));
+            let limit = if id == "php.runtime" { 128 } else { 256 };
+            module.context.insert(
+                "resident_watch".into(),
+                json!({
+                    "interval_ms":50, "limit_bytes":limit << 20,
+                    "observations":1, "unavailable":0,
+                }),
+            );
         }
         if id == "node.runtime" {
             module.context.insert("module_tree_size".into(), json!(64));
@@ -2436,7 +2480,8 @@ pub(crate) mod contract_tests {
             })
             .as_object()
             .unwrap()
-            .clone();
+            .clone()
+            .into();
         }
         module
             .context
@@ -2520,8 +2565,14 @@ pub(crate) mod contract_tests {
 
     #[test]
     fn current_dispatch_requires_all_signed_runtime_flags_with_boolean_values() {
-        let b = super::io_tests::quick_bundle(confirmed_fixture("cpu.mixed"));
-        check_bundle(&b, None).unwrap();
+        for version in ["1.2.1", "2.0.0", "3.0.0", "4.0.0"] {
+            check_cpu_dispatch(version);
+        }
+    }
+
+    fn check_cpu_dispatch(version: &str) {
+        let b = super::io_tests::quick_bundle(cpu_fixture(version));
+        assert!(check_bundle(&b, None).unwrap().all_contracts_checked());
         for invalid in [json!(1), json!(null), json!("enabled")] {
             let mut m = b.clone();
             m.modules[0].context["isa_dispatch"]["avx2"] = invalid;
@@ -2540,6 +2591,30 @@ pub(crate) mod contract_tests {
             check_bundle(&m, None).unwrap_err().field,
             "context.isa_dispatch"
         );
+    }
+
+    #[test]
+    fn cpu_json_baselines_require_the_same_timing_and_calibration_evidence() {
+        for version in ["1.2.1", "2.0.0", "3.0.0", "4.0.0"] {
+            let cpu = cpu_fixture(version);
+            assert!(inspect(&cpu).unwrap().all_contracts_checked());
+            for field in ["timing", "target_rep_ms", "calibration_probes"] {
+                let mut bad = cpu.clone();
+                bad.context.remove(field);
+                assert_eq!(
+                    inspect(&bad).unwrap_err().field,
+                    format!("context.{field}"),
+                    "{version}"
+                );
+            }
+            let mut bad = cpu;
+            bad.context["calibration_probes"]["json_roundtrip.multi"][0]["iterations"] = json!(2);
+            assert_eq!(
+                inspect(&bad).unwrap_err().field,
+                "context.calibration_probes",
+                "{version}"
+            );
+        }
     }
 
     #[test]
@@ -2654,6 +2729,54 @@ pub(crate) mod contract_tests {
 
     fn omit(m: &mut ModuleResult, key: &str) {
         m.metrics.retain(|metric| metric.key != key);
+    }
+
+    #[test]
+    fn pgbench_partial_is_signed_and_cannot_contribute_to_the_score() {
+        let mut m = result("database.oltp", "2.1.0");
+        m.status = ModuleStatus::Failed;
+        m.error = Some("second phase stopped".into());
+        let mut b = io_tests::quick_bundle(m);
+        b.run.state = darcbench_protocol::RunState::Failed;
+        b.run.duration_ms = 30_000;
+        let model = ScoringModel::current();
+        let key = crate::AgentKey::generate().unwrap();
+        b.scores = model.score_run(b.run.profile, &b.modules);
+        b.sign(&key).unwrap();
+        let historical = crate::verify_offline(&b);
+        assert_eq!(historical.recomputation_matched, Some(true));
+        b.modules[0].context.insert(
+            "pgbench_partial".into(),
+            json!({
+                "read.tps": {
+                    "select_only": true, "scale": 10, "simple_protocol": true,
+                    "clients": 8, "threads": 8, "max_tries": 1, "duration_s": 20,
+                    "truncated": false, "scheduled": false, "max_lag_ms": null,
+                    "tps": 1000.0, "latency_mean_ms": 8.0, "latency_stddev_ms": null,
+                    "schedule_lag_ms": null, "transactions": 20000, "failed": 0,
+                    "aborted_clients": 0
+                }
+            }),
+        );
+        assert!(b.verify_signature().is_err());
+        b.sign(&key).unwrap();
+        let checked = crate::verify_offline(&b);
+        assert_eq!(checked.signature_valid, Some(true));
+        assert_eq!(checked.recomputation_matched, Some(true));
+        assert_eq!(checked.evidence.unwrap().incomplete_modules, 1);
+        assert!(b.scores.categories.is_empty() && b.scores.total.is_none());
+        let d = crate::performance_diagnostics(&b);
+        assert!(d.metrics.is_empty());
+        assert_eq!(d.interrupted_attempts.len(), 1);
+        let info = &d.interrupted_attempts[0];
+        assert!(info.lines()[0].contains("20000 transactions"));
+        let display = crate::html::render(&b);
+        assert!(display.contains("Interrupted attempts"));
+        assert!(display.contains("1000.000 tx/s"));
+        b.modules[0].context["pgbench_partial"]["read.tps"]["transactions"] = json!(0);
+        b.sign(&key).unwrap();
+        assert!(crate::interrupted_attempts(&b).is_empty());
+        assert!(!crate::html::render(&b).contains("Interrupted attempts"));
     }
 
     #[test]
@@ -3198,20 +3321,33 @@ pub(crate) mod contract_tests {
 
     #[test]
     fn stable_but_incorrect_interpreter_work_is_not_evidence() {
-        for (id, property, check) in [
-            ("php.runtime", "bcrypt_cost", "bcrypt_check"),
-            ("node.runtime", "module_tree_size", "module_load_check"),
+        for (id, versions, property, check) in [
+            (
+                "php.runtime",
+                &["1.0.1", "1.0.2", "1.1.0", "2.0.0", "2.0.1", "2.0.2"][..],
+                "bcrypt_cost",
+                "bcrypt_check",
+            ),
+            (
+                "node.runtime",
+                &["2.0.0", "3.0.0", "3.0.1", "4.0.0", "4.0.1"][..],
+                "module_tree_size",
+                "module_load_check",
+            ),
         ] {
-            let m = fixture(id);
-            inspect(&m).unwrap();
-            for field in ["iterations", "checksum"] {
-                let mut wrong = m.clone();
-                wrong.context.get_mut(check).unwrap()[field] = json!(1);
-                assert_eq!(inspect(&wrong).unwrap_err().field, "samples");
+            for &version in versions {
+                let mut m = fixture(id);
+                m.module.version = version.into();
+                m.context.insert("workload_version".into(), json!(version));
+                inspect(&m).unwrap();
+                for field in ["iterations", "checksum"] {
+                    let mut wrong = m.clone();
+                    wrong.context.get_mut(check).unwrap()[field] = json!(1);
+                    assert_eq!(inspect(&wrong).unwrap_err().field, "samples");
+                }
+                m.context.insert(property.into(), json!(7));
+                assert!(inspect(&m).is_err());
             }
-            let mut wrong = m;
-            wrong.context.insert(property.into(), json!(7));
-            assert!(inspect(&wrong).is_err());
         }
     }
 
@@ -3265,8 +3401,10 @@ pub(crate) mod contract_tests {
     fn runtime_versions_share_one_measurement_contract() {
         for (id, before, after) in [
             ("php.runtime", "2.0.0", "2.0.1"),
+            ("php.runtime", "2.0.1", "2.0.2"),
             ("node.runtime", "3.0.0", "3.0.1"),
             ("node.runtime", "3.0.1", "4.0.0"),
+            ("node.runtime", "4.0.0", "4.0.1"),
         ] {
             assert!(comparability_keys(id, after).is_some());
             assert_eq!(
@@ -3275,6 +3413,9 @@ pub(crate) mod contract_tests {
             );
             for version in [before, after] {
                 let mut m = fixture(id);
+                if version != m.module.version {
+                    m.context.remove("resident_watch");
+                }
                 m.module.version = version.into();
                 m.context.insert("workload_version".into(), json!(version));
                 inspect(&m).unwrap();
@@ -3288,16 +3429,47 @@ pub(crate) mod contract_tests {
     }
 
     #[test]
+    fn runtime_resident_checks_distinguish_absence_from_impossible_counts() {
+        for id in ["php.runtime", "node.runtime"] {
+            let mut m = fixture(id);
+            let key = "resident_watch";
+            inspect(&m).unwrap();
+            m.context[key]["observations"] = json!(0);
+            inspect(&m).unwrap();
+            m.context[key]["unavailable"] = json!(1);
+            inspect(&m).unwrap();
+            for (field, value) in [
+                ("limit_bytes", json!(1)),
+                ("interval_ms", json!(51)),
+                ("unavailable", json!(-1)),
+                ("observations", json!("0")),
+                ("observations", json!(u64::MAX)),
+                ("observations", json!((m.duration_ms / 50.0).floor() as u64)),
+                ("pid", json!(1)),
+            ] {
+                let mut bad = m.clone();
+                bad.context[key][field] = value;
+                assert_eq!(inspect(&bad).unwrap_err().field, "context.resident_watch");
+            }
+            m.context.remove(key);
+            assert_eq!(inspect(&m).unwrap_err().field, "context.resident_watch");
+        }
+    }
+
+    #[test]
     fn a_patch_version_is_read_like_the_one_before() {
         for (id, before, after, next) in [
             ("network.transfer", "4.0.0", "4.0.1", "4.0.2"),
             ("web.static", "2.1.1", "2.1.2", "2.1.3"),
+            ("php.runtime", "2.0.1", "2.0.2", "2.0.3"),
+            ("node.runtime", "4.0.0", "4.0.1", "4.0.2"),
         ] {
             let keys = |version| comparability_keys(id, version);
             assert!(keys(after).is_some());
             assert_eq!(keys(after), keys(before));
             // An unlisted version is reported as unknown, never verified by guess.
             assert_eq!(keys(next), None);
+            assert!(rules(id, next).is_none());
         }
         let names = |version| {
             let rules = rules("network.transfer", version).unwrap();
@@ -3648,7 +3820,7 @@ pub(crate) mod io_tests {
             started_at: "2026-12-15T00:00:00Z".parse().unwrap(),
             finished_at: "2026-12-15T00:00:20Z".parse().unwrap(),
             duration_ms: 20_000.0,
-            context: serde_json::Map::new(),
+            context: Default::default(),
             warnings: vec![],
             metrics: vec![],
             error: None,
@@ -3745,7 +3917,7 @@ pub(crate) mod io_tests {
                 {"offered_rate_per_s":500.0, "scheduled":150, "completed":150, "errors":0,
                  "worker_starvation":0, "slip_mean_ms":0.1, "saturated":false}
             ],
-        }).as_object().unwrap().clone();
+        }).as_object().unwrap().clone().into();
         m
     }
 
@@ -3864,6 +4036,9 @@ pub(crate) mod io_tests {
         bind_cycles(&mut b);
         b
     }
+
+    mod storage_v4;
+    pub(crate) use storage_v4::storage_v4;
 
     fn storage_counts(read: u64, write: u64, version: &str) -> ModuleResult {
         // Keep the write budget intact. Replace only the read shape.
@@ -4670,6 +4845,31 @@ pub(crate) mod io_tests {
         m
     }
 
+    pub(super) fn capacity_web_fixture() -> ModuleResult {
+        let mut m = clock_web_fixture();
+        m.module.version = "2.2.0".into();
+        m.context.insert("workload_version".into(), json!("2.2.0"));
+        let map = m
+            .context
+            .get_mut("capacity_attempts")
+            .unwrap()
+            .as_object_mut()
+            .unwrap();
+        for shape in map.values_mut() {
+            for row in shape.as_array_mut().unwrap() {
+                row["window_ns"] = json!(500_000_000_u64);
+                let cpu = if row["warmup"] == true {
+                    2_000_000_000_u64
+                } else {
+                    750_000_000_u64
+                };
+                row["process_cpu_ns"] = json!(cpu);
+                row["process_cpu_pct"] = json!(cpu as f64 / 500_000_000.0 * 100.);
+            }
+        }
+        m
+    }
+
     #[test]
     fn unresolved_successful_web_timings_cannot_look_stable_after_filtering() {
         for missing_mean in [false, true] {
@@ -4726,13 +4926,17 @@ pub(crate) mod io_tests {
 
     #[test]
     fn current_web_contract_withholds_only_the_unresolved_latency_series() {
-        for version in ["2.1.1", "2.1.2"] {
+        for version in ["2.1.1", "2.1.2", "2.2.0"] {
             web_contract_withholds_only_the_unresolved_latency_series(version);
         }
     }
 
     fn web_contract_withholds_only_the_unresolved_latency_series(version: &str) {
-        let mut m = clock_web_fixture();
+        let mut m = if version == "2.2.0" {
+            capacity_web_fixture()
+        } else {
+            clock_web_fixture()
+        };
         m.module.version = version.into();
         m.context.insert("workload_version".into(), json!(version));
         inspect(&m).unwrap();
@@ -4790,6 +4994,113 @@ pub(crate) mod io_tests {
             }
         }
         assert_eq!(super::unresolved_web_latencies(&m).count(), 0);
+    }
+
+    #[test]
+    fn capacity_clocks_are_checked_including_warmups_and_old_versions_need_no_new_fields() {
+        let m = capacity_web_fixture();
+        inspect(&m).unwrap();
+        for (key, array) in m.context["capacity_attempts"].as_object().unwrap() {
+            for rep in [0, array.as_array().unwrap().len() - 1] {
+                for (field, bad) in [
+                    ("window_ns", json!(499_999_999)),
+                    ("window_ns", json!(0)),
+                    ("process_cpu_ns", json!(-1)),
+                    ("process_cpu_ns", json!(0)),
+                    ("process_cpu_ns", Value::Null),
+                    ("process_cpu_pct", json!(99.5)),
+                    ("process_cpu_pct", Value::Null),
+                ] {
+                    let mut changed = m.clone();
+                    let row = &mut changed.context.get_mut("capacity_attempts").unwrap()[key][rep];
+                    row[field] = bad;
+                    assert_eq!(
+                        inspect(&changed).unwrap_err().field,
+                        "context.capacity_attempts"
+                    );
+                    changed.context.get_mut("capacity_attempts").unwrap()[key][rep]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(field);
+                    assert!(inspect(&changed).is_err());
+                }
+            }
+        }
+        for version in ["2.1.0", "2.1.1", "2.1.2"] {
+            let mut legacy = clock_web_fixture();
+            legacy.module.version = version.into();
+            legacy
+                .context
+                .insert("workload_version".into(), json!(version));
+            inspect(&legacy).unwrap();
+            assert!(capacity_diagnostics(&legacy).is_none());
+        }
+    }
+
+    #[test]
+    fn capacity_totals_include_all_measured_windows_or_suppress_the_affected_estimate() {
+        let mut m = capacity_web_fixture();
+        let key = "throughput.large";
+        let shape = |m: &ModuleResult| {
+            capacity_diagnostics(m)
+                .unwrap()
+                .shapes
+                .into_iter()
+                .find(|s| s.key == key)
+                .unwrap()
+        };
+        let large = shape(&m);
+        assert_eq!(
+            (large.repetitions, large.cpu_windows, large.empty_windows),
+            (5, 5, 0)
+        );
+        assert_eq!((large.completed, large.body_bytes), (10_000, 10_000 << 20));
+        assert_eq!(large.window_ns, 2_500_000_000);
+        assert_eq!(large.process_cpu_ns, Some(3_750_000_000));
+        assert_eq!(large.process_cpu_pct, Some(150.0));
+        assert_eq!(large.cpu_us_per_success, Some(375.0));
+        for reason in ["errors", "completed", "process_cpu_ns"] {
+            let mut bad = m.clone();
+            let row = &mut bad.context.get_mut("capacity_attempts").unwrap()[key][2];
+            row[reason] = json!(u32::from(reason == "errors"));
+            if reason == "process_cpu_ns" {
+                row["process_cpu_pct"] = json!(0.0);
+                inspect(&bad).unwrap();
+            }
+            let partial = shape(&bad);
+            assert!(partial.process_cpu_pct.is_some());
+            assert!(partial.cpu_us_per_success.is_none());
+        }
+        let set_missing = |module: &mut ModuleResult, rep: usize| {
+            let row = &mut module.context.get_mut("capacity_attempts").unwrap()[key][rep];
+            row["process_cpu_ns"] = Value::Null;
+            row["process_cpu_pct"] = Value::Null;
+        };
+        set_missing(&mut m, 0);
+        assert!(inspect(&m).is_err());
+        warn(
+            &mut m,
+            Some("latency.small_mean"),
+            WarningCode::Informational,
+        );
+        m.status = ModuleStatus::Completed;
+        assert!(inspect(&m).is_err());
+        m.warnings.last_mut().unwrap().metric_key = Some(key.into());
+        inspect(&m).unwrap();
+        assert_eq!(shape(&m), large);
+        set_missing(&mut m, 2);
+        inspect(&m).unwrap();
+        let partial = shape(&m);
+        assert_eq!(partial.cpu_windows, 4);
+        assert!(partial.process_cpu_ns.is_none());
+        assert!(partial.process_cpu_pct.is_none());
+        assert!(partial.cpu_us_per_success.is_none());
+        assert_eq!(partial.body_bytes, large.body_bytes);
+        m.context.get_mut("capacity_attempts").unwrap()[key][2]
+            .as_object_mut()
+            .unwrap()
+            .remove("process_cpu_ns");
+        assert!(inspect(&m).is_err());
     }
 
     #[test]
@@ -5134,7 +5445,7 @@ pub(crate) mod io_tests {
                 "target_rep_ms":200,"warmup_reps":1,"measured_reps":5,
             },
             "calibration":calibration,"io_counts":counts,"short_run_retention_ratio":retention,
-        }).as_object().unwrap().clone();
+        }).as_object().unwrap().clone().into();
         m
     }
 

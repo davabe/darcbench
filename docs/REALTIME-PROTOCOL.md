@@ -80,6 +80,27 @@ rate fields with no valid interval. Both numeric fields of an unavailable
 source are zero placeholders for v1 readers. Omission in a historical
 event cannot prove that a zero was a successful read.
 
+The optional `module.telemetry.agent_rss_bytes` is the resident size of
+the agent process at this tick, in bytes. Linux supplies `VmRSS` in KiB.
+The agent omits missing, malformed and zero readings. This is a sample
+taken during the run. The dashboard peak covers only received samples.
+The [signed summary](DATA-MODEL.md) records coverage and endpoints.
+
+After a successful log check, `verify bundle.json --events events.ndjson --json`
+reports the total tick count in `event_log.telemetry_ticks`. For any profile,
+`event_log.agent_rss` contains the whole-run summary verified against the
+log. It is null if no reading was available or the verifier could only
+check the historical tick count. Compare `agent_rss.samples` with
+`telemetry_ticks` to assess coverage.
+
+The `event_log.agent_rss_by_cycle` list is empty for a single pass or
+absent RSS evidence. Otherwise each entry carries the zero-based
+`cycle`, scheduled `ticks` in the signed half-open window, and `observed`
+using the same coverage fields as the summary. An empty window or a
+window with no readable samples has a null observation. Do not subtract
+arbitrary endpoints to infer a leak. Different phases can have different
+working sets and the process retains evidence until the run closes.
+
 When present, `module.telemetry.procfs` reports separate booleans for
 `load1`, `memory` and `swap`. A false flag marks the corresponding numeric
 fields as zero placeholders. Memory requires both `MemTotal` and
@@ -121,7 +142,8 @@ exclusive.
 | Source | Behaviour |
 |---|---|
 | In-process run | Subscribe to the live channel before reading the backlog, then filter overlap by sequence number. Up to 4096 events are buffered per handle. |
-| Evicted position | If the next requested event is older than the buffer, an explicit cursor returns HTTP 410 with `replay_unavailable`. Without a cursor the server sends the available tail, which may start above zero. |
+| Evicted position while active or unpublished | If the next requested event is older than the buffer, an explicit cursor returns HTTP 410 with `replay_unavailable`. Without a cursor the server sends the available tail, which may start above zero. |
+| Evicted position after publication | Once the run is terminal and committed, the server checks the complete stored log and serves the requested range from disk. With no cursor it starts at zero. |
 | Slow receiver | The server ends a lagging stream. Resume from the last event successfully received. |
 | Stored run without a live handle | Check the recorded log, replay events after the cursor and close the response at EOF. A cursor at or beyond the final position yields an empty replay. |
 | Missing or inconsistent stored log | A readable bundle with an unusable log returns HTTP 500 with `event_log_unreadable`. An unknown run returns HTTP 404 with `unknown_run`. |
@@ -139,27 +161,102 @@ stateDiagram-v2
   Streaming --> Streaming: next event
   Streaming --> Reconnecting: transport error
   Reconnecting --> Streaming: resume from Last-Event-ID
-  Reconnecting --> Retry: closed stream
+  Reconnecting --> Retry: closed, unreadable tail or two empty opens
   Retry --> Streaming: retry once without cursor
   Retry --> Disconnected: closed again
   Streaming --> Done: run.completed or run.invalidated
   Done --> [*]
 ```
 
-The [dashboard reducer](../apps/web/src/useRunStream.ts) discards duplicates
-and flags gaps. The browser retries transient disconnects automatically.
-After a permanent close, for example an evicted cursor, the dashboard tries
-one fresh subscription. A fresh tail can establish current activity without
-recovering every sample. `GET /api/v1/runs/{run_id}` returns the summary and
+Both consoles use the [live frame reader](../crates/darcbench-agent/ui/live.mjs).
+It checks the envelope, the fields used for display and the terminal
+sequence number. Named events must agree with the payload type. When
+present, the SSE ID must be the decimal sequence number. Extra payload
+fields are allowed. The [dashboard reducer](../apps/web/src/useRunStream.ts)
+discards duplicates and flags gaps.
+
+The browser retries ordinary disconnects with the last event ID. That ID
+can advance even when the client cannot decode the payload. A permanent
+close, a disconnect after an unreadable frame or two consecutive opens
+without a new readable sequence number trigger one fresh subscription
+without a cursor. A client with a bearer can renew its session first.
+If the same recovery is needed again, the console stops, clears live
+scores and shows the disconnection. The operator can reconnect explicitly.
+
+A fresh tail can establish current activity without recovering every
+sample. `GET /api/v1/runs/{run_id}` returns the summary and
 `last_seq`, which is null for an index-only response. For a complete local
 record, retain `events.ndjson` with the matching bundle.
+
+Both live consoles label even `score.final` provisional until a
+successful `run.completed` verdict arrives. A missing sequence number
+withdraws the total and category scores for the rest of that view.
+Completion without a final score also clears any provisional figures.
+Open the saved report to check the full recording. Completion and
+calibration are independent. The development model still carries
+the uncalibrated label.
+
+The [saved recording view](../apps/web/src/recording.tsx) opens separately
+using the existing session cookie and the [review endpoint](API.md).
+The agent checks every event on disk and reproduces the score card before
+returning a compact projection. The browser checks the requested run,
+schema, result counts, chart and log windows and terminal metadata before
+display. A failed check or interrupted response discards the view. A
+manual retry starts over. Clients that need every event can still request
+the authenticated `GET /api/v1/runs/{run_id}/recording` SSE stream.
 
 ## 5. Integrity
 
 The live replay queue and the complete run record have different lifetimes.
-The agent accumulates the record in memory and writes the NDJSON file when
-it commits the run directory. A process crash before that commit can lose
-the log.
+Standalone `run --json` has no live readers. It omits the replay queue and
+broadcast channel and keeps the full ordered log for the same signed
+commit. Plain output, the terminal dashboard and `serve --json` all retain
+live delivery. An empty subscriber list never disables replay on a live run.
+The channel, replay window and reconnecting readers share each immutable
+event. A slow reader can finish a snapshot after the window moves on.
+The [live replay measurements](experiments/2026-12-30-history.md#live-replay)
+cover the cost of taking snapshots and the memory they retain.
+A committed report has an immutable bundle. The CLI streams its compact
+JSON line and optional pretty export from that same result.
+
+The agent keeps the record in memory until it commits the run directory.
+Between Endurance cycles, outside timed modules, the agent compresses
+complete 256 KiB blocks with zlib if they shrink by at least one eighth.
+Other blocks and the pending tail remain plain. Capacity checks count
+every uncompressed byte. The agent restores blocks individually when
+writing the ordinary NDJSON file and aborts publication on a decoding
+error. The digest still covers the canonical events. A crash before
+commit can lose the log.
+
+While encoding a fresh event the agent records the byte ranges of object
+members. It keeps the original transport order for the log. For DCJ/1
+it orders the members of a separate copy from inner objects outwards,
+reusing the encoded values. Array positions stay fixed. The scratch
+path handles at most 64 KiB, 1,024 fields and 32 open objects per
+event. Larger events, escaped or duplicate keys and special number
+representations go through the reference encoder. Those limits select
+an implementation and leave the protocol's size limits unchanged.
+Failure of either encoding prevents publication. Verification still
+canonicalises the entire input independently.
+
+The agent keeps CPU and memory calibration batches in typed arrays during
+the run, final scoring and verification. The `module.completed` event and
+signed bundle carry the full JSON context, including after an interruption.
+Unfamiliar formats retain every field. The live memory check still reserves
+space for readers that expand the complete timer table.
+
+Each `module.telemetry` event carries the complete observation. The agent
+accumulates the summary in tick order. It retains frequency, temperature,
+steal time, interval length and throttling evidence until scoring identifies
+the comparison windows. Unavailable readings still occupy their scheduled
+positions. The verifier has its own accumulator for the recorded
+observations. It checks source coverage, clocks, counter gaps and thermal
+stops in order. It computes the RSS endpoints as each signed window closes.
+Only a sustained result needs a history of diagnosis inputs. Every event
+still passes duplicate-key checks and the full signed prefix contributes to
+the digest, including fields unknown to this reader. Memory use during a
+run still grows with the number of results and ticks. Finalisation
+requires space for the complete bundle.
 
 For a committed run, let `N` equal `bundle.run.event_count`.
 
@@ -296,14 +393,35 @@ transfer record. Failed requests may also consume bytes. A worker panic
 can leave the amount unknown. A consistent partial log supplies no
 performance result for the interrupted attempt.
 
+After validating the complete log, a paired check of a current
+recording reports one `event_log.interrupted_streams` row per
+[recognised nonempty interrupted stream](API.md). It preserves the
+counts and last sample location for diagnosis. Earlier versions of the
+reader omit this array. The projection adds no events, changes no signed
+fields and requires no separate replay.
+
 An unknown workload version has no assumed sample schedule.
 These checks detect inconsistent accounts of a run. An operator
 controlling the signing key can still fabricate mutually consistent data.
 
 The CLI reads one envelope at a time and retains the current attempt's
-observations plus the telemetry needed for diagnosis. The SSE replay API
-collects the events and releases them to the caller only after the same
-checks and a clean end of file. See the
+observations plus the telemetry needed for diagnosis. Stored SSE replay
+uses the same reader. It checks the entire file, including the prefix
+through `Last-Event-ID`, before sending anything. Verification time still
+scales with the full log.
+
+For delivery the server keeps the original file open and indexes the
+selected lines in batches of up to 128 events or 256 KiB. An individual
+larger event occupies its own batch, up to the normal 16 MiB event limit.
+The index records each batch's byte length and SHA-256 in memory, plus a
+one-byte tag per selected event. As the client reads, the server rereads
+one batch at a time and checks its bytes against the index. It reuses
+JSON only when it matched the redacted typed envelope byte for byte.
+Other events are decoded and serialised again. A truncated
+or changed batch closes the stream before the affected event. Appended
+lines beyond the verified recording never enter that response. Each new
+connection verifies the recording again. These local checks leave the
+signed prefix and its two terminal notifications unchanged. See the
 [paired verification study](experiments/2026-12-15-event-replay.md).
 
 ## 6. Compatibility
