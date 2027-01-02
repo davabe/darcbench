@@ -24,6 +24,10 @@ anyone to trust its numbers.
 
 ## Benchmark methodology and scoring
 
+The [reference design review](experiments/2027-01-02-reference-design.md#evidence-behind-the-design)
+links five primary papers reviewed on 2 January 2027. It explains which
+controls follow from each study and where the evidence stops.
+
 ### SPEC CPU2017 — overview and run rules
 - **Publisher:** Standard Performance Evaluation Corporation
 - **URL:** <https://www.spec.org/cpu2017/Docs/overview.html>

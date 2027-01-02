@@ -298,6 +298,36 @@ class Calibration(unittest.TestCase):
             self.assertGreater(diagnostic["range"][1], .05)
         self.assertEqual(campaign([95, 100, 105])["sensitive_to_one_run"], [])
 
+    def test_vendor_mix_does_not_change_the_primary_decision(self):
+        for minority, expected in ((115, True), (120, False)):
+            report = campaign([minority] + [100] * 9)
+            self.assertEqual(report["hosts_per_vendor"], {"v1": 1, "v2": 9})
+            self.assertEqual(report["sensitive_to_one_run"], [])
+            self.assertEqual(report["rejected_by_cv"], [] if expected else sorted(POINTS))
+            for row in report["anchors"].values():
+                self.assertEqual(row["passes_cv"], expected)
+                self.assertEqual(row["median_of_medians"], 100)
+                self.assertEqual(row["sensitivity"]["vendor"], {
+                    "median_by_vendor": {"v1": minority, "v2": 100},
+                    "median_of_vendor_medians": (minority + 100) / 2,
+                    "median_without_vendor": {"v1": 100, "v2": minority},
+                })
+
+    def test_vendor_omission_retains_equal_host_weights_and_ties(self):
+        # Remaining hosts after dropping a are 2, 3, 3, 7. The median of
+        # those four is 3. Equal weight for b and c would instead give 5.
+        centers = dict(enumerate([12, 18, 2, 3, 3, 7]))
+        vendors = dict(enumerate("aabbbc"))
+        expected = {
+            "median_by_vendor": {"a": 15, "b": 3, "c": 7},
+            "median_of_vendor_medians": 7,
+            "median_without_vendor": {"a": 3, "b": 12, "c": 3},
+        }
+        self.assertEqual(tool.vendor_sensitivity(centers, vendors), expected)
+        self.assertEqual(tool.vendor_sensitivity(dict(reversed(centers.items())), vendors), expected)
+        one_each = tool.vendor_sensitivity(centers, {i: str(i) for i in centers})
+        self.assertEqual(one_each["median_of_vendor_medians"], median(centers.values()))
+
     def test_single_run_cv_matches_direct_deletion_with_ties_and_more_hosts(self):
         for n in (3, 4, 7):
             rows = {h: [90 + ((11 * k + h * 37) % 19) for k in range(10)] for h in range(n)}

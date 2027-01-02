@@ -2,6 +2,7 @@
 """Screen a private DARC-REF-1 campaign. Only the agent's offline verifier runs."""
 
 import argparse
+from collections import Counter
 import csv
 import json
 import math
@@ -165,6 +166,25 @@ def sensitivity(series):
     }
 
 
+def vendor_sensitivity(medians, vendors):
+    """Compare two ways of grouping the same host medians. Keep the original CV test."""
+    groups = {}
+    for host, value in medians.items():
+        groups.setdefault(vendors[host], []).append(value)
+    per_vendor = {vendor: median(values) for vendor, values in groups.items()}
+    # Retain one vote per remaining host when omitting a provider. Even one
+    # remaining host has a median. It cannot supply a between-host CV.
+    without = {
+        vendor: median(v for h, v in medians.items() if vendors[h] != vendor)
+        for vendor in groups
+    }
+    return {
+        "median_by_vendor": per_vendor,
+        "median_of_vendor_medians": median(per_vendor.values()),
+        "median_without_vendor": without,
+    }
+
+
 def analyse(hosts, vendors, sha256, load):
     eligibility(hosts, vendors)
     versions, catalog, points = contracts()
@@ -224,12 +244,16 @@ def analyse(hosts, vendors, sha256, load):
             "unit": units[key], "host_medians": medians,
             "within_host_cv": {h: cv(data[key]) for h, data in series.items()},
             "between_host_cv": variation, "median_of_medians": median(medians.values()),
-            "sensitivity": sensitivity({h: data[key] for h, data in series.items()}),
+            "sensitivity": {
+                **sensitivity({h: data[key] for h, data in series.items()}),
+                "vendor": vendor_sensitivity(medians, vendors),
+            },
             "passes_cv": variation <= LIMIT, "diagnostic": points[key]["category"] == "network",
         }
     return {
         "manual_review_required": True, "agent_sha256": sha256, "model": MODEL, "validator": VALIDATOR,
-        "vendors_by_host": vendors, "runs": len(hosts) * REPEATS, "cv_limit": LIMIT,
+        "vendors_by_host": vendors, "hosts_per_vendor": dict(Counter(vendors.values())),
+        "runs": len(hosts) * REPEATS, "cv_limit": LIMIT,
         "reference_review_by_host": review,
         "different_fingerprints_across_hosts": sorted(
             k for k in versions if len({facts[k] for facts in fingerprints.values()}) > 1),

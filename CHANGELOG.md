@@ -15,6 +15,8 @@ Candidate for isolated evaluation. Scores remain **uncalibrated**.
 
 - Flag reference metrics whose 5% between-host CV decision is sensitive
   to a single run. Preserve every reading and the original decision.
+  Report the host count per vendor, the median of vendor medians and
+  the effect of omitting each vendor on the median of the remaining hosts.
   Use `calibration.py --input-receipts` to identify the exact files checked.
 - Compare two copied recordings with `compare --recordings`. Check both
   signed bundles and event logs without installing them in local history.

@@ -228,6 +228,10 @@ h01,v01,h01/attempt02
 Provide exactly ten rows per host for at least three hosts and at least
 two vendors. Predeclare any expansion beyond three hosts. Every included
 host has equal weight. Keep extra runs for a separately declared analysis.
+Before selecting machines, document the population of interest, how the
+machines will be chosen and the planned host count per vendor. See the
+[reference design review](experiments/2027-01-02-reference-design.md)
+for examples of what a small sample can miss.
 Use the same trusted executable and SHA-256 as in §3. The script checks
 the digest before each invocation of `verify --events`. It uses private
 copies of both files, a fresh home and a 64 MiB screening limit per file.
@@ -280,7 +284,7 @@ host medians and their sample CV as a fraction. Only the between-host CV
 is tested against `0.05`. An absent unanchored diagnostic remains visible
 in coverage. A median reported for a rejected anchor is for investigation.
 
-Every anchor also has four descriptive sensitivity checks. The primary
+Each anchor has the following descriptive sensitivity checks. The primary
 estimate and CV use all ten observations per host regardless of these results.
 
 | Field inside `sensitivity` | Interpretation |
@@ -289,6 +293,21 @@ estimate and CV use all ten observations per host regardless of these results.
 | `omit_one_run_cv` | Recalculate between-host CV after leaving out just one run in the entire campaign. Each host contributes one median, including the host with nine values. Report the number of checks, the CV range and which omissions change the 5% decision. |
 | `omit_one_host` | Range of candidate medians after leaving out each host in turn. A smaller campaign cannot replace the declared one. |
 | `late_over_early` | Median of the last five values divided by the median of the first five for each host. A ratio above one means higher raw values, including for latency. |
+
+The top-level `hosts_per_vendor` counts physical host aliases for each
+provider. Inspect each anchor's `sensitivity.vendor` alongside those counts.
+
+| Field inside `vendor` | Interpretation |
+| --- | --- |
+| `median_by_vendor` | Median of the host medians within each provider. |
+| `median_of_vendor_medians` | Median of those provider values, giving each provider one vote. |
+| `median_without_vendor` | For each provider, omit its entire group and take the median of all remaining host medians, giving each remaining host one vote. |
+
+The last calculation can leave just one host. It describes sensitivity to
+the provider mix. It does not repeat the CV test, approve a smaller
+campaign or estimate a provider effect. All values use the original
+metric unit, including for latency. The primary estimate keeps equal
+weight per host regardless of provider.
 
 Use `sensitive_to_one_run` to find the metrics where omitting a single run
 changes the decision at least once, in either direction. In

@@ -310,8 +310,10 @@ Ordered roughly by value. Phase-scheduled work is in [ROADMAP.md](ROADMAP.md).
 - [ ] Repeatable, dated scraping process for plan metadata.
 - [ ] Decide whether the Phase 4 OLTP workload is TPC-C-derived at all; if so,
       apply the HammerDB naming discipline in full.
-- [ ] Review published academic work on benchmark reproducibility for the
-      calibration procedure.
+- [x] Review published academic work on benchmark reproducibility for the
+      calibration procedure. The [design review](experiments/2027-01-02-reference-design.md)
+      distinguishes repeated runs, hosts and providers. The screen reports
+      sensitivity to provider grouping. Physical calibration remains open.
 
 ## Documentation
 
