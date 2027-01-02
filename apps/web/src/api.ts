@@ -180,6 +180,11 @@ export const api = {
     return `${API}/runs/${encodeURIComponent(runId)}/review`;
   },
 
+  peaksUrl(runId: string, digest: string, above: number): string {
+    const query = new URLSearchParams({ digest, above: String(above) });
+    return `${API}/runs/${encodeURIComponent(runId)}/peaks?${query}`;
+  },
+
   scoreUrl(runId: string, digest: string): string {
     return `${API}/runs/${encodeURIComponent(runId)}/score?${new URLSearchParams({ digest })}`;
   },

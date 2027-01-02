@@ -488,6 +488,28 @@ Success returns `text/html; charset=utf-8` containing the same bytes as
 session. The HTML needs no scripts, fonts or styles from the server.
 Review the [sharing precautions](PRIVACY.md#linkability) before printing.
 
+### `GET /api/v1/runs/{run_id}/peaks`
+
+Inspect residual CPU activity in a saved recording. Use a session cookie
+or Authorization header, with `digest` from the open review and `above`
+as a finite percentage from 0 to 100. The dashboard requests this view
+only when the operator submits a threshold. The agent rechecks the whole
+recording before returning detail.
+
+The JSON response includes `schema` (`darcbench.peaks/1`), `run_id`,
+`bundle_digest`, `ticks`, `duration_ms` and the same bounded
+[`external_cpu` object](DATA-MODEL.md) as
+`report --timeline --external-above PCT --json`. Counts cover the entire
+recording. At most the first 256 groups appear. Adjacent readings can
+span gaps, and a time match cannot identify the source of activity.
+
+An invalid digest or threshold gives `400 invalid_peaks`. Repeated
+or unexpected parameters also give 400. Reopen the review after
+`409 recording_changed`. Missing or inconsistent evidence, a score card
+that cannot be reproduced, or no verifiable telemetry timeline gives
+`409 review_unavailable`. A busy agent can return `409 state_busy`.
+Like the timeline, this view is for diagnosis even when a run is invalid.
+
 ### `GET /api/v1/runs/{run_id}/samples`
 
 Send a bearer header or the dashboard session cookie. This route accepts

@@ -72,7 +72,8 @@ function Results({ view, data }: Review) {
       {data.memory_plan && <MemoryPlanPanel plan={data.memory_plan} />}
       <MetricTable metrics={metrics} cycleWindow={cycleWindow} webCapacity={webCapacity}
         pgbench={pgbench} recorded review={data} />
-      {data.timeline && <TimelinePanel timeline={data.timeline} />}
+      {data.timeline && <TimelinePanel key={data.bundle_digest} timeline={data.timeline} runId={data.run_id}
+        digest={data.bundle_digest} />}
       {view.latest && (
         <Telemetry latest={view.latest} history={view.telemetry} recorded
           agentRssPeakBytes={view.agentRssPeakBytes} agentRssPartial={view.agentRssMissing} />

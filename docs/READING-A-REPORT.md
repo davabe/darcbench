@@ -232,7 +232,24 @@ interval between ticks before drawing conclusions about a quiet period.
 
 In a saved recording, choose a signal under **Whole recording timeline**.
 Jump to the first minimum or maximum, then inspect nearby windows.
+The pointer under the plot indicates the selected window. For a small
+percentage signal, **Fit scale to peak** sets the upper limit to its peak
+and keeps zero as the lower limit. Switching signals resets the scale.
 The recent telemetry chart below it still shows individual ticks.
+
+For a closer look at background activity, choose **Residual CPU**, enter
+a percentage and select **Find peaks**. For example, a threshold of 4
+finds the same readings as
+`darcbench report "$RUN_ID" --timeline --external-above 4`.
+Each group starts with a reading strictly above the threshold. A missing
+reading or one at or below the threshold ends it.
+A dashed line marks a threshold inside the plotted range.
+The dashboard jumps to the first group's peak. Use **Next peak** or the
+group selector to move between windows. A group can cross a window
+boundary. Counts include the full log even when only the first 256
+groups are shown. A gap has no measurements, and even a precise time
+match cannot identify a particular process.
+
 CPU percentages describe counter deltas that can span several intervals.
 A temperature dip and a throughput change in one window do not establish
 a cause. The [JSON view](DATA-MODEL.md#recording-timeline) gives counts,

@@ -1144,6 +1144,27 @@ endpoint = 'samples?' + urlencode(query)
 status, raw = resume(prefix, endpoint)
 assert status == 200 and json.loads(raw) == samples
 other = query['digest'][:-1] + ('1' if query['digest'][-1] == '0' else '0')
+peak_query = {'digest':query['digest'], 'above':'0.25'}
+peak_endpoint = 'peaks?' + urlencode(peak_query)
+status, raw = resume(prefix, peak_endpoint)
+detail = json.load(open('$STATE/timeline-external.json'))['timeline']
+assert status == 200 and json.loads(raw) == {
+    'schema':'darcbench.peaks/1', 'run_id':'$RUN_ID', 'bundle_digest':query['digest'],
+    'ticks':detail['ticks'], 'duration_ms':detail['duration_ms'], 'external_cpu':detail['external_cpu']
+}
+for change, code, err in [
+    ({'digest':other}, 409, 'recording_changed'),
+    ({'digest':''}, 400, 'invalid_peaks'),
+    ({'above':'-1'}, 400, 'invalid_peaks'),
+    ({'above':'100.1'}, 400, 'invalid_peaks'),
+    ({'above':'NaN'}, 400, 'invalid_peaks'),
+    ({'above':''}, 400, 'invalid_peaks'),
+]:
+    status, raw = resume(prefix, 'peaks?' + urlencode(dict(peak_query, **change)))
+    assert status == code and json.loads(raw)['code'] == err
+    assert 'external_cpu' not in json.loads(raw)
+for suffix in ['&token=unused', '&other=field', '&digest=again', '&above=4']:
+    assert resume(prefix, peak_endpoint + suffix)[0] == 400
 score_endpoint = 'score?' + urlencode({'digest':query['digest']})
 status, raw = resume(prefix, score_endpoint)
 assert status == 200 and json.loads(raw) == json.load(open('$STATE/score.json'))
@@ -1190,6 +1211,7 @@ try:
     assert resume(prefix, endpoint) == (status, body)
     assert resume(prefix, score_endpoint) == (status, body)
     assert resume(prefix, sheet_endpoint) == (status, body)
+    assert resume(prefix, peak_endpoint) == (status, body)
 finally:
     saved.replace(log)
 "
@@ -1201,6 +1223,7 @@ check "healthz is unauthenticated"      "$(curl -q -s -o /dev/null -w '%{http_co
 check "inventory requires a token"      "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/inventory")" "401"
 check "recording requires a token" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/recording")" "401"
 check "review requires a token" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/review")" "401"
+check "residual CPU peaks require authentication" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/peaks")" "401"
 check "the samples endpoint requires authentication" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/samples")" "401"
 check "the score endpoint requires authentication" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/score")" "401"
 check "the score sheet requires authentication" "$(curl -q -s -o /dev/null -w '%{http_code}' "$B/api/v1/runs/$RUN_ID/sheet")" "401"

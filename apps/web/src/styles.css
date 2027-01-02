@@ -455,6 +455,46 @@ td.alert {
   overflow-wrap: anywhere;
 }
 
+.residual-peaks {
+  margin-top: 1rem;
+  border-top: 1px solid var(--line);
+  padding-top: 1rem;
+}
+
+.residual-peaks input {
+  width: 7rem;
+  max-width: 100%;
+  padding: 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: inherit;
+  color: var(--fg);
+  background: var(--panel-2);
+}
+
+.timeline-fit {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  color: var(--fg);
+  cursor: pointer;
+}
+
+.timeline-chart {
+  position: relative;
+  margin-bottom: 0.8rem;
+}
+
+.timeline-cursor {
+  position: absolute;
+  top: calc(100% + 2px);
+  border-right: 0.34rem solid transparent;
+  border-left: 0.34rem solid transparent;
+  border-bottom: 0.4rem solid var(--fg);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
 .timeline svg {
   display: block;
   width: 100%;
@@ -471,6 +511,7 @@ td.alert {
 
 .timeline-scale {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 0.3rem 1rem;

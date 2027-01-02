@@ -133,6 +133,7 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/api/v1/runs/{run_id}/score", get(review::get_score))
         .route("/api/v1/runs/{run_id}/sheet", get(review::get_sheet))
         .route("/api/v1/runs/{run_id}/samples", get(review::get_samples))
+        .route("/api/v1/runs/{run_id}/peaks", get(review::get_peaks))
         .route("/api/v1/runs/{run_id}/bundle", get(get_bundle))
         .route("/api/v1/runs/{run_id}/report", get(get_report))
         .route(

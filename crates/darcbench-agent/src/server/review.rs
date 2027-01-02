@@ -13,7 +13,10 @@ use darcbench_protocol::{
     events::PreflightCompleted, metrics::ModuleStatus, Direction, Envelope, Event, Metric,
     ModuleRef, ModuleResult, Profile, ResultState, RunId, RunState, Timestamp,
 };
-use darcbench_report::{event_log::RecordingTail, AuthenticatedBundle, EvidenceCounts};
+use darcbench_report::{
+    event_log::{ExternalActivity, ExternalThreshold, RecordingTail},
+    AuthenticatedBundle, EvidenceCounts,
+};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use std::{collections::HashMap, io::BufReader};
@@ -34,6 +37,7 @@ enum View {
     Score(String),
     Sheet(String),
     Samples(Selection, u32, String),
+    Peaks(ExternalThreshold, String),
 }
 
 fn valid_digest(digest: &str) -> bool {
@@ -120,6 +124,84 @@ pub(super) async fn get_samples(
     read(state, id, View::Samples(selection, cycle, query.digest)).await
 }
 
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct PeaksQuery {
+    digest: String,
+    above: String,
+}
+
+impl PeaksQuery {
+    fn validate(self) -> Result<View, ApiError> {
+        if let Ok(threshold) = self.above.parse::<ExternalThreshold>() {
+            if valid_digest(&self.digest) {
+                return Ok(View::Peaks(threshold, self.digest));
+            }
+        }
+        Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_peaks",
+            "Supply the saved review digest and a percentage from 0 to 100.",
+        ))
+    }
+}
+
+pub(super) async fn get_peaks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+    Query(query): Query<PeaksQuery>,
+) -> Result<Response, ApiError> {
+    require(&headers, &TokenQuery::default(), &state, false)?;
+    let id = parse_run_id(&run_id)?;
+    read(state, id, query.validate()?).await
+}
+
+#[derive(Serialize)]
+struct Peaks<'a> {
+    schema: &'static str,
+    run_id: &'a RunId,
+    bundle_digest: String,
+    ticks: usize,
+    duration_ms: u64,
+    external_cpu: ExternalActivity,
+}
+
+fn peaks(
+    bundle: &AuthenticatedBundle,
+    events: impl std::io::BufRead,
+    threshold: ExternalThreshold,
+    digest: &str,
+) -> Result<Vec<u8>, ApiError> {
+    let check = bundle.verify_offline();
+    if check.evidence.is_err()
+        || check.score_card != Some(Ok(()))
+        || check.recomputation_matched != Some(true)
+    {
+        return Err(unavailable());
+    }
+    let (verified, timeline) = bundle
+        .recording_timeline_with_external_cpu(events, Some(threshold))
+        .map_err(|_| unavailable())?;
+    if verified.bundle_digest != digest {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "recording_changed",
+            "The recording has changed. Reopen the saved result.",
+        ));
+    }
+    let timeline = timeline.ok_or_else(unavailable)?;
+    serde_json::to_vec(&Peaks {
+        schema: "darcbench.peaks/1",
+        run_id: &bundle.run.run_id,
+        bundle_digest: verified.bundle_digest,
+        ticks: timeline.ticks,
+        duration_ms: timeline.duration_ms,
+        external_cpu: timeline.external_cpu.ok_or_else(unavailable)?,
+    })
+    .map_err(|_| unavailable())
+}
+
 async fn read(state: AppState, id: RunId, view: View) -> Result<Response, ApiError> {
     let sheet = matches!(view, View::Sheet(_));
     let bytes = recording_read(move || {
@@ -150,6 +232,9 @@ async fn read(state: AppState, id: RunId, view: View) -> Result<Response, ApiErr
                 return Ok(result.sheet().into_bytes());
             }
             return serde_json::to_vec(&result).map_err(|_| unavailable());
+        }
+        if let View::Peaks(threshold, digest) = &view {
+            return peaks(&bundle, BufReader::new(file), *threshold, digest);
         }
         if let View::Samples(selection, cycle, digest) = view {
             let rows = samples::read(
@@ -445,6 +530,33 @@ impl Serialize for Results<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_peak_query_needs_an_explicit_threshold_and_review_digest() {
+        let digest = format!("sha256:{}", "b".repeat(64));
+        for above in ["0", "0.125", "32", "100"] {
+            let query: PeaksQuery =
+                serde_json::from_value(json!({"digest":digest,"above":above})).unwrap();
+            assert!(matches!(query.validate(), Ok(View::Peaks(_, d)) if d == digest));
+        }
+        for above in ["", "-1", "NaN", "+inf", "100.1", "0x10", "5%"] {
+            let query: PeaksQuery =
+                serde_json::from_value(json!({"digest":digest,"above":above})).unwrap();
+            assert!(query.validate().is_err());
+        }
+        for malformed in [
+            json!({"above":"4"}),
+            json!({"digest":digest}),
+            json!({"digest":"sha256:bad","above":"4"}),
+        ] {
+            let q: PeaksQuery = serde_json::from_value(malformed).unwrap();
+            assert!(q.validate().is_err());
+        }
+        assert!(serde_json::from_value::<PeaksQuery>(
+            json!({"digest":digest,"above":"4","token":"ignored"})
+        )
+        .is_err());
+    }
 
     #[test]
     fn review_projects_legacy_failure_without_modifying_the_source() {
